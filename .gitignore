@@ -1,4 +1,4 @@
-# Local user resource packs & media caches (never commit game artwork/models)
+# Local resource packs & media caches
 resourcepacks/
 resource-packs/
 local-assets/
