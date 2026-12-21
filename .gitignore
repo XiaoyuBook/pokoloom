@@ -1,0 +1,34 @@
+# Local resource packs & media caches
+resourcepacks/
+resource-packs/
+local-assets/
+.local-assets/
+assets/local/
+captures/
+recordings/
+
+# Local caches, logs, and temporary outputs
+.cache/
+tmp/
+temp/
+.tmp/
+*.log
+
+# Environment and secrets
+.env
+.env.*
+!.env.example
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+desktop.ini
+.vscode/
+.idea/
+
+# Language & build artifacts
+__pycache__/
+*.py[cod]
+.venv/
+node_modules/
+target/
