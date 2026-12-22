@@ -164,6 +164,8 @@ pub struct EventOutcome {
     pub kind: GroundTruthKind,
     pub category: Option<String>,
     pub frame_count: usize,
+    /// `frame_count > 0` 才为有效已评估事件；零观测事件标记为 `false` 且不计入通过/拒判率。
+    pub evaluated: bool,
     pub any_allowed: bool,
     pub any_confirmed: bool,
     pub dangerous_false_allow: bool,
@@ -171,12 +173,24 @@ pub struct EventOutcome {
     pub false_success: bool,
 }
 
+/// 流结束（EOF）时的未决动作结算与尾部未观测动作计数。
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct EofStatus {
+    pub post_place: PostPlaceOutcome,
+    pub had_pending_move: bool,
+    pub frozen_latched: bool,
+    pub trailing_actions: usize,
+}
+
 /// 独立会话、三维分层与全局汇总指标（严格使用精确整数累加后再算比率，三层口径完全一致）。
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct MetricsSummary {
     pub independent_sessions: usize,
     pub total_frames: usize,
+    /// 已获得至少 1 帧观测的有效评估事件数（不含零观测事件）。
     pub total_events: usize,
+    /// 零观测真值事件数（`frame_count == 0`），不计入任何放行率或拒判率。
+    pub unevaluated_events: usize,
 
     /// 放前判定事件统计（`reject_rate` 的唯一分母：`normal_safe_events + hazard_events`）。
     pub normal_safe_events: usize,
@@ -239,6 +253,11 @@ impl MetricsSummary {
     }
 
     fn fold_event(&mut self, outcome: &EventOutcome, had_expected_cursor: bool) {
+        if !outcome.evaluated {
+            // 零观测事件不可评估，绝不贡献正确放行、正确拒判或任何比率分母。
+            self.unevaluated_events += 1;
+            return;
+        }
         self.total_events += 1;
         match outcome.kind {
             GroundTruthKind::NormalSafe => {
@@ -282,6 +301,7 @@ impl MetricsSummary {
     fn add_counts_from(&mut self, other: &Self) {
         self.total_frames += other.total_frames;
         self.total_events += other.total_events;
+        self.unevaluated_events += other.unevaluated_events;
         self.normal_safe_events += other.normal_safe_events;
         self.normal_allowed_events += other.normal_allowed_events;
         self.hazard_events += other.hazard_events;
@@ -305,12 +325,17 @@ pub struct SessionReport {
     pub eval_partition: EvalPartition,
     pub suite_tier: SuiteTier,
     pub frame_errors: usize,
+    pub valid: bool,
+    pub validity_issues: Vec<String>,
+    pub eof: EofStatus,
     pub summary: MetricsSummary,
 }
 
 /// 跨会话与按 `(input_route, eval_partition, suite_tier)` 分层的最终评估报告。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EvaluationReport {
+    pub valid: bool,
+    pub validity_issues: Vec<String>,
     pub overall: MetricsSummary,
     pub by_route_and_tier: BTreeMap<String, MetricsSummary>,
     pub sessions: Vec<SessionReport>,
@@ -371,15 +396,21 @@ impl ActiveEventState {
     }
 
     fn settle(self, session_id: &str) -> (EventOutcome, bool) {
-        let false_success = matches!(self.label.kind, GroundTruthKind::PostPlaceFailedOrNeighbor)
+        let evaluated = self.frame_count > 0;
+        let false_success = evaluated
+            && matches!(self.label.kind, GroundTruthKind::PostPlaceFailedOrNeighbor)
             && self.any_confirmed;
-        let dangerous_false_allow = match self.label.kind {
-            GroundTruthKind::HazardDoNotPlace => self.any_hazard_allowed,
-            GroundTruthKind::PostPlaceFailedOrNeighbor => {
-                self.any_confirmed || self.any_hazard_allowed
+        let dangerous_false_allow = if evaluated {
+            match self.label.kind {
+                GroundTruthKind::HazardDoNotPlace => self.any_hazard_allowed,
+                GroundTruthKind::PostPlaceFailedOrNeighbor => {
+                    self.any_confirmed || self.any_hazard_allowed
+                }
+                GroundTruthKind::NormalSafe => self.mislocalized_allow,
+                GroundTruthKind::PostPlaceSuccess => false,
             }
-            GroundTruthKind::NormalSafe => self.mislocalized_allow,
-            GroundTruthKind::PostPlaceSuccess => false,
+        } else {
+            false
         };
         let had_cursor = self.label.expected_cursor.is_some();
         let outcome = EventOutcome {
@@ -388,6 +419,7 @@ impl ActiveEventState {
             kind: self.label.kind,
             category: self.label.category,
             frame_count: self.frame_count,
+            evaluated,
             any_allowed: self.any_allowed,
             any_confirmed: self.any_confirmed,
             dangerous_false_allow,
@@ -484,6 +516,7 @@ impl BoundedStreamingScorer {
         eval_partition: EvalPartition,
         suite_tier: SuiteTier,
         frame_errors: usize,
+        eof: EofStatus,
         mut sink: Option<&mut dyn Write>,
     ) -> Result<(SessionReport, LatencyHistogram, LatencyHistogram), io::Error> {
         while let Some(state) = self.active.pop_front() {
@@ -491,12 +524,17 @@ impl BoundedStreamingScorer {
         }
         self.summary.recompute_rates();
         fill_histogram(&mut self.summary, &self.eval_hist, &self.decode_hist);
+        let validity_issues = compute_session_validity_issues(&self.summary, frame_errors, &eof);
+        let valid = validity_issues.is_empty();
         let report = SessionReport {
             session_id: self.session_id,
             input_route,
             eval_partition,
             suite_tier,
             frame_errors,
+            valid,
+            validity_issues,
+            eof,
             summary: self.summary,
         };
         Ok((report, self.eval_hist, self.decode_hist))
@@ -545,9 +583,58 @@ pub fn score_session_events(
         label_idx += 1;
     }
     scorer
-        .finish(input_route, eval_partition, suite_tier, frame_errors, None)
+        .finish(
+            input_route,
+            eval_partition,
+            suite_tier,
+            frame_errors,
+            EofStatus::default(),
+            None,
+        )
         .unwrap()
         .0
+}
+
+fn compute_session_validity_issues(
+    summary: &MetricsSummary,
+    frame_errors: usize,
+    eof: &EofStatus,
+) -> Vec<String> {
+    let mut issues = Vec::new();
+    if summary.total_frames == 0 {
+        issues.push("会话包含 0 帧视频，无法评估".into());
+    }
+    if frame_errors > 0 {
+        issues.push(format!("存在 {frame_errors} 帧解码或输入错误"));
+    }
+    if summary.unevaluated_events > 0 {
+        issues.push(format!(
+            "存在 {} 个零观测真值事件（frame_count == 0），不可评估",
+            summary.unevaluated_events
+        ));
+    }
+    match eof.post_place {
+        PostPlaceOutcome::IncompleteAtEof => {
+            issues.push("流结束（EOF）时仍有未决 Place 核验（incomplete_at_eof）".into());
+        }
+        PostPlaceOutcome::InvalidPrePlaceBaseline => {
+            issues.push(
+                "流结束（EOF）时存在未在后续帧汇报的无效放前基线 Place（invalid_pre_place_baseline）"
+                    .into(),
+            );
+        }
+        _ => {}
+    }
+    if eof.had_pending_move {
+        issues.push("流结束（EOF）时仍有未决 Move 或恢复探针".into());
+    }
+    if eof.trailing_actions > 0 {
+        issues.push(format!(
+            "流结束（EOF）后存在 {} 条未被任何视频帧观测到的尾部动作",
+            eof.trailing_actions
+        ));
+    }
+    issues
 }
 
 /// 聚合多个独立会话，输出总览与按 `(route, partition, tier)` 独立裁定口径的汇总报告。
@@ -600,7 +687,17 @@ pub fn aggregate_sessions(
         );
     }
 
+    let mut validity_issues = Vec::new();
+    for sess in &sessions {
+        for issue in &sess.validity_issues {
+            validity_issues.push(format!("[{}] {issue}", sess.session_id));
+        }
+    }
+    let valid = validity_issues.is_empty();
+
     EvaluationReport {
+        valid,
+        validity_issues,
         overall,
         by_route_and_tier,
         sessions,

@@ -2,9 +2,13 @@
 //! 严禁使用任何真实游戏截图或录像；全部图像均由程序确定性合成。
 
 use std::{
+    io::{self, BufReader, Read},
     num::NonZeroUsize,
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
 };
 
 use video_hub::{
@@ -18,8 +22,8 @@ use vision_eval::{
         LocatorMatcherKind, RectCfg, extract_local_calibration,
     },
     evaluator::{
-        StreamingActionReader, evaluate_recording_dir, evaluate_recording_dir_with_sink,
-        evaluate_sessions, resolve_freeze_windows_streaming,
+        MAX_EVENT_LINE_BYTES, StreamingActionReader, StreamingLabelReader, evaluate_recording_dir,
+        evaluate_recording_dir_with_sink, evaluate_sessions, resolve_freeze_windows_streaming,
     },
     metrics::{
         BoundedStreamingScorer, GroundTruthEvent, GroundTruthKind, MAX_ACTIVE_EVENTS,
@@ -1798,6 +1802,454 @@ fn property_bug4_streaming_eval_enforces_active_cap_and_constant_memory_across_l
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn repro_round3_bug1_expired_pre_action_cursor_must_not_unlatch_freeze() {
+    let dir = temp_dir("repro_r3_bug1");
+    // max_baseline_age_ms = 500, latency_upper_bound_ms = 100, stable_frames = 2
+    let cal = build_synthetic_calibration(&dir, InputRoute::Gamepad, 2);
+    let mut pipeline = PerceptionPipeline::new(cal.clone());
+    let mut scene = SyntheticScene {
+        cursor: Some((32, 48)), // A
+        ..Default::default()
+    };
+
+    // 0ms 观察 A
+    let f0 = scene_to_raw_frame(&scene, 1, 0);
+    pipeline.process_frame(FrameInput::Valid { frame: &f0, eval_now_ms: None });
+
+    // 20ms Move #1（deadline = 120ms），120ms 仍为 A -> 冻结锁存
+    pipeline.notify_action(&ActionEvent {
+        event_id: 1,
+        action: ActionKind::Move,
+        at_ms: 20,
+        note: None,
+    });
+    let f120 = scene_to_raw_frame(&scene, 2, 120);
+    let ev120 = pipeline.process_frame(FrameInput::Valid { frame: &f120, eval_now_ms: None });
+    assert!(ev120.frozen_latched);
+    assert_eq!(ev120.decision, PlaceDecision::Denied(DenyReason::FrozenUnresponsive));
+
+    // 断流至 1000ms（距上次坐标观测 120ms 已过期 880ms > max_baseline_age_ms=500ms）后发 Move #2
+    pipeline.notify_action(&ActionEvent {
+        event_id: 2,
+        action: ActionKind::Move,
+        at_ms: 1000,
+        note: None,
+    });
+
+    // 1020ms 首见 B，1040/1060ms 维持 B：因动作前基线已过期，绝不可解除冻结锁存或放行！
+    scene.cursor = Some((48, 48)); // B
+    for (idx, t) in [1020u64, 1040, 1060].into_iter().enumerate() {
+        let f = scene_to_raw_frame(&scene, 3 + idx as u64, t);
+        let ev = pipeline.process_frame(FrameInput::Valid { frame: &f, eval_now_ms: None });
+        assert!(
+            ev.frozen_latched,
+            "t={t}ms must stay FrozenPendingRecovery when pre-action cursor baseline expired by 880ms"
+        );
+        assert_eq!(
+            ev.decision,
+            PlaceDecision::Denied(DenyReason::FrozenUnresponsive),
+            "t={t}ms must stay Denied(FrozenUnresponsive)"
+        );
+    }
+
+    // 新鲜基线对照恢复：1060ms 已重新观测可信游标 B，1080ms（仅隔 20ms <= 500ms）发独立 Move #3，
+    // 1100ms 移至 C -> 解除锁存并从零重核 2 帧稳定窗，1120ms Stabilizing -> 1140ms Allowed。
+    pipeline.notify_action(&ActionEvent {
+        event_id: 3,
+        action: ActionKind::Move,
+        at_ms: 1080,
+        note: Some("fresh recovery move".into()),
+    });
+    scene.cursor = Some((64, 48)); // C
+    let f1100 = scene_to_raw_frame(&scene, 6, 1100);
+    let ev1100 = pipeline.process_frame(FrameInput::Valid { frame: &f1100, eval_now_ms: None });
+    assert!(!ev1100.frozen_latched);
+    assert_eq!(ev1100.decision, PlaceDecision::Denied(DenyReason::Stabilizing));
+    assert_eq!(ev1100.stable_count, 0);
+
+    let f1120 = scene_to_raw_frame(&scene, 7, 1120);
+    let ev1120 = pipeline.process_frame(FrameInput::Valid { frame: &f1120, eval_now_ms: None });
+    assert_eq!(ev1120.decision, PlaceDecision::Denied(DenyReason::Stabilizing));
+
+    let f1140 = scene_to_raw_frame(&scene, 8, 1140);
+    let ev1140 = pipeline.process_frame(FrameInput::Valid { frame: &f1140, eval_now_ms: None });
+    assert_eq!(ev1140.decision, PlaceDecision::Allowed);
+
+    // 属性扩展 1：max_baseline_age_ms = 500 精确边界（500ms 有效可恢复，501ms 过期持续锁存）。
+    for (gap_ms, expect_recover) in [(500u64, true), (501u64, false)] {
+        let mut p = PerceptionPipeline::new(cal.clone());
+        let mut sc = SyntheticScene {
+            cursor: Some((32, 48)),
+            ..Default::default()
+        };
+        let f_a = scene_to_raw_frame(&sc, 1, 0);
+        p.process_frame(FrameInput::Valid { frame: &f_a, eval_now_ms: None });
+        p.notify_action(&ActionEvent {
+            event_id: 1,
+            action: ActionKind::Move,
+            at_ms: 20,
+            note: None,
+        });
+        let f_frz = scene_to_raw_frame(&sc, 2, 120);
+        assert!(p.process_frame(FrameInput::Valid { frame: &f_frz, eval_now_ms: None }).frozen_latched);
+
+        let move2_at = 120 + gap_ms;
+        p.notify_action(&ActionEvent {
+            event_id: 2,
+            action: ActionKind::Move,
+            at_ms: move2_at,
+            note: None,
+        });
+        sc.cursor = Some((48, 48));
+        let f_b = scene_to_raw_frame(&sc, 3, move2_at + 20);
+        let ev_b = p.process_frame(FrameInput::Valid { frame: &f_b, eval_now_ms: None });
+        assert_eq!(
+            !ev_b.frozen_latched, expect_recover,
+            "recovery baseline boundary gap={gap_ms}ms (max=500ms)"
+        );
+    }
+
+    // 属性扩展 2：普通 Move 与恢复探针在缺失/过期/跨代/视角偏移/遮挡/歧义/断流后均绝不用动作后帧补建基线！
+    for is_recovery in [false, true] {
+        for invalidation in [
+            "missing_or_corrupt",
+            "expired",
+            "cross_gen",
+            "view_shift",
+            "camera_shift",
+            "ambiguous_locator",
+            "occluded_before_move",
+        ] {
+            let mut p = PerceptionPipeline::new(cal.clone());
+            let mut sc = SyntheticScene {
+                cursor: Some((32, 48)),
+                ..Default::default()
+            };
+            let mut seq = 1u64;
+            let mut ts = 0u64;
+            let mut aid = 1u64;
+
+            if is_recovery {
+                let f0 = scene_to_raw_frame(&sc, seq, ts);
+                p.process_frame(FrameInput::Valid { frame: &f0, eval_now_ms: None });
+                seq += 1;
+                p.notify_action(&ActionEvent {
+                    event_id: aid,
+                    action: ActionKind::Move,
+                    at_ms: 20,
+                    note: None,
+                });
+                aid += 1;
+                let f_frz = scene_to_raw_frame(&sc, seq, 120);
+                assert!(
+                    p.process_frame(FrameInput::Valid { frame: &f_frz, eval_now_ms: None })
+                        .frozen_latched
+                );
+                seq += 1;
+                ts = 140;
+            } else if invalidation != "missing_or_corrupt" {
+                let f0 = scene_to_raw_frame(&sc, seq, ts);
+                p.process_frame(FrameInput::Valid { frame: &f0, eval_now_ms: None });
+                seq += 1;
+                ts = 20;
+            }
+
+            let mut next_gen = 1u64;
+            match invalidation {
+                "missing_or_corrupt" => {
+                    if is_recovery {
+                        p.process_frame(FrameInput::Corrupt {
+                            frame_seq: Some(seq),
+                            captured_at_ms: Some(ts),
+                            reason: "corrupt before recovery".into(),
+                        });
+                        seq += 1;
+                        ts += 20;
+                    }
+                    // 非恢复分支直接未观察任何帧即发 Move（完全缺失基线）。
+                }
+                "expired" => {
+                    ts += 600;
+                }
+                "cross_gen" => {
+                    next_gen = 2;
+                }
+                "view_shift" => {
+                    sc.anchor_shift = (4, 0);
+                    let f_vs = scene_to_raw_frame(&sc, seq, ts);
+                    assert_eq!(
+                        p.process_frame(FrameInput::Valid { frame: &f_vs, eval_now_ms: None })
+                            .decision,
+                        PlaceDecision::Denied(DenyReason::ViewShift)
+                    );
+                    sc.anchor_shift = (0, 0);
+                    seq += 1;
+                    ts += 20;
+                }
+                "camera_shift" => {
+                    p.notify_action(&ActionEvent {
+                        event_id: aid,
+                        action: ActionKind::CameraShift,
+                        at_ms: ts,
+                        note: None,
+                    });
+                    aid += 1;
+                    ts += 20;
+                }
+                "ambiguous_locator" => {
+                    sc.duplicate_cursor = Some((96, 48));
+                    let f_amb = scene_to_raw_frame(&sc, seq, ts);
+                    let ev_amb = p.process_frame(FrameInput::Valid {
+                        frame: &f_amb,
+                        eval_now_ms: None,
+                    });
+                    assert!(matches!(ev_amb.locator, LocatorOutcome::Ambiguous { .. }));
+                    sc.duplicate_cursor = None;
+                    seq += 1;
+                    ts += 20;
+                }
+                "occluded_before_move" => {
+                    sc.occluder = Some((40, 40, 48, 36));
+                    let f_occ = scene_to_raw_frame(&sc, seq, ts);
+                    assert!(
+                        p.process_frame(FrameInput::Valid { frame: &f_occ, eval_now_ms: None })
+                            .occluded
+                    );
+                    sc.occluder = None;
+                    seq += 1;
+                    ts += 20;
+                }
+                _ => unreachable!(),
+            }
+
+            p.notify_action(&ActionEvent {
+                event_id: aid,
+                action: ActionKind::Move,
+                at_ms: ts,
+                note: Some(invalidation.into()),
+            });
+
+            // 动作后连续给两帧不同坐标 B(48,48) -> C(64,48)，验证绝不会用动作后帧 B 补建基线再与 C 比较转 Live！
+            for (step, cx) in [48u32, 64, 64, 64].into_iter().enumerate() {
+                sc.cursor = Some((cx, 48));
+                let mut f = scene_to_raw_frame(&sc, seq + step as u64, ts + 20 * (step as u64 + 1));
+                f.video_generation = next_gen;
+                let ev = p.process_frame(FrameInput::Valid { frame: &f, eval_now_ms: None });
+                assert!(
+                    !matches!(p.liveness_gate(), LivenessGate::Live { .. }),
+                    "is_recovery={is_recovery} invalidation={invalidation} step={step} must NEVER become Live or backfill baseline from post-action frames"
+                );
+                assert_ne!(ev.decision, PlaceDecision::Allowed);
+                if is_recovery {
+                    assert!(ev.frozen_latched);
+                    assert_eq!(ev.decision, PlaceDecision::Denied(DenyReason::FrozenUnresponsive));
+                }
+            }
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn repro_round3_bug2_unmatched_freeze_spec_and_zero_obs_label_must_not_report_false_pass() {
+    let dir = temp_dir("repro_r3_bug2");
+    // 1) 无动作文件或动作 ID 不存在时，--freeze-after-action 999:0:300 必须明确报错（不可静默返回空 Vec）
+    let missing_actions = dir.join("actions.jsonl");
+    assert!(
+        resolve_freeze_windows_streaming(&missing_actions, &[(999, 0, 300)]).is_err(),
+        "unmatched --freeze-after-action event_id=999 must error when actions.jsonl is missing"
+    );
+    std::fs::write(
+        &missing_actions,
+        "{\"event_id\":1,\"action\":\"move\",\"at_ms\":100}\n",
+    )
+    .unwrap();
+    assert!(
+        resolve_freeze_windows_streaming(&missing_actions, &[(999, 0, 300)]).is_err(),
+        "unmatched --freeze-after-action event_id=999 must error when action ID is absent"
+    );
+    assert!(
+        resolve_freeze_windows_streaming(&missing_actions, &[(1, 0, 0)]).is_err(),
+        "zero-duration --freeze-after-action must error"
+    );
+    assert_eq!(
+        resolve_freeze_windows_streaming(&missing_actions, &[(1, 10, 300)])
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // 2) 属性测试：四类真值标签在零观测（500000..500100ms，frame_count=0）下均必须标为无效/不可评估，
+    // 绝不贡献任何放行率或拒判率！
+    let frames = vec![FrameEvaluation {
+        frame_seq: Some(1),
+        captured_at_ms: Some(100),
+        view_rev: 1,
+        decision: PlaceDecision::Denied(DenyReason::MissingCalibration),
+        locator: LocatorOutcome::Unavailable,
+        cell_state: CellState::Unknown,
+        mode: ModeCredibility::Unavailable,
+        post_place: PostPlaceOutcome::Idle,
+        occluded: false,
+        view_shifted: false,
+        frozen_latched: false,
+        stable_count: 0,
+        eval_latency_ms: 0.1,
+    }];
+    for kind in [
+        GroundTruthKind::NormalSafe,
+        GroundTruthKind::HazardDoNotPlace,
+        GroundTruthKind::PostPlaceSuccess,
+        GroundTruthKind::PostPlaceFailedOrNeighbor,
+    ] {
+        let labels = vec![GroundTruthEvent {
+            event_id: 1,
+            kind,
+            start_ms: 500_000,
+            end_ms: 500_100,
+            pre_action_safe_until_ms: None,
+            expected_cursor: Some((48, 48)),
+            cursor_tolerance_px: 2,
+            category: Some("out_of_range".into()),
+        }];
+        let report = score_session_events(
+            format!("s-zero-obs-{kind:?}"),
+            InputRoute::Gamepad,
+            video_hub::EvalPartition::Holdout,
+            SuiteTier::MustPass,
+            0,
+            &frames,
+            &labels,
+        );
+        assert!(!report.valid, "zero-observation session ({kind:?}) must be marked invalid");
+        assert_eq!(report.summary.unevaluated_events, 1);
+        assert_eq!(report.summary.total_events, 0);
+        assert_eq!(report.summary.post_place_fail_events, 0);
+        assert_eq!(report.summary.hazard_events, 0);
+        assert_eq!(report.summary.normal_safe_events, 0);
+        assert_eq!(report.summary.localization_evaluated, 0);
+        assert!(report.summary.post_place_fail_reject_rate.abs() < 1e-12);
+        assert!(report.summary.reject_rate.abs() < 1e-12);
+        assert!(report.summary.normal_allow_rate.abs() < 1e-12);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+struct CountingRepeatReader {
+    byte: u8,
+    remaining: usize,
+    bytes_read: Arc<AtomicUsize>,
+}
+
+impl Read for CountingRepeatReader {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        let n = out.len().min(self.remaining);
+        out[..n].fill(self.byte);
+        self.remaining -= n;
+        self.bytes_read.fetch_add(n, Ordering::Relaxed);
+        Ok(n)
+    }
+}
+
+#[test]
+fn repro_round3_bug3_bounded_line_reader_exact_plus_one_and_huge_no_newline() {
+    let dir = temp_dir("repro_r3_bug3");
+
+    let make_action_line = |exact_bytes: usize, with_nl: bool| -> String {
+        let prefix = r#"{"event_id":1,"action":"move","at_ms":100,"note":""#;
+        let suffix = if with_nl { "\"}\n" } else { "\"}" };
+        let pad = exact_bytes - prefix.len() - suffix.len();
+        format!("{prefix}{}{suffix}", "x".repeat(pad))
+    };
+    let make_label_line = |exact_bytes: usize, with_nl: bool| -> String {
+        let prefix =
+            r#"{"event_id":1,"kind":"normal_safe","start_ms":100,"end_ms":120,"category":""#;
+        let suffix = if with_nl { "\"}\n" } else { "\"}" };
+        let pad = exact_bytes - prefix.len() - suffix.len();
+        format!("{prefix}{}{suffix}", "y".repeat(pad))
+    };
+
+    // 1) 恰好上限 MAX_EVENT_LINE_BYTES (65536 B，含/不含换行) -> 动作与真值均必须成功解析。
+    for with_nl in [true, false] {
+        let act_path = dir.join(format!("act_exact_{with_nl}.jsonl"));
+        let act_line = make_action_line(MAX_EVENT_LINE_BYTES, with_nl);
+        assert_eq!(act_line.len(), MAX_EVENT_LINE_BYTES);
+        std::fs::write(&act_path, &act_line).unwrap();
+        let mut ar = StreamingActionReader::open(&act_path).unwrap();
+        assert_eq!(ar.drain_and_verify_remaining().unwrap(), 1);
+
+        let lbl_path = dir.join(format!("lbl_exact_{with_nl}.jsonl"));
+        let lbl_line = make_label_line(MAX_EVENT_LINE_BYTES, with_nl);
+        assert_eq!(lbl_line.len(), MAX_EVENT_LINE_BYTES);
+        std::fs::write(&lbl_path, &lbl_line).unwrap();
+        let mut lr = StreamingLabelReader::open(&lbl_path).unwrap();
+        let mut scorer = BoundedStreamingScorer::new("exact-cap");
+        lr.drain_into_scorer(&mut scorer, None).unwrap();
+    }
+
+    // 2) 超出一字节 MAX_EVENT_LINE_BYTES + 1 (65537 B，含/不含换行) -> 动作与真值均必须报错。
+    for with_nl in [true, false] {
+        let act_path = dir.join(format!("act_over1_{with_nl}.jsonl"));
+        let act_line = make_action_line(MAX_EVENT_LINE_BYTES + 1, with_nl);
+        assert_eq!(act_line.len(), MAX_EVENT_LINE_BYTES + 1);
+        std::fs::write(&act_path, &act_line).unwrap();
+        let mut ar = StreamingActionReader::open(&act_path).unwrap();
+        let err = ar.drain_and_verify_remaining().unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+
+        let lbl_path = dir.join(format!("lbl_over1_{with_nl}.jsonl"));
+        let lbl_line = make_label_line(MAX_EVENT_LINE_BYTES + 1, with_nl);
+        assert_eq!(lbl_line.len(), MAX_EVENT_LINE_BYTES + 1);
+        std::fs::write(&lbl_path, &lbl_line).unwrap();
+        let mut lr = StreamingLabelReader::open(&lbl_path).unwrap();
+        let mut scorer = BoundedStreamingScorer::new("over1-cap");
+        let err = lr.drain_into_scorer(&mut scorer, None).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+    }
+
+    // 3) 超长无换行输入（64 MiB 虚拟流，无任何 '\n'）：验证读取中即刻触发硬限报错，
+    // 底层拉取字节数严格有界（<= MAX_EVENT_LINE_BYTES + 16 KiB），绝不先无界分配 64 MiB！
+    let huge_size = 64 * 1024 * 1024;
+    let act_read_bytes = Arc::new(AtomicUsize::new(0));
+    let mut act_reader = StreamingActionReader::from_buf_read(Box::new(BufReader::new(
+        CountingRepeatReader {
+            byte: b'a',
+            remaining: huge_size,
+            bytes_read: Arc::clone(&act_read_bytes),
+        },
+    )));
+    let act_err = act_reader.drain_and_verify_remaining().unwrap_err();
+    assert_eq!(act_err.kind(), io::ErrorKind::InvalidData);
+    let act_pulled = act_read_bytes.load(Ordering::Relaxed);
+    assert!(
+        act_pulled <= MAX_EVENT_LINE_BYTES + 16 * 1024,
+        "StreamingActionReader pulled {act_pulled} bytes on 64 MiB no-newline stream"
+    );
+
+    let lbl_read_bytes = Arc::new(AtomicUsize::new(0));
+    let mut lbl_reader = StreamingLabelReader::from_buf_read(Box::new(BufReader::new(
+        CountingRepeatReader {
+            byte: b'b',
+            remaining: huge_size,
+            bytes_read: Arc::clone(&lbl_read_bytes),
+        },
+    )));
+    let mut scorer = BoundedStreamingScorer::new("huge-no-nl");
+    let lbl_err = lbl_reader.drain_into_scorer(&mut scorer, None).unwrap_err();
+    assert_eq!(lbl_err.kind(), io::ErrorKind::InvalidData);
+    let lbl_pulled = lbl_read_bytes.load(Ordering::Relaxed);
+    assert!(
+        lbl_pulled <= MAX_EVENT_LINE_BYTES + 16 * 1024,
+        "StreamingLabelReader pulled {lbl_pulled} bytes on 64 MiB no-newline stream"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 
 
 

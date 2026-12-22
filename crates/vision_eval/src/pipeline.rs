@@ -60,9 +60,10 @@ pub enum ModeCredibility {
 }
 
 /// 判定 4：放后单格变化核对结果。
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PostPlaceOutcome {
+    #[default]
     Idle,
     Pending,
     Confirmed,
@@ -108,13 +109,16 @@ pub enum PlaceDecision {
 }
 
 /// 在 `FrozenPendingRecovery` 锁存态下接收到的后续独立动作恢复探针。
+/// 仅允许使用动作前已验证的新鲜、同代、同视角、可信定位基线，严禁用动作后帧补建。
 #[derive(Clone, Debug, PartialEq)]
 pub struct RecoveryProbe {
     pub action_id: u64,
     pub action_at_ms: u64,
     pub deadline_ms: u64,
-    pub video_generation: Option<u64>,
-    pub baseline_cursor: Option<(f64, f64)>,
+    pub video_generation: u64,
+    pub view_rev: u64,
+    pub baseline_captured_at_ms: u64,
+    pub baseline_cursor: (f64, f64),
 }
 
 /// 显式动作因果活性门控状态机（含 v4 `FrozenPendingRecovery` 锁存态）。
@@ -124,6 +128,8 @@ pub struct RecoveryProbe {
 ///   立即清空旧基线、放前快照与稳定窗口计数并在恢复前持续 `Denied`；
 /// - 绝不因 `frame_seq` 推进、等待超时或后续重复静止帧自动解除锁存；
 /// - 超过截止期的迟到响应绝不解除锁存或确认成功；
+/// - 普通 `Move` 与恢复探针均要求动作前存在新鲜、同代、同视角、定位可信的基线坐标，
+///   缺失或过期时绝不用动作后帧补建；
 /// - 仅允许后续独立动作（`action_id > frozen_action_id`）在截止期内带来实际位移
 ///   `> 0 && >= min_move_displacement_px` 的可信响应后解除锁存，且解除后稳定窗口必须从 0 重核。
 #[derive(Clone, Debug, PartialEq)]
@@ -134,7 +140,8 @@ pub enum LivenessGate {
         action_kind: ActionKind,
         action_at_ms: u64,
         deadline_ms: u64,
-        video_generation: Option<u64>,
+        video_generation: u64,
+        view_rev: u64,
         baseline_cursor: Option<(f64, f64)>,
     },
     Live {
@@ -193,6 +200,14 @@ pub struct FrameEvaluation {
     pub eval_latency_ms: f64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ObservedCursor {
+    pos: (f64, f64),
+    video_generation: u64,
+    view_rev: u64,
+    captured_at_ms: u64,
+}
+
 #[derive(Clone, Debug)]
 struct PrePlaceSnapshot {
     video_generation: u64,
@@ -220,7 +235,7 @@ pub struct PerceptionPipeline {
     view_rev: u64,
     last_gen_seq: Option<(u64, u64)>,
     stable_count: usize,
-    last_observed_cursor: Option<(f64, f64)>,
+    last_observed_cursor: Option<ObservedCursor>,
     last_settled_cursor: Option<(f64, f64)>,
     last_clean_watch_gray: Option<GrayImage>,
     pre_place_snapshot: Option<PrePlaceSnapshot>,
@@ -288,6 +303,7 @@ impl PerceptionPipeline {
     pub fn finish_stream(&mut self) -> EofSettlement {
         self.pre_place_snapshot = None;
         self.stable_count = 0;
+        self.last_observed_cursor = None;
         self.last_settled_cursor = None;
 
         let post_place = if self.pending_place.take().is_some() {
@@ -330,11 +346,31 @@ impl PerceptionPipeline {
         self.pending_immediate_post_place = None;
     }
 
-    /// 故障/断流/坏帧/序号回退时显式中止未决动作（不留悬空等待态）。
+    /// 校验动作前最近一次可信游标观测是否满足同代、同视角、非未来且未超过 `max_baseline_age_ms`。
+    fn fresh_cursor_baseline(
+        &self,
+        action_at_ms: u64,
+        max_baseline_age_ms: u64,
+    ) -> Option<ObservedCursor> {
+        let current_gen = self.last_gen_seq.map(|(g, _)| g)?;
+        let obs = self.last_observed_cursor?;
+        if obs.video_generation == current_gen
+            && obs.view_rev == self.view_rev
+            && obs.captured_at_ms <= action_at_ms
+            && action_at_ms.saturating_sub(obs.captured_at_ms) <= max_baseline_age_ms
+        {
+            Some(obs)
+        } else {
+            None
+        }
+    }
+
+    /// 故障/断流/坏帧/序号回退时显式中止未决动作（不留悬空等待态），并作废游标基线。
     fn abort_pending_on_fault(&mut self) -> PostPlaceOutcome {
         let had_place = self.pending_place.take().is_some();
         self.pre_place_snapshot = None;
         self.stable_count = 0;
+        self.last_observed_cursor = None;
         self.last_settled_cursor = None;
         self.pending_immediate_post_place = None;
         match &mut self.liveness {
@@ -416,32 +452,41 @@ impl PerceptionPipeline {
                 self.pre_place_snapshot = None;
                 self.pending_place = None;
                 self.pending_immediate_post_place = None;
+                let valid_baseline =
+                    self.fresh_cursor_baseline(event.at_ms, cal.config.max_baseline_age_ms);
                 if let LivenessGate::FrozenPendingRecovery {
                     frozen_action_id,
                     recovery_probe,
                     ..
                 } = &mut self.liveness
                 {
-                    // 仅允许后续独立动作（action_id > frozen_action_id）发起恢复探测；
-                    // 在截止期内观测到可信位移前仍维持 FrozenPendingRecovery 锁存态。
+                    // 仅允许后续独立动作（action_id > frozen_action_id）且具备新鲜、同代、同视角、
+                    // 可信动作前游标基线时发起恢复探测；缺失或过期绝不用动作后帧补建。
                     if event.event_id > *frozen_action_id {
-                        *recovery_probe = Some(RecoveryProbe {
+                        *recovery_probe = valid_baseline.map(|obs| RecoveryProbe {
                             action_id: event.event_id,
                             action_at_ms: event.at_ms,
                             deadline_ms,
-                            video_generation: current_gen,
-                            baseline_cursor: self.last_observed_cursor,
+                            video_generation: obs.video_generation,
+                            view_rev: obs.view_rev,
+                            baseline_captured_at_ms: obs.captured_at_ms,
+                            baseline_cursor: obs.pos,
                         });
                     }
-                } else {
+                } else if let Some(obs) = valid_baseline {
                     self.liveness = LivenessGate::AwaitingResponse {
                         action_id: event.event_id,
                         action_kind: ActionKind::Move,
                         action_at_ms: event.at_ms,
                         deadline_ms,
-                        video_generation: current_gen,
-                        baseline_cursor: self.last_observed_cursor,
+                        video_generation: obs.video_generation,
+                        view_rev: obs.view_rev,
+                        baseline_cursor: Some(obs.pos),
                     };
+                } else {
+                    // 缺少合法动作前游标基线（缺失/过期/跨代/视角变更/定位不可信）：
+                    // 绝不从动作后帧补建，强制退回 Unverified 拒放直至重新观测并完成有效 Move。
+                    self.liveness = LivenessGate::Unverified;
                 }
             }
             ActionKind::Place => {
@@ -480,8 +525,9 @@ impl PerceptionPipeline {
                         action_kind: ActionKind::Place,
                         action_at_ms: event.at_ms,
                         deadline_ms,
-                        video_generation: Some(snapshot.video_generation),
-                        baseline_cursor: self.last_observed_cursor,
+                        video_generation: snapshot.video_generation,
+                        view_rev: snapshot.view_rev,
+                        baseline_cursor: None,
                     };
                     self.pending_place = Some(PendingPlaceVerify {
                         action_id: event.event_id,
@@ -808,22 +854,23 @@ impl PerceptionPipeline {
         }
 
         // 7b. 更新 LivenessGate（Move 响应 / FrozenPendingRecovery 锁存与恢复 / TTL 过期）。
-        // 严格先核查截止期与代数，禁止任何迟到响应解除锁存或转 Live。
+        // 严格先核查同代、同视角与截止期，禁止任何迟到响应或动作后补建基线解除锁存或转 Live。
         let clean_for_liveness = !occluded && located_pos.is_some();
         match self.liveness.clone() {
             LivenessGate::FrozenPendingRecovery {
-                frozen_action_id,
-                detected_at_ms,
                 recovery_probe,
+                ..
             } => {
                 // 保持旧证据与稳定窗清零，绝不因时间推移或 frame_seq 推进自动解除。
                 self.stable_count = 0;
                 self.pre_place_snapshot = None;
                 self.pending_place = None;
-                if let Some(mut probe) = recovery_probe
+                if let Some(probe) = recovery_probe
                     && frame_ts >= probe.action_at_ms
                 {
-                    if probe.video_generation.is_some_and(|g| g != frame.video_generation) {
+                    if probe.video_generation != frame.video_generation
+                        || probe.view_rev != self.view_rev
+                    {
                         self.liveness = LivenessGate::FrozenPendingRecovery {
                             frozen_action_id: probe.action_id,
                             detected_at_ms: frame_ts,
@@ -836,27 +883,12 @@ impl PerceptionPipeline {
                             detected_at_ms: frame_ts,
                             recovery_probe: None,
                         };
-                    } else if probe.baseline_cursor.is_none() && clean_for_liveness {
-                        if frame_ts == probe.deadline_ms {
-                            self.liveness = LivenessGate::FrozenPendingRecovery {
-                                frozen_action_id: probe.action_id,
-                                detected_at_ms: frame_ts,
-                                recovery_probe: None,
-                            };
-                        } else {
-                            probe.baseline_cursor = located_pos;
-                            probe.video_generation = Some(frame.video_generation);
-                            self.liveness = LivenessGate::FrozenPendingRecovery {
-                                frozen_action_id,
-                                detected_at_ms,
-                                recovery_probe: Some(probe),
-                            };
-                        }
-                    } else if let (Some(base), Some(cur)) = (probe.baseline_cursor, located_pos)
+                    } else if let Some(cur) = located_pos
                         && clean_for_liveness
                     {
-                        let disp = euclidean_dist(base, cur);
-                        // 硬约束：仅在截止期内（<= deadline_ms）且实际位移 > 0 && >= min_move_displacement_px 才解除锁存。
+                        let disp = euclidean_dist(probe.baseline_cursor, cur);
+                        // 硬约束：仅在截止期内（<= deadline_ms）且相对新鲜动作前基线的实际位移
+                        // > 0 && >= min_move_displacement_px 才解除锁存。
                         if disp > 0.0 && disp >= cal.config.min_move_displacement_px {
                             self.liveness = LivenessGate::Live {
                                 proven_at_ms: frame_ts,
@@ -889,10 +921,11 @@ impl PerceptionPipeline {
                 action_at_ms,
                 deadline_ms,
                 video_generation,
+                view_rev,
                 baseline_cursor,
             } => {
                 if frame_ts >= action_at_ms {
-                    if video_generation.is_some_and(|g| g != frame.video_generation) {
+                    if video_generation != frame.video_generation || view_rev != self.view_rev {
                         self.liveness = LivenessGate::Unverified;
                         self.stable_count = 0;
                     } else {
@@ -901,7 +934,8 @@ impl PerceptionPipeline {
                                 if frame_ts > deadline_ms {
                                     // 严格截止期门禁：超过 deadline_ms 的迟到位移绝不转 Live！
                                     self.latch_frozen(action_id, frame_ts);
-                                } else if let (Some(base), Some(cur)) = (baseline_cursor, located_pos)
+                                } else if let (Some(base), Some(cur)) =
+                                    (baseline_cursor, located_pos)
                                     && clean_for_liveness
                                 {
                                     let disp = euclidean_dist(base, cur);
@@ -915,19 +949,6 @@ impl PerceptionPipeline {
                                         just_moved = true;
                                     } else if frame_ts == deadline_ms {
                                         self.latch_frozen(action_id, frame_ts);
-                                    }
-                                } else if baseline_cursor.is_none() && clean_for_liveness {
-                                    if frame_ts == deadline_ms {
-                                        self.latch_frozen(action_id, frame_ts);
-                                    } else {
-                                        self.liveness = LivenessGate::AwaitingResponse {
-                                            action_id,
-                                            action_kind,
-                                            action_at_ms,
-                                            deadline_ms,
-                                            video_generation: Some(frame.video_generation),
-                                            baseline_cursor: located_pos,
-                                        };
                                     }
                                 } else if frame_ts == deadline_ms {
                                     self.latch_frozen(action_id, frame_ts);
@@ -957,12 +978,22 @@ impl PerceptionPipeline {
         }
 
         if clean_for_liveness {
-            self.last_observed_cursor = located_pos;
+            if let Some(pos) = located_pos {
+                self.last_observed_cursor = Some(ObservedCursor {
+                    pos,
+                    video_generation: frame.video_generation,
+                    view_rev: self.view_rev,
+                    captured_at_ms: frame_ts,
+                });
+            }
             if self.last_clean_watch_gray.is_none()
                 && let Some(wg) = watch_gray
             {
                 self.last_clean_watch_gray = Some(wg);
             }
+        } else {
+            // 遮挡、定位丢失或重复网格歧义导致定位不可信：立即作废旧游标基线。
+            self.last_observed_cursor = None;
         }
 
         // 8. 汇总最终 PlaceDecision（所有安全前提同时成立且通过稳定窗口才放行）。

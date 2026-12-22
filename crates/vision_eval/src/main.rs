@@ -583,6 +583,13 @@ fn cmd_eval(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("评估报告已写入: {}", out.display());
     }
     println!("{json}");
+    if !report.valid {
+        return Err(format!(
+            "评估有效性门禁未通过: {}",
+            report.validity_issues.join("; ")
+        )
+        .into());
+    }
     Ok(())
 }
 
@@ -628,9 +635,14 @@ fn parse_freeze_window(s: &str) -> Result<FreezeWindow, Box<dyn std::error::Erro
     if parts.len() != 2 {
         return Err(format!("冻结窗格式错误: {s}（应为 start_ms:end_ms）").into());
     }
+    let start_at_ms: u64 = parts[0].parse()?;
+    let end_at_ms: u64 = parts[1].parse()?;
+    if start_at_ms >= end_at_ms {
+        return Err(format!("冻结窗无效: start_ms({start_at_ms}) 必须小于 end_ms({end_at_ms})").into());
+    }
     Ok(FreezeWindow {
-        start_at_ms: parts[0].parse()?,
-        end_at_ms: parts[1].parse()?,
+        start_at_ms,
+        end_at_ms,
     })
 }
 

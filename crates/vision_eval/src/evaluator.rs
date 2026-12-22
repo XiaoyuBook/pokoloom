@@ -24,13 +24,57 @@ use video_hub::{
 use crate::{
     calibration::LoadedCalibration,
     metrics::{
-        BoundedStreamingScorer, EvaluationReport, GroundTruthEvent, LatencyHistogram,
+        BoundedStreamingScorer, EofStatus, EvaluationReport, GroundTruthEvent, LatencyHistogram,
         SessionReport, aggregate_sessions,
     },
     pipeline::{FrameInput, PerceptionPipeline},
 };
 
-const MAX_EVENT_LINE_BYTES: usize = 64 * 1024;
+/// 动作与真值 JSONL 单行最大字节数硬上限（读取过程中强制执行，绝不先无界分配再检查）。
+pub const MAX_EVENT_LINE_BYTES: usize = 64 * 1024;
+
+/// 在读取过程中硬限单行最大字节数，严禁像 `BufRead::read_line` 那样在遇到换行前无界分配内存。
+/// 返回 `Ok(0)` 表示 EOF；若单行（含可选 `\n`）超过 `max_bytes`（精确到超 1 字节），立即返回
+/// `InvalidData` 且不再继续读取后续流，`buf` 容量严格限制在 `<= max_bytes`。
+fn read_bounded_line<R: BufRead + ?Sized>(
+    reader: &mut R,
+    buf: &mut Vec<u8>,
+    max_bytes: usize,
+) -> Result<usize, io::Error> {
+    buf.clear();
+    let mut total = 0usize;
+    loop {
+        let available = reader.fill_buf()?;
+        if available.is_empty() {
+            return Ok(total);
+        }
+        let newline_pos = available.iter().position(|&b| b == b'\n');
+        let take = match newline_pos {
+            Some(pos) => pos + 1,
+            None => available.len(),
+        };
+        if total.saturating_add(take) > max_bytes {
+            let allow = max_bytes.saturating_sub(total);
+            let consume = allow.saturating_add(1).min(available.len());
+            reader.consume(consume);
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("单行长度超过上限 {max_bytes} 字节"),
+            ));
+        }
+        let needed = total + take;
+        if buf.capacity() < needed {
+            let target = needed.max(buf.capacity().saturating_mul(2)).min(max_bytes);
+            buf.reserve_exact(target - buf.len());
+        }
+        buf.extend_from_slice(&available[..take]);
+        reader.consume(take);
+        total = needed;
+        if newline_pos.is_some() {
+            return Ok(total);
+        }
+    }
+}
 
 /// 单会话离线流式评估结果（仅保留 O(1) 轻量汇总与固定桶直方图，不持有整段帧或事件列表）。
 #[derive(Clone, Debug)]
@@ -40,20 +84,20 @@ pub struct SessionEvalDetail {
     pub decode_hist: LatencyHistogram,
 }
 
-/// 严格递增流式动作事件读取器（O(1) 内存精确去重与逆序检出）。
+/// 严格递增流式动作事件读取器（O(1) 内存精确去重、逆序检出与读取中单行硬限）。
 pub struct StreamingActionReader {
-    reader: Option<BufReader<File>>,
+    reader: Option<Box<dyn BufRead>>,
     peeked: Option<ActionEvent>,
     last_event_id: Option<u64>,
     last_at_ms: Option<u64>,
-    line_buf: String,
+    line_buf: Vec<u8>,
 }
 
 impl StreamingActionReader {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, io::Error> {
         let path = path.as_ref();
-        let reader = if path.exists() {
-            Some(BufReader::new(File::open(path)?))
+        let reader: Option<Box<dyn BufRead>> = if path.exists() {
+            Some(Box::new(BufReader::new(File::open(path)?)))
         } else {
             None
         };
@@ -62,27 +106,33 @@ impl StreamingActionReader {
             peeked: None,
             last_event_id: None,
             last_at_ms: None,
-            line_buf: String::new(),
+            line_buf: Vec::new(),
         })
     }
 
+    /// 从任意 `BufRead` 构造流式动作读取器（便于单测验证有界流式读取上限）。
+    pub fn from_buf_read(reader: Box<dyn BufRead>) -> Self {
+        Self {
+            reader: Some(reader),
+            peeked: None,
+            last_event_id: None,
+            last_at_ms: None,
+            line_buf: Vec::new(),
+        }
+    }
+
     fn read_next_checked(&mut self) -> Result<Option<ActionEvent>, io::Error> {
-        let Some(reader) = self.reader.as_mut() else {
+        let Some(reader) = self.reader.as_deref_mut() else {
             return Ok(None);
         };
         loop {
-            self.line_buf.clear();
-            let n = reader.read_line(&mut self.line_buf)?;
+            let n = read_bounded_line(reader, &mut self.line_buf, MAX_EVENT_LINE_BYTES)?;
             if n == 0 {
                 return Ok(None);
             }
-            if n > MAX_EVENT_LINE_BYTES {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("事件行长度 {n} 超过上限 {MAX_EVENT_LINE_BYTES}"),
-                ));
-            }
-            let trimmed = self.line_buf.trim();
+            let line = std::str::from_utf8(&self.line_buf)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
             }
@@ -142,15 +192,18 @@ impl StreamingActionReader {
         }
     }
 
-    /// 校验剩余未读动作行无重复或逆序 `event_id`。
-    pub fn drain_and_verify_remaining(&mut self) -> Result<(), io::Error> {
-        self.peeked.take();
-        while self.read_next_checked()?.is_some() {}
-        Ok(())
+    /// 校验剩余未读动作行无重复或逆序 `event_id`，并返回未被任何视频帧观测到的尾部动作条数。
+    pub fn drain_and_verify_remaining(&mut self) -> Result<usize, io::Error> {
+        let mut trailing = usize::from(self.peeked.take().is_some());
+        while self.read_next_checked()?.is_some() {
+            trailing += 1;
+        }
+        Ok(trailing)
     }
 }
 
 /// 按行流式扫描 `actions.jsonl` 解析 `--freeze-after-action` 窗口，O(1) 内存不加载整份动作数组。
+/// 若存在任何未匹配到动作事件的 `event_id`（含缺失 `actions.jsonl`），明确返回错误。
 pub fn resolve_freeze_windows_streaming(
     actions_path: impl AsRef<Path>,
     specs: &[(u64, u64, u64)],
@@ -158,11 +211,27 @@ pub fn resolve_freeze_windows_streaming(
     if specs.is_empty() {
         return Ok(Vec::new());
     }
+    for &(target_id, _, duration_ms) in specs {
+        if target_id == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "--freeze-after-action 的 event_id 必须 >= 1",
+            ));
+        }
+        if duration_ms == 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                format!("--freeze-after-action (event_id={target_id}) 的 duration_ms 必须 > 0"),
+            ));
+        }
+    }
     let mut reader = StreamingActionReader::open(actions_path)?;
+    let mut matched = vec![false; specs.len()];
     let mut windows = Vec::with_capacity(specs.len());
     while let Some(ev) = reader.read_next_checked()? {
-        for &(target_id, offset_ms, duration_ms) in specs {
+        for (idx, &(target_id, offset_ms, duration_ms)) in specs.iter().enumerate() {
             if ev.event_id == target_id {
+                matched[idx] = true;
                 let start = ev.at_ms.saturating_add(offset_ms);
                 let end = start.saturating_add(duration_ms);
                 windows.push(FreezeWindow {
@@ -172,23 +241,34 @@ pub fn resolve_freeze_windows_streaming(
             }
         }
     }
+    let missing: Vec<u64> = specs
+        .iter()
+        .enumerate()
+        .filter_map(|(idx, &(id, _, _))| (!matched[idx]).then_some(id))
+        .collect();
+    if !missing.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("--freeze-after-action 未匹配到动作事件 event_id: {missing:?}"),
+        ));
+    }
     Ok(windows)
 }
 
-/// 严格递增流式真值标签读取器（O(1) 内存精确去重与逆序检出，绝不一次性加载全量 `labels.jsonl`）。
+/// 严格递增流式真值标签读取器（O(1) 内存精确去重、逆序检出与读取中单行硬限）。
 pub struct StreamingLabelReader {
-    reader: Option<BufReader<File>>,
+    reader: Option<Box<dyn BufRead>>,
     peeked: Option<GroundTruthEvent>,
     last_event_id: Option<u64>,
     last_start_ms: Option<u64>,
-    line_buf: String,
+    line_buf: Vec<u8>,
 }
 
 impl StreamingLabelReader {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, io::Error> {
         let path = path.as_ref();
-        let reader = if path.exists() {
-            Some(BufReader::new(File::open(path)?))
+        let reader: Option<Box<dyn BufRead>> = if path.exists() {
+            Some(Box::new(BufReader::new(File::open(path)?)))
         } else {
             None
         };
@@ -197,27 +277,33 @@ impl StreamingLabelReader {
             peeked: None,
             last_event_id: None,
             last_start_ms: None,
-            line_buf: String::new(),
+            line_buf: Vec::new(),
         })
     }
 
+    /// 从任意 `BufRead` 构造流式真值读取器（便于单测验证有界流式读取上限）。
+    pub fn from_buf_read(reader: Box<dyn BufRead>) -> Self {
+        Self {
+            reader: Some(reader),
+            peeked: None,
+            last_event_id: None,
+            last_start_ms: None,
+            line_buf: Vec::new(),
+        }
+    }
+
     fn read_next_checked(&mut self) -> Result<Option<GroundTruthEvent>, io::Error> {
-        let Some(reader) = self.reader.as_mut() else {
+        let Some(reader) = self.reader.as_deref_mut() else {
             return Ok(None);
         };
         loop {
-            self.line_buf.clear();
-            let n = reader.read_line(&mut self.line_buf)?;
+            let n = read_bounded_line(reader, &mut self.line_buf, MAX_EVENT_LINE_BYTES)?;
             if n == 0 {
                 return Ok(None);
             }
-            if n > MAX_EVENT_LINE_BYTES {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!("labels.jsonl 单行长度 {n} 超出上限 {MAX_EVENT_LINE_BYTES}"),
-                ));
-            }
-            let trimmed = self.line_buf.trim();
+            let line = std::str::from_utf8(&self.line_buf)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            let trimmed = line.trim();
             if trimmed.is_empty() {
                 continue;
             }
@@ -374,9 +460,15 @@ pub fn evaluate_recording_dir_with_sink(
         )?;
     }
 
-    // 流结束：显式结算未决动作、校验剩余动作行并流式结算剩余事件标签。
-    let _eof_settlement = pipeline.finish_stream();
-    action_reader.drain_and_verify_remaining()?;
+    // 流结束：显式结算未决动作、统计并校验尾部未观测动作，流式结算剩余事件标签，全部纳入报告与有效性门禁。
+    let eof_settlement = pipeline.finish_stream();
+    let trailing_actions = action_reader.drain_and_verify_remaining()?;
+    let eof = EofStatus {
+        post_place: eof_settlement.post_place,
+        had_pending_move: eof_settlement.had_pending_move,
+        frozen_latched: eof_settlement.frozen_latched,
+        trailing_actions,
+    };
     label_reader.drain_into_scorer(
         &mut scorer,
         events_sink.as_mut().map(|w| &mut **w as &mut dyn Write),
@@ -387,6 +479,7 @@ pub fn evaluate_recording_dir_with_sink(
         manifest.eval_partition,
         manifest.suite_tier,
         0,
+        eof,
         events_sink,
     )?;
     Ok(SessionEvalDetail {
