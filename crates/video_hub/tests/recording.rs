@@ -522,3 +522,106 @@ fn action_annotations_and_freeze_injection_replay_preserve_advancing_seq_with_fr
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn on_publish_coexistence_still_persists_raw_mjpg_without_double_recording() {
+    let dir = temp_dir("on_publish_coexist_mjpg");
+    let hub = LatestFrameHub::new(NonZeroUsize::new(2).unwrap());
+    let generation = hub.generation();
+    let manifest = RecordingManifest::new(
+        "sess-coexist",
+        "test-mjpg",
+        InputRoute::Gamepad,
+        SuiteTier::MustPass,
+    );
+    let recorder =
+        BoundedRecorder::open_dir(&dir, manifest, RecordingLimits::default(), None).unwrap();
+    let tap_guard = hub.attach_recorder(generation, &recorder).unwrap();
+    let hook_seen = Arc::new(AtomicU64::new(0));
+    let hs = hook_seen.clone();
+    let hook_guard = hub
+        .on_publish(
+            generation,
+            Box::new(move |_| {
+                hs.fetch_add(1, Ordering::Relaxed);
+            }),
+        )
+        .unwrap()
+        .unwrap();
+
+    let jpegs: Vec<Arc<[u8]>> = (1..=5u64)
+        .map(|s| LatestFrameHub::encode_test_jpeg(32, 24, s as u8))
+        .collect();
+    for (idx, jpeg) in jpegs.iter().enumerate() {
+        hub.publish_pending_jpeg_for_test(generation, (idx + 1) as u64, 32, 24, jpeg.clone(), None)
+            .unwrap();
+    }
+
+    drop(hook_guard);
+    drop(tap_guard);
+    let stats = recorder.finish();
+    assert_eq!(hook_seen.load(Ordering::Acquire), 5);
+    assert_eq!(stats.written_frames, 5);
+
+    let mut reader = RecordingReader::open_dir(&dir).unwrap();
+    let mut count = 0;
+    while let Some(item) = reader.next_frame() {
+        let sf = item.unwrap();
+        assert_eq!(sf.encoding, FrameEncoding::Mjpg);
+        assert_eq!(sf.payload.as_slice(), jpegs[count].as_ref());
+        count += 1;
+    }
+    assert_eq!(count, 5);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn eof_completeness_checks_reject_incomplete_and_boundary_truncated_sessions() {
+    let dir = temp_dir("eof_completeness");
+    let hub = LatestFrameHub::new(NonZeroUsize::new(2).unwrap());
+    let generation = hub.generation();
+    let manifest = RecordingManifest::new(
+        "sess-eof",
+        "test-raw",
+        InputRoute::Gamepad,
+        SuiteTier::MustPass,
+    );
+    let recorder =
+        BoundedRecorder::open_dir(&dir, manifest, RecordingLimits::default(), None).unwrap();
+    let guard = hub.attach_recorder(generation, &recorder).unwrap();
+
+    // 录制未完成前 status == Recording，open_dir 必须拒绝。
+    assert!(matches!(
+        RecordingReader::open_dir(&dir),
+        Err(RecordingError::IncompleteSession { .. })
+    ));
+
+    for seq in 1..=5u64 {
+        hub.publish(raw_rgba_frame(generation, seq, 100 + seq * 20, seq as u8))
+            .unwrap();
+    }
+    drop(guard);
+    let stats = recorder.finish();
+    assert_eq!(stats.written_frames, 5);
+
+    // 整齐截断最后 1 条完整记录（保留前 4 条记录）-> 读完第 4 条在 EOF 时必须报 TruncatedSession！
+    let frames_path = dir.join("frames.bin");
+    let bytes = std::fs::read(&frames_path).unwrap();
+    let one_record_len = (bytes.len() - 16) / 5;
+    std::fs::write(&frames_path, &bytes[..bytes.len() - one_record_len]).unwrap();
+
+    let mut reader = RecordingReader::open_dir(&dir).unwrap();
+    for expected_seq in 1..=4u64 {
+        assert_eq!(reader.next_frame().unwrap().unwrap().frame_seq, expected_seq);
+    }
+    assert!(matches!(
+        reader.next_frame(),
+        Some(Err(RecordingError::TruncatedSession {
+            expected_frames: 5,
+            actual_frames: 4,
+            ..
+        }))
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+

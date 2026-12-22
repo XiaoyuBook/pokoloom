@@ -575,7 +575,8 @@ mod tests {
                 let generation = capture.start(native, 3000).unwrap();
                 let events = blocked.recv_timeout(LIMIT).unwrap();
                 // SPEC-06：先取版本再查快照，发布和故障都能唤醒被下载栅栏挡住的测试。
-                let wait_until = |pending: &dyn Fn(&Result<Arc<RawFrame>, VideoError>) -> bool| {
+                type FramePredicate<'a> = &'a dyn Fn(&Result<Arc<RawFrame>, VideoError>) -> bool;
+                let wait_until = |pending: FramePredicate<'_>| {
                     let wake = hub.frame_wake().unwrap();
                     let start = Instant::now();
                     loop {

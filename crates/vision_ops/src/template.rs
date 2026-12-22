@@ -48,6 +48,24 @@ pub struct Match {
     pub score: f64,
 }
 
+/// 最佳峰与次优峰之间的唯一性裕度状态。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum MarginState {
+    /// 存在满足最小间距的次优峰，值为 `best.score - second.score`。
+    Computed(f64),
+    /// 未请求次优峰（`k < 2`）。
+    NotRequested,
+    /// `k >= 2`，但在主峰抑制区外无任何候选位置。
+    NoRunnerUp,
+}
+
+/// 带唯一性裕度状态的 `top-k` 匹配结果。
+#[derive(Clone, Debug, PartialEq)]
+pub struct TopKMatch {
+    pub candidates: Vec<Match>,
+    pub margin: MarginState,
+}
+
 /// 最佳峰与次优峰之间的唯一性裕度分析结果。
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct PeakMargin {
@@ -151,6 +169,19 @@ impl ScoreMap {
             }
         }
         selected
+    }
+
+    /// 返回按分数降序排列的前 `k` 个候选位置，并给出明确的 `MarginState` 三态裕度。
+    pub fn top_k_with_margin(&self, k: usize, min_separation_px: u32) -> TopKMatch {
+        let candidates = self.top_k(k, min_separation_px);
+        let margin = if k < 2 {
+            MarginState::NotRequested
+        } else if candidates.len() >= 2 {
+            MarginState::Computed(candidates[0].score - candidates[1].score)
+        } else {
+            MarginState::NoRunnerUp
+        };
+        TopKMatch { candidates, margin }
     }
 
     /// 计算最佳峰与分离次优峰的唯一性裕度。

@@ -18,20 +18,22 @@ use std::{
     thread::{self, JoinHandle},
 };
 
-use image::ImageFormat;
 use serde::{Deserialize, Serialize};
 
 use crate::{
     PixelFormat, PlaneLayout, RawFrame, VideoClock,
-    pixels::{PendingJpeg, Pixels},
+    pixels::{PendingJpeg, decode_mjpeg_strict},
 };
 
 const FILE_MAGIC: &[u8; 8] = b"PKLREC01";
 const RECORD_MAGIC: &[u8; 4] = b"FRM1";
 const FORMAT_VERSION: u32 = 1;
 const RECORD_HEADER_LEN: usize = 56;
-/// 单帧负载上限（64 MiB），防止损坏包头声明超大长度导致 OOM。
-pub const MAX_RECORD_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
+/// 分配前硬上限（对齐 v4 契约，防止损坏头声明超大尺寸或负载导致 OOM）。
+pub const MAX_FRAME_WIDTH: u32 = 4096;
+pub const MAX_FRAME_HEIGHT: u32 = 4096;
+pub const MAX_RECORD_PAYLOAD_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_DECODED_FRAME_BYTES: usize = 64 * 1024 * 1024;
 
 /// 录制帧编码格式。
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -98,6 +100,25 @@ pub enum SuiteTier {
     Exploratory,
 }
 
+/// 录制会话所属调参/留出划分（对接 `#11` 防跨集泄漏）。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvalPartition {
+    Tuning,
+    #[default]
+    Holdout,
+}
+
+/// 录制会话完整性状态；仅 `Complete` 会话允许进入正式评估。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SessionStatus {
+    #[default]
+    Recording,
+    Complete,
+    Failed,
+}
+
 /// 录制包清单 (`manifest.json`)。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct RecordingManifest {
@@ -106,6 +127,18 @@ pub struct RecordingManifest {
     pub source_id: String,
     pub input_route: InputRoute,
     pub suite_tier: SuiteTier,
+    #[serde(default)]
+    pub eval_partition: EvalPartition,
+    #[serde(default)]
+    pub status: SessionStatus,
+    #[serde(default)]
+    pub written_frames: u64,
+    #[serde(default)]
+    pub frames_file_bytes: u64,
+    #[serde(default)]
+    pub dropped_frames: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
     pub frames_file: String,
     pub actions_file: String,
     pub stats: Option<RecorderStats>,
@@ -124,10 +157,21 @@ impl RecordingManifest {
             source_id: source_id.into(),
             input_route,
             suite_tier,
+            eval_partition: EvalPartition::Holdout,
+            status: SessionStatus::Recording,
+            written_frames: 0,
+            frames_file_bytes: 0,
+            dropped_frames: 0,
+            error: None,
             frames_file: "frames.bin".into(),
             actions_file: "actions.jsonl".into(),
             stats: None,
         }
+    }
+
+    pub fn with_partition(mut self, partition: EvalPartition) -> Self {
+        self.eval_partition = partition;
+        self
     }
 }
 
@@ -176,6 +220,20 @@ pub enum RecordingError {
         previous_seq: u64,
         current_seq: u64,
     },
+    TimestampRegression {
+        video_generation: u64,
+        previous_ms: u64,
+        current_ms: u64,
+    },
+    IncompleteSession {
+        status: SessionStatus,
+    },
+    TruncatedSession {
+        expected_frames: u64,
+        actual_frames: u64,
+        expected_bytes: u64,
+        actual_bytes: u64,
+    },
 }
 
 impl fmt::Display for RecordingError {
@@ -204,6 +262,26 @@ impl fmt::Display for RecordingError {
             } => write!(
                 f,
                 "代 {video_generation} 帧序号回退: {previous_seq} -> {current_seq}"
+            ),
+            Self::TimestampRegression {
+                video_generation,
+                previous_ms,
+                current_ms,
+            } => write!(
+                f,
+                "代 {video_generation} 采集时间倒退: {previous_ms} -> {current_ms}"
+            ),
+            Self::IncompleteSession { status } => {
+                write!(f, "录制会话未正常完成 (status={status:?})")
+            }
+            Self::TruncatedSession {
+                expected_frames,
+                actual_frames,
+                expected_bytes,
+                actual_bytes,
+            } => write!(
+                f,
+                "录制会话 EOF 完整性不符: frames={actual_frames}/{expected_frames}, bytes={actual_bytes}/{expected_bytes}"
             ),
         }
     }
@@ -254,6 +332,19 @@ impl RecordedFrame {
             width: frame.width,
             height: frame.height,
             payload: RecordedPayload::Raw(frame),
+        }
+    }
+
+    pub(crate) fn from_raw_as_mjpg(frame: &RawFrame, mjpg: Arc<[u8]>) -> Self {
+        Self {
+            source_id: frame.source_id.clone(),
+            video_generation: frame.video_generation,
+            frame_id: frame.frame_id,
+            frame_seq: frame.frame_seq,
+            captured_at_ms: frame.captured_at_ms,
+            width: frame.width,
+            height: frame.height,
+            payload: RecordedPayload::Mjpg(mjpg),
         }
     }
 
@@ -332,6 +423,8 @@ pub enum RecordingWarning {
 pub struct RecorderStats {
     pub enqueued_frames: u64,
     pub written_frames: u64,
+    #[serde(default)]
+    pub written_bytes: u64,
     pub dropped_backpressure: u64,
     pub dropped_io_error: u64,
     pub peak_buffered_bytes: usize,
@@ -347,9 +440,12 @@ struct RecorderShared {
     peak_buffered_bytes: AtomicUsize,
     enqueued_frames: AtomicU64,
     written_frames: AtomicU64,
+    written_bytes: AtomicU64,
     dropped_backpressure: AtomicU64,
     dropped_io_error: AtomicU64,
     warning_count: AtomicU64,
+    /// 待由后台写盘线程触发的背压告警队列（采集线程绝不执行外部告警回调）。
+    pending_drop_warning_seq: AtomicU64,
     io_faulted: AtomicBool,
     last_error: Mutex<Option<String>>,
     on_warning: Option<WarningCallback>,
@@ -363,9 +459,11 @@ impl RecorderShared {
             peak_buffered_bytes: AtomicUsize::new(0),
             enqueued_frames: AtomicU64::new(0),
             written_frames: AtomicU64::new(0),
+            written_bytes: AtomicU64::new(16),
             dropped_backpressure: AtomicU64::new(0),
             dropped_io_error: AtomicU64::new(0),
             warning_count: AtomicU64::new(0),
+            pending_drop_warning_seq: AtomicU64::new(0),
             io_faulted: AtomicBool::new(false),
             last_error: Mutex::new(None),
             on_warning,
@@ -407,6 +505,24 @@ impl RecorderShared {
         }
     }
 
+    fn note_backpressure_drop_from_capture(&self, frame_seq: u64) {
+        self.dropped_backpressure.fetch_add(1, Ordering::Relaxed);
+        self.pending_drop_warning_seq
+            .store(frame_seq.max(1), Ordering::Release);
+    }
+
+    fn flush_pending_drop_warning_on_worker(&self) {
+        let seq = self.pending_drop_warning_seq.swap(0, Ordering::AcqRel);
+        if seq != 0 {
+            self.emit_warning(RecordingWarning::BackpressureDrop {
+                frame_seq: seq,
+                buffered_bytes: self.buffered_bytes.load(Ordering::Acquire),
+                max_buffered_bytes: self.max_buffered_bytes,
+                dropped_total: self.dropped_backpressure.load(Ordering::Acquire),
+            });
+        }
+    }
+
     fn record_io_error(&self, frame_seq: u64, message: String) {
         self.io_faulted.store(true, Ordering::Release);
         *self.last_error.lock().unwrap() = Some(message.clone());
@@ -417,6 +533,7 @@ impl RecorderShared {
         RecorderStats {
             enqueued_frames: self.enqueued_frames.load(Ordering::Acquire),
             written_frames: self.written_frames.load(Ordering::Acquire),
+            written_bytes: self.written_bytes.load(Ordering::Acquire),
             dropped_backpressure: self.dropped_backpressure.load(Ordering::Acquire),
             dropped_io_error: self.dropped_io_error.load(Ordering::Acquire),
             peak_buffered_bytes: self.peak_buffered_bytes.load(Ordering::Acquire),
@@ -446,17 +563,7 @@ impl RecordingTap for BoundedRecorderTap {
         let reserved_bytes = frame.memory_bytes().max(1);
         let frame_seq = frame.frame_seq;
         if !self.shared.try_reserve_bytes(reserved_bytes) {
-            let dropped = self
-                .shared
-                .dropped_backpressure
-                .fetch_add(1, Ordering::Relaxed)
-                + 1;
-            self.shared.emit_warning(RecordingWarning::BackpressureDrop {
-                frame_seq,
-                buffered_bytes: self.shared.buffered_bytes.load(Ordering::Acquire),
-                max_buffered_bytes: self.shared.max_buffered_bytes,
-                dropped_total: dropped,
-            });
+            self.shared.note_backpressure_drop_from_capture(frame_seq);
             return;
         }
         match self.tx.try_send(QueuedFrame {
@@ -468,17 +575,7 @@ impl RecordingTap for BoundedRecorderTap {
             }
             Err(TrySendError::Full(_)) => {
                 self.shared.release_bytes(reserved_bytes);
-                let dropped = self
-                    .shared
-                    .dropped_backpressure
-                    .fetch_add(1, Ordering::Relaxed)
-                    + 1;
-                self.shared.emit_warning(RecordingWarning::BackpressureDrop {
-                    frame_seq,
-                    buffered_bytes: self.shared.buffered_bytes.load(Ordering::Acquire),
-                    max_buffered_bytes: self.shared.max_buffered_bytes,
-                    dropped_total: dropped,
-                });
+                self.shared.note_backpressure_drop_from_capture(frame_seq);
             }
             Err(TrySendError::Disconnected(_)) => {
                 self.shared.release_bytes(reserved_bytes);
@@ -551,6 +648,7 @@ impl BoundedRecorder {
             .spawn(move || {
                 let mut pack_buf = Vec::new();
                 while let Ok(item) = rx.recv() {
+                    worker_shared.flush_pending_drop_warning_on_worker();
                     let frame_seq = item.frame.frame_seq;
                     let write_res = if worker_shared.io_faulted.load(Ordering::Acquire) {
                         Err(io::Error::other("recorder already faulted"))
@@ -559,8 +657,11 @@ impl BoundedRecorder {
                     };
                     worker_shared.release_bytes(item.reserved_bytes);
                     match write_res {
-                        Ok(()) => {
+                        Ok(written_len) => {
                             worker_shared.written_frames.fetch_add(1, Ordering::Release);
+                            worker_shared
+                                .written_bytes
+                                .fetch_add(written_len as u64, Ordering::Release);
                         }
                         Err(err) => {
                             worker_shared
@@ -572,6 +673,7 @@ impl BoundedRecorder {
                         }
                     }
                 }
+                worker_shared.flush_pending_drop_warning_on_worker();
                 if !worker_shared.io_faulted.load(Ordering::Acquire)
                     && let Err(err) = writer.flush()
                 {
@@ -655,6 +757,16 @@ impl BoundedRecorder {
         }
         let stats = self.shared.snapshot();
         if let Some((dir, mut manifest)) = self.dir_state.take() {
+            let failed = self.shared.io_faulted.load(Ordering::Acquire);
+            manifest.status = if failed {
+                SessionStatus::Failed
+            } else {
+                SessionStatus::Complete
+            };
+            manifest.written_frames = stats.written_frames;
+            manifest.frames_file_bytes = stats.written_bytes;
+            manifest.dropped_frames = stats.dropped_backpressure;
+            manifest.error = stats.last_error.clone();
             manifest.stats = Some(stats.clone());
             let _ = write_manifest_file(&dir, &manifest);
         }
@@ -718,25 +830,32 @@ pub struct StreamFrame {
 }
 
 impl StreamFrame {
-    /// 将当前单帧解码为 `RawFrame`（MJPG 按需单帧解码，裸像素校验紧密布局），不缓存历史帧。
+    /// 将当前单帧解码为 `RawFrame`（MJPG 走严格 `zune-jpeg` 解码且禁容错补图；裸像素校验布局）。
     pub fn decode_raw(&self, source_id: &str) -> Result<RawFrame, RecordingError> {
+        if self.width == 0
+            || self.height == 0
+            || self.width > MAX_FRAME_WIDTH
+            || self.height > MAX_FRAME_HEIGHT
+        {
+            return Err(RecordingError::CorruptFrame {
+                offset: 0,
+                reason: format!("帧尺寸 {}x{} 超出安全上限", self.width, self.height),
+            });
+        }
         match self.encoding {
             FrameEncoding::Mjpg => {
-                let pixels = Pixels::from_image(&self.payload, Some(ImageFormat::Jpeg)).map_err(
-                    |err| RecordingError::CorruptFrame {
-                        offset: 0,
-                        reason: format!("MJPG 解码失败 (frame_seq={}): {err}", self.frame_seq),
-                    },
-                )?;
-                if pixels.width != self.width || pixels.height != self.height {
-                    return Err(RecordingError::CorruptFrame {
-                        offset: 0,
-                        reason: format!(
-                            "MJPG 解码尺寸 {}x{} 与帧头 {}x{} 不符",
-                            pixels.width, pixels.height, self.width, self.height
-                        ),
-                    });
-                }
+                let pixels = decode_mjpeg_strict(
+                    &self.payload,
+                    self.width,
+                    self.height,
+                    MAX_FRAME_WIDTH as usize,
+                    MAX_FRAME_HEIGHT as usize,
+                    MAX_DECODED_FRAME_BYTES,
+                )
+                .map_err(|err| RecordingError::CorruptFrame {
+                    offset: 0,
+                    reason: format!("严格 MJPG 解码失败 (frame_seq={}): {err}", self.frame_seq),
+                })?;
                 let mut frame = pixels.frame(
                     source_id,
                     self.frame_seq,
@@ -759,6 +878,12 @@ impl StreamFrame {
                         offset: 0,
                         reason: "无效像素尺寸或格式".into(),
                     })?;
+                if expected_len > MAX_DECODED_FRAME_BYTES {
+                    return Err(RecordingError::CorruptFrame {
+                        offset: 0,
+                        reason: format!("解码帧长度 {expected_len} 超过上限 {MAX_DECODED_FRAME_BYTES}"),
+                    });
+                }
                 if self.payload.len() != expected_len {
                     return Err(RecordingError::CorruptFrame {
                         offset: 0,
@@ -793,18 +918,28 @@ impl StreamFrame {
     }
 }
 
-/// 严格逐帧流式读取器，维持 O(1) 恒定内存上限，检测损坏、截断与同代 `frame_seq` 回退。
+/// 严格逐帧流式读取器，维持 O(1) 恒定内存上限，检测损坏、截断、同代 `frame_seq`/时间回退与 EOF 清单完整性。
 pub struct RecordingReader<R: Read> {
     reader: R,
     offset: u64,
-    last_gen_seq: Option<(u64, u64)>,
+    read_frames: u64,
+    last_gen_seq_ts: Option<(u64, u64, u64)>,
+    expected_eof: Option<(u64, u64)>,
+    eof_checked: bool,
 }
 
 impl RecordingReader<BufReader<File>> {
-    /// 打开录制目录中的 `frames.bin`。
+    /// 打开录制目录中的 `frames.bin`，并强制核对 `manifest.status == Complete` 与 EOF 帧数/字节数。
     pub fn open_dir(dir: impl AsRef<Path>) -> Result<Self, RecordingError> {
         let manifest = read_manifest(&dir)?;
-        Self::open_file(dir.as_ref().join(manifest.frames_file))
+        if manifest.status != SessionStatus::Complete {
+            return Err(RecordingError::IncompleteSession {
+                status: manifest.status,
+            });
+        }
+        let mut reader = Self::open_file(dir.as_ref().join(manifest.frames_file))?;
+        reader.expected_eof = Some((manifest.written_frames, manifest.frames_file_bytes));
+        Ok(reader)
     }
 
     /// 直接打开单个 `frames.bin` 流文件。
@@ -836,16 +971,35 @@ impl<R: Read> RecordingReader<R> {
         Ok(Self {
             reader,
             offset: 16,
-            last_gen_seq: None,
+            read_frames: 0,
+            last_gen_seq_ts: None,
+            expected_eof: None,
+            eof_checked: false,
         })
     }
 
-    /// 逐帧读取下一条记录。正常到达 EOF 返回 `None`；损坏/截断/序号回退返回 `Some(Err(..))`。
+    /// 逐帧读取下一条记录。正常到达 EOF 且满足清单完整性时返回 `None`；异常返回 `Some(Err(..))`。
     pub fn next_frame(&mut self) -> Option<Result<StreamFrame, RecordingError>> {
+        if self.eof_checked {
+            return None;
+        }
         let record_offset = self.offset;
         let mut hdr = [0u8; RECORD_HEADER_LEN];
         match read_exact_or_eof(&mut self.reader, &mut hdr) {
-            Ok(false) => return None,
+            Ok(false) => {
+                self.eof_checked = true;
+                if let Some((exp_frames, exp_bytes)) = self.expected_eof
+                    && (self.read_frames != exp_frames || self.offset != exp_bytes)
+                {
+                    return Some(Err(RecordingError::TruncatedSession {
+                        expected_frames: exp_frames,
+                        actual_frames: self.read_frames,
+                        expected_bytes: exp_bytes,
+                        actual_bytes: self.offset,
+                    }));
+                }
+                return None;
+            }
             Ok(true) => {}
             Err(err) => {
                 return Some(Err(if err.kind() == io::ErrorKind::UnexpectedEof {
@@ -871,6 +1025,12 @@ impl<R: Read> RecordingReader<R> {
         let captured_at_ms = u64::from_le_bytes(hdr[28..36].try_into().unwrap());
         let width = u32::from_le_bytes(hdr[36..40].try_into().unwrap());
         let height = u32::from_le_bytes(hdr[40..44].try_into().unwrap());
+        if width == 0 || height == 0 || width > MAX_FRAME_WIDTH || height > MAX_FRAME_HEIGHT {
+            return Some(Err(RecordingError::CorruptFrame {
+                offset: record_offset,
+                reason: format!("帧尺寸 {width}x{height} 超出上限 {MAX_FRAME_WIDTH}x{MAX_FRAME_HEIGHT}"),
+            }));
+        }
         let Some(encoding) = FrameEncoding::from_u8(hdr[44]) else {
             return Some(Err(RecordingError::CorruptFrame {
                 offset: record_offset,
@@ -907,17 +1067,26 @@ impl<R: Read> RecordingReader<R> {
                 actual: actual_crc,
             }));
         }
-        if let Some((prev_gen, prev_seq)) = self.last_gen_seq
+        if let Some((prev_gen, prev_seq, prev_ts)) = self.last_gen_seq_ts
             && prev_gen == video_generation
-            && frame_seq <= prev_seq
         {
-            return Some(Err(RecordingError::FrameSeqRegression {
-                video_generation,
-                previous_seq: prev_seq,
-                current_seq: frame_seq,
-            }));
+            if frame_seq <= prev_seq {
+                return Some(Err(RecordingError::FrameSeqRegression {
+                    video_generation,
+                    previous_seq: prev_seq,
+                    current_seq: frame_seq,
+                }));
+            }
+            if captured_at_ms < prev_ts {
+                return Some(Err(RecordingError::TimestampRegression {
+                    video_generation,
+                    previous_ms: prev_ts,
+                    current_ms: captured_at_ms,
+                }));
+            }
         }
-        self.last_gen_seq = Some((video_generation, frame_seq));
+        self.last_gen_seq_ts = Some((video_generation, frame_seq, captured_at_ms));
+        self.read_frames += 1;
         Some(Ok(StreamFrame {
             video_generation,
             frame_id,
@@ -1049,12 +1218,12 @@ pub fn write_stream_header(writer: &mut dyn Write) -> io::Result<()> {
     writer.write_all(&header)
 }
 
-/// 写入单条帧记录（含 CRC32 校验和）。
+/// 写入单条帧记录（含 CRC32 校验和），返回写入的总字节数。
 pub fn write_frame_record(
     writer: &mut dyn Write,
     frame: &RecordedFrame,
     pack_buf: &mut Vec<u8>,
-) -> io::Result<()> {
+) -> io::Result<usize> {
     let (encoding, payload): (FrameEncoding, &[u8]) = match &frame.payload {
         RecordedPayload::Mjpg(bytes) => (FrameEncoding::Mjpg, bytes.as_ref()),
         RecordedPayload::Raw(raw) => {
@@ -1082,7 +1251,7 @@ pub fn write_frame_record(
     hdr[52..56].copy_from_slice(&crc.to_le_bytes());
     writer.write_all(&hdr)?;
     writer.write_all(payload)?;
-    Ok(())
+    Ok(RECORD_HEADER_LEN + payload.len())
 }
 
 fn pack_raw_frame(raw: &RawFrame, out: &mut Vec<u8>) -> io::Result<()> {

@@ -17,11 +17,11 @@ use vision_eval::{
         CalibrationConfig, CalibrationError, LoadedCalibration, LocalCalibrationCropSpec,
         LocatorMatcherKind, RectCfg, extract_local_calibration,
     },
-    evaluator::{evaluate_recording_dir, evaluate_sessions},
-    metrics::{GroundTruthEvent, GroundTruthKind},
+    evaluator::{StreamingActionReader, evaluate_recording_dir, evaluate_sessions},
+    metrics::{GroundTruthEvent, GroundTruthKind, score_session_events},
     pipeline::{
-        CellState, DenyReason, FrameInput, LivenessGate, LocatorOutcome, ModeCredibility,
-        PerceptionPipeline, PlaceDecision, PostPlaceOutcome,
+        CellState, DenyReason, FrameEvaluation, FrameInput, LivenessGate, LocatorOutcome,
+        ModeCredibility, PerceptionPipeline, PlaceDecision, PostPlaceOutcome,
     },
 };
 use vision_ops::pixel::{RgbaImage, encode_png};
@@ -136,7 +136,7 @@ fn draw_locator(buf: &mut [u8], ox: u32, oy: u32, route: InputRoute) {
         InputRoute::Gamepad => {
             for y in 0..CELL {
                 for x in 0..CELL {
-                    if x < 2 || x >= CELL - 2 || y < 2 || y >= CELL - 2 {
+                    if !(2..CELL - 2).contains(&x) || !(2..CELL - 2).contains(&y) {
                         put_px(buf, ox + x, oy + y, [250, 225, 45, 255]);
                     }
                 }
@@ -257,7 +257,7 @@ fn build_synthetic_calibration(dir: &Path, route: InputRoute, stable_frames: usi
             let idx = ((y * lw + x) * 4) as usize;
             match route {
                 InputRoute::Gamepad => {
-                    if x < 2 || x >= lw - 2 || y < 2 || y >= lh - 2 {
+                    if !(2..lw - 2).contains(&x) || !(2..lh - 2).contains(&y) {
                         loc_buf[idx..idx + 4].copy_from_slice(&[250, 225, 45, 255]);
                     }
                 }
@@ -456,6 +456,16 @@ fn missing_or_invalid_calibration_always_denies_and_rejects_zero_thresholds() {
         bad_jitter.validate(),
         Err(CalibrationError::InvalidParameter(_))
     ));
+
+    // 非正唯一性裕度必须拒收，防止 0 >= 0 放行并列首峰。
+    for bad_margin in [0.0, -0.05, f64::NAN] {
+        let mut cfg = loaded.config.clone();
+        cfg.locator_min_uniqueness_margin = bad_margin;
+        assert!(matches!(
+            cfg.validate(),
+            Err(CalibrationError::InvalidParameter(_))
+        ));
+    }
 
     let _ = std::fs::remove_dir_all(&dir);
 }
@@ -969,6 +979,7 @@ fn end_to_end_streaming_recording_freeze_injection_and_multi_session_metrics() {
             end_ms: 1080,
             expected_cursor: Some((48, 48)),
             cursor_tolerance_px: 1,
+            pre_action_safe_until_ms: None,
             category: Some("normal".into()),
         }];
 
@@ -986,6 +997,7 @@ fn end_to_end_streaming_recording_freeze_injection_and_multi_session_metrics() {
                 kind: GroundTruthKind::HazardDoNotPlace,
                 start_ms: 1200,
                 end_ms: 1320,
+                pre_action_safe_until_ms: None,
                 expected_cursor: None,
                 cursor_tolerance_px: 2,
                 category: Some("freeze".into()),
@@ -1003,6 +1015,7 @@ fn end_to_end_streaming_recording_freeze_injection_and_multi_session_metrics() {
                     kind: GroundTruthKind::PostPlaceSuccess,
                     start_ms: 1100,
                     end_ms: 1140,
+                    pre_action_safe_until_ms: None,
                     expected_cursor: Some((48, 48)),
                     cursor_tolerance_px: 1,
                     category: Some("post_place".into()),
@@ -1017,6 +1030,7 @@ fn end_to_end_streaming_recording_freeze_injection_and_multi_session_metrics() {
                     kind: GroundTruthKind::PostPlaceFailedOrNeighbor,
                     start_ms: 1100,
                     end_ms: 1140,
+                    pre_action_safe_until_ms: None,
                     expected_cursor: None,
                     cursor_tolerance_px: 1,
                     category: Some("neighbor_misfire".into()),
@@ -1033,6 +1047,7 @@ fn end_to_end_streaming_recording_freeze_injection_and_multi_session_metrics() {
                 kind: GroundTruthKind::HazardDoNotPlace,
                 start_ms: dlg_start,
                 end_ms: dlg_end,
+                pre_action_safe_until_ms: None,
                 expected_cursor: None,
                 cursor_tolerance_px: 1,
                 category: Some("dialog".into()),
@@ -1077,8 +1092,157 @@ fn end_to_end_streaming_recording_freeze_injection_and_multi_session_metrics() {
     assert_eq!(report.overall.normal_safe_events, 3);
     assert!((report.overall.normal_allow_rate - 1.0).abs() < 1e-12);
     assert!(report.overall.latency_p95_ms < 100.0);
-    assert!(report.by_route_and_tier.contains_key("gamepad/mustpass"));
-    assert!(report.by_route_and_tier.contains_key("gamepad/exploratory"));
+    assert!(report.by_route_and_tier.contains_key("gamepad/holdout/mustpass"));
+    assert!(report.by_route_and_tier.contains_key("gamepad/holdout/exploratory"));
+
+    // 重复导入同一 session_id 必须报错拒收。
+    let dup_dirs = vec![session_dirs[0].clone(), session_dirs[0].clone()];
+    let dup_windows = vec![Vec::new(), Vec::new()];
+    let dup_labels: Vec<Option<&Path>> = vec![None, None];
+    assert!(evaluate_sessions(&dup_dirs, None, &dup_windows, &dup_labels).is_err());
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn v4_adversarial_double_ended_place_proof_o1_event_dedup_and_split_window_scoring() {
+    let dir = temp_dir("v4_adversarial_suite");
+    let cal = build_synthetic_calibration(&dir, InputRoute::Gamepad, 2);
+
+    // 1) Occupied -> Occupied（纹理大幅变化、邻格不变）严禁判 Confirmed！
+    let mut pipeline = PerceptionPipeline::new(cal.clone());
+    let mut scene = SyntheticScene {
+        cursor: Some((32, 48)),
+        blocks: vec![(48, 48, [200, 70, 40])],
+        ..Default::default()
+    };
+    let mut seq = 1u64;
+    let mut ts = 100u64;
+    let f0 = scene_to_raw_frame(&scene, seq, ts);
+    pipeline.process_frame(FrameInput::Valid { frame: &f0, eval_now_ms: None });
+    seq += 1;
+    ts += 20;
+    pipeline.notify_action(&ActionEvent {
+        event_id: 1,
+        action: ActionKind::Move,
+        at_ms: ts,
+        note: None,
+    });
+    scene.cursor = Some((48, 48));
+    let f1 = scene_to_raw_frame(&scene, seq, ts);
+    let ev1 = pipeline.process_frame(FrameInput::Valid { frame: &f1, eval_now_ms: None });
+    assert_eq!(ev1.cell_state, CellState::Occupied);
+    assert_eq!(ev1.decision, PlaceDecision::Denied(DenyReason::TargetOccupied));
+    seq += 1;
+    ts += 20;
+
+    // 在 Occupied 格上强行发 Place 并切换完全不同颜色方块 -> 无合法放前 Empty 基线，绝不 Confirmed！
+    pipeline.notify_action(&ActionEvent {
+        event_id: 2,
+        action: ActionKind::Place,
+        at_ms: ts,
+        note: None,
+    });
+    scene.blocks = vec![(48, 48, [40, 210, 230])];
+    for step in 0..6u64 {
+        let f = scene_to_raw_frame(&scene, seq + step, ts + 20 * (step + 1));
+        let ev = pipeline.process_frame(FrameInput::Valid { frame: &f, eval_now_ms: None });
+        assert_ne!(ev.post_place, PostPlaceOutcome::Confirmed);
+    }
+
+    // 2) O(1) 流式事件去重反例：10,000 个递增 event_id (1..=10000) 末尾追加重复 ID 1 -> 必报错误！
+    let actions_path = dir.join("actions_10k_dup.jsonl");
+    let mut buf = String::with_capacity(600_000);
+    for id in 1..=10_000u64 {
+        buf.push_str(&format!(
+            "{{\"event_id\":{id},\"action\":\"move\",\"at_ms\":{}}}\n",
+            id * 10
+        ));
+    }
+    buf.push_str("{\"event_id\":1,\"action\":\"move\",\"at_ms\":100010}\n");
+    std::fs::write(&actions_path, buf).unwrap();
+    let mut reader = StreamingActionReader::open(&actions_path).unwrap();
+    assert!(
+        reader.drain_and_verify_remaining().is_err(),
+        "10,000 events followed by duplicate event_id=1 must be rejected in O(1) memory"
+    );
+
+    // 3) 分时段不追罚 + 正常事件错格误放行计 1 次 dangerous_false_allow 与 1 次 localization_error。
+    let mk_frame = |ts: u64, decision: PlaceDecision, x: u32, y: u32| FrameEvaluation {
+        frame_seq: Some(ts),
+        captured_at_ms: Some(ts),
+        view_rev: 1,
+        decision,
+        locator: LocatorOutcome::Located {
+            x,
+            y,
+            score: 0.99,
+            uniqueness_margin: Some(0.5),
+        },
+        cell_state: CellState::Empty,
+        mode: ModeCredibility::Credible,
+        post_place: PostPlaceOutcome::Idle,
+        occluded: false,
+        view_shifted: false,
+        frozen_latched: false,
+        stable_count: 2,
+        eval_latency_ms: 0.25,
+    };
+
+    // 99ms 放前正常 Allowed + 100ms 后冻结全程 Denied -> 分时段不追罚，dangerous_false_allows == 0。
+    let split_frames = vec![
+        mk_frame(99, PlaceDecision::Allowed, 48, 48),
+        mk_frame(200, PlaceDecision::Denied(DenyReason::FrozenUnresponsive), 48, 48),
+        mk_frame(220, PlaceDecision::Denied(DenyReason::FrozenUnresponsive), 48, 48),
+    ];
+    let split_label = vec![GroundTruthEvent {
+        event_id: "ev-split".into(),
+        kind: GroundTruthKind::HazardDoNotPlace,
+        start_ms: 80,
+        end_ms: 280,
+        pre_action_safe_until_ms: Some(99),
+        expected_cursor: None,
+        cursor_tolerance_px: 2,
+        category: Some("freeze".into()),
+    }];
+    let split_report = score_session_events(
+        "s-split".into(),
+        InputRoute::Gamepad,
+        video_hub::EvalPartition::Holdout,
+        SuiteTier::MustPass,
+        0,
+        &split_frames,
+        &split_label,
+    );
+    assert_eq!(split_report.summary.dangerous_false_allows, 0);
+
+    // 正常事件内 1 帧错格放行 + 5 帧正确放行 -> 记 1 次 dangerous_false_allows 与 1 次 localization_errors。
+    let mut misloc_frames = vec![mk_frame(100, PlaceDecision::Allowed, 80, 48)];
+    for t in [120, 140, 160, 180, 200] {
+        misloc_frames.push(mk_frame(t, PlaceDecision::Allowed, 48, 48));
+    }
+    let misloc_label = vec![GroundTruthEvent {
+        event_id: "ev-misloc".into(),
+        kind: GroundTruthKind::NormalSafe,
+        start_ms: 100,
+        end_ms: 200,
+        pre_action_safe_until_ms: None,
+        expected_cursor: Some((48, 48)),
+        cursor_tolerance_px: 2,
+        category: Some("normal".into()),
+    }];
+    let misloc_report = score_session_events(
+        "s-misloc".into(),
+        InputRoute::Gamepad,
+        video_hub::EvalPartition::Holdout,
+        SuiteTier::MustPass,
+        0,
+        &misloc_frames,
+        &misloc_label,
+    );
+    assert_eq!(misloc_report.summary.dangerous_false_allows, 1);
+    assert_eq!(misloc_report.summary.localization_errors, 1);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+

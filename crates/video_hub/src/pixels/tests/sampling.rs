@@ -226,6 +226,7 @@ fn bench_wic_paired() {
         let (_, old_calls, old_bytes) = allocations(|| old().unwrap());
         let (_, new_calls, new_bytes) = allocations(|| new().unwrap());
         let mut times = [[0.0; 15]; 2];
+        #[allow(clippy::needless_range_loop)]
         for i in 0..15 {
             for index in [i % 2, 1 - i % 2] {
                 let started = Instant::now();

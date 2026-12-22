@@ -211,9 +211,10 @@ impl CalibrationConfig {
             return Err(invalid("locator_min_score 必须在 [0.0, 1.0]"));
         }
         if !self.locator_min_uniqueness_margin.is_finite()
-            || !(0.0..=2.0).contains(&self.locator_min_uniqueness_margin)
+            || self.locator_min_uniqueness_margin <= 0.0
+            || self.locator_min_uniqueness_margin > 2.0
         {
-            return Err(invalid("locator_min_uniqueness_margin 必须在 [0.0, 2.0]"));
+            return Err(invalid("locator_min_uniqueness_margin 必须为有限正值且 <= 2.0"));
         }
         if !self.empty_max_color_diff.is_finite()
             || !self.occupied_min_color_diff.is_finite()

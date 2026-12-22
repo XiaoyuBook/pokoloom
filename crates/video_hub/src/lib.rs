@@ -31,9 +31,10 @@ pub use hub::{
 };
 pub use pixels::{DEFAULT_PREVIEW_MAX_EDGE, PREVIEW_MAX_EDGE_TIERS, parse_preview_max_edge};
 pub use recording::{
-    ActionEvent, ActionKind, BoundedRecorder, FrameEncoding, FreezeInjectingReader, FreezeWindow,
-    InputRoute, RecordedFrame, RecordedPayload, RecorderStats, RecordingError, RecordingLimits,
-    RecordingManifest, RecordingReader, RecordingTap, RecordingWarning, StreamFrame, SuiteTier,
+    ActionEvent, ActionKind, BoundedRecorder, EvalPartition, FrameEncoding, FreezeInjectingReader,
+    FreezeWindow, InputRoute, RecordedFrame, RecordedPayload, RecorderStats, RecordingError,
+    RecordingLimits, RecordingManifest, RecordingReader, RecordingTap, RecordingWarning,
+    SessionStatus, StreamFrame, SuiteTier,
 };
 pub use worker::CaptureCancellation;
 

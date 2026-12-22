@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 use video_hub::{ActionEvent, ActionKind, PixelFormat as HubPixelFormat, RawFrame};
 use vision_ops::{
     pixel::{GrayImage, ImageView, PixelFormat as OpsPixelFormat, Plane, Rect, RgbaImage},
-    template::sobel_magnitude,
+    template::{MarginState, sobel_magnitude},
 };
 
 use crate::calibration::{LoadedCalibration, RectCfg, mean_rgb};
@@ -944,32 +944,47 @@ fn locate_target(view: &ImageView<'_>, cal: &LoadedCalibration) -> LocatorOutcom
     let Ok(score_map) = cal.locator.score_map(&search_rgba, &search_gray) else {
         return LocatorOutcome::Unavailable;
     };
-    let Some(peak) = score_map.peak_margin(cal.config.locator_min_peak_separation_px) else {
+    let top = score_map.top_k_with_margin(2, cal.config.locator_min_peak_separation_px);
+    let Some(&best) = top.candidates.first() else {
         return LocatorOutcome::Unavailable;
     };
-    if peak.best.score < cal.config.locator_min_score {
+    if best.score < cal.config.locator_min_score {
         return LocatorOutcome::NotFound {
-            best_score: peak.best.score,
+            best_score: best.score,
         };
     }
-    if let (Some(second), Some(margin)) = (peak.second, peak.margin)
-        && margin < cal.config.locator_min_uniqueness_margin
-    {
-        return LocatorOutcome::Ambiguous {
-            best_x: roi.x + peak.best.x,
-            best_y: roi.y + peak.best.y,
-            best_score: peak.best.score,
-            second_x: roi.x + second.x,
-            second_y: roi.y + second.y,
-            second_score: second.score,
-            margin,
-        };
-    }
-    LocatorOutcome::Located {
-        x: roi.x + peak.best.x,
-        y: roi.y + peak.best.y,
-        score: peak.best.score,
-        uniqueness_margin: peak.margin,
+    match top.margin {
+        MarginState::Computed(margin)
+            if margin > 0.0 && margin >= cal.config.locator_min_uniqueness_margin =>
+        {
+            LocatorOutcome::Located {
+                x: roi.x + best.x,
+                y: roi.y + best.y,
+                score: best.score,
+                uniqueness_margin: Some(margin),
+            }
+        }
+        MarginState::Computed(margin) => {
+            let second = top.candidates[1];
+            LocatorOutcome::Ambiguous {
+                best_x: roi.x + best.x,
+                best_y: roi.y + best.y,
+                best_score: best.score,
+                second_x: roi.x + second.x,
+                second_y: roi.y + second.y,
+                second_score: second.score,
+                margin,
+            }
+        }
+        MarginState::NotRequested | MarginState::NoRunnerUp => LocatorOutcome::Ambiguous {
+            best_x: roi.x + best.x,
+            best_y: roi.y + best.y,
+            best_score: best.score,
+            second_x: roi.x + best.x,
+            second_y: roi.y + best.y,
+            second_score: best.score,
+            margin: 0.0,
+        },
     }
 }
 
@@ -1135,8 +1150,11 @@ fn evaluate_post_place(
     }
 
     let neighbor_changed = max_neighbor_mad >= cal.config.post_place_max_neighbor_mad;
+    // 严格双端正证：放前基线已稳定为 Empty，放后不仅需像素变化达标，还须目标格真实转为 Occupied。
+    let target_now_occupied = classify_cell(view, snapshot.target_rect, cal) == CellState::Occupied;
     let target_changed = target_mad >= cal.config.post_place_min_target_mad
-        && target_ratio >= cal.config.post_place_min_target_changed_ratio;
+        && target_ratio >= cal.config.post_place_min_target_changed_ratio
+        && target_now_occupied;
 
     if neighbor_changed && !target_changed {
         return PostPlaceFrameEval::NeighborMisfire;

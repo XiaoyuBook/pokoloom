@@ -263,6 +263,58 @@ fn decode_jpeg_rgba(data: &[u8]) -> Option<Pixels> {
     decode_jpeg_rgba_with_buf(data, None)
 }
 
+/// 离线流式读取专用严格 MJPG 解码：使用 `zune-jpeg` 严格模式，显式限制最大宽高与解码字节上限，
+/// 核对 JPEG 头尺寸与录制帧头精确一致，禁止回退到容错补图路径。
+pub(crate) fn decode_mjpeg_strict(
+    data: &[u8],
+    expected_width: u32,
+    expected_height: u32,
+    max_width: usize,
+    max_height: usize,
+    max_decoded_bytes: usize,
+) -> Result<Pixels, VideoError> {
+    let options = DecoderOptions::default()
+        .set_strict_mode(true)
+        .set_max_width(max_width)
+        .set_max_height(max_height)
+        .jpeg_set_out_colorspace(ColorSpace::RGBA);
+    let mut decoder = zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(data), options);
+    decoder
+        .decode_headers()
+        .map_err(|err| backend(format!("严格 MJPG 头解析失败: {err}")))?;
+    let (width, height) = decoder
+        .dimensions()
+        .ok_or_else(|| backend("严格 MJPG 缺少图像尺寸"))?;
+    let width_u32 = u32::try_from(width).map_err(|_| VideoError::InvalidFrame)?;
+    let height_u32 = u32::try_from(height).map_err(|_| VideoError::InvalidFrame)?;
+    if width_u32 != expected_width || height_u32 != expected_height {
+        return Err(backend(format!(
+            "严格 MJPG 头尺寸 {width_u32}x{height_u32} 与记录头 {expected_width}x{expected_height} 不符"
+        )));
+    }
+    let stride = width.checked_mul(4).ok_or(VideoError::InvalidFrame)?;
+    let total = stride.checked_mul(height).ok_or(VideoError::InvalidFrame)?;
+    if total == 0 || total > max_decoded_bytes {
+        return Err(backend(format!(
+            "严格 MJPG 解码字节数 {total} 超出上限 {max_decoded_bytes}"
+        )));
+    }
+    let mut buf = Vec::new();
+    buf.try_reserve_exact(total)
+        .map_err(|_| backend("严格 MJPG 解码缓冲分配失败"))?;
+    buf.resize(total, 0);
+    decoder
+        .decode_into(&mut buf)
+        .map_err(|err| backend(format!("严格 MJPG 像素解码失败: {err}")))?;
+    Ok(Pixels {
+        width: width_u32,
+        height: height_u32,
+        format: PixelFormat::Rgba8,
+        planes: vec![PlaneLayout { offset: 0, stride }],
+        bytes: share(buf),
+    })
+}
+
 fn decode_jpeg_rgba_with_buf(data: &[u8], reuse: Option<Vec<u8>>) -> Option<Pixels> {
     let mut decoder =
         zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(data), jpeg_decoder_options());

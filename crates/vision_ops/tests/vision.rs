@@ -291,10 +291,19 @@ fn repeated_grid_cells_expose_zero_uniqueness_margin_until_distinct() {
         }
     }
     let unique = GrayImage::new(w, h, canvas).unwrap();
-    let unique_analysis = template.score_map(&unique).unwrap().peak_margin(8).unwrap();
+    let unique_map = template.score_map(&unique).unwrap();
+    let unique_analysis = unique_map.peak_margin(8).unwrap();
     assert_eq!((unique_analysis.best.x, unique_analysis.best.y), (20, 8));
     assert!(unique_analysis.best.score > 0.9999);
     assert!(unique_analysis.margin.unwrap() > 0.3);
+
+    // 验证 MarginState 三态：NotRequested / NoRunnerUp / Computed。
+    assert_eq!(unique_map.top_k_with_margin(1, 8).margin, MarginState::NotRequested);
+    assert_eq!(unique_map.top_k_with_margin(2, 100).margin, MarginState::NoRunnerUp);
+    assert!(matches!(
+        unique_map.top_k_with_margin(2, 8).margin,
+        MarginState::Computed(m) if m > 0.3
+    ));
 }
 
 #[test]

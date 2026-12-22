@@ -302,6 +302,7 @@ fn bench_shared_pixels_paired() {
         let new = || crate::pixels::share(input.clone());
         assert!(old()[..] == new()[..]);
         let mut times = [[0.0; 15]; 2];
+        #[allow(clippy::needless_range_loop)]
         for i in 0..15 {
             for index in [i % 2, 1 - i % 2] {
                 let start = Instant::now();

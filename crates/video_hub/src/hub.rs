@@ -597,6 +597,15 @@ impl LatestFrameHub {
     }
 
     fn publish_raw_at(&self, frame: Arc<RawFrame>, received: Instant) -> Result<(), VideoError> {
+        self.publish_raw_at_with_mjpeg(frame, received, None)
+    }
+
+    fn publish_raw_at_with_mjpeg(
+        &self,
+        frame: Arc<RawFrame>,
+        received: Instant,
+        original_mjpeg: Option<Arc<[u8]>>,
+    ) -> Result<(), VideoError> {
         frame.validate_layout()?;
         'outer: loop {
             let pre = self.snapshot.load();
@@ -643,8 +652,10 @@ impl LatestFrameHub {
                         }
                     }
                     drop(hooks);
-                    self.deliver_to_recording_tap(frame.video_generation, || {
-                        RecordedFrame::from_raw(frame.clone())
+                    // 与 on_publish 共存时优先透传原始 MJPG 字节，避免已解码帧覆盖压缩流。
+                    self.deliver_to_recording_tap(frame.video_generation, || match &original_mjpeg {
+                        Some(mjpg) => RecordedFrame::from_raw_as_mjpg(&frame, mjpg.clone()),
+                        None => RecordedFrame::from_raw(frame.clone()),
                     });
                     self.wake.notify();
                     return Ok(());
@@ -703,7 +714,9 @@ impl LatestFrameHub {
                 drop(hooks);
                 // 存在同步发布钩子时立即解码；失败则静默丢弃，与采集端解码失败不发布一致（可能留下诊断序号空洞）。
                 return match pending.materialize_with_reuse(|| self.take_reusable_buffer()) {
-                    Some(frame) => self.publish_raw_at(frame, received),
+                    Some(frame) => {
+                        self.publish_raw_at_with_mjpeg(frame, received, Some(pending.data.clone()))
+                    }
                     None => Ok(()),
                 };
             }
