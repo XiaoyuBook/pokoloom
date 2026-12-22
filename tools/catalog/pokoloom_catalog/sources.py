@@ -19,6 +19,8 @@ from .models import (
     ALLOWED_VERIFICATION_LEVELS,
     COORDINATE_SYSTEM,
     GEOMETRY_AUTHORITY,
+    PINNED_XZONN_COMMIT,
+    PINNED_XZONN_LICENSE,
     PINNED_XZONN_REPO,
     RESERVED_UPSTREAM_SOURCE_IDS,
     SCHEMA_VERSION,
@@ -27,13 +29,13 @@ from .models import (
     CatalogFormatError,
     CatalogIOError,
     compute_rotation,
+    format_safe_os_error,
     parse_ascii_positive_int,
     parse_dimensions,
     validate_source_identity,
 )
 
 # Trusted tool-side baselines for Xzonn/PokemonPokopiaDatabase@63e362cb
-PINNED_XZONN_COMMIT = "63e362cb"
 PINNED_XZONN_BASELINES: dict[str, dict[str, Any]] = {
     "item.txt": {
         "sha256": "f3761450a0dae6d5780b390f462685586e89551856925cca4e12c1908eda5fe6",
@@ -120,15 +122,17 @@ LOCAL_RECIPES_COLUMNS = frozenset(
 
 
 def load_json_strict(path: Path) -> Any:
-    """Load JSON while rejecting duplicate object keys, invalid UTF-8, and non-finite constants."""
+    """Load JSON while rejecting duplicate object keys, invalid UTF-8, overlong ints, and non-finite constants."""
     if not path.is_file():
         raise CatalogIOError(f"Missing required JSON file: {path.name}")
     try:
         raw = path.read_text(encoding="utf-8-sig")
     except UnicodeDecodeError as exc:
-        raise CatalogFormatError(f"Invalid UTF-8 encoding in {path.name}: {exc}") from exc
+        raise CatalogFormatError(f"Invalid UTF-8 encoding in {path.name}") from exc
     except OSError as exc:
-        raise CatalogIOError(f"Failed to read JSON file {path.name}: {exc}") from exc
+        raise CatalogIOError(
+            f"Failed to read JSON file {path.name}: {format_safe_os_error(exc)}"
+        ) from exc
 
     def _reject_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         result: dict[str, Any] = {}
@@ -149,8 +153,8 @@ def load_json_strict(path: Path) -> Any:
         )
     except CatalogError:
         raise
-    except json.JSONDecodeError as exc:
-        raise CatalogFormatError(f"Invalid JSON in {path.name}: {exc}") from exc
+    except (json.JSONDecodeError, ValueError) as exc:
+        raise CatalogFormatError(f"Invalid JSON or unrepresentable value in {path.name}") from exc
 
 
 def _normalize_utf8_lf(path: Path) -> tuple[str, str]:
@@ -159,11 +163,13 @@ def _normalize_utf8_lf(path: Path) -> tuple[str, str]:
     try:
         raw = path.read_bytes()
     except OSError as exc:
-        raise CatalogIOError(f"Failed to read input file {path.name}: {exc}") from exc
+        raise CatalogIOError(
+            f"Failed to read input file {path.name}: {format_safe_os_error(exc)}"
+        ) from exc
     try:
         text = raw.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
     except UnicodeDecodeError as exc:
-        raise CatalogFormatError(f"Invalid UTF-8 encoding in {path.name}: {exc}") from exc
+        raise CatalogFormatError(f"Invalid UTF-8 encoding in {path.name}") from exc
     sha256 = hashlib.sha256(text.encode("utf-8")).hexdigest()
     return text, sha256
 
@@ -500,7 +506,7 @@ class XzonnTsvSourceAdapter:
             source_obj: dict[str, Any] = {
                 "source_id": "xzonn_pokopia_db",
                 "name": "Xzonn/PokemonPokopiaDatabase (3.0.0 objective fields)",
-                "license": "GPL-3.0-only",
+                "license": PINNED_XZONN_LICENSE,
                 "kind": "upstream_pinned",
                 "upstream_repo": PINNED_XZONN_REPO,
                 "upstream_commit": PINNED_XZONN_COMMIT,

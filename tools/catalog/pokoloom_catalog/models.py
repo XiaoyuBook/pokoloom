@@ -38,6 +38,8 @@ ALLOWED_TERRAIN_CLASSES = ("natural_terrain", "building_block", "liquid")
 CATALOG_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 ASSET_KEY_RE = re.compile(r"^[a-z0-9_]+:[a-z0-9_/-]+$")
 PINNED_XZONN_REPO = "Xzonn/PokemonPokopiaDatabase"
+PINNED_XZONN_COMMIT = "63e362cb"
+PINNED_XZONN_LICENSE = "GPL-3.0-only"
 RESERVED_UPSTREAM_SOURCE_IDS = frozenset(("xzonn_pokopia_db",))
 _DIMENSIONS_RE = re.compile(r"^\s*([1-9][0-9]*)\s*[×xX]\s*([1-9][0-9]*)\s*[×xX]\s*([1-9][0-9]*)\s*$")
 
@@ -75,14 +77,26 @@ def is_strict_positive_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 1
 
 
+def format_safe_os_error(exc: OSError) -> str:
+    """Format OSError using only exception type and errno (never filename/filename2 paths)."""
+    if exc.errno is not None:
+        return f"{type(exc).__name__}(errno={exc.errno})"
+    return type(exc).__name__
+
+
 def parse_ascii_positive_int(raw: str, field_name: str, context: str) -> int:
-    """Strictly parse ASCII base-10 positive integer (rejects Unicode superscripts like '²')."""
+    """Strictly parse ASCII base-10 positive integer (rejects Unicode superscripts and overlong ints)."""
     val = raw.strip()
     if not (val and val.isascii() and val.isdigit()):
-        raise CatalogFormatError(f"Invalid positive integer {field_name}={raw!r} in {context}")
-    num = int(val)
+        raise CatalogFormatError(f"Invalid positive integer {field_name}={raw[:32]!r} in {context}")
+    try:
+        num = int(val)
+    except ValueError as exc:
+        raise CatalogFormatError(
+            f"Unrepresentable integer {field_name} (exceeds digit limit) in {context}"
+        ) from exc
     if num < 1:
-        raise CatalogFormatError(f"Invalid positive integer {field_name}={raw!r} in {context}")
+        raise CatalogFormatError(f"Invalid positive integer {field_name}={raw[:32]!r} in {context}")
     return num
 
 
@@ -92,6 +106,7 @@ def validate_source_identity(src: Mapping[str, Any], context: str) -> None:
     source_id = src.get("source_id")
     upstream_repo = src.get("upstream_repo")
     upstream_commit = src.get("upstream_commit")
+    license_str = src.get("license")
 
     if kind in ("original_sample", "synthetic_fixture"):
         if source_id in RESERVED_UPSTREAM_SOURCE_IDS:
@@ -111,14 +126,26 @@ def validate_source_identity(src: Mapping[str, Any], context: str) -> None:
             raise CatalogFormatError(
                 f"upstream_pinned source requires non-empty upstream_commit in {context}"
             )
-        if source_id == "xzonn_pokopia_db" and upstream_repo != PINNED_XZONN_REPO:
-            raise CatalogFormatError(
-                f"source_id 'xzonn_pokopia_db' requires upstream_repo={PINNED_XZONN_REPO!r} in {context}"
-            )
-        if upstream_repo == PINNED_XZONN_REPO and source_id != "xzonn_pokopia_db":
-            raise CatalogFormatError(
-                f"upstream_repo {PINNED_XZONN_REPO!r} requires source_id='xzonn_pokopia_db' in {context}"
-            )
+        is_xzonn = source_id == "xzonn_pokopia_db" or upstream_repo == PINNED_XZONN_REPO
+        if is_xzonn:
+            if source_id != "xzonn_pokopia_db":
+                raise CatalogFormatError(
+                    f"upstream_repo {PINNED_XZONN_REPO!r} requires source_id='xzonn_pokopia_db' in {context}"
+                )
+            if upstream_repo != PINNED_XZONN_REPO:
+                raise CatalogFormatError(
+                    f"source_id 'xzonn_pokopia_db' requires upstream_repo={PINNED_XZONN_REPO!r} in {context}"
+                )
+            if upstream_commit != PINNED_XZONN_COMMIT:
+                raise CatalogFormatError(
+                    f"Unsupported Xzonn upstream_commit {upstream_commit!r} in {context} "
+                    f"(expected pinned commit {PINNED_XZONN_COMMIT!r})"
+                )
+            if license_str != PINNED_XZONN_LICENSE:
+                raise CatalogComplianceError(
+                    f"Xzonn pinned source license mismatch in {context}: "
+                    f"expected {PINNED_XZONN_LICENSE!r}, got {license_str!r}"
+                )
 
 
 def parse_dimensions(text: str) -> dict[str, int]:
@@ -127,8 +154,11 @@ def parse_dimensions(text: str) -> dict[str, int]:
         raise CatalogFormatError(f"Invalid dimensions value (expected string): {text!r}")
     match = _DIMENSIONS_RE.match(text)
     if not match:
-        raise CatalogFormatError(f"Invalid dimensions format: {text!r}")
-    width, height, depth = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+        raise CatalogFormatError(f"Invalid dimensions format: {text[:64]!r}")
+    try:
+        width, height, depth = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+    except ValueError as exc:
+        raise CatalogFormatError("Dimensions axis exceeds integer digit limit") from exc
     return {"width": width, "height": height, "depth": depth}
 
 

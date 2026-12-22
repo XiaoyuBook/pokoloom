@@ -4,11 +4,13 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import errno
 import io
 import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -675,6 +677,238 @@ class TestCatalogPipeline(unittest.TestCase):
                 )
             self.assertEqual(c4, 2)
             self.assertNotIn("Traceback", err4.getvalue())
+
+    def test_pinned_xzonn_commit_and_license_consistency_without_locking_other_sources(self) -> None:
+        """Round 3 Item 03: Xzonn pinned source must match commit 63e362cb (exit 2 otherwise)
+        and license GPL-3.0-only (exit 3 otherwise), while non-Xzonn upstream_pinned sources remain allowed.
+        """
+        base = json.loads(SAMPLE_CATALOG_PATH.read_text(encoding="utf-8"))
+
+        def make_xzonn_catalog(commit: str, lic: str) -> dict:
+            d = copy.deepcopy(base)
+            d["sources"][0].update(
+                {
+                    "source_id": "xzonn_pokopia_db",
+                    "license": lic,
+                    "kind": "upstream_pinned",
+                    "upstream_repo": "Xzonn/PokemonPokopiaDatabase",
+                    "upstream_commit": commit,
+                }
+            )
+            for b in ("placeables", "items", "recipes"):
+                for e in d[b]:
+                    e["provenance"]["source_id"] = "xzonn_pokopia_db"
+                    e["provenance"]["license"] = lic
+            for p in d["placeables"]:
+                p["verification"]["level"] = "upstream_static"
+                p["placement_support"] = {
+                    "auto_build_supported": False,
+                    "install_type": "unknown",
+                    "unsupported_reason": "install_type_and_rotation_unverified",
+                }
+            return d
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            # Valid Xzonn pinned positive control
+            p_ok = t / "xzonn_ok.json"
+            p_ok.write_text(json.dumps(make_xzonn_catalog("63e362cb", "GPL-3.0-only"), ensure_ascii=False), encoding="utf-8")
+            self.assertEqual(cli.main(["validate", "--input", str(p_ok)]), 0)
+            self.assertEqual(cli.main(["bom", "--input", str(p_ok), "--demand", "blk_brick=1"]), 0)
+
+            # Floating ref / mismatched commit -> exit 2 on validate and bom
+            for bad_commit in ("main", "12345678"):
+                with self.subTest(bad_commit=bad_commit):
+                    p = t / f"bad_commit_{bad_commit}.json"
+                    p.write_text(
+                        json.dumps(make_xzonn_catalog(bad_commit, "GPL-3.0-only"), ensure_ascii=False),
+                        encoding="utf-8",
+                    )
+                    self.assertEqual(cli.main(["validate", "--input", str(p)]), 2)
+                    self.assertEqual(cli.main(["bom", "--input", str(p), "--demand", "blk_brick=1"]), 2)
+
+            # Mismatched license (MIT on source + all entries) -> exit 3 on validate and bom
+            p_mit = t / "bad_license_mit.json"
+            p_mit.write_text(
+                json.dumps(make_xzonn_catalog("63e362cb", "MIT"), ensure_ascii=False),
+                encoding="utf-8",
+            )
+            self.assertEqual(cli.main(["validate", "--input", str(p_mit)]), 3)
+            self.assertEqual(cli.main(["bom", "--input", str(p_mit), "--demand", "blk_brick=1"]), 3)
+
+            # Non-Xzonn upstream_pinned source is NOT locked to Xzonn commit/license
+            other = make_xzonn_catalog("abcdef12", "GPL-3.0-or-later")
+            other["sources"][0]["source_id"] = "other_upstream"
+            other["sources"][0]["upstream_repo"] = "example/other-db"
+            for b in ("placeables", "items", "recipes"):
+                for e in other[b]:
+                    e["provenance"]["source_id"] = "other_upstream"
+            p_other = t / "other_upstream.json"
+            p_other.write_text(json.dumps(other, ensure_ascii=False), encoding="utf-8")
+            self.assertEqual(cli.main(["validate", "--input", str(p_other)]), 0)
+
+    def test_os_errors_never_leak_absolute_paths_or_tracebacks(self) -> None:
+        """Round 3 Item 06a: real parent-is-file error and OSError with filename/filename2
+        must exit 1, preserve old catalog, leave zero temp files, and emit no absolute paths or Traceback.
+        """
+        old_cat = b'{"keep":"safe"}\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            marker = t.name  # unique temp directory name that must not appear in stderr
+            block_file = t / "block"
+            block_file.write_text("not a dir", encoding="utf-8")
+            out_p = t / "catalog.json"
+            out_p.write_bytes(old_cat)
+
+            # Real filesystem error: --report under regular file 'block' (build & validate)
+            err_b = io.StringIO()
+            with contextlib.redirect_stderr(err_b):
+                cb = cli.main(
+                    [
+                        "build",
+                        "--adapter",
+                        "local_csv",
+                        "--input",
+                        str(SAMPLE_SOURCE_DIR),
+                        "--output",
+                        str(out_p),
+                        "--report",
+                        str(block_file / "report.json"),
+                    ]
+                )
+            self.assertEqual(cb, 1)
+            self.assertEqual(out_p.read_bytes(), old_cat)
+            self.assertNotIn("Traceback", err_b.getvalue())
+            self.assertNotIn(marker, err_b.getvalue())
+            self.assertEqual([p.name for p in t.glob("*.tmp")], [])
+
+            err_v = io.StringIO()
+            with contextlib.redirect_stderr(err_v):
+                cv = cli.main(
+                    [
+                        "validate",
+                        "--input",
+                        str(SAMPLE_CATALOG_PATH),
+                        "--report",
+                        str(block_file / "report.json"),
+                    ]
+                )
+            self.assertEqual(cv, 1)
+            self.assertNotIn("Traceback", err_v.getvalue())
+            self.assertNotIn(marker, err_v.getvalue())
+            self.assertEqual([p.name for p in t.glob("*.tmp")], [])
+
+            # Mocked OSError carrying explicit filename and filename2 during os.replace in validate
+            rep_p = t / "rep.json"
+            os_err = OSError(errno.EACCES, "denied", str(t / "src.tmp"), None, str(rep_p))
+            err_r = io.StringIO()
+            with mock.patch("pokoloom_catalog.builder.os.replace", side_effect=os_err):
+                with contextlib.redirect_stderr(err_r):
+                    cr = cli.main(
+                        [
+                            "validate",
+                            "--input",
+                            str(SAMPLE_CATALOG_PATH),
+                            "--report",
+                            str(rep_p),
+                        ]
+                    )
+            self.assertEqual(cr, 1)
+            self.assertNotIn("Traceback", err_r.getvalue())
+            self.assertNotIn(marker, err_r.getvalue())
+            self.assertEqual([p.name for p in t.glob("*.tmp")], [])
+
+    def test_overlong_integers_and_lone_surrogates_exit_2_without_traceback_or_paths(self) -> None:
+        """Round 3 Item 06b: >4300-digit ints and lone surrogates exit 2 cleanly in real subprocesses;
+        valid surrogate pairs pass.
+        """
+        cli_script = str(TOOLS_CATALOG_DIR / "cli.py")
+        big_digits = "9" * (sys.get_int_max_str_digits() + 1)
+        old_cat = b'{"keep":"intact"}\n'
+
+        def run_cli(*args: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", cli_script, *args],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            )
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            marker = t.name
+
+            # 1) 4301 digits in recipes.csv quantity
+            s1 = t / "s1"
+            shutil.copytree(SAMPLE_SOURCE_DIR, s1)
+            rp = s1 / "recipes.csv"
+            rp.write_text(rp.read_text("utf-8").replace("mat_stone,2", f"mat_stone,{big_digits}", 1), "utf-8")
+            o1 = t / "o1.json"
+            o1.write_bytes(old_cat)
+            r1 = run_cli("build", "--adapter", "local_csv", "--input", str(s1), "--output", str(o1))
+            self.assertEqual(r1.returncode, 2)
+            self.assertEqual(o1.read_bytes(), old_cat)
+            self.assertNotIn("Traceback", r1.stderr)
+            self.assertNotIn(marker, r1.stderr)
+
+            # 2) 4301 digits in placeables.csv dimensions axis
+            s2 = t / "s2"
+            shutil.copytree(SAMPLE_SOURCE_DIR, s2)
+            pp = s2 / "placeables.csv"
+            pp.write_text(pp.read_text("utf-8").replace("1×1×1", f"{big_digits}×1×1", 1), "utf-8")
+            o2 = t / "o2.json"
+            o2.write_bytes(old_cat)
+            r2 = run_cli("build", "--adapter", "local_csv", "--input", str(s2), "--output", str(o2))
+            self.assertEqual(r2.returncode, 2)
+            self.assertEqual(o2.read_bytes(), old_cat)
+            self.assertNotIn("Traceback", r2.stderr)
+            self.assertNotIn(marker, r2.stderr)
+
+            # 3) 4301 digits as JSON integer in validate
+            p3 = t / "big_int.json"
+            p3.write_text(
+                SAMPLE_CATALOG_PATH.read_text("utf-8").replace('"output_quantity": 10', f'"output_quantity": {big_digits}', 1),
+                "utf-8",
+            )
+            r3 = run_cli("validate", "--input", str(p3))
+            self.assertEqual(r3.returncode, 2)
+            self.assertNotIn("Traceback", r3.stderr)
+            self.assertNotIn(marker, r3.stderr)
+
+            # 4) 4301 digits in --demand
+            r4 = run_cli("bom", "--input", str(SAMPLE_CATALOG_PATH), "--demand", f"blk_brick={big_digits}")
+            self.assertEqual(r4.returncode, 2)
+            self.assertNotIn("Traceback", r4.stderr)
+            self.assertNotIn(marker, r4.stderr)
+
+            # 5) Lone high surrogate \ud800 in source.json notes -> exit 2, old catalog untouched
+            s5 = t / "s5"
+            shutil.copytree(SAMPLE_SOURCE_DIR, s5)
+            sp5 = s5 / "source.json"
+            sp5.write_text(
+                sp5.read_text("utf-8").replace('"PokoLoom Contributors"', '"\\ud800"', 1),
+                "utf-8",
+            )
+            o5 = t / "o5.json"
+            o5.write_bytes(old_cat)
+            r5 = run_cli("build", "--adapter", "local_csv", "--input", str(s5), "--output", str(o5))
+            self.assertEqual(r5.returncode, 2)
+            self.assertEqual(o5.read_bytes(), old_cat)
+            self.assertNotIn("Traceback", r5.stderr)
+            self.assertNotIn(marker, r5.stderr)
+
+            # 6) Valid surrogate pair \ud83d\ude00 -> passes build & validate
+            s6 = t / "s6"
+            shutil.copytree(SAMPLE_SOURCE_DIR, s6)
+            sp6 = s6 / "source.json"
+            sp6.write_text(
+                sp6.read_text("utf-8").replace('"PokoLoom Contributors"', '"PokoLoom \\ud83d\\ude00"', 1),
+                "utf-8",
+            )
+            o6 = t / "o6.json"
+            r6 = run_cli("build", "--adapter", "local_csv", "--input", str(s6), "--output", str(o6))
+            self.assertEqual(r6.returncode, 0, msg=r6.stderr)
+            self.assertEqual(run_cli("validate", "--input", str(o6)).returncode, 0)
 
 
 if __name__ == "__main__":

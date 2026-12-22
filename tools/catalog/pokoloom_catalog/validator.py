@@ -141,21 +141,31 @@ class ValidationReport:
         }
 
 
+def _check_valid_utf8_str(value: str, path: str) -> None:
+    try:
+        value.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise CatalogFormatError(f"Invalid lone Unicode surrogate at {path}") from exc
+
+
 def _scan_redline_and_finite(obj: Any, path: str = "$") -> None:
     if isinstance(obj, float):
         if math.isnan(obj) or math.isinf(obj):
             raise CatalogFormatError(f"Non-finite number at {path} is forbidden")
     elif isinstance(obj, str):
+        _check_valid_utf8_str(obj, path)
         if _FORBIDDEN_CONTENT_RE.search(obj):
             raise CatalogComplianceError(
                 f"Redline compliance violation at {path}: URL or media file reference is forbidden"
             )
     elif isinstance(obj, dict):
         for k, v in obj.items():
-            if isinstance(k, str) and _FORBIDDEN_CONTENT_RE.search(k):
-                raise CatalogComplianceError(
-                    f"Redline compliance violation at {path}: URL or media file reference in key is forbidden"
-                )
+            if isinstance(k, str):
+                _check_valid_utf8_str(k, f"{path}.<key>")
+                if _FORBIDDEN_CONTENT_RE.search(k):
+                    raise CatalogComplianceError(
+                        f"Redline compliance violation at {path}: URL or media file reference in key is forbidden"
+                    )
             _scan_redline_and_finite(v, f"{path}.{k}")
     elif isinstance(obj, list):
         for i, v in enumerate(obj):

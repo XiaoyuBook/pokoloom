@@ -8,7 +8,7 @@ from pathlib import Path
 import tempfile
 from typing import Any, Mapping, Sequence
 
-from .models import CatalogFormatError, CatalogIOError
+from .models import CatalogFormatError, CatalogIOError, format_safe_os_error
 from .sources import SourceAdapter
 from .validator import ValidationReport, validate_catalog
 
@@ -63,6 +63,12 @@ def _stage_temp_file(target: Path, content: str) -> Path:
     """Stage UTF-8 LF content into a fsync'd temp file; cleans up on any write/fsync failure."""
     tmp_path: Path | None = None
     try:
+        encoded = content.encode("utf-8")
+    except UnicodeEncodeError as exc:
+        raise CatalogFormatError(
+            f"Unencodable UTF-8 content (lone surrogate) for {target.name}"
+        ) from exc
+    try:
         if target.exists() and target.is_dir():
             raise CatalogIOError(f"Target path is an existing directory: {target.name}")
         target.parent.mkdir(parents=True, exist_ok=True)
@@ -74,7 +80,7 @@ def _stage_temp_file(target: Path, content: str) -> Path:
             delete=False,
         ) as tmp_file:
             tmp_path = Path(tmp_file.name)
-            tmp_file.write(content.encode("utf-8"))
+            tmp_file.write(encoded)
             tmp_file.flush()
             os.fsync(tmp_file.fileno())
         ready_path = tmp_path
@@ -83,7 +89,9 @@ def _stage_temp_file(target: Path, content: str) -> Path:
     except CatalogIOError:
         raise
     except OSError as exc:
-        raise CatalogIOError(f"Failed to stage output file {target.name}: {exc}") from exc
+        raise CatalogIOError(
+            f"Failed to stage output file {target.name}: {format_safe_os_error(exc)}"
+        ) from exc
     finally:
         _cleanup_temp(tmp_path)
 
@@ -103,10 +111,12 @@ def atomic_write_text(target: Path, content: str) -> None:
         tmp_path = _stage_temp_file(target, content)
         os.replace(tmp_path, target)
         tmp_path = None
-    except CatalogIOError:
+    except (CatalogIOError, CatalogFormatError):
         raise
     except OSError as exc:
-        raise CatalogIOError(f"Failed to commit output file {target}: {exc}") from exc
+        raise CatalogIOError(
+            f"Failed to commit output file {target.name}: {format_safe_os_error(exc)}"
+        ) from exc
     finally:
         _cleanup_temp(tmp_path)
 
@@ -120,6 +130,7 @@ def atomic_write_outputs(
     """Stage all temp files first, commit secondary report BEFORE main catalog, clean up on failure."""
     tmp_primary: Path | None = None
     tmp_report: Path | None = None
+    active_target_name = primary_target.name
     try:
         if report_target is not None and report_content is not None:
             tmp_report = _stage_temp_file(report_target, report_content)
@@ -127,15 +138,19 @@ def atomic_write_outputs(
 
         # Commit report FIRST so any report failure leaves existing primary catalog untouched
         if report_target is not None and tmp_report is not None:
+            active_target_name = report_target.name
             os.replace(tmp_report, report_target)
             tmp_report = None
 
+        active_target_name = primary_target.name
         os.replace(tmp_primary, primary_target)
         tmp_primary = None
-    except CatalogIOError:
+    except (CatalogIOError, CatalogFormatError):
         raise
     except OSError as exc:
-        raise CatalogIOError(f"Failed to commit output files: {exc}") from exc
+        raise CatalogIOError(
+            f"Failed to commit output file {active_target_name}: {format_safe_os_error(exc)}"
+        ) from exc
     finally:
         _cleanup_temp(tmp_report)
         _cleanup_temp(tmp_primary)
