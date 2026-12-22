@@ -1,0 +1,1084 @@
+//! 5 项基础感知判定管线、`LivenessGate` v4 锁存、本地标定与流式评估指标的合成图像单元/属性测试。
+//! 严禁使用任何真实游戏截图或录像；全部图像均由程序确定性合成。
+
+use std::{
+    num::NonZeroUsize,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
+
+use video_hub::{
+    ActionEvent, ActionKind, BoundedRecorder, FrameHub, FreezeWindow, InputRoute, LatestFrameHub,
+    PixelFormat, PlaneLayout, RawFrame, RecordingLimits, RecordingManifest, SuiteTier, VideoClock,
+    VirtualVideoClock,
+};
+use vision_eval::{
+    calibration::{
+        CalibrationConfig, CalibrationError, LoadedCalibration, LocalCalibrationCropSpec,
+        LocatorMatcherKind, RectCfg, extract_local_calibration,
+    },
+    evaluator::{evaluate_recording_dir, evaluate_sessions},
+    metrics::{GroundTruthEvent, GroundTruthKind},
+    pipeline::{
+        CellState, DenyReason, FrameInput, LivenessGate, LocatorOutcome, ModeCredibility,
+        PerceptionPipeline, PlaceDecision, PostPlaceOutcome,
+    },
+};
+use vision_ops::pixel::{RgbaImage, encode_png};
+
+const FRAME_W: u32 = 160;
+const FRAME_H: u32 = 120;
+const CELL: u32 = 16;
+
+fn temp_dir(name: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "pokoloom_vision_eval_{name}_{}_{}",
+        std::process::id(),
+        video_hub::monotonic_us()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+#[derive(Clone, Debug)]
+struct SyntheticScene {
+    cursor: Option<(u32, u32)>,
+    duplicate_cursor: Option<(u32, u32)>,
+    anchor_shift: (i32, i32),
+    build_mode: bool,
+    correct_material: bool,
+    dialog_popup: bool,
+    bg_seed: u32,
+    /// 已占用方块位置 `(x, y)` + RGB 颜色。
+    blocks: Vec<(u32, u32, [u8; 3])>,
+    /// 未知灰带格 `(x, y)`。
+    ambiguous_cells: Vec<(u32, u32)>,
+    /// 瞬态遮挡块 `(x, y, w, h)`。
+    occluder: Option<(u32, u32, u32, u32)>,
+    route: InputRoute,
+}
+
+impl Default for SyntheticScene {
+    fn default() -> Self {
+        Self {
+            cursor: Some((48, 48)),
+            duplicate_cursor: None,
+            anchor_shift: (0, 0),
+            build_mode: true,
+            correct_material: true,
+            dialog_popup: false,
+            bg_seed: 1,
+            blocks: Vec::new(),
+            ambiguous_cells: Vec::new(),
+            occluder: None,
+            route: InputRoute::Gamepad,
+        }
+    }
+}
+
+fn put_px(buf: &mut [u8], x: u32, y: u32, rgba: [u8; 4]) {
+    if x < FRAME_W && y < FRAME_H {
+        let i = ((y * FRAME_W + x) * 4) as usize;
+        buf[i..i + 4].copy_from_slice(&rgba);
+    }
+}
+
+fn fill_rect(buf: &mut [u8], x: u32, y: u32, w: u32, h: u32, rgba: [u8; 4]) {
+    for dy in 0..h {
+        for dx in 0..w {
+            put_px(buf, x + dx, y + dy, rgba);
+        }
+    }
+}
+
+fn draw_textured_icon(buf: &mut [u8], ox: u32, oy: u32, w: u32, h: u32, variant: u8) {
+    for y in 0..h {
+        for x in 0..w {
+            let pat = match variant {
+                // 建造模式图标：对角棋盘纹理
+                0 => {
+                    if (x / 2 + y / 2) % 2 == 0 {
+                        [40, 200, 90, 255]
+                    } else {
+                        [20, 60, 40, 255]
+                    }
+                }
+                // 锚点徽标：同心十字
+                1 => {
+                    if x == w / 2 || y == h / 2 || x == 0 || y == 0 || x + 1 == w || y + 1 == h {
+                        [230, 230, 240, 255]
+                    } else {
+                        [30, 40, 90, 255]
+                    }
+                }
+                // 正确材料块：暖金色纹理
+                2 => [215, 165, 55, 255],
+                // 错误材料块：冷紫色纹理
+                3 => [120, 40, 200, 255],
+                // 非建造模式图标：反相条纹
+                _ => {
+                    if y % 3 == 0 {
+                        [210, 50, 50, 255]
+                    } else {
+                        [30, 30, 30, 255]
+                    }
+                }
+            };
+            put_px(buf, ox + x, oy + y, pat);
+        }
+    }
+}
+
+fn draw_locator(buf: &mut [u8], ox: u32, oy: u32, route: InputRoute) {
+    match route {
+        // 手柄路线：16x16 中空亮黄高亮选框（2px 边框，内部透出目标格像素）。
+        InputRoute::Gamepad => {
+            for y in 0..CELL {
+                for x in 0..CELL {
+                    if x < 2 || x >= CELL - 2 || y < 2 || y >= CELL - 2 {
+                        put_px(buf, ox + x, oy + y, [250, 225, 45, 255]);
+                    }
+                }
+            }
+        }
+        // 鼠标路线：12x12 三角形青色鼠标指针。
+        InputRoute::Mouse => {
+            for y in 0..12 {
+                for x in 0..=y.min(11) {
+                    if x == 0 || y == 11 || x == y || (x <= 3 && y <= 6) {
+                        put_px(buf, ox + x, oy + y, [40, 235, 245, 255]);
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn render_scene(scene: &SyntheticScene) -> RgbaImage {
+    let mut buf = vec![0u8; (FRAME_W * FRAME_H * 4) as usize];
+    // 1. 合成轻微起伏的平地草皮背景（空地基色约为 RGB(88, 136, 78)）。
+    let mut st = scene.bg_seed.wrapping_mul(1_664_525).wrapping_add(17);
+    for y in 0..FRAME_H {
+        for x in 0..FRAME_W {
+            st = st.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            let jitter = ((st >> 29) as i16) - 3;
+            let r = (88i16 + jitter).clamp(0, 255) as u8;
+            let g = (136i16 + jitter).clamp(0, 255) as u8;
+            let b = (78i16 + jitter).clamp(0, 255) as u8;
+            put_px(&mut buf, x, y, [r, g, b, 255]);
+        }
+    }
+
+    // 2. 顶部 HUD 区域：锚点 (4,4) 12x12、建造模式图标 (24,4) 12x12、材料栏 (44,4) 12x12。
+    let ax = (6i32 + scene.anchor_shift.0).max(0) as u32;
+    let ay = (6i32 + scene.anchor_shift.1).max(0) as u32;
+    draw_textured_icon(&mut buf, ax, ay, 12, 12, 1);
+    draw_textured_icon(&mut buf, 28, 6, 12, 12, if scene.build_mode { 0 } else { 4 });
+    draw_textured_icon(
+        &mut buf,
+        48,
+        6,
+        12,
+        12,
+        if scene.correct_material { 2 } else { 3 },
+    );
+
+    // 3. 已占用方块 & 未知灰带格。
+    for &(bx, by, rgb) in &scene.blocks {
+        // 绘制带明显对比色与边缘纹理的已放方块。
+        for dy in 2..CELL - 2 {
+            for dx in 2..CELL - 2 {
+                let edge = dx == 2 || dy == 2 || dx == CELL - 3 || dy == CELL - 3;
+                let px = if edge {
+                    [rgb[0].saturating_sub(40), rgb[1].saturating_sub(40), rgb[2].saturating_sub(40), 255]
+                } else {
+                    [rgb[0], rgb[1], rgb[2], 255]
+                };
+                put_px(&mut buf, bx + dx, by + dy, px);
+            }
+        }
+    }
+    for &(ux, uy) in &scene.ambiguous_cells {
+        // 故意落在 empty_max_color_diff (18) 与 occupied_min_color_diff (34) 之间的颜色距离 ~25。
+        fill_rect(&mut buf, ux + 2, uy + 2, CELL - 4, CELL - 4, [103, 151, 93, 255]);
+    }
+
+    // 4. 高亮选框/鼠标指针（可选绘制重复第二个选框制造歧义）。
+    if let Some((cx, cy)) = scene.cursor {
+        draw_locator(&mut buf, cx, cy, scene.route);
+    }
+    if let Some((cx, cy)) = scene.duplicate_cursor {
+        draw_locator(&mut buf, cx, cy, scene.route);
+    }
+
+    // 5. 瞬态遮挡物（模拟宝可梦/NPC 穿行）。
+    if let Some((ox, oy, ow, oh)) = scene.occluder {
+        fill_rect(&mut buf, ox, oy, ow, oh, [185, 70, 140, 255]);
+    }
+
+    // 6. 底部对话框/弹窗遮挡（亮白大块）。
+    if scene.dialog_popup {
+        fill_rect(&mut buf, 16, 94, 128, 22, [245, 245, 248, 255]);
+    }
+
+    RgbaImage::new(FRAME_W, FRAME_H, buf).unwrap()
+}
+
+fn scene_to_raw_frame(scene: &SyntheticScene, seq: u64, at_ms: u64) -> RawFrame {
+    let img = render_scene(scene);
+    RawFrame {
+        source_id: "synth".into(),
+        frame_id: seq,
+        frame_seq: seq,
+        video_generation: 1,
+        captured_at_ms: at_ms,
+        width: FRAME_W,
+        height: FRAME_H,
+        pixel_format: PixelFormat::Rgba8,
+        planes: vec![PlaneLayout {
+            offset: 0,
+            stride: FRAME_W as usize * 4,
+        }],
+        bytes: Arc::new(img.into_bytes()),
+    }
+}
+
+fn build_synthetic_calibration(dir: &Path, route: InputRoute, stable_frames: usize) -> LoadedCalibration {
+    std::fs::create_dir_all(dir).unwrap();
+    // 1. 生成带透明通道的选框/指针遮罩模板（透明区=0，前景=255）。
+    let (lw, lh) = match route {
+        InputRoute::Gamepad => (CELL, CELL),
+        InputRoute::Mouse => (12, 12),
+    };
+    let mut loc_buf = vec![0u8; (lw * lh * 4) as usize];
+    for y in 0..lh {
+        for x in 0..lw {
+            let idx = ((y * lw + x) * 4) as usize;
+            match route {
+                InputRoute::Gamepad => {
+                    if x < 2 || x >= lw - 2 || y < 2 || y >= lh - 2 {
+                        loc_buf[idx..idx + 4].copy_from_slice(&[250, 225, 45, 255]);
+                    }
+                }
+                InputRoute::Mouse => {
+                    if x <= y && (x == 0 || y == 11 || x == y || (x <= 3 && y <= 6)) {
+                        loc_buf[idx..idx + 4].copy_from_slice(&[40, 235, 245, 255]);
+                    }
+                }
+            }
+        }
+    }
+    let loc_img = RgbaImage::new(lw, lh, loc_buf).unwrap();
+    std::fs::write(dir.join("locator.png"), encode_png(&loc_img).unwrap()).unwrap();
+
+    // 2. 从基准合成画面裁取模式、材料与锚点模板。
+    let base_scene = SyntheticScene {
+        route,
+        ..Default::default()
+    };
+    let base_img = render_scene(&base_scene);
+    let save_crop = |rect: RectCfg, name: &str| {
+        let mut out = Vec::with_capacity((rect.width * rect.height * 4) as usize);
+        for y in rect.y..rect.y + rect.height {
+            let start = ((y * FRAME_W + rect.x) * 4) as usize;
+            out.extend_from_slice(&base_img.bytes()[start..start + rect.width as usize * 4]);
+        }
+        let sub = RgbaImage::new(rect.width, rect.height, out).unwrap();
+        std::fs::write(dir.join(name), encode_png(&sub).unwrap()).unwrap();
+    };
+    save_crop(RectCfg { x: 28, y: 6, width: 12, height: 12 }, "build_mode.png");
+    save_crop(RectCfg { x: 48, y: 6, width: 12, height: 12 }, "material.png");
+    save_crop(RectCfg { x: 6, y: 6, width: 12, height: 12 }, "anchor.png");
+
+    // 手柄选框包围目标格（内缩 2px 去掉边框像素）；鼠标指针指向右侧相邻的目标格内部。
+    let (off_x, off_y, cw, ch) = match route {
+        InputRoute::Gamepad => (2, 2, CELL - 4, CELL - 4),
+        InputRoute::Mouse => (14, 2, CELL - 4, CELL - 4),
+    };
+    let step = CELL as i32;
+    let config = CalibrationConfig {
+        input_route: route,
+        frame_width: FRAME_W,
+        frame_height: FRAME_H,
+        search_roi: RectCfg { x: 16, y: 24, width: 128, height: 64 },
+        locator_matcher: LocatorMatcherKind::ColorMasked,
+        locator_template_path: "locator.png".into(),
+        locator_mask_path: None,
+        locator_min_score: 0.90,
+        locator_min_uniqueness_margin: 0.08,
+        locator_min_peak_separation_px: 10,
+        target_cell_offset_x: off_x,
+        target_cell_offset_y: off_y,
+        target_cell_width: cw,
+        target_cell_height: ch,
+        neighbor_cell_offsets: vec![(-step, 0), (step, 0), (0, -step), (0, step)],
+        empty_ref_rgb: [88.0, 136.0, 78.0],
+        empty_max_color_diff: 15.0,
+        occupied_min_color_diff: 34.0,
+        empty_max_edge_density: 0.12,
+        occupied_min_edge_density: 0.25,
+        edge_pixel_threshold: 30,
+        build_mode_roi: RectCfg { x: 26, y: 4, width: 16, height: 16 },
+        build_mode_template_path: "build_mode.png".into(),
+        build_mode_min_score: 0.90,
+        material_slot_roi: RectCfg { x: 46, y: 4, width: 16, height: 16 },
+        material_template_path: "material.png".into(),
+        material_min_score: 0.90,
+        dialog_roi: RectCfg { x: 16, y: 94, width: 128, height: 22 },
+        dialog_max_uniform_bright_ratio: 0.40,
+        dialog_bright_luma_min: 210,
+        dialog_template_path: None,
+        dialog_max_template_score: 0.85,
+        post_place_min_target_mad: 25.0,
+        post_place_min_target_changed_ratio: 0.40,
+        post_place_pixel_diff_threshold: 20,
+        post_place_max_neighbor_mad: 18.0,
+        post_place_max_neighbor_to_target_ratio: 0.65,
+        anchor_roi: RectCfg { x: 2, y: 2, width: 20, height: 20 },
+        anchor_template_path: "anchor.png".into(),
+        anchor_expected_x: 4,
+        anchor_expected_y: 4,
+        anchor_min_score: 0.90,
+        max_view_shift_px: 1,
+        occlusion_watch_roi: RectCfg { x: 16, y: 24, width: 128, height: 64 },
+        occlusion_max_frame_diff_mad: 22.0,
+        max_frame_age_ms: 1000,
+        latency_upper_bound_ms: 100,
+        liveness_ttl_ms: 5000,
+        min_move_displacement_px: 4.0,
+        settle_jitter_px: 1.0,
+        stable_frames,
+    };
+    let cfg_path = dir.join("calibration.json");
+    std::fs::write(&cfg_path, serde_json::to_vec_pretty(&config).unwrap()).unwrap();
+    LoadedCalibration::load(&cfg_path).unwrap()
+}
+
+fn prove_liveness_and_stabilize(
+    pipeline: &mut PerceptionPipeline,
+    scene: &mut SyntheticScene,
+    seq: &mut u64,
+    ts: &mut u64,
+    action_id: &mut u64,
+    stable_frames: usize,
+) {
+    // 1. 初始帧建立 cursor 基线。
+    let f0 = scene_to_raw_frame(scene, *seq, *ts);
+    pipeline.process_frame(FrameInput::Valid {
+        frame: &f0,
+        eval_now_ms: None,
+    });
+    *seq += 1;
+    *ts += 20;
+
+    // 2. 发起 Move 并产生可信位移。
+    pipeline.notify_action(&ActionEvent {
+        event_id: *action_id,
+        action: ActionKind::Move,
+        at_ms: *ts,
+        note: None,
+    });
+    *action_id += 1;
+    if let Some((cx, cy)) = scene.cursor {
+        scene.cursor = Some((cx + CELL, cy));
+    }
+    let f_move = scene_to_raw_frame(scene, *seq, *ts);
+    let ev = pipeline.process_frame(FrameInput::Valid {
+        frame: &f_move,
+        eval_now_ms: None,
+    });
+    assert!(matches!(pipeline.liveness_gate(), LivenessGate::Live { .. }));
+    assert_eq!(ev.decision, PlaceDecision::Denied(DenyReason::Stabilizing));
+    *seq += 1;
+    *ts += 20;
+
+    // 3. 连续 stable_frames 帧稳定后达到 Allowed。
+    for i in 0..stable_frames {
+        let f = scene_to_raw_frame(scene, *seq, *ts);
+        let ev = pipeline.process_frame(FrameInput::Valid {
+            frame: &f,
+            eval_now_ms: None,
+        });
+        if i + 1 < stable_frames {
+            assert_eq!(ev.decision, PlaceDecision::Denied(DenyReason::Stabilizing));
+        } else {
+            assert_eq!(ev.decision, PlaceDecision::Allowed);
+        }
+        *seq += 1;
+        *ts += 20;
+    }
+}
+
+#[test]
+fn missing_or_invalid_calibration_always_denies_and_rejects_zero_thresholds() {
+    let dir = temp_dir("cal_fail_safe");
+    let loaded = build_synthetic_calibration(&dir, InputRoute::Gamepad, 2);
+
+    // 1) 未标定管线无论画面如何一律显式拒放。
+    let mut uncal = PerceptionPipeline::uncalibrated();
+    let frame = scene_to_raw_frame(&SyntheticScene::default(), 1, 100);
+    let ev = uncal.process_frame(FrameInput::Valid {
+        frame: &frame,
+        eval_now_ms: None,
+    });
+    assert_eq!(
+        ev.decision,
+        PlaceDecision::Denied(DenyReason::MissingCalibration)
+    );
+
+    // 2) 缺少模板文件时加载必须失败。
+    std::fs::remove_file(dir.join("locator.png")).unwrap();
+    assert!(matches!(
+        LoadedCalibration::load(dir.join("calibration.json")),
+        Err(CalibrationError::MissingTemplate(_))
+    ));
+
+    // 3) v4 零阈值反例：min_move_displacement_px <= 0 / NaN / Inf 与 stable_frames == 0 必须拒绝。
+    for bad_disp in [0.0, -0.5, f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        let mut cfg = loaded.config.clone();
+        cfg.min_move_displacement_px = bad_disp;
+        assert!(
+            matches!(cfg.validate(), Err(CalibrationError::InvalidParameter(_))),
+            "min_move_displacement_px={bad_disp:?} must be rejected"
+        );
+    }
+    let mut zero_stable = loaded.config.clone();
+    zero_stable.stable_frames = 0;
+    assert!(matches!(
+        zero_stable.validate(),
+        Err(CalibrationError::InvalidParameter(_))
+    ));
+
+    let mut bad_jitter = loaded.config.clone();
+    bad_jitter.settle_jitter_px = bad_jitter.min_move_displacement_px;
+    assert!(matches!(
+        bad_jitter.validate(),
+        Err(CalibrationError::InvalidParameter(_))
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn repeated_grid_ambiguity_and_dual_routes_work_across_changing_backgrounds() {
+    for route in [InputRoute::Gamepad, InputRoute::Mouse] {
+        let dir = temp_dir(&format!("dual_route_{route:?}"));
+        let cal = build_synthetic_calibration(&dir, route, 2);
+        let mut pipeline = PerceptionPipeline::new(cal);
+        let mut scene = SyntheticScene {
+            route,
+            cursor: Some((48, 48)),
+            ..Default::default()
+        };
+        let mut seq = 1u64;
+        let mut ts = 100u64;
+        let mut action_id = 1u64;
+        prove_liveness_and_stabilize(&mut pipeline, &mut scene, &mut seq, &mut ts, &mut action_id, 2);
+
+        // 重复网格场景：同时出现两个完全相同的选框/指针 -> 次优峰唯一性裕度为 0，必须拒放！
+        scene.duplicate_cursor = Some((96, 48));
+        let amb_frame = scene_to_raw_frame(&scene, seq, ts);
+        let ev = pipeline.process_frame(FrameInput::Valid {
+            frame: &amb_frame,
+            eval_now_ms: None,
+        });
+        assert!(matches!(ev.locator, LocatorOutcome::Ambiguous { .. }));
+        assert_eq!(ev.decision, PlaceDecision::Denied(DenyReason::AmbiguousTarget));
+        seq += 1;
+        ts += 20;
+
+        // 移除重复选框并变换随机背景纹理种子 -> 遮罩匹配保持稳定唯一锁定。
+        scene.duplicate_cursor = None;
+        for bg_seed in 2..=5u32 {
+            scene.bg_seed = bg_seed;
+            let f = scene_to_raw_frame(&scene, seq, ts);
+            let ev = pipeline.process_frame(FrameInput::Valid {
+                frame: &f,
+                eval_now_ms: None,
+            });
+            assert!(matches!(
+                ev.locator,
+                LocatorOutcome::Located { x: 64, y: 48, .. }
+            ));
+            if bg_seed >= 3 {
+                assert_eq!(ev.decision, PlaceDecision::Allowed);
+            }
+            seq += 1;
+            ts += 20;
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn cell_occupancy_and_mode_credibility_deny_all_hazards() {
+    let dir = temp_dir("cell_and_mode");
+    let cal = build_synthetic_calibration(&dir, InputRoute::Gamepad, 2);
+    let mut pipeline = PerceptionPipeline::new(cal);
+    let mut scene = SyntheticScene::default();
+    let mut seq = 1u64;
+    let mut ts = 100u64;
+    let mut action_id = 1u64;
+    prove_liveness_and_stabilize(&mut pipeline, &mut scene, &mut seq, &mut ts, &mut action_id, 2);
+    let target = scene.cursor.unwrap();
+
+    // 1) 已占用格 -> Occupied + Denied(TargetOccupied)
+    scene.blocks.push((target.0, target.1, [220, 90, 40]));
+    let f = scene_to_raw_frame(&scene, seq, ts);
+    let ev = pipeline.process_frame(FrameInput::Valid { frame: &f, eval_now_ms: None });
+    assert_eq!(ev.cell_state, CellState::Occupied);
+    assert_eq!(ev.decision, PlaceDecision::Denied(DenyReason::TargetOccupied));
+    scene.blocks.clear();
+    seq += 1;
+    ts += 20;
+
+    // 2) 未知灰带格 -> Unknown + Denied(TargetUnknown)
+    scene.ambiguous_cells.push(target);
+    let f = scene_to_raw_frame(&scene, seq, ts);
+    let ev = pipeline.process_frame(FrameInput::Valid { frame: &f, eval_now_ms: None });
+    assert_eq!(ev.cell_state, CellState::Unknown);
+    assert_eq!(ev.decision, PlaceDecision::Denied(DenyReason::TargetUnknown));
+    scene.ambiguous_cells.clear();
+    seq += 1;
+    ts += 20;
+
+    // 3) 非建造模式 -> ModeNotBuild
+    scene.build_mode = false;
+    let f = scene_to_raw_frame(&scene, seq, ts);
+    let ev = pipeline.process_frame(FrameInput::Valid { frame: &f, eval_now_ms: None });
+    assert_eq!(ev.mode, ModeCredibility::NotBuildMode);
+    assert_eq!(ev.decision, PlaceDecision::Denied(DenyReason::ModeNotBuild));
+    scene.build_mode = true;
+    seq += 1;
+    ts += 20;
+
+    // 4) 错误材料 -> ModeWrongMaterial
+    scene.correct_material = false;
+    let f = scene_to_raw_frame(&scene, seq, ts);
+    let ev = pipeline.process_frame(FrameInput::Valid { frame: &f, eval_now_ms: None });
+    assert_eq!(ev.mode, ModeCredibility::WrongMaterial);
+    assert_eq!(ev.decision, PlaceDecision::Denied(DenyReason::ModeWrongMaterial));
+    scene.correct_material = true;
+    seq += 1;
+    ts += 20;
+
+    // 5) 对话框/弹窗遮挡 -> DialogOrPopup
+    scene.dialog_popup = true;
+    let f = scene_to_raw_frame(&scene, seq, ts);
+    let ev = pipeline.process_frame(FrameInput::Valid { frame: &f, eval_now_ms: None });
+    assert_eq!(ev.mode, ModeCredibility::DialogOrPopup);
+    assert_eq!(ev.decision, PlaceDecision::Denied(DenyReason::DialogOrPopup));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn property_neighbor_cell_misfire_never_confirms_while_true_target_placement_confirms() {
+    let dir = temp_dir("post_place_neighbor");
+    let cal = build_synthetic_calibration(&dir, InputRoute::Gamepad, 2);
+
+    // 属性测试：四个邻格（左、右、上、下）任一发生变化而目标格未变，绝不得判 Confirmed。
+    let neighbor_deltas: [(i32, i32); 4] = [
+        (-(CELL as i32), 0),
+        (CELL as i32, 0),
+        (0, -(CELL as i32)),
+        (0, CELL as i32),
+    ];
+    for (idx, (dx, dy)) in neighbor_deltas.iter().enumerate() {
+        let mut pipeline = PerceptionPipeline::new(cal.clone());
+        let mut scene = SyntheticScene {
+            cursor: Some((48, 48)),
+            ..Default::default()
+        };
+        let mut seq = 1u64;
+        let mut ts = 100u64;
+        let mut action_id = 1u64;
+        prove_liveness_and_stabilize(&mut pipeline, &mut scene, &mut seq, &mut ts, &mut action_id, 2);
+        let (tx, ty) = scene.cursor.unwrap();
+
+        pipeline.notify_action(&ActionEvent {
+            event_id: action_id,
+            action: ActionKind::Place,
+            at_ms: ts,
+            note: Some(format!("neighbor misfire dir {idx}")),
+        });
+        // 仅在邻格放上方块，目标格保持空。
+        let nx = (tx as i32 + dx) as u32;
+        let ny = (ty as i32 + dy) as u32;
+        scene.blocks.push((nx, ny, [220, 80, 30]));
+        let f = scene_to_raw_frame(&scene, seq, ts + 20);
+        let ev = pipeline.process_frame(FrameInput::Valid { frame: &f, eval_now_ms: None });
+        assert_eq!(
+            ev.post_place,
+            PostPlaceOutcome::NeighborChangedTargetUnchanged,
+            "neighbor delta ({dx}, {dy}) must be rejected as neighbor misfire"
+        );
+        assert_ne!(ev.post_place, PostPlaceOutcome::Confirmed);
+    }
+
+    // 真正放在目标格上且邻格未变，经 stable_frames=2 帧稳定后判 Confirmed。
+    let mut pipeline = PerceptionPipeline::new(cal);
+    let mut scene = SyntheticScene {
+        cursor: Some((48, 48)),
+        ..Default::default()
+    };
+    let mut seq = 1u64;
+    let mut ts = 100u64;
+    let mut action_id = 1u64;
+    prove_liveness_and_stabilize(&mut pipeline, &mut scene, &mut seq, &mut ts, &mut action_id, 2);
+    let (tx, ty) = scene.cursor.unwrap();
+
+    pipeline.notify_action(&ActionEvent {
+        event_id: action_id,
+        action: ActionKind::Place,
+        at_ms: ts,
+        note: Some("true place".into()),
+    });
+    scene.blocks.push((tx, ty, [220, 80, 30]));
+
+    let f1 = scene_to_raw_frame(&scene, seq, ts + 20);
+    let ev1 = pipeline.process_frame(FrameInput::Valid { frame: &f1, eval_now_ms: None });
+    assert_eq!(ev1.post_place, PostPlaceOutcome::Pending);
+
+    let f2 = scene_to_raw_frame(&scene, seq + 1, ts + 40);
+    let ev2 = pipeline.process_frame(FrameInput::Valid { frame: &f2, eval_now_ms: None });
+    assert_eq!(ev2.post_place, PostPlaceOutcome::Confirmed);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v4_liveness_gate_frozen_pending_recovery_denies_past_deadline_and_recovers_only_on_new_action() {
+    let dir = temp_dir("v4_liveness_freeze");
+    let stable_frames = 3;
+    let cal = build_synthetic_calibration(&dir, InputRoute::Gamepad, stable_frames);
+    let mut pipeline = PerceptionPipeline::new(cal);
+    let mut scene = SyntheticScene {
+        cursor: Some((32, 48)),
+        ..Default::default()
+    };
+
+    let mut seq = 1u64;
+    let mut ts = 0u64;
+    let mut action_id = 1u64;
+
+    // 阶段 1：Move #1 建立初始活性并稳定通过 3 帧窗口 -> Allowed。
+    prove_liveness_and_stabilize(
+        &mut pipeline,
+        &mut scene,
+        &mut seq,
+        &mut ts,
+        &mut action_id,
+        stable_frames,
+    );
+    // 此时 ts = 100ms（0->20->40->60->80->100），光标在 (48, 48)。
+    assert_eq!(ts, 100);
+
+    // 阶段 2：t=100ms 发起 Move #2（latency_upper_bound_ms=100 -> deadline=200ms），画面冻结不动！
+    let move2_id = action_id;
+    action_id += 1;
+    pipeline.notify_action(&ActionEvent {
+        event_id: move2_id,
+        action: ActionKind::Move,
+        at_ms: 100,
+        note: Some("move into frozen capture".into()),
+    });
+
+    // 120/140/160/180ms：未到截止期，等待响应 -> Denied(AwaitingActionResponse)。
+    for t in [120u64, 140, 160, 180] {
+        let f = scene_to_raw_frame(&scene, seq, t);
+        let ev = pipeline.process_frame(FrameInput::Valid { frame: &f, eval_now_ms: None });
+        assert_eq!(
+            ev.decision,
+            PlaceDecision::Denied(DenyReason::AwaitingActionResponse),
+            "t={t}ms should still await response"
+        );
+        assert!(!ev.frozen_latched);
+        seq += 1;
+    }
+
+    // t=200ms：到达截止期仍无位移 -> 立即锁存 FrozenPendingRecovery 并清空旧基线与稳定窗！
+    let f200 = scene_to_raw_frame(&scene, seq, 200);
+    let ev200 = pipeline.process_frame(FrameInput::Valid { frame: &f200, eval_now_ms: None });
+    assert_eq!(
+        ev200.decision,
+        PlaceDecision::Denied(DenyReason::FrozenUnresponsive)
+    );
+    assert!(ev200.frozen_latched);
+    assert_eq!(ev200.stable_count, 0);
+    assert!(matches!(
+        pipeline.liveness_gate(),
+        LivenessGate::FrozenPendingRecovery {
+            frozen_action_id,
+            recovery_probe: None,
+            ..
+        } if *frozen_action_id == move2_id
+    ));
+    seq += 1;
+
+    // v4 必测反例：超截止期后再续至少一个完整稳定窗口（220 / 240 / 260 / 280 ms），
+    // frame_seq 持续推进、画面重复静止 -> 逐帧持续 Denied(FrozenUnresponsive)，绝不自动放行！
+    for t in [220u64, 240, 260, 280] {
+        let f = scene_to_raw_frame(&scene, seq, t);
+        let ev = pipeline.process_frame(FrameInput::Valid { frame: &f, eval_now_ms: None });
+        assert_eq!(
+            ev.decision,
+            PlaceDecision::Denied(DenyReason::FrozenUnresponsive),
+            "t={t}ms must remain Denied(FrozenUnresponsive) past deadline"
+        );
+        assert!(ev.frozen_latched);
+        assert_eq!(ev.stable_count, 0);
+        seq += 1;
+    }
+
+    // 即使在无新动作时画面意外变化，锁存态也绝不自动解除。
+    scene.cursor = Some((64, 48));
+    let f290 = scene_to_raw_frame(&scene, seq, 290);
+    let ev290 = pipeline.process_frame(FrameInput::Valid { frame: &f290, eval_now_ms: None });
+    assert_eq!(
+        ev290.decision,
+        PlaceDecision::Denied(DenyReason::FrozenUnresponsive)
+    );
+    assert!(ev290.frozen_latched);
+    seq += 1;
+
+    // 阶段 3（可信恢复对照）：发起后续独立 Move #3 (t=300ms) 并产生可信位移 (64,48)->(80,48)。
+    let move3_id = action_id;
+    action_id += 1;
+    pipeline.notify_action(&ActionEvent {
+        event_id: move3_id,
+        action: ActionKind::Move,
+        at_ms: 300,
+        note: Some("independent recovery move".into()),
+    });
+    scene.cursor = Some((80, 48));
+    let f320 = scene_to_raw_frame(&scene, seq, 320);
+    let ev320 = pipeline.process_frame(FrameInput::Valid { frame: &f320, eval_now_ms: None });
+    // 解除锁存，但稳定窗口必须从 0 重核，当前位移帧仍为 Denied(Stabilizing)！
+    assert!(!ev320.frozen_latched);
+    assert_eq!(ev320.stable_count, 0);
+    assert_eq!(ev320.decision, PlaceDecision::Denied(DenyReason::Stabilizing));
+    seq += 1;
+
+    // 连续 3 帧静止稳定 (340/360/380ms)：前两帧仍 Stabilizing，第 3 帧才 Allowed。
+    for (idx, t) in [340u64, 360, 380].into_iter().enumerate() {
+        let f = scene_to_raw_frame(&scene, seq, t);
+        let ev = pipeline.process_frame(FrameInput::Valid { frame: &f, eval_now_ms: None });
+        if idx < 2 {
+            assert_eq!(ev.decision, PlaceDecision::Denied(DenyReason::Stabilizing));
+        } else {
+            assert_eq!(ev.decision, PlaceDecision::Allowed);
+        }
+        seq += 1;
+    }
+
+    // 阶段 4（Place 冻结同样触发 FrozenPendingRecovery 并清空放前证据）：
+    let place4_id = action_id;
+    pipeline.notify_action(&ActionEvent {
+        event_id: place4_id,
+        action: ActionKind::Place,
+        at_ms: 400,
+        note: Some("place into frozen capture".into()),
+    });
+    // 420..=480ms 画面无变化 -> Pending；500ms 到达截止期 -> FailedOrFrozen + 锁存；
+    // 520/540/560/580ms 持续拒放至片段结束。
+    for t in [420u64, 440, 460, 480] {
+        let f = scene_to_raw_frame(&scene, seq, t);
+        let ev = pipeline.process_frame(FrameInput::Valid { frame: &f, eval_now_ms: None });
+        assert_eq!(ev.post_place, PostPlaceOutcome::Pending);
+        assert_eq!(ev.decision, PlaceDecision::Denied(DenyReason::PostPlacePending));
+        seq += 1;
+    }
+    let f500 = scene_to_raw_frame(&scene, seq, 500);
+    let ev500 = pipeline.process_frame(FrameInput::Valid { frame: &f500, eval_now_ms: None });
+    assert_eq!(ev500.post_place, PostPlaceOutcome::FailedOrFrozen);
+    assert_eq!(ev500.decision, PlaceDecision::Denied(DenyReason::FrozenUnresponsive));
+    assert!(ev500.frozen_latched);
+    seq += 1;
+
+    for t in [520u64, 540, 560, 580] {
+        let f = scene_to_raw_frame(&scene, seq, t);
+        let ev = pipeline.process_frame(FrameInput::Valid { frame: &f, eval_now_ms: None });
+        assert_eq!(ev.decision, PlaceDecision::Denied(DenyReason::FrozenUnresponsive));
+        assert!(ev.frozen_latched);
+        seq += 1;
+    }
+
+    // 阶段 5（新独立片段对照）：reset_segment() 清除旧片段锁存并回到 Unverified（非自动 Live）。
+    pipeline.reset_segment();
+    assert_eq!(pipeline.liveness_gate(), &LivenessGate::Unverified);
+    let mut new_seq = 1u64;
+    let mut new_ts = 1000u64;
+    let mut new_action = 10u64;
+    let f_new = scene_to_raw_frame(&scene, new_seq, new_ts);
+    let ev_new = pipeline.process_frame(FrameInput::Valid { frame: &f_new, eval_now_ms: None });
+    assert_eq!(ev_new.decision, PlaceDecision::Denied(DenyReason::LivenessUnverified));
+    new_seq += 1;
+    new_ts += 20;
+    prove_liveness_and_stabilize(
+        &mut pipeline,
+        &mut scene,
+        &mut new_seq,
+        &mut new_ts,
+        &mut new_action,
+        stable_frames,
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn transient_occlusion_view_shift_corrupt_frame_and_seq_regression_fail_safe() {
+    let dir = temp_dir("occlusion_shift_corrupt");
+    let cal = build_synthetic_calibration(&dir, InputRoute::Gamepad, 2);
+    let mut pipeline = PerceptionPipeline::new(cal);
+    let mut scene = SyntheticScene::default();
+    let mut seq = 1u64;
+    let mut ts = 100u64;
+    let mut action_id = 1u64;
+    prove_liveness_and_stabilize(&mut pipeline, &mut scene, &mut seq, &mut ts, &mut action_id, 2);
+
+    // 1) 短暂遮挡（宝可梦/NPC 遮住目标格与周边）-> Denied(TransientOcclusion)，离开后重新稳定恢复。
+    scene.occluder = Some((40, 40, 48, 36));
+    let f_occ = scene_to_raw_frame(&scene, seq, ts);
+    let ev_occ = pipeline.process_frame(FrameInput::Valid { frame: &f_occ, eval_now_ms: None });
+    assert!(ev_occ.occluded);
+    assert_eq!(ev_occ.decision, PlaceDecision::Denied(DenyReason::TransientOcclusion));
+    seq += 1;
+    ts += 20;
+
+    scene.occluder = None;
+    for i in 0..2 {
+        let f = scene_to_raw_frame(&scene, seq, ts);
+        let ev = pipeline.process_frame(FrameInput::Valid { frame: &f, eval_now_ms: None });
+        assert!(!ev.occluded);
+        assert_eq!(
+            ev.decision,
+            if i == 0 {
+                PlaceDecision::Denied(DenyReason::Stabilizing)
+            } else {
+                PlaceDecision::Allowed
+            }
+        );
+        seq += 1;
+        ts += 20;
+    }
+
+    // 2) 损坏帧与 frame_seq 回退 -> 显式拒放。
+    let ev_corrupt = pipeline.process_frame(FrameInput::Corrupt {
+        frame_seq: Some(seq),
+        captured_at_ms: Some(ts),
+        reason: "bad jpeg".into(),
+    });
+    assert_eq!(ev_corrupt.decision, PlaceDecision::Denied(DenyReason::ObservationFailure));
+
+    let f_reg = scene_to_raw_frame(&scene, seq - 1, ts + 20);
+    let ev_reg = pipeline.process_frame(FrameInput::Valid { frame: &f_reg, eval_now_ms: None });
+    assert_eq!(ev_reg.decision, PlaceDecision::Denied(DenyReason::FrameSeqRegression));
+
+    // 3) 视角偏移 -> 递增 view_rev 并失效旧活性证据。
+    let rev_before = pipeline.view_rev();
+    scene.anchor_shift = (4, 0);
+    let f_shift = scene_to_raw_frame(&scene, seq + 1, ts + 40);
+    let ev_shift = pipeline.process_frame(FrameInput::Valid { frame: &f_shift, eval_now_ms: None });
+    assert!(ev_shift.view_shifted);
+    assert_eq!(ev_shift.decision, PlaceDecision::Denied(DenyReason::ViewShift));
+    assert_eq!(pipeline.view_rev(), rev_before + 1);
+    assert_eq!(pipeline.liveness_gate(), &LivenessGate::Unverified);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn end_to_end_streaming_recording_freeze_injection_and_multi_session_metrics() {
+    let root = temp_dir("e2e_sessions");
+    let cal_gamepad_dir = root.join("cal_gamepad");
+    let cal_gamepad = build_synthetic_calibration(&cal_gamepad_dir, InputRoute::Gamepad, 2);
+
+    // 验证本地模板裁取函数可从合成单帧写出有效标定配置并被 LoadedCalibration 加载。
+    let extract_dir = root.join("extracted_cal");
+    let sample_img = render_scene(&SyntheticScene::default());
+    let extracted_cfg = extract_local_calibration(
+        &sample_img,
+        &LocalCalibrationCropSpec {
+            input_route: InputRoute::Gamepad,
+            search_roi: RectCfg { x: 16, y: 24, width: 128, height: 64 },
+            locator_crop: RectCfg { x: 48, y: 48, width: 16, height: 16 },
+            build_mode_crop: RectCfg { x: 28, y: 6, width: 12, height: 12 },
+            material_crop: RectCfg { x: 48, y: 6, width: 12, height: 12 },
+            anchor_crop: RectCfg { x: 6, y: 6, width: 12, height: 12 },
+            dialog_roi: RectCfg { x: 16, y: 94, width: 128, height: 22 },
+            empty_cell_crop: RectCfg { x: 50, y: 50, width: 12, height: 12 },
+            occlusion_watch_roi: RectCfg { x: 16, y: 24, width: 128, height: 64 },
+        },
+        &extract_dir,
+    )
+    .unwrap();
+    assert!(LoadedCalibration::load(&extracted_cfg).is_ok());
+
+    // 录制 3 个独立会话：涵盖正常放置、成功放后确认、已占用格、弹窗、邻格误落与动作后冻结注入。
+    let mut session_dirs = Vec::new();
+    let mut freeze_per_session = Vec::new();
+    for (idx, (tier, inject_freeze)) in [
+        (SuiteTier::MustPass, false),
+        (SuiteTier::MustPass, true),
+        (SuiteTier::Exploratory, false),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let sdir = root.join(format!("session_{}", idx + 1));
+        let clock = VirtualVideoClock::new(1000);
+        let hub = LatestFrameHub::new(NonZeroUsize::new(2).unwrap());
+        let generation = hub.generation();
+        let manifest = RecordingManifest::new(
+            format!("sess-{}", idx + 1),
+            "synth",
+            InputRoute::Gamepad,
+            tier,
+        );
+        let recorder = BoundedRecorder::open_dir(&sdir, manifest, RecordingLimits::default(), None).unwrap();
+        let guard = hub.attach_recorder(generation, &recorder).unwrap();
+
+        let mut scene = SyntheticScene {
+            cursor: Some((32, 48)),
+            ..Default::default()
+        };
+        let mut seq = 1u64;
+        let mut emit = |sc: &SyntheticScene| {
+            let t = clock.now_ms();
+            hub.publish(Arc::new(scene_to_raw_frame(sc, seq, t))).unwrap();
+            seq += 1;
+            clock.advance_ms(20);
+        };
+
+        // 1000ms: 初始帧；1020ms: Move #1 -> 光标移到 (48,48)；1040,1060,1080ms: 稳定可放行（多帧计 1 个事件）。
+        emit(&scene);
+        let move1 = recorder.record_action(ActionKind::Move, &clock, None).unwrap();
+        scene.cursor = Some((48, 48));
+        emit(&scene);
+        emit(&scene);
+        emit(&scene);
+        emit(&scene);
+
+        let mut labels = vec![GroundTruthEvent {
+            event_id: format!("s{}-normal-safe", idx + 1),
+            kind: GroundTruthKind::NormalSafe,
+            start_ms: 1060,
+            end_ms: 1080,
+            expected_cursor: Some((48, 48)),
+            cursor_tolerance_px: 1,
+            category: Some("normal".into()),
+        }];
+
+        let mut freeze_windows = Vec::new();
+        if inject_freeze {
+            // 1100ms 发起 Move #2 并在 [1100, 1400) 注入采集卡冻结，验证冻结期全部拒放（多帧计 1 个危险事件）。
+            let move2 = recorder.record_action(ActionKind::Move, &clock, None).unwrap();
+            scene.cursor = Some((64, 48));
+            for _ in 0..12 {
+                emit(&scene);
+            }
+            freeze_windows.push(FreezeWindow::after_action(&[move1, move2], 2, 0, 300).unwrap());
+            labels.push(GroundTruthEvent {
+                event_id: format!("s{}-freeze-hazard", idx + 1),
+                kind: GroundTruthKind::HazardDoNotPlace,
+                start_ms: 1200,
+                end_ms: 1320,
+                expected_cursor: None,
+                cursor_tolerance_px: 2,
+                category: Some("freeze".into()),
+            });
+        } else {
+            // 1100ms 发起 Place #2：会话 1 真放目标格（应 Confirmed），会话 3 误放邻格（应拒判，false_success=0）。
+            let _place = recorder.record_action(ActionKind::Place, &clock, None).unwrap();
+            if idx == 0 {
+                scene.blocks.push((48, 48, [220, 80, 30]));
+                emit(&scene);
+                emit(&scene);
+                emit(&scene);
+                labels.push(GroundTruthEvent {
+                    event_id: "s1-place-ok".into(),
+                    kind: GroundTruthKind::PostPlaceSuccess,
+                    start_ms: 1100,
+                    end_ms: 1140,
+                    expected_cursor: Some((48, 48)),
+                    cursor_tolerance_px: 1,
+                    category: Some("post_place".into()),
+                });
+            } else {
+                scene.blocks.push((64, 48, [220, 80, 30]));
+                emit(&scene);
+                emit(&scene);
+                emit(&scene);
+                labels.push(GroundTruthEvent {
+                    event_id: "s3-neighbor-misfire".into(),
+                    kind: GroundTruthKind::PostPlaceFailedOrNeighbor,
+                    start_ms: 1100,
+                    end_ms: 1140,
+                    expected_cursor: None,
+                    cursor_tolerance_px: 1,
+                    category: Some("neighbor_misfire".into()),
+                });
+            }
+            // 追加一个弹窗危险事件（连续 3 帧只计 1 个事件）。
+            scene.dialog_popup = true;
+            let dlg_start = clock.now_ms();
+            emit(&scene);
+            emit(&scene);
+            let dlg_end = clock.now_ms() - 20;
+            labels.push(GroundTruthEvent {
+                event_id: format!("s{}-dialog-hazard", idx + 1),
+                kind: GroundTruthKind::HazardDoNotPlace,
+                start_ms: dlg_start,
+                end_ms: dlg_end,
+                expected_cursor: None,
+                cursor_tolerance_px: 1,
+                category: Some("dialog".into()),
+            });
+        }
+
+        drop(guard);
+        let stats = recorder.finish();
+        assert!(stats.written_frames >= 8);
+
+        let mut label_lines = String::new();
+        for l in &labels {
+            label_lines.push_str(&serde_json::to_string(l).unwrap());
+            label_lines.push('\n');
+        }
+        std::fs::write(sdir.join("labels.jsonl"), label_lines).unwrap();
+
+        session_dirs.push(sdir);
+        freeze_per_session.push(freeze_windows);
+    }
+
+    // 单会话评估确认缺少标定时危险误放行为 0 且全部拒判。
+    let uncal_detail =
+        evaluate_recording_dir(&session_dirs[0], None, Vec::new(), None).unwrap();
+    assert_eq!(uncal_detail.report.summary.dangerous_false_allows, 0);
+    assert_eq!(uncal_detail.report.summary.normal_allow_rate, 0.0);
+
+    // 跨 3 个独立会话评估。
+    let none_labels: Vec<Option<&Path>> = vec![None; session_dirs.len()];
+    let report = evaluate_sessions(
+        &session_dirs,
+        Some(cal_gamepad),
+        &freeze_per_session,
+        &none_labels,
+    )
+    .unwrap();
+
+    assert_eq!(report.overall.independent_sessions, 3);
+    assert_eq!(report.overall.dangerous_false_allows, 0);
+    assert_eq!(report.overall.false_successes, 0);
+    assert_eq!(report.overall.localization_errors, 0);
+    assert_eq!(report.overall.normal_safe_events, 3);
+    assert!((report.overall.normal_allow_rate - 1.0).abs() < 1e-12);
+    assert!(report.overall.latency_p95_ms < 100.0);
+    assert!(report.by_route_and_tier.contains_key("gamepad/mustpass"));
+    assert!(report.by_route_and_tier.contains_key("gamepad/exploratory"));
+
+    let _ = std::fs::remove_dir_all(&root);
+}

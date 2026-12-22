@@ -3,6 +3,7 @@ resolver = "3"
 members = [
     "crates/video_hub",
     "crates/vision_ops",
+    "crates/vision_eval",
 ]
 
 [workspace.package]

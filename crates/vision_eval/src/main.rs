@@ -1,0 +1,607 @@
+//! PokoLoom 无头采集录制、本地模板标定与逐帧流式离线感知评估 CLI (`pokoloom-vision`)。
+
+#![forbid(unsafe_code)]
+
+use std::{
+    env, fs,
+    io::{self, BufRead},
+    num::NonZeroUsize,
+    path::{Path, PathBuf},
+    process::ExitCode,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+
+use video_hub::{
+    ActionKind, BoundedRecorder, CaptureSource, FreezeWindow, InputRoute, RecordingLimits,
+    RecordingManifest, RecordingReader, RecordingWarning, SuiteTier, SystemVideoClock,
+    VideoCapture,
+    recording::read_actions,
+    synthetic::{Fault, SyntheticSource},
+};
+use vision_eval::{
+    calibration::{LoadedCalibration, LocalCalibrationCropSpec, RectCfg, extract_local_calibration},
+    evaluator::evaluate_sessions,
+};
+use vision_ops::pixel::{ImageView, PixelFormat, Plane, Rect, RgbaImage, decode_image};
+
+fn main() -> ExitCode {
+    let args: Vec<String> = env::args().skip(1).collect();
+    if args.is_empty() || matches!(args[0].as_str(), "-h" | "--help" | "help") {
+        print_usage();
+        return ExitCode::SUCCESS;
+    }
+
+    let result = match args[0].as_str() {
+        "devices" => cmd_devices(),
+        "record" => cmd_record(&args[1..]),
+        "calibrate" => cmd_calibrate(&args[1..]),
+        "eval" => cmd_eval(&args[1..]),
+        other => Err(format!("未知子命令: {other}（使用 --help 查看帮助）").into()),
+    };
+
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            eprintln!("错误: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn print_usage() {
+    println!(
+        "pokoloom-vision — PokoLoom 有界采集录制与逐帧流式离线感知评估工具
+
+用法:
+  pokoloom-vision devices
+      列出本机可用 Windows 采集设备（MSMF / DirectShow）与 OBS 窗口（WGC）。
+
+  pokoloom-vision record --out <DIR> [选项]
+      使用 video_hub 内部有界录制出口采集原始流，支持交互式实时标注动作时刻。
+      选项:
+        --backend <msmf|dshow|wgc|synthetic>  采集后端（默认 msmf）
+        --device <ID>                         设备路径或窗口句柄（缺省取首个可用设备）
+        --session-id <ID>                     独立会话标识（默认 session-1）
+        --route <gamepad|mouse>               输入路线（默认 gamepad）
+        --tier <must-pass|exploratory>        测试集分层（默认 must-pass）
+        --width <N> --height <N> --fps <N>    可选请求采集分辨率与帧率
+        --max-frames-buf <N>                  有界队列最大帧数（默认 64）
+        --max-bytes-buf-mb <N>                有界队列最大内存 MiB（默认 32）
+        --duration-secs <N>                   自动停止时长（秒；缺省交互输入 q 停止）
+      录制中标准输入每行命令（使用 VideoClock 统一单调时钟打标）:
+        m [备注]  标注 Move 动作
+        p [备注]  标注 Place 动作
+        c [备注]  标注 CameraShift 动作
+        q         停止录制并落盘
+
+  pokoloom-vision calibrate --out <LOCAL_DIR> (--image <PNG> | --recording <DIR> [--frame-seq <N>]) [矩形参数]
+      从本机单帧画面裁取局部标定模板并写入本地忽略目录（严禁提交入仓）。
+      必需矩形参数 (格式 x,y,w,h):
+        --search-roi, --locator-crop, --build-mode-crop, --material-crop,
+        --anchor-crop, --dialog-roi, --empty-cell-crop, --occlusion-watch-roi
+      可选: --route <gamepad|mouse>
+
+  pokoloom-vision eval --recording <DIR> [--recording <DIR2> ...] [选项]
+      逐帧流式读取录制包并运行 5 项基础感知判定与量化指标汇总。
+      选项:
+        --calibration <FILE>                         本地 calibration.json（缺省则以未标定失败安全模式运行）
+        --labels <FILE>                              可选外部 labels.jsonl（缺省读各录制目录下的 labels.jsonl）
+        --freeze-window <START_MS:END_MS>            注入绝对时间冻结窗（可重复）
+        --freeze-after-action <EVENT_ID:OFF:DUR_MS>  按动作事件 ID 注入冻结窗（可重复）
+        --out <REPORT_JSON>                          保存 JSON 汇总报告路径"
+    );
+}
+
+fn cmd_devices() -> Result<(), Box<dyn std::error::Error>> {
+    #[cfg(windows)]
+    {
+        println!("=== Media Foundation (msmf) ===");
+        match video_hub::msmf::enumerate_devices(5_000) {
+            Ok(devs) if devs.is_empty() => println!("  (无设备)"),
+            Ok(devs) => {
+                for (i, d) in devs.iter().enumerate() {
+                    println!("  [{i}] {}  id={}", d.name, d.id);
+                }
+            }
+            Err(e) => println!("  枚举失败: {e}"),
+        }
+
+        println!("=== DirectShow (dshow) ===");
+        match video_hub::dshow::enumerate_devices(5_000) {
+            Ok(devs) if devs.is_empty() => println!("  (无设备)"),
+            Ok(devs) => {
+                for (i, d) in devs.iter().enumerate() {
+                    println!("  [{i}] {}  id={}", d.name, d.id);
+                }
+            }
+            Err(e) => println!("  枚举失败: {e}"),
+        }
+
+        println!("=== Windows Graphics Capture (wgc) ===");
+        match video_hub::wgc::enumerate_windows() {
+            Ok(wins) if wins.is_empty() => println!("  (无匹配 OBS 窗口)"),
+            Ok(wins) => {
+                for (i, w) in wins.iter().enumerate() {
+                    println!("  [{i}] {}  hwnd={} (pid={})", w.title, w.hwnd, w.process_id);
+                }
+            }
+            Err(e) => println!("  枚举失败: {e}"),
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        println!("非 Windows 平台仅支持 synthetic 后端。");
+        Ok(())
+    }
+}
+
+fn cmd_record(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let mut out_dir: Option<PathBuf> = None;
+    let mut backend = "msmf".to_string();
+    let mut device_id: Option<String> = None;
+    let mut session_id = "session-1".to_string();
+    let mut route = InputRoute::Gamepad;
+    let mut tier = SuiteTier::MustPass;
+    let mut width: Option<u32> = None;
+    let mut height: Option<u32> = None;
+    let mut fps: Option<u32> = None;
+    let mut max_frames_buf: usize = 64;
+    let mut max_bytes_mb: usize = 32;
+    let mut duration_secs: Option<u64> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        let next = |idx: &mut usize| -> Result<String, Box<dyn std::error::Error>> {
+            *idx += 1;
+            args.get(*idx)
+                .cloned()
+                .ok_or_else(|| format!("参数 {flag} 缺少值").into())
+        };
+        match flag {
+            "--out" => out_dir = Some(PathBuf::from(next(&mut i)?)),
+            "--backend" => backend = next(&mut i)?,
+            "--device" => device_id = Some(next(&mut i)?),
+            "--session-id" => session_id = next(&mut i)?,
+            "--route" => route = parse_route(&next(&mut i)?)?,
+            "--tier" => tier = parse_tier(&next(&mut i)?)?,
+            "--width" => width = Some(next(&mut i)?.parse()?),
+            "--height" => height = Some(next(&mut i)?.parse()?),
+            "--fps" => fps = Some(next(&mut i)?.parse()?),
+            "--max-frames-buf" => max_frames_buf = next(&mut i)?.parse()?,
+            "--max-bytes-buf-mb" => max_bytes_mb = next(&mut i)?.parse()?,
+            "--duration-secs" => duration_secs = Some(next(&mut i)?.parse()?),
+            other => return Err(format!("record 未知参数: {other}").into()),
+        }
+        i += 1;
+    }
+
+    let out_dir = out_dir.ok_or("record 必须提供 --out <DIR>")?;
+    let limits = RecordingLimits {
+        max_buffered_frames: max_frames_buf,
+        max_buffered_bytes: max_bytes_mb.saturating_mul(1024 * 1024),
+    };
+
+    let mut capture = VideoCapture::new(NonZeroUsize::new(4).unwrap(), 15, 80)?;
+    let hub = capture.hub();
+    let generation = hub.generation();
+    let source: Box<dyn CaptureSource> = open_capture_source(
+        &backend,
+        device_id.as_deref(),
+        generation,
+        width,
+        height,
+        fps,
+    )?;
+
+    let manifest = RecordingManifest::new(&session_id, &backend, route, tier);
+    let recorder = Arc::new(BoundedRecorder::open_dir(
+        &out_dir,
+        manifest,
+        limits,
+        Some(Arc::new(|warning| match warning {
+            RecordingWarning::BackpressureDrop {
+                frame_seq,
+                buffered_bytes,
+                max_buffered_bytes,
+                dropped_total,
+            } => {
+                eprintln!(
+                    "[告警] 录制缓冲背压丢帧: frame_seq={frame_seq} buffered={buffered_bytes}/{max_buffered_bytes}B dropped_total={dropped_total}"
+                );
+            }
+            RecordingWarning::DiskIoError { frame_seq, message } => {
+                eprintln!("[告警] 录制写盘异常: frame_seq={frame_seq} error={message}");
+            }
+        })),
+    )?);
+
+    let tap_guard = hub.attach_recorder(generation, &recorder)?;
+    capture.start(source, 5_000)?;
+    eprintln!(
+        "开始录制 -> {} (backend={backend}, session={session_id}, route={route:?}, tier={tier:?})",
+        out_dir.display()
+    );
+
+    let stop_flag = Arc::new(AtomicBool::new(false));
+    if let Some(secs) = duration_secs {
+        let deadline = Instant::now() + Duration::from_secs(secs);
+        while Instant::now() < deadline && !stop_flag.load(Ordering::Acquire) {
+            thread::sleep(Duration::from_millis(50));
+        }
+    } else {
+        eprintln!("交互标注已就绪：输入 m=Move / p=Place / c=CameraShift / q=停止录制");
+        let clock = SystemVideoClock;
+        let stdin = io::stdin();
+        for line in stdin.lock().lines() {
+            let line = match line {
+                Ok(l) => l,
+                Err(_) => break,
+            };
+            let trimmed = line.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let mut parts = trimmed.splitn(2, char::is_whitespace);
+            let cmd = parts.next().unwrap_or("");
+            let note = parts.next().map(|s| s.trim().to_string()).filter(|s| !s.is_empty());
+            match cmd {
+                "q" | "quit" | "exit" => break,
+                "m" | "move" => {
+                    let ev = recorder.record_action(ActionKind::Move, &clock, note)?;
+                    eprintln!("已标注 Move: event_id={} at_ms={}", ev.event_id, ev.at_ms);
+                }
+                "p" | "place" => {
+                    let ev = recorder.record_action(ActionKind::Place, &clock, note)?;
+                    eprintln!("已标注 Place: event_id={} at_ms={}", ev.event_id, ev.at_ms);
+                }
+                "c" | "camera" => {
+                    let ev = recorder.record_action(ActionKind::CameraShift, &clock, note)?;
+                    eprintln!(
+                        "已标注 CameraShift: event_id={} at_ms={}",
+                        ev.event_id, ev.at_ms
+                    );
+                }
+                other => {
+                    let ev =
+                        recorder.record_action(ActionKind::Custom(other.into()), &clock, note)?;
+                    eprintln!("已标注 Custom({other}): event_id={} at_ms={}", ev.event_id, ev.at_ms);
+                }
+            }
+        }
+    }
+
+    let _ = capture.stop(2_000);
+    drop(tap_guard);
+    let recorder = Arc::try_unwrap(recorder).map_err(|_| "录制器引用未完全释放")?;
+    let stats = recorder.finish();
+    println!("{}", serde_json::to_string_pretty(&stats)?);
+    Ok(())
+}
+
+fn open_capture_source(
+    backend: &str,
+    device_id: Option<&str>,
+    generation: u64,
+    width: Option<u32>,
+    height: Option<u32>,
+    fps: Option<u32>,
+) -> Result<Box<dyn CaptureSource>, Box<dyn std::error::Error>> {
+    match backend {
+        "synthetic" => {
+            let w = width.unwrap_or(640);
+            let h = height.unwrap_or(360);
+            let f = fps.unwrap_or(30);
+            Ok(Box::new(SyntheticSource::color_bars(
+                "synthetic-bars",
+                generation,
+                w,
+                h,
+                f,
+                Fault::None,
+            )?))
+        }
+        #[cfg(windows)]
+        "msmf" => {
+            let id = match device_id {
+                Some(id) => id.to_string(),
+                None => video_hub::msmf::enumerate_devices(5_000)?
+                    .into_iter()
+                    .next()
+                    .ok_or("未找到可用 MSMF 采集设备")?
+                    .id,
+            };
+            let mode = match (width, height, fps) {
+                (Some(w), Some(h), Some(f)) => Some(video_hub::DeviceMode {
+                    width: w,
+                    height: h,
+                    fps_numerator: f,
+                    fps_denominator: 1,
+                }),
+                _ => None,
+            };
+            Ok(Box::new(video_hub::msmf::open(id, mode, generation, 5_000)?))
+        }
+        #[cfg(windows)]
+        "dshow" => {
+            let id = match device_id {
+                Some(id) => id.to_string(),
+                None => video_hub::dshow::enumerate_devices(5_000)?
+                    .into_iter()
+                    .next()
+                    .ok_or("未找到可用 DirectShow 采集设备")?
+                    .id,
+            };
+            let mode = match (width, height, fps) {
+                (Some(w), Some(h), Some(f)) => Some(video_hub::DeviceMode {
+                    width: w,
+                    height: h,
+                    fps_numerator: f,
+                    fps_denominator: 1,
+                }),
+                _ => None,
+            };
+            Ok(Box::new(video_hub::dshow::open(id, mode, generation, 5_000)?))
+        }
+        #[cfg(windows)]
+        "wgc" => {
+            let windows = video_hub::wgc::enumerate_windows()?;
+            let window = match device_id {
+                Some(id) => {
+                    let want_hwnd: isize = id.parse()?;
+                    windows
+                        .into_iter()
+                        .find(|w| w.hwnd == want_hwnd)
+                        .ok_or_else(|| format!("未找到 hwnd={want_hwnd} 的匹配 OBS 窗口"))?
+                }
+                None => windows
+                    .into_iter()
+                    .next()
+                    .ok_or("未找到可用 WGC OBS 窗口")?,
+            };
+            Ok(Box::new(video_hub::wgc::open(window, generation, 5_000)?))
+        }
+        other => Err(format!("不支持的采集后端: {other}").into()),
+    }
+}
+
+fn cmd_calibrate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let mut out_dir: Option<PathBuf> = None;
+    let mut image_path: Option<PathBuf> = None;
+    let mut recording_dir: Option<PathBuf> = None;
+    let mut frame_seq: Option<u64> = None;
+    let mut route = InputRoute::Gamepad;
+    let mut search_roi: Option<RectCfg> = None;
+    let mut locator_crop: Option<RectCfg> = None;
+    let mut build_mode_crop: Option<RectCfg> = None;
+    let mut material_crop: Option<RectCfg> = None;
+    let mut anchor_crop: Option<RectCfg> = None;
+    let mut dialog_roi: Option<RectCfg> = None;
+    let mut empty_cell_crop: Option<RectCfg> = None;
+    let mut occlusion_watch_roi: Option<RectCfg> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        let next = |idx: &mut usize| -> Result<String, Box<dyn std::error::Error>> {
+            *idx += 1;
+            args.get(*idx)
+                .cloned()
+                .ok_or_else(|| format!("参数 {flag} 缺少值").into())
+        };
+        match flag {
+            "--out" => out_dir = Some(PathBuf::from(next(&mut i)?)),
+            "--image" => image_path = Some(PathBuf::from(next(&mut i)?)),
+            "--recording" => recording_dir = Some(PathBuf::from(next(&mut i)?)),
+            "--frame-seq" => frame_seq = Some(next(&mut i)?.parse()?),
+            "--route" => route = parse_route(&next(&mut i)?)?,
+            "--search-roi" => search_roi = Some(parse_rect(&next(&mut i)?)?),
+            "--locator-crop" => locator_crop = Some(parse_rect(&next(&mut i)?)?),
+            "--build-mode-crop" => build_mode_crop = Some(parse_rect(&next(&mut i)?)?),
+            "--material-crop" => material_crop = Some(parse_rect(&next(&mut i)?)?),
+            "--anchor-crop" => anchor_crop = Some(parse_rect(&next(&mut i)?)?),
+            "--dialog-roi" => dialog_roi = Some(parse_rect(&next(&mut i)?)?),
+            "--empty-cell-crop" => empty_cell_crop = Some(parse_rect(&next(&mut i)?)?),
+            "--occlusion-watch-roi" => occlusion_watch_roi = Some(parse_rect(&next(&mut i)?)?),
+            other => return Err(format!("calibrate 未知参数: {other}").into()),
+        }
+        i += 1;
+    }
+
+    let out_dir = out_dir.ok_or("calibrate 必须提供 --out <LOCAL_DIR>")?;
+    let frame: RgbaImage = if let Some(path) = image_path {
+        let bytes = fs::read(path)?;
+        decode_image(&bytes)?
+    } else if let Some(rec_dir) = recording_dir {
+        read_single_frame_rgba(&rec_dir, frame_seq)?
+    } else {
+        return Err("calibrate 必须提供 --image 或 --recording".into());
+    };
+
+    let spec = LocalCalibrationCropSpec {
+        input_route: route,
+        search_roi: search_roi.ok_or("缺少 --search-roi")?,
+        locator_crop: locator_crop.ok_or("缺少 --locator-crop")?,
+        build_mode_crop: build_mode_crop.ok_or("缺少 --build-mode-crop")?,
+        material_crop: material_crop.ok_or("缺少 --material-crop")?,
+        anchor_crop: anchor_crop.ok_or("缺少 --anchor-crop")?,
+        dialog_roi: dialog_roi.ok_or("缺少 --dialog-roi")?,
+        empty_cell_crop: empty_cell_crop.ok_or("缺少 --empty-cell-crop")?,
+        occlusion_watch_roi: occlusion_watch_roi.ok_or("缺少 --occlusion-watch-roi")?,
+    };
+    let cfg_path = extract_local_calibration(&frame, &spec, &out_dir)?;
+    println!("已生成本地标定配置（仅存本地，严禁入仓）: {}", cfg_path.display());
+    Ok(())
+}
+
+fn read_single_frame_rgba(
+    recording_dir: &Path,
+    target_seq: Option<u64>,
+) -> Result<RgbaImage, Box<dyn std::error::Error>> {
+    let mut reader = RecordingReader::open_dir(recording_dir)?;
+    while let Some(item) = reader.next_frame() {
+        let sf = item?;
+        if target_seq.is_none_or(|want| sf.frame_seq == want) {
+            let raw = sf.decode_raw("calibrate")?;
+            let format = match raw.pixel_format {
+                video_hub::PixelFormat::Bgra8 => PixelFormat::Bgra8,
+                video_hub::PixelFormat::Rgba8 => PixelFormat::Rgba8,
+                video_hub::PixelFormat::Gray8 => PixelFormat::Gray8,
+                video_hub::PixelFormat::Yuy2 => PixelFormat::Yuy2,
+                video_hub::PixelFormat::Nv12 => PixelFormat::Nv12,
+            };
+            let first = raw.planes[0];
+            let uv = raw.planes.get(1).map(|p| Plane {
+                offset: p.offset,
+                stride: p.stride,
+            });
+            let view = ImageView::new(
+                &raw.bytes,
+                raw.width,
+                raw.height,
+                format,
+                Plane {
+                    offset: first.offset,
+                    stride: first.stride,
+                },
+                uv,
+            )?;
+            return Ok(view.crop_rgba(Rect::full(raw.width, raw.height))?);
+        }
+    }
+    Err("未在录制包中找到目标帧".into())
+}
+
+fn cmd_eval(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
+    let mut recordings: Vec<PathBuf> = Vec::new();
+    let mut calibration_path: Option<PathBuf> = None;
+    let mut labels_path: Option<PathBuf> = None;
+    let mut raw_windows: Vec<FreezeWindow> = Vec::new();
+    let mut action_windows: Vec<(u64, u64, u64)> = Vec::new();
+    let mut out_report: Option<PathBuf> = None;
+
+    let mut i = 0;
+    while i < args.len() {
+        let flag = args[i].as_str();
+        let next = |idx: &mut usize| -> Result<String, Box<dyn std::error::Error>> {
+            *idx += 1;
+            args.get(*idx)
+                .cloned()
+                .ok_or_else(|| format!("参数 {flag} 缺少值").into())
+        };
+        match flag {
+            "--recording" => recordings.push(PathBuf::from(next(&mut i)?)),
+            "--calibration" => calibration_path = Some(PathBuf::from(next(&mut i)?)),
+            "--labels" => labels_path = Some(PathBuf::from(next(&mut i)?)),
+            "--freeze-window" => raw_windows.push(parse_freeze_window(&next(&mut i)?)?),
+            "--freeze-after-action" => action_windows.push(parse_freeze_after_action(&next(&mut i)?)?),
+            "--out" => out_report = Some(PathBuf::from(next(&mut i)?)),
+            other => return Err(format!("eval 未知参数: {other}").into()),
+        }
+        i += 1;
+    }
+
+    if recordings.is_empty() {
+        return Err("eval 至少需要提供一个 --recording <DIR>".into());
+    }
+
+    let calibration = match calibration_path {
+        Some(path) => match LoadedCalibration::load(&path) {
+            Ok(cal) => Some(cal),
+            Err(err) => {
+                eprintln!("[告警] 标定加载失败，将以未标定拒放模式运行: {err}");
+                None
+            }
+        },
+        None => {
+            eprintln!("[告警] 未提供 --calibration，将以未标定拒放模式运行");
+            None
+        }
+    };
+
+    let mut windows_per_session = Vec::with_capacity(recordings.len());
+    for rec in &recordings {
+        let mut session_windows = raw_windows.clone();
+        if !action_windows.is_empty() {
+            let actions = read_actions(rec)?;
+            for &(event_id, off_ms, dur_ms) in &action_windows {
+                if let Some(w) = FreezeWindow::after_action(&actions, event_id, off_ms, dur_ms) {
+                    session_windows.push(w);
+                }
+            }
+        }
+        windows_per_session.push(session_windows);
+    }
+
+    let labels_slice: Vec<Option<&Path>> = recordings
+        .iter()
+        .map(|_| labels_path.as_deref())
+        .collect();
+    let report = evaluate_sessions(&recordings, calibration, &windows_per_session, &labels_slice)?;
+    let json = serde_json::to_string_pretty(&report)?;
+    if let Some(out) = out_report {
+        if let Some(parent) = out.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            fs::create_dir_all(parent)?;
+        }
+        fs::write(&out, &json)?;
+        eprintln!("评估报告已写入: {}", out.display());
+    }
+    println!("{json}");
+    Ok(())
+}
+
+fn parse_route(s: &str) -> Result<InputRoute, Box<dyn std::error::Error>> {
+    match s.to_ascii_lowercase().as_str() {
+        "gamepad" => Ok(InputRoute::Gamepad),
+        "mouse" => Ok(InputRoute::Mouse),
+        _ => Err(format!("无效 --route: {s}（应为 gamepad 或 mouse）").into()),
+    }
+}
+
+fn parse_tier(s: &str) -> Result<SuiteTier, Box<dyn std::error::Error>> {
+    match s.to_ascii_lowercase().as_str() {
+        "must-pass" | "must_pass" => Ok(SuiteTier::MustPass),
+        "exploratory" => Ok(SuiteTier::Exploratory),
+        _ => Err(format!("无效 --tier: {s}（应为 must-pass 或 exploratory）").into()),
+    }
+}
+
+fn parse_rect(s: &str) -> Result<RectCfg, Box<dyn std::error::Error>> {
+    let parts: Vec<&str> = s.split(',').collect();
+    if parts.len() != 4 {
+        return Err(format!("矩形格式错误: {s}（应为 x,y,w,h）").into());
+    }
+    Ok(RectCfg {
+        x: parts[0].parse()?,
+        y: parts[1].parse()?,
+        width: parts[2].parse()?,
+        height: parts[3].parse()?,
+    })
+}
+
+fn parse_freeze_window(s: &str) -> Result<FreezeWindow, Box<dyn std::error::Error>> {
+    let parts: Vec<&str> = s.split(':').collect();
+    if parts.len() != 2 {
+        return Err(format!("冻结窗格式错误: {s}（应为 start_ms:end_ms）").into());
+    }
+    Ok(FreezeWindow {
+        start_at_ms: parts[0].parse()?,
+        end_at_ms: parts[1].parse()?,
+    })
+}
+
+fn parse_freeze_after_action(s: &str) -> Result<(u64, u64, u64), Box<dyn std::error::Error>> {
+    let parts: Vec<&str> = s.split(':').collect();
+    if parts.len() != 3 {
+        return Err(format!("动作冻结格式错误: {s}（应为 event_id:offset_ms:duration_ms）").into());
+    }
+    Ok((parts[0].parse()?, parts[1].parse()?, parts[2].parse()?))
+}
