@@ -191,3 +191,243 @@ fn ncc_matches_opencv_with_brightness_shift_and_duplicate_shortcut() {
         assert_eq!(score > threshold, above);
     }
 }
+
+fn synthetic_bytes(seed: u32, len: usize) -> Vec<u8> {
+    let mut state = seed;
+    (0..len)
+        .map(|_| {
+            state = state.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+            (state >> 24) as u8
+        })
+        .collect()
+}
+
+#[test]
+fn property_score_map_best_matches_find_bit_for_bit_and_nms_enforces_separation() {
+    for seed in 1..=20u32 {
+        let sw = 18 + (seed % 7);
+        let sh = 16 + (seed % 5);
+        let tw = 5 + (seed % 4);
+        let th = 4 + (seed % 3);
+        let search = GrayImage::new(sw, sh, synthetic_bytes(seed * 31, (sw * sh) as usize)).unwrap();
+        let tpl = GrayImage::new(tw, th, synthetic_bytes(seed * 97 + 7, (tw * th) as usize)).unwrap();
+        let template = NccTemplate::new(tpl).unwrap();
+
+        let best_find = template.find(&search).unwrap();
+        let map = template.score_map(&search).unwrap();
+        assert_eq!(map.width(), sw - tw + 1);
+        assert_eq!(map.height(), sh - th + 1);
+        let best_map = map.best().unwrap();
+        assert_eq!(
+            (best_map.x, best_map.y, best_map.score.to_bits()),
+            (best_find.x, best_find.y, best_find.score.to_bits()),
+            "seed={seed}: score_map().best() must equal find() bit-for-bit"
+        );
+
+        for sep in [0u32, 2, 4, 7] {
+            let peaks = map.top_k(5, sep);
+            assert!(peaks.len() <= 5);
+            assert_eq!(peaks[0].x, best_find.x);
+            assert_eq!(peaks[0].y, best_find.y);
+            for pair in peaks.windows(2) {
+                assert!(pair[0].score >= pair[1].score);
+            }
+            if sep > 0 {
+                for i in 0..peaks.len() {
+                    for j in (i + 1)..peaks.len() {
+                        let dx = peaks[i].x.abs_diff(peaks[j].x);
+                        let dy = peaks[i].y.abs_diff(peaks[j].y);
+                        assert!(
+                            dx >= sep || dy >= sep,
+                            "seed={seed} sep={sep}: peaks {:?} and {:?} violated Chebyshev separation",
+                            peaks[i],
+                            peaks[j]
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn repeated_grid_cells_expose_zero_uniqueness_margin_until_distinct() {
+    // 构造包含 3 个完全相同格子的合成网格，验证 top-k 次优峰裕度为 0（防重复网格误锁）。
+    let tile_w = 8u32;
+    let tile_h = 8u32;
+    let tile_data = synthetic_bytes(777, (tile_w * tile_h) as usize);
+    let tile = GrayImage::new(tile_w, tile_h, tile_data.clone()).unwrap();
+    let template = NccTemplate::new(tile).unwrap();
+
+    let w = 48u32;
+    let h = 24u32;
+    let mut canvas = vec![40u8; (w * h) as usize];
+    let positions = [(4u32, 8u32), (20, 8), (36, 8)];
+    for &(ox, oy) in &positions {
+        for y in 0..tile_h {
+            for x in 0..tile_w {
+                canvas[((oy + y) * w + (ox + x)) as usize] = tile_data[(y * tile_w + x) as usize];
+            }
+        }
+    }
+    let repeated = GrayImage::new(w, h, canvas.clone()).unwrap();
+    let map = template.score_map(&repeated).unwrap();
+    let analysis = map.peak_margin(8).unwrap();
+    assert_eq!((analysis.best.x, analysis.best.y), (4, 8));
+    assert_eq!(analysis.second.map(|m| (m.x, m.y)), Some((20, 8)));
+    assert!(
+        analysis.margin.unwrap().abs() < 1e-12,
+        "identical grid tiles must yield zero uniqueness margin, got {:?}",
+        analysis
+    );
+
+    // 破坏另外两格，只保留 (20, 8) 完全匹配 -> 唯一性裕度显著大于 0。
+    for &(ox, oy) in &[(4u32, 8u32), (36, 8)] {
+        for y in 0..tile_h {
+            for x in 0..tile_w {
+                let idx = ((oy + y) * w + (ox + x)) as usize;
+                canvas[idx] = 255 - canvas[idx];
+            }
+        }
+    }
+    let unique = GrayImage::new(w, h, canvas).unwrap();
+    let unique_analysis = template.score_map(&unique).unwrap().peak_margin(8).unwrap();
+    assert_eq!((unique_analysis.best.x, unique_analysis.best.y), (20, 8));
+    assert!(unique_analysis.best.score > 0.9999);
+    assert!(unique_analysis.margin.unwrap() > 0.3);
+}
+
+#[test]
+fn property_masked_and_color_masked_templates_are_invariant_to_changing_3d_background() {
+    // 合成一个 12x12 的中空高亮框（仅 2px 边框在掩码内，内部 8x8 随 3D 场景剧烈变化）。
+    let tw = 12u32;
+    let th = 12u32;
+    let mut gray_tpl = vec![0u8; (tw * th) as usize];
+    let mut gray_mask = vec![0u8; (tw * th) as usize];
+    let mut rgba_tpl = vec![0u8; (tw * th * 4) as usize];
+    for y in 0..th {
+        for x in 0..tw {
+            let is_border = x < 2 || x >= tw - 2 || y < 2 || y >= th - 2;
+            let idx = (y * tw + x) as usize;
+            if is_border {
+                gray_mask[idx] = 255;
+                // 边框上有梯度纹理以同时支持 ZNCC 和 Similarity。
+                let g = if (x + y) % 2 == 0 { 245 } else { 180 };
+                gray_tpl[idx] = g;
+                rgba_tpl[idx * 4..idx * 4 + 4].copy_from_slice(&[250, 210, 40, 255]);
+            }
+        }
+    }
+    let zncc = MaskedTemplate::new_zncc(
+        GrayImage::new(tw, th, gray_tpl.clone()).unwrap(),
+        GrayImage::new(tw, th, gray_mask.clone()).unwrap(),
+    )
+    .unwrap();
+    let sim = MaskedTemplate::new_similarity(
+        GrayImage::new(tw, th, gray_tpl.clone()).unwrap(),
+        GrayImage::new(tw, th, gray_mask.clone()).unwrap(),
+    )
+    .unwrap();
+    let color = ColorMaskedTemplate::from_alpha(
+        RgbaImage::new(tw, th, rgba_tpl.clone()).unwrap(),
+        128,
+    )
+    .unwrap();
+
+    // 在 12 种完全不同的合成背景上叠加高亮框，目标位置得分必须恒为 1.0 且定位精准。
+    let sw = 40u32;
+    let sh = 32u32;
+    let tx = 15u32;
+    let ty = 11u32;
+    for seed in 1..=12u32 {
+        let mut bg_gray = synthetic_bytes(seed * 1009, (sw * sh) as usize);
+        let mut bg_rgba = synthetic_bytes(seed * 2027, (sw * sh * 4) as usize);
+        for px in bg_rgba.chunks_exact_mut(4) {
+            px[3] = 255;
+        }
+        for y in 0..th {
+            for x in 0..tw {
+                let m = gray_mask[(y * tw + x) as usize];
+                if m != 0 {
+                    let s_idx = ((ty + y) * sw + (tx + x)) as usize;
+                    let t_idx = (y * tw + x) as usize;
+                    bg_gray[s_idx] = gray_tpl[t_idx];
+                    bg_rgba[s_idx * 4..s_idx * 4 + 4]
+                        .copy_from_slice(&rgba_tpl[t_idx * 4..t_idx * 4 + 4]);
+                }
+            }
+        }
+        let s_gray = GrayImage::new(sw, sh, bg_gray).unwrap();
+        let s_rgba = RgbaImage::new(sw, sh, bg_rgba).unwrap();
+
+        let hz = zncc.find(&s_gray).unwrap();
+        let hs = sim.find(&s_gray).unwrap();
+        let hc = color.find(&s_rgba).unwrap();
+        assert_eq!((hz.x, hz.y), (tx, ty), "seed={seed} zncc");
+        assert!((hz.score - 1.0).abs() < 1e-12, "seed={seed} zncc score");
+        assert_eq!((hs.x, hs.y), (tx, ty), "seed={seed} similarity");
+        assert!((hs.score - 1.0).abs() < 1e-12, "seed={seed} sim score");
+        assert_eq!((hc.x, hc.y), (tx, ty), "seed={seed} color");
+        assert!((hc.score - 1.0).abs() < 1e-12, "seed={seed} color score");
+    }
+
+    // 校验错误边界：空掩码、尺寸不匹配、纯色 ZNCC 低纹理。
+    let empty_mask = GrayImage::new(tw, th, vec![0; (tw * th) as usize]).unwrap();
+    let wrong_mask = GrayImage::new(tw + 1, th, vec![255; ((tw + 1) * th) as usize]).unwrap();
+    let solid_tpl = GrayImage::new(tw, th, vec![200; (tw * th) as usize]).unwrap();
+    assert_eq!(
+        MaskedTemplate::new_similarity(solid_tpl.clone(), empty_mask).unwrap_err(),
+        TemplateError::EmptyMask
+    );
+    assert_eq!(
+        MaskedTemplate::new_similarity(solid_tpl.clone(), wrong_mask).unwrap_err(),
+        TemplateError::MaskSizeMismatch
+    );
+    assert!(matches!(
+        MaskedTemplate::new_zncc(
+            solid_tpl.clone(),
+            GrayImage::new(tw, th, gray_mask.clone()).unwrap()
+        ),
+        Err(TemplateError::LowTexture { .. })
+    ));
+    // 纯色高亮框使用 Similarity 仍可构造并精确匹配。
+    let solid_sim = MaskedTemplate::new_similarity(
+        solid_tpl,
+        GrayImage::new(tw, th, gray_mask).unwrap(),
+    )
+    .unwrap();
+    assert!(solid_sim.active_pixels() > 0);
+}
+
+#[test]
+fn edge_template_locates_highlight_frame_across_brightness_shifts() {
+    let tw = 16u32;
+    let th = 16u32;
+    let draw_box = |buf: &mut [u8], w: u32, ox: u32, oy: u32, border_val: u8| {
+        for y in 2..th - 2 {
+            for x in 2..tw - 2 {
+                let on_edge = x == 2 || x == tw - 3 || y == 2 || y == th - 3;
+                if on_edge {
+                    buf[((oy + y) * w + (ox + x)) as usize] = border_val;
+                }
+            }
+        }
+    };
+    let mut tpl_buf = vec![30u8; (tw * th) as usize];
+    draw_box(&mut tpl_buf, tw, 0, 0, 230);
+    let tpl = GrayImage::new(tw, th, tpl_buf).unwrap();
+    let edge_tpl = EdgeTemplate::new(&tpl, None).unwrap();
+
+    // 在不同亮度底色上绘制同样几何的亮边框，边缘匹配应稳定定位。
+    for &(bg, fg) in &[(20u8, 220u8), (80, 250), (190, 20)] {
+        let sw = 48u32;
+        let sh = 40u32;
+        let mut s_buf = vec![bg; (sw * sh) as usize];
+        draw_box(&mut s_buf, sw, 19, 13, fg);
+        let search = GrayImage::new(sw, sh, s_buf).unwrap();
+        let peaks = edge_tpl.find_top_k(&search, 2, 8).unwrap();
+        assert_eq!((peaks[0].x, peaks[0].y), (19, 13), "bg={bg} fg={fg}");
+        assert!(peaks[0].score > 0.95, "bg={bg} fg={fg}: {:?}", peaks[0]);
+    }
+}
+

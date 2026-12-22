@@ -7,10 +7,15 @@ use crate::pixel::GrayImage;
 mod fft;
 #[cfg(test)]
 mod fft_tests;
+mod masked;
 #[cfg(test)]
 mod reference;
 #[cfg(test)]
 mod tests;
+
+pub use masked::{
+    ColorMaskedTemplate, EdgeTemplate, MaskedMetric, MaskedTemplate, sobel_magnitude,
+};
 
 /// 模板匹配失败。方差为灰度级的平方，最小纹理方差为 1。
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -18,6 +23,8 @@ pub enum TemplateError {
     LowTexture { variance: f64 },
     TemplateTooLarge,
     ImageTooLarge,
+    EmptyMask,
+    MaskSizeMismatch,
 }
 
 impl std::fmt::Display for TemplateError {
@@ -26,6 +33,8 @@ impl std::fmt::Display for TemplateError {
             Self::LowTexture { variance } => write!(f, "模板纹理不足，灰度方差为 {variance}"),
             Self::TemplateTooLarge => f.write_str("模板大于搜索区域"),
             Self::ImageTooLarge => f.write_str("积分图尺寸超出可表示范围"),
+            Self::EmptyMask => f.write_str("遮罩前景像素不足"),
+            Self::MaskSizeMismatch => f.write_str("遮罩与模板尺寸不一致"),
         }
     }
 }
@@ -37,6 +46,125 @@ pub struct Match {
     pub x: u32,
     pub y: u32,
     pub score: f64,
+}
+
+/// 最佳峰与次优峰之间的唯一性裕度分析结果。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct PeakMargin {
+    pub best: Match,
+    pub second: Option<Match>,
+    /// 当存在满足最小间距的次优峰时，为 `best.score - second.score`；否则为 `None`。
+    pub margin: Option<f64>,
+}
+
+/// 模板匹配得分面。行主序存储，尺寸为 `(search_w - tpl_w + 1, search_h - tpl_h + 1)`。
+#[derive(Clone, Debug, PartialEq)]
+pub struct ScoreMap {
+    width: u32,
+    height: u32,
+    scores: Vec<f64>,
+}
+
+impl ScoreMap {
+    pub(crate) fn new(width: u32, height: u32, scores: Vec<f64>) -> Self {
+        debug_assert_eq!(scores.len(), width as usize * height as usize);
+        Self {
+            width,
+            height,
+            scores,
+        }
+    }
+
+    pub const fn width(&self) -> u32 {
+        self.width
+    }
+
+    pub const fn height(&self) -> u32 {
+        self.height
+    }
+
+    pub fn scores(&self) -> &[f64] {
+        &self.scores
+    }
+
+    pub fn get(&self, x: u32, y: u32) -> Option<f64> {
+        if x < self.width && y < self.height {
+            Some(self.scores[y as usize * self.width as usize + x as usize])
+        } else {
+            None
+        }
+    }
+
+    /// 返回最高分位置，并列时按逐行扫描最先出现的位置取优（与 `NccTemplate::find` 一致）。
+    pub fn best(&self) -> Option<Match> {
+        let mut best: Option<Match> = None;
+        for y in 0..self.height {
+            let row = y as usize * self.width as usize;
+            for x in 0..self.width {
+                let score = self.scores[row + x as usize];
+                if best.is_none_or(|b| score > b.score) {
+                    best = Some(Match { x, y, score });
+                }
+            }
+        }
+        best
+    }
+
+    /// 返回按分数降序排列的前 `k` 个候选位置。
+    /// `min_separation_px > 0` 时执行贪心非极大值抑制，保证任意两个候选的切比雪夫距离 `>= min_separation_px`。
+    /// 同分按 `(y, x)` 升序稳定打破平局。
+    pub fn top_k(&self, k: usize, min_separation_px: u32) -> Vec<Match> {
+        if k == 0 || self.scores.is_empty() {
+            return Vec::new();
+        }
+        let mut ordered: Vec<Match> = Vec::with_capacity(self.scores.len());
+        for y in 0..self.height {
+            let row = y as usize * self.width as usize;
+            for x in 0..self.width {
+                let score = self.scores[row + x as usize];
+                if !score.is_nan() {
+                    ordered.push(Match { x, y, score });
+                }
+            }
+        }
+        ordered.sort_by(|a, b| {
+            b.score
+                .total_cmp(&a.score)
+                .then_with(|| a.y.cmp(&b.y))
+                .then_with(|| a.x.cmp(&b.x))
+        });
+        if min_separation_px == 0 {
+            ordered.truncate(k);
+            return ordered;
+        }
+        let mut selected: Vec<Match> = Vec::with_capacity(k.min(ordered.len()));
+        for candidate in ordered {
+            let separated = selected.iter().all(|peak| {
+                candidate.x.abs_diff(peak.x) >= min_separation_px
+                    || candidate.y.abs_diff(peak.y) >= min_separation_px
+            });
+            if separated {
+                selected.push(candidate);
+                if selected.len() == k {
+                    break;
+                }
+            }
+        }
+        selected
+    }
+
+    /// 计算最佳峰与分离次优峰的唯一性裕度。
+    pub fn peak_margin(&self, min_separation_px: u32) -> Option<PeakMargin> {
+        let mut peaks = self.top_k(2, min_separation_px).into_iter();
+        let best = peaks.next()?;
+        let second = peaks.next();
+        let margin = second.map(|s| best.score - s.score);
+        Some(PeakMargin {
+            best,
+            second,
+            margin,
+        })
+    }
 }
 
 /// 当前裁剪帧的处理结果。
@@ -114,6 +242,14 @@ impl NccTemplate {
         })
     }
 
+    pub const fn width(&self) -> u32 {
+        self.image.width()
+    }
+
+    pub const fn height(&self) -> u32 {
+        self.image.height()
+    }
+
     /// 搜索整张灰度图。并列时取逐行扫描最先出现的位置。恒定窗口得分为 0。
     /// 搜索区域小于模板时返回 `TemplateTooLarge`。
     pub fn find(&self, search: &GrayImage) -> Result<Match, TemplateError> {
@@ -126,6 +262,29 @@ impl NccTemplate {
             DotStrategy::Auto,
             Some(&self.spectrum),
         )
+    }
+
+    /// 计算整张搜索图的完整 NCC 得分面，与 `find` 按位一致。
+    pub fn score_map(&self, search: &GrayImage) -> Result<ScoreMap, TemplateError> {
+        score_map_channels::<1>(
+            RawImage::gray(search),
+            RawImage::gray(&self.image),
+            self.stats,
+            Method::CcoeffNormed,
+            Precision::Full,
+            DotStrategy::Auto,
+            Some(&self.spectrum),
+        )
+    }
+
+    /// 返回按分数降序排列的前 `k` 个候选位置；`min_separation_px > 0` 时对相邻峰值执行非极大值抑制。
+    pub fn find_top_k(
+        &self,
+        search: &GrayImage,
+        k: usize,
+        min_separation_px: u32,
+    ) -> Result<Vec<Match>, TemplateError> {
+        Ok(self.score_map(search)?.top_k(k, min_separation_px))
     }
 
     /// 先检查上一帧尺寸和灰度字节是否完全相等，重复时跳过积分图和滑窗扫描。
@@ -524,7 +683,114 @@ fn find_channels<const CHANNELS: usize>(
     Ok(best)
 }
 
-fn normalized(numerator: f64, denominator: f64, fallback: f64) -> f64 {
+fn score_map_channels<const CHANNELS: usize>(
+    search: RawImage<'_>,
+    template: RawImage<'_>,
+    template_stats: Stats,
+    method: Method,
+    precision: Precision,
+    strategy: DotStrategy,
+    cache: Option<&SpectrumCache>,
+) -> Result<ScoreMap, TemplateError> {
+    if template.width > search.width || template.height > search.height {
+        return Err(TemplateError::TemplateTooLarge);
+    }
+    if search.bytes.len() as u64 > u64::MAX / 65_025 {
+        return Err(TemplateError::ImageTooLarge);
+    }
+    let out_w = search.width - template.width + 1;
+    let out_h = search.height - template.height + 1;
+    let total = out_w
+        .checked_mul(out_h)
+        .ok_or(TemplateError::ImageTooLarge)?;
+    let mut scores = Vec::new();
+    scores
+        .try_reserve_exact(total)
+        .map_err(|_| TemplateError::ImageTooLarge)?;
+
+    let count = template.count();
+    let template_variance = template_stats.variance(count);
+    if matches!(method, Method::CcoeffNormed) && template_variance == 0.0 {
+        scores.resize(total, 1.0);
+        return Ok(ScoreMap::new(out_w as u32, out_h as u32, scores));
+    }
+    let integral = Integral::<CHANNELS>::new(search)?;
+    let dots = match strategy {
+        DotStrategy::Direct => None,
+        DotStrategy::Fft => {
+            let fw = fft::fft_len(search.width);
+            let fh = fft::fft_len(search.height);
+            let cached = cache.map(|c| c.get_or_build(fw, fh, template));
+            fft::correlate(search, template, cached.as_deref())
+        }
+        DotStrategy::Auto => {
+            let fw = fft::fft_len(search.width);
+            let fh = fft::fft_len(search.height);
+            let existing = cache.and_then(|c| c.get(fw, fh, template));
+            if prefer_fft(search, template, existing.is_some()) {
+                let cached = existing.or_else(|| cache.map(|c| c.get_or_build(fw, fh, template)));
+                fft::correlate(search, template, cached.as_deref())
+            } else {
+                None
+            }
+        }
+    };
+    for y in 0..out_h {
+        for x in 0..out_w {
+            let window = integral.rect(x, y, template.width, template.height);
+            let dot = if let Some(ref precomputed) = dots {
+                precomputed[y * out_w + x]
+            } else {
+                let mut dot = 0u64;
+                for (j, row) in template
+                    .bytes
+                    .chunks_exact(template.width * template.step)
+                    .enumerate()
+                {
+                    let start = ((y + j) * search.width + x) * search.step;
+                    let image_row = &search.bytes[start..start + template.width * search.step];
+                    if template.channels == template.step {
+                        dot += gray_dot(row, image_row);
+                    } else {
+                        dot += row
+                            .chunks_exact(template.step)
+                            .zip(image_row.chunks_exact(search.step))
+                            .flat_map(|(a, b)| a[..template.channels].iter().zip(b))
+                            .map(|(&a, &b)| u64::from(a) * u64::from(b))
+                            .sum::<u64>();
+                    }
+                }
+                dot
+            };
+            let dot = precision.apply(dot as f64);
+            let centered = || dot - template_stats.mean_term(window, count);
+            let difference =
+                || (window.square as f64 + template_stats.square as f64 - 2.0 * dot).max(0.0);
+            let energy = || (window.square as f64 * template_stats.square as f64).sqrt();
+            let score = match method {
+                Method::SqDiff => difference(),
+                Method::SqDiffNormed => normalized(difference(), energy(), 1.0),
+                Method::Ccorr => dot,
+                Method::CcorrNormed => normalized(dot, energy(), 0.0),
+                Method::Ccoeff => centered(),
+                Method::CcoeffNormed => {
+                    let variance = window.variance(count);
+                    let zero_cutoff =
+                        0.5_f64.min(10.0 * f64::from(f32::EPSILON) * window.square as f64);
+                    if variance <= zero_cutoff {
+                        0.0
+                    } else {
+                        normalized(centered(), (variance * template_variance).sqrt(), 0.0)
+                    }
+                }
+            };
+            scores.push(precision.apply(score));
+        }
+    }
+    Ok(ScoreMap::new(out_w as u32, out_h as u32, scores))
+}
+
+pub(crate) fn normalized(numerator: f64, denominator: f64, fallback: f64) -> f64 {
     // 对齐 OpenCV 按 1.125 倍分母判断饱和与异常值的分支。
     if numerator.abs() < denominator {
         numerator / denominator
