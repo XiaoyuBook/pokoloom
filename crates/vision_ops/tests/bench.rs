@@ -3,12 +3,10 @@
 use std::{hint::black_box, time::Instant};
 
 use vision_ops::{
-    image_label::{ExtendedMode, LabelError, SearchMethod, match_image_label},
     pixel::{ImageView, PixelFormat, Plane, Rect},
     template::NccTemplate,
 };
 
-// frontend/src/sample/backend.ts 的 config_cave.json 和 EYE_TEMPLATE。
 const REGION: Rect = Rect {
     x: 840,
     y: 392,
@@ -70,7 +68,7 @@ fn measure<T>(name: &str, batch: usize, run: impl Fn() -> T) {
 }
 
 #[test]
-#[ignore = "1080p 眼部区域裁灰度和 RGBA 盒式缩放，使用 release 运行"]
+#[ignore = "1080p 裁剪灰度和 RGBA 盒式缩放，使用 release 运行"]
 fn bench_crop_gray_and_resize() {
     let bytes = pixels();
     for format in [PixelFormat::Nv12, PixelFormat::Yuy2, PixelFormat::Bgra8] {
@@ -78,7 +76,6 @@ fn bench_crop_gray_and_resize() {
         measure(&format!("crop_gray {format:?} 250x128"), 32, || {
             frame.crop_gray(black_box(REGION)).unwrap()
         });
-        // 奇数起点需要保留原图色度网格。尺寸取自配置语料中的 view。
         let small = Rect {
             x: 487,
             y: 446,
@@ -113,42 +110,4 @@ fn bench_ncc() {
         assert_eq!((hit.x, hit.y), (TARGET.x - region.x, TARGET.y - region.y));
         measure(&name, 1, || template.find(black_box(&search)).unwrap());
     }
-}
-
-#[test]
-#[ignore = "逐方法图像标签评分，使用 release 运行"]
-fn bench_image_label() {
-    let bytes = pixels();
-    let frame = view(&bytes, PixelFormat::Bgra8);
-    // 几何取自 script/ImgLabel/艾姆利多在202路.IL，保留非零命中位置。
-    let range = Rect {
-        x: 1478,
-        y: 218,
-        width: 75,
-        height: 69,
-    };
-    let target = Rect {
-        x: 1501,
-        y: 241,
-        width: 25,
-        height: 25,
-    };
-    let template = frame.crop_rgba(target).unwrap();
-    let mode = ExtendedMode::Enabled { random_seed: 42 };
-    for id in [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 107] {
-        let method = SearchMethod::try_from(id).unwrap();
-        let run = || match_image_label(frame, range, &template, black_box(method), mode);
-        // 保留方法和文字方法只量入口开销，其余方法都要实际评分。
-        match method {
-            SearchMethod::Reserved14 => assert_eq!(run().unwrap().location, (-1, -1)),
-            SearchMethod::TesserDetect => assert_eq!(run(), Err(LabelError::TextMethod)),
-            _ => assert!(run().unwrap().score.is_finite()),
-        }
-        let batch = if id >= 14 { 1024 } else { 1 };
-        measure(&format!("label {id} {method:?} 75x69 / 25x25"), batch, run);
-    }
-    // 同尺寸单窗口把模板准备开销与大范围滑窗区分开。
-    measure("label SqDiffNormed 25x25 / 25x25", 128, || {
-        match_image_label(frame, target, &template, SearchMethod::SqDiffNormed, mode).unwrap()
-    });
 }

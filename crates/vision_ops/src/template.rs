@@ -145,6 +145,7 @@ impl NccTemplate {
     }
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Method {
     SqDiff,
@@ -285,6 +286,7 @@ impl<const CHANNELS: usize> Integral<CHANNELS> {
 }
 
 /// `.IL` 的旧结果矩阵为 CV_32F。独立 NCC API 保留 f64，避免阈值附近丢失精度。
+#[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum Precision {
     Full,
@@ -349,6 +351,7 @@ fn prefer_fft(search: RawImage<'_>, template: RawImage<'_>, has_cached_spectrum:
     fft_cost < direct_cost
 }
 
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn find(
     search: RawImage<'_>,
     template: RawImage<'_>,

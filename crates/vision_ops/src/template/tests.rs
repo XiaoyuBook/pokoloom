@@ -91,11 +91,16 @@ fn strided_crops_and_rgb_labels_match_reference_bits() {
             );
             let rgba = frame.crop_rgba(search).unwrap();
             let pattern = frame.crop_rgba(target).unwrap();
-            compare(
-                crate::image_label::rgb(&rgba),
-                crate::image_label::rgb(&pattern),
-                initial,
-            );
+            fn rgb_raw(img: &crate::pixel::RgbaImage) -> RawImage<'_> {
+                RawImage {
+                    bytes: img.bytes(),
+                    width: img.width() as usize,
+                    height: img.height() as usize,
+                    step: 4,
+                    channels: 3,
+                }
+            }
+            compare(rgb_raw(&rgba), rgb_raw(&pattern), initial);
         }
     }
 }
