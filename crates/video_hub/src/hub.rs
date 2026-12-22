@@ -21,6 +21,7 @@ use crate::{
         Captured, DEFAULT_PREVIEW_MAX_EDGE, PREVIEW_MAX_EDGE_TIERS, PendingJpeg, PreviewBuffer,
         preview_jpeg_from_pending, preview_jpeg_sized, preview_tier_index,
     },
+    recording::{BoundedRecorder, RecordedFrame, RecordingTap},
     worker::{Worker, join_until, spawn},
 };
 
@@ -211,11 +212,36 @@ impl Drop for PublishGuard<'_> {
     }
 }
 
+struct RecordingTapSlot {
+    generation: u64,
+    tap: Arc<dyn RecordingTap>,
+}
+
+/// 内部有界录制出口挂载守卫。析构时等待正在执行的录制投递返回后再移除本挂载。
+#[must_use]
+pub struct RecordingTapGuard<'a> {
+    hub: &'a LatestFrameHub,
+    slot: Arc<RecordingTapSlot>,
+}
+
+impl Drop for RecordingTapGuard<'_> {
+    fn drop(&mut self) {
+        let mut guard = self.hub.recording_tap.lock().unwrap();
+        if guard
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &self.slot))
+        {
+            *guard = None;
+        }
+    }
+}
+
 /// 基于原子快照的帧总线和有界定格帧池。帧发布与最新帧的读取不拿定格池锁。
 pub struct LatestFrameHub {
     snapshot: ArcSwap<Snapshot>,
     wake: FrameWake,
     hooks: Mutex<Vec<Arc<Hook>>>,
+    recording_tap: Mutex<Option<Arc<RecordingTapSlot>>>,
     pin_capacity: NonZeroUsize,
     pins: Mutex<PinState>,
     /// 被替换下来的 RGBA 帧回收池，仅在无任何读者持有时回收其 `Vec<u8>` 供下次 MJPG 解码复用。
@@ -238,6 +264,7 @@ impl LatestFrameHub {
             }),
             wake: FrameWake::default(),
             hooks: Mutex::default(),
+            recording_tap: Mutex::new(None),
             pin_capacity,
             pins: Mutex::new(PinState {
                 generation: 1,
@@ -367,6 +394,44 @@ impl LatestFrameHub {
         self.pin(frame)
     }
 
+    /// 为指定连接代数挂载内部录制出口（独立于 `on_publish`，不触发 MJPG 逐帧同步全解码）。
+    /// 换代或本代已硬故障时返回对应错误。
+    pub fn attach_recording_tap(
+        &self,
+        generation: u64,
+        tap: Arc<dyn RecordingTap>,
+    ) -> Result<RecordingTapGuard<'_>, VideoError> {
+        let mut guard = self.recording_tap.lock().unwrap();
+        let state = self.snapshot.load();
+        if state.generation != generation {
+            return Err(VideoError::FrameExpired);
+        }
+        if let Some(error) = self.hard_fault_for(&state, Instant::now()) {
+            return Err(error);
+        }
+        let slot = Arc::new(RecordingTapSlot { generation, tap });
+        *guard = Some(slot.clone());
+        Ok(RecordingTapGuard { hub: self, slot })
+    }
+
+    /// 便捷方法：直接将 `BoundedRecorder` 挂载到指定连接代数。
+    pub fn attach_recorder(
+        &self,
+        generation: u64,
+        recorder: &BoundedRecorder,
+    ) -> Result<RecordingTapGuard<'_>, VideoError> {
+        self.attach_recording_tap(generation, recorder.tap())
+    }
+
+    fn deliver_to_recording_tap(&self, generation: u64, build: impl FnOnce() -> RecordedFrame) {
+        let guard = self.recording_tap.lock().unwrap();
+        if let Some(slot) = guard.as_ref()
+            && slot.generation == generation
+        {
+            slot.tap.on_frame(build());
+        }
+    }
+
     fn set_phase(&self, generation: u64, phase: Phase, updated: Instant) {
         let previous = self.snapshot.rcu(|old| {
             if old.generation == generation {
@@ -386,7 +451,7 @@ impl LatestFrameHub {
 
     fn set_virtual_generation(&self, generation: u64, virtual_source: bool) {
         self.virtual_generation.store(
-            virtual_source.then_some(generation).unwrap_or(0),
+            if virtual_source { generation } else { 0 },
             Ordering::Release,
         );
     }
@@ -578,6 +643,9 @@ impl LatestFrameHub {
                         }
                     }
                     drop(hooks);
+                    self.deliver_to_recording_tap(frame.video_generation, || {
+                        RecordedFrame::from_raw(frame.clone())
+                    });
                     self.wake.notify();
                     return Ok(());
                 }
@@ -669,6 +737,10 @@ impl LatestFrameHub {
                     #[cfg(all(windows, feature = "capture-bench"))]
                     self.record_publication(pending.video_generation, pending.frame_seq, received);
                     drop(hooks);
+                    // 关键约束：直接透传 PendingJpeg 压缩字节，绝不触发同步全解码。
+                    self.deliver_to_recording_tap(pending.video_generation, || {
+                        RecordedFrame::from_pending(&pending)
+                    });
                     self.wake.notify();
                     return Ok(());
                 }

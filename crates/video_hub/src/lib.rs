@@ -2,7 +2,10 @@
 
 use std::{
     fmt,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        atomic::{AtomicU64, Ordering},
+    },
     time::Instant,
 };
 
@@ -17,15 +20,21 @@ mod mode_rank;
 #[cfg(windows)]
 pub mod msmf;
 mod pixels;
+pub mod recording;
 pub mod synthetic;
 pub mod wgc;
 mod worker;
 
 pub use hub::{
     CaptureStatus, FrameWake, JpegFrame, LatestFrameHub, PreviewSubscription, PublishGuard,
-    RawSubscription, VideoCapture,
+    RawSubscription, RecordingTapGuard, VideoCapture,
 };
 pub use pixels::{DEFAULT_PREVIEW_MAX_EDGE, PREVIEW_MAX_EDGE_TIERS, parse_preview_max_edge};
+pub use recording::{
+    ActionEvent, ActionKind, BoundedRecorder, FrameEncoding, FreezeInjectingReader, FreezeWindow,
+    InputRoute, RecordedFrame, RecordedPayload, RecorderStats, RecordingError, RecordingLimits,
+    RecordingManifest, RecordingReader, RecordingTap, RecordingWarning, StreamFrame, SuiteTier,
+};
 pub use worker::CaptureCancellation;
 
 /// Windows 采集设备。`id` 为稳定设备路径，`name` 供界面显示。
@@ -78,6 +87,45 @@ pub fn monotonic_us() -> u64 {
         .as_micros()
         .try_into()
         .unwrap_or(u64::MAX)
+}
+
+/// 统一视频单调时钟接口（单位毫秒），与 `RawFrame::captured_at_ms` 同一时间口径。
+pub trait VideoClock: Send + Sync {
+    fn now_ms(&self) -> u64;
+}
+
+/// 进程级系统单调时钟，直接读取 `monotonic_ms()`。
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemVideoClock;
+
+impl VideoClock for SystemVideoClock {
+    fn now_ms(&self) -> u64 {
+        monotonic_ms()
+    }
+}
+
+/// 确定性虚拟视频时钟，用于 L3 回放与自动化测试。
+#[derive(Debug, Default)]
+pub struct VirtualVideoClock(AtomicU64);
+
+impl VirtualVideoClock {
+    pub const fn new(start_ms: u64) -> Self {
+        Self(AtomicU64::new(start_ms))
+    }
+
+    pub fn set_ms(&self, now_ms: u64) {
+        self.0.store(now_ms, Ordering::Release);
+    }
+
+    pub fn advance_ms(&self, delta_ms: u64) -> u64 {
+        self.0.fetch_add(delta_ms, Ordering::AcqRel) + delta_ms
+    }
+}
+
+impl VideoClock for VirtualVideoClock {
+    fn now_ms(&self) -> u64 {
+        self.0.load(Ordering::Acquire)
+    }
 }
 
 /// 解码后的内存像素格式。MJPEG 压缩帧在采集端仅校验帧头并保存压缩字节，读取像素或存活判定到期时按需解码为 `Rgba8`。

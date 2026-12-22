@@ -1,0 +1,1220 @@
+//! `video_hub` 内部有界采集录制出口、流式录制包读写与冻结帧注入回放。
+//!
+//! 关键不变量：
+//! - 原始 MJPG 字节直接取自内部 `PendingJpeg`，录制链路绝不挂载 `on_publish` 触发逐帧同步全解码；
+//! - 写盘采用有界帧数 + 有界字节数队列与独立写盘线程，背压或磁盘异常时有界丢弃并显式告警，绝不阻塞采集线程或无限膨胀内存；
+//! - 离线读取严格逐帧流式解码，恒定 O(1) 内存上限，绝不走全帧预加载内存的 `SyntheticSource`。
+
+use std::{
+    fmt,
+    fs::{self, File, OpenOptions},
+    io::{self, BufRead, BufReader, BufWriter, Read, Write},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        mpsc::{self, SyncSender, TrySendError},
+    },
+    thread::{self, JoinHandle},
+};
+
+use image::ImageFormat;
+use serde::{Deserialize, Serialize};
+
+use crate::{
+    PixelFormat, PlaneLayout, RawFrame, VideoClock,
+    pixels::{PendingJpeg, Pixels},
+};
+
+const FILE_MAGIC: &[u8; 8] = b"PKLREC01";
+const RECORD_MAGIC: &[u8; 4] = b"FRM1";
+const FORMAT_VERSION: u32 = 1;
+const RECORD_HEADER_LEN: usize = 56;
+/// 单帧负载上限（64 MiB），防止损坏包头声明超大长度导致 OOM。
+pub const MAX_RECORD_PAYLOAD_BYTES: usize = 64 * 1024 * 1024;
+
+/// 录制帧编码格式。
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum FrameEncoding {
+    Mjpg = 1,
+    Rgba8 = 2,
+    Bgra8 = 3,
+    Gray8 = 4,
+    Yuy2 = 5,
+    Nv12 = 6,
+}
+
+impl FrameEncoding {
+    fn from_u8(value: u8) -> Option<Self> {
+        match value {
+            1 => Some(Self::Mjpg),
+            2 => Some(Self::Rgba8),
+            3 => Some(Self::Bgra8),
+            4 => Some(Self::Gray8),
+            5 => Some(Self::Yuy2),
+            6 => Some(Self::Nv12),
+            _ => None,
+        }
+    }
+
+    fn from_pixel_format(format: PixelFormat) -> Self {
+        match format {
+            PixelFormat::Rgba8 => Self::Rgba8,
+            PixelFormat::Bgra8 => Self::Bgra8,
+            PixelFormat::Gray8 => Self::Gray8,
+            PixelFormat::Yuy2 => Self::Yuy2,
+            PixelFormat::Nv12 => Self::Nv12,
+        }
+    }
+
+    fn to_pixel_format(self) -> Option<PixelFormat> {
+        match self {
+            Self::Mjpg => None,
+            Self::Rgba8 => Some(PixelFormat::Rgba8),
+            Self::Bgra8 => Some(PixelFormat::Bgra8),
+            Self::Gray8 => Some(PixelFormat::Gray8),
+            Self::Yuy2 => Some(PixelFormat::Yuy2),
+            Self::Nv12 => Some(PixelFormat::Nv12),
+        }
+    }
+}
+
+/// 录制会话所对应的输入路线（对接 `#11` 双输入路线独立裁定）。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputRoute {
+    #[default]
+    Gamepad,
+    Mouse,
+}
+
+/// 录制会话所属测试分层（对接 `#11` 必过集 / 探索集）。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SuiteTier {
+    #[default]
+    MustPass,
+    Exploratory,
+}
+
+/// 录制包清单 (`manifest.json`)。
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RecordingManifest {
+    pub format_version: u32,
+    pub session_id: String,
+    pub source_id: String,
+    pub input_route: InputRoute,
+    pub suite_tier: SuiteTier,
+    pub frames_file: String,
+    pub actions_file: String,
+    pub stats: Option<RecorderStats>,
+}
+
+impl RecordingManifest {
+    pub fn new(
+        session_id: impl Into<String>,
+        source_id: impl Into<String>,
+        input_route: InputRoute,
+        suite_tier: SuiteTier,
+    ) -> Self {
+        Self {
+            format_version: FORMAT_VERSION,
+            session_id: session_id.into(),
+            source_id: source_id.into(),
+            input_route,
+            suite_tier,
+            frames_file: "frames.bin".into(),
+            actions_file: "actions.jsonl".into(),
+            stats: None,
+        }
+    }
+}
+
+/// 录制期间同步标注的玩家动作类型（时间戳使用 `VideoClock` 单调毫秒）。
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionKind {
+    Move,
+    Place,
+    CameraShift,
+    Custom(String),
+}
+
+/// 单条玩家操作动作标注事件 (`actions.jsonl`)。
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct ActionEvent {
+    pub event_id: u64,
+    pub action: ActionKind,
+    /// 与 `RawFrame::captured_at_ms` 同源的 `VideoClock` 单调毫秒时刻。
+    pub at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub note: Option<String>,
+}
+
+/// 录制包及流式读写错误。
+#[derive(Debug)]
+pub enum RecordingError {
+    InvalidLimits(&'static str),
+    Io(io::Error),
+    Json(serde_json::Error),
+    InvalidHeader(String),
+    CorruptFrame {
+        offset: u64,
+        reason: String,
+    },
+    ChecksumMismatch {
+        frame_seq: u64,
+        expected: u32,
+        actual: u32,
+    },
+    TruncatedFrame {
+        offset: u64,
+    },
+    FrameSeqRegression {
+        video_generation: u64,
+        previous_seq: u64,
+        current_seq: u64,
+    },
+}
+
+impl fmt::Display for RecordingError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::InvalidLimits(msg) => write!(f, "无效录制缓冲配置: {msg}"),
+            Self::Io(err) => write!(f, "录制 I/O 错误: {err}"),
+            Self::Json(err) => write!(f, "录制元数据 JSON 错误: {err}"),
+            Self::InvalidHeader(msg) => write!(f, "无效录制文件头: {msg}"),
+            Self::CorruptFrame { offset, reason } => {
+                write!(f, "偏移 {offset} 处帧损坏: {reason}")
+            }
+            Self::ChecksumMismatch {
+                frame_seq,
+                expected,
+                actual,
+            } => write!(
+                f,
+                "帧 {frame_seq} 校验和不一致 (expected=0x{expected:08x}, actual=0x{actual:08x})"
+            ),
+            Self::TruncatedFrame { offset } => write!(f, "偏移 {offset} 处帧数据截断"),
+            Self::FrameSeqRegression {
+                video_generation,
+                previous_seq,
+                current_seq,
+            } => write!(
+                f,
+                "代 {video_generation} 帧序号回退: {previous_seq} -> {current_seq}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for RecordingError {}
+
+impl From<io::Error> for RecordingError {
+    fn from(value: io::Error) -> Self {
+        Self::Io(value)
+    }
+}
+
+impl From<serde_json::Error> for RecordingError {
+    fn from(value: serde_json::Error) -> Self {
+        Self::Json(value)
+    }
+}
+
+/// 有界录制出口的帧负载：原始 MJPG 字节零拷贝透传，已解码帧共享 `Arc<RawFrame>`。
+#[derive(Clone, Debug)]
+pub enum RecordedPayload {
+    Mjpg(Arc<[u8]>),
+    Raw(Arc<RawFrame>),
+}
+
+/// 提交给内部录制出口的单帧记录。
+#[derive(Clone, Debug)]
+pub struct RecordedFrame {
+    pub source_id: String,
+    pub video_generation: u64,
+    pub frame_id: u64,
+    pub frame_seq: u64,
+    pub captured_at_ms: u64,
+    pub width: u32,
+    pub height: u32,
+    pub payload: RecordedPayload,
+}
+
+impl RecordedFrame {
+    pub(crate) fn from_raw(frame: Arc<RawFrame>) -> Self {
+        Self {
+            source_id: frame.source_id.clone(),
+            video_generation: frame.video_generation,
+            frame_id: frame.frame_id,
+            frame_seq: frame.frame_seq,
+            captured_at_ms: frame.captured_at_ms,
+            width: frame.width,
+            height: frame.height,
+            payload: RecordedPayload::Raw(frame),
+        }
+    }
+
+    pub(crate) fn from_pending(pending: &PendingJpeg) -> Self {
+        Self {
+            source_id: pending.source_id.clone(),
+            video_generation: pending.video_generation,
+            frame_id: pending.frame_id,
+            frame_seq: pending.frame_seq,
+            captured_at_ms: pending.captured_at_ms,
+            width: pending.width,
+            height: pending.height,
+            payload: RecordedPayload::Mjpg(pending.data.clone()),
+        }
+    }
+
+    /// 帧在内存缓冲队列中占用的字节估计，用于强制有界内存上限。
+    pub fn memory_bytes(&self) -> usize {
+        match &self.payload {
+            RecordedPayload::Mjpg(data) => data.len(),
+            RecordedPayload::Raw(frame) => frame.bytes.len(),
+        }
+    }
+}
+
+/// 内部录制出口回调接口。实现必须快速返回，不得在采集线程上执行磁盘 I/O。
+pub trait RecordingTap: Send + Sync {
+    fn on_frame(&self, frame: RecordedFrame);
+}
+
+/// 有界录制队列限制。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct RecordingLimits {
+    pub max_buffered_frames: usize,
+    pub max_buffered_bytes: usize,
+}
+
+impl Default for RecordingLimits {
+    fn default() -> Self {
+        Self {
+            max_buffered_frames: 64,
+            max_buffered_bytes: 32 * 1024 * 1024,
+        }
+    }
+}
+
+impl RecordingLimits {
+    pub fn validate(self) -> Result<(), RecordingError> {
+        if self.max_buffered_frames == 0 {
+            return Err(RecordingError::InvalidLimits("max_buffered_frames 必须 >= 1"));
+        }
+        if self.max_buffered_bytes == 0 {
+            return Err(RecordingError::InvalidLimits("max_buffered_bytes 必须 >= 1"));
+        }
+        Ok(())
+    }
+}
+
+/// 有界录制背压或磁盘异常告警。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RecordingWarning {
+    BackpressureDrop {
+        frame_seq: u64,
+        buffered_bytes: usize,
+        max_buffered_bytes: usize,
+        dropped_total: u64,
+    },
+    DiskIoError {
+        frame_seq: u64,
+        message: String,
+    },
+}
+
+/// 录制统计快照。
+#[derive(Clone, Debug, Default, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RecorderStats {
+    pub enqueued_frames: u64,
+    pub written_frames: u64,
+    pub dropped_backpressure: u64,
+    pub dropped_io_error: u64,
+    pub peak_buffered_bytes: usize,
+    pub warning_count: u64,
+    pub last_error: Option<String>,
+}
+
+pub type WarningCallback = Arc<dyn Fn(RecordingWarning) + Send + Sync>;
+
+struct RecorderShared {
+    max_buffered_bytes: usize,
+    buffered_bytes: AtomicUsize,
+    peak_buffered_bytes: AtomicUsize,
+    enqueued_frames: AtomicU64,
+    written_frames: AtomicU64,
+    dropped_backpressure: AtomicU64,
+    dropped_io_error: AtomicU64,
+    warning_count: AtomicU64,
+    io_faulted: AtomicBool,
+    last_error: Mutex<Option<String>>,
+    on_warning: Option<WarningCallback>,
+}
+
+impl RecorderShared {
+    fn new(max_buffered_bytes: usize, on_warning: Option<WarningCallback>) -> Self {
+        Self {
+            max_buffered_bytes,
+            buffered_bytes: AtomicUsize::new(0),
+            peak_buffered_bytes: AtomicUsize::new(0),
+            enqueued_frames: AtomicU64::new(0),
+            written_frames: AtomicU64::new(0),
+            dropped_backpressure: AtomicU64::new(0),
+            dropped_io_error: AtomicU64::new(0),
+            warning_count: AtomicU64::new(0),
+            io_faulted: AtomicBool::new(false),
+            last_error: Mutex::new(None),
+            on_warning,
+        }
+    }
+
+    fn try_reserve_bytes(&self, bytes: usize) -> bool {
+        let mut current = self.buffered_bytes.load(Ordering::Acquire);
+        loop {
+            let Some(next) = current.checked_add(bytes) else {
+                return false;
+            };
+            if next > self.max_buffered_bytes {
+                return false;
+            }
+            match self.buffered_bytes.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => {
+                    self.peak_buffered_bytes.fetch_max(next, Ordering::Relaxed);
+                    return true;
+                }
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
+    fn release_bytes(&self, bytes: usize) {
+        self.buffered_bytes.fetch_sub(bytes, Ordering::AcqRel);
+    }
+
+    fn emit_warning(&self, warning: RecordingWarning) {
+        self.warning_count.fetch_add(1, Ordering::Relaxed);
+        if let Some(cb) = &self.on_warning {
+            cb(warning);
+        }
+    }
+
+    fn record_io_error(&self, frame_seq: u64, message: String) {
+        self.io_faulted.store(true, Ordering::Release);
+        *self.last_error.lock().unwrap() = Some(message.clone());
+        self.emit_warning(RecordingWarning::DiskIoError { frame_seq, message });
+    }
+
+    fn snapshot(&self) -> RecorderStats {
+        RecorderStats {
+            enqueued_frames: self.enqueued_frames.load(Ordering::Acquire),
+            written_frames: self.written_frames.load(Ordering::Acquire),
+            dropped_backpressure: self.dropped_backpressure.load(Ordering::Acquire),
+            dropped_io_error: self.dropped_io_error.load(Ordering::Acquire),
+            peak_buffered_bytes: self.peak_buffered_bytes.load(Ordering::Acquire),
+            warning_count: self.warning_count.load(Ordering::Acquire),
+            last_error: self.last_error.lock().unwrap().clone(),
+        }
+    }
+}
+
+struct QueuedFrame {
+    frame: RecordedFrame,
+    reserved_bytes: usize,
+}
+
+/// 实现 `RecordingTap` 的轻量无锁投递句柄，挂载到 `LatestFrameHub`。
+pub struct BoundedRecorderTap {
+    tx: SyncSender<QueuedFrame>,
+    shared: Arc<RecorderShared>,
+}
+
+impl RecordingTap for BoundedRecorderTap {
+    fn on_frame(&self, frame: RecordedFrame) {
+        if self.shared.io_faulted.load(Ordering::Acquire) {
+            self.shared.dropped_io_error.fetch_add(1, Ordering::Relaxed);
+            return;
+        }
+        let reserved_bytes = frame.memory_bytes().max(1);
+        let frame_seq = frame.frame_seq;
+        if !self.shared.try_reserve_bytes(reserved_bytes) {
+            let dropped = self
+                .shared
+                .dropped_backpressure
+                .fetch_add(1, Ordering::Relaxed)
+                + 1;
+            self.shared.emit_warning(RecordingWarning::BackpressureDrop {
+                frame_seq,
+                buffered_bytes: self.shared.buffered_bytes.load(Ordering::Acquire),
+                max_buffered_bytes: self.shared.max_buffered_bytes,
+                dropped_total: dropped,
+            });
+            return;
+        }
+        match self.tx.try_send(QueuedFrame {
+            frame,
+            reserved_bytes,
+        }) {
+            Ok(()) => {
+                self.shared.enqueued_frames.fetch_add(1, Ordering::Relaxed);
+            }
+            Err(TrySendError::Full(_)) => {
+                self.shared.release_bytes(reserved_bytes);
+                let dropped = self
+                    .shared
+                    .dropped_backpressure
+                    .fetch_add(1, Ordering::Relaxed)
+                    + 1;
+                self.shared.emit_warning(RecordingWarning::BackpressureDrop {
+                    frame_seq,
+                    buffered_bytes: self.shared.buffered_bytes.load(Ordering::Acquire),
+                    max_buffered_bytes: self.shared.max_buffered_bytes,
+                    dropped_total: dropped,
+                });
+            }
+            Err(TrySendError::Disconnected(_)) => {
+                self.shared.release_bytes(reserved_bytes);
+                self.shared.dropped_io_error.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+struct ActionLogState {
+    next_event_id: u64,
+    writer: BufWriter<File>,
+}
+
+/// 异步有界采集录制器：采集线程通过 `tap()` 非阻塞入队，后台写盘线程顺序落盘。
+pub struct BoundedRecorder {
+    tap: Option<Arc<BoundedRecorderTap>>,
+    shared: Arc<RecorderShared>,
+    worker: Option<JoinHandle<()>>,
+    dir_state: Option<(PathBuf, RecordingManifest)>,
+    action_log: Option<Mutex<ActionLogState>>,
+}
+
+impl BoundedRecorder {
+    /// 创建录制目录并启动后台顺序写盘线程（包含 `manifest.json`、`frames.bin`、`actions.jsonl`）。
+    pub fn open_dir(
+        dir: impl AsRef<Path>,
+        manifest: RecordingManifest,
+        limits: RecordingLimits,
+        on_warning: Option<WarningCallback>,
+    ) -> Result<Self, RecordingError> {
+        limits.validate()?;
+        let dir = dir.as_ref().to_path_buf();
+        fs::create_dir_all(&dir)?;
+
+        let frames_path = dir.join(&manifest.frames_file);
+        let frames_file = BufWriter::with_capacity(256 * 1024, File::create(&frames_path)?);
+        let actions_path = dir.join(&manifest.actions_file);
+        let actions_file = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&actions_path)?;
+        write_manifest_file(&dir, &manifest)?;
+
+        let mut recorder = Self::with_writer(Box::new(frames_file), limits, on_warning)?;
+        recorder.dir_state = Some((dir, manifest));
+        recorder.action_log = Some(Mutex::new(ActionLogState {
+            next_event_id: 1,
+            writer: BufWriter::new(actions_file),
+        }));
+        Ok(recorder)
+    }
+
+    /// 使用任意 `Write + Send` 后端构造录制器（便于本地自动化测试注入慢盘或磁盘故障）。
+    pub fn with_writer(
+        mut writer: Box<dyn Write + Send>,
+        limits: RecordingLimits,
+        on_warning: Option<WarningCallback>,
+    ) -> Result<Self, RecordingError> {
+        limits.validate()?;
+        write_stream_header(&mut *writer)?;
+        writer.flush()?;
+
+        let (tx, rx) = mpsc::sync_channel::<QueuedFrame>(limits.max_buffered_frames);
+        let shared = Arc::new(RecorderShared::new(limits.max_buffered_bytes, on_warning));
+        let worker_shared = shared.clone();
+
+        let worker = thread::Builder::new()
+            .name("video-recorder".into())
+            .spawn(move || {
+                let mut pack_buf = Vec::new();
+                while let Ok(item) = rx.recv() {
+                    let frame_seq = item.frame.frame_seq;
+                    let write_res = if worker_shared.io_faulted.load(Ordering::Acquire) {
+                        Err(io::Error::other("recorder already faulted"))
+                    } else {
+                        write_frame_record(&mut *writer, &item.frame, &mut pack_buf)
+                    };
+                    worker_shared.release_bytes(item.reserved_bytes);
+                    match write_res {
+                        Ok(()) => {
+                            worker_shared.written_frames.fetch_add(1, Ordering::Release);
+                        }
+                        Err(err) => {
+                            worker_shared
+                                .dropped_io_error
+                                .fetch_add(1, Ordering::Relaxed);
+                            if !worker_shared.io_faulted.load(Ordering::Acquire) {
+                                worker_shared.record_io_error(frame_seq, err.to_string());
+                            }
+                        }
+                    }
+                }
+                if !worker_shared.io_faulted.load(Ordering::Acquire)
+                    && let Err(err) = writer.flush()
+                {
+                    worker_shared.record_io_error(0, err.to_string());
+                }
+            })?;
+
+        let tap = Arc::new(BoundedRecorderTap {
+            tx,
+            shared: shared.clone(),
+        });
+        Ok(Self {
+            tap: Some(tap),
+            shared,
+            worker: Some(worker),
+            dir_state: None,
+            action_log: None,
+        })
+    }
+
+    /// 返回可挂载到 `LatestFrameHub::attach_recording_tap` 的非阻塞录制出口。
+    pub fn tap(&self) -> Arc<dyn RecordingTap> {
+        self.tap
+            .as_ref()
+            .expect("recorder already finished")
+            .clone()
+    }
+
+    /// 读取当前录制统计与告警计数。
+    pub fn stats(&self) -> RecorderStats {
+        self.shared.snapshot()
+    }
+
+    /// 使用统一 `VideoClock` 实时标注一条玩家操作动作并立即落盘刷新到 `actions.jsonl`。
+    pub fn record_action(
+        &self,
+        action: ActionKind,
+        clock: &dyn VideoClock,
+        note: Option<String>,
+    ) -> Result<ActionEvent, RecordingError> {
+        self.record_action_at(action, clock.now_ms(), note)
+    }
+
+    /// 在指定单调毫秒时刻写入一条玩家操作动作标注。
+    pub fn record_action_at(
+        &self,
+        action: ActionKind,
+        at_ms: u64,
+        note: Option<String>,
+    ) -> Result<ActionEvent, RecordingError> {
+        let Some(log) = &self.action_log else {
+            return Err(RecordingError::Io(io::Error::other(
+                "当前录制器未绑定目录，无法写入 actions.jsonl",
+            )));
+        };
+        let mut guard = log.lock().unwrap();
+        let event = ActionEvent {
+            event_id: guard.next_event_id,
+            action,
+            at_ms,
+            note,
+        };
+        guard.next_event_id += 1;
+        serde_json::to_writer(&mut guard.writer, &event)?;
+        guard.writer.write_all(b"\n")?;
+        guard.writer.flush()?;
+        Ok(event)
+    }
+
+    /// 结束录制、等待后台写盘队列排空并更新 `manifest.json`。
+    /// 调用前应先释放挂载在 `LatestFrameHub` 上的 `RecordingTapGuard`，否则队列不会关闭。
+    pub fn finish(mut self) -> RecorderStats {
+        self.tap.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+        if let Some(log) = &self.action_log
+            && let Ok(mut guard) = log.lock()
+        {
+            let _ = guard.writer.flush();
+        }
+        let stats = self.shared.snapshot();
+        if let Some((dir, mut manifest)) = self.dir_state.take() {
+            manifest.stats = Some(stats.clone());
+            let _ = write_manifest_file(&dir, &manifest);
+        }
+        stats
+    }
+}
+
+impl Drop for BoundedRecorder {
+    fn drop(&mut self) {
+        self.tap.take();
+        if let Some(worker) = self.worker.take() {
+            let _ = worker.join();
+        }
+    }
+}
+
+fn write_manifest_file(dir: &Path, manifest: &RecordingManifest) -> Result<(), RecordingError> {
+    let path = dir.join("manifest.json");
+    let data = serde_json::to_vec_pretty(manifest)?;
+    fs::write(path, data)?;
+    Ok(())
+}
+
+/// 读取录制包目录中的 `manifest.json`。
+pub fn read_manifest(dir: impl AsRef<Path>) -> Result<RecordingManifest, RecordingError> {
+    let data = fs::read(dir.as_ref().join("manifest.json"))?;
+    Ok(serde_json::from_slice(&data)?)
+}
+
+/// 读取录制包目录中的 `actions.jsonl`（若文件不存在则返回空列表）。
+pub fn read_actions(dir: impl AsRef<Path>) -> Result<Vec<ActionEvent>, RecordingError> {
+    let path = dir.as_ref().join("actions.jsonl");
+    if !path.exists() {
+        return Ok(Vec::new());
+    }
+    let file = File::open(path)?;
+    let reader = BufReader::new(file);
+    let mut actions = Vec::new();
+    for line in reader.lines() {
+        let line = line?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        actions.push(serde_json::from_str(trimmed)?);
+    }
+    Ok(actions)
+}
+
+/// 从流式录制包读取出的单帧（原始负载保留，按需单帧解码）。
+#[derive(Clone, Debug)]
+pub struct StreamFrame {
+    pub video_generation: u64,
+    pub frame_id: u64,
+    pub frame_seq: u64,
+    pub captured_at_ms: u64,
+    pub width: u32,
+    pub height: u32,
+    pub encoding: FrameEncoding,
+    pub payload: Vec<u8>,
+}
+
+impl StreamFrame {
+    /// 将当前单帧解码为 `RawFrame`（MJPG 按需单帧解码，裸像素校验紧密布局），不缓存历史帧。
+    pub fn decode_raw(&self, source_id: &str) -> Result<RawFrame, RecordingError> {
+        match self.encoding {
+            FrameEncoding::Mjpg => {
+                let pixels = Pixels::from_image(&self.payload, Some(ImageFormat::Jpeg)).map_err(
+                    |err| RecordingError::CorruptFrame {
+                        offset: 0,
+                        reason: format!("MJPG 解码失败 (frame_seq={}): {err}", self.frame_seq),
+                    },
+                )?;
+                if pixels.width != self.width || pixels.height != self.height {
+                    return Err(RecordingError::CorruptFrame {
+                        offset: 0,
+                        reason: format!(
+                            "MJPG 解码尺寸 {}x{} 与帧头 {}x{} 不符",
+                            pixels.width, pixels.height, self.width, self.height
+                        ),
+                    });
+                }
+                let mut frame = pixels.frame(
+                    source_id,
+                    self.frame_seq,
+                    self.video_generation,
+                    self.captured_at_ms,
+                );
+                frame.frame_id = self.frame_id;
+                frame
+                    .validate_layout()
+                    .map_err(|err| RecordingError::CorruptFrame {
+                        offset: 0,
+                        reason: err.to_string(),
+                    })?;
+                Ok(frame)
+            }
+            other => {
+                let format = other.to_pixel_format().expect("non-mjpg format");
+                let (expected_len, planes) = packed_layout(self.width, self.height, format)
+                    .ok_or_else(|| RecordingError::CorruptFrame {
+                        offset: 0,
+                        reason: "无效像素尺寸或格式".into(),
+                    })?;
+                if self.payload.len() != expected_len {
+                    return Err(RecordingError::CorruptFrame {
+                        offset: 0,
+                        reason: format!(
+                            "帧负载长度 {} 与期望 {} 不符",
+                            self.payload.len(),
+                            expected_len
+                        ),
+                    });
+                }
+                let frame = RawFrame {
+                    source_id: source_id.into(),
+                    frame_id: self.frame_id,
+                    frame_seq: self.frame_seq,
+                    video_generation: self.video_generation,
+                    captured_at_ms: self.captured_at_ms,
+                    width: self.width,
+                    height: self.height,
+                    pixel_format: format,
+                    planes,
+                    bytes: Arc::new(self.payload.clone()),
+                };
+                frame
+                    .validate_layout()
+                    .map_err(|err| RecordingError::CorruptFrame {
+                        offset: 0,
+                        reason: err.to_string(),
+                    })?;
+                Ok(frame)
+            }
+        }
+    }
+}
+
+/// 严格逐帧流式读取器，维持 O(1) 恒定内存上限，检测损坏、截断与同代 `frame_seq` 回退。
+pub struct RecordingReader<R: Read> {
+    reader: R,
+    offset: u64,
+    last_gen_seq: Option<(u64, u64)>,
+}
+
+impl RecordingReader<BufReader<File>> {
+    /// 打开录制目录中的 `frames.bin`。
+    pub fn open_dir(dir: impl AsRef<Path>) -> Result<Self, RecordingError> {
+        let manifest = read_manifest(&dir)?;
+        Self::open_file(dir.as_ref().join(manifest.frames_file))
+    }
+
+    /// 直接打开单个 `frames.bin` 流文件。
+    pub fn open_file(path: impl AsRef<Path>) -> Result<Self, RecordingError> {
+        let file = File::open(path)?;
+        Self::from_reader(BufReader::with_capacity(256 * 1024, file))
+    }
+}
+
+impl<R: Read> RecordingReader<R> {
+    pub fn from_reader(mut reader: R) -> Result<Self, RecordingError> {
+        let mut header = [0u8; 16];
+        reader.read_exact(&mut header).map_err(|err| {
+            if err.kind() == io::ErrorKind::UnexpectedEof {
+                RecordingError::InvalidHeader("文件头长度不足 16 字节".into())
+            } else {
+                RecordingError::Io(err)
+            }
+        })?;
+        if &header[0..8] != FILE_MAGIC {
+            return Err(RecordingError::InvalidHeader("文件魔数不匹配".into()));
+        }
+        let version = u32::from_le_bytes(header[8..12].try_into().unwrap());
+        if version != FORMAT_VERSION {
+            return Err(RecordingError::InvalidHeader(format!(
+                "不支持的录制格式版本 {version}"
+            )));
+        }
+        Ok(Self {
+            reader,
+            offset: 16,
+            last_gen_seq: None,
+        })
+    }
+
+    /// 逐帧读取下一条记录。正常到达 EOF 返回 `None`；损坏/截断/序号回退返回 `Some(Err(..))`。
+    pub fn next_frame(&mut self) -> Option<Result<StreamFrame, RecordingError>> {
+        let record_offset = self.offset;
+        let mut hdr = [0u8; RECORD_HEADER_LEN];
+        match read_exact_or_eof(&mut self.reader, &mut hdr) {
+            Ok(false) => return None,
+            Ok(true) => {}
+            Err(err) => {
+                return Some(Err(if err.kind() == io::ErrorKind::UnexpectedEof {
+                    RecordingError::TruncatedFrame {
+                        offset: record_offset,
+                    }
+                } else {
+                    RecordingError::Io(err)
+                }));
+            }
+        }
+        self.offset += RECORD_HEADER_LEN as u64;
+
+        if &hdr[0..4] != RECORD_MAGIC {
+            return Some(Err(RecordingError::CorruptFrame {
+                offset: record_offset,
+                reason: "帧记录魔数不匹配".into(),
+            }));
+        }
+        let video_generation = u64::from_le_bytes(hdr[4..12].try_into().unwrap());
+        let frame_id = u64::from_le_bytes(hdr[12..20].try_into().unwrap());
+        let frame_seq = u64::from_le_bytes(hdr[20..28].try_into().unwrap());
+        let captured_at_ms = u64::from_le_bytes(hdr[28..36].try_into().unwrap());
+        let width = u32::from_le_bytes(hdr[36..40].try_into().unwrap());
+        let height = u32::from_le_bytes(hdr[40..44].try_into().unwrap());
+        let Some(encoding) = FrameEncoding::from_u8(hdr[44]) else {
+            return Some(Err(RecordingError::CorruptFrame {
+                offset: record_offset,
+                reason: format!("未知帧编码 {}", hdr[44]),
+            }));
+        };
+        let payload_len = u32::from_le_bytes(hdr[48..52].try_into().unwrap()) as usize;
+        let expected_crc = u32::from_le_bytes(hdr[52..56].try_into().unwrap());
+        if payload_len > MAX_RECORD_PAYLOAD_BYTES {
+            return Some(Err(RecordingError::CorruptFrame {
+                offset: record_offset,
+                reason: format!(
+                    "帧负载长度 {payload_len} 超过上限 {MAX_RECORD_PAYLOAD_BYTES}"
+                ),
+            }));
+        }
+        let mut payload = vec![0u8; payload_len];
+        if let Err(err) = self.reader.read_exact(&mut payload) {
+            return Some(Err(if err.kind() == io::ErrorKind::UnexpectedEof {
+                RecordingError::TruncatedFrame {
+                    offset: record_offset,
+                }
+            } else {
+                RecordingError::Io(err)
+            }));
+        }
+        self.offset += payload_len as u64;
+
+        let actual_crc = crc32_two(&hdr[0..52], &payload);
+        if actual_crc != expected_crc {
+            return Some(Err(RecordingError::ChecksumMismatch {
+                frame_seq,
+                expected: expected_crc,
+                actual: actual_crc,
+            }));
+        }
+        if let Some((prev_gen, prev_seq)) = self.last_gen_seq
+            && prev_gen == video_generation
+            && frame_seq <= prev_seq
+        {
+            return Some(Err(RecordingError::FrameSeqRegression {
+                video_generation,
+                previous_seq: prev_seq,
+                current_seq: frame_seq,
+            }));
+        }
+        self.last_gen_seq = Some((video_generation, frame_seq));
+        Some(Ok(StreamFrame {
+            video_generation,
+            frame_id,
+            frame_seq,
+            captured_at_ms,
+            width,
+            height,
+            encoding,
+            payload,
+        }))
+    }
+}
+
+/// 冻结注入时间窗 `[start_at_ms, end_at_ms)`。
+/// 落入该时间窗的帧保留递增的 `frame_seq` 与 `captured_at_ms`，但像素负载冻结为窗口前的最后一帧，
+/// 模拟真实采集卡卡帧假活（输出 `StreamFrame` 绝不携带任何注入标记）。
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct FreezeWindow {
+    pub start_at_ms: u64,
+    pub end_at_ms: u64,
+}
+
+impl FreezeWindow {
+    pub fn contains(self, at_ms: u64) -> bool {
+        at_ms >= self.start_at_ms && at_ms < self.end_at_ms
+    }
+
+    /// 根据动作标注事件列表生成「某动作发生后偏移 `offset_ms` 起持续 `duration_ms`」的冻结窗。
+    pub fn after_action(
+        actions: &[ActionEvent],
+        event_id: u64,
+        offset_ms: u64,
+        duration_ms: u64,
+    ) -> Option<Self> {
+        let ev = actions.iter().find(|a| a.event_id == event_id)?;
+        let start = ev.at_ms.saturating_add(offset_ms);
+        let end = start.saturating_add(duration_ms);
+        Some(Self {
+            start_at_ms: start,
+            end_at_ms: end,
+        })
+    }
+}
+
+struct FrozenPayload {
+    width: u32,
+    height: u32,
+    encoding: FrameEncoding,
+    payload: Vec<u8>,
+}
+
+/// 流式冻结注入回放包装器：恒定只多保留至多 1 张窗口前画面负载，O(1) 内存。
+pub struct FreezeInjectingReader<R: Read> {
+    inner: RecordingReader<R>,
+    windows: Vec<FreezeWindow>,
+    last_live: Option<FrozenPayload>,
+    active_window: Option<usize>,
+    frozen_snapshot: Option<FrozenPayload>,
+}
+
+impl<R: Read> FreezeInjectingReader<R> {
+    pub fn new(inner: RecordingReader<R>, windows: Vec<FreezeWindow>) -> Self {
+        Self {
+            inner,
+            windows,
+            last_live: None,
+            active_window: None,
+            frozen_snapshot: None,
+        }
+    }
+
+    /// 逐帧读取下一帧；若落入冻结窗则以窗前最后一帧像素替换负载（保留推进后的帧号与采集时刻）。
+    pub fn next_frame(&mut self) -> Option<Result<StreamFrame, RecordingError>> {
+        let mut frame = match self.inner.next_frame()? {
+            Ok(frame) => frame,
+            Err(err) => return Some(Err(err)),
+        };
+        let matched = self
+            .windows
+            .iter()
+            .position(|w| w.contains(frame.captured_at_ms));
+        match matched {
+            Some(idx) => {
+                if self.active_window != Some(idx) {
+                    self.active_window = Some(idx);
+                    self.frozen_snapshot = Some(match self.last_live.as_ref() {
+                        Some(prev) => FrozenPayload {
+                            width: prev.width,
+                            height: prev.height,
+                            encoding: prev.encoding,
+                            payload: prev.payload.clone(),
+                        },
+                        None => FrozenPayload {
+                            width: frame.width,
+                            height: frame.height,
+                            encoding: frame.encoding,
+                            payload: frame.payload.clone(),
+                        },
+                    });
+                }
+                if let Some(frozen) = &self.frozen_snapshot {
+                    frame.width = frozen.width;
+                    frame.height = frozen.height;
+                    frame.encoding = frozen.encoding;
+                    frame.payload = frozen.payload.clone();
+                }
+            }
+            None => {
+                self.active_window = None;
+                self.frozen_snapshot = None;
+                self.last_live = Some(FrozenPayload {
+                    width: frame.width,
+                    height: frame.height,
+                    encoding: frame.encoding,
+                    payload: frame.payload.clone(),
+                });
+            }
+        }
+        Some(Ok(frame))
+    }
+}
+
+/// 写入单条流文件头（供测试和录制器共用）。
+pub fn write_stream_header(writer: &mut dyn Write) -> io::Result<()> {
+    let mut header = [0u8; 16];
+    header[0..8].copy_from_slice(FILE_MAGIC);
+    header[8..12].copy_from_slice(&FORMAT_VERSION.to_le_bytes());
+    header[12..16].copy_from_slice(&0u32.to_le_bytes());
+    writer.write_all(&header)
+}
+
+/// 写入单条帧记录（含 CRC32 校验和）。
+pub fn write_frame_record(
+    writer: &mut dyn Write,
+    frame: &RecordedFrame,
+    pack_buf: &mut Vec<u8>,
+) -> io::Result<()> {
+    let (encoding, payload): (FrameEncoding, &[u8]) = match &frame.payload {
+        RecordedPayload::Mjpg(bytes) => (FrameEncoding::Mjpg, bytes.as_ref()),
+        RecordedPayload::Raw(raw) => {
+            pack_raw_frame(raw, pack_buf)?;
+            (FrameEncoding::from_pixel_format(raw.pixel_format), pack_buf.as_slice())
+        }
+    };
+    if payload.len() > MAX_RECORD_PAYLOAD_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "帧负载超出最大录制长度限制",
+        ));
+    }
+    let mut hdr = [0u8; RECORD_HEADER_LEN];
+    hdr[0..4].copy_from_slice(RECORD_MAGIC);
+    hdr[4..12].copy_from_slice(&frame.video_generation.to_le_bytes());
+    hdr[12..20].copy_from_slice(&frame.frame_id.to_le_bytes());
+    hdr[20..28].copy_from_slice(&frame.frame_seq.to_le_bytes());
+    hdr[28..36].copy_from_slice(&frame.captured_at_ms.to_le_bytes());
+    hdr[36..40].copy_from_slice(&frame.width.to_le_bytes());
+    hdr[40..44].copy_from_slice(&frame.height.to_le_bytes());
+    hdr[44] = encoding as u8;
+    hdr[48..52].copy_from_slice(&(payload.len() as u32).to_le_bytes());
+    let crc = crc32_two(&hdr[0..52], payload);
+    hdr[52..56].copy_from_slice(&crc.to_le_bytes());
+    writer.write_all(&hdr)?;
+    writer.write_all(payload)?;
+    Ok(())
+}
+
+fn pack_raw_frame(raw: &RawFrame, out: &mut Vec<u8>) -> io::Result<()> {
+    raw.validate_layout()
+        .map_err(|err| io::Error::new(io::ErrorKind::InvalidData, err.to_string()))?;
+    let w = raw.width as usize;
+    let h = raw.height as usize;
+    let (expected_len, _) = packed_layout(raw.width, raw.height, raw.pixel_format)
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "无效原始帧布局"))?;
+    out.clear();
+    out.reserve(expected_len);
+    match raw.pixel_format {
+        PixelFormat::Rgba8 | PixelFormat::Bgra8 => {
+            copy_plane(&raw.bytes, raw.planes[0], w * 4, h, out);
+        }
+        PixelFormat::Gray8 => {
+            copy_plane(&raw.bytes, raw.planes[0], w, h, out);
+        }
+        PixelFormat::Yuy2 => {
+            copy_plane(&raw.bytes, raw.planes[0], w * 2, h, out);
+        }
+        PixelFormat::Nv12 => {
+            copy_plane(&raw.bytes, raw.planes[0], w, h, out);
+            copy_plane(&raw.bytes, raw.planes[1], w, h / 2, out);
+        }
+    }
+    Ok(())
+}
+
+fn copy_plane(bytes: &[u8], plane: PlaneLayout, row_bytes: usize, rows: usize, out: &mut Vec<u8>) {
+    if plane.stride == row_bytes {
+        let total = row_bytes * rows;
+        out.extend_from_slice(&bytes[plane.offset..plane.offset + total]);
+        return;
+    }
+    for y in 0..rows {
+        let start = plane.offset + y * plane.stride;
+        out.extend_from_slice(&bytes[start..start + row_bytes]);
+    }
+}
+
+fn packed_layout(width: u32, height: u32, format: PixelFormat) -> Option<(usize, Vec<PlaneLayout>)> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let w = width as usize;
+    let h = height as usize;
+    match format {
+        PixelFormat::Rgba8 | PixelFormat::Bgra8 => {
+            let stride = w.checked_mul(4)?;
+            let total = stride.checked_mul(h)?;
+            Some((total, vec![PlaneLayout { offset: 0, stride }]))
+        }
+        PixelFormat::Gray8 => {
+            let total = w.checked_mul(h)?;
+            Some((total, vec![PlaneLayout { offset: 0, stride: w }]))
+        }
+        PixelFormat::Yuy2 if w.is_multiple_of(2) => {
+            let stride = w.checked_mul(2)?;
+            let total = stride.checked_mul(h)?;
+            Some((total, vec![PlaneLayout { offset: 0, stride }]))
+        }
+        PixelFormat::Nv12 if w.is_multiple_of(2) && h.is_multiple_of(2) => {
+            let y_len = w.checked_mul(h)?;
+            let uv_len = w.checked_mul(h / 2)?;
+            let total = y_len.checked_add(uv_len)?;
+            Some((
+                total,
+                vec![
+                    PlaneLayout {
+                        offset: 0,
+                        stride: w,
+                    },
+                    PlaneLayout {
+                        offset: y_len,
+                        stride: w,
+                    },
+                ],
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn read_exact_or_eof<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<bool> {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match reader.read(&mut buf[filled..]) {
+            Ok(0) if filled == 0 => return Ok(false),
+            Ok(0) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "帧头数据在记录中间意外结束",
+                ));
+            }
+            Ok(n) => filled += n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(true)
+}
+
+const CRC32_TABLE: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut i = 0;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            if (crc & 1) != 0 {
+                crc = (crc >> 1) ^ 0xEDB8_8320;
+            } else {
+                crc >>= 1;
+            }
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+};
+
+fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
+    for &b in bytes {
+        crc = (crc >> 8) ^ CRC32_TABLE[((crc ^ u32::from(b)) & 0xFF) as usize];
+    }
+    crc
+}
+
+fn crc32_two(a: &[u8], b: &[u8]) -> u32 {
+    let crc = crc32_update(0xFFFF_FFFF, a);
+    !crc32_update(crc, b)
+}
+
