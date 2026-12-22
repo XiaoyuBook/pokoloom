@@ -2420,10 +2420,6 @@ fn repro_round4_bug1_invalid_score_thresholds_must_be_rejected_on_load() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-
-
-
-
 mod zz {
     use super::*;
     fn act(p: &mut PerceptionPipeline, id: u64, k: ActionKind, at: u64) {
@@ -2443,18 +2439,10 @@ mod zz {
     ) -> FrameEvaluation {
         let f = scene_to_raw_frame(s, *seq, at);
         *seq += 1;
-        let e = p.process_frame(FrameInput::Valid {
+        p.process_frame(FrameInput::Valid {
             frame: &f,
             eval_now_ms: None,
-        });
-        println!(
-            "  t={at} cursor={:?} dec={:?} post={:?} live={:?}",
-            s.cursor,
-            e.decision,
-            e.post_place,
-            p.liveness_gate()
-        );
-        e
+        })
     }
     // 返回 (pipeline, scene, seq, ts, next_action)
     fn ready(name: &str, stable: usize) -> (PerceptionPipeline, SyntheticScene, u64, u64, u64) {
@@ -2602,8 +2590,20 @@ mod zz {
             Ok(ModeCredibility::DialogOrPopup)
         );
         let r = run(None);
-        println!("oversized: {r:?}");
         assert!(r.is_err());
+        // 绕开加载阶段，由内存调用方传入不匹配模板，运行期仍不得把错误当未命中。
+        let mut cal = reload(&d, |c| {
+            c.dialog_template_path = Some("dialog.png".into());
+            c.dialog_roi = rect(10, 90, 140, 28);
+            c.dialog_bright_luma_min = 255;
+        })
+        .unwrap();
+        cal.config.dialog_roi.width -= 1;
+        let mut pipeline = PerceptionPipeline::new(cal);
+        assert_eq!(
+            feed(&mut pipeline, &popup, &mut 1, 0).mode,
+            ModeCredibility::Unavailable
+        );
     }
     fn rect(x: u32, y: u32, width: u32, height: u32) -> RectCfg {
         RectCfg {
@@ -2620,17 +2620,12 @@ mod zz {
         for off in [false, true] {
             let d = temp_dir("z5");
             build_synthetic_calibration(&d, InputRoute::Gamepad, 2);
-            let cal = match reload(&d, |c| {
+            let cal = reload(&d, |c| {
                 if off {
                     c.neighbor_cell_offsets = vec![(10_000, 0)]
                 }
-            }) {
-                Ok(c) => c,
-                Err(e) => {
-                    println!("rejected {e}");
-                    return;
-                }
-            };
+            })
+            .unwrap();
             let mut p = PerceptionPipeline::new(cal);
             let mut s = SyntheticScene::default();
             let (mut q, mut t, mut a) = (1, 1000, 1);
@@ -2857,5 +2852,75 @@ mod zz {
         assert_eq!(m.status, video_hub::SessionStatus::Failed);
         assert_eq!(m.written_frames, 10);
         assert!(evaluate_recording_dir(&d, None, vec![], None).is_err());
+    }
+
+    #[test]
+    fn target_reference_stays_fixed_and_confirm_refreshes_background() {
+        let d = temp_dir("background");
+        build_synthetic_calibration(&d, InputRoute::Gamepad, 2);
+        // 监控区恰覆盖原目标内部和一条静止边带。跟随新游标排除或未刷新都会触发遮挡。
+        let cal = reload(&d, |c| {
+            c.occlusion_watch_roi = rect(66, 50, 32, 12);
+            c.occlusion_max_frame_diff_mad = 16.;
+            c.neighbor_cell_offsets = vec![(-16, 0), (10000, 0)];
+        })
+        .unwrap();
+        let mut p = PerceptionPipeline::new(cal);
+        let mut s = SyntheticScene::default();
+        let (mut q, mut t, mut a) = (1, 0, 1);
+        prove_liveness_and_stabilize(&mut p, &mut s, &mut q, &mut t, &mut a, 2);
+        act(&mut p, a, ActionKind::Place, t);
+        s.cursor = Some((112, 48));
+        s.blocks = vec![(64, 48, [240, 240, 240])];
+        for (dt, expected) in [
+            (10, PostPlaceOutcome::Pending),
+            (20, PostPlaceOutcome::Confirmed),
+            (30, PostPlaceOutcome::Idle),
+        ] {
+            let ev = feed(&mut p, &s, &mut q, t + dt);
+            assert!(!ev.occluded);
+            assert_eq!(ev.post_place, expected);
+        }
+        s.blocks.clear();
+        let mut new = scene_to_raw_frame(&s, 1, t + 40);
+        new.video_generation += 1;
+        let ev = p.process_frame(FrameInput::Valid {
+            frame: &new,
+            eval_now_ms: None,
+        });
+        assert!(!ev.occluded);
+        assert_eq!(
+            ev.decision,
+            PlaceDecision::Denied(DenyReason::LivenessUnverified)
+        );
+    }
+
+    #[test]
+    fn only_near_tied_outside_anchor_peaks_invalidate_the_view() {
+        let dir = temp_dir("anchor_peaks");
+        let scene = SyntheticScene::default();
+        let mut cal = default_cal(&dir, &render_scene(&scene));
+        cal.config.anchor_roi = rect(6, 6, 98, 12);
+        cal.config.anchor_expected_x = 0;
+        cal.config.anchor_expected_y = 0;
+        for delta in [0, 1, 50] {
+            let mut raw = scene_to_raw_frame(&scene, 1, 0);
+            let buf = Arc::make_mut(&mut raw.bytes);
+            draw_textured_icon(buf, 90, 6, 12, 12, 1);
+            put_px(buf, 90, 6, [230 - delta, 230 - delta, 240 - delta, 255]);
+            let roi = RgbaImage::new(FRAME_W, FRAME_H, buf.clone())
+                .unwrap()
+                .to_gray();
+            let scores = cal.anchor.score_map(&roi).unwrap();
+            let outside = scores.get(90, 6).unwrap();
+            assert!(outside > cal.config.anchor_min_score);
+            assert_eq!(outside >= scores.get(6, 6).unwrap() - 1e-5, delta <= 1);
+            let mut p = PerceptionPipeline::new(cal.clone());
+            let ev = p.process_frame(FrameInput::Valid {
+                frame: &raw,
+                eval_now_ms: None,
+            });
+            assert_eq!(ev.view_shifted, delta <= 1);
+        }
     }
 }

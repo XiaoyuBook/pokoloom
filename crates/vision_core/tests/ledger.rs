@@ -292,3 +292,37 @@ fn random_delayed_responses_and_faults() {
     }
     assert!(allows > 50 && successes > 100 && conflicts > 10);
 }
+
+#[test]
+fn overlap_never_credits_a_delayed_displacement_and_eof_precedes_tail() {
+    for delay in [0, 1, 40, 99, 100] {
+        let mut g = gate();
+        ready(&mut g);
+        assert!(act(&mut g, 2, 50, ActionKind::Move).is_empty());
+        let t = 50 + delay;
+        let both = act(&mut g, 3, t, ActionKind::Move);
+        assert_eq!(
+            both.iter()
+                .map(|s| (s.event_id, s.reason))
+                .collect::<Vec<_>>(),
+            [(2, Reason::Superseded), (3, Reason::AmbiguousResponse)]
+        );
+        for dt in [0, 50, 99, 100] {
+            let e = frame(&mut g, 5 + dt, t + dt, 1, 48, false, 0);
+            assert_eq!(e.decision, PlaceDecision::Denied(DenyReason::Quarantined));
+            assert!(e.settlement.is_none());
+        }
+        frame(&mut g, 106, t + 101, 1, 64, false, 0);
+        assert!(act(&mut g, 4, t + 102, ActionKind::Move).is_empty());
+        let eof = g.finish_stream();
+        assert!(eof.had_pending_move);
+        assert_eq!(eof.settlement.unwrap().reason, Reason::IncompleteAtEof);
+        for id in 5..10 {
+            assert_eq!(
+                act(&mut g, id, u64::MAX, ActionKind::Place)[0].reason,
+                Reason::UnobservedAfterEof
+            );
+        }
+        assert!(g.finish_stream().settlement.is_none());
+    }
+}
