@@ -1066,7 +1066,7 @@ fn end_to_end_streaming_recording_freeze_injection_and_multi_session_metrics() {
         }
 
         drop(guard);
-        let stats = recorder.finish();
+        let stats = recorder.finish().unwrap();
         assert!(stats.written_frames >= 8);
 
         let mut label_lines = String::new();
@@ -1770,7 +1770,7 @@ fn property_bug4_streaming_eval_enforces_active_cap_and_constant_memory_across_l
             labels_buf.push('\n');
         }
         drop(guard);
-        let stats = recorder.finish();
+        let stats = recorder.finish().unwrap();
         assert_eq!(stats.written_frames, event_count * 5);
         std::fs::write(sdir.join("labels.jsonl"), labels_buf).unwrap();
 
@@ -2815,5 +2815,47 @@ mod zz {
             cfg.empty_cell_crop.x = x;
             assert!(extract_local_calibration(&img, &cfg, &d).is_err());
         }
+    }
+    #[test]
+    fn z8_disconnect_mid_recording_and_route_mismatch() {
+        use video_hub::{
+            VideoCapture,
+            synthetic::{Fault, SyntheticSource},
+        };
+        let d = temp_dir("z8").join("rec");
+        let mut cap = VideoCapture::new(NonZeroUsize::new(4).unwrap(), 15, 80).unwrap();
+        let hub = cap.hub();
+        let g = hub.generation();
+        let src =
+            SyntheticSource::color_bars("b", g, FRAME_W, FRAME_H, 30, Fault::DisconnectAfter(10))
+                .unwrap();
+        let rec = BoundedRecorder::open_dir(
+            &d,
+            RecordingManifest::new("s", "b", InputRoute::Mouse, SuiteTier::MustPass),
+            RecordingLimits::default(),
+            None,
+        )
+        .unwrap();
+        let guard = hub.attach_recorder(g, &rec).unwrap();
+        cap.start(Box::new(src), 5000).unwrap();
+
+        let start = std::time::Instant::now();
+        while !matches!(
+            hub.status(g),
+            Ok(video_hub::CaptureStatus::Failed(
+                video_hub::VideoError::SourceLost
+            ))
+        ) {
+            assert!(start.elapsed().as_secs() < 5);
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        cap.stop(2000).unwrap();
+        drop(guard);
+        let stats = rec.finish().unwrap();
+        assert!(stats.last_error.is_some());
+        let m = video_hub::recording::read_manifest(&d).unwrap();
+        assert_eq!(m.status, video_hub::SessionStatus::Failed);
+        assert_eq!(m.written_frames, 10);
+        assert!(evaluate_recording_dir(&d, None, vec![], None).is_err());
     }
 }

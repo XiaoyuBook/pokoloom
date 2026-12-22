@@ -48,6 +48,8 @@ pub enum CaptureStatus {
 
 #[derive(Clone)]
 struct Snapshot {
+    // 同代不可变快照共享首次故障；换代不等待可能阻塞在 on_frame 的旧出口。
+    source_fault: Arc<OnceLock<VideoError>>,
     generation: u64,
     current: Option<Arc<RawFrame>>,
     pending: Option<Arc<PendingJpeg>>,
@@ -213,6 +215,7 @@ impl Drop for PublishGuard<'_> {
 }
 
 struct RecordingTapSlot {
+    source_fault: Arc<OnceLock<VideoError>>,
     generation: u64,
     tap: Arc<dyn RecordingTap>,
 }
@@ -232,6 +235,10 @@ impl Drop for RecordingTapGuard<'_> {
             .is_some_and(|current| Arc::ptr_eq(current, &self.slot))
         {
             *guard = None;
+        }
+        drop(guard);
+        if let Some(error) = self.slot.source_fault.get() {
+            self.slot.tap.on_source_fault(error);
         }
     }
 }
@@ -261,6 +268,7 @@ impl LatestFrameHub {
                 pending: None,
                 updated: Instant::now(),
                 phase: Phase::Idle,
+                source_fault: Arc::default(),
             }),
             wake: FrameWake::default(),
             hooks: Mutex::default(),
@@ -292,8 +300,12 @@ impl LatestFrameHub {
                 pending: None,
                 updated: Instant::now(),
                 phase: Phase::Idle,
+                source_fault: Arc::default(),
             })
         });
+        if let Some(error) = self.hard_fault_for(&previous, Instant::now()) {
+            let _ = previous.source_fault.set(error);
+        }
         let generation = previous.generation + 1;
         self.virtual_generation.store(0, Ordering::Release);
         self.wake.notify();
@@ -326,9 +338,9 @@ impl LatestFrameHub {
     fn take_reusable_buffer(&self) -> Option<Vec<u8>> {
         let candidate = {
             let mut pool = self.recycled.lock().unwrap();
-            let pos = pool
-                .iter()
-                .position(|frame| Arc::strong_count(frame) == 1 && Arc::strong_count(&frame.bytes) == 1)?;
+            let pos = pool.iter().position(|frame| {
+                Arc::strong_count(frame) == 1 && Arc::strong_count(&frame.bytes) == 1
+            })?;
             pool.remove(pos)
         }?;
         let raw = Arc::try_unwrap(candidate).ok()?;
@@ -409,7 +421,11 @@ impl LatestFrameHub {
         if let Some(error) = self.hard_fault_for(&state, Instant::now()) {
             return Err(error);
         }
-        let slot = Arc::new(RecordingTapSlot { generation, tap });
+        let slot = Arc::new(RecordingTapSlot {
+            generation,
+            tap,
+            source_fault: state.source_fault.clone(),
+        });
         *guard = Some(slot.clone());
         Ok(RecordingTapGuard { hub: self, slot })
     }
@@ -444,7 +460,10 @@ impl LatestFrameHub {
                 old.clone()
             }
         });
-        if previous.generation == generation && matches!(phase, Phase::Failed(_)) {
+        if previous.generation == generation
+            && let Phase::Failed(error) = phase
+        {
+            let _ = previous.source_fault.set(error);
             self.wake.notify();
         }
     }
@@ -464,6 +483,19 @@ impl LatestFrameHub {
             return None;
         }
         state.hard_fault_at(now)
+    }
+
+    fn capture_faulted(&self, generation: u64) -> bool {
+        let now = Instant::now();
+        let state = self.ensure_materialized(generation, now, false, false);
+        if state.generation != generation {
+            return true;
+        }
+        if let Some(error) = self.hard_fault_for(&state, now) {
+            let _ = state.source_fault.set(error);
+            return true;
+        }
+        false
     }
 
     pub(crate) fn hard_fault_at_time(&self, expected_gen: u64, now: Instant) -> Option<VideoError> {
@@ -653,10 +685,13 @@ impl LatestFrameHub {
                     }
                     drop(hooks);
                     // 与 on_publish 共存时优先透传原始 MJPG 字节，避免已解码帧覆盖压缩流。
-                    self.deliver_to_recording_tap(frame.video_generation, || match &original_mjpeg {
-                        Some(mjpg) => RecordedFrame::from_raw_as_mjpg(&frame, mjpg.clone()),
-                        None => RecordedFrame::from_raw(frame.clone()),
-                    });
+                    self.deliver_to_recording_tap(
+                        frame.video_generation,
+                        || match &original_mjpeg {
+                            Some(mjpg) => RecordedFrame::from_raw_as_mjpg(&frame, mjpg.clone()),
+                            None => RecordedFrame::from_raw(frame.clone()),
+                        },
+                    );
                     self.wake.notify();
                     return Ok(());
                 }
@@ -1360,7 +1395,7 @@ impl VideoCapture {
                 }
                 let result = source.next_captured(CAPTURE_POLL_MS);
                 // SPEC-06: 长时间阻塞的读取也由快照时钟封住，线程返回时不得覆盖超时原因。
-                if run_cancel.is_cancelled() || hub.hard_fault(generation).is_some() {
+                if run_cancel.is_cancelled() || hub.capture_faulted(generation) {
                     break;
                 }
                 match result {
@@ -1396,8 +1431,7 @@ impl VideoCapture {
                             if virtual_source {
                                 // SPEC-06：停机先换代再取消，先取版本再查代数，封住空读到登记间的竞态。
                                 let version = hub.wake.version();
-                                if hub.generation() != generation
-                                    || hub.hard_fault(generation).is_some()
+                                if hub.generation() != generation || hub.capture_faulted(generation)
                                 {
                                     break;
                                 }
@@ -1729,11 +1763,54 @@ mod tests {
     }
 
     #[test]
+    fn recording_fault_follows_the_generation_not_the_current_tap() {
+        for (virtual_source, poll) in [(false, false), (false, true), (true, false), (true, true)] {
+            let hub = LatestFrameHub::new(NonZeroUsize::MIN);
+            let mut source =
+                SyntheticSource::color_bars("timeout", 1, 8, 1, 30, Fault::None).unwrap();
+            let recorder = BoundedRecorder::with_writer(
+                Box::new(std::io::sink()),
+                crate::RecordingLimits::default(),
+                None,
+            )
+            .unwrap();
+            let old = hub.attach_recorder(1, &recorder).unwrap();
+            hub.set_virtual_generation(1, virtual_source);
+            hub.publish(source.next_frame(100).unwrap()).unwrap();
+            hub.set_phase(
+                1,
+                Phase::Active(Duration::ZERO),
+                Instant::now() - RUNNING_FRAME_FAULT,
+            );
+            if poll {
+                assert_eq!(hub.capture_faulted(1), !virtual_source);
+                // 即使之后的快照已刷新，也须保留采集循环首次遇到的硬超时。
+                hub.set_phase(1, Phase::Active(Duration::ZERO), Instant::now());
+            }
+            let generation = hub.advance_generation();
+            let next = BoundedRecorder::with_writer(
+                Box::new(std::io::sink()),
+                crate::RecordingLimits::default(),
+                None,
+            )
+            .unwrap();
+            let new = hub.attach_recorder(generation, &next).unwrap();
+            drop(old);
+            let stats = recorder.finish().unwrap();
+            assert_eq!(stats.written_frames, 1);
+            assert_eq!(stats.last_error.is_some(), !virtual_source);
+            assert_eq!(next.stats().last_error, None);
+            drop(new);
+        }
+    }
+
+    #[test]
     fn running_frame_fault_has_an_inclusive_five_second_boundary() {
         let mut source =
             SyntheticSource::color_bars("断流边界", 1, 64, 24, 60, Fault::None).unwrap();
         let now = Instant::now();
         let mut state = Snapshot {
+            source_fault: Arc::default(),
             generation: 1,
             current: Some(source.next_frame(100).unwrap()),
             pending: None,
@@ -2238,15 +2315,8 @@ mod tests {
         let mut ref_buf = PreviewBuffer::default();
         for max_edge in PREVIEW_MAX_EDGE_TIERS {
             let counter = Arc::new(AtomicU64::new(0));
-            let mut pending = PendingJpeg::new(
-                "scaled-test",
-                1,
-                1,
-                100,
-                1920,
-                1080,
-                jpeg_1080p.clone(),
-            );
+            let mut pending =
+                PendingJpeg::new("scaled-test", 1, 1, 100, 1920, 1080, jpeg_1080p.clone());
             pending.decode_counter = Some(counter.clone());
 
             #[cfg(windows)]

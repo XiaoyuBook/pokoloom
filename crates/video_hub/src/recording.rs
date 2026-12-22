@@ -377,6 +377,8 @@ impl RecordedFrame {
 /// 内部录制出口回调接口。实现必须快速返回，不得在采集线程上执行磁盘 I/O。
 pub trait RecordingTap: Send + Sync {
     fn on_frame(&self, frame: RecordedFrame);
+    /// 同代故障在守卫卸载后交付，不阻塞帧发布或换代。
+    fn on_source_fault(&self, _error: &crate::VideoError) {}
 }
 
 /// 有界录制队列限制。
@@ -398,10 +400,14 @@ impl Default for RecordingLimits {
 impl RecordingLimits {
     pub fn validate(self) -> Result<(), RecordingError> {
         if self.max_buffered_frames == 0 {
-            return Err(RecordingError::InvalidLimits("max_buffered_frames 必须 >= 1"));
+            return Err(RecordingError::InvalidLimits(
+                "max_buffered_frames 必须 >= 1",
+            ));
         }
         if self.max_buffered_bytes == 0 {
-            return Err(RecordingError::InvalidLimits("max_buffered_bytes 必须 >= 1"));
+            return Err(RecordingError::InvalidLimits(
+                "max_buffered_bytes 必须 >= 1",
+            ));
         }
         Ok(())
     }
@@ -527,9 +533,13 @@ impl RecorderShared {
         }
     }
 
+    fn fail(&self, reason: String) {
+        self.last_error.lock().unwrap().get_or_insert(reason);
+    }
+
     fn record_io_error(&self, frame_seq: u64, message: String) {
         self.io_faulted.store(true, Ordering::Release);
-        *self.last_error.lock().unwrap() = Some(message.clone());
+        self.fail(message.clone());
         self.emit_warning(RecordingWarning::DiskIoError { frame_seq, message });
     }
 
@@ -559,6 +569,9 @@ pub struct BoundedRecorderTap {
 }
 
 impl RecordingTap for BoundedRecorderTap {
+    fn on_source_fault(&self, error: &crate::VideoError) {
+        self.shared.fail(format!("采集故障: {error:?}"));
+    }
     fn on_frame(&self, frame: RecordedFrame) {
         if self.shared.io_faulted.load(Ordering::Acquire) {
             self.shared.dropped_io_error.fetch_add(1, Ordering::Relaxed);
@@ -625,6 +638,8 @@ impl BoundedRecorder {
             fs::create_dir_all(&dir)?;
         }
 
+        let mut manifest = manifest;
+        manifest.status = SessionStatus::Recording;
         let frames_path = dir.join(&manifest.frames_file);
         let actions_path = dir.join(&manifest.actions_file);
         let manifest_path = dir.join("manifest.json");
@@ -783,27 +798,46 @@ impl BoundedRecorder {
             note,
         };
         guard.next_event_id += 1;
-        serde_json::to_writer(&mut guard.writer, &event)?;
-        guard.writer.write_all(b"\n")?;
-        guard.writer.flush()?;
+        let write = (|| -> Result<(), RecordingError> {
+            serde_json::to_writer(&mut guard.writer, &event)?;
+            guard.writer.write_all(b"\n")?;
+            guard.writer.flush()?;
+            Ok(())
+        })();
+        write.inspect_err(|err| self.mark_failed(err.to_string()))?;
         Ok(event)
     }
 
-    /// 结束录制、等待后台写盘队列排空并更新 `manifest.json`。
-    /// 调用前应先释放挂载在 `LatestFrameHub` 上的 `RecordingTapGuard`，否则队列不会关闭。
-    pub fn finish(mut self) -> RecorderStats {
+    /// 记录外部故障但仍排空已排队帧。首次错误保留到最终统计。
+    pub fn mark_failed(&self, reason: impl Into<String>) {
+        self.shared.fail(reason.into());
+    }
+
+    /// 先停采集、释放挂载守卫及全部 tap，再排空队列。清单提交失败返回 Err；
+    /// 已写入失败清单时返回 Ok，调用方仍须检查 stats.last_error。
+    pub fn finish(mut self) -> Result<RecorderStats, RecordingError> {
         self.tap.take();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
-        if let Some(log) = &self.action_log
-            && let Ok(mut guard) = log.lock()
+        if let Some(worker) = self.worker.take()
+            && worker.join().is_err()
         {
-            let _ = guard.writer.flush();
+            self.mark_failed("录制写盘线程异常退出");
+        }
+        if let Some(log) = self.action_log.take() {
+            match log.into_inner() {
+                Ok(mut log) => {
+                    if let Err(err) = log.writer.flush() {
+                        self.mark_failed(err.to_string());
+                    }
+                }
+                Err(_) => self.mark_failed("动作写入线程异常退出"),
+            }
+        }
+        if self.shared.written_frames.load(Ordering::Acquire) == 0 {
+            self.mark_failed("录制未写入任何帧");
         }
         let stats = self.shared.snapshot();
         if let Some((dir, mut manifest)) = self.dir_state.take() {
-            let failed = self.shared.io_faulted.load(Ordering::Acquire);
+            let failed = stats.last_error.is_some();
             manifest.status = if failed {
                 SessionStatus::Failed
             } else {
@@ -814,9 +848,9 @@ impl BoundedRecorder {
             manifest.dropped_frames = stats.dropped_backpressure;
             manifest.error = stats.last_error.clone();
             manifest.stats = Some(stats.clone());
-            let _ = write_manifest_file(&dir, &manifest);
+            write_manifest_file(&dir, &manifest)?;
         }
-        stats
+        Ok(stats)
     }
 }
 
@@ -832,7 +866,12 @@ impl Drop for BoundedRecorder {
 fn write_manifest_file(dir: &Path, manifest: &RecordingManifest) -> Result<(), RecordingError> {
     let path = dir.join("manifest.json");
     let data = serde_json::to_vec_pretty(manifest)?;
-    fs::write(path, data)?;
+    let tmp = dir.join("manifest.json.tmp");
+    let mut file = File::create_new(&tmp)?;
+    file.write_all(&data)?;
+    file.sync_all()?;
+    drop(file);
+    fs::rename(tmp, path)?;
     Ok(())
 }
 
@@ -927,7 +966,9 @@ impl StreamFrame {
                 if expected_len > MAX_DECODED_FRAME_BYTES {
                     return Err(RecordingError::CorruptFrame {
                         offset: 0,
-                        reason: format!("解码帧长度 {expected_len} 超过上限 {MAX_DECODED_FRAME_BYTES}"),
+                        reason: format!(
+                            "解码帧长度 {expected_len} 超过上限 {MAX_DECODED_FRAME_BYTES}"
+                        ),
                     });
                 }
                 if self.payload.len() != expected_len {
@@ -1074,7 +1115,9 @@ impl<R: Read> RecordingReader<R> {
         if width == 0 || height == 0 || width > MAX_FRAME_WIDTH || height > MAX_FRAME_HEIGHT {
             return Some(Err(RecordingError::CorruptFrame {
                 offset: record_offset,
-                reason: format!("帧尺寸 {width}x{height} 超出上限 {MAX_FRAME_WIDTH}x{MAX_FRAME_HEIGHT}"),
+                reason: format!(
+                    "帧尺寸 {width}x{height} 超出上限 {MAX_FRAME_WIDTH}x{MAX_FRAME_HEIGHT}"
+                ),
             }));
         }
         let Some(encoding) = FrameEncoding::from_u8(hdr[44]) else {
@@ -1088,9 +1131,7 @@ impl<R: Read> RecordingReader<R> {
         if payload_len > MAX_RECORD_PAYLOAD_BYTES {
             return Some(Err(RecordingError::CorruptFrame {
                 offset: record_offset,
-                reason: format!(
-                    "帧负载长度 {payload_len} 超过上限 {MAX_RECORD_PAYLOAD_BYTES}"
-                ),
+                reason: format!("帧负载长度 {payload_len} 超过上限 {MAX_RECORD_PAYLOAD_BYTES}"),
             }));
         }
         let mut payload = vec![0u8; payload_len];
@@ -1292,7 +1333,10 @@ pub fn write_frame_record(
         RecordedPayload::Mjpg(bytes) => (FrameEncoding::Mjpg, bytes.as_ref()),
         RecordedPayload::Raw(raw) => {
             pack_raw_frame(raw, pack_buf)?;
-            (FrameEncoding::from_pixel_format(raw.pixel_format), pack_buf.as_slice())
+            (
+                FrameEncoding::from_pixel_format(raw.pixel_format),
+                pack_buf.as_slice(),
+            )
         }
     };
     if payload.len() > MAX_RECORD_PAYLOAD_BYTES {
@@ -1357,7 +1401,11 @@ fn copy_plane(bytes: &[u8], plane: PlaneLayout, row_bytes: usize, rows: usize, o
     }
 }
 
-fn packed_layout(width: u32, height: u32, format: PixelFormat) -> Option<(usize, Vec<PlaneLayout>)> {
+fn packed_layout(
+    width: u32,
+    height: u32,
+    format: PixelFormat,
+) -> Option<(usize, Vec<PlaneLayout>)> {
     if width == 0 || height == 0 {
         return None;
     }
@@ -1371,7 +1419,13 @@ fn packed_layout(width: u32, height: u32, format: PixelFormat) -> Option<(usize,
         }
         PixelFormat::Gray8 => {
             let total = w.checked_mul(h)?;
-            Some((total, vec![PlaneLayout { offset: 0, stride: w }]))
+            Some((
+                total,
+                vec![PlaneLayout {
+                    offset: 0,
+                    stride: w,
+                }],
+            ))
         }
         PixelFormat::Yuy2 if w.is_multiple_of(2) => {
             let stride = w.checked_mul(2)?;
@@ -1450,4 +1504,3 @@ fn crc32_two(a: &[u8], b: &[u8]) -> u32 {
     let crc = crc32_update(0xFFFF_FFFF, a);
     !crc32_update(crc, b)
 }
-

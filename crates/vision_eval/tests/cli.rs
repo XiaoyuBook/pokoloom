@@ -361,7 +361,7 @@ fn cli_eof_pending_place_pending_move_and_trailing_actions_trigger_validity_gate
             .unwrap();
 
         drop(guard);
-        let _ = recorder.finish();
+        let _ = recorder.finish().unwrap();
     }
     let rep_place_path = root.join("rep_eof_place.json");
     let out_place = Command::new(CLI_BIN)
@@ -405,7 +405,7 @@ fn cli_eof_pending_place_pending_move_and_trailing_actions_trigger_validity_gate
             .unwrap();
 
         drop(guard);
-        let _ = recorder.finish();
+        let _ = recorder.finish().unwrap();
     }
     let rep_move_path = root.join("rep_eof_move.json");
     let out_move = Command::new(CLI_BIN)
@@ -447,7 +447,7 @@ fn cli_eof_pending_place_pending_move_and_trailing_actions_trigger_validity_gate
         recorder.record_action(ActionKind::Move, &clock, Some("after last frame".into())).unwrap();
 
         drop(guard);
-        let _ = recorder.finish();
+        let _ = recorder.finish().unwrap();
     }
     let rep_trail_path = root.join("rep_trailing.json");
     let out_trail = Command::new(CLI_BIN)
@@ -542,7 +542,7 @@ fn repro_round4_bug2_cli_unhit_freeze_window_must_fail_validity_gate() {
                 .unwrap();
         }
         drop(guard);
-        let _ = recorder.finish();
+        let _ = recorder.finish().unwrap();
     }
 
     label(&rec_dir);
@@ -691,7 +691,7 @@ fn invalid_evaluations_and_missed_localization() {
         hub.publish(Arc::new(render_simple_frame((48, 48), 1, 100)))
             .unwrap();
         drop(guard);
-        let _ = recorder.finish();
+        let _ = recorder.finish().unwrap();
         match case {
             "no_labels" => {}
             "empty_labels" => std::fs::write(rec.join("labels.jsonl"), []).unwrap(),
@@ -762,5 +762,33 @@ fn invalid_evaluations_and_missed_localization() {
     assert!(
         failures.is_empty(),
         "unexpected passes/metrics: {failures:?}"
+    );
+}
+
+#[test]
+fn zero_recorded_frames_exit_nonzero() {
+    let rec = temp_dir("zero_record");
+    let out = Command::new(CLI_BIN)
+        .args([
+            "record",
+            "--backend",
+            "synthetic",
+            "--width",
+            "1024",
+            "--height",
+            "512",
+            "--max-bytes-buf-mb",
+            "1",
+            "--duration-secs",
+            "1",
+            "--out",
+        ])
+        .arg(&rec)
+        .output()
+        .unwrap();
+    assert!(!out.status.success());
+    assert_eq!(
+        video_hub::recording::read_manifest(&rec).unwrap().status,
+        video_hub::SessionStatus::Failed
     );
 }

@@ -96,7 +96,7 @@ fn hundred_pending_mjpg_frames_persist_in_short_window_with_zero_decodes() {
     }
 
     drop(guard);
-    let stats = recorder.finish();
+    let stats = recorder.finish().unwrap();
 
     assert_eq!(
         decode_counter.load(Ordering::Acquire),
@@ -287,7 +287,7 @@ fn bounded_backpressure_drops_overflow_alerts_and_never_blocks_capture() {
     let publish_elapsed = started.elapsed();
 
     drop(guard);
-    let stats = recorder.finish();
+    let stats = recorder.finish().unwrap();
 
     // 30 帧 * 20ms = 600ms，采集线程绝不能被慢盘阻塞。
     assert!(
@@ -348,7 +348,7 @@ fn disk_io_error_drops_safely_and_emits_explicit_warning() {
             .unwrap();
     }
     drop(guard);
-    let stats = recorder.finish();
+    let stats = recorder.finish().unwrap();
 
     assert_eq!(stats.written_frames, 1);
     assert!(stats.dropped_io_error >= 1);
@@ -490,7 +490,7 @@ fn action_annotations_and_freeze_injection_replay_preserve_advancing_seq_with_fr
         clock.advance_ms(20);
     }
     drop(guard);
-    let stats = recorder.finish();
+    let stats = recorder.finish().unwrap();
     assert_eq!(stats.written_frames, 10);
 
     let actions = read_actions(&dir).unwrap();
@@ -559,7 +559,7 @@ fn on_publish_coexistence_still_persists_raw_mjpg_without_double_recording() {
 
     drop(hook_guard);
     drop(tap_guard);
-    let stats = recorder.finish();
+    let stats = recorder.finish().unwrap();
     assert_eq!(hook_seen.load(Ordering::Acquire), 5);
     assert_eq!(stats.written_frames, 5);
 
@@ -601,7 +601,7 @@ fn eof_completeness_checks_reject_incomplete_and_boundary_truncated_sessions() {
             .unwrap();
     }
     drop(guard);
-    let stats = recorder.finish();
+    let stats = recorder.finish().unwrap();
     assert_eq!(stats.written_frames, 5);
 
     // 整齐截断最后 1 条完整记录（保留前 4 条记录）-> 读完第 4 条在 EOF 时必须报 TruncatedSession！
@@ -651,7 +651,7 @@ fn repro_bug3_open_dir_must_refuse_overwrite_and_preserve_existing_bundle_files(
         clock.advance_ms(20);
     }
     drop(guard);
-    let stats = recorder.finish();
+    let stats = recorder.finish().unwrap();
     assert_eq!(stats.written_frames, 3);
 
     let orig_manifest = std::fs::read(dir.join("manifest.json")).unwrap();
@@ -675,3 +675,40 @@ fn repro_bug3_open_dir_must_refuse_overwrite_and_preserve_existing_bundle_files(
 }
 
 
+
+#[test]
+fn zero_frames_cannot_complete() {
+    let dir = temp_dir("zero");
+    let recorder = BoundedRecorder::open_dir(
+        &dir,
+        RecordingManifest::new("zero", "test", InputRoute::Mouse, SuiteTier::MustPass),
+        RecordingLimits::default(),
+        None,
+    )
+    .unwrap();
+    let _ = recorder.finish().unwrap();
+    let m = read_manifest(&dir).unwrap();
+    assert_eq!(m.status, video_hub::SessionStatus::Failed);
+    assert!(m.error.is_some());
+}
+#[test]
+fn failed_manifest_commit_leaves_incomplete_package() {
+    let dir = temp_dir("manifest");
+    let recorder = BoundedRecorder::open_dir(
+        &dir,
+        RecordingManifest::new("m", "test", InputRoute::Mouse, SuiteTier::MustPass),
+        RecordingLimits::default(),
+        None,
+    )
+    .unwrap();
+    let hub = LatestFrameHub::new(NonZeroUsize::new(1).unwrap());
+    let guard = hub.attach_recorder(1, &recorder).unwrap();
+    hub.publish(raw_rgba_frame(1, 1, 1, 1)).unwrap();
+    drop(guard);
+    std::fs::create_dir(dir.join("manifest.json.tmp")).unwrap();
+    assert!(recorder.finish().is_err());
+    assert_eq!(
+        read_manifest(&dir).unwrap().status,
+        video_hub::SessionStatus::Recording
+    );
+}

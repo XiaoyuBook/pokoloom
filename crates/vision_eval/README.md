@@ -38,3 +38,7 @@ cargo run -p vision_eval -- eval --recording recordings/sess1 --recording record
 显式标签或标定加载失败、动作文件缺失、路线或画面尺寸不符会报错。空动作文件合法。多个录制目录不能共用一个 `--labels`，请分别提供 `labels.jsonl`。未标定、缺默认标签、没有已评估事件、丢帧、零观测事件、未命中冻结窗或 EOF 未决/尾部动作会保留诊断报告，标为 `valid=false` 并非零退出，不能作为路线验收通过依据。
 
 带 `expected_cursor` 的已观测事件按窗计数：整窗未定位计 `localization_missed`；至少一次定位才计 `localization_evaluated`，其中任一次超差计一次 `localization_errors`。零观测仍归 `unevaluated_events`。
+
+## 录制收尾
+
+定时录制每 50 ms 检查采集与写盘故障。停止前不是 Live、断流、写盘失败或零帧都以非零退出，并在可写时记录 Failed。清单替换失败保留初始非完成状态并报错。使用库时，先停止采集，再释放挂载守卫与所有 tap，最后调用 `finish()?` 并检查 `stats.last_error`。背压丢帧仍会告警，不能用于有效评估。
