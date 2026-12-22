@@ -460,9 +460,10 @@ pub fn evaluate_recording_dir_with_sink(
         )?;
     }
 
-    // 流结束：显式结算未决动作、统计并校验尾部未观测动作，流式结算剩余事件标签，全部纳入报告与有效性门禁。
+    // 流结束：显式结算未决动作、统计并校验尾部未观测动作与冻结窗口命中，流式结算剩余事件标签，全部纳入报告与有效性门禁。
     let eof_settlement = pipeline.finish_stream();
     let trailing_actions = action_reader.drain_and_verify_remaining()?;
+    let unmatched_freeze_windows = stream.unmatched_window_count();
     let eof = EofStatus {
         post_place: eof_settlement.post_place,
         had_pending_move: eof_settlement.had_pending_move,
@@ -479,6 +480,7 @@ pub fn evaluate_recording_dir_with_sink(
         manifest.eval_partition,
         manifest.suite_tier,
         0,
+        unmatched_freeze_windows,
         eof,
         events_sink,
     )?;

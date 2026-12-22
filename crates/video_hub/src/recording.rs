@@ -1188,6 +1188,7 @@ struct FrozenPayload {
 pub struct FreezeInjectingReader<R: Read> {
     inner: RecordingReader<R>,
     windows: Vec<FreezeWindow>,
+    hit_counts: Vec<usize>,
     last_live: Option<FrozenPayload>,
     active_window: Option<usize>,
     frozen_snapshot: Option<FrozenPayload>,
@@ -1195,13 +1196,25 @@ pub struct FreezeInjectingReader<R: Read> {
 
 impl<R: Read> FreezeInjectingReader<R> {
     pub fn new(inner: RecordingReader<R>, windows: Vec<FreezeWindow>) -> Self {
+        let hit_counts = vec![0; windows.len()];
         Self {
             inner,
             windows,
+            hit_counts,
             last_live: None,
             active_window: None,
             frozen_snapshot: None,
         }
+    }
+
+    /// 返回每个冻结注入窗口实际命中的帧数（仅限离线评估器在回放结束后核验，绝不传入感知管线）。
+    pub fn window_hit_counts(&self) -> &[usize] {
+        &self.hit_counts
+    }
+
+    /// 返回未命中任何一帧（命中数 == 0）的冻结注入窗口数量。
+    pub fn unmatched_window_count(&self) -> usize {
+        self.hit_counts.iter().filter(|&&c| c == 0).count()
     }
 
     /// 逐帧读取下一帧；若落入冻结窗则以窗前最后一帧像素替换负载（保留推进后的帧号与采集时刻）。
@@ -1210,10 +1223,15 @@ impl<R: Read> FreezeInjectingReader<R> {
             Ok(frame) => frame,
             Err(err) => return Some(Err(err)),
         };
-        let matched = self
-            .windows
-            .iter()
-            .position(|w| w.contains(frame.captured_at_ms));
+        let mut matched = None;
+        for (i, w) in self.windows.iter().enumerate() {
+            if w.contains(frame.captured_at_ms) {
+                self.hit_counts[i] += 1;
+                if matched.is_none() {
+                    matched = Some(i);
+                }
+            }
+        }
         match matched {
             Some(idx) => {
                 if self.active_window != Some(idx) {

@@ -325,6 +325,7 @@ pub struct SessionReport {
     pub eval_partition: EvalPartition,
     pub suite_tier: SuiteTier,
     pub frame_errors: usize,
+    pub unmatched_freeze_windows: usize,
     pub valid: bool,
     pub validity_issues: Vec<String>,
     pub eof: EofStatus,
@@ -510,12 +511,14 @@ impl BoundedStreamingScorer {
     }
 
     /// 流结束（EOF）时结算所有剩余活跃事件，输出 O(1) `SessionReport` 与直方图。
+    #[allow(clippy::too_many_arguments)]
     pub fn finish(
         mut self,
         input_route: InputRoute,
         eval_partition: EvalPartition,
         suite_tier: SuiteTier,
         frame_errors: usize,
+        unmatched_freeze_windows: usize,
         eof: EofStatus,
         mut sink: Option<&mut dyn Write>,
     ) -> Result<(SessionReport, LatencyHistogram, LatencyHistogram), io::Error> {
@@ -524,7 +527,12 @@ impl BoundedStreamingScorer {
         }
         self.summary.recompute_rates();
         fill_histogram(&mut self.summary, &self.eval_hist, &self.decode_hist);
-        let validity_issues = compute_session_validity_issues(&self.summary, frame_errors, &eof);
+        let validity_issues = compute_session_validity_issues(
+            &self.summary,
+            frame_errors,
+            unmatched_freeze_windows,
+            &eof,
+        );
         let valid = validity_issues.is_empty();
         let report = SessionReport {
             session_id: self.session_id,
@@ -532,6 +540,7 @@ impl BoundedStreamingScorer {
             eval_partition,
             suite_tier,
             frame_errors,
+            unmatched_freeze_windows,
             valid,
             validity_issues,
             eof,
@@ -588,6 +597,7 @@ pub fn score_session_events(
             eval_partition,
             suite_tier,
             frame_errors,
+            0,
             EofStatus::default(),
             None,
         )
@@ -598,6 +608,7 @@ pub fn score_session_events(
 fn compute_session_validity_issues(
     summary: &MetricsSummary,
     frame_errors: usize,
+    unmatched_freeze_windows: usize,
     eof: &EofStatus,
 ) -> Vec<String> {
     let mut issues = Vec::new();
@@ -606,6 +617,11 @@ fn compute_session_validity_issues(
     }
     if frame_errors > 0 {
         issues.push(format!("存在 {frame_errors} 帧解码或输入错误"));
+    }
+    if unmatched_freeze_windows > 0 {
+        issues.push(format!(
+            "存在 {unmatched_freeze_windows} 个零命中冻结注入窗口（未覆盖任何视频帧），冻结注入实验无效"
+        ));
     }
     if summary.unevaluated_events > 0 {
         issues.push(format!(

@@ -2250,6 +2250,108 @@ fn repro_round3_bug3_bounded_line_reader_exact_plus_one_and_huge_no_newline() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn repro_round4_bug1_invalid_score_thresholds_must_be_rejected_on_load() {
+    let dir = temp_dir("repro_r4_bug1");
+    let valid_cal = build_synthetic_calibration(&dir, InputRoute::Gamepad, 2);
+
+    // 1) 复现审查方反例：仅把 material_min_score 改为 -1.0 并经 LoadedCalibration::load 加载，
+    // 绝不得加载成功，否则切错材料仍会被判 Credible/Allowed！
+    let mut bad_cfg = valid_cal.config.clone();
+    bad_cfg.material_min_score = -1.0;
+    let bad_path = dir.join("bad_material_cal.json");
+    std::fs::write(&bad_path, serde_json::to_vec_pretty(&bad_cfg).unwrap()).unwrap();
+    assert!(
+        matches!(
+            LoadedCalibration::load(&bad_path),
+            Err(CalibrationError::InvalidParameter(_))
+        ),
+        "material_min_score = -1.0 must be rejected by LoadedCalibration::load (fail-closed)"
+    );
+
+    // 对照：合法标定（0.90）正常稳定 Allowed，切错材料立即返回 WrongMaterial / Denied。
+    let mut pipeline = PerceptionPipeline::new(valid_cal.clone());
+    let mut scene = SyntheticScene::default();
+    let mut seq = 1u64;
+    let mut ts = 0u64;
+    let mut aid = 1u64;
+    prove_liveness_and_stabilize(&mut pipeline, &mut scene, &mut seq, &mut ts, &mut aid, 2);
+    scene.correct_material = false;
+    let f_wrong = scene_to_raw_frame(&scene, seq, ts);
+    let ev_wrong = pipeline.process_frame(FrameInput::Valid {
+        frame: &f_wrong,
+        eval_now_ms: None,
+    });
+    assert_eq!(ev_wrong.mode, ModeCredibility::WrongMaterial);
+    assert_eq!(ev_wrong.decision, PlaceDecision::Denied(DenyReason::ModeWrongMaterial));
+
+    // 2) 属性测试：按算子真实取值域枚举全部匹配得分阈值、弹窗占比与 MAD/颜色/边缘阈值非法值，均须拒绝。
+    let bad_scores = [-1.0, -0.01, 0.0, 1.01, f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+    for &v in &bad_scores {
+        for field in ["locator", "build_mode", "material", "anchor", "dialog_template"] {
+            let mut cfg = valid_cal.config.clone();
+            match field {
+                "locator" => cfg.locator_min_score = v,
+                "build_mode" => cfg.build_mode_min_score = v,
+                "material" => cfg.material_min_score = v,
+                "anchor" => cfg.anchor_min_score = v,
+                "dialog_template" => cfg.dialog_max_template_score = v,
+                _ => unreachable!(),
+            }
+            assert!(
+                matches!(cfg.validate(), Err(CalibrationError::InvalidParameter(_))),
+                "{field}_score={v:?} must be rejected"
+            );
+        }
+    }
+
+    for v in [-0.1, 0.0, 1.0, 1.5, f64::NAN, f64::INFINITY] {
+        let mut cfg = valid_cal.config.clone();
+        cfg.dialog_max_uniform_bright_ratio = v;
+        assert!(
+            matches!(cfg.validate(), Err(CalibrationError::InvalidParameter(_))),
+            "dialog_max_uniform_bright_ratio={v:?} must be rejected"
+        );
+    }
+
+    for v in [-1.0, 0.0, 255.0, 300.0, f64::NAN, f64::INFINITY] {
+        for field in ["occlusion", "target_mad", "neighbor_mad"] {
+            let mut cfg = valid_cal.config.clone();
+            match field {
+                "occlusion" => cfg.occlusion_max_frame_diff_mad = v,
+                "target_mad" => cfg.post_place_min_target_mad = v,
+                "neighbor_mad" => cfg.post_place_max_neighbor_mad = v,
+                _ => unreachable!(),
+            }
+            assert!(
+                matches!(cfg.validate(), Err(CalibrationError::InvalidParameter(_))),
+                "{field}={v:?} must be rejected"
+            );
+        }
+    }
+
+    let mut bad_edge = valid_cal.config.clone();
+    bad_edge.occupied_min_edge_density = 1.05;
+    assert!(matches!(bad_edge.validate(), Err(CalibrationError::InvalidParameter(_))));
+
+    let mut bad_color = valid_cal.config.clone();
+    bad_color.occupied_min_color_diff = 500.0;
+    assert!(matches!(bad_color.validate(), Err(CalibrationError::InvalidParameter(_))));
+
+    let mut bad_rgb = valid_cal.config.clone();
+    bad_rgb.empty_ref_rgb = [88.0, f32::NAN, 78.0];
+    assert!(matches!(bad_rgb.validate(), Err(CalibrationError::InvalidParameter(_))));
+
+    let mut bad_anchor_xy = valid_cal.config.clone();
+    bad_anchor_xy.anchor_expected_x = bad_anchor_xy.anchor_roi.width;
+    assert!(matches!(
+        bad_anchor_xy.validate(),
+        Err(CalibrationError::InvalidParameter(_))
+    ));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 
 
 

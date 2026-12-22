@@ -212,9 +212,10 @@ impl CalibrationConfig {
             return Err(invalid("neighbor_cell_offsets 不能为空，至少配置一个邻格对照"));
         }
         if !self.locator_min_score.is_finite()
-            || !(0.0..=1.0).contains(&self.locator_min_score)
+            || self.locator_min_score <= 0.0
+            || self.locator_min_score > 1.0
         {
-            return Err(invalid("locator_min_score 必须在 [0.0, 1.0]"));
+            return Err(invalid("locator_min_score 必须在 (0.0, 1.0]"));
         }
         if !self.locator_min_uniqueness_margin.is_finite()
             || self.locator_min_uniqueness_margin <= 0.0
@@ -222,26 +223,80 @@ impl CalibrationConfig {
         {
             return Err(invalid("locator_min_uniqueness_margin 必须为有限正值且 <= 2.0"));
         }
+        if !self.build_mode_min_score.is_finite()
+            || self.build_mode_min_score <= 0.0
+            || self.build_mode_min_score > 1.0
+        {
+            return Err(invalid("build_mode_min_score 必须在 (0.0, 1.0]"));
+        }
+        if !self.material_min_score.is_finite()
+            || self.material_min_score <= 0.0
+            || self.material_min_score > 1.0
+        {
+            return Err(invalid("material_min_score 必须在 (0.0, 1.0]"));
+        }
+        if !self.anchor_min_score.is_finite()
+            || self.anchor_min_score <= 0.0
+            || self.anchor_min_score > 1.0
+        {
+            return Err(invalid("anchor_min_score 必须在 (0.0, 1.0]"));
+        }
+        if self.anchor_expected_x >= self.anchor_roi.width
+            || self.anchor_expected_y >= self.anchor_roi.height
+        {
+            return Err(invalid("anchor_expected 坐标必须落在 anchor_roi 内部"));
+        }
+        if !self.dialog_max_uniform_bright_ratio.is_finite()
+            || self.dialog_max_uniform_bright_ratio <= 0.0
+            || self.dialog_max_uniform_bright_ratio >= 1.0
+        {
+            return Err(invalid("dialog_max_uniform_bright_ratio 必须在 (0.0, 1.0)"));
+        }
+        if !self.dialog_max_template_score.is_finite()
+            || self.dialog_max_template_score <= 0.0
+            || self.dialog_max_template_score > 1.0
+        {
+            return Err(invalid("dialog_max_template_score 必须在 (0.0, 1.0]"));
+        }
+        if !self.occlusion_max_frame_diff_mad.is_finite()
+            || self.occlusion_max_frame_diff_mad <= 0.0
+            || self.occlusion_max_frame_diff_mad >= 255.0
+        {
+            return Err(invalid("occlusion_max_frame_diff_mad 必须在 (0.0, 255.0)"));
+        }
+        if self
+            .empty_ref_rgb
+            .iter()
+            .any(|c| !c.is_finite() || !(0.0..=255.0).contains(c))
+        {
+            return Err(invalid("empty_ref_rgb 各通道必须在 [0.0, 255.0]"));
+        }
+        const MAX_RGB_EUCLIDEAN: f64 = 441.68;
         if !self.empty_max_color_diff.is_finite()
             || !self.occupied_min_color_diff.is_finite()
             || self.empty_max_color_diff < 0.0
             || self.empty_max_color_diff >= self.occupied_min_color_diff
+            || self.occupied_min_color_diff > MAX_RGB_EUCLIDEAN
         {
             return Err(invalid(
-                "必须满足 0 <= empty_max_color_diff < occupied_min_color_diff（保留未知灰带）",
+                "必须满足 0 <= empty_max_color_diff < occupied_min_color_diff <= 441.68（保留未知灰带）",
             ));
         }
         if !self.empty_max_edge_density.is_finite()
             || !self.occupied_min_edge_density.is_finite()
             || self.empty_max_edge_density < 0.0
             || self.empty_max_edge_density >= self.occupied_min_edge_density
+            || self.occupied_min_edge_density > 1.0
         {
             return Err(invalid(
-                "必须满足 0 <= empty_max_edge_density < occupied_min_edge_density",
+                "必须满足 0 <= empty_max_edge_density < occupied_min_edge_density <= 1.0",
             ));
         }
-        if !self.post_place_min_target_mad.is_finite() || self.post_place_min_target_mad <= 0.0 {
-            return Err(invalid("post_place_min_target_mad 必须为有限正值"));
+        if !self.post_place_min_target_mad.is_finite()
+            || self.post_place_min_target_mad <= 0.0
+            || self.post_place_min_target_mad >= 255.0
+        {
+            return Err(invalid("post_place_min_target_mad 必须在 (0.0, 255.0)"));
         }
         if !self.post_place_min_target_changed_ratio.is_finite()
             || !(0.0..=1.0).contains(&self.post_place_min_target_changed_ratio)
@@ -249,9 +304,11 @@ impl CalibrationConfig {
         {
             return Err(invalid("post_place_min_target_changed_ratio 必须在 (0.0, 1.0]"));
         }
-        if !self.post_place_max_neighbor_mad.is_finite() || self.post_place_max_neighbor_mad <= 0.0
+        if !self.post_place_max_neighbor_mad.is_finite()
+            || self.post_place_max_neighbor_mad <= 0.0
+            || self.post_place_max_neighbor_mad >= 255.0
         {
-            return Err(invalid("post_place_max_neighbor_mad 必须为有限正值"));
+            return Err(invalid("post_place_max_neighbor_mad 必须在 (0.0, 255.0)"));
         }
         if !self.post_place_max_neighbor_to_target_ratio.is_finite()
             || self.post_place_max_neighbor_to_target_ratio <= 0.0

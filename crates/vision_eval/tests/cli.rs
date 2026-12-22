@@ -510,3 +510,129 @@ fn cli_eof_pending_place_pending_move_and_trailing_actions_trigger_validity_gate
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn repro_round4_bug2_cli_unhit_freeze_window_must_fail_validity_gate() {
+    let root = temp_dir("repro_r4_bug2");
+    let rec_dir = root.join("rec");
+    {
+        let clock = VirtualVideoClock::new(0);
+        let hub = LatestFrameHub::new(NonZeroUsize::new(2).unwrap());
+        let g = hub.generation();
+        let recorder = BoundedRecorder::open_dir(
+            &rec_dir,
+            RecordingManifest::new("unhit-freeze", "synth", InputRoute::Gamepad, SuiteTier::MustPass),
+            RecordingLimits::default(),
+            None,
+        )
+        .unwrap();
+        let guard = hub.attach_recorder(g, &recorder).unwrap();
+        for seq in 1..=31u64 {
+            let t = (seq - 1) * 33;
+            clock.set_ms(t);
+            if seq == 4 {
+                // ~100ms 写入 Move #1
+                recorder.record_action(ActionKind::Move, &clock, None).unwrap();
+            }
+            hub.publish(Arc::new(render_simple_frame((48, 48), seq, t)))
+                .unwrap();
+        }
+        drop(guard);
+        let _ = recorder.finish();
+    }
+
+    // 1) --freeze-after-action 1:500000:300（动作 1 存在，但冻结窗落于 500s 外、命中 0 帧）
+    let rep_act = root.join("rep_act.json");
+    let out_act = Command::new(CLI_BIN)
+        .args([
+            "eval",
+            "--recording",
+            rec_dir.to_str().unwrap(),
+            "--freeze-after-action",
+            "1:500000:300",
+            "--out",
+            rep_act.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !out_act.status.success(),
+        "CLI eval must fail validity gate when --freeze-after-action window hits 0 frames"
+    );
+    let rep_act_val: EvaluationReport =
+        serde_json::from_slice(&std::fs::read(&rep_act).unwrap()).unwrap();
+    assert!(!rep_act_val.valid);
+    assert_eq!(rep_act_val.sessions[0].unmatched_freeze_windows, 1);
+
+    // 2) --freeze-window 500000:500300（绝对冻结窗同样命中 0 帧）
+    let rep_abs = root.join("rep_abs.json");
+    let out_abs = Command::new(CLI_BIN)
+        .args([
+            "eval",
+            "--recording",
+            rec_dir.to_str().unwrap(),
+            "--freeze-window",
+            "500000:500300",
+            "--out",
+            rep_abs.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !out_abs.status.success(),
+        "CLI eval must fail validity gate when --freeze-window hits 0 frames"
+    );
+    let rep_abs_val: EvaluationReport =
+        serde_json::from_slice(&std::fs::read(&rep_abs).unwrap()).unwrap();
+    assert!(!rep_abs_val.valid);
+    assert_eq!(rep_abs_val.sessions[0].unmatched_freeze_windows, 1);
+
+    // 3) 对照：命中的动作冻结窗与绝对冻结窗均正常退出 0 且 valid = true、unmatched_freeze_windows = 0。
+    let rep_hit_act = root.join("rep_hit_act.json");
+    let out_hit_act = Command::new(CLI_BIN)
+        .args([
+            "eval",
+            "--recording",
+            rec_dir.to_str().unwrap(),
+            "--freeze-after-action",
+            "1:50:200",
+            "--out",
+            rep_hit_act.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_hit_act.status.success(),
+        "matched --freeze-after-action must exit 0: {}",
+        String::from_utf8_lossy(&out_hit_act.stderr)
+    );
+    let rep_hit_act_val: EvaluationReport =
+        serde_json::from_slice(&std::fs::read(&rep_hit_act).unwrap()).unwrap();
+    assert!(rep_hit_act_val.valid);
+    assert_eq!(rep_hit_act_val.sessions[0].unmatched_freeze_windows, 0);
+
+    let rep_hit_abs = root.join("rep_hit_abs.json");
+    let out_hit_abs = Command::new(CLI_BIN)
+        .args([
+            "eval",
+            "--recording",
+            rec_dir.to_str().unwrap(),
+            "--freeze-window",
+            "100:300",
+            "--out",
+            rep_hit_abs.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        out_hit_abs.status.success(),
+        "matched --freeze-window must exit 0: {}",
+        String::from_utf8_lossy(&out_hit_abs.stderr)
+    );
+    let rep_hit_abs_val: EvaluationReport =
+        serde_json::from_slice(&std::fs::read(&rep_hit_abs).unwrap()).unwrap();
+    assert!(rep_hit_abs_val.valid);
+    assert_eq!(rep_hit_abs_val.sessions[0].unmatched_freeze_windows, 0);
+
+    let _ = std::fs::remove_dir_all(&root);
+}
