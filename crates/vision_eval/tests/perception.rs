@@ -389,7 +389,7 @@ fn prove_liveness_and_stabilize(
         action: ActionKind::Move,
         at_ms: *ts,
         note: None,
-    });
+    }).unwrap();
     *action_id += 1;
     if let Some((cx, cy)) = scene.cursor {
         scene.cursor = Some((cx + CELL, cy));
@@ -623,7 +623,7 @@ fn property_neighbor_cell_misfire_never_confirms_while_true_target_placement_con
             action: ActionKind::Place,
             at_ms: ts,
             note: Some(format!("neighbor misfire dir {idx}")),
-        });
+        }).unwrap();
         // 仅在邻格放上方块，目标格保持空。
         let nx = (tx as i32 + dx) as u32;
         let ny = (ty as i32 + dy) as u32;
@@ -655,7 +655,7 @@ fn property_neighbor_cell_misfire_never_confirms_while_true_target_placement_con
         action: ActionKind::Place,
         at_ms: ts,
         note: Some("true place".into()),
-    });
+    }).unwrap();
     scene.blocks.push((tx, ty, [220, 80, 30]));
 
     let f1 = scene_to_raw_frame(&scene, seq, ts + 20);
@@ -704,7 +704,7 @@ fn v4_liveness_gate_frozen_pending_recovery_denies_past_deadline_and_recovers_on
         action: ActionKind::Move,
         at_ms: 100,
         note: Some("move into frozen capture".into()),
-    });
+    }).unwrap();
 
     // 120/140/160/180ms：未到截止期，等待响应 -> Denied(AwaitingActionResponse)。
     for t in [120u64, 140, 160, 180] {
@@ -772,7 +772,7 @@ fn v4_liveness_gate_frozen_pending_recovery_denies_past_deadline_and_recovers_on
         action: ActionKind::Move,
         at_ms: 300,
         note: Some("independent recovery move".into()),
-    });
+    }).unwrap();
     scene.cursor = Some((80, 48));
     let f320 = scene_to_raw_frame(&scene, seq, 320);
     let ev320 = pipeline.process_frame(FrameInput::Valid { frame: &f320, eval_now_ms: None });
@@ -801,7 +801,7 @@ fn v4_liveness_gate_frozen_pending_recovery_denies_past_deadline_and_recovers_on
         action: ActionKind::Place,
         at_ms: 400,
         note: Some("place into frozen capture".into()),
-    });
+    }).unwrap();
     // 420..=480ms 画面无变化 -> Pending；500ms 到达截止期 -> FailedOrFrozen + 锁存；
     // 520/540/560/580ms 持续拒放至片段结束。
     for t in [420u64, 440, 460, 480] {
@@ -1138,7 +1138,7 @@ fn v4_adversarial_double_ended_place_proof_o1_event_dedup_and_split_window_scori
         action: ActionKind::Move,
         at_ms: ts,
         note: None,
-    });
+    }).unwrap();
     scene.cursor = Some((48, 48));
     let f1 = scene_to_raw_frame(&scene, seq, ts);
     let ev1 = pipeline.process_frame(FrameInput::Valid { frame: &f1, eval_now_ms: None });
@@ -1153,7 +1153,7 @@ fn v4_adversarial_double_ended_place_proof_o1_event_dedup_and_split_window_scori
         action: ActionKind::Place,
         at_ms: ts,
         note: None,
-    });
+    }).unwrap();
     scene.blocks = vec![(48, 48, [40, 210, 230])];
     for step in 0..6u64 {
         let f = scene_to_raw_frame(&scene, seq + step, ts + 20 * (step + 1));
@@ -1197,6 +1197,8 @@ fn v4_adversarial_double_ended_place_proof_o1_event_dedup_and_split_window_scori
         view_shifted: false,
         frozen_latched: false,
         stable_count: 2,
+        settlement: None,
+        refresh_background: false,
         eval_latency_ms: 0.25,
     };
 
@@ -1292,7 +1294,7 @@ fn repro_bug1_stale_empty_snapshot_must_be_cleared_when_cell_becomes_occupied_be
         action: ActionKind::Place,
         at_ms: ts,
         note: Some("place on already occupied".into()),
-    });
+    }).unwrap();
     for i in 0..4u64 {
         let f = scene_to_raw_frame(&scene, seq + i, ts + 20 * (i + 1));
         let ev = pipeline.process_frame(FrameInput::Valid {
@@ -1391,7 +1393,7 @@ fn repro_bug1_stale_empty_snapshot_must_be_cleared_when_cell_becomes_occupied_be
             action: ActionKind::Place,
             at_ms: t,
             note: Some(kind.into()),
-        });
+        }).unwrap();
         sc.blocks.push((tx, ty, [220, 80, 30]));
         for step in 0..3u64 {
             let f = scene_to_raw_frame(&sc, s + step, t + 20 * (step + 1));
@@ -1424,7 +1426,7 @@ fn repro_bug2_late_response_past_deadline_must_never_confirm_move_place_or_recov
         action: ActionKind::Move,
         at_ms: 100,
         note: None,
-    });
+    }).unwrap();
     scene.cursor = Some((48, 48));
     let f_late = scene_to_raw_frame(&scene, 2, 300);
     let ev_late = pipeline.process_frame(FrameInput::Valid {
@@ -1444,7 +1446,7 @@ fn repro_bug2_late_response_past_deadline_must_never_confirm_move_place_or_recov
         action: ActionKind::Move,
         at_ms: 320,
         note: Some("late recovery move".into()),
-    });
+    }).unwrap();
     scene.cursor = Some((64, 48));
     let f_late_rec = scene_to_raw_frame(&scene, 3, 450);
     let ev_rec = pipeline.process_frame(FrameInput::Valid {
@@ -1468,7 +1470,7 @@ fn repro_bug2_late_response_past_deadline_must_never_confirm_move_place_or_recov
             action: ActionKind::Move,
             at_ms: 100,
             note: None,
-        });
+        }).unwrap();
         sb.cursor = Some((48, 48));
         let f_resp = scene_to_raw_frame(&sb, 2, resp_ts);
         let ev = pb.process_frame(FrameInput::Valid { frame: &f_resp, eval_now_ms: None });
@@ -1496,7 +1498,7 @@ fn repro_bug2_late_response_past_deadline_must_never_confirm_move_place_or_recov
         action: ActionKind::Place,
         at_ms: ts,
         note: None,
-    });
+    }).unwrap();
     s2.blocks.push((tx, ty, [220, 80, 30]));
     let f_place_late1 = scene_to_raw_frame(&s2, seq, ts + 200);
     let ev_p1 = p2.process_frame(FrameInput::Valid { frame: &f_place_late1, eval_now_ms: None });
@@ -1523,7 +1525,7 @@ fn repro_bug2_late_response_past_deadline_must_never_confirm_move_place_or_recov
             action: ActionKind::Place,
             at_ms: t,
             note: None,
-        });
+        }).unwrap();
         s3.blocks.push((tx, ty, [220, 80, 30]));
         match fault_mode {
             "cross_gen" => {
@@ -1572,6 +1574,8 @@ fn repro_bug5_reject_rate_uses_pre_place_denominator_only() {
         view_shifted: false,
         frozen_latched: false,
         stable_count: 2,
+        settlement: None,
+        refresh_background: false,
         eval_latency_ms: 0.2,
     };
 
@@ -1808,75 +1812,96 @@ fn repro_round3_bug1_expired_pre_action_cursor_must_not_unlatch_freeze() {
     let dir = temp_dir("repro_r3_bug1");
     // max_baseline_age_ms = 500, latency_upper_bound_ms = 100, stable_frames = 2
     let cal = build_synthetic_calibration(&dir, InputRoute::Gamepad, 2);
-    let mut pipeline = PerceptionPipeline::new(cal.clone());
-    let mut scene = SyntheticScene {
-        cursor: Some((32, 48)), // A
-        ..Default::default()
-    };
+    for overlap in [true, false] {
+        let mut pipeline = PerceptionPipeline::new(cal.clone());
+        let mut scene = SyntheticScene {
+            cursor: Some((32, 48)), // A
+            ..Default::default()
+        };
 
-    // 0ms 观察 A
-    let f0 = scene_to_raw_frame(&scene, 1, 0);
-    pipeline.process_frame(FrameInput::Valid { frame: &f0, eval_now_ms: None });
+        // 0ms 观察 A
+        let f0 = scene_to_raw_frame(&scene, 1, 0);
+        pipeline.process_frame(FrameInput::Valid {
+            frame: &f0,
+            eval_now_ms: None,
+        });
 
-    // 20ms Move #1（deadline = 120ms），120ms 仍为 A -> 冻结锁存
-    pipeline.notify_action(&ActionEvent {
-        event_id: 1,
-        action: ActionKind::Move,
-        at_ms: 20,
-        note: None,
-    });
-    let f120 = scene_to_raw_frame(&scene, 2, 120);
-    let ev120 = pipeline.process_frame(FrameInput::Valid { frame: &f120, eval_now_ms: None });
-    assert!(ev120.frozen_latched);
-    assert_eq!(ev120.decision, PlaceDecision::Denied(DenyReason::FrozenUnresponsive));
-
-    // 断流至 1000ms（距上次坐标观测 120ms 已过期 880ms > max_baseline_age_ms=500ms）后发 Move #2
-    pipeline.notify_action(&ActionEvent {
-        event_id: 2,
-        action: ActionKind::Move,
-        at_ms: 1000,
-        note: None,
-    });
-
-    // 1020ms 首见 B，1040/1060ms 维持 B：因动作前基线已过期，绝不可解除冻结锁存或放行！
-    scene.cursor = Some((48, 48)); // B
-    for (idx, t) in [1020u64, 1040, 1060].into_iter().enumerate() {
-        let f = scene_to_raw_frame(&scene, 3 + idx as u64, t);
-        let ev = pipeline.process_frame(FrameInput::Valid { frame: &f, eval_now_ms: None });
-        assert!(
-            ev.frozen_latched,
-            "t={t}ms must stay FrozenPendingRecovery when pre-action cursor baseline expired by 880ms"
-        );
+        // 20ms Move #1（deadline = 120ms），120ms 仍为 A -> 冻结锁存
+        pipeline
+            .notify_action(&ActionEvent {
+                event_id: 1,
+                action: ActionKind::Move,
+                at_ms: 20,
+                note: None,
+            })
+            .unwrap();
+        let f120 = scene_to_raw_frame(&scene, 2, 120);
+        let ev120 = pipeline.process_frame(FrameInput::Valid {
+            frame: &f120,
+            eval_now_ms: None,
+        });
+        assert!(ev120.frozen_latched);
         assert_eq!(
-            ev.decision,
-            PlaceDecision::Denied(DenyReason::FrozenUnresponsive),
-            "t={t}ms must stay Denied(FrozenUnresponsive)"
+            ev120.decision,
+            PlaceDecision::Denied(DenyReason::FrozenUnresponsive)
         );
+
+        // 断流至 1000ms（距上次坐标观测 120ms 已过期 880ms > max_baseline_age_ms=500ms）后发 Move #2
+        pipeline
+            .notify_action(&ActionEvent {
+                event_id: 2,
+                action: ActionKind::Move,
+                at_ms: 1000,
+                note: None,
+            })
+            .unwrap();
+
+        // 1020ms 首见 B，1040/1060ms 维持 B：因动作前基线已过期，绝不可解除冻结锁存或放行！
+        scene.cursor = Some((48, 48)); // B
+        for (idx, t) in [1020u64, 1040, 1060].into_iter().enumerate() {
+            let f = scene_to_raw_frame(&scene, 3 + idx as u64, t);
+            let ev = pipeline.process_frame(FrameInput::Valid {
+                frame: &f,
+                eval_now_ms: None,
+            });
+            assert!(
+                ev.frozen_latched,
+                "t={t}ms must stay FrozenPendingRecovery when pre-action cursor baseline expired by 880ms"
+            );
+            assert_eq!(
+                ev.decision,
+                PlaceDecision::Denied(DenyReason::FrozenUnresponsive),
+                "t={t}ms must stay Denied(FrozenUnresponsive)"
+            );
+        }
+
+        // #2 的隔离窗含 1100；1080 再发 #3 只会延至 1180，不能归因。
+        let mut q = 6;
+        if !overlap {
+            zz::feed(&mut pipeline, &scene, &mut q, 1120);
+        }
+        pipeline
+            .notify_action(&ActionEvent {
+                event_id: 3,
+                action: ActionKind::Move,
+                at_ms: if overlap { 1080 } else { 1140 },
+                note: None,
+            })
+            .unwrap();
+        scene.cursor = Some((64, 48));
+        if overlap {
+            for t in [1100, 1120, 1140, 1180] {
+                assert!(zz::feed(&mut pipeline, &scene, &mut q, t).frozen_latched);
+            }
+        } else {
+            for (t, count) in [(1160, 0), (1180, 1), (1200, 2)] {
+                let ev = zz::feed(&mut pipeline, &scene, &mut q, t);
+                assert!(!ev.frozen_latched);
+                assert_eq!(ev.stable_count, count);
+                assert_eq!(ev.decision == PlaceDecision::Allowed, count == 2);
+            }
+        }
     }
-
-    // 新鲜基线对照恢复：1060ms 已重新观测可信游标 B，1080ms（仅隔 20ms <= 500ms）发独立 Move #3，
-    // 1100ms 移至 C -> 解除锁存并从零重核 2 帧稳定窗，1120ms Stabilizing -> 1140ms Allowed。
-    pipeline.notify_action(&ActionEvent {
-        event_id: 3,
-        action: ActionKind::Move,
-        at_ms: 1080,
-        note: Some("fresh recovery move".into()),
-    });
-    scene.cursor = Some((64, 48)); // C
-    let f1100 = scene_to_raw_frame(&scene, 6, 1100);
-    let ev1100 = pipeline.process_frame(FrameInput::Valid { frame: &f1100, eval_now_ms: None });
-    assert!(!ev1100.frozen_latched);
-    assert_eq!(ev1100.decision, PlaceDecision::Denied(DenyReason::Stabilizing));
-    assert_eq!(ev1100.stable_count, 0);
-
-    let f1120 = scene_to_raw_frame(&scene, 7, 1120);
-    let ev1120 = pipeline.process_frame(FrameInput::Valid { frame: &f1120, eval_now_ms: None });
-    assert_eq!(ev1120.decision, PlaceDecision::Denied(DenyReason::Stabilizing));
-
-    let f1140 = scene_to_raw_frame(&scene, 8, 1140);
-    let ev1140 = pipeline.process_frame(FrameInput::Valid { frame: &f1140, eval_now_ms: None });
-    assert_eq!(ev1140.decision, PlaceDecision::Allowed);
-
     // 属性扩展 1：max_baseline_age_ms = 500 精确边界（500ms 有效可恢复，501ms 过期持续锁存）。
     for (gap_ms, expect_recover) in [(500u64, true), (501u64, false)] {
         let mut p = PerceptionPipeline::new(cal.clone());
@@ -1885,15 +1910,25 @@ fn repro_round3_bug1_expired_pre_action_cursor_must_not_unlatch_freeze() {
             ..Default::default()
         };
         let f_a = scene_to_raw_frame(&sc, 1, 0);
-        p.process_frame(FrameInput::Valid { frame: &f_a, eval_now_ms: None });
+        p.process_frame(FrameInput::Valid {
+            frame: &f_a,
+            eval_now_ms: None,
+        });
         p.notify_action(&ActionEvent {
             event_id: 1,
             action: ActionKind::Move,
             at_ms: 20,
             note: None,
-        });
+        })
+        .unwrap();
         let f_frz = scene_to_raw_frame(&sc, 2, 120);
-        assert!(p.process_frame(FrameInput::Valid { frame: &f_frz, eval_now_ms: None }).frozen_latched);
+        assert!(
+            p.process_frame(FrameInput::Valid {
+                frame: &f_frz,
+                eval_now_ms: None
+            })
+            .frozen_latched
+        );
 
         let move2_at = 120 + gap_ms;
         p.notify_action(&ActionEvent {
@@ -1901,10 +1936,14 @@ fn repro_round3_bug1_expired_pre_action_cursor_must_not_unlatch_freeze() {
             action: ActionKind::Move,
             at_ms: move2_at,
             note: None,
-        });
+        })
+        .unwrap();
         sc.cursor = Some((48, 48));
         let f_b = scene_to_raw_frame(&sc, 3, move2_at + 20);
-        let ev_b = p.process_frame(FrameInput::Valid { frame: &f_b, eval_now_ms: None });
+        let ev_b = p.process_frame(FrameInput::Valid {
+            frame: &f_b,
+            eval_now_ms: None,
+        });
         assert_eq!(
             !ev_b.frozen_latched, expect_recover,
             "recovery baseline boundary gap={gap_ms}ms (max=500ms)"
@@ -1933,25 +1972,35 @@ fn repro_round3_bug1_expired_pre_action_cursor_must_not_unlatch_freeze() {
 
             if is_recovery {
                 let f0 = scene_to_raw_frame(&sc, seq, ts);
-                p.process_frame(FrameInput::Valid { frame: &f0, eval_now_ms: None });
+                p.process_frame(FrameInput::Valid {
+                    frame: &f0,
+                    eval_now_ms: None,
+                });
                 seq += 1;
                 p.notify_action(&ActionEvent {
                     event_id: aid,
                     action: ActionKind::Move,
                     at_ms: 20,
                     note: None,
-                });
+                })
+                .unwrap();
                 aid += 1;
                 let f_frz = scene_to_raw_frame(&sc, seq, 120);
                 assert!(
-                    p.process_frame(FrameInput::Valid { frame: &f_frz, eval_now_ms: None })
-                        .frozen_latched
+                    p.process_frame(FrameInput::Valid {
+                        frame: &f_frz,
+                        eval_now_ms: None
+                    })
+                    .frozen_latched
                 );
                 seq += 1;
                 ts = 140;
             } else if invalidation != "missing_or_corrupt" {
                 let f0 = scene_to_raw_frame(&sc, seq, ts);
-                p.process_frame(FrameInput::Valid { frame: &f0, eval_now_ms: None });
+                p.process_frame(FrameInput::Valid {
+                    frame: &f0,
+                    eval_now_ms: None,
+                });
                 seq += 1;
                 ts = 20;
             }
@@ -1980,8 +2029,11 @@ fn repro_round3_bug1_expired_pre_action_cursor_must_not_unlatch_freeze() {
                     sc.anchor_shift = (4, 0);
                     let f_vs = scene_to_raw_frame(&sc, seq, ts);
                     assert_eq!(
-                        p.process_frame(FrameInput::Valid { frame: &f_vs, eval_now_ms: None })
-                            .decision,
+                        p.process_frame(FrameInput::Valid {
+                            frame: &f_vs,
+                            eval_now_ms: None
+                        })
+                        .decision,
                         PlaceDecision::Denied(DenyReason::ViewShift)
                     );
                     sc.anchor_shift = (0, 0);
@@ -1994,7 +2046,8 @@ fn repro_round3_bug1_expired_pre_action_cursor_must_not_unlatch_freeze() {
                         action: ActionKind::CameraShift,
                         at_ms: ts,
                         note: None,
-                    });
+                    })
+                    .unwrap();
                     aid += 1;
                     ts += 20;
                 }
@@ -2014,8 +2067,11 @@ fn repro_round3_bug1_expired_pre_action_cursor_must_not_unlatch_freeze() {
                     sc.occluder = Some((40, 40, 48, 36));
                     let f_occ = scene_to_raw_frame(&sc, seq, ts);
                     assert!(
-                        p.process_frame(FrameInput::Valid { frame: &f_occ, eval_now_ms: None })
-                            .occluded
+                        p.process_frame(FrameInput::Valid {
+                            frame: &f_occ,
+                            eval_now_ms: None
+                        })
+                        .occluded
                     );
                     sc.occluder = None;
                     seq += 1;
@@ -2029,14 +2085,18 @@ fn repro_round3_bug1_expired_pre_action_cursor_must_not_unlatch_freeze() {
                 action: ActionKind::Move,
                 at_ms: ts,
                 note: Some(invalidation.into()),
-            });
+            })
+            .unwrap();
 
             // 动作后连续给两帧不同坐标 B(48,48) -> C(64,48)，验证绝不会用动作后帧 B 补建基线再与 C 比较转 Live！
             for (step, cx) in [48u32, 64, 64, 64].into_iter().enumerate() {
                 sc.cursor = Some((cx, 48));
                 let mut f = scene_to_raw_frame(&sc, seq + step as u64, ts + 20 * (step as u64 + 1));
                 f.video_generation = next_gen;
-                let ev = p.process_frame(FrameInput::Valid { frame: &f, eval_now_ms: None });
+                let ev = p.process_frame(FrameInput::Valid {
+                    frame: &f,
+                    eval_now_ms: None,
+                });
                 assert!(
                     !matches!(p.liveness_gate(), LivenessGate::Live { .. }),
                     "is_recovery={is_recovery} invalidation={invalidation} step={step} must NEVER become Live or backfill baseline from post-action frames"
@@ -2044,7 +2104,10 @@ fn repro_round3_bug1_expired_pre_action_cursor_must_not_unlatch_freeze() {
                 assert_ne!(ev.decision, PlaceDecision::Allowed);
                 if is_recovery {
                     assert!(ev.frozen_latched);
-                    assert_eq!(ev.decision, PlaceDecision::Denied(DenyReason::FrozenUnresponsive));
+                    assert_eq!(
+                        ev.decision,
+                        PlaceDecision::Denied(DenyReason::FrozenUnresponsive)
+                    );
                 }
             }
         }
@@ -2097,6 +2160,8 @@ fn repro_round3_bug2_unmatched_freeze_spec_and_zero_obs_label_must_not_report_fa
         view_shifted: false,
         frozen_latched: false,
         stable_count: 0,
+        settlement: None,
+        refresh_background: false,
         eval_latency_ms: 0.1,
     }];
     for kind in [
@@ -2355,3 +2420,129 @@ fn repro_round4_bug1_invalid_score_thresholds_must_be_rejected_on_load() {
 
 
 
+
+mod zz {
+    use super::*;
+    fn act(p: &mut PerceptionPipeline, id: u64, k: ActionKind, at: u64) {
+        p.notify_action(&ActionEvent {
+            event_id: id,
+            action: k,
+            at_ms: at,
+            note: None,
+        })
+        .unwrap();
+    }
+    pub(super) fn feed(
+        p: &mut PerceptionPipeline,
+        s: &SyntheticScene,
+        seq: &mut u64,
+        at: u64,
+    ) -> FrameEvaluation {
+        let f = scene_to_raw_frame(s, *seq, at);
+        *seq += 1;
+        let e = p.process_frame(FrameInput::Valid {
+            frame: &f,
+            eval_now_ms: None,
+        });
+        println!(
+            "  t={at} cursor={:?} dec={:?} post={:?} live={:?}",
+            s.cursor,
+            e.decision,
+            e.post_place,
+            p.liveness_gate()
+        );
+        e
+    }
+    // 返回 (pipeline, scene, seq, ts, next_action)
+    fn ready(name: &str, stable: usize) -> (PerceptionPipeline, SyntheticScene, u64, u64, u64) {
+        let d = temp_dir(name);
+        let cal = build_synthetic_calibration(&d, InputRoute::Gamepad, stable);
+        let mut p = PerceptionPipeline::new(cal);
+        let mut s = SyntheticScene::default();
+        let (mut q, mut t, mut a) = (1, 1000, 1);
+        prove_liveness_and_stabilize(&mut p, &mut s, &mut q, &mut t, &mut a, stable);
+        (p, s, q, t, a)
+    }
+
+    #[test]
+    fn z1_overlapping_moves_must_not_allow_before_second_response() {
+        let (mut p, mut s, mut q, t, a) = ready("z1", 2);
+        act(&mut p, a, ActionKind::Move, t);
+        feed(&mut p, &s, &mut q, t + 10);
+        act(&mut p, a + 1, ActionKind::Move, t + 40);
+        // 第一个 Move 的响应（80ms 延迟）
+        let (x, y) = s.cursor.unwrap();
+        s.cursor = Some((x + 16, y));
+        let mut allowed = vec![];
+        for dt in [80, 95, 110] {
+            if feed(&mut p, &s, &mut q, t + dt).decision == PlaceDecision::Allowed {
+                allowed.push(dt)
+            }
+        }
+        // 第二个 Move 的响应（同样 80ms 延迟，仍在 100ms 截止期内）
+        s.cursor = Some((x + 32, y));
+        feed(&mut p, &s, &mut q, t + 120);
+        assert!(
+            allowed.is_empty(),
+            "Allowed at {allowed:?} while Move2 still in flight"
+        );
+    }
+
+    #[test]
+    fn z2_place_without_baseline_must_not_allow_again_while_in_flight() {
+        let (mut p, mut s, mut q, t, a) = ready("z2", 2);
+        // 让稳定窗重新计数：再移动一格，稳定 1 帧时玩家按下放置
+        act(&mut p, a, ActionKind::Move, t);
+        let (x, y) = s.cursor.unwrap();
+        s.cursor = Some((x + 16, y));
+        feed(&mut p, &s, &mut q, t + 20);
+        feed(&mut p, &s, &mut q, t + 40);
+        act(&mut p, a + 1, ActionKind::Place, t + 45);
+        let mut allowed = vec![];
+        for dt in [60, 80, 100] {
+            if feed(&mut p, &s, &mut q, t + dt).decision == PlaceDecision::Allowed {
+                allowed.push(dt)
+            }
+        }
+        assert!(
+            allowed.is_empty(),
+            "Allowed at {allowed:?}, Place sent at 45 (bound 100ms) unresolved"
+        );
+    }
+
+    #[test]
+    fn z3_place_superseded_by_move_must_be_settled() {
+        let (mut p, mut s, mut q, t, a) = ready("z3", 2);
+        act(&mut p, a, ActionKind::Place, t);
+        let mut outs = vec![feed(&mut p, &s, &mut q, t + 10)];
+        let out = p
+            .notify_action(&ActionEvent {
+                event_id: a + 1,
+                action: ActionKind::Move,
+                at_ms: t + 20,
+                note: None,
+            })
+            .unwrap();
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].event_id, a);
+        assert_eq!(out[0].reason, vision_core::gate::Reason::Superseded);
+        let (x, y) = s.cursor.unwrap();
+        s.cursor = Some((x + 16, y));
+        for dt in [40, 60, 80, 100, 120, 140] {
+            outs.push(feed(&mut p, &s, &mut q, t + dt));
+        }
+        let settled = outs.iter().any(|e| {
+            !matches!(
+                e.post_place,
+                PostPlaceOutcome::Idle | PostPlaceOutcome::Pending
+            )
+        });
+        let allowed = outs.iter().any(|e| e.decision == PlaceDecision::Allowed);
+        println!("eof={:?}", p.finish_stream());
+        assert!(!allowed);
+        assert!(
+            settled,
+            "Place dropped without any outcome; later Allowed={allowed}"
+        );
+    }
+}

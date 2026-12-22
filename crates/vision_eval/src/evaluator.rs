@@ -17,8 +17,7 @@ use std::{
 };
 
 use video_hub::{
-    ActionEvent, FreezeInjectingReader, FreezeWindow, RecordingReader,
-    recording::read_manifest,
+    ActionEvent, FreezeInjectingReader, FreezeWindow, RecordingReader, recording::read_manifest,
 };
 
 use crate::{
@@ -176,6 +175,7 @@ impl StreamingActionReader {
     pub fn dispatch_up_to(
         &mut self,
         pipeline: &mut PerceptionPipeline,
+        scorer: &mut BoundedStreamingScorer,
         frame_ts: u64,
     ) -> Result<(), io::Error> {
         loop {
@@ -185,7 +185,9 @@ impl StreamingActionReader {
             match self.peeked.as_ref() {
                 Some(ev) if ev.at_ms <= frame_ts => {
                     let ev = self.peeked.take().unwrap();
-                    pipeline.notify_action(&ev);
+                    for s in pipeline.notify_action(&ev).map_err(io::Error::other)? {
+                        scorer.record_settlement(s);
+                    }
                 }
                 _ => return Ok(()),
             }
@@ -194,8 +196,22 @@ impl StreamingActionReader {
 
     /// 校验剩余未读动作行无重复或逆序 `event_id`，并返回未被任何视频帧观测到的尾部动作条数。
     pub fn drain_and_verify_remaining(&mut self) -> Result<usize, io::Error> {
-        let mut trailing = usize::from(self.peeked.take().is_some());
-        while self.read_next_checked()?.is_some() {
+        self.drain(|_| Ok(()))
+    }
+    fn drain(
+        &mut self,
+        mut consume: impl FnMut(ActionEvent) -> io::Result<()>,
+    ) -> io::Result<usize> {
+        let mut trailing = 0;
+        loop {
+            let event = match self.peeked.take() {
+                Some(e) => e,
+                None => match self.read_next_checked()? {
+                    Some(e) => e,
+                    None => break,
+                },
+            };
+            consume(event)?;
             trailing += 1;
         }
         Ok(trailing)
@@ -387,17 +403,13 @@ impl StreamingLabelReader {
     ) -> Result<(), io::Error> {
         if let Some(ev) = self.peeked.take() {
             scorer.push_active(ev)?;
-            scorer.retire_ended_before(
-                u64::MAX,
-                sink.as_mut().map(|w| &mut **w as &mut dyn Write),
-            )?;
+            scorer
+                .retire_ended_before(u64::MAX, sink.as_mut().map(|w| &mut **w as &mut dyn Write))?;
         }
         while let Some(ev) = self.read_next_checked()? {
             scorer.push_active(ev)?;
-            scorer.retire_ended_before(
-                u64::MAX,
-                sink.as_mut().map(|w| &mut **w as &mut dyn Write),
-            )?;
+            scorer
+                .retire_ended_before(u64::MAX, sink.as_mut().map(|w| &mut **w as &mut dyn Write))?;
         }
         Ok(())
     }
@@ -410,7 +422,13 @@ pub fn evaluate_recording_dir(
     freeze_windows: Vec<FreezeWindow>,
     labels_path: Option<&Path>,
 ) -> Result<SessionEvalDetail, Box<dyn std::error::Error>> {
-    evaluate_recording_dir_with_sink(recording_dir, calibration, freeze_windows, labels_path, None)
+    evaluate_recording_dir_with_sink(
+        recording_dir,
+        calibration,
+        freeze_windows,
+        labels_path,
+        None,
+    )
 }
 
 /// 带流式 JSONL 事件明细输出口 (`events_sink`) 的单会话评估。
@@ -437,32 +455,54 @@ pub fn evaluate_recording_dir_with_sink(
     };
     let mut scorer = BoundedStreamingScorer::new(&manifest.session_id);
 
-    while let Some(item) = stream.next_frame() {
-        let sf = item?;
-        action_reader.dispatch_up_to(&mut pipeline, sf.captured_at_ms)?;
-        label_reader.admit_up_to(
-            &mut scorer,
-            sf.captured_at_ms,
-            events_sink.as_mut().map(|w| &mut **w as &mut dyn Write),
-        )?;
+    let replay = (|| -> Result<(), Box<dyn std::error::Error>> {
+        while let Some(item) = stream.next_frame() {
+            let sf = item?;
+            action_reader.dispatch_up_to(&mut pipeline, &mut scorer, sf.captured_at_ms)?;
+            label_reader.admit_up_to(
+                &mut scorer,
+                sf.captured_at_ms,
+                events_sink.as_mut().map(|w| &mut **w as &mut dyn Write),
+            )?;
 
-        let decode_start = Instant::now();
-        let raw = sf.decode_raw(&manifest.source_id)?;
-        let decode_ms = decode_start.elapsed().as_secs_f64() * 1000.0;
-        let eval = pipeline.process_frame(FrameInput::Valid {
-            frame: &raw,
-            eval_now_ms: None,
+            let decode_start = Instant::now();
+            let raw = sf.decode_raw(&manifest.source_id)?;
+            let decode_ms = decode_start.elapsed().as_secs_f64() * 1000.0;
+            let eval = pipeline.process_frame(FrameInput::Valid {
+                frame: &raw,
+                eval_now_ms: None,
+            });
+            scorer.observe(
+                &eval,
+                decode_ms,
+                events_sink.as_mut().map(|w| &mut **w as &mut dyn Write),
+            )?;
+        }
+
+        Ok(())
+    })();
+    if let Err(err) = replay {
+        let fault = pipeline.process_frame(FrameInput::Corrupt {
+            frame_seq: None,
+            captured_at_ms: None,
+            reason: err.to_string(),
         });
-        scorer.observe(
-            &eval,
-            decode_ms,
-            events_sink.as_mut().map(|w| &mut **w as &mut dyn Write),
-        )?;
+        if let Some(s) = fault.settlement {
+            scorer.record_settlement(s);
+        }
+        return Err(err);
     }
-
     // 流结束：显式结算未决动作、统计并校验尾部未观测动作与冻结窗口命中，流式结算剩余事件标签，全部纳入报告与有效性门禁。
     let eof_settlement = pipeline.finish_stream();
-    let trailing_actions = action_reader.drain_and_verify_remaining()?;
+    if let Some(s) = eof_settlement.settlement {
+        scorer.record_settlement(s);
+    }
+    let trailing_actions = action_reader.drain(|ev| {
+        for s in pipeline.notify_action(&ev).map_err(io::Error::other)? {
+            scorer.record_settlement(s);
+        }
+        Ok(())
+    })?;
     let unmatched_freeze_windows = stream.unmatched_window_count();
     let eof = EofStatus {
         post_place: eof_settlement.post_place,

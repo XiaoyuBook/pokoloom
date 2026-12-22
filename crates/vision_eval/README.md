@@ -22,3 +22,9 @@ cargo run -p vision_eval -- calibrate --out calibrations/gamepad --recording rec
 # 4. 逐帧流式离线评估与冻结注入回放（恒定 O(1) 内存，不走 SyntheticSource；可选流式输出事件明细 JSONL）
 cargo run -p vision_eval -- eval --recording recordings/sess1 --recording recordings/sess2 --calibration calibrations/gamepad/calibration.json --freeze-after-action 2:0:300 --events-out eval-outputs/events.jsonl --out eval-outputs/report.json
 ```
+
+## 动作与画面
+
+`vision_core::observer` 仅输出画面事实；`vision_core::gate` 按事实、动作与显式时间裁决。回放按时间先投递动作再处理同毫秒的帧。每段动作 ID 从正整数严格递增，时间不回退。每个已接收动作只结算一次，见报告 `settlements` 的按原因计数。帧字段 `post_place` 只作显示，不可重复记账。EOF 先中止在途动作，尾部动作另计为未观测。
+
+位移没有动作 ID。重叠或缺基线的移动须等最后一个响应截止时刻过去，重采基线、再独立移动并重新稳定。无响应锁存冻结；任何未能确认的放置另锁待复核，换代、等待和移动都不能解锁。仅在明确开始独立片段时调用 `reset_segment()`。这里的离线窗口不代替 #11 对人工标注误差和实机响应时延的核验。

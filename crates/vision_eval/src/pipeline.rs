@@ -6,7 +6,7 @@ use vision_core::gate as core_gate;
 pub use vision_core::{
     gate::{
         DenyReason, EofSettlement, FrameEvaluation, LivenessGate, PlaceDecision, PostPlaceOutcome,
-        RecoveryProbe,
+        Reason, Settlement,
     },
     observer::{CellState, LocatorOutcome, ModeCredibility, rect_cfg},
 };
@@ -44,13 +44,13 @@ impl PerceptionPipeline {
     pub fn view_rev(&self) -> u64 {
         self.0.gate().view_rev()
     }
-    pub fn reset_segment(&mut self) {
+    pub fn reset_segment(&mut self) -> Option<Settlement> {
         self.0.reset_segment()
     }
     pub fn finish_stream(&mut self) -> EofSettlement {
         self.0.finish_stream()
     }
-    pub fn notify_action(&mut self, event: &ActionEvent) {
+    pub fn notify_action(&mut self, event: &ActionEvent) -> Result<Vec<Settlement>, &'static str> {
         let action = match event.action {
             ActionKind::Move => core_gate::ActionKind::Move,
             ActionKind::Place => core_gate::ActionKind::Place,

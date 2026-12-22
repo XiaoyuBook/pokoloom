@@ -28,7 +28,7 @@ impl PerceptionPipeline {
     pub fn gate(&self) -> &Gate {
         &self.gate
     }
-    pub fn reset_segment(&mut self) {
+    pub fn reset_segment(&mut self) -> Option<Settlement> {
         self.background = None;
         self.sample = None;
         self.gate.reset_segment()
@@ -38,9 +38,10 @@ impl PerceptionPipeline {
         self.sample = None;
         self.gate.finish_stream()
     }
-    pub fn notify_action(&mut self, event: &ActionEvent) {
-        self.gate.notify_action(event);
+    pub fn notify_action(&mut self, event: &ActionEvent) -> Result<Vec<Settlement>, &'static str> {
+        let out = self.gate.notify_action(event)?;
         self.retain_references();
+        Ok(out)
     }
     fn retain_references(&mut self) {
         if self.sample.as_ref().map(|s| s.key) != self.gate.sample_key() {
@@ -75,9 +76,7 @@ impl PerceptionPipeline {
         self.retain_references();
         if let Some((id, watch, sample)) = current {
             if eval.post_place == PostPlaceOutcome::Confirmed
-                || (self.background.is_none()
-                    && !eval.occluded
-                    && matches!(eval.locator, LocatorOutcome::Located { .. }))
+                || (self.background.is_none() && eval.refresh_background)
             {
                 self.background = watch.map(|w| (id, w));
             }

@@ -187,6 +187,8 @@ pub struct EofStatus {
 pub struct MetricsSummary {
     pub independent_sessions: usize,
     pub total_frames: usize,
+    #[serde(default)]
+    pub settlements: BTreeMap<vision_core::gate::Reason, usize>,
     /// 已获得至少 1 帧观测的有效评估事件数（不含零观测事件）。
     pub total_events: usize,
     /// 零观测真值事件数（`frame_count == 0`），不计入任何放行率或拒判率。
@@ -245,7 +247,8 @@ impl MetricsSummary {
             0.0
         };
         self.post_place_fail_reject_rate = if self.post_place_fail_events > 0 {
-            self.post_place_fail_events.saturating_sub(self.false_successes) as f64
+            self.post_place_fail_events
+                .saturating_sub(self.false_successes) as f64
                 / self.post_place_fail_events as f64
         } else {
             0.0
@@ -300,6 +303,9 @@ impl MetricsSummary {
 
     fn add_counts_from(&mut self, other: &Self) {
         self.total_frames += other.total_frames;
+        for (&reason, &count) in &other.settlements {
+            *self.settlements.entry(reason).or_default() += count;
+        }
         self.total_events += other.total_events;
         self.unevaluated_events += other.unevaluated_events;
         self.normal_safe_events += other.normal_safe_events;
@@ -441,6 +447,10 @@ pub struct BoundedStreamingScorer {
 }
 
 impl BoundedStreamingScorer {
+    pub fn record_settlement(&mut self, s: vision_core::gate::Settlement) {
+        *self.summary.settlements.entry(s.reason).or_default() += 1;
+    }
+
     pub fn new(session_id: impl Into<String>) -> Self {
         Self {
             session_id: session_id.into(),
@@ -497,6 +507,9 @@ impl BoundedStreamingScorer {
         sink: Option<&mut dyn Write>,
     ) -> Result<(), io::Error> {
         self.summary.total_frames += 1;
+        if let Some(s) = eval.settlement {
+            self.record_settlement(s);
+        }
         self.eval_hist.record(eval.eval_latency_ms);
         self.decode_hist.record(decode_latency_ms);
 
