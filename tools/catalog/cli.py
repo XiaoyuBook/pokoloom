@@ -103,6 +103,8 @@ def _parse_kv_pairs(pairs: Sequence[str], *, value_is_int: bool) -> dict:
             qty = parse_ascii_positive_int(val, "quantity", f"argument {pair!r}")
             result[key] = result.get(key, 0) + qty
         else:
+            if key in result:
+                raise CatalogFormatError(f"Duplicate --override for item {key!r}")
             result[key] = val
     return result
 
@@ -112,7 +114,7 @@ def _cmd_bom(args: argparse.Namespace) -> int:
     validate_catalog(catalog)
     demands = _parse_kv_pairs(args.demand, value_is_int=True)
     overrides = _parse_kv_pairs(args.override or [], value_is_int=False)
-    method_priority = tuple(m.strip() for m in args.method_priority.split(",") if m.strip())
+    method_priority = tuple(m.strip() for m in args.method_priority.split(","))
     result = expand_bom(
         catalog,
         demands,
@@ -166,7 +168,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_bom.add_argument(
         "--override",
         action="append",
-        help="Per-item recipe override in ITEM_ID=RECIPE_ID format (repeatable)",
+        help="Require ITEM_ID=RECIPE_ID (repeatable for different items; no fallback)",
     )
     p_bom.set_defaults(func=_cmd_bom)
 

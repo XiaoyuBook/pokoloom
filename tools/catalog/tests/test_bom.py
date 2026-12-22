@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
+import io
+from itertools import permutations
 import json
 from pathlib import Path
 import sys
@@ -12,7 +15,8 @@ TOOLS_CATALOG_DIR = Path(__file__).resolve().parents[1]
 if str(TOOLS_CATALOG_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_CATALOG_DIR))
 
-from pokoloom_catalog.models import ceil_div_batches, expand_bom  # noqa: E402
+import cli  # noqa: E402
+from pokoloom_catalog.models import CatalogFormatError, ceil_div_batches, expand_bom  # noqa: E402
 
 SAMPLE_CATALOG_PATH = TOOLS_CATALOG_DIR / "samples" / "catalog.sample.json"
 
@@ -66,6 +70,46 @@ class TestBomExpansion(unittest.TestCase):
             recipe_overrides={"blk_brick": "print_3d:blk_brick:idx_1"},
         )
         self.assertEqual(bom_override["base_materials"], {"mat_resin": 3})
+
+    def test_bad_bom_options_never_print_a_fallback(self) -> None:
+        cases = [
+            ("blk_brick=1", ["--method-priority", value], "method-priority")
+            for value in ("print3d,craft", "", " ", ",craft", "craft,", "cook, ,craft", "craft, craft")
+        ]
+        cases.extend([
+            ("blk_brick=1", ["--override", "nosuch=x"], "nosuch"),
+            ("blk_brick=1", ["--override", "dish_stew=missing"], "missing"),
+            ("blk_brick=1", ["--override", "mat_stone=cook:dish_stew:no_203"], "mat_stone"),
+            ("dish_stew=2", ["--override", "dish_stew=cook:dish_stew:no_202"], "cook:dish_stew:no_202"),
+            ("blk_brick=1", ["--override", "blk_brick=craft:blk_brick:no_101",
+                             "--override", " blk_brick = print_3d:blk_brick:idx_1"], "Duplicate"),
+        ])
+        for demand, options, reason in cases:
+            with self.subTest(options=options):
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    code = cli.main(["bom", "--input", str(SAMPLE_CATALOG_PATH),
+                                     "--demand", demand, *options])
+                self.assertEqual(code, 2)
+                self.assertEqual(out.getvalue(), "")
+                self.assertIn(reason, err.getvalue())
+
+    def test_priority_subsets_and_unreached_overrides(self) -> None:
+        demand = {"blk_brick": 1}
+        for priority in ((), ("craft", ""), ("cook", "cook"), ("print3d",)):
+            with self.subTest(priority=priority), self.assertRaises(CatalogFormatError):
+                expand_bom(self.sample_catalog, demand, method_priority=priority)
+        for item, recipe in (("nosuch", "x"), ("dish_stew", "x"), ("mat_stone", "cook:dish_stew:no_203")):
+            with self.subTest(item=item), self.assertRaises(CatalogFormatError):
+                expand_bom(self.sample_catalog, demand, recipe_overrides={item: recipe})
+        for size in (1, 2, 3):
+            for priority in permutations(("craft", "print_3d", "cook"), size):
+                with self.subTest(priority=priority):
+                    bom = expand_bom(self.sample_catalog, demand, method_priority=priority,
+                                     recipe_overrides={"dish_stew": "cook:dish_stew:no_203"})
+                    first = next((m for m in priority if m != "cook"), "craft")
+                    expected = {"mat_stone": 2} if first == "craft" else {"mat_resin": 1}
+                    self.assertEqual(bom["base_materials"], expected)
 
     def test_topological_shared_batch_aggregation(self) -> None:
         # furn_table_2x1x2 needs 3 mat_plank + 2 mat_wood; furn_bench_2x1x1 needs 2 mat_plank.
@@ -164,6 +208,13 @@ class TestBomExpansion(unittest.TestCase):
         self.assertEqual(bom["selected_recipes"]["cyc_a"], "craft:cyc_a:no_2")
         self.assertEqual(bom["base_materials"], {"mat_stone": 6})
         self.assertEqual(bom["cyclic_items"], [])
+        for target in ("cyc_a", "cyc_b"):
+            with self.subTest(target=target), self.assertRaisesRegex(CatalogFormatError, "craft:cyc_a:no_1"):
+                expand_bom(cat, {target: 1}, recipe_overrides={"cyc_a": "craft:cyc_a:no_1"})
+
+        # A can backtrack to stone without breaking B's explicit choice.
+        bom = expand_bom(cat, {"cyc_a": 1, "cyc_b": 1}, recipe_overrides={"cyc_b": "craft:cyc_b:no_1"})
+        self.assertEqual(bom["base_materials"], {"mat_stone": 4})
 
     def test_wildcard_ingredient_aggregation(self) -> None:
         bom = expand_bom(self.sample_catalog, {"dish_soup": 3})

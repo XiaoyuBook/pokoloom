@@ -219,34 +219,6 @@ def ceil_div_batches(total_needed: int, output_quantity: int) -> tuple[int, int]
     return batches, surplus
 
 
-def _ordered_candidate_recipes(
-    item_id: str,
-    recipes_by_output: Mapping[str, list[dict[str, Any]]],
-    recipes_by_id: Mapping[str, dict[str, Any]],
-    method_priority: Sequence[str],
-    recipe_overrides: Mapping[str, str],
-) -> list[dict[str, Any]]:
-    candidates = list(recipes_by_output.get(item_id, ()))
-    if not candidates:
-        return []
-
-    priority_index = {m: idx for idx, m in enumerate(method_priority)}
-    candidates.sort(
-        key=lambda r: (priority_index.get(r["method"], len(priority_index)), r["id"])
-    )
-
-    override_id = recipe_overrides.get(item_id)
-    if override_id is not None:
-        override = recipes_by_id.get(override_id)
-        if override is None or override["output_item_id"] != item_id:
-            raise CatalogFormatError(
-                f"Invalid recipe override for item {item_id!r}: {override_id!r}"
-            )
-        candidates = [override] + [r for r in candidates if r["id"] != override_id]
-
-    return candidates
-
-
 def expand_bom(
     catalog: Mapping[str, Any],
     demands: Mapping[str, int],
@@ -254,7 +226,15 @@ def expand_bom(
     recipe_overrides: Mapping[str, str] | None = None,
 ) -> dict[str, Any]:
     """Deterministic multi-recipe BOM expansion with path cycle detection and integer batching."""
-    overrides = dict(recipe_overrides or {})
+    if not method_priority:
+        raise CatalogFormatError("--method-priority must not be empty")
+    priority_index: dict[str, int] = {}
+    for method in method_priority:
+        if method not in ALLOWED_RECIPE_METHODS or method in priority_index:
+            raise CatalogFormatError(
+                f"Invalid or repeated --method-priority entry {method!r}; choose from {ALLOWED_RECIPE_METHODS}"
+            )
+        priority_index[method] = len(priority_index)
 
     entries_by_id: dict[str, dict[str, Any]] = {}
     for entry in catalog.get("placeables", ()):
@@ -267,6 +247,17 @@ def expand_bom(
     for recipe in catalog.get("recipes", ()):
         recipes_by_id[recipe["id"]] = recipe
         recipes_by_output[recipe["output_item_id"]].append(recipe)
+
+    overrides = recipe_overrides or {}
+    for item_id, recipe_id in overrides.items():
+        if item_id not in entries_by_id:
+            raise CatalogFormatError(f"Unknown --override item {item_id!r}")
+        recipe = recipes_by_id.get(recipe_id)
+        if recipe is None or recipe["output_item_id"] != item_id:
+            raise CatalogFormatError(f"Invalid --override recipe {recipe_id!r} for item {item_id!r}")
+        recipes_by_output[item_id] = [recipe]
+    for candidates in recipes_by_output.values():
+        candidates.sort(key=lambda r: (priority_index.get(r["method"], len(priority_index)), r["id"]))
 
     for item_id, qty in demands.items():
         if not is_strict_positive_int(qty):
@@ -306,9 +297,7 @@ def expand_bom(
         if item_id in selected_recipes:
             return True
 
-        candidates = _ordered_candidate_recipes(
-            item_id, recipes_by_output, recipes_by_id, method_priority, overrides
-        )
+        candidates = recipes_by_output.get(item_id)
         if not candidates:
             return True
 
@@ -341,6 +330,9 @@ def expand_bom(
                 selected_recipes.clear()
                 selected_recipes.update(snapshot)
 
+            # An unforced ancestor can still backtrack to an acyclic branch.
+            if item_id in overrides:
+                blocked_overrides.add(overrides[item_id])
             return False
         finally:
             visiting.remove(item_id)
@@ -349,7 +341,12 @@ def expand_bom(
         if item_id not in entries_by_id:
             unresolved_items.add(item_id)
             continue
+        blocked_overrides: set[str] = set()
         if not resolve_item(item_id, set()):
+            if blocked_overrides:
+                raise CatalogFormatError(
+                    f"Recipe cycle expanding {item_id!r} with --override: {sorted(blocked_overrides)}"
+                )
             cyclic_items.add(item_id)
 
     # Topological aggregation on the selected acyclic subgraph

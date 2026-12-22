@@ -135,6 +135,9 @@ python tools/catalog/cli.py bom \
   --method-priority craft,print_3d,cook
 ```
 
+- `--method-priority` 接受 `craft`、`print_3d`、`cook` 的非空有序子集，不能重复或留空段。未列方式排在最后，同优先级按配方 ID 排序。
+- `--override blk_brick=print_3d:blk_brick:idx_1` 强制该物品只用指定配方。每种物品只能指定一次；即使本次不需要该物品，也检查物品、配方是否存在及产出是否匹配。未覆写的物品仍可改选无环配方；若需求因覆写成环无法展开，退出 `2`，不输出 BOM。
+
 ### 告警与退出码
 
 - **告警（输出至 `stderr` 与可选 `--report`，不丢弃条目）**：`MISSING_TRANSLATION`、`NO_RECIPE`、`DUPLICATE_NAME`、`WILDCARD_INGREDIENT`、`RECIPE_CYCLE_DETECTED`。
