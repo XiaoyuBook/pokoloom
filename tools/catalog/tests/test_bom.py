@@ -96,6 +96,7 @@ class TestBomExpansion(unittest.TestCase):
             for value in ("print3d,craft", "", " ", ",craft", "craft,", "cook, ,craft", "craft, craft")
         ]
         cases.extend([
+            ("blk_brick=1", ["--method-priority", "print3d", "--method-priority", "craft"], "method-priority"),
             ("blk_brick=1", ["--override", "nosuch=x"], "nosuch"),
             ("blk_brick=1", ["--override", "dish_stew=missing"], "missing"),
             ("blk_brick=1", ["--override", "mat_stone=cook:dish_stew:no_203"], "mat_stone"),
@@ -112,6 +113,18 @@ class TestBomExpansion(unittest.TestCase):
                 self.assertEqual(code, 2)
                 self.assertEqual(out.getvalue(), "")
                 self.assertIn(reason, err.getvalue())
+
+    def test_repeatable_demands_and_distinct_overrides(self) -> None:
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            code = cli.main([
+                "bom", "--input", str(SAMPLE_CATALOG_PATH),
+                "--demand", "blk_brick=1", "--demand", "blk_brick=2", "--demand", "dish_stew=1",
+                "--override", "blk_brick=print_3d:blk_brick:idx_1", "--override", "dish_stew=cook:dish_stew:no_203",
+            ])
+        self.assertEqual(code, 0)
+        self.assertEqual(json.loads(out.getvalue())["base_materials"],
+                         {"mat_resin": 3, "mat_flour": 1, "mat_herb": 1})
 
     def test_priority_subsets_and_unreached_overrides(self) -> None:
         demand = {"blk_brick": 1}

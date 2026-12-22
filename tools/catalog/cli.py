@@ -114,7 +114,10 @@ def _cmd_bom(args: argparse.Namespace) -> int:
     validate_catalog(catalog)
     demands = _parse_kv_pairs(args.demand, value_is_int=True)
     overrides = _parse_kv_pairs(args.override or [], value_is_int=False)
-    method_priority = tuple(m.strip() for m in args.method_priority.split(","))
+    priorities = args.method_priority or ["craft,print_3d,cook"]
+    if len(priorities) != 1:
+        raise CatalogFormatError("Specify --method-priority only once as a comma-separated list")
+    method_priority = tuple(m.strip() for m in priorities[0].split(","))
     result = expand_bom(
         catalog,
         demands,
@@ -162,7 +165,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_bom.add_argument(
         "--method-priority",
-        default="craft,print_3d,cook",
+        action="append",
         help="Comma-separated recipe method priority (default: craft,print_3d,cook)",
     )
     p_bom.add_argument(
