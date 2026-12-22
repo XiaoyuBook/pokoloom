@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import builtins
 import contextlib
 import copy
 import errno
@@ -13,6 +14,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import types
 import unittest
 from unittest import mock
 
@@ -418,10 +420,10 @@ class TestCatalogPipeline(unittest.TestCase):
     def test_draft_2020_12_agrees_on_shared_structures(self) -> None:
         try:
             from jsonschema import Draft202012Validator
-        except ModuleNotFoundError as exc:
+        except ImportError as exc:
             if exc.name != "jsonschema":
                 raise
-            self.skipTest("optional jsonschema not installed")
+            self.skipTest("optional jsonschema 4.x (Draft202012Validator) not installed")
 
         from pokoloom_catalog.models import CatalogFormatError
         from pokoloom_catalog.validator import validate_catalog
@@ -438,6 +440,30 @@ class TestCatalogPipeline(unittest.TestCase):
                 self.assertFalse(engine.is_valid(payload))
                 with self.assertRaises(CatalogFormatError):
                     validate_catalog(payload)
+
+    def test_draft_2020_12_skip_guard_handles_missing_and_legacy_jsonschema(self) -> None:
+        legacy_mod = types.ModuleType("jsonschema")
+        for label, entry in (("missing", None), ("legacy_3x", legacy_mod)):
+            with self.subTest(case=label), mock.patch.dict(sys.modules, {"jsonschema": entry}):
+                with self.assertRaisesRegex(unittest.SkipTest, r"jsonschema 4\.x"):
+                    self.test_draft_2020_12_agrees_on_shared_structures()
+
+        real_import = builtins.__import__
+        for dep_exc in (
+            ModuleNotFoundError("No module named 'referencing'", name="referencing"),
+            ImportError("cannot import name 'x' from 'attrs'", name="attrs"),
+        ):
+            def fail_dep(name, *args, _exc=dep_exc, **kwargs):
+                if name == "jsonschema":
+                    raise _exc
+                return real_import(name, *args, **kwargs)
+
+            with self.subTest(dep_error=dep_exc.name), mock.patch.object(
+                builtins, "__import__", side_effect=fail_dep
+            ):
+                with self.assertRaises(type(dep_exc)) as ctx:
+                    self.test_draft_2020_12_agrees_on_shared_structures()
+                self.assertEqual(ctx.exception.name, dep_exc.name)
 
     def test_redline_compliance_violations_exit_3_without_overwrite(self) -> None:
         old_bytes = b'{"keep":"safe"}\n'
