@@ -255,7 +255,9 @@ pub fn observe(
         CellState::Unknown
     };
 
-    let sample = target_rect.and_then(|r| capture_sample(view, r, key, cal));
+    let sample = target_rect
+        .filter(|_| reference.is_none() && cell_state == CellState::Empty)
+        .and_then(|r| capture_sample(view, r, key, cal));
     let facts = Facts {
         mode,
         locator,
@@ -275,12 +277,21 @@ fn check_anchor(view: &ImageView<'_>, cal: &Calibration) -> bool {
     let Ok(roi_gray) = view.crop_gray(cal.config.anchor_roi.to_rect()) else {
         return false;
     };
-    let Ok(hit) = cal.anchor.find(&roi_gray) else {
+    let Ok(map) = cal.anchor.score_map(&roi_gray) else {
         return false;
     };
-    hit.score >= cal.config.anchor_min_score
-        && hit.x.abs_diff(cal.config.anchor_expected_x) <= cal.config.max_view_shift_px
-        && hit.y.abs_diff(cal.config.anchor_expected_y) <= cal.config.max_view_shift_px
+    let Some(best) = map.best() else {
+        return false;
+    };
+    let cfg = &cal.config;
+    best.score >= cfg.anchor_min_score
+        && map.scores().iter().enumerate().all(|(i, &score)| {
+            let (x, y) = (i % map.width() as usize, i / map.width() as usize);
+            score.is_finite()
+                && (score < best.score - 1e-5
+                    || ((x as u32).abs_diff(cfg.anchor_expected_x) <= cfg.max_view_shift_px
+                        && (y as u32).abs_diff(cfg.anchor_expected_y) <= cfg.max_view_shift_px))
+        })
 }
 
 fn check_mode(view: &ImageView<'_>, cal: &Calibration) -> ModeCredibility {
@@ -295,11 +306,16 @@ fn check_mode(view: &ImageView<'_>, cal: &Calibration) -> ModeCredibility {
         if bright / total > cal.config.dialog_max_uniform_bright_ratio {
             return ModeCredibility::DialogOrPopup;
         }
-        if let Some(tpl) = &cal.dialog_template
-            && let Ok(hit) = tpl.find(&dialog_gray)
-            && hit.score >= cal.config.dialog_max_template_score
-        {
-            return ModeCredibility::DialogOrPopup;
+        if let Some(tpl) = &cal.dialog_template {
+            let Ok(hit) = tpl.find(&dialog_gray) else {
+                return ModeCredibility::Unavailable;
+            };
+            if !hit.score.is_finite() {
+                return ModeCredibility::Unavailable;
+            }
+            if hit.score >= cal.config.dialog_max_template_score {
+                return ModeCredibility::DialogOrPopup;
+            }
         }
     } else {
         return ModeCredibility::Unavailable;
@@ -388,8 +404,8 @@ fn compute_target_rect(cfg: &Parameters, lx: u32, ly: u32) -> Option<Rect> {
         return None;
     }
     let rect = Rect {
-        x: x as u32,
-        y: y as u32,
+        x: u32::try_from(x).ok()?,
+        y: u32::try_from(y).ok()?,
         width: cfg.target_cell_width,
         height: cfg.target_cell_height,
     };
@@ -492,8 +508,8 @@ fn capture_sample(
             continue;
         }
         let n_rect = Rect {
-            x: nx as u32,
-            y: ny as u32,
+            x: u32::try_from(nx).ok()?,
+            y: u32::try_from(ny).ok()?,
             width: target_rect.width,
             height: target_rect.height,
         };
@@ -503,6 +519,9 @@ fn capture_sample(
             neighbor_rects.push(n_rect);
             neighbor_rgbas.push(n_img);
         }
+    }
+    if neighbor_rects.is_empty() {
+        return None;
     }
     Some(Sample {
         key: SampleKey {
@@ -533,7 +552,8 @@ fn compare(view: &ImageView<'_>, snapshot: &Sample, cal: &Calibration) -> Option
 
     let mut max_neighbor_mad = 0.0_f64;
     for (n_rect, prev_n) in snapshot.neighbor_rects.iter().zip(&snapshot.neighbor_rgbas) {
-        if let Ok(cur_n) = view.crop_rgba(*n_rect) {
+        {
+            let cur_n = view.crop_rgba(*n_rect).ok()?;
             let (n_mad, _) =
                 rgba_diff_stats(prev_n, &cur_n, cal.config.post_place_pixel_diff_threshold);
             max_neighbor_mad = max_neighbor_mad.max(n_mad);

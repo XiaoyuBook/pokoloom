@@ -25,7 +25,7 @@ use video_hub::{
     synthetic::{Fault, SyntheticSource},
 };
 use vision_eval::{
-    calibration::{LoadedCalibration, LocalCalibrationCropSpec, RectCfg, extract_local_calibration},
+    calibration::{LoadedCalibration, LocalCalibrationCropSpec, RectCfg, extract_with_mask},
     evaluator::{evaluate_sessions_with_sink, resolve_freeze_windows_streaming},
 };
 use vision_ops::pixel::{ImageView, PixelFormat, Plane, Rect, RgbaImage, decode_image};
@@ -81,7 +81,7 @@ fn print_usage() {
         c [备注]  标注 CameraShift 动作
         q         停止录制并落盘
 
-  pokoloom-vision calibrate --out <LOCAL_DIR> (--image <PNG> | --recording <DIR> [--frame-seq <N>]) [矩形参数]
+  pokoloom-vision calibrate --out <LOCAL_DIR> (--image <PNG> | --recording <DIR> [--frame-seq <N>]) [矩形参数] [--locator-mask <PNG>]
       从本机单帧画面裁取局部标定模板并写入本地忽略目录（严禁提交入仓）。
       必需矩形参数 (格式 x,y,w,h):
         --search-roi, --locator-crop, --build-mode-crop, --material-crop,
@@ -380,6 +380,7 @@ fn open_capture_source(
 fn cmd_calibrate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut out_dir: Option<PathBuf> = None;
     let mut image_path: Option<PathBuf> = None;
+    let mut locator_mask:Option<PathBuf>=None;
     let mut recording_dir: Option<PathBuf> = None;
     let mut frame_seq: Option<u64> = None;
     let mut route = InputRoute::Gamepad;
@@ -408,6 +409,7 @@ fn cmd_calibrate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "--frame-seq" => frame_seq = Some(next(&mut i)?.parse()?),
             "--route" => route = parse_route(&next(&mut i)?)?,
             "--search-roi" => search_roi = Some(parse_rect(&next(&mut i)?)?),
+            "--locator-mask"=> locator_mask=Some(PathBuf::from(next(&mut i)?)),
             "--locator-crop" => locator_crop = Some(parse_rect(&next(&mut i)?)?),
             "--build-mode-crop" => build_mode_crop = Some(parse_rect(&next(&mut i)?)?),
             "--material-crop" => material_crop = Some(parse_rect(&next(&mut i)?)?),
@@ -441,7 +443,7 @@ fn cmd_calibrate(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         empty_cell_crop: empty_cell_crop.ok_or("缺少 --empty-cell-crop")?,
         occlusion_watch_roi: occlusion_watch_roi.ok_or("缺少 --occlusion-watch-roi")?,
     };
-    let cfg_path = extract_local_calibration(&frame, &spec, &out_dir)?;
+    let cfg_path = extract_with_mask(&frame, &spec, &out_dir,locator_mask.as_deref())?;
     println!("已生成本地标定配置（仅存本地，严禁入仓）: {}", cfg_path.display());
     Ok(())
 }

@@ -2545,4 +2545,272 @@ mod zz {
             "Place dropped without any outcome; later Allowed={allowed}"
         );
     }
+    fn reload(
+        d: &Path,
+        f: impl FnOnce(&mut CalibrationConfig),
+    ) -> Result<LoadedCalibration, CalibrationError> {
+        let mut c: CalibrationConfig =
+            serde_json::from_slice(&std::fs::read(d.join("calibration.json")).unwrap()).unwrap();
+        f(&mut c);
+        LoadedCalibration::from_config_in_dir(c, d)
+    }
+
+    #[test]
+    fn z4_oversized_dialog_template_must_not_silently_disable_check() {
+        let d = temp_dir("z4");
+        build_synthetic_calibration(&d, InputRoute::Gamepad, 2);
+        let popup = SyntheticScene {
+            dialog_popup: true,
+            ..Default::default()
+        };
+        let img = render_scene(&popup);
+        let mut out = vec![];
+        for y in 90..118u32 {
+            let s = ((y * FRAME_W + 10) * 4) as usize;
+            out.extend_from_slice(&img.bytes()[s..s + 140 * 4]);
+        }
+        std::fs::write(
+            d.join("dialog.png"),
+            encode_png(&RgbaImage::new(140, 28, out).unwrap()).unwrap(),
+        )
+        .unwrap();
+        let run = |roi: Option<RectCfg>| {
+            let cal = reload(&d, |c| {
+                c.dialog_template_path = Some("dialog.png".into());
+                c.dialog_max_uniform_bright_ratio = 0.99;
+                c.dialog_bright_luma_min = 255;
+                if let Some(r) = roi {
+                    c.dialog_roi = r
+                }
+            });
+            cal.map(|cal| {
+                let mut p = PerceptionPipeline::new(cal);
+                let f = scene_to_raw_frame(&popup, 1, 0);
+                p.process_frame(FrameInput::Valid {
+                    frame: &f,
+                    eval_now_ms: None,
+                })
+                .mode
+            })
+            .map_err(|e| e.to_string())
+        };
+        assert_eq!(
+            run(Some(rect(10, 90, 140, 28))),
+            Ok(ModeCredibility::DialogOrPopup)
+        );
+        let r = run(None);
+        println!("oversized: {r:?}");
+        assert!(r.is_err());
+    }
+    fn rect(x: u32, y: u32, width: u32, height: u32) -> RectCfg {
+        RectCfg {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+
+    #[test]
+    fn z5_offscreen_neighbors_must_not_disable_misfire_check() {
+        let mut res = vec![];
+        for off in [false, true] {
+            let d = temp_dir("z5");
+            build_synthetic_calibration(&d, InputRoute::Gamepad, 2);
+            let cal = match reload(&d, |c| {
+                if off {
+                    c.neighbor_cell_offsets = vec![(10_000, 0)]
+                }
+            }) {
+                Ok(c) => c,
+                Err(e) => {
+                    println!("rejected {e}");
+                    return;
+                }
+            };
+            let mut p = PerceptionPipeline::new(cal);
+            let mut s = SyntheticScene::default();
+            let (mut q, mut t, mut a) = (1, 1000, 1);
+            if off {
+                feed(&mut p, &s, &mut q, t);
+                act(&mut p, 1, ActionKind::Move, t + 20);
+                s.cursor = Some((64, 48));
+                for dt in [20, 40, 60] {
+                    let e = feed(&mut p, &s, &mut q, t + dt);
+                    if dt == 60 {
+                        assert_eq!(
+                            e.decision,
+                            PlaceDecision::Denied(DenyReason::NoReadableNeighbors)
+                        );
+                    }
+                }
+                t += 80;
+                a = 2;
+            } else {
+                prove_liveness_and_stabilize(&mut p, &mut s, &mut q, &mut t, &mut a, 2);
+            }
+            act(&mut p, a, ActionKind::Place, t);
+            let (x, y) = s.cursor.unwrap();
+            s.blocks = vec![(x, y, [200, 60, 50]), (x + 16, y, [200, 60, 50])];
+            let mut c = false;
+            for dt in [20, 40, 60] {
+                c |= feed(&mut p, &s, &mut q, t + dt).post_place == PostPlaceOutcome::Confirmed;
+            }
+            res.push(c);
+        }
+        println!("confirmed [normal, offscreen] = {res:?}");
+        assert!(!res[1], "two cells changed yet Confirmed");
+    }
+
+    fn spec() -> LocalCalibrationCropSpec {
+        LocalCalibrationCropSpec {
+            input_route: InputRoute::Gamepad,
+            search_roi: rect(16, 24, 128, 64),
+            locator_crop: rect(48, 48, 16, 16),
+            build_mode_crop: rect(28, 6, 12, 12),
+            material_crop: rect(48, 6, 12, 12),
+            anchor_crop: rect(6, 6, 12, 12),
+            dialog_roi: rect(16, 94, 128, 22),
+            empty_cell_crop: rect(50, 50, 12, 12),
+            occlusion_watch_roi: rect(16, 24, 128, 64),
+        }
+    }
+    fn default_cal(d: &Path, img: &RgbaImage) -> LoadedCalibration {
+        LoadedCalibration::load(extract_local_calibration(img, &spec(), d).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn z6_default_calibrate_output() {
+        let d = temp_dir("z6");
+        let cal = default_cal(&d, &render_scene(&SyntheticScene::default()));
+        if let vision_eval::calibration::LocatorMatcher::ColorMasked(m) = &cal.locator {
+            assert_eq!(m.active_pixels(), 112);
+        }
+        // 选框移到已占用格
+        let mut p = PerceptionPipeline::new(cal.clone());
+        let occ = SyntheticScene {
+            blocks: vec![(48, 48, [200, 60, 50])],
+            ..Default::default()
+        };
+        let f = scene_to_raw_frame(&occ, 1, 0);
+        let e = p.process_frame(FrameInput::Valid {
+            frame: &f,
+            eval_now_ms: None,
+        });
+        assert_eq!(e.cell_state, CellState::Occupied);
+        // 换成明显不同的棕色材料
+        let mut p = PerceptionPipeline::new(cal);
+        let mut img = render_scene(&SyntheticScene::default()).into_bytes();
+        fill_rect(&mut img, 48, 6, 12, 12, [160, 120, 60, 255]);
+        let mut f = scene_to_raw_frame(&SyntheticScene::default(), 1, 0);
+        f.bytes = Arc::new(img);
+        let e = p.process_frame(FrameInput::Valid {
+            frame: &f,
+            eval_now_ms: None,
+        });
+        println!(
+            "brown (160,120,60) vs calibrated gold (215,165,55): mode={:?}",
+            e.mode
+        );
+        assert_eq!(e.mode, ModeCredibility::WrongMaterial);
+    }
+
+    #[test]
+    fn z7_default_anchor_cannot_see_shift() {
+        let d = temp_dir("z7");
+        let mk = |shift: u32| {
+            let mut img = render_scene(&SyntheticScene::default()).into_bytes();
+            for y in 0..20 {
+                for x in 0..26u32 {
+                    let v = (30 + 5 * (x + shift)) as u8;
+                    put_px(&mut img, x, y, [v, v, v, 255]);
+                }
+            }
+            img
+        };
+        let cal = default_cal(&d, &RgbaImage::new(FRAME_W, FRAME_H, mk(0)).unwrap());
+        println!(
+            "anchor roi {:?} max_shift {}",
+            cal.config.anchor_roi, cal.config.max_view_shift_px
+        );
+        let mut p = PerceptionPipeline::new(cal);
+        let mut f = scene_to_raw_frame(&SyntheticScene::default(), 1, 0);
+        f.bytes = Arc::new(mk(8));
+        let e = p.process_frame(FrameInput::Valid {
+            frame: &f,
+            eval_now_ms: None,
+        });
+        assert!(
+            e.view_shifted,
+            "8px shift (max 2) not detected: {:?}",
+            e.decision
+        );
+    }
+
+    #[test]
+    fn unique_anchor_and_neighbor_boundaries() {
+        let d = temp_dir("edges");
+        let cal = default_cal(&d, &render_scene(&SyntheticScene::default()));
+        for shift in 0..=3 {
+            let mut p = PerceptionPipeline::new(cal.clone());
+            let mut q = 1;
+            let s = SyntheticScene {
+                anchor_shift: (shift, 0),
+                ..Default::default()
+            };
+            assert_eq!(feed(&mut p, &s, &mut q, 0).view_shifted, shift > 2);
+        }
+        for dx in [-12i32, -11, 0, 11, 12, i32::MIN] {
+            assert_eq!(
+                reload(&d, |c| c.neighbor_cell_offsets = vec![(dx, 0)]).is_ok(),
+                dx.unsigned_abs() >= 12
+            );
+        }
+        for k in 0..5 {
+            assert!(
+                reload(&d, |c| match k {
+                    0 => c.search_roi.width = 15,
+                    1 => c.anchor_expected_x = 10,
+                    2 => c.material_slot_roi.height = 10,
+                    3 => c.build_mode_roi.width = 11,
+                    _ => c.locator_mask_path = Some("anchor.png".into()),
+                })
+                .is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn locator_mask_must_separate_background() {
+        use vision_eval::calibration::extract_with_mask;
+        let d = temp_dir("mask");
+        let img = render_scene(&SyntheticScene::default());
+        let mut cfg = spec();
+        cfg.input_route = InputRoute::Mouse;
+        assert!(extract_local_calibration(&img, &cfg, &d).is_err());
+        cfg.input_route = InputRoute::Gamepad;
+        let path = d.join("mask.png");
+        for (width, count, valid) in [
+            (15, 10, false),
+            (16, 0, false),
+            (16, 256, false),
+            (16, 80, true),
+        ] {
+            let mut b = vec![0; width * 16 * 4];
+            b[..count * 4].fill(255);
+            std::fs::write(
+                &path,
+                encode_png(&RgbaImage::new(width as u32, 16, b).unwrap()).unwrap(),
+            )
+            .unwrap();
+            assert_eq!(
+                extract_with_mask(&img, &cfg, &d, Some(&path)).is_ok(),
+                valid
+            );
+        }
+        for x in [47, 48, 52] {
+            cfg.empty_cell_crop.x = x;
+            assert!(extract_local_calibration(&img, &cfg, &d).is_err());
+        }
+    }
 }

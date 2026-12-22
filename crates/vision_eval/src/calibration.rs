@@ -187,6 +187,12 @@ impl CalibrationConfig {
         if self.target_cell_width == 0 || self.target_cell_height == 0 {
             return Err(invalid("target_cell 宽高必须 > 0"));
         }
+        if self.neighbor_cell_offsets.iter().any(|&(dx, dy)| {
+            dx.unsigned_abs() < self.target_cell_width
+                && dy.unsigned_abs() < self.target_cell_height
+        }) {
+            return Err(invalid("邻格不能与目标格重叠"));
+        }
         if self.neighbor_cell_offsets.is_empty() {
             return Err(invalid(
                 "neighbor_cell_offsets 不能为空，至少配置一个邻格对照",
@@ -431,11 +437,29 @@ impl LoadedCalibration {
         config.validate()?;
         let base = base_dir.as_ref();
 
-        let locator_rgba = load_rgba(&base.join(&config.locator_template_path))?;
+        let load = |path: &str, roi: RectCfg, x: u32, y: u32| {
+            let img = load_rgba(&base.join(path))?;
+            if img.width() > roi.width.saturating_sub(x)
+                || img.height() > roi.height.saturating_sub(y)
+            {
+                return Err(CalibrationError::InvalidParameter(format!(
+                    "模板 {path} 超出 ROI"
+                )));
+            }
+            Ok(img)
+        };
+        let locator_rgba = load(&config.locator_template_path, config.search_roi, 0, 0)?;
         let locator_mask = match &config.locator_mask_path {
             Some(path) => Some(load_rgba(&base.join(path))?.to_gray()),
             None => None,
         };
+        if locator_mask.as_ref().is_some_and(|mask| {
+            mask.width() != locator_rgba.width() || mask.height() != locator_rgba.height()
+        }) {
+            return Err(CalibrationError::InvalidParameter(
+                "定位遮罩尺寸不符".into(),
+            ));
+        }
         let locator = match config.locator_matcher {
             LocatorMatcherKind::ColorMasked => match locator_mask {
                 Some(mask) => {
@@ -473,10 +497,20 @@ impl LoadedCalibration {
             }
         };
 
-        let build_mode_img = load_rgba(&base.join(&config.build_mode_template_path))?;
+        let build_mode_img = load(
+            &config.build_mode_template_path,
+            config.build_mode_roi,
+            0,
+            0,
+        )?;
         let build_mode = NccTemplate::new(build_mode_img.to_gray())?;
 
-        let material_img = load_rgba(&base.join(&config.material_template_path))?;
+        let material_img = load(
+            &config.material_template_path,
+            config.material_slot_roi,
+            0,
+            0,
+        )?;
         let material_mask = GrayImage::new(
             material_img.width(),
             material_img.height(),
@@ -485,11 +519,18 @@ impl LoadedCalibration {
         .map_err(|e| CalibrationError::InvalidImage(e.to_string()))?;
         let material = ColorMaskedTemplate::new(material_img, material_mask)?;
 
-        let anchor_img = load_rgba(&base.join(&config.anchor_template_path))?;
+        let anchor_img = load(
+            &config.anchor_template_path,
+            config.anchor_roi,
+            config.anchor_expected_x,
+            config.anchor_expected_y,
+        )?;
         let anchor = NccTemplate::new(anchor_img.to_gray())?;
 
         let dialog_template = match &config.dialog_template_path {
-            Some(p) => Some(NccTemplate::new(load_rgba(&base.join(p))?.to_gray())?),
+            Some(p) => Some(NccTemplate::new(
+                load(p, config.dialog_roi, 0, 0)?.to_gray(),
+            )?),
             None => None,
         };
 
@@ -533,6 +574,14 @@ pub fn extract_local_calibration(
     spec: &LocalCalibrationCropSpec,
     out_dir: impl AsRef<Path>,
 ) -> Result<PathBuf, CalibrationError> {
+    extract_with_mask(frame, spec, out_dir, None)
+}
+pub fn extract_with_mask(
+    frame: &RgbaImage,
+    spec: &LocalCalibrationCropSpec,
+    out_dir: impl AsRef<Path>,
+    mask: Option<&Path>,
+) -> Result<PathBuf, CalibrationError> {
     let out_dir = out_dir.as_ref();
     fs::create_dir_all(out_dir)?;
 
@@ -559,7 +608,55 @@ pub fn extract_local_calibration(
         Ok(img)
     };
 
-    crop_and_save(spec.locator_crop, "locator.png")?;
+    // 遮罩嵌入生成模板的 alpha；显式输入无效时不静默回退。
+    let r = spec.locator_crop;
+    let cell = spec.empty_cell_crop;
+    let mut bytes = view
+        .crop_rgba(r.to_rect())
+        .map_err(|e| CalibrationError::InvalidImage(e.to_string()))?
+        .into_bytes();
+    let valid =
+        |b: &[u8]| b.chunks_exact(4).any(|p| p[3] >= 128) && b.chunks_exact(4).any(|p| p[3] < 128);
+    if let Some(path) = mask {
+        let m = load_rgba(path)?.to_gray();
+        if m.width() != r.width || m.height() != r.height {
+            return Err(CalibrationError::InvalidParameter(
+                "--locator-mask 尺寸不符".into(),
+            ));
+        }
+        for (px, &v) in bytes.chunks_exact_mut(4).zip(m.bytes()) {
+            px[3] = if v == 0 { 0 } else { 255 };
+        }
+    } else if !valid(&bytes)
+        && spec.input_route == InputRoute::Gamepad
+        && cell.x > r.x
+        && cell.y > r.y
+        && cell.x.saturating_add(cell.width) < r.x + r.width
+        && cell.y.saturating_add(cell.height) < r.y + r.height
+    {
+        for (i, px) in bytes.chunks_exact_mut(4).enumerate() {
+            let x = r.x + i as u32 % r.width;
+            let y = r.y + i as u32 / r.width;
+            px[3] = if (cell.x..cell.x + cell.width).contains(&x)
+                && (cell.y..cell.y + cell.height).contains(&y)
+            {
+                0
+            } else {
+                255
+            };
+        }
+    }
+    if !valid(&bytes) {
+        return Err(CalibrationError::InvalidParameter(
+            "无法生成有效定位遮罩，请提供同尺寸、含前景和背景的 --locator-mask".into(),
+        ));
+    }
+    let locator = RgbaImage::new(r.width, r.height, bytes)
+        .map_err(|e| CalibrationError::InvalidImage(e.to_string()))?;
+    fs::write(
+        out_dir.join("locator.png"),
+        encode_png(&locator).map_err(|e| CalibrationError::InvalidImage(e.to_string()))?,
+    )?;
     crop_and_save(spec.build_mode_crop, "build_mode.png")?;
     crop_and_save(spec.material_crop, "material.png")?;
     crop_and_save(spec.anchor_crop, "anchor.png")?;
@@ -571,6 +668,17 @@ pub fn extract_local_calibration(
 
     let cw = spec.empty_cell_crop.width as i32;
     let ch = spec.empty_cell_crop.height as i32;
+    let a = spec.anchor_crop;
+    let max_view_shift_px = 2;
+    let pad = max_view_shift_px + 1;
+    let x = a.x.saturating_sub(pad);
+    let y = a.y.saturating_sub(pad);
+    let anchor_roi = RectCfg {
+        x,
+        y,
+        width: (a.x + a.width).saturating_add(pad).min(frame.width()) - x,
+        height: (a.y + a.height).saturating_add(pad).min(frame.height()) - y,
+    };
     let config = CalibrationConfig {
         input_route: spec.input_route,
         frame_width: frame.width(),
@@ -602,7 +710,7 @@ pub fn extract_local_calibration(
         build_mode_min_score: 0.85,
         material_slot_roi: spec.material_crop,
         material_template_path: "material.png".into(),
-        material_min_score: 0.85,
+        material_min_score: 0.90,
         dialog_roi: spec.dialog_roi,
         dialog_max_uniform_bright_ratio: 0.45,
         dialog_bright_luma_min: 210,
@@ -613,12 +721,12 @@ pub fn extract_local_calibration(
         post_place_pixel_diff_threshold: 18,
         post_place_max_neighbor_mad: 16.0,
         post_place_max_neighbor_to_target_ratio: 0.75,
-        anchor_roi: spec.anchor_crop,
+        anchor_roi,
         anchor_template_path: "anchor.png".into(),
-        anchor_expected_x: 0,
-        anchor_expected_y: 0,
+        anchor_expected_x: a.x - x,
+        anchor_expected_y: a.y - y,
         anchor_min_score: 0.85,
-        max_view_shift_px: 2,
+        max_view_shift_px,
         occlusion_watch_roi: spec.occlusion_watch_roi,
         occlusion_max_frame_diff_mad: 22.0,
         max_frame_age_ms: 1000,
@@ -630,6 +738,7 @@ pub fn extract_local_calibration(
         stable_frames: 2,
     };
 
+    LoadedCalibration::from_config_in_dir(config.clone(), out_dir)?;
     let cfg_path = out_dir.join("calibration.json");
     fs::write(&cfg_path, serde_json::to_vec_pretty(&config)?)?;
     Ok(cfg_path)
