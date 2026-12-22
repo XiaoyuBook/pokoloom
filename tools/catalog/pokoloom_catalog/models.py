@@ -1,0 +1,342 @@
+"""Core data contracts, geometry calculations, and pure-integer BOM expansion."""
+
+from __future__ import annotations
+
+from collections import defaultdict, deque
+import re
+from typing import Any, Mapping, Sequence
+
+SCHEMA_VERSION = "1.0.0"
+GEOMETRY_AUTHORITY = "catalog"
+COORDINATE_SYSTEM: dict[str, Any] = {
+    "axes": ["width_x", "height_y", "depth_z"],
+    "units": "grid_cell",
+    "rotations_deg": [0, 90, 180, 270],
+    "rotation_axis": "y_cw",
+}
+
+ALLOWED_ROTATION_MODES = ("unknown", "none", "2_way", "4_way")
+ALLOWED_INSTALL_TYPES = (
+    "unknown",
+    "ground_standard",
+    "wall_mount",
+    "ceiling_mount",
+    "water_surface",
+    "multi_part_set",
+    "special_other",
+)
+ALLOWED_RECIPE_METHODS = ("craft", "cook", "print_3d")
+ALLOWED_SOURCE_KINDS = ("original_sample", "upstream_pinned", "synthetic_fixture")
+ALLOWED_VERIFICATION_LEVELS = ("unverified", "upstream_static", "hardware_l4")
+ALLOWED_TERRAIN_CLASSES = ("natural_terrain", "building_block", "liquid")
+
+ASSET_KEY_RE = re.compile(r"^[a-z0-9_]+:[a-z0-9_/-]+$")
+_DIMENSIONS_RE = re.compile(r"^\s*([1-9][0-9]*)\s*[×xX]\s*([1-9][0-9]*)\s*[×xX]\s*([1-9][0-9]*)\s*$")
+
+
+class CatalogError(Exception):
+    """Base error with deterministic CLI exit code."""
+
+    exit_code: int = 2
+
+    def __init__(self, message: str, exit_code: int | None = None) -> None:
+        super().__init__(message)
+        if exit_code is not None:
+            self.exit_code = exit_code
+
+
+class CatalogIOError(CatalogError):
+    """Missing input files, unreadable paths, or path overlap conflicts."""
+
+    exit_code: int = 1
+
+
+class CatalogFormatError(CatalogError):
+    """Integrity, header, row structure, format, reference, or rule errors."""
+
+    exit_code: int = 2
+
+
+class CatalogComplianceError(CatalogError):
+    """Redline compliance violations (URLs, media assets, excluded fields, license mismatch)."""
+
+    exit_code: int = 3
+
+
+def is_strict_positive_int(value: Any) -> bool:
+    return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+
+
+def parse_dimensions(text: str) -> dict[str, int]:
+    """Parse 'W×H×D' or 'WxHxD' into positive integer dimensions."""
+    if not isinstance(text, str):
+        raise CatalogFormatError(f"Invalid dimensions value (expected string): {text!r}")
+    match = _DIMENSIONS_RE.match(text)
+    if not match:
+        raise CatalogFormatError(f"Invalid dimensions format: {text!r}")
+    width, height, depth = (int(match.group(1)), int(match.group(2)), int(match.group(3)))
+    return {"width": width, "height": height, "depth": depth}
+
+
+def compute_rotation(dimensions: Mapping[str, int], mode: str) -> dict[str, Any]:
+    """Compute theoretical 4-way bounds table and explicit allowed_rotations.
+
+    Note: bounds_by_deg is strictly a theoretical geometric bounding-box calculation
+    and does NOT imply that the game allows rotating or auto-building the item.
+    """
+    if mode not in ALLOWED_ROTATION_MODES:
+        raise CatalogFormatError(f"Invalid rotation mode: {mode!r}")
+    w = dimensions["width"]
+    h = dimensions["height"]
+    d = dimensions["depth"]
+    if not (is_strict_positive_int(w) and is_strict_positive_int(h) and is_strict_positive_int(d)):
+        raise CatalogFormatError(f"Dimensions must be positive integers: {dimensions!r}")
+
+    if mode == "none":
+        bounds = {
+            "0": {"width": w, "height": h, "depth": d},
+            "90": {"width": w, "height": h, "depth": d},
+            "180": {"width": w, "height": h, "depth": d},
+            "270": {"width": w, "height": h, "depth": d},
+        }
+        allowed: list[int] | None = [0]
+    else:
+        bounds = {
+            "0": {"width": w, "height": h, "depth": d},
+            "90": {"width": d, "height": h, "depth": w},
+            "180": {"width": w, "height": h, "depth": d},
+            "270": {"width": d, "height": h, "depth": w},
+        }
+        if mode == "unknown":
+            allowed = None
+        elif mode == "2_way":
+            allowed = [0, 90]
+        else:
+            allowed = [0, 90, 180, 270]
+
+    return {
+        "mode": mode,
+        "allowed_rotations": allowed,
+        "bounds_by_deg": bounds,
+    }
+
+
+def ceil_div_batches(total_needed: int, output_quantity: int) -> tuple[int, int]:
+    """Pure integer ceiling division returning (batches, surplus).
+
+    Avoids float precision loss on arbitrarily large integers.
+    """
+    if not is_strict_positive_int(total_needed):
+        raise CatalogFormatError(f"total_needed must be a positive integer: {total_needed!r}")
+    if not is_strict_positive_int(output_quantity):
+        raise CatalogFormatError(f"output_quantity must be a positive integer: {output_quantity!r}")
+    batches = (total_needed + output_quantity - 1) // output_quantity
+    surplus = batches * output_quantity - total_needed
+    return batches, surplus
+
+
+def _ordered_candidate_recipes(
+    item_id: str,
+    recipes_by_output: Mapping[str, list[dict[str, Any]]],
+    recipes_by_id: Mapping[str, dict[str, Any]],
+    method_priority: Sequence[str],
+    recipe_overrides: Mapping[str, str],
+) -> list[dict[str, Any]]:
+    candidates = list(recipes_by_output.get(item_id, ()))
+    if not candidates:
+        return []
+
+    priority_index = {m: idx for idx, m in enumerate(method_priority)}
+    candidates.sort(
+        key=lambda r: (priority_index.get(r["method"], len(priority_index)), r["id"])
+    )
+
+    override_id = recipe_overrides.get(item_id)
+    if override_id is not None:
+        override = recipes_by_id.get(override_id)
+        if override is None or override["output_item_id"] != item_id:
+            raise CatalogFormatError(
+                f"Invalid recipe override for item {item_id!r}: {override_id!r}"
+            )
+        candidates = [override] + [r for r in candidates if r["id"] != override_id]
+
+    return candidates
+
+
+def expand_bom(
+    catalog: Mapping[str, Any],
+    demands: Mapping[str, int],
+    method_priority: Sequence[str] = ("craft", "print_3d", "cook"),
+    recipe_overrides: Mapping[str, str] | None = None,
+) -> dict[str, Any]:
+    """Deterministic multi-recipe BOM expansion with path cycle detection and integer batching."""
+    overrides = dict(recipe_overrides or {})
+
+    entries_by_id: dict[str, dict[str, Any]] = {}
+    for entry in catalog.get("placeables", ()):
+        entries_by_id[entry["id"]] = entry
+    for entry in catalog.get("items", ()):
+        entries_by_id[entry["id"]] = entry
+
+    recipes_by_output: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    recipes_by_id: dict[str, dict[str, Any]] = {}
+    for recipe in catalog.get("recipes", ()):
+        recipes_by_id[recipe["id"]] = recipe
+        recipes_by_output[recipe["output_item_id"]].append(recipe)
+
+    for item_id, qty in demands.items():
+        if not is_strict_positive_int(qty):
+            raise CatalogFormatError(f"Demand quantity for {item_id!r} must be >= 1, got {qty!r}")
+
+    selected_recipes: dict[str, dict[str, Any]] = {}
+    cyclic_items: set[str] = set()
+    unresolved_items: set[str] = set()
+
+    # Check if adding edge (src -> dst) would create a cycle in already selected_recipes
+    def creates_graph_cycle(start_item: str, target_item: str) -> bool:
+        stack = [target_item]
+        seen: set[str] = set()
+        while stack:
+            cur = stack.pop()
+            if cur == start_item:
+                return True
+            if cur in seen:
+                continue
+            seen.add(cur)
+            rec = selected_recipes.get(cur)
+            if rec is not None:
+                for ing in rec["ingredients"]:
+                    if ing["kind"] == "item" and ing["item_id"] is not None:
+                        stack.append(ing["item_id"])
+        return False
+
+    def resolve_item(item_id: str, visiting: set[str]) -> bool:
+        """Select an acyclic recipe (if craftable) for item_id along the current DFS path.
+
+        Returns False only if item_id cannot be expanded without hitting a cycle on this path.
+        """
+        if item_id not in entries_by_id:
+            unresolved_items.add(item_id)
+            return True
+
+        if item_id in selected_recipes:
+            return True
+
+        candidates = _ordered_candidate_recipes(
+            item_id, recipes_by_output, recipes_by_id, method_priority, overrides
+        )
+        if not candidates:
+            return True
+
+        visiting.add(item_id)
+        try:
+            for candidate in candidates:
+                ing_item_ids = [
+                    ing["item_id"]
+                    for ing in candidate["ingredients"]
+                    if ing["kind"] == "item" and ing["item_id"] is not None
+                ]
+                # Direct/indirect cycle on current path or against already-selected subgraph
+                if any(
+                    iid in visiting or creates_graph_cycle(item_id, iid)
+                    for iid in ing_item_ids
+                ):
+                    continue
+
+                # Tentatively check all ingredient subtrees can resolve without cycle
+                snapshot = dict(selected_recipes)
+                ok = True
+                for iid in ing_item_ids:
+                    if not resolve_item(iid, visiting):
+                        ok = False
+                        break
+                if ok and not any(creates_graph_cycle(item_id, iid) for iid in ing_item_ids):
+                    selected_recipes[item_id] = candidate
+                    return True
+                # Roll back tentative selections from failed branch
+                selected_recipes.clear()
+                selected_recipes.update(snapshot)
+
+            return False
+        finally:
+            visiting.remove(item_id)
+
+    for item_id in sorted(demands):
+        if item_id not in entries_by_id:
+            unresolved_items.add(item_id)
+            continue
+        if not resolve_item(item_id, set()):
+            cyclic_items.add(item_id)
+
+    # Topological aggregation on the selected acyclic subgraph
+    reachable: set[str] = set()
+    stack = [iid for iid in sorted(demands) if iid in entries_by_id]
+    while stack:
+        cur = stack.pop()
+        if cur in reachable:
+            continue
+        reachable.add(cur)
+        rec = selected_recipes.get(cur)
+        if rec is not None:
+            for ing in rec["ingredients"]:
+                if ing["kind"] == "item" and ing["item_id"] is not None:
+                    stack.append(ing["item_id"])
+
+    in_degree: dict[str, int] = {node: 0 for node in reachable}
+    adj: dict[str, list[str]] = defaultdict(list)
+    for node in reachable:
+        rec = selected_recipes.get(node)
+        if rec is not None:
+            for ing in rec["ingredients"]:
+                if ing["kind"] == "item" and ing["item_id"] is not None:
+                    adj[node].append(ing["item_id"])
+                    in_degree[ing["item_id"]] = in_degree.get(ing["item_id"], 0) + 1
+
+    queue = deque(sorted(n for n, deg in in_degree.items() if deg == 0))
+    topo_order: list[str] = []
+    while queue:
+        node = queue.popleft()
+        topo_order.append(node)
+        for nxt in sorted(adj.get(node, ())):
+            in_degree[nxt] -= 1
+            if in_degree[nxt] == 0:
+                queue.append(nxt)
+
+    needed: dict[str, int] = defaultdict(int)
+    for item_id, qty in demands.items():
+        if item_id in entries_by_id:
+            needed[item_id] += qty
+
+    base_materials: dict[str, int] = defaultdict(int)
+    wildcard_materials: dict[str, int] = defaultdict(int)
+    surplus_map: dict[str, int] = {}
+
+    for node in topo_order:
+        total_req = needed.get(node, 0)
+        if total_req <= 0:
+            continue
+        rec = selected_recipes.get(node)
+        if rec is None:
+            if node not in cyclic_items:
+                base_materials[node] += total_req
+            continue
+
+        batches, surplus = ceil_div_batches(total_req, rec["output_quantity"])
+        if surplus > 0:
+            surplus_map[node] = surplus
+        for ing in rec["ingredients"]:
+            ing_qty = batches * ing["quantity"]
+            if ing["kind"] == "wildcard_any_ingredient":
+                code = str(ing["wildcard_code"])
+                wildcard_materials[code] += ing_qty
+            else:
+                needed[str(ing["item_id"])] += ing_qty
+
+    return {
+        "base_materials": {k: base_materials[k] for k in sorted(base_materials)},
+        "wildcard_materials": {k: wildcard_materials[k] for k in sorted(wildcard_materials)},
+        "unresolved_items": sorted(unresolved_items),
+        "cyclic_items": sorted(cyclic_items),
+        "surplus": {k: surplus_map[k] for k in sorted(surplus_map)},
+        "selected_recipes": {k: selected_recipes[k]["id"] for k in sorted(selected_recipes)},
+    }

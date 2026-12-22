@@ -1,0 +1,175 @@
+"""Multi-recipe BOM expansion, pure-integer batching, wildcard, and cycle tests."""
+
+from __future__ import annotations
+
+import copy
+import json
+from pathlib import Path
+import sys
+import unittest
+
+TOOLS_CATALOG_DIR = Path(__file__).resolve().parents[1]
+if str(TOOLS_CATALOG_DIR) not in sys.path:
+    sys.path.insert(0, str(TOOLS_CATALOG_DIR))
+
+from pokoloom_catalog.models import ceil_div_batches, expand_bom  # noqa: E402
+
+SAMPLE_CATALOG_PATH = TOOLS_CATALOG_DIR / "samples" / "catalog.sample.json"
+
+
+class TestBomExpansion(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.sample_catalog = json.loads(SAMPLE_CATALOG_PATH.read_text(encoding="utf-8"))
+
+    def test_pure_integer_ceil_div_large_counterexample(self) -> None:
+        """Pinned counterexample where float math (math.ceil(a / b)) loses precision."""
+        required = 11258999068426241  # 2**53 + 1
+        output_qty = 10
+        batches, surplus = ceil_div_batches(required, output_qty)
+        self.assertEqual(batches, 1125899906842625)
+        self.assertEqual(surplus, 9)
+        self.assertTrue(0 <= surplus < output_qty)
+        self.assertEqual(batches * output_qty - required, surplus)
+
+    def test_ceil_div_property_grid(self) -> None:
+        for req in (1, 2, 9, 10, 11, 100, 101, 2**53 + 1, 2**60 + 7):
+            for out_qty in (1, 2, 3, 5, 10, 17):
+                batches, surplus = ceil_div_batches(req, out_qty)
+                self.assertEqual(batches * out_qty - req, surplus)
+                self.assertGreaterEqual(surplus, 0)
+                self.assertLess(surplus, out_qty)
+                self.assertGreaterEqual(batches * out_qty, req)
+                self.assertLess((batches - 1) * out_qty, req)
+
+    def test_multi_recipe_priority_and_override(self) -> None:
+        # Default priority prefers craft (batch 10 -> 2 batches for 11 bricks, surplus 9)
+        bom_craft = expand_bom(self.sample_catalog, {"blk_brick": 11})
+        self.assertEqual(bom_craft["selected_recipes"]["blk_brick"], "craft:blk_brick:no_101")
+        self.assertEqual(bom_craft["base_materials"], {"mat_stone": 4})
+        self.assertEqual(bom_craft["surplus"], {"blk_brick": 9})
+
+        # Switching priority to print_3d selects 1-per-batch resin recipe
+        bom_print = expand_bom(
+            self.sample_catalog,
+            {"blk_brick": 11},
+            method_priority=("print_3d", "craft", "cook"),
+        )
+        self.assertEqual(bom_print["selected_recipes"]["blk_brick"], "print_3d:blk_brick:idx_1")
+        self.assertEqual(bom_print["base_materials"], {"mat_resin": 11})
+        self.assertEqual(bom_print["surplus"], {})
+
+        # Explicit recipe override
+        bom_override = expand_bom(
+            self.sample_catalog,
+            {"blk_brick": 3},
+            recipe_overrides={"blk_brick": "print_3d:blk_brick:idx_1"},
+        )
+        self.assertEqual(bom_override["base_materials"], {"mat_resin": 3})
+
+    def test_topological_shared_batch_aggregation(self) -> None:
+        # furn_table_2x1x2 needs 3 mat_plank + 2 mat_wood; furn_bench_2x1x1 needs 2 mat_plank.
+        # Combined mat_plank demand = 5 -> ceil(5 / 2) = 3 batches (surplus 1), costing 9 mat_wood.
+        # Total mat_wood = 9 + 2 = 11.
+        bom = expand_bom(
+            self.sample_catalog,
+            {"furn_table_2x1x2": 1, "furn_bench_2x1x1": 1},
+        )
+        self.assertEqual(bom["base_materials"], {"mat_wood": 11})
+        self.assertEqual(bom["surplus"], {"mat_plank": 1})
+
+    def test_self_cycle_fallback_and_pure_cycle(self) -> None:
+        # dish_stew has self-cycle recipe no_202 and acyclic alternative no_203
+        bom_fallback = expand_bom(self.sample_catalog, {"dish_stew": 2})
+        self.assertEqual(bom_fallback["selected_recipes"]["dish_stew"], "cook:dish_stew:no_203")
+        self.assertEqual(bom_fallback["base_materials"], {"mat_flour": 2, "mat_herb": 2})
+        self.assertEqual(bom_fallback["cyclic_items"], [])
+
+        # dish_pure_cycle has only a self-cycle -> recorded in cyclic_items
+        bom_cyclic = expand_bom(self.sample_catalog, {"dish_pure_cycle": 1})
+        self.assertEqual(bom_cyclic["cyclic_items"], ["dish_pure_cycle"])
+        self.assertEqual(bom_cyclic["base_materials"], {})
+
+    def test_indirect_cycle_fallback(self) -> None:
+        """Indirect 2-node cycle A -> B -> A must backtrack and select alternative A -> mat_stone."""
+        cat = copy.deepcopy(self.sample_catalog)
+        prov = cat["items"][0]["provenance"]
+        cat["items"].extend(
+            [
+                {
+                    "id": "cyc_a",
+                    "official_id": "CYC_A",
+                    "names": {"zh": "环A", "ja": None, "en": None},
+                    "disambiguation": None,
+                    "category": None,
+                    "tags": [],
+                    "asset_key": "pokopia:sample/cyc_a",
+                    "searchable": True,
+                    "recipe_ids": ["craft:cyc_a:no_1", "craft:cyc_a:no_2"],
+                    "acquisition_status": "craftable",
+                    "provenance": prov,
+                    "unknown_fields": {},
+                },
+                {
+                    "id": "cyc_b",
+                    "official_id": "CYC_B",
+                    "names": {"zh": "环B", "ja": None, "en": None},
+                    "disambiguation": None,
+                    "category": None,
+                    "tags": [],
+                    "asset_key": "pokopia:sample/cyc_b",
+                    "searchable": True,
+                    "recipe_ids": ["craft:cyc_b:no_1"],
+                    "acquisition_status": "craftable",
+                    "provenance": prov,
+                    "unknown_fields": {},
+                },
+            ]
+        )
+        cat["recipes"].extend(
+            [
+                {
+                    "id": "craft:cyc_a:no_1",
+                    "method": "craft",
+                    "source_recipe_no": "1",
+                    "output_item_id": "cyc_a",
+                    "output_quantity": 1,
+                    "ingredients": [{"kind": "item", "item_id": "cyc_b", "wildcard_code": None, "quantity": 1}],
+                    "provenance": prov,
+                    "unknown_fields": {},
+                },
+                {
+                    "id": "craft:cyc_a:no_2",
+                    "method": "craft",
+                    "source_recipe_no": "2",
+                    "output_item_id": "cyc_a",
+                    "output_quantity": 1,
+                    "ingredients": [{"kind": "item", "item_id": "mat_stone", "wildcard_code": None, "quantity": 2}],
+                    "provenance": prov,
+                    "unknown_fields": {},
+                },
+                {
+                    "id": "craft:cyc_b:no_1",
+                    "method": "craft",
+                    "source_recipe_no": "1",
+                    "output_item_id": "cyc_b",
+                    "output_quantity": 1,
+                    "ingredients": [{"kind": "item", "item_id": "cyc_a", "wildcard_code": None, "quantity": 1}],
+                    "provenance": prov,
+                    "unknown_fields": {},
+                },
+            ]
+        )
+        bom = expand_bom(cat, {"cyc_a": 3})
+        self.assertEqual(bom["selected_recipes"]["cyc_a"], "craft:cyc_a:no_2")
+        self.assertEqual(bom["base_materials"], {"mat_stone": 6})
+        self.assertEqual(bom["cyclic_items"], [])
+
+    def test_wildcard_ingredient_aggregation(self) -> None:
+        bom = expand_bom(self.sample_catalog, {"dish_soup": 3})
+        self.assertEqual(bom["base_materials"], {"mat_flour": 3})
+        self.assertEqual(bom["wildcard_materials"], {"0": 6})
+
+
+if __name__ == "__main__":
+    unittest.main()

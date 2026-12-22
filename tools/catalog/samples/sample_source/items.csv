@@ -1,0 +1,11 @@
+id,official_id,name_zh,name_ja,name_en,disambiguation,category,tags,asset_key,searchable,is_base_material
+mat_stone,S1001,石材,いしざい,Stone,,材料,建材,pokopia:sample/mat_stone,true,true
+mat_wood,S1002,木材,もくざい,Wood,,材料,建材,pokopia:sample/mat_wood,true,true
+mat_resin,S1003,打印树脂,レジン,Print Resin,,材料,建材,pokopia:sample/mat_resin,true,true
+mat_flour,S1004,面粉,こむぎこ,Flour,,食材,食物,pokopia:sample/mat_flour,true,true
+mat_herb,S1005,香草,ハーブ,Herb,,食材,食物,pokopia:sample/mat_herb,true,true
+mat_plank,S1006,加工木板,かこういた,Processed Plank,,材料,建材,pokopia:sample/mat_plank,true,false
+dish_soup,S1007,田园浓汤,カントリースープ,Country Soup,,料理,食物,pokopia:sample/dish_soup,true,false
+dish_stew,S1008,循味炖菜,シチュー,Savory Stew,,料理,食物,pokopia:sample/dish_stew,true,false
+dish_pure_cycle,S1009,永动料理,ループりょうり,Loop Dish,,料理,食物,pokopia:sample/dish_pure_cycle,true,false
+item_unmapped_relic,S1010,古代陶片,,,仅示例,杂项,,pokopia:sample/item_unmapped_relic,false,false
