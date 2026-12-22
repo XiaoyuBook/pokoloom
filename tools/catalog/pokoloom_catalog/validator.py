@@ -297,10 +297,18 @@ def _detect_recipe_cycles(recipes: list[dict[str, Any]]) -> list[list[str]]:
     state: dict[str, int] = {}
     path: list[str] = []
 
-    def dfs(node: str) -> None:
+    for node in sorted(adj):
+        if node in state:
+            continue
         state[node] = 1
         path.append(node)
-        for nxt in sorted(adj.get(node, ())):
+        stack = [iter(sorted(adj[node]))]
+        while stack:
+            nxt = next(stack[-1], None)
+            if nxt is None:
+                stack.pop()
+                state[path.pop()] = 2
+                continue
             st = state.get(nxt, 0)
             if st == 1:
                 idx = path.index(nxt)
@@ -309,13 +317,9 @@ def _detect_recipe_cycles(recipes: list[dict[str, Any]]) -> list[list[str]]:
                 canon = tuple(cyc[min_pos:] + cyc[:min_pos])
                 cycles.add(canon)
             elif st == 0:
-                dfs(nxt)
-        path.pop()
-        state[node] = 2
-
-    for node in sorted(adj):
-        if state.get(node, 0) == 0:
-            dfs(node)
+                state[nxt] = 1
+                path.append(nxt)
+                stack.append(iter(sorted(adj.get(nxt, ()))))
 
     return [list(c) for c in sorted(cycles)]
 

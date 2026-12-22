@@ -27,6 +27,44 @@ SAMPLE_CATALOG_PATH = TOOLS_CATALOG_DIR / "samples" / "catalog.sample.json"
 
 
 class TestCatalogPipeline(unittest.TestCase):
+    def test_deep_json_and_recipe_chain_diagnostics(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "deep.json"
+
+            def check(code, *args):
+                result = subprocess.run(
+                    [sys.executable, "-B", "-X", "utf8", str(TOOLS_CATALOG_DIR / "cli.py"),
+                     *args, "--input", str(path)], capture_output=True, encoding="utf-8",
+                )
+                self.assertEqual(result.returncode, code, result.stderr[-150:])
+                if code:
+                    self.assertIn("depth", result.stderr)
+                    self.assertNotIn("Traceback", result.stderr)
+                    self.assertNotIn(path.parent.name, result.stderr)
+                    self.assertEqual(result.stdout, "")
+
+            path.write_text("[" * 3000 + "]" * 3000, "utf-8")
+            with self.subTest(case="nested JSON"):
+                check(2, "validate")
+
+            cat = json.loads(SAMPLE_CATALOG_PATH.read_text("utf-8"))
+            for i in range(1200):
+                item = f"chain_{i:04}"
+                recipe = f"craft:{item}:no_1"
+                child = f"chain_{i+1:04}" if i < 1199 else "mat_stone"
+                cat["items"].append(dict(
+                    cat["items"][0], id=item, official_id=item, recipe_ids=[recipe], acquisition_status="craftable",
+                ))
+                cat["recipes"].append(dict(
+                    cat["recipes"][0], id=recipe, method="craft", source_recipe_no="1", output_item_id=item,
+                    ingredients=[{"kind": "item", "item_id": child, "quantity": 1, "wildcard_code": None}],
+                ))
+            path.write_text(json.dumps(cat), "utf-8")
+            with self.subTest(case="acyclic chain"):
+                check(0, "validate")
+            with self.subTest(case="BOM depth"):
+                check(2, "bom", "--demand", "chain_0000=1")
+
     def test_determinism_lf_and_reference_sample_match(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)

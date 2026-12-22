@@ -153,6 +153,8 @@ def load_json_strict(path: Path) -> Any:
         )
     except CatalogError:
         raise
+    except RecursionError as exc:
+        raise CatalogFormatError(f"JSON nesting exceeds depth limit in {path.name}") from exc
     except (json.JSONDecodeError, ValueError) as exc:
         raise CatalogFormatError(f"Invalid JSON or unrepresentable value in {path.name}") from exc
 

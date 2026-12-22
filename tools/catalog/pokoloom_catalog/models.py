@@ -342,7 +342,11 @@ def expand_bom(
             unresolved_items.add(item_id)
             continue
         blocked_overrides: set[str] = set()
-        if not resolve_item(item_id, set()):
+        try:
+            resolved = resolve_item(item_id, set())
+        except RecursionError as exc:
+            raise CatalogFormatError("BOM recipe chain exceeds depth limit") from exc
+        if not resolved:
             if blocked_overrides:
                 raise CatalogFormatError(
                     f"Recipe cycle expanding {item_id!r} with --override: {sorted(blocked_overrides)}"
