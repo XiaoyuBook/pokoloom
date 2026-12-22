@@ -70,6 +70,8 @@
 
 ### 2.4 一对多配方与通配材料 `0`
 
+Python 版是 BOM 的离线参考实现。其他语言实现应复用 [BOM 用例](../tools/catalog/samples/bom.cases.json)：读取相对用例文件的 `catalog`，逐例传入 `demands`、可选的 `method_priority` 和 `recipe_overrides`，将完整结果与 `expected` 按 JSON 值比较。省略选项时按 `craft,print_3d,cook` 排序，默认无覆写。
+
 - `recipes` 支持同一物品拥有多条配方（如同时具备每批 10 个的 `craft` 配方与单个产出的 `print_3d` 配方），并与 `placeables`/`items` 中的 `recipe_ids` 保持双向严格一致。
 - 稳定规范化配方 ID：
   - 有源配方编号：`{method}:{output_item_id}:no_{source_recipe_no}`

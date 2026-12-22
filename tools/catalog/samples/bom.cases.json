@@ -1,0 +1,53 @@
+{
+  "catalog": "catalog.sample.json",
+  "cases": [
+    {
+      "name": "shared_batches_and_cycle_fallback",
+      "demands": {"blk_brick": 11, "dish_stew": 2, "furn_table_2x1x2": 1, "furn_bench_2x1x1": 1},
+      "expected": {
+        "base_materials": {"mat_flour": 2, "mat_herb": 2, "mat_stone": 4, "mat_wood": 11},
+        "external_or_unmapped": {},
+        "wildcard_materials": {},
+        "unresolved_items": [],
+        "cyclic_items": [],
+        "surplus": {"blk_brick": 9, "mat_plank": 1},
+        "selected_recipes": {
+          "blk_brick": "craft:blk_brick:no_101",
+          "dish_stew": "cook:dish_stew:no_203",
+          "furn_bench_2x1x1": "craft:furn_bench_2x1x1:no_105",
+          "furn_table_2x1x2": "craft:furn_table_2x1x2:no_104",
+          "mat_plank": "craft:mat_plank:no_103"
+        }
+      }
+    },
+    {
+      "name": "printing_and_non_base_inputs",
+      "demands": {"blk_brick": 1, "dish_soup": 3, "wall_lamp_01": 2, "dish_pure_cycle": 1, "missing": 1},
+      "method_priority": ["print_3d", "craft"],
+      "expected": {
+        "base_materials": {"mat_flour": 3, "mat_resin": 1},
+        "external_or_unmapped": {"wall_lamp_01": 2},
+        "wildcard_materials": {"0": 6},
+        "unresolved_items": ["missing"],
+        "cyclic_items": ["dish_pure_cycle"],
+        "surplus": {},
+        "selected_recipes": {"blk_brick": "print_3d:blk_brick:idx_1", "dish_soup": "cook:dish_soup:no_201"}
+      }
+    },
+    {
+      "name": "override_beats_priority",
+      "demands": {"blk_brick": 1},
+      "method_priority": ["print_3d"],
+      "recipe_overrides": {"blk_brick": "craft:blk_brick:no_101"},
+      "expected": {
+        "base_materials": {"mat_stone": 2},
+        "external_or_unmapped": {},
+        "wildcard_materials": {},
+        "unresolved_items": [],
+        "cyclic_items": [],
+        "surplus": {"blk_brick": 9},
+        "selected_recipes": {"blk_brick": "craft:blk_brick:no_101"}
+      }
+    }
+  ]
+}

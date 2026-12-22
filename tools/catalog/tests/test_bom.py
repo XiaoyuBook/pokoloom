@@ -26,6 +26,25 @@ class TestBomExpansion(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.sample_catalog = json.loads(SAMPLE_CATALOG_PATH.read_text(encoding="utf-8"))
 
+    def test_portable_bom_cases(self) -> None:
+        path = SAMPLE_CATALOG_PATH.with_name("bom.cases.json")
+        vectors = json.loads(path.read_text("utf-8"))
+        self.assertEqual(path.parent / vectors["catalog"], SAMPLE_CATALOG_PATH)
+        self.assertTrue(vectors["cases"])
+        for case in vectors["cases"]:
+            with self.subTest(case=case["name"]):
+                args = ["bom", "--input", str(SAMPLE_CATALOG_PATH)]
+                for item, qty in case["demands"].items():
+                    args.extend(["--demand", f"{item}={qty}"])
+                if "method_priority" in case:
+                    args.extend(["--method-priority", ", ".join(case["method_priority"])])
+                for item, recipe in case.get("recipe_overrides", {}).items():
+                    args.extend(["--override", f"{item}={recipe}"])
+                out = io.StringIO()
+                with contextlib.redirect_stdout(out):
+                    self.assertEqual(cli.main(args), 0)
+                self.assertEqual(json.loads(out.getvalue()), case["expected"])
+
     def test_pure_integer_ceil_div_large_counterexample(self) -> None:
         """Pinned counterexample where float math (math.ceil(a / b)) loses precision."""
         required = 11258999068426241  # 2**53 + 1
