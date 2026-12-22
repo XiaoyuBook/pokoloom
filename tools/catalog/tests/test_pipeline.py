@@ -382,41 +382,62 @@ class TestCatalogPipeline(unittest.TestCase):
 
         run_bad_source(dup_json_key)
 
+    @staticmethod
+    def _invalid_structures(base):
+        missing = copy.deepcopy(base)
+        del missing["items"][0]["tags"]
+        yield "missing_tags", missing
+
+        extra = copy.deepcopy(base)
+        extra["items"][0]["description"] = "unexpected"
+        yield "extra_description", extra
+
+        bounds = copy.deepcopy(base)
+        bounds["placeables"][0]["rotation"]["bounds_by_deg"]["90"]["width"] = True
+        yield "bool_bounds_width", bounds
+
+        unhashable = copy.deepcopy(base)
+        unhashable["items"][0]["recipe_ids"] = [{}]
+        yield "unhashable_recipe_ids", unhashable
+
+        for key, value in (("method", "print3d"), ("output_quantity", 0), ("ingredients", [])):
+            recipe = copy.deepcopy(base)
+            recipe["recipes"][0][key] = value
+            yield key, recipe
+
     def test_validate_schema_alignment_counterexamples_exit_2(self) -> None:
-        """All schema-alignment mutations (missing key, extra key, bool width, unhashable recipe_ids)
-        must exit 2 cleanly without uncaught TypeError/traceback.
-        """
         base = json.loads(SAMPLE_CATALOG_PATH.read_text(encoding="utf-8"))
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
-
-            cases = []
-
-            # Missing required key items[0].tags
-            c_missing = copy.deepcopy(base)
-            del c_missing["items"][0]["tags"]
-            cases.append(("missing_tags", c_missing))
-
-            # Extra key items[0].description
-            c_extra = copy.deepcopy(base)
-            c_extra["items"][0]["description"] = "unexpected"
-            cases.append(("extra_description", c_extra))
-
-            # Boolean True in bounds_by_deg width
-            c_bool = copy.deepcopy(base)
-            c_bool["placeables"][0]["rotation"]["bounds_by_deg"]["90"]["width"] = True
-            cases.append(("bool_bounds_width", c_bool))
-
-            # Unhashable dict inside recipe_ids (must NOT raise uncaught TypeError)
-            c_unhashable = copy.deepcopy(base)
-            c_unhashable["items"][0]["recipe_ids"] = [{}]
-            cases.append(("unhashable_recipe_ids", c_unhashable))
-
-            for name, payload in cases:
+            for name, payload in self._invalid_structures(base):
                 with self.subTest(case=name):
                     p = tmp_path / f"{name}.json"
                     p.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
                     self.assertEqual(cli.main(["validate", "--input", str(p)]), 2)
+
+    def test_draft_2020_12_agrees_on_shared_structures(self) -> None:
+        try:
+            from jsonschema import Draft202012Validator
+        except ModuleNotFoundError as exc:
+            if exc.name != "jsonschema":
+                raise
+            self.skipTest("optional jsonschema not installed")
+
+        from pokoloom_catalog.models import CatalogFormatError
+        from pokoloom_catalog.validator import validate_catalog
+
+        path = TOOLS_CATALOG_DIR.parents[1] / "schemas" / "catalog.schema.json"
+        schema = json.loads(path.read_text("utf-8"))
+        Draft202012Validator.check_schema(schema)
+        engine = Draft202012Validator(schema)
+        base = json.loads(SAMPLE_CATALOG_PATH.read_text("utf-8"))
+        engine.validate(base)
+        validate_catalog(base)
+        for name, payload in self._invalid_structures(base):
+            with self.subTest(case=name):
+                self.assertFalse(engine.is_valid(payload))
+                with self.assertRaises(CatalogFormatError):
+                    validate_catalog(payload)
 
     def test_redline_compliance_violations_exit_3_without_overwrite(self) -> None:
         old_bytes = b'{"keep":"safe"}\n'
