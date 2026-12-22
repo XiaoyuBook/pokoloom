@@ -1244,6 +1244,7 @@ fn v4_adversarial_double_ended_place_proof_o1_event_dedup_and_split_window_scori
         cursor_tolerance_px: 2,
         category: Some("normal".into()),
     }];
+    misloc_frames[1].locator=LocatorOutcome::Unavailable;
     let misloc_report = score_session_events(
         "s-misloc".into(),
         InputRoute::Gamepad,
@@ -1255,6 +1256,8 @@ fn v4_adversarial_double_ended_place_proof_o1_event_dedup_and_split_window_scori
     );
     assert_eq!(misloc_report.summary.dangerous_false_allows, 1);
     assert_eq!(misloc_report.summary.localization_errors, 1);
+    assert_eq!(misloc_report.summary.localization_evaluated,1);
+    assert_eq!(misloc_report.summary.localization_missed,0);
 
     let _ = std::fs::remove_dir_all(&dir);
 }

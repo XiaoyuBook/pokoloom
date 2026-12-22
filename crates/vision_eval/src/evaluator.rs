@@ -85,7 +85,7 @@ pub struct SessionEvalDetail {
 
 /// 严格递增流式动作事件读取器（O(1) 内存精确去重、逆序检出与读取中单行硬限）。
 pub struct StreamingActionReader {
-    reader: Option<Box<dyn BufRead>>,
+    reader: Box<dyn BufRead>,
     peeked: Option<ActionEvent>,
     last_event_id: Option<u64>,
     last_at_ms: Option<u64>,
@@ -94,25 +94,15 @@ pub struct StreamingActionReader {
 
 impl StreamingActionReader {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, io::Error> {
-        let path = path.as_ref();
-        let reader: Option<Box<dyn BufRead>> = if path.exists() {
-            Some(Box::new(BufReader::new(File::open(path)?)))
-        } else {
-            None
-        };
-        Ok(Self {
-            reader,
-            peeked: None,
-            last_event_id: None,
-            last_at_ms: None,
-            line_buf: Vec::new(),
-        })
+        Ok(Self::from_buf_read(Box::new(BufReader::new(File::open(
+            path,
+        )?))))
     }
 
     /// 从任意 `BufRead` 构造流式动作读取器（便于单测验证有界流式读取上限）。
     pub fn from_buf_read(reader: Box<dyn BufRead>) -> Self {
         Self {
-            reader: Some(reader),
+            reader,
             peeked: None,
             last_event_id: None,
             last_at_ms: None,
@@ -121,9 +111,7 @@ impl StreamingActionReader {
     }
 
     fn read_next_checked(&mut self) -> Result<Option<ActionEvent>, io::Error> {
-        let Some(reader) = self.reader.as_deref_mut() else {
-            return Ok(None);
-        };
+        let reader = self.reader.as_mut();
         loop {
             let n = read_bounded_line(reader, &mut self.line_buf, MAX_EVENT_LINE_BYTES)?;
             if n == 0 {
@@ -273,7 +261,7 @@ pub fn resolve_freeze_windows_streaming(
 
 /// 严格递增流式真值标签读取器（O(1) 内存精确去重、逆序检出与读取中单行硬限）。
 pub struct StreamingLabelReader {
-    reader: Option<Box<dyn BufRead>>,
+    reader: Box<dyn BufRead>,
     peeked: Option<GroundTruthEvent>,
     last_event_id: Option<u64>,
     last_start_ms: Option<u64>,
@@ -282,25 +270,15 @@ pub struct StreamingLabelReader {
 
 impl StreamingLabelReader {
     pub fn open(path: impl AsRef<Path>) -> Result<Self, io::Error> {
-        let path = path.as_ref();
-        let reader: Option<Box<dyn BufRead>> = if path.exists() {
-            Some(Box::new(BufReader::new(File::open(path)?)))
-        } else {
-            None
-        };
-        Ok(Self {
-            reader,
-            peeked: None,
-            last_event_id: None,
-            last_start_ms: None,
-            line_buf: Vec::new(),
-        })
+        Ok(Self::from_buf_read(Box::new(BufReader::new(File::open(
+            path,
+        )?))))
     }
 
     /// 从任意 `BufRead` 构造流式真值读取器（便于单测验证有界流式读取上限）。
     pub fn from_buf_read(reader: Box<dyn BufRead>) -> Self {
         Self {
-            reader: Some(reader),
+            reader,
             peeked: None,
             last_event_id: None,
             last_start_ms: None,
@@ -309,9 +287,7 @@ impl StreamingLabelReader {
     }
 
     fn read_next_checked(&mut self) -> Result<Option<GroundTruthEvent>, io::Error> {
-        let Some(reader) = self.reader.as_deref_mut() else {
-            return Ok(None);
-        };
+        let reader = self.reader.as_mut();
         loop {
             let n = read_bounded_line(reader, &mut self.line_buf, MAX_EVENT_LINE_BYTES)?;
             if n == 0 {
@@ -445,7 +421,27 @@ pub fn evaluate_recording_dir_with_sink(
 
     let default_labels = dir.join("labels.jsonl");
     let effective_labels = labels_path.unwrap_or(&default_labels);
-    let mut label_reader = StreamingLabelReader::open(effective_labels)?;
+    let mut issues = Vec::new();
+    let mut label_reader = match StreamingLabelReader::open(effective_labels) {
+        Err(e) if labels_path.is_none() && e.kind() == io::ErrorKind::NotFound => {
+            issues.push("缺少默认标签 labels.jsonl".into());
+            StreamingLabelReader::from_buf_read(Box::new(io::empty()))
+        }
+        r => r?,
+    };
+    let dimensions = match &calibration {
+        Some(c) if c.config.input_route != manifest.input_route => {
+            return Err("录制与标定输入路线不符".into());
+        }
+        Some(c) => Some((c.config.frame_width, c.config.frame_height)),
+        None => {
+            issues.push("未标定".into());
+            None
+        }
+    };
+    if manifest.dropped_frames > 0 {
+        issues.push(format!("录制丢帧 {}", manifest.dropped_frames));
+    }
 
     let reader = RecordingReader::open_dir(dir)?;
     let mut stream = FreezeInjectingReader::new(reader, freeze_windows);
@@ -467,6 +463,9 @@ pub fn evaluate_recording_dir_with_sink(
 
             let decode_start = Instant::now();
             let raw = sf.decode_raw(&manifest.source_id)?;
+            if dimensions.is_some_and(|d| d != (raw.width, raw.height)) {
+                return Err("录制与标定画面尺寸不符".into());
+            }
             let decode_ms = decode_start.elapsed().as_secs_f64() * 1000.0;
             let eval = pipeline.process_frame(FrameInput::Valid {
                 frame: &raw,
@@ -515,7 +514,7 @@ pub fn evaluate_recording_dir_with_sink(
         events_sink.as_mut().map(|w| &mut **w as &mut dyn Write),
     )?;
 
-    let (report, eval_hist, decode_hist) = scorer.finish(
+    let (mut report, eval_hist, decode_hist) = scorer.finish(
         manifest.input_route,
         manifest.eval_partition,
         manifest.suite_tier,
@@ -524,6 +523,9 @@ pub fn evaluate_recording_dir_with_sink(
         eof,
         events_sink,
     )?;
+    report.dropped_frames = manifest.dropped_frames;
+    report.validity_issues.extend(issues);
+    report.valid = report.validity_issues.is_empty();
     Ok(SessionEvalDetail {
         report,
         eval_hist,

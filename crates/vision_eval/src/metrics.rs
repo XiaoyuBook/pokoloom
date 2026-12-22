@@ -169,6 +169,8 @@ pub struct EventOutcome {
     pub any_allowed: bool,
     pub any_confirmed: bool,
     pub dangerous_false_allow: bool,
+    #[serde(default)]
+    pub localization_missed: bool,
     pub localization_error: bool,
     pub false_success: bool,
 }
@@ -214,6 +216,8 @@ pub struct MetricsSummary {
 
     /// 危险误放行总数（放前危险窗误放行 + 放前正常窗错格放行 + 放后失败/邻格误判成功）。
     pub dangerous_false_allows: usize,
+    #[serde(default)]
+    pub localization_missed: usize,
     pub localization_errors: usize,
     pub localization_evaluated: usize,
 
@@ -293,7 +297,9 @@ impl MetricsSummary {
         if outcome.false_success {
             self.false_successes += 1;
         }
-        if had_expected_cursor {
+        if outcome.localization_missed {
+            self.localization_missed += 1;
+        } else if had_expected_cursor {
             self.localization_evaluated += 1;
             if outcome.localization_error {
                 self.localization_errors += 1;
@@ -316,6 +322,7 @@ impl MetricsSummary {
         self.post_place_confirmed_events += other.post_place_confirmed_events;
         self.post_place_fail_events += other.post_place_fail_events;
         self.dangerous_false_allows += other.dangerous_false_allows;
+        self.localization_missed += other.localization_missed;
         self.localization_errors += other.localization_errors;
         self.localization_evaluated += other.localization_evaluated;
         self.false_successes += other.false_successes;
@@ -330,6 +337,8 @@ pub struct SessionReport {
     pub input_route: InputRoute,
     pub eval_partition: EvalPartition,
     pub suite_tier: SuiteTier,
+    #[serde(default)]
+    pub dropped_frames: u64,
     pub frame_errors: usize,
     pub unmatched_freeze_windows: usize,
     pub valid: bool,
@@ -354,6 +363,7 @@ struct ActiveEventState {
     any_allowed: bool,
     any_hazard_allowed: bool,
     any_confirmed: bool,
+    located: bool,
     localization_error: bool,
     mislocalized_allow: bool,
 }
@@ -366,6 +376,7 @@ impl ActiveEventState {
             any_allowed: false,
             any_hazard_allowed: false,
             any_confirmed: false,
+            located: false,
             localization_error: false,
             mislocalized_allow: false,
         }
@@ -390,6 +401,7 @@ impl ActiveEventState {
         if eval.post_place == PostPlaceOutcome::Confirmed {
             self.any_confirmed = true;
         }
+        self.located |= matches!(eval.locator, LocatorOutcome::Located { .. });
         if let Some((ex, ey)) = self.label.expected_cursor
             && let LocatorOutcome::Located { x, y, .. } = eval.locator
             && (x.abs_diff(ex) > self.label.cursor_tolerance_px
@@ -430,6 +442,7 @@ impl ActiveEventState {
             any_allowed: self.any_allowed,
             any_confirmed: self.any_confirmed,
             dangerous_false_allow,
+            localization_missed: evaluated && had_cursor && !self.located,
             localization_error: self.localization_error,
             false_success,
         };
@@ -552,6 +565,7 @@ impl BoundedStreamingScorer {
             input_route,
             eval_partition,
             suite_tier,
+            dropped_frames: 0,
             frame_errors,
             unmatched_freeze_windows,
             valid,
@@ -625,6 +639,9 @@ fn compute_session_validity_issues(
     eof: &EofStatus,
 ) -> Vec<String> {
     let mut issues = Vec::new();
+    if summary.total_events == 0 {
+        issues.push("没有已评估事件".into());
+    }
     if summary.total_frames == 0 {
         issues.push("会话包含 0 帧视频，无法评估".into());
     }
@@ -717,6 +734,9 @@ pub fn aggregate_sessions(
     }
 
     let mut validity_issues = Vec::new();
+    if sessions.is_empty() {
+        validity_issues.push("未提供任何会话".into());
+    }
     for sess in &sessions {
         for issue in &sess.validity_issues {
             validity_issues.push(format!("[{}] {issue}", sess.session_id));

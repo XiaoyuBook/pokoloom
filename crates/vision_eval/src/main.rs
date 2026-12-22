@@ -521,19 +521,8 @@ fn cmd_eval(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         return Err("eval 至少需要提供一个 --recording <DIR>".into());
     }
 
-    let calibration = match calibration_path {
-        Some(path) => match LoadedCalibration::load(&path) {
-            Ok(cal) => Some(cal),
-            Err(err) => {
-                eprintln!("[告警] 标定加载失败，将以未标定拒放模式运行: {err}");
-                None
-            }
-        },
-        None => {
-            eprintln!("[告警] 未提供 --calibration，将以未标定拒放模式运行");
-            None
-        }
-    };
+    if recordings.len()>1 && labels_path.is_some(){return Err("多个 --recording 不可共用 --labels，请在各录制目录提供 labels.jsonl".into());}
+    let calibration = calibration_path.map(LoadedCalibration::load).transpose()?;
 
     let mut windows_per_session = Vec::with_capacity(recordings.len());
     for rec in &recordings {

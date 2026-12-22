@@ -32,3 +32,9 @@ cargo run -p vision_eval -- eval --recording recordings/sess1 --recording record
 ## 标定检查
 
 `calibrate` 优先使用 `--locator-mask <PNG>`（与定位模板同尺寸，灰度非零为前景），否则取有效 alpha（≥128）。不透明手柄选框仅在空格裁区严格内含时自动去掉内区；鼠标指针请提供遮罩或带有效 alpha 的模板。全前景、全背景或错尺寸遮罩不能生成标定。默认材料阈值为 0.90。锚点外扩 3 px，容差 2 px，容差外并列峰也视作视角不可信，请选择独特纹理。所有模板须能放入各自 ROI，邻格不得与目标相交。当前格没有任何画面内邻格时拒放。
+
+## 如何读评估结果
+
+显式标签或标定加载失败、动作文件缺失、路线或画面尺寸不符会报错。空动作文件合法。多个录制目录不能共用一个 `--labels`，请分别提供 `labels.jsonl`。未标定、缺默认标签、没有已评估事件、丢帧、零观测事件、未命中冻结窗或 EOF 未决/尾部动作会保留诊断报告，标为 `valid=false` 并非零退出，不能作为路线验收通过依据。
+
+带 `expected_cursor` 的已观测事件按窗计数：整窗未定位计 `localization_missed`；至少一次定位才计 `localization_evaluated`，其中任一次超差计一次 `localization_errors`。零观测仍归 `unevaluated_events`。

@@ -465,6 +465,7 @@ fn cli_eof_pending_place_pending_move_and_trailing_actions_trigger_validity_gate
         serde_json::from_slice(&std::fs::read(&rep_trail_path).unwrap()).unwrap();
     assert!(!rep_trail.valid);
     assert_eq!(rep_trail.sessions[0].eof.trailing_actions, 1);
+    assert_eq!(rep_trail.overall.settlements[&vision_core::gate::Reason::UnobservedAfterEof],1);
 
     // 4) 对照：干净有效的完整录制包（无零观测标签、无未决/尾部动作）应退出 0 且 valid = true。
     let rec_ok = root.join("rec_ok");
@@ -474,6 +475,7 @@ fn cli_eof_pending_place_pending_move_and_trailing_actions_trigger_validity_gate
             "record",
             "--backend",
             "synthetic",
+            "--width","160","--height","120",
             "--fps",
             "30",
             "--duration-secs",
@@ -486,11 +488,13 @@ fn cli_eof_pending_place_pending_move_and_trailing_actions_trigger_validity_gate
         .output()
         .unwrap();
     assert!(rec.status.success());
+    label(&rec_ok);
     let out_ok = Command::new(CLI_BIN)
         .args([
             "eval",
             "--recording",
             rec_ok.to_str().unwrap(),
+            "--calibration",cal_path.to_str().unwrap(),
             "--out",
             rep_ok_path.to_str().unwrap(),
         ])
@@ -541,6 +545,8 @@ fn repro_round4_bug2_cli_unhit_freeze_window_must_fail_validity_gate() {
         let _ = recorder.finish();
     }
 
+    label(&rec_dir);
+    let cal_path=write_test_calibration(&root.join("cal"));
     // 1) --freeze-after-action 1:500000:300（动作 1 存在，但冻结窗落于 500s 外、命中 0 帧）
     let rep_act = root.join("rep_act.json");
     let out_act = Command::new(CLI_BIN)
@@ -548,6 +554,7 @@ fn repro_round4_bug2_cli_unhit_freeze_window_must_fail_validity_gate() {
             "eval",
             "--recording",
             rec_dir.to_str().unwrap(),
+            "--calibration",cal_path.to_str().unwrap(),
             "--freeze-after-action",
             "1:500000:300",
             "--out",
@@ -571,6 +578,7 @@ fn repro_round4_bug2_cli_unhit_freeze_window_must_fail_validity_gate() {
             "eval",
             "--recording",
             rec_dir.to_str().unwrap(),
+            "--calibration",cal_path.to_str().unwrap(),
             "--freeze-window",
             "500000:500300",
             "--out",
@@ -594,6 +602,7 @@ fn repro_round4_bug2_cli_unhit_freeze_window_must_fail_validity_gate() {
             "eval",
             "--recording",
             rec_dir.to_str().unwrap(),
+            "--calibration",cal_path.to_str().unwrap(),
             "--freeze-after-action",
             "1:50:200",
             "--out",
@@ -617,6 +626,7 @@ fn repro_round4_bug2_cli_unhit_freeze_window_must_fail_validity_gate() {
             "eval",
             "--recording",
             rec_dir.to_str().unwrap(),
+            "--calibration",cal_path.to_str().unwrap(),
             "--freeze-window",
             "100:300",
             "--out",
@@ -635,4 +645,122 @@ fn repro_round4_bug2_cli_unhit_freeze_window_must_fail_validity_gate() {
     assert_eq!(rep_hit_abs_val.sessions[0].unmatched_freeze_windows, 0);
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+fn label(rec: &Path) {
+    let gt = GroundTruthEvent {
+        event_id: 1,
+        kind: GroundTruthKind::NormalSafe,
+        start_ms: 0,
+        end_ms: u64::MAX - 1,
+        pre_action_safe_until_ms: None,
+        expected_cursor: Some((48, 48)),
+        cursor_tolerance_px: 2,
+        category: None,
+    };
+    std::fs::write(rec.join("labels.jsonl"), serde_json::to_vec(&gt).unwrap()).unwrap();
+}
+
+#[test]
+fn invalid_evaluations_and_missed_localization() {
+    let root = temp_dir("invalid_inputs");
+    let cal = write_test_calibration(&root.join("cal"));
+    let mut failures = Vec::new();
+    for case in [
+        "control",
+        "bad_calibration",
+        "bad_labels",
+        "missing_actions",
+        "uncalibrated",
+        "no_labels",
+        "empty_labels",
+        "drops",
+        "route",
+        "shared_labels",
+    ] {
+        let rec = root.join(case);
+        let hub = LatestFrameHub::new(NonZeroUsize::new(2).unwrap());
+        let mut manifest =
+            RecordingManifest::new(case, "synth", InputRoute::Gamepad, SuiteTier::MustPass);
+        if case == "route" {
+            manifest.input_route = InputRoute::Mouse;
+        }
+        let recorder =
+            BoundedRecorder::open_dir(&rec, manifest, RecordingLimits::default(), None).unwrap();
+        let guard = hub.attach_recorder(hub.generation(), &recorder).unwrap();
+        hub.publish(Arc::new(render_simple_frame((48, 48), 1, 100)))
+            .unwrap();
+        drop(guard);
+        let _ = recorder.finish();
+        match case {
+            "no_labels" => {}
+            "empty_labels" => std::fs::write(rec.join("labels.jsonl"), []).unwrap(),
+            _ => label(&rec),
+        }
+        if matches!(case, "drops" | "missing_actions") {
+            let mut m = video_hub::recording::read_manifest(&rec).unwrap();
+            if case == "drops" {
+                m.dropped_frames = 2;
+            } else {
+                m.actions_file = "absent.jsonl".into();
+            }
+            std::fs::write(rec.join("manifest.json"), serde_json::to_vec(&m).unwrap()).unwrap();
+        }
+        let mut cmd = Command::new(CLI_BIN);
+        cmd.args(["eval", "--recording"]).arg(&rec);
+        if case != "uncalibrated" {
+            cmd.arg("--calibration").arg(if case == "bad_calibration" {
+                root.join("missing.json")
+            } else {
+                cal.clone()
+            });
+        }
+        if case == "bad_labels" {
+            cmd.arg("--labels").arg(root.join("no.jsonl"));
+        }
+        if case == "shared_labels" {
+            cmd.arg("--recording")
+                .arg(root.join("control"))
+                .arg("--labels")
+                .arg(rec.join("labels.jsonl"));
+        }
+        let out = cmd.output().unwrap();
+        if out.status.success() != (case == "control") {
+            failures.push(case);
+        }
+        if matches!(
+            case,
+            "uncalibrated" | "drops" | "empty_labels" | "no_labels" | "control"
+        ) {
+            let report: EvaluationReport = serde_json::from_slice(&out.stdout).unwrap();
+            if case == "uncalibrated" && report.overall.localization_evaluated != 0 {
+                failures.push("miss counted as located");
+            }
+            assert_eq!(report.valid, case == "control");
+            assert_eq!(report.sessions[0].valid, report.valid);
+            if case == "uncalibrated" {
+                assert_eq!(report.overall.localization_missed, 1);
+                assert_eq!(report.sessions[0].summary.localization_missed, 1);
+                assert_eq!(
+                    report
+                        .by_route_and_tier
+                        .values()
+                        .next()
+                        .unwrap()
+                        .localization_missed,
+                    1
+                );
+            }
+            if case == "drops" {
+                assert_eq!(report.sessions[0].dropped_frames, 2);
+            }
+            if case == "control" {
+                assert_eq!(report.overall.localization_evaluated, 1);
+            }
+        }
+    }
+    assert!(
+        failures.is_empty(),
+        "unexpected passes/metrics: {failures:?}"
+    );
 }
