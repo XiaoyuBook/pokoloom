@@ -11,36 +11,15 @@ use std::{
 use serde::{Deserialize, Serialize};
 use video_hub::InputRoute;
 use vision_ops::{
-    pixel::{GrayImage, ImageView, PixelFormat, Plane, Rect, RgbaImage, decode_image, encode_png},
-    template::{
-        ColorMaskedTemplate, EdgeTemplate, MaskedTemplate, NccTemplate, ScoreMap, TemplateError,
-    },
+    pixel::{GrayImage, ImageView, PixelFormat, Plane, RgbaImage, decode_image, encode_png},
+    template::{ColorMaskedTemplate, EdgeTemplate, MaskedTemplate, NccTemplate, TemplateError},
 };
 
-/// 可序列化的像素矩形。
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
-pub struct RectCfg {
-    pub x: u32,
-    pub y: u32,
-    pub width: u32,
-    pub height: u32,
-}
-
-impl RectCfg {
-    pub const fn to_rect(self) -> Rect {
-        Rect {
-            x: self.x,
-            y: self.y,
-            width: self.width,
-            height: self.height,
-        }
-    }
-
-    pub fn fits(self, width: u32, height: u32) -> bool {
-        self.to_rect().fits(width, height)
-    }
-}
-
+pub use vision_core::observer::{LocatorMatcher, RectCfg};
+use vision_core::{
+    gate::Policy,
+    observer::{Calibration, Parameters, mean_rgb},
+};
 /// 高亮选框/鼠标指针定位采用的匹配器类型。
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -209,7 +188,9 @@ impl CalibrationConfig {
             return Err(invalid("target_cell 宽高必须 > 0"));
         }
         if self.neighbor_cell_offsets.is_empty() {
-            return Err(invalid("neighbor_cell_offsets 不能为空，至少配置一个邻格对照"));
+            return Err(invalid(
+                "neighbor_cell_offsets 不能为空，至少配置一个邻格对照",
+            ));
         }
         if !self.locator_min_score.is_finite()
             || self.locator_min_score <= 0.0
@@ -221,7 +202,9 @@ impl CalibrationConfig {
             || self.locator_min_uniqueness_margin <= 0.0
             || self.locator_min_uniqueness_margin > 2.0
         {
-            return Err(invalid("locator_min_uniqueness_margin 必须为有限正值且 <= 2.0"));
+            return Err(invalid(
+                "locator_min_uniqueness_margin 必须为有限正值且 <= 2.0",
+            ));
         }
         if !self.build_mode_min_score.is_finite()
             || self.build_mode_min_score <= 0.0
@@ -302,7 +285,9 @@ impl CalibrationConfig {
             || !(0.0..=1.0).contains(&self.post_place_min_target_changed_ratio)
             || self.post_place_min_target_changed_ratio <= 0.0
         {
-            return Err(invalid("post_place_min_target_changed_ratio 必须在 (0.0, 1.0]"));
+            return Err(invalid(
+                "post_place_min_target_changed_ratio 必须在 (0.0, 1.0]",
+            ));
         }
         if !self.post_place_max_neighbor_mad.is_finite()
             || self.post_place_max_neighbor_mad <= 0.0
@@ -313,7 +298,9 @@ impl CalibrationConfig {
         if !self.post_place_max_neighbor_to_target_ratio.is_finite()
             || self.post_place_max_neighbor_to_target_ratio <= 0.0
         {
-            return Err(invalid("post_place_max_neighbor_to_target_ratio 必须为有限正值"));
+            return Err(invalid(
+                "post_place_max_neighbor_to_target_ratio 必须为有限正值",
+            ));
         }
         if self.latency_upper_bound_ms == 0 {
             return Err(invalid("latency_upper_bound_ms 必须 > 0"));
@@ -346,30 +333,6 @@ impl CalibrationConfig {
     }
 }
 
-/// 已编译好的选框/指针匹配算子。
-#[derive(Clone, Debug)]
-pub enum LocatorMatcher {
-    ColorMasked(ColorMaskedTemplate),
-    GrayMasked(MaskedTemplate),
-    Edge(EdgeTemplate),
-    Ncc(NccTemplate),
-}
-
-impl LocatorMatcher {
-    pub fn score_map(
-        &self,
-        search_rgba: &RgbaImage,
-        search_gray: &GrayImage,
-    ) -> Result<ScoreMap, TemplateError> {
-        match self {
-            Self::ColorMasked(m) => m.score_map(search_rgba),
-            Self::GrayMasked(m) => m.score_map(search_gray),
-            Self::Edge(m) => m.score_map(search_gray),
-            Self::Ncc(m) => m.score_map(search_gray),
-        }
-    }
-}
-
 /// 已完成参数校验与全部模板加载的可运行标定集。
 #[derive(Clone, Debug)]
 pub struct LoadedCalibration {
@@ -382,6 +345,76 @@ pub struct LoadedCalibration {
 }
 
 impl LoadedCalibration {
+    pub fn into_core(self) -> (Calibration, Policy) {
+        let Self {
+            config,
+            locator,
+            build_mode,
+            material,
+            anchor,
+            dialog_template,
+        } = self;
+        let policy = Policy {
+            frame_width: config.frame_width,
+            frame_height: config.frame_height,
+            post_place_min_target_mad: config.post_place_min_target_mad,
+            post_place_min_target_changed_ratio: config.post_place_min_target_changed_ratio,
+            post_place_max_neighbor_mad: config.post_place_max_neighbor_mad,
+            post_place_max_neighbor_to_target_ratio: config.post_place_max_neighbor_to_target_ratio,
+            max_frame_age_ms: config.max_frame_age_ms,
+            max_baseline_age_ms: config.max_baseline_age_ms,
+            latency_upper_bound_ms: config.latency_upper_bound_ms,
+            liveness_ttl_ms: config.liveness_ttl_ms,
+            min_move_displacement_px: config.min_move_displacement_px,
+            settle_jitter_px: config.settle_jitter_px,
+            stable_frames: config.stable_frames,
+        };
+        (
+            Calibration {
+                config: Parameters {
+                    frame_width: config.frame_width,
+                    frame_height: config.frame_height,
+                    search_roi: config.search_roi,
+                    locator_min_score: config.locator_min_score,
+                    locator_min_uniqueness_margin: config.locator_min_uniqueness_margin,
+                    locator_min_peak_separation_px: config.locator_min_peak_separation_px,
+                    target_cell_offset_x: config.target_cell_offset_x,
+                    target_cell_offset_y: config.target_cell_offset_y,
+                    target_cell_width: config.target_cell_width,
+                    target_cell_height: config.target_cell_height,
+                    neighbor_cell_offsets: config.neighbor_cell_offsets,
+                    empty_ref_rgb: config.empty_ref_rgb,
+                    empty_max_color_diff: config.empty_max_color_diff,
+                    occupied_min_color_diff: config.occupied_min_color_diff,
+                    empty_max_edge_density: config.empty_max_edge_density,
+                    occupied_min_edge_density: config.occupied_min_edge_density,
+                    edge_pixel_threshold: config.edge_pixel_threshold,
+                    build_mode_roi: config.build_mode_roi,
+                    build_mode_min_score: config.build_mode_min_score,
+                    material_slot_roi: config.material_slot_roi,
+                    material_min_score: config.material_min_score,
+                    dialog_roi: config.dialog_roi,
+                    dialog_max_uniform_bright_ratio: config.dialog_max_uniform_bright_ratio,
+                    dialog_bright_luma_min: config.dialog_bright_luma_min,
+                    dialog_max_template_score: config.dialog_max_template_score,
+                    post_place_pixel_diff_threshold: config.post_place_pixel_diff_threshold,
+                    anchor_roi: config.anchor_roi,
+                    anchor_expected_x: config.anchor_expected_x,
+                    anchor_expected_y: config.anchor_expected_y,
+                    anchor_min_score: config.anchor_min_score,
+                    max_view_shift_px: config.max_view_shift_px,
+                    occlusion_watch_roi: config.occlusion_watch_roi,
+                    occlusion_max_frame_diff_mad: config.occlusion_max_frame_diff_mad,
+                },
+                locator,
+                build_mode,
+                material,
+                anchor,
+                dialog_template,
+            },
+            policy,
+        )
+    }
     /// 从本地 `calibration.json` 路径加载并校验全部模板。任何缺失或非法立即返回 `Err`。
     pub fn load(config_path: impl AsRef<Path>) -> Result<Self, CalibrationError> {
         let config_path = config_path.as_ref();
@@ -405,8 +438,12 @@ impl LoadedCalibration {
         };
         let locator = match config.locator_matcher {
             LocatorMatcherKind::ColorMasked => match locator_mask {
-                Some(mask) => LocatorMatcher::ColorMasked(ColorMaskedTemplate::new(locator_rgba, mask)?),
-                None => LocatorMatcher::ColorMasked(ColorMaskedTemplate::from_alpha(locator_rgba, 128)?),
+                Some(mask) => {
+                    LocatorMatcher::ColorMasked(ColorMaskedTemplate::new(locator_rgba, mask)?)
+                }
+                None => {
+                    LocatorMatcher::ColorMasked(ColorMaskedTemplate::from_alpha(locator_rgba, 128)?)
+                }
             },
             LocatorMatcherKind::GrayMaskedSimilarity => {
                 let mask = locator_mask.ok_or_else(|| {
@@ -427,10 +464,13 @@ impl LoadedCalibration {
                 })?;
                 LocatorMatcher::GrayMasked(MaskedTemplate::new_zncc(locator_rgba.to_gray(), mask)?)
             }
-            LocatorMatcherKind::Edge => {
-                LocatorMatcher::Edge(EdgeTemplate::new(&locator_rgba.to_gray(), locator_mask.as_ref())?)
+            LocatorMatcherKind::Edge => LocatorMatcher::Edge(EdgeTemplate::new(
+                &locator_rgba.to_gray(),
+                locator_mask.as_ref(),
+            )?),
+            LocatorMatcherKind::Ncc => {
+                LocatorMatcher::Ncc(NccTemplate::new(locator_rgba.to_gray())?)
             }
-            LocatorMatcherKind::Ncc => LocatorMatcher::Ncc(NccTemplate::new(locator_rgba.to_gray())?),
         };
 
         let build_mode_img = load_rgba(&base.join(&config.build_mode_template_path))?;
@@ -469,7 +509,8 @@ fn load_rgba(path: &Path) -> Result<RgbaImage, CalibrationError> {
         return Err(CalibrationError::MissingTemplate(path.to_path_buf()));
     }
     let bytes = fs::read(path)?;
-    decode_image(&bytes).map_err(|e| CalibrationError::InvalidImage(format!("{}: {e}", path.display())))
+    decode_image(&bytes)
+        .map_err(|e| CalibrationError::InvalidImage(format!("{}: {e}", path.display())))
 }
 
 /// 本地模板裁取参数：从本机单帧画面裁取局部标定模板并写入本地忽略目录。
@@ -540,7 +581,11 @@ pub fn extract_local_calibration(
         locator_mask_path: None,
         locator_min_score: 0.85,
         locator_min_uniqueness_margin: 0.08,
-        locator_min_peak_separation_px: spec.locator_crop.width.min(spec.locator_crop.height).max(4),
+        locator_min_peak_separation_px: spec
+            .locator_crop
+            .width
+            .min(spec.locator_crop.height)
+            .max(4),
         target_cell_offset_x: spec.empty_cell_crop.x as i32 - spec.locator_crop.x as i32,
         target_cell_offset_y: spec.empty_cell_crop.y as i32 - spec.locator_crop.y as i32,
         target_cell_width: spec.empty_cell_crop.width,
@@ -588,21 +633,4 @@ pub fn extract_local_calibration(
     let cfg_path = out_dir.join("calibration.json");
     fs::write(&cfg_path, serde_json::to_vec_pretty(&config)?)?;
     Ok(cfg_path)
-}
-
-pub(crate) fn mean_rgb(img: &RgbaImage) -> [f32; 3] {
-    let mut r = 0u64;
-    let mut g = 0u64;
-    let mut b = 0u64;
-    let count = (img.width() as u64 * img.height() as u64).max(1);
-    for px in img.bytes().chunks_exact(4) {
-        r += u64::from(px[0]);
-        g += u64::from(px[1]);
-        b += u64::from(px[2]);
-    }
-    [
-        (r as f64 / count as f64) as f32,
-        (g as f64 / count as f64) as f32,
-        (b as f64 / count as f64) as f32,
-    ]
 }

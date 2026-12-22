@@ -425,12 +425,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "vision_core"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "vision_ops",
+]
+
+[[package]]
 name = "vision_eval"
 version = "0.1.0"
 dependencies = [
  "serde",
  "serde_json",
  "video_hub",
+ "vision_core",
  "vision_ops",
 ]
 
