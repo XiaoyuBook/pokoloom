@@ -178,11 +178,11 @@ def _parse_strict_tsv(
     text: str,
     filename: str,
     expected_columns: frozenset[str],
-) -> tuple[list[str], list[dict[str, str]]]:
-    lines = [line for line in text.split("\n") if line.strip() != ""]
+) -> list[tuple[int, dict[str, str]]]:
+    lines = [(n, line) for n, line in enumerate(text.split("\n"), 1) if line != ""]
     if not lines:
         raise CatalogFormatError(f"Empty TSV file: {filename}")
-    header = lines[0].split("\t")
+    header = lines[0][1].split("\t")
     if len(header) != len(set(header)):
         raise CatalogFormatError(f"Duplicate header columns in {filename}: {header!r}")
     header_set = set(header)
@@ -193,17 +193,17 @@ def _parse_strict_tsv(
     if unexpected:
         raise CatalogFormatError(f"Unexpected columns in {filename}: {unexpected}")
 
-    rows: list[dict[str, str]] = []
+    rows: list[tuple[int, dict[str, str]]] = []
     expected_len = len(header)
-    for line_no, line in enumerate(lines[1:], start=2):
+    for line_no, line in lines[1:]:
         cells = line.split("\t")
         if len(cells) != expected_len:
             raise CatalogFormatError(
                 f"Column count mismatch in {filename} line {line_no}: "
                 f"expected {expected_len}, got {len(cells)}"
             )
-        rows.append(dict(zip(header, cells)))
-    return header, rows
+        rows.append((line_no, dict(zip(header, cells))))
+    return rows
 
 
 def _check_csv_balanced_quotes(text: str, filename: str) -> None:
@@ -449,14 +449,14 @@ class XzonnTsvSourceAdapter:
             digests[filename] = sha256
 
         # Parse strictly first or verify pinned SHA-256 + exact record counts
-        _, item_rows = _parse_strict_tsv(texts["item.txt"], "item.txt", XZONN_ITEM_EXPECTED_COLUMNS)
-        _, placement_rows = _parse_strict_tsv(
+        item_rows = _parse_strict_tsv(texts["item.txt"], "item.txt", XZONN_ITEM_EXPECTED_COLUMNS)
+        placement_rows = _parse_strict_tsv(
             texts["item-placement.txt"], "item-placement.txt", XZONN_PLACEMENT_EXPECTED_COLUMNS
         )
-        _, recipe_rows = _parse_strict_tsv(
+        recipe_rows = _parse_strict_tsv(
             texts["item-recipe.txt"], "item-recipe.txt", XZONN_RECIPE_EXPECTED_COLUMNS
         )
-        _, search_rows = _parse_strict_tsv(
+        search_rows = _parse_strict_tsv(
             texts["item-search.txt"], "item-search.txt", XZONN_SEARCH_EXPECTED_COLUMNS
         )
 
@@ -465,14 +465,12 @@ class XzonnTsvSourceAdapter:
                 f"item-search.txt expected at most 1 data row, got {len(search_rows)}"
             )
         unsearchable_ids: set[str] = set()
-        if search_rows:
-            raw_ids = search_rows[0]["不可搜索的方块"].strip()
-            if raw_ids:
-                for token in raw_ids.split("|"):
-                    token = token.strip()
-                    if not token:
-                        raise CatalogFormatError("Empty ID token in item-search.txt")
-                    unsearchable_ids.add(token)
+        for row_idx, row in search_rows:
+            for token in row["不可搜索的方块"].split("|"):
+                token = token.strip()
+                if not token:
+                    raise CatalogFormatError(f"Empty ID token in item-search.txt line {row_idx}")
+                unsearchable_ids.add(token)
 
         if self.mode == "pinned":
             actual_counts = {
@@ -534,7 +532,7 @@ class XzonnTsvSourceAdapter:
 
         # Parse item.txt using 6-column allowlist only
         items_meta: dict[str, dict[str, Any]] = {}
-        for row_idx, row in enumerate(item_rows, start=2):
+        for row_idx, row in item_rows:
             for col in XZONN_ITEM_EXCLUDED_COLUMNS:
                 if row[col].strip() != "":
                     excluded_column_counts[col] += 1
@@ -573,7 +571,7 @@ class XzonnTsvSourceAdapter:
 
         # Parse item-placement.txt
         placement_by_id: dict[str, dict[str, Any]] = {}
-        for row_idx, row in enumerate(placement_rows, start=2):
+        for row_idx, row in placement_rows:
             pid = row["道具"].strip()
             if not pid:
                 raise CatalogFormatError(f"Empty 道具 ID at item-placement.txt line {row_idx}")
@@ -630,7 +628,8 @@ class XzonnTsvSourceAdapter:
 
         # Parse item-recipe.txt
         raw_recipes: list[dict[str, Any]] = []
-        for row_idx, row in enumerate(recipe_rows, start=2):
+        # Keep provenance based on logical records; diagnostics use physical lines.
+        for record_idx, (row_idx, row) in enumerate(recipe_rows, start=2):
             out_id = row["道具编号"].strip()
             method_code = row["方式"].strip()
             recipe_no_raw = row["配方编号"].strip()
@@ -656,7 +655,7 @@ class XzonnTsvSourceAdapter:
                     "ingredients": ingredients,
                     "provenance": {
                         "source_id": source_id,
-                        "source_record_id": f"recipe:{method}:{out_id}:{source_recipe_no or f'row_{row_idx}'}",
+                        "source_record_id": f"recipe:{method}:{out_id}:{source_recipe_no or f'row_{record_idx}'}",
                         "license": source_license,
                     },
                     "unknown_fields": {},

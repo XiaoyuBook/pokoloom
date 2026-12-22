@@ -40,6 +40,35 @@ def _sha256_lf(path: Path) -> str:
 
 
 class TestXzonnAdapter(unittest.TestCase):
+    def test_only_empty_tsv_lines_are_skipped(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "src"
+            shutil.copytree(XZONN_FIXTURE_DIR, src)
+            out, report = Path(tmp) / "catalog.json", Path(tmp) / "report.json"
+            args = ["build", "--adapter", "xzonn_tsv", "--xzonn-mode", "fixture",
+                    "--input", str(src), "--output", str(out), "--report", str(report)]
+            self.assertEqual(cli.main(args), 0)
+            original = out.read_bytes(), report.read_bytes()
+            for name, idx in (("item-recipe.txt", 2), ("item.txt", 1),
+                              ("item-placement.txt", 1), ("item-search.txt", 1)):
+                path = src / name
+                lines = path.read_text("utf-8").splitlines()
+                tabs = lines[0].count("\t")
+                # In particular, replace recipe line 3 with exactly four tabs.
+                for gap in (0, 2):
+                    for row in ("\t" * tabs if tabs else " ", "\t" * (tabs + 1), "  "):
+                        with self.subTest(name=name, gap=gap, row=row):
+                            changed = lines[:idx] + [""] * gap + [row] + lines[idx + 1:]
+                            path.write_text("\n".join(changed), "utf-8")
+                            err = io.StringIO()
+                            with contextlib.redirect_stderr(err):
+                                self.assertEqual(cli.main(args), 2)
+                            self.assertIn(f"{name} line {idx + gap + 1}", err.getvalue())
+                            self.assertEqual((out.read_bytes(), report.read_bytes()), original)
+                path.write_text("\n\n" + "\n\n".join(lines) + "\n", "utf-8")
+                self.assertEqual(cli.main(args), 0)
+                self.assertEqual((out.read_bytes(), report.read_bytes()), original)
+
     def test_fixture_excluded_columns_zero_leak_and_conservative_mapping(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
