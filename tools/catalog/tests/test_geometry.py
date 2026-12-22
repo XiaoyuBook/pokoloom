@@ -114,6 +114,89 @@ class TestGeometryAndPermissions(unittest.TestCase):
             validate_catalog(bad_wall)
         self.assertEqual(ctx3.exception.exit_code, 2)
 
+        # Negative case 4: bool True in bounds_by_deg must NOT pass as int 1
+        bad_bool = copy.deepcopy(catalog)
+        b4 = next(p for p in bad_bool["placeables"] if p["id"] == "furn_bench_2x1x1")
+        b4["rotation"]["bounds_by_deg"]["90"]["width"] = True
+        with self.assertRaises(CatalogFormatError) as ctx4:
+            validate_catalog(bad_bool)
+        self.assertEqual(ctx4.exception.exit_code, 2)
+
+    def test_source_and_verification_permission_cross_matrix(self) -> None:
+        """Enum-only ground_standard + 4_way cannot bypass source/verification permission evidence."""
+        catalog = json.loads(SAMPLE_CATALOG_PATH.read_text(encoding="utf-8"))
+
+        # Original sample must not claim hardware_l4
+        bad_sample_l4 = copy.deepcopy(catalog)
+        bad_sample_l4["placeables"][0]["verification"]["level"] = "hardware_l4"
+        with self.assertRaises(CatalogFormatError) as ctx_l4:
+            validate_catalog(bad_sample_l4)
+        self.assertEqual(ctx_l4.exception.exit_code, 2)
+
+        # Original sample with unverified cannot enable auto_build
+        bad_sample_unv = copy.deepcopy(catalog)
+        bad_sample_unv["placeables"][0]["verification"]["level"] = "unverified"
+        with self.assertRaises(CatalogFormatError) as ctx_unv:
+            validate_catalog(bad_sample_unv)
+        self.assertEqual(ctx_unv.exception.exit_code, 2)
+
+        # Synthetic fixture can NEVER enable auto_build regardless of verification level
+        for ver_level in ("upstream_static", "unverified", "sample_declared", "hardware_l4"):
+            with self.subTest(kind="synthetic_fixture", ver_level=ver_level):
+                syn = copy.deepcopy(catalog)
+                syn["sources"][0]["kind"] = "synthetic_fixture"
+                for p in syn["placeables"]:
+                    p["verification"]["level"] = "upstream_static"
+                    p["placement_support"] = {
+                        "auto_build_supported": False,
+                        "install_type": "unknown",
+                        "unsupported_reason": "unverified",
+                    }
+                target = syn["placeables"][0]
+                target["rotation"] = compute_rotation(target["dimensions"], "4_way")
+                target["verification"]["level"] = ver_level
+                target["placement_support"] = {
+                    "auto_build_supported": True,
+                    "install_type": "ground_standard",
+                    "unsupported_reason": None,
+                }
+                with self.assertRaises(CatalogFormatError) as ctx_syn:
+                    validate_catalog(syn)
+                self.assertEqual(ctx_syn.exception.exit_code, 2)
+
+        # upstream_pinned rejects upstream_static/unverified/sample_declared, accepts hardware_l4
+        for ver_level, should_pass in (
+            ("upstream_static", False),
+            ("unverified", False),
+            ("sample_declared", False),
+            ("hardware_l4", True),
+        ):
+            with self.subTest(kind="upstream_pinned", ver_level=ver_level):
+                up = copy.deepcopy(catalog)
+                up["sources"][0]["kind"] = "upstream_pinned"
+                for p in up["placeables"]:
+                    p["verification"]["level"] = "upstream_static"
+                    p["placement_support"] = {
+                        "auto_build_supported": False,
+                        "install_type": "unknown",
+                        "unsupported_reason": "unverified",
+                    }
+                target = up["placeables"][0]
+                target["rotation"] = compute_rotation(target["dimensions"], "4_way")
+                target["verification"]["level"] = ver_level
+                target["placement_support"] = {
+                    "auto_build_supported": True,
+                    "install_type": "ground_standard",
+                    "unsupported_reason": None,
+                }
+                if should_pass:
+                    rep = validate_catalog(up)
+                    self.assertEqual(rep.summary["auto_build_supported_placeables"], 1)
+                else:
+                    with self.assertRaises(CatalogFormatError) as ctx_up:
+                        validate_catalog(up)
+                    self.assertEqual(ctx_up.exception.exit_code, 2)
+
 
 if __name__ == "__main__":
     unittest.main()

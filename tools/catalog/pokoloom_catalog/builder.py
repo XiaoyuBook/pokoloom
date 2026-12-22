@@ -8,7 +8,7 @@ from pathlib import Path
 import tempfile
 from typing import Any, Mapping, Sequence
 
-from .models import CatalogIOError
+from .models import CatalogFormatError, CatalogIOError
 from .sources import SourceAdapter
 from .validator import ValidationReport, validate_catalog
 
@@ -24,8 +24,11 @@ def canonicalize_catalog(catalog: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def serialize_deterministic_json(payload: Mapping[str, Any]) -> str:
-    """Serialize payload with sort_keys=True, 2-space indent, UTF-8, LF ending."""
-    return json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    """Serialize payload with sort_keys=True, 2-space indent, UTF-8, LF ending, allow_nan=False."""
+    try:
+        return json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True, allow_nan=False) + "\n"
+    except ValueError as exc:
+        raise CatalogFormatError(f"Non-standard JSON value cannot be serialized: {exc}") from exc
 
 
 def check_path_conflicts(
@@ -34,15 +37,19 @@ def check_path_conflicts(
     output_path: Path,
     report_path: Path | None = None,
 ) -> None:
-    """Reject any overlap between output/report paths and input directory/files."""
+    """Reject directory targets and any overlap between output/report paths and input directory/files."""
     resolved_input_dir = input_dir.resolve()
     resolved_inputs = {p.resolve() for p in input_files}
     resolved_output = output_path.resolve()
 
+    if output_path.exists() and output_path.is_dir():
+        raise CatalogIOError(f"Output path is an existing directory: {output_path}")
     if resolved_output == resolved_input_dir or resolved_output in resolved_inputs:
         raise CatalogIOError(f"Output path conflicts with input source: {output_path}")
 
     if report_path is not None:
+        if report_path.exists() and report_path.is_dir():
+            raise CatalogIOError(f"Report path is an existing directory: {report_path}")
         resolved_report = report_path.resolve()
         if resolved_report == resolved_output:
             raise CatalogIOError(
@@ -52,11 +59,12 @@ def check_path_conflicts(
             raise CatalogIOError(f"Report path conflicts with input source: {report_path}")
 
 
-def atomic_write_text(target: Path, content: str) -> None:
-    """Write UTF-8 LF text via same-directory temp file + fsync + os.replace."""
-    target.parent.mkdir(parents=True, exist_ok=True)
-    tmp_path: Path | None = None
+def _stage_temp_file(target: Path, content: str) -> Path:
+    """Stage UTF-8 LF content into a fsync'd temp file in target's parent directory."""
     try:
+        if target.exists() and target.is_dir():
+            raise CatalogIOError(f"Target path is an existing directory: {target}")
+        target.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(
             mode="wb",
             dir=str(target.parent),
@@ -68,14 +76,64 @@ def atomic_write_text(target: Path, content: str) -> None:
             tmp_file.write(content.encode("utf-8"))
             tmp_file.flush()
             os.fsync(tmp_file.fileno())
+        return tmp_path
+    except CatalogIOError:
+        raise
+    except OSError as exc:
+        raise CatalogIOError(f"Failed to stage output file {target}: {exc}") from exc
+
+
+def _cleanup_temp(path: Path | None) -> None:
+    if path is not None and path.exists():
+        try:
+            path.unlink()
+        except OSError:
+            pass
+
+
+def atomic_write_text(target: Path, content: str) -> None:
+    """Write UTF-8 LF text via same-directory temp file + fsync + os.replace."""
+    tmp_path: Path | None = None
+    try:
+        tmp_path = _stage_temp_file(target, content)
         os.replace(tmp_path, target)
         tmp_path = None
+    except CatalogIOError:
+        raise
+    except OSError as exc:
+        raise CatalogIOError(f"Failed to commit output file {target}: {exc}") from exc
     finally:
-        if tmp_path is not None and tmp_path.exists():
-            try:
-                tmp_path.unlink()
-            except OSError:
-                pass
+        _cleanup_temp(tmp_path)
+
+
+def atomic_write_outputs(
+    primary_target: Path,
+    primary_content: str,
+    report_target: Path | None = None,
+    report_content: str | None = None,
+) -> None:
+    """Stage all temp files first, commit secondary report BEFORE main catalog, clean up on failure."""
+    tmp_primary: Path | None = None
+    tmp_report: Path | None = None
+    try:
+        if report_target is not None and report_content is not None:
+            tmp_report = _stage_temp_file(report_target, report_content)
+        tmp_primary = _stage_temp_file(primary_target, primary_content)
+
+        # Commit report FIRST so any report failure leaves existing primary catalog untouched
+        if report_target is not None and tmp_report is not None:
+            os.replace(tmp_report, report_target)
+            tmp_report = None
+
+        os.replace(tmp_primary, primary_target)
+        tmp_primary = None
+    except CatalogIOError:
+        raise
+    except OSError as exc:
+        raise CatalogIOError(f"Failed to commit output files: {exc}") from exc
+    finally:
+        _cleanup_temp(tmp_report)
+        _cleanup_temp(tmp_primary)
 
 
 def build_catalog(
@@ -89,10 +147,10 @@ def build_catalog(
 ) -> tuple[dict[str, Any], ValidationReport, dict[str, Any]]:
     """Four-stage build pipeline with strict no-overwrite guarantee on any failure.
 
-    Stage 1: Path conflict pre-check
+    Stage 1: Path conflict & target-type pre-check
     Stage 2: Source loading, pinned integrity & header/row validation
     Stage 3: Canonicalization & full catalog/compliance validation
-    Stage 4: Atomic fsync + os.replace write
+    Stage 4: Stage both temp files, commit report first, commit main catalog last
     """
     # Stage 1
     check_path_conflicts(input_dir, adapter.input_files(input_dir), output_path, report_path)
@@ -112,8 +170,6 @@ def build_catalog(
     serialized_report = serialize_deterministic_json(full_report) if report_path is not None else None
 
     # Stage 4
-    atomic_write_text(output_path, serialized_catalog)
-    if report_path is not None and serialized_report is not None:
-        atomic_write_text(report_path, serialized_report)
+    atomic_write_outputs(output_path, serialized_catalog, report_path, serialized_report)
 
     return catalog, val_report, full_report

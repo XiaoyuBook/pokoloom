@@ -27,9 +27,15 @@ ALLOWED_INSTALL_TYPES = (
 )
 ALLOWED_RECIPE_METHODS = ("craft", "cook", "print_3d")
 ALLOWED_SOURCE_KINDS = ("original_sample", "upstream_pinned", "synthetic_fixture")
-ALLOWED_VERIFICATION_LEVELS = ("unverified", "upstream_static", "hardware_l4")
+ALLOWED_VERIFICATION_LEVELS = (
+    "unverified",
+    "sample_declared",
+    "upstream_static",
+    "hardware_l4",
+)
 ALLOWED_TERRAIN_CLASSES = ("natural_terrain", "building_block", "liquid")
 
+CATALOG_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 ASSET_KEY_RE = re.compile(r"^[a-z0-9_]+:[a-z0-9_/-]+$")
 _DIMENSIONS_RE = re.compile(r"^\s*([1-9][0-9]*)\s*[×xX]\s*([1-9][0-9]*)\s*[×xX]\s*([1-9][0-9]*)\s*$")
 
@@ -308,6 +314,7 @@ def expand_bom(
             needed[item_id] += qty
 
     base_materials: dict[str, int] = defaultdict(int)
+    external_or_unmapped: dict[str, int] = defaultdict(int)
     wildcard_materials: dict[str, int] = defaultdict(int)
     surplus_map: dict[str, int] = {}
 
@@ -318,7 +325,11 @@ def expand_bom(
         rec = selected_recipes.get(node)
         if rec is None:
             if node not in cyclic_items:
-                base_materials[node] += total_req
+                entry = entries_by_id[node]
+                if entry.get("acquisition_status") == "external_or_unmapped":
+                    external_or_unmapped[node] += total_req
+                else:
+                    base_materials[node] += total_req
             continue
 
         batches, surplus = ceil_div_batches(total_req, rec["output_quantity"])
@@ -334,6 +345,9 @@ def expand_bom(
 
     return {
         "base_materials": {k: base_materials[k] for k in sorted(base_materials)},
+        "external_or_unmapped": {
+            k: external_or_unmapped[k] for k in sorted(external_or_unmapped)
+        },
         "wildcard_materials": {k: wildcard_materials[k] for k in sorted(wildcard_materials)},
         "unresolved_items": sorted(unresolved_items),
         "cyclic_items": sorted(cyclic_items),

@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections import defaultdict
 import csv
 import hashlib
+import io
 import json
 from pathlib import Path
 from typing import Any, Protocol
@@ -30,6 +31,7 @@ from .models import (
 # Trusted tool-side baselines for Xzonn/PokemonPokopiaDatabase@63e362cb
 PINNED_XZONN_REPO = "Xzonn/PokemonPokopiaDatabase"
 PINNED_XZONN_COMMIT = "63e362cb"
+RESERVED_UPSTREAM_SOURCE_IDS = frozenset(("xzonn_pokopia_db",))
 PINNED_XZONN_BASELINES: dict[str, dict[str, Any]] = {
     "item.txt": {
         "sha256": "f3761450a0dae6d5780b390f462685586e89551856925cca4e12c1908eda5fe6",
@@ -116,7 +118,7 @@ LOCAL_RECIPES_COLUMNS = frozenset(
 
 
 def load_json_strict(path: Path) -> Any:
-    """Load JSON while rejecting duplicate object keys."""
+    """Load JSON while rejecting duplicate object keys and non-finite constants (NaN/Infinity)."""
     if not path.is_file():
         raise CatalogIOError(f"Missing required JSON file: {path}")
     try:
@@ -132,8 +134,15 @@ def load_json_strict(path: Path) -> Any:
             result[key] = value
         return result
 
+    def _reject_non_finite(token: str) -> Any:
+        raise CatalogFormatError(f"Non-finite JSON constant {token!r} is forbidden in {path}")
+
     try:
-        return json.loads(raw, object_pairs_hook=_reject_duplicates)
+        return json.loads(
+            raw,
+            object_pairs_hook=_reject_duplicates,
+            parse_constant=_reject_non_finite,
+        )
     except CatalogError:
         raise
     except json.JSONDecodeError as exc:
@@ -187,17 +196,53 @@ def _parse_strict_tsv(
     return header, rows
 
 
+def _check_csv_balanced_quotes(text: str, filename: str) -> None:
+    """Reject unclosed quoted fields that Python's csv.reader tolerates at EOF."""
+    in_quotes = False
+    i = 0
+    n = len(text)
+    at_field_start = True
+    while i < n:
+        ch = text[i]
+        if in_quotes:
+            if ch == '"':
+                if i + 1 < n and text[i + 1] == '"':
+                    i += 2
+                    continue
+                in_quotes = False
+                at_field_start = False
+            i += 1
+        else:
+            if ch == '"' and at_field_start:
+                in_quotes = True
+                at_field_start = False
+            elif ch == '"':
+                raise CatalogFormatError(f"Malformed quote inside unquoted field in {filename}")
+            elif ch in (",", "\n"):
+                at_field_start = True
+            else:
+                at_field_start = False
+            i += 1
+    if in_quotes:
+        raise CatalogFormatError(f"Unclosed quoted field in {filename}")
+
+
 def _parse_strict_csv(
     path: Path,
     expected_columns: frozenset[str],
 ) -> list[dict[str, str]]:
     text, _ = _normalize_utf8_lf(path)
-    reader = csv.reader(text.splitlines())
+    _check_csv_balanced_quotes(text, path.name)
+    reader = csv.reader(io.StringIO(text, newline=""), strict=True)
     try:
         header = next(reader)
     except StopIteration as exc:
         raise CatalogFormatError(f"Empty CSV file: {path.name}") from exc
+    except csv.Error as exc:
+        raise CatalogFormatError(f"Malformed CSV syntax in {path.name}: {exc}") from exc
 
+    if any("\n" in h or "\r" in h for h in header):
+        raise CatalogFormatError(f"Embedded newline in CSV header of {path.name}")
     if len(header) != len(set(header)):
         raise CatalogFormatError(f"Duplicate header columns in {path.name}: {header!r}")
     header_set = set(header)
@@ -210,15 +255,23 @@ def _parse_strict_csv(
 
     rows: list[dict[str, str]] = []
     expected_len = len(header)
-    for line_no, cells in enumerate(reader, start=2):
-        if not cells or all(c.strip() == "" for c in cells):
-            continue
-        if len(cells) != expected_len:
-            raise CatalogFormatError(
-                f"Column count mismatch in {path.name} line {line_no}: "
-                f"expected {expected_len}, got {len(cells)}"
-            )
-        rows.append(dict(zip(header, cells)))
+    try:
+        for row_num, cells in enumerate(reader, start=2):
+            if not cells or all(c.strip() == "" for c in cells):
+                continue
+            if len(cells) != expected_len:
+                raise CatalogFormatError(
+                    f"Column count mismatch in {path.name} row {row_num}: "
+                    f"expected {expected_len}, got {len(cells)}"
+                )
+            for col_name, cell in zip(header, cells):
+                if "\n" in cell or "\r" in cell:
+                    raise CatalogFormatError(
+                        f"Illegal embedded newline in {path.name} row {row_num} column {col_name!r}"
+                    )
+            rows.append(dict(zip(header, cells)))
+    except csv.Error as exc:
+        raise CatalogFormatError(f"Malformed CSV syntax in {path.name}: {exc}") from exc
     return rows
 
 
@@ -691,6 +744,19 @@ class LocalCsvSourceAdapter:
                 raise CatalogFormatError(f"Missing or empty {key!r} in source.json")
         if manifest["kind"] not in ALLOWED_SOURCE_KINDS:
             raise CatalogFormatError(f"Invalid source kind in source.json: {manifest['kind']!r}")
+        if manifest["kind"] != "original_sample":
+            raise CatalogFormatError(
+                f"LocalCsvSourceAdapter only permits kind='original_sample', "
+                f"got {manifest['kind']!r} (upstream_pinned identity requires pinned adapter verification)"
+            )
+        if manifest["source_id"] in RESERVED_UPSTREAM_SOURCE_IDS:
+            raise CatalogFormatError(
+                f"Reserved upstream source_id {manifest['source_id']!r} cannot be declared by local_csv"
+            )
+        if manifest.get("upstream_repo") == PINNED_XZONN_REPO:
+            raise CatalogFormatError(
+                f"Reserved upstream_repo {PINNED_XZONN_REPO!r} cannot be declared by local_csv"
+            )
 
         source_obj: dict[str, Any] = {
             "source_id": manifest["source_id"],

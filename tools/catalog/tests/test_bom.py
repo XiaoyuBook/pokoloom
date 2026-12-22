@@ -170,6 +170,53 @@ class TestBomExpansion(unittest.TestCase):
         self.assertEqual(bom["base_materials"], {"mat_flour": 3})
         self.assertEqual(bom["wildcard_materials"], {"0": 6})
 
+    def test_external_or_unmapped_distinguished_from_base_materials(self) -> None:
+        # Direct demand on external_or_unmapped placeable (wall_lamp_01)
+        bom_direct = expand_bom(self.sample_catalog, {"wall_lamp_01": 2})
+        self.assertEqual(bom_direct["external_or_unmapped"], {"wall_lamp_01": 2})
+        self.assertEqual(bom_direct["base_materials"], {})
+        self.assertEqual(bom_direct["unresolved_items"], [])
+
+        # Intermediate ingredient that is external_or_unmapped (item_unmapped_relic) + base mat_stone
+        cat = copy.deepcopy(self.sample_catalog)
+        prov = cat["items"][0]["provenance"]
+        cat["items"].append(
+            {
+                "id": "craft_relic_box",
+                "official_id": "S9901",
+                "names": {"zh": "陶片礼盒", "ja": None, "en": None},
+                "disambiguation": None,
+                "category": "杂项",
+                "tags": [],
+                "asset_key": "pokopia:sample/craft_relic_box",
+                "searchable": True,
+                "recipe_ids": ["craft:craft_relic_box:no_901"],
+                "acquisition_status": "craftable",
+                "provenance": prov,
+                "unknown_fields": {},
+            }
+        )
+        cat["recipes"].append(
+            {
+                "id": "craft:craft_relic_box:no_901",
+                "method": "craft",
+                "source_recipe_no": "901",
+                "output_item_id": "craft_relic_box",
+                "output_quantity": 2,
+                "ingredients": [
+                    {"kind": "item", "item_id": "item_unmapped_relic", "wildcard_code": None, "quantity": 3},
+                    {"kind": "item", "item_id": "mat_stone", "wildcard_code": None, "quantity": 1},
+                ],
+                "provenance": prov,
+                "unknown_fields": {},
+            }
+        )
+        bom_inter = expand_bom(cat, {"craft_relic_box": 3})
+        # 3 needed, output_quantity=2 -> 2 batches (surplus 1) -> 6 relic, 2 stone
+        self.assertEqual(bom_inter["base_materials"], {"mat_stone": 2})
+        self.assertEqual(bom_inter["external_or_unmapped"], {"item_unmapped_relic": 6})
+        self.assertEqual(bom_inter["surplus"], {"craft_relic_box": 1})
+
 
 if __name__ == "__main__":
     unittest.main()

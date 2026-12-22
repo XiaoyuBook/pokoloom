@@ -68,8 +68,11 @@ def _cmd_build(args: argparse.Namespace) -> int:
 def _cmd_validate(args: argparse.Namespace) -> int:
     input_path = Path(args.input)
     report_path = Path(args.report) if args.report else None
-    if report_path is not None and report_path.resolve() == input_path.resolve():
-        raise CatalogIOError("Report path conflicts with input catalog path")
+    if report_path is not None:
+        if report_path.exists() and report_path.is_dir():
+            raise CatalogIOError(f"Report path is an existing directory: {report_path}")
+        if report_path.resolve() == input_path.resolve():
+            raise CatalogIOError("Report path conflicts with input catalog path")
 
     catalog = load_json_strict(input_path)
     val_report = validate_catalog(catalog)

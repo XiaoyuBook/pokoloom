@@ -1,14 +1,16 @@
-"""End-to-end determinism, warning summary, compliance, and no-overwrite regression tests."""
+"""End-to-end determinism, strict CSV, schema alignment, compliance, and no-overwrite regression tests."""
 
 from __future__ import annotations
 
 import copy
 import json
+import os
 from pathlib import Path
 import shutil
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 TOOLS_CATALOG_DIR = Path(__file__).resolve().parents[1]
 if str(TOOLS_CATALOG_DIR) not in sys.path:
@@ -21,7 +23,7 @@ SAMPLE_CATALOG_PATH = TOOLS_CATALOG_DIR / "samples" / "catalog.sample.json"
 
 
 class TestCatalogPipeline(unittest.TestCase):
-    def test_determinism_and_reference_sample_match(self) -> None:
+    def test_determinism_lf_and_reference_sample_match(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             out1 = tmp_path / "run1.json"
@@ -62,10 +64,12 @@ class TestCatalogPipeline(unittest.TestCase):
             b1 = out1.read_bytes()
             b2 = out2.read_bytes()
             ref = SAMPLE_CATALOG_PATH.read_bytes()
+            # Two fresh builds are byte-identical and strictly LF
             self.assertEqual(b1, b2)
-            self.assertEqual(b1, ref)
+            self.assertNotIn(b"\r\n", b1)
+            # Normalize checked-out reference only (in case core.autocrlf=true without filters)
+            self.assertEqual(b1, ref.replace(b"\r\n", b"\n"))
 
-            # Validate passes and warning summary includes all expected categories
             self.assertEqual(cli.main(["validate", "--input", str(out1)]), 0)
             report = json.loads(rep1.read_text(encoding="utf-8"))
             self.assertEqual(
@@ -79,68 +83,125 @@ class TestCatalogPipeline(unittest.TestCase):
                 },
             )
 
-    def test_missing_source_and_path_conflicts_exit_1_without_overwrite(self) -> None:
+    def test_missing_source_path_conflicts_and_report_dir_failure_preserve_old_catalog(self) -> None:
         old_bytes = b'{"keep":"me"}\n'
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             out_path = tmp_path / "catalog.json"
             out_path.write_bytes(old_bytes)
 
-            # Missing input directory
-            code_missing = cli.main(
-                [
-                    "build",
-                    "--adapter",
-                    "local_csv",
-                    "--input",
-                    str(tmp_path / "does_not_exist"),
-                    "--output",
-                    str(out_path),
-                ]
+            # Missing input directory -> exit 1
+            self.assertEqual(
+                cli.main(
+                    [
+                        "build",
+                        "--adapter",
+                        "local_csv",
+                        "--input",
+                        str(tmp_path / "does_not_exist"),
+                        "--output",
+                        str(out_path),
+                    ]
+                ),
+                1,
             )
-            self.assertEqual(code_missing, 1)
             self.assertEqual(out_path.read_bytes(), old_bytes)
 
-            # --report conflicts with --output
-            code_conflict = cli.main(
-                [
-                    "build",
-                    "--adapter",
-                    "local_csv",
-                    "--input",
-                    str(SAMPLE_SOURCE_DIR),
-                    "--output",
-                    str(out_path),
-                    "--report",
-                    str(out_path),
-                ]
+            # --report conflicts with --output -> exit 1
+            self.assertEqual(
+                cli.main(
+                    [
+                        "build",
+                        "--adapter",
+                        "local_csv",
+                        "--input",
+                        str(SAMPLE_SOURCE_DIR),
+                        "--output",
+                        str(out_path),
+                        "--report",
+                        str(out_path),
+                    ]
+                ),
+                1,
             )
-            self.assertEqual(code_conflict, 1)
             self.assertEqual(out_path.read_bytes(), old_bytes)
 
-            # --output conflicts with an input file
+            # --report points to an existing directory -> exit 1, old catalog untouched, no temp leftovers
+            rep_dir = tmp_path / "existing_dir"
+            rep_dir.mkdir()
+            self.assertEqual(
+                cli.main(
+                    [
+                        "build",
+                        "--adapter",
+                        "local_csv",
+                        "--input",
+                        str(SAMPLE_SOURCE_DIR),
+                        "--output",
+                        str(out_path),
+                        "--report",
+                        str(rep_dir),
+                    ]
+                ),
+                1,
+            )
+            self.assertEqual(out_path.read_bytes(), old_bytes)
+            self.assertEqual([p.name for p in tmp_path.glob("*.tmp")], [])
+
+            # Simulated os.replace failure when committing --report -> exit 1, old catalog untouched, temp cleaned
+            real_replace = os.replace
+            rep_file = tmp_path / "rep_fail.json"
+
+            def fail_on_report(src, dst):
+                if Path(dst).resolve() == rep_file.resolve():
+                    raise PermissionError("simulated report commit failure")
+                return real_replace(src, dst)
+
+            with mock.patch("pokoloom_catalog.builder.os.replace", side_effect=fail_on_report):
+                self.assertEqual(
+                    cli.main(
+                        [
+                            "build",
+                            "--adapter",
+                            "local_csv",
+                            "--input",
+                            str(SAMPLE_SOURCE_DIR),
+                            "--output",
+                            str(out_path),
+                            "--report",
+                            str(rep_file),
+                        ]
+                    ),
+                    1,
+                )
+            self.assertEqual(out_path.read_bytes(), old_bytes)
+            self.assertEqual([p.name for p in tmp_path.glob("*.tmp")], [])
+
+            # --output conflicts with an input file -> exit 1
             src_copy = tmp_path / "src_copy"
             shutil.copytree(SAMPLE_SOURCE_DIR, src_copy)
             target_in = src_copy / "source.json"
             orig_in = target_in.read_bytes()
-            code_in_conflict = cli.main(
-                [
-                    "build",
-                    "--adapter",
-                    "local_csv",
-                    "--input",
-                    str(src_copy),
-                    "--output",
-                    str(target_in),
-                ]
+            self.assertEqual(
+                cli.main(
+                    [
+                        "build",
+                        "--adapter",
+                        "local_csv",
+                        "--input",
+                        str(src_copy),
+                        "--output",
+                        str(target_in),
+                    ]
+                ),
+                1,
             )
-            self.assertEqual(code_in_conflict, 1)
             self.assertEqual(target_in.read_bytes(), orig_in)
 
-    def test_format_and_integrity_errors_exit_2_without_overwrite(self) -> None:
+    def test_csv_corruption_spoofing_and_format_errors_exit_2_without_overwrite(self) -> None:
         old_bytes = b'{"keep":"old"}\n'
 
-        def run_bad_source(mutate_fn) -> None:
+        def run_bad_source(mutate_fn, extra_args: list[str] | None = None) -> None:
             with tempfile.TemporaryDirectory() as tmp:
                 tmp_path = Path(tmp)
                 src = tmp_path / "src"
@@ -148,19 +209,65 @@ class TestCatalogPipeline(unittest.TestCase):
                 mutate_fn(src)
                 out_path = tmp_path / "catalog.json"
                 out_path.write_bytes(old_bytes)
-                code = cli.main(
-                    [
-                        "build",
-                        "--adapter",
-                        "local_csv",
-                        "--input",
-                        str(src),
-                        "--output",
-                        str(out_path),
-                    ]
-                )
+                args = [
+                    "build",
+                    "--adapter",
+                    "local_csv",
+                    "--input",
+                    str(src),
+                    "--output",
+                    str(out_path),
+                ] + (extra_args or [])
+                code = cli.main(args)
                 self.assertEqual(code, 2)
                 self.assertEqual(out_path.read_bytes(), old_bytes)
+
+        # Counterexample 1a: deleted closing quote on last line of recipes.csv
+        def unclosed_quote(src: Path) -> None:
+            p = src / "recipes.csv"
+            txt = p.read_text(encoding="utf-8").rstrip("\n")
+            assert txt.endswith('"')
+            p.write_text(txt[:-1] + "\n", encoding="utf-8")
+
+        run_bad_source(unclosed_quote)
+
+        # Counterexample 1b: real newline inside quoted ingredient ("mat_stone,2\n3")
+        def embedded_newline(src: Path) -> None:
+            p = src / "recipes.csv"
+            p.write_text(
+                p.read_text(encoding="utf-8").replace('"mat_stone,2"', '"mat_stone,2\n3"', 1),
+                encoding="utf-8",
+            )
+
+        run_bad_source(embedded_newline)
+
+        # Counterexample 2: local_csv spoofing upstream_pinned / xzonn_pokopia_db identity
+        def spoof_upstream_pinned(src: Path) -> None:
+            p = src / "source.json"
+            m = json.loads(p.read_text(encoding="utf-8"))
+            m.update(
+                {
+                    "kind": "upstream_pinned",
+                    "source_id": "xzonn_pokopia_db",
+                    "upstream_repo": "Xzonn/PokemonPokopiaDatabase",
+                    "upstream_commit": "63e362cb",
+                    "license": "GPL-3.0-only",
+                }
+            )
+            p.write_text(json.dumps(m, ensure_ascii=False), encoding="utf-8")
+
+        run_bad_source(spoof_upstream_pinned)
+
+        # Counterexample 3a: --catalog-id violating Schema regex
+        run_bad_source(lambda _src: None, extra_args=["--catalog-id", "BAD ID"])
+
+        # Counterexample 3b: bare NaN in source.json notes
+        def bare_nan_notes(src: Path) -> None:
+            p = src / "source.json"
+            txt = p.read_text(encoding="utf-8")
+            p.write_text(txt.replace('"notes":', '"notes": NaN, "x_drop":').replace(', "x_drop": "Original synthetic sample covering geometry, rotation, batch BOM, cycles, wildcard ingredients, and warning boundaries."', ""), encoding="utf-8")
+
+        run_bad_source(bare_nan_notes)
 
         # Duplicate header column
         def dup_header(src: Path) -> None:
@@ -213,6 +320,42 @@ class TestCatalogPipeline(unittest.TestCase):
             )
 
         run_bad_source(dup_json_key)
+
+    def test_validate_schema_alignment_counterexamples_exit_2(self) -> None:
+        """All schema-alignment mutations (missing key, extra key, bool width, unhashable recipe_ids)
+        must exit 2 cleanly without uncaught TypeError/traceback.
+        """
+        base = json.loads(SAMPLE_CATALOG_PATH.read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+
+            cases = []
+
+            # Missing required key items[0].tags
+            c_missing = copy.deepcopy(base)
+            del c_missing["items"][0]["tags"]
+            cases.append(("missing_tags", c_missing))
+
+            # Extra key items[0].description
+            c_extra = copy.deepcopy(base)
+            c_extra["items"][0]["description"] = "unexpected"
+            cases.append(("extra_description", c_extra))
+
+            # Boolean True in bounds_by_deg width
+            c_bool = copy.deepcopy(base)
+            c_bool["placeables"][0]["rotation"]["bounds_by_deg"]["90"]["width"] = True
+            cases.append(("bool_bounds_width", c_bool))
+
+            # Unhashable dict inside recipe_ids (must NOT raise uncaught TypeError)
+            c_unhashable = copy.deepcopy(base)
+            c_unhashable["items"][0]["recipe_ids"] = [{}]
+            cases.append(("unhashable_recipe_ids", c_unhashable))
+
+            for name, payload in cases:
+                with self.subTest(case=name):
+                    p = tmp_path / f"{name}.json"
+                    p.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+                    self.assertEqual(cli.main(["validate", "--input", str(p)]), 2)
 
     def test_redline_compliance_violations_exit_3_without_overwrite(self) -> None:
         old_bytes = b'{"keep":"safe"}\n'

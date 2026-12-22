@@ -342,8 +342,8 @@
       "terrain_class": "building_block",
       "unknown_fields": {},
       "verification": {
-        "level": "hardware_l4",
-        "notes": "Sample verified ground block"
+        "level": "sample_declared",
+        "notes": "Sample-declared ground block (not hardware L4)"
       }
     },
     {
@@ -428,8 +428,8 @@
       "terrain_class": "building_block",
       "unknown_fields": {},
       "verification": {
-        "level": "hardware_l4",
-        "notes": "Multi-part paint and pattern sample"
+        "level": "sample_declared",
+        "notes": "Sample-declared multi-part paint and pattern tile"
       }
     },
     {
@@ -505,8 +505,8 @@
       "terrain_class": null,
       "unknown_fields": {},
       "verification": {
-        "level": "hardware_l4",
-        "notes": "Duplicate name and missing English sample"
+        "level": "sample_declared",
+        "notes": "Sample-declared duplicate name and missing English entry"
       }
     },
     {
@@ -582,8 +582,8 @@
       "terrain_class": null,
       "unknown_fields": {},
       "verification": {
-        "level": "hardware_l4",
-        "notes": "Second entry with same Chinese name"
+        "level": "sample_declared",
+        "notes": "Sample-declared second entry with same Chinese name"
       }
     },
     {
@@ -664,8 +664,8 @@
       "terrain_class": null,
       "unknown_fields": {},
       "verification": {
-        "level": "hardware_l4",
-        "notes": "Asymmetric 4-way rotation sample"
+        "level": "sample_declared",
+        "notes": "Sample-declared asymmetric 4-way rotation bench"
       }
     },
     {
@@ -745,8 +745,8 @@
       "terrain_class": null,
       "unknown_fields": {},
       "verification": {
-        "level": "hardware_l4",
-        "notes": "Multi-cell rectangular furniture"
+        "level": "sample_declared",
+        "notes": "Sample-declared multi-cell rectangular furniture"
       }
     },
     {
@@ -827,8 +827,8 @@
       "terrain_class": null,
       "unknown_fields": {},
       "verification": {
-        "level": "hardware_l4",
-        "notes": "Adjustable linking sample"
+        "level": "sample_declared",
+        "notes": "Sample-declared adjustable linking fence"
       }
     },
     {

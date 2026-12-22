@@ -316,7 +316,7 @@
       "properties": {
         "level": {
           "type": "string",
-          "enum": ["unverified", "upstream_static", "hardware_l4"]
+          "enum": ["unverified", "sample_declared", "upstream_static", "hardware_l4"]
         },
         "notes": {
           "type": ["string", "null"]

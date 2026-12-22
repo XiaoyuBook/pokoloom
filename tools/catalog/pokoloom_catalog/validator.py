@@ -1,9 +1,10 @@
-"""Catalog integrity, geometry/permission closure, compliance redline, and warning validator."""
+"""Catalog integrity, schema alignment, geometry/permission closure, compliance redline, and warning validator."""
 
 from __future__ import annotations
 
 from collections import defaultdict
 from dataclasses import dataclass, field
+import math
 import re
 from typing import Any, Mapping
 
@@ -15,6 +16,7 @@ from .models import (
     ALLOWED_TERRAIN_CLASSES,
     ALLOWED_VERIFICATION_LEVELS,
     ASSET_KEY_RE,
+    CATALOG_ID_RE,
     COORDINATE_SYSTEM,
     GEOMETRY_AUTHORITY,
     SCHEMA_VERSION,
@@ -29,6 +31,21 @@ _FORBIDDEN_CONTENT_RE = re.compile(
     re.IGNORECASE,
 )
 
+_FORBIDDEN_EXCLUDED_KEYS = frozenset(
+    (
+        "图标",
+        "图鉴说明",
+        "获得方式",
+        "交易价值",
+        "喜欢的类别",
+        "icon",
+        "description",
+        "obtain_method",
+        "trade_value",
+        "favorite_category",
+    )
+)
+
 _TOP_LEVEL_KEYS = frozenset(
     (
         "schema_version",
@@ -40,6 +57,77 @@ _TOP_LEVEL_KEYS = frozenset(
         "placeables",
         "items",
         "recipes",
+    )
+)
+
+_SOURCE_KEYS = frozenset(
+    (
+        "source_id",
+        "name",
+        "license",
+        "kind",
+        "upstream_repo",
+        "upstream_commit",
+        "attribution",
+        "notes",
+    )
+)
+
+_PLACEABLE_KEYS = frozenset(
+    (
+        "id",
+        "official_id",
+        "names",
+        "disambiguation",
+        "category",
+        "tags",
+        "asset_key",
+        "dimensions",
+        "footprint_cells",
+        "rotation",
+        "paint_parts",
+        "pattern_parts",
+        "linking",
+        "placement_support",
+        "searchable",
+        "collision_solid",
+        "terrain_class",
+        "building_dimensions",
+        "verification",
+        "recipe_ids",
+        "acquisition_status",
+        "provenance",
+        "unknown_fields",
+    )
+)
+
+_ITEM_KEYS = frozenset(
+    (
+        "id",
+        "official_id",
+        "names",
+        "disambiguation",
+        "category",
+        "tags",
+        "asset_key",
+        "searchable",
+        "recipe_ids",
+        "acquisition_status",
+        "provenance",
+        "unknown_fields",
+    )
+)
+
+_RECIPE_KEYS = frozenset(
+    (
+        "id",
+        "method",
+        "source_recipe_no",
+        "output_item_id",
+        "output_quantity",
+        "ingredients",
+        "provenance",
+        "unknown_fields",
     )
 )
 
@@ -60,35 +148,98 @@ class ValidationReport:
         }
 
 
-def _scan_redline_strings(obj: Any, path: str = "$") -> None:
-    if isinstance(obj, str):
+def _scan_redline_and_finite(obj: Any, path: str = "$") -> None:
+    if isinstance(obj, float):
+        if math.isnan(obj) or math.isinf(obj):
+            raise CatalogFormatError(f"Non-finite number at {path} is forbidden")
+    elif isinstance(obj, str):
         if _FORBIDDEN_CONTENT_RE.search(obj):
             raise CatalogComplianceError(
                 f"Redline compliance violation at {path}: URL or media file reference is forbidden"
             )
     elif isinstance(obj, dict):
         for k, v in obj.items():
-            _scan_redline_strings(v, f"{path}.{k}")
+            _scan_redline_and_finite(v, f"{path}.{k}")
     elif isinstance(obj, list):
         for i, v in enumerate(obj):
-            _scan_redline_strings(v, f"{path}[{i}]")
+            _scan_redline_and_finite(v, f"{path}[{i}]")
 
 
-def _validate_unknown_fields(uf: Any, context: str) -> None:
+def _validate_exact_keys(obj: Mapping[str, Any], expected: frozenset[str], context: str) -> None:
+    actual = set(obj.keys())
+    if actual != expected:
+        missing = sorted(expected - actual)
+        extra = sorted(actual - expected)
+        raise CatalogFormatError(
+            f"Schema key mismatch in {context} (missing={missing}, extra={extra})"
+        )
+
+
+def _validate_optional_str(val: Any, field_name: str, context: str, *, non_empty: bool = False) -> None:
+    if val is None:
+        return
+    if not isinstance(val, str):
+        raise CatalogFormatError(f"{field_name} must be string or null in {context}")
+    if non_empty and not val.strip():
+        raise CatalogFormatError(f"{field_name} must be null or non-empty string in {context}")
+
+
+def _validate_string_list_unique(val: Any, field_name: str, context: str, *, require_sorted: bool = False) -> list[str]:
+    if not isinstance(val, list):
+        raise CatalogFormatError(f"{field_name} must be a list of strings in {context}")
+    for elem in val:
+        if not isinstance(elem, str) or not elem.strip():
+            raise CatalogFormatError(f"{field_name} elements must be non-empty strings in {context}")
+    if len(val) != len(set(val)):
+        raise CatalogFormatError(f"{field_name} must not contain duplicate entries in {context}")
+    if require_sorted and val != sorted(val):
+        raise CatalogFormatError(f"{field_name} must be sorted in {context}")
+    return val
+
+
+def _validate_unknown_fields(
+    uf: Any,
+    source: Mapping[str, Any],
+    context: str,
+) -> None:
     if not isinstance(uf, dict):
         raise CatalogFormatError(f"unknown_fields must be an object in {context}")
+
+    # Enforce source-scoped static allowlist (never echo cell values on compliance error!)
+    if uf:
+        source_kind = source["kind"]
+        if source_kind in ("upstream_pinned", "synthetic_fixture"):
+            offending_keys = sorted(str(k) for k in uf.keys())
+            raise CatalogComplianceError(
+                f"unknown_fields must be empty for source kind {source_kind!r} in {context}; "
+                f"disallowed keys: {offending_keys}"
+            )
+        forbidden_present = sorted(str(k) for k in uf.keys() if k in _FORBIDDEN_EXCLUDED_KEYS)
+        if forbidden_present:
+            raise CatalogComplianceError(
+                f"Excluded fields are forbidden in unknown_fields of {context}; "
+                f"disallowed keys: {forbidden_present}"
+            )
+
     for key, val in uf.items():
         if not isinstance(key, str) or not key:
             raise CatalogFormatError(f"Invalid unknown_fields key in {context}")
         if isinstance(val, list):
             for elem in val:
+                if isinstance(elem, float) and (math.isnan(elem) or math.isinf(elem)):
+                    raise CatalogFormatError(f"Non-finite number in unknown_fields.{key} ({context})")
                 if not isinstance(elem, (str, int, float, bool, type(None))):
                     raise CatalogFormatError(f"Non-scalar list item in unknown_fields.{key} ({context})")
-        elif not isinstance(val, (str, int, float, bool, type(None))):
-            raise CatalogFormatError(f"Non-scalar value in unknown_fields.{key} ({context})")
+        else:
+            if isinstance(val, float) and (math.isnan(val) or math.isinf(val)):
+                raise CatalogFormatError(f"Non-finite number in unknown_fields.{key} ({context})")
+            if not isinstance(val, (str, int, float, bool, type(None))):
+                raise CatalogFormatError(f"Non-scalar value in unknown_fields.{key} ({context})")
 
 
-def _validate_provenance(prov: Any, sources_by_id: Mapping[str, dict[str, Any]], context: str) -> None:
+def _validate_provenance(
+    prov: Any, sources_by_id: Mapping[str, dict[str, Any]], context: str
+) -> dict[str, Any]:
     if not isinstance(prov, dict):
         raise CatalogFormatError(f"provenance must be an object in {context}")
     if set(prov.keys()) != {"source_id", "source_record_id", "license"}:
@@ -103,6 +254,7 @@ def _validate_provenance(prov: Any, sources_by_id: Mapping[str, dict[str, Any]],
             f"Provenance license mismatch in {context}: "
             f"entry has {prov['license']!r}, source {sid!r} declares {sources_by_id[sid]['license']!r}"
         )
+    return sources_by_id[sid]
 
 
 def _validate_names(names: Any, context: str) -> None:
@@ -140,7 +292,7 @@ def _detect_recipe_cycles(recipes: list[dict[str, Any]]) -> list[list[str]]:
                 adj[out_id].add(ing["item_id"])
 
     cycles: set[tuple[str, ...]] = set()
-    state: dict[str, int] = {}  # 0/absent=unvisited, 1=visiting, 2=done
+    state: dict[str, int] = {}
     path: list[str] = []
 
     def dfs(node: str) -> None:
@@ -151,7 +303,6 @@ def _detect_recipe_cycles(recipes: list[dict[str, Any]]) -> list[list[str]]:
             if st == 1:
                 idx = path.index(nxt)
                 cyc = path[idx:]
-                # Canonicalize rotation of cycle starting from smallest ID
                 min_pos = min(range(len(cyc)), key=lambda i: cyc[i])
                 canon = tuple(cyc[min_pos:] + cyc[:min_pos])
                 cycles.add(canon)
@@ -168,15 +319,11 @@ def _detect_recipe_cycles(recipes: list[dict[str, Any]]) -> list[list[str]]:
 
 
 def validate_catalog(catalog: Mapping[str, Any]) -> ValidationReport:
-    """Validate structural integrity, geometry/permission invariants, and compliance redlines."""
+    """Validate structural integrity, schema alignment, geometry/permission invariants, and compliance redlines."""
     if not isinstance(catalog, Mapping):
         raise CatalogFormatError("Catalog root must be a JSON object")
 
-    keys = set(catalog.keys())
-    if keys != _TOP_LEVEL_KEYS:
-        missing = sorted(_TOP_LEVEL_KEYS - keys)
-        extra = sorted(keys - _TOP_LEVEL_KEYS)
-        raise CatalogFormatError(f"Invalid top-level keys (missing={missing}, extra={extra})")
+    _validate_exact_keys(catalog, _TOP_LEVEL_KEYS, "catalog root")
 
     if catalog["schema_version"] != SCHEMA_VERSION:
         raise CatalogFormatError(
@@ -188,8 +335,10 @@ def validate_catalog(catalog: Mapping[str, Any]) -> ValidationReport:
         )
     if catalog["coordinate_system"] != COORDINATE_SYSTEM:
         raise CatalogFormatError("coordinate_system does not match standard PokoLoom coordinate system")
-    if not isinstance(catalog["catalog_id"], str) or not catalog["catalog_id"].strip():
-        raise CatalogFormatError("catalog_id must be a non-empty string")
+    if not isinstance(catalog["catalog_id"], str) or not CATALOG_ID_RE.match(catalog["catalog_id"]):
+        raise CatalogFormatError(
+            f"Invalid catalog_id {catalog['catalog_id']!r} (must match {CATALOG_ID_RE.pattern})"
+        )
     if not isinstance(catalog["catalog_version"], str) or not catalog["catalog_version"].strip():
         raise CatalogFormatError("catalog_version must be a non-empty string")
 
@@ -199,17 +348,23 @@ def validate_catalog(catalog: Mapping[str, Any]) -> ValidationReport:
         raise CatalogFormatError("sources must be a non-empty list")
     sources_by_id: dict[str, dict[str, Any]] = {}
     for idx, src in enumerate(sources):
+        sctx = f"sources[{idx}]"
         if not isinstance(src, dict):
-            raise CatalogFormatError(f"sources[{idx}] must be an object")
-        sid = src.get("source_id")
-        if not isinstance(sid, str) or not sid:
-            raise CatalogFormatError(f"sources[{idx}].source_id must be non-empty")
+            raise CatalogFormatError(f"{sctx} must be an object")
+        _validate_exact_keys(src, _SOURCE_KEYS, sctx)
+        sid = src["source_id"]
+        if not isinstance(sid, str) or not CATALOG_ID_RE.match(sid):
+            raise CatalogFormatError(f"Invalid {sctx}.source_id: {sid!r}")
         if sid in sources_by_id:
             raise CatalogFormatError(f"Duplicate source_id: {sid!r}")
-        if src.get("kind") not in ALLOWED_SOURCE_KINDS:
-            raise CatalogFormatError(f"Invalid sources[{idx}].kind: {src.get('kind')!r}")
-        if not isinstance(src.get("license"), str) or not src["license"].strip():
-            raise CatalogFormatError(f"Invalid sources[{idx}].license")
+        if not isinstance(src["name"], str) or not src["name"].strip():
+            raise CatalogFormatError(f"Invalid {sctx}.name")
+        if src["kind"] not in ALLOWED_SOURCE_KINDS:
+            raise CatalogFormatError(f"Invalid {sctx}.kind: {src['kind']!r}")
+        if not isinstance(src["license"], str) or not src["license"].strip():
+            raise CatalogFormatError(f"Invalid {sctx}.license")
+        for opt_field in ("upstream_repo", "upstream_commit", "attribution", "notes"):
+            _validate_optional_str(src[opt_field], opt_field, sctx)
         sources_by_id[sid] = src
 
     placeables = catalog["placeables"]
@@ -218,7 +373,6 @@ def validate_catalog(catalog: Mapping[str, Any]) -> ValidationReport:
     if not isinstance(placeables, list) or not isinstance(items, list) or not isinstance(recipes, list):
         raise CatalogFormatError("placeables, items, and recipes must be lists")
 
-    # Global unique ID and official_id namespace across placeables U items
     all_entries: dict[str, dict[str, Any]] = {}
     seen_official_ids: set[str] = set()
     warnings: list[dict[str, Any]] = []
@@ -229,8 +383,10 @@ def validate_catalog(catalog: Mapping[str, Any]) -> ValidationReport:
         ctx = f"placeables[{idx}]"
         if not isinstance(p, dict):
             raise CatalogFormatError(f"{ctx} must be an object")
-        pid = p.get("id")
-        oid = p.get("official_id")
+        _validate_exact_keys(p, _PLACEABLE_KEYS, ctx)
+
+        pid = p["id"]
+        oid = p["official_id"]
         if not isinstance(pid, str) or not pid:
             raise CatalogFormatError(f"{ctx}.id must be a non-empty string")
         if not isinstance(oid, str) or not oid:
@@ -242,97 +398,145 @@ def validate_catalog(catalog: Mapping[str, Any]) -> ValidationReport:
         all_entries[pid] = p
         seen_official_ids.add(oid)
 
-        _validate_names(p.get("names"), f"{ctx}({pid})")
-        _validate_asset_key(p.get("asset_key"), f"{ctx}({pid})")
-        _validate_provenance(p.get("provenance"), sources_by_id, f"{ctx}({pid})")
-        _validate_unknown_fields(p.get("unknown_fields"), f"{ctx}({pid})")
+        pctx = f"{ctx}({pid})"
+        _validate_names(p["names"], pctx)
+        _validate_optional_str(p["disambiguation"], "disambiguation", pctx)
+        _validate_optional_str(p["category"], "category", pctx)
+        _validate_string_list_unique(p["tags"], "tags", pctx)
+        _validate_asset_key(p["asset_key"], pctx)
+        entry_source = _validate_provenance(p["provenance"], sources_by_id, pctx)
+        _validate_unknown_fields(p["unknown_fields"], entry_source, pctx)
 
-        dims = _validate_dimensions_obj(p.get("dimensions"), f"{ctx}({pid})")
-        fp = p.get("footprint_cells")
+        dims = _validate_dimensions_obj(p["dimensions"], pctx)
+        fp = p["footprint_cells"]
         if not is_strict_positive_int(fp) or fp != dims["width"] * dims["depth"]:
             raise CatalogFormatError(
-                f"footprint_cells mismatch in {ctx}({pid}): expected {dims['width'] * dims['depth']}, got {fp!r}"
+                f"footprint_cells mismatch in {pctx}: expected {dims['width'] * dims['depth']}, got {fp!r}"
             )
 
-        rot = p.get("rotation")
+        rot = p["rotation"]
         if not isinstance(rot, dict) or set(rot.keys()) != {"mode", "allowed_rotations", "bounds_by_deg"}:
-            raise CatalogFormatError(f"Invalid rotation object in {ctx}({pid})")
+            raise CatalogFormatError(f"Invalid rotation object in {pctx}")
         mode = rot["mode"]
         if mode not in ALLOWED_ROTATION_MODES:
-            raise CatalogFormatError(f"Invalid rotation.mode {mode!r} in {ctx}({pid})")
+            raise CatalogFormatError(f"Invalid rotation.mode {mode!r} in {pctx}")
         expected_rot = compute_rotation(dims, mode)
-        if rot["allowed_rotations"] != expected_rot["allowed_rotations"]:
+
+        # Strict type checks on allowed_rotations and bounds_by_deg (rejects bool == int trap)
+        allowed_rot = rot["allowed_rotations"]
+        if allowed_rot is not None:
+            if not isinstance(allowed_rot, list) or not all(
+                isinstance(a, int) and not isinstance(a, bool) for a in allowed_rot
+            ):
+                raise CatalogFormatError(f"Invalid rotation.allowed_rotations type in {pctx}")
+        if allowed_rot != expected_rot["allowed_rotations"]:
             raise CatalogFormatError(
-                f"rotation.allowed_rotations mismatch in {ctx}({pid}): "
-                f"expected {expected_rot['allowed_rotations']!r}, got {rot['allowed_rotations']!r}"
+                f"rotation.allowed_rotations mismatch in {pctx}: "
+                f"expected {expected_rot['allowed_rotations']!r}, got {allowed_rot!r}"
             )
-        if rot["bounds_by_deg"] != expected_rot["bounds_by_deg"]:
-            raise CatalogFormatError(f"rotation.bounds_by_deg mismatch in {ctx}({pid})")
+
+        bounds = rot["bounds_by_deg"]
+        if not isinstance(bounds, dict) or set(bounds.keys()) != {"0", "90", "180", "270"}:
+            raise CatalogFormatError(f"Invalid rotation.bounds_by_deg keys in {pctx}")
+        for deg in ("0", "90", "180", "270"):
+            _validate_dimensions_obj(bounds[deg], f"{pctx}.rotation.bounds_by_deg[{deg}]")
+        if bounds != expected_rot["bounds_by_deg"]:
+            raise CatalogFormatError(f"rotation.bounds_by_deg mismatch in {pctx}")
 
         for part_field in ("paint_parts", "pattern_parts"):
-            parts = p.get(part_field)
+            parts = p[part_field]
             if not isinstance(parts, list) or not all(is_strict_positive_int(x) for x in parts):
-                raise CatalogFormatError(f"{part_field} must be a list of positive ints in {ctx}({pid})")
+                raise CatalogFormatError(f"{part_field} must be a list of positive ints in {pctx}")
             if parts != sorted(set(parts)):
-                raise CatalogFormatError(f"{part_field} must be sorted and unique in {ctx}({pid})")
+                raise CatalogFormatError(f"{part_field} must be sorted and unique in {pctx}")
 
-        linking = p.get("linking")
+        linking = p["linking"]
         if not isinstance(linking, dict) or set(linking.keys()) != {"adjustable"} or not isinstance(linking["adjustable"], bool):
-            raise CatalogFormatError(f"Invalid linking object in {ctx}({pid})")
+            raise CatalogFormatError(f"Invalid linking object in {pctx}")
 
-        # Fail-Closed placement_support closure rules
-        ps = p.get("placement_support")
+        ver = p["verification"]
+        if not isinstance(ver, dict) or set(ver.keys()) != {"level", "notes"}:
+            raise CatalogFormatError(f"Invalid verification object in {pctx}")
+        ver_level = ver["level"]
+        if ver_level not in ALLOWED_VERIFICATION_LEVELS:
+            raise CatalogFormatError(f"Invalid verification.level {ver_level!r} in {pctx}")
+        _validate_optional_str(ver["notes"], "verification.notes", pctx)
+
+        # Source-vs-verification integrity checks
+        source_kind = entry_source["kind"]
+        if source_kind == "original_sample" and ver_level == "hardware_l4":
+            raise CatalogFormatError(
+                f"Original sample entry {pctx} must not claim verification.level='hardware_l4' "
+                f"(use 'sample_declared' or 'unverified')"
+            )
+        if source_kind == "synthetic_fixture" and ver_level in ("hardware_l4", "sample_declared"):
+            raise CatalogFormatError(
+                f"Synthetic fixture entry {pctx} cannot claim verification.level={ver_level!r}"
+            )
+        if source_kind == "upstream_pinned" and ver_level == "sample_declared":
+            raise CatalogFormatError(
+                f"Upstream entry {pctx} cannot claim verification.level='sample_declared'"
+            )
+
+        # Fail-Closed placement_support + source-backed permission evidence closure
+        ps = p["placement_support"]
         if not isinstance(ps, dict) or set(ps.keys()) != {"auto_build_supported", "install_type", "unsupported_reason"}:
-            raise CatalogFormatError(f"Invalid placement_support in {ctx}({pid})")
+            raise CatalogFormatError(f"Invalid placement_support in {pctx}")
         install_type = ps["install_type"]
         auto_build = ps["auto_build_supported"]
         reason = ps["unsupported_reason"]
         if install_type not in ALLOWED_INSTALL_TYPES or not isinstance(auto_build, bool):
-            raise CatalogFormatError(f"Invalid placement_support values in {ctx}({pid})")
+            raise CatalogFormatError(f"Invalid placement_support values in {pctx}")
 
         if auto_build:
             if install_type != "ground_standard":
                 raise CatalogFormatError(
-                    f"Fail-Closed violation in {ctx}({pid}): auto_build_supported=true requires "
+                    f"Fail-Closed violation in {pctx}: auto_build_supported=true requires "
                     f"install_type='ground_standard', got {install_type!r}"
                 )
-            if mode == "unknown" or not rot["allowed_rotations"]:
+            if mode == "unknown" or not allowed_rot:
                 raise CatalogFormatError(
-                    f"Fail-Closed violation in {ctx}({pid}): auto_build_supported=true requires "
+                    f"Fail-Closed violation in {pctx}: auto_build_supported=true requires "
                     f"known rotation.mode and non-empty allowed_rotations"
+                )
+            if source_kind == "original_sample" and ver_level != "sample_declared":
+                raise CatalogFormatError(
+                    f"Fail-Closed violation in {pctx}: original_sample auto_build_supported=true "
+                    f"requires verification.level='sample_declared', got {ver_level!r}"
+                )
+            if source_kind == "upstream_pinned" and ver_level != "hardware_l4":
+                raise CatalogFormatError(
+                    f"Fail-Closed violation in {pctx}: upstream_pinned auto_build_supported=true "
+                    f"requires verification.level='hardware_l4', got {ver_level!r}"
+                )
+            if source_kind == "synthetic_fixture":
+                raise CatalogFormatError(
+                    f"Fail-Closed violation in {pctx}: synthetic_fixture cannot grant auto_build_supported=true"
                 )
             if reason is not None:
                 raise CatalogFormatError(
-                    f"unsupported_reason must be null when auto_build_supported=true in {ctx}({pid})"
+                    f"unsupported_reason must be null when auto_build_supported=true in {pctx}"
                 )
         else:
             if not isinstance(reason, str) or not reason.strip():
                 raise CatalogFormatError(
-                    f"unsupported_reason must be a non-empty string when auto_build_supported=false in {ctx}({pid})"
+                    f"unsupported_reason must be a non-empty string when auto_build_supported=false in {pctx}"
                 )
 
-        if not isinstance(p.get("searchable"), bool):
-            raise CatalogFormatError(f"searchable must be boolean in {ctx}({pid})")
-        if p.get("collision_solid") is not None and not isinstance(p["collision_solid"], bool):
-            raise CatalogFormatError(f"collision_solid must be boolean or null in {ctx}({pid})")
-        if p.get("terrain_class") is not None and p["terrain_class"] not in ALLOWED_TERRAIN_CLASSES:
-            raise CatalogFormatError(f"Invalid terrain_class in {ctx}({pid})")
-        if p.get("building_dimensions") is not None:
-            _validate_dimensions_obj(p["building_dimensions"], f"{ctx}({pid}).building_dimensions")
+        if not isinstance(p["searchable"], bool):
+            raise CatalogFormatError(f"searchable must be boolean in {pctx}")
+        if p["collision_solid"] is not None and not isinstance(p["collision_solid"], bool):
+            raise CatalogFormatError(f"collision_solid must be boolean or null in {pctx}")
+        if p["terrain_class"] is not None and p["terrain_class"] not in ALLOWED_TERRAIN_CLASSES:
+            raise CatalogFormatError(f"Invalid terrain_class in {pctx}")
+        if p["building_dimensions"] is not None:
+            _validate_dimensions_obj(p["building_dimensions"], f"{pctx}.building_dimensions")
 
-        ver = p.get("verification")
-        if not isinstance(ver, dict) or set(ver.keys()) != {"level", "notes"}:
-            raise CatalogFormatError(f"Invalid verification object in {ctx}({pid})")
-        if ver["level"] not in ALLOWED_VERIFICATION_LEVELS:
-            raise CatalogFormatError(f"Invalid verification.level in {ctx}({pid})")
-
-        rids = p.get("recipe_ids")
-        if not isinstance(rids, list) or rids != sorted(set(rids)):
-            raise CatalogFormatError(f"recipe_ids must be sorted unique strings in {ctx}({pid})")
+        rids = _validate_string_list_unique(p["recipe_ids"], "recipe_ids", pctx, require_sorted=True)
         expected_acq = "craftable" if rids else "external_or_unmapped"
-        if p.get("acquisition_status") != expected_acq:
+        if p["acquisition_status"] != expected_acq:
             raise CatalogFormatError(
-                f"acquisition_status mismatch in {ctx}({pid}): expected {expected_acq!r}, got {p.get('acquisition_status')!r}"
+                f"acquisition_status mismatch in {pctx}: expected {expected_acq!r}, got {p['acquisition_status']!r}"
             )
 
         zh_name_to_ids[p["names"]["zh"]].append(pid)
@@ -349,8 +553,10 @@ def validate_catalog(catalog: Mapping[str, Any]) -> ValidationReport:
         ctx = f"items[{idx}]"
         if not isinstance(item, dict):
             raise CatalogFormatError(f"{ctx} must be an object")
-        iid = item.get("id")
-        oid = item.get("official_id")
+        _validate_exact_keys(item, _ITEM_KEYS, ctx)
+
+        iid = item["id"]
+        oid = item["official_id"]
         if not isinstance(iid, str) or not iid:
             raise CatalogFormatError(f"{ctx}.id must be a non-empty string")
         if not isinstance(oid, str) or not oid:
@@ -362,23 +568,25 @@ def validate_catalog(catalog: Mapping[str, Any]) -> ValidationReport:
         all_entries[iid] = item
         seen_official_ids.add(oid)
 
-        _validate_names(item.get("names"), f"{ctx}({iid})")
-        _validate_asset_key(item.get("asset_key"), f"{ctx}({iid})")
-        _validate_provenance(item.get("provenance"), sources_by_id, f"{ctx}({iid})")
-        _validate_unknown_fields(item.get("unknown_fields"), f"{ctx}({iid})")
+        ictx = f"{ctx}({iid})"
+        _validate_names(item["names"], ictx)
+        _validate_optional_str(item["disambiguation"], "disambiguation", ictx)
+        _validate_optional_str(item["category"], "category", ictx)
+        _validate_string_list_unique(item["tags"], "tags", ictx)
+        _validate_asset_key(item["asset_key"], ictx)
+        entry_source = _validate_provenance(item["provenance"], sources_by_id, ictx)
+        _validate_unknown_fields(item["unknown_fields"], entry_source, ictx)
 
-        if not isinstance(item.get("searchable"), bool):
-            raise CatalogFormatError(f"searchable must be boolean in {ctx}({iid})")
-        rids = item.get("recipe_ids")
-        if not isinstance(rids, list) or rids != sorted(set(rids)):
-            raise CatalogFormatError(f"recipe_ids must be sorted unique strings in {ctx}({iid})")
-        acq = item.get("acquisition_status")
+        if not isinstance(item["searchable"], bool):
+            raise CatalogFormatError(f"searchable must be boolean in {ictx}")
+        rids = _validate_string_list_unique(item["recipe_ids"], "recipe_ids", ictx, require_sorted=True)
+        acq = item["acquisition_status"]
         if rids:
             if acq != "craftable":
-                raise CatalogFormatError(f"acquisition_status must be 'craftable' in {ctx}({iid})")
+                raise CatalogFormatError(f"acquisition_status must be 'craftable' in {ictx}")
         else:
             if acq not in ("base_material", "external_or_unmapped"):
-                raise CatalogFormatError(f"Invalid acquisition_status {acq!r} in {ctx}({iid})")
+                raise CatalogFormatError(f"Invalid acquisition_status {acq!r} in {ictx}")
             if acq == "external_or_unmapped":
                 warnings.append({"code": "NO_RECIPE", "item_id": iid, "entry_type": "item"})
 
@@ -397,58 +605,62 @@ def validate_catalog(catalog: Mapping[str, Any]) -> ValidationReport:
         ctx = f"recipes[{idx}]"
         if not isinstance(rec, dict):
             raise CatalogFormatError(f"{ctx} must be an object")
-        rid = rec.get("id")
+        _validate_exact_keys(rec, _RECIPE_KEYS, ctx)
+
+        rid = rec["id"]
         if not isinstance(rid, str) or not rid:
             raise CatalogFormatError(f"{ctx}.id must be a non-empty string")
         if rid in seen_recipe_ids:
             raise CatalogFormatError(f"Duplicate recipe id {rid!r}")
         seen_recipe_ids.add(rid)
 
-        if rec.get("method") not in ALLOWED_RECIPE_METHODS:
-            raise CatalogFormatError(f"Invalid recipe.method in {ctx}({rid})")
-        out_id = rec.get("output_item_id")
+        rctx = f"{ctx}({rid})"
+        if rec["method"] not in ALLOWED_RECIPE_METHODS:
+            raise CatalogFormatError(f"Invalid recipe.method in {rctx}")
+        _validate_optional_str(rec["source_recipe_no"], "source_recipe_no", rctx, non_empty=True)
+        out_id = rec["output_item_id"]
         if not isinstance(out_id, str) or out_id not in all_entries:
-            raise CatalogFormatError(f"Dangling recipe.output_item_id {out_id!r} in {ctx}({rid})")
-        if not is_strict_positive_int(rec.get("output_quantity")):
-            raise CatalogFormatError(f"Invalid output_quantity in {ctx}({rid})")
+            raise CatalogFormatError(f"Dangling recipe.output_item_id {out_id!r} in {rctx}")
+        if not is_strict_positive_int(rec["output_quantity"]):
+            raise CatalogFormatError(f"Invalid output_quantity in {rctx}")
 
-        _validate_provenance(rec.get("provenance"), sources_by_id, f"{ctx}({rid})")
-        _validate_unknown_fields(rec.get("unknown_fields"), f"{ctx}({rid})")
+        entry_source = _validate_provenance(rec["provenance"], sources_by_id, rctx)
+        _validate_unknown_fields(rec["unknown_fields"], entry_source, rctx)
 
-        ings = rec.get("ingredients")
+        ings = rec["ingredients"]
         if not isinstance(ings, list) or not ings:
-            raise CatalogFormatError(f"ingredients must be a non-empty list in {ctx}({rid})")
+            raise CatalogFormatError(f"ingredients must be a non-empty list in {rctx}")
         seen_ing_items: set[str] = set()
         seen_ing_wildcards: set[str] = set()
         for ing_idx, ing in enumerate(ings):
-            ictx = f"{ctx}({rid}).ingredients[{ing_idx}]"
+            ing_ctx = f"{rctx}.ingredients[{ing_idx}]"
             if not isinstance(ing, dict) or set(ing.keys()) != {"kind", "item_id", "wildcard_code", "quantity"}:
-                raise CatalogFormatError(f"Invalid ingredient object in {ictx}")
+                raise CatalogFormatError(f"Invalid ingredient object in {ing_ctx}")
             if not is_strict_positive_int(ing["quantity"]):
-                raise CatalogFormatError(f"Invalid ingredient quantity in {ictx}")
+                raise CatalogFormatError(f"Invalid ingredient quantity in {ing_ctx}")
             kind = ing["kind"]
             if kind == "item":
                 iid = ing["item_id"]
                 if not isinstance(iid, str) or iid not in all_entries:
-                    raise CatalogFormatError(f"Dangling ingredient item_id {iid!r} in {ictx}")
+                    raise CatalogFormatError(f"Dangling ingredient item_id {iid!r} in {ing_ctx}")
                 if ing["wildcard_code"] is not None:
-                    raise CatalogFormatError(f"wildcard_code must be null for kind='item' in {ictx}")
+                    raise CatalogFormatError(f"wildcard_code must be null for kind='item' in {ing_ctx}")
                 if iid in seen_ing_items:
-                    raise CatalogFormatError(f"Duplicate ingredient item_id {iid!r} in {ctx}({rid})")
+                    raise CatalogFormatError(f"Duplicate ingredient item_id {iid!r} in {rctx}")
                 seen_ing_items.add(iid)
             elif kind == "wildcard_any_ingredient":
                 if ing["item_id"] is not None or ing["wildcard_code"] != "0":
                     raise CatalogFormatError(
-                        f"wildcard_any_ingredient requires item_id=null and wildcard_code='0' in {ictx}"
+                        f"wildcard_any_ingredient requires item_id=null and wildcard_code='0' in {ing_ctx}"
                     )
                 if "0" in seen_ing_wildcards:
-                    raise CatalogFormatError(f"Duplicate wildcard_code '0' in {ctx}({rid})")
+                    raise CatalogFormatError(f"Duplicate wildcard_code '0' in {rctx}")
                 seen_ing_wildcards.add("0")
                 warnings.append(
                     {"code": "WILDCARD_INGREDIENT", "recipe_id": rid, "wildcard_code": "0"}
                 )
             else:
-                raise CatalogFormatError(f"Invalid ingredient kind {kind!r} in {ictx}")
+                raise CatalogFormatError(f"Invalid ingredient kind {kind!r} in {ing_ctx}")
 
         recipes_by_output[out_id].append(rid)
 
@@ -471,10 +683,15 @@ def validate_catalog(catalog: Mapping[str, Any]) -> ValidationReport:
     for cycle in _detect_recipe_cycles(recipes):
         warnings.append({"code": "RECIPE_CYCLE_DETECTED", "cycle": cycle})
 
-    # Redline compliance scan across entire catalog payload
-    _scan_redline_strings(catalog)
+    # Redline compliance and finite-number scan across entire catalog payload
+    _scan_redline_and_finite(catalog)
 
-    warnings.sort(key=lambda w: (w["code"], str(w.get("item_id") or w.get("recipe_id") or w.get("name_zh") or w.get("cycle"))))
+    warnings.sort(
+        key=lambda w: (
+            w["code"],
+            str(w.get("item_id") or w.get("recipe_id") or w.get("name_zh") or w.get("cycle")),
+        )
+    )
 
     summary = {
         "sources": len(sources),

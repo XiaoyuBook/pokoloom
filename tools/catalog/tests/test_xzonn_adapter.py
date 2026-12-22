@@ -2,18 +2,23 @@
 
 from __future__ import annotations
 
+import contextlib
+import hashlib
+import io
 import json
 from pathlib import Path
 import shutil
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 TOOLS_CATALOG_DIR = Path(__file__).resolve().parents[1]
 if str(TOOLS_CATALOG_DIR) not in sys.path:
     sys.path.insert(0, str(TOOLS_CATALOG_DIR))
 
 import cli  # noqa: E402
+from pokoloom_catalog import sources  # noqa: E402
 from pokoloom_catalog.sources import (  # noqa: E402
     PINNED_XZONN_BASELINES,
     XZONN_ITEM_EXCLUDED_COLUMNS,
@@ -27,6 +32,11 @@ SENTINEL_PREFIXES = (
     "SENTINEL_PRICE_",
     "SENTINEL_FAV_",
 )
+
+
+def _sha256_lf(path: Path) -> str:
+    text = path.read_bytes().decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
 class TestXzonnAdapter(unittest.TestCase):
@@ -56,7 +66,6 @@ class TestXzonnAdapter(unittest.TestCase):
             cat_text = out_path.read_text(encoding="utf-8")
             rep_text = rep_path.read_text(encoding="utf-8")
 
-            # Assert none of the 5 excluded column sentinel values leak into catalog or report
             for sentinel in SENTINEL_PREFIXES:
                 self.assertNotIn(sentinel, cat_text)
                 self.assertNotIn(sentinel, rep_text)
@@ -70,12 +79,10 @@ class TestXzonnAdapter(unittest.TestCase):
                 {col: 5 for col in XZONN_ITEM_EXCLUDED_COLUMNS},
             )
 
-            # unknown_fields must always be {} for Xzonn adapter
             for bucket in ("placeables", "items", "recipes"):
                 for entry in catalog[bucket]:
                     self.assertEqual(entry["unknown_fields"], {})
 
-            # Non-square (2x1x1) non-set item 9002 with empty category -> Fail-Closed conservative
             p9002 = next(p for p in catalog["placeables"] if p["id"] == "9002")
             self.assertIsNone(p9002["category"])
             self.assertEqual(p9002["rotation"]["mode"], "unknown")
@@ -88,25 +95,62 @@ class TestXzonnAdapter(unittest.TestCase):
             self.assertFalse(p9002["placement_support"]["auto_build_supported"])
             self.assertTrue(p9002["linking"]["adjustable"])
 
-            # Set item 9003 -> multi_part_set, disabled auto-build, unsearchable
             p9003 = next(p for p in catalog["placeables"] if p["id"] == "9003")
             self.assertEqual(p9003["placement_support"]["install_type"], "multi_part_set")
             self.assertFalse(p9003["placement_support"]["auto_build_supported"])
             self.assertFalse(p9003["searchable"])
 
-            # Cross-method duplicate recipe no (10) and empty recipe no -> unique canonical IDs
             recipe_ids = {r["id"] for r in catalog["recipes"]}
             self.assertIn("craft:9001:no_10", recipe_ids)
             self.assertIn("print_3d:9001:idx_1", recipe_ids)
             self.assertIn("cook:9011:no_10", recipe_ids)
             self.assertIn("cook:9011:no_11", recipe_ids)
 
+    def test_standalone_validate_rejects_excluded_unknown_fields_without_echoing_values(self) -> None:
+        """Standalone validate must exit 3 when Xzonn/fixture entries smuggle excluded fields
+        into unknown_fields across placeables, items, or recipes, and must NOT echo cell values.
+        """
+        secret_value = "TOP_SECRET_EXCLUDED_STORY_VALUE_DO_NOT_ECHO"
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            base_out = tmp_path / "base.json"
+            self.assertEqual(
+                cli.main(
+                    [
+                        "build",
+                        "--adapter",
+                        "xzonn_tsv",
+                        "--xzonn-mode",
+                        "fixture",
+                        "--input",
+                        str(XZONN_FIXTURE_DIR),
+                        "--output",
+                        str(base_out),
+                    ]
+                ),
+                0,
+            )
+            base_data = json.loads(base_out.read_text(encoding="utf-8"))
+
+            for bucket in ("placeables", "items", "recipes"):
+                for col in XZONN_ITEM_EXCLUDED_COLUMNS:
+                    with self.subTest(bucket=bucket, col=col):
+                        mutated = json.loads(json.dumps(base_data))
+                        mutated[bucket][0]["unknown_fields"] = {col: secret_value}
+                        bad_path = tmp_path / f"bad_{bucket}.json"
+                        bad_path.write_text(json.dumps(mutated, ensure_ascii=False), encoding="utf-8")
+
+                        stderr_buf = io.StringIO()
+                        with contextlib.redirect_stderr(stderr_buf):
+                            code = cli.main(["validate", "--input", str(bad_path)])
+                        self.assertEqual(code, 3)
+                        self.assertNotIn(secret_value, stderr_buf.getvalue())
+
     def test_unexpected_column_rejected_without_overwriting(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
             src_dir = tmp_path / "src"
             shutil.copytree(XZONN_FIXTURE_DIR, src_dir)
-            # Append an unexpected column to item.txt
             item_txt = src_dir / "item.txt"
             lines = item_txt.read_text(encoding="utf-8").splitlines()
             lines[0] += "\t意外新列"
@@ -134,88 +178,193 @@ class TestXzonnAdapter(unittest.TestCase):
             self.assertEqual(code, 2)
             self.assertEqual(out_path.read_bytes(), old_bytes)
 
-    def test_pinned_integrity_counterexamples_preserve_existing_output(self) -> None:
-        """All 5 pinned-mode integrity counterexamples must fail with exit 2 and preserve old bytes:
-        1) Truncated last recipe row
-        2) Header-only recipe table (0 rows)
-        3) Mismatched version in one of the 4 tables
-        4) Same record count with single-field content mutation (SHA-256 mismatch)
-        5) Self-reported version/manifest file in input dir cannot bypass tool-side baseline
+    def test_pinned_integrity_all_four_tables_with_synthetic_baseline(self) -> None:
+        """Inject an independent in-memory synthetic 4-table baseline (without modifying
+        production constants), verify positive control passes, then mutate each of the 4 tables
+        individually (8 mutations total) and assert exact target table, reason, exit 2, and
+        preserved old output bytes.
         """
         old_bytes = b'{"existing":"valid-catalog"}\n'
-
-        def run_pinned_and_assert_rejected(src_dir: Path, out_path: Path) -> None:
-            out_path.write_bytes(old_bytes)
-            code = cli.main(
-                [
-                    "build",
-                    "--adapter",
-                    "xzonn_tsv",
-                    "--xzonn-mode",
-                    "pinned",
-                    "--input",
-                    str(src_dir),
-                    "--output",
-                    str(out_path),
-                ]
-            )
-            self.assertEqual(code, 2)
-            self.assertEqual(out_path.read_bytes(), old_bytes)
-
         with tempfile.TemporaryDirectory() as tmp:
             tmp_path = Path(tmp)
+            base_dir = tmp_path / "baseline_src"
+            shutil.copytree(XZONN_FIXTURE_DIR, base_dir)
 
-            # 1) Truncated last recipe row (on fixture copy)
-            s1 = tmp_path / "case1_trunc"
-            shutil.copytree(XZONN_FIXTURE_DIR, s1)
-            r_lines = (s1 / "item-recipe.txt").read_text(encoding="utf-8").splitlines()
-            (s1 / "item-recipe.txt").write_text("\n".join(r_lines[:-1]) + "\n", encoding="utf-8")
-            run_pinned_and_assert_rejected(s1, tmp_path / "out1.json")
+            synthetic_baselines = {
+                "item.txt": {"sha256": _sha256_lf(base_dir / "item.txt"), "record_count": 5},
+                "item-placement.txt": {
+                    "sha256": _sha256_lf(base_dir / "item-placement.txt"),
+                    "record_count": 3,
+                },
+                "item-recipe.txt": {
+                    "sha256": _sha256_lf(base_dir / "item-recipe.txt"),
+                    "record_count": 4,
+                },
+                "item-search.txt": {
+                    "sha256": _sha256_lf(base_dir / "item-search.txt"),
+                    "record_count": 1,
+                    "distinct_ids": 1,
+                },
+            }
 
-            # 2) Header-only recipe table (0 rows)
-            s2 = tmp_path / "case2_header_only"
-            shutil.copytree(XZONN_FIXTURE_DIR, s2)
-            (s2 / "item-recipe.txt").write_text(r_lines[0] + "\n", encoding="utf-8")
-            run_pinned_and_assert_rejected(s2, tmp_path / "out2.json")
+            with mock.patch.dict(sources.PINNED_XZONN_BASELINES, synthetic_baselines, clear=True):
+                # Positive control: untouched baseline passes pinned mode
+                pos_out = tmp_path / "pos_out.json"
+                self.assertEqual(
+                    cli.main(
+                        [
+                            "build",
+                            "--adapter",
+                            "xzonn_tsv",
+                            "--xzonn-mode",
+                            "pinned",
+                            "--input",
+                            str(base_dir),
+                            "--output",
+                            str(pos_out),
+                        ]
+                    ),
+                    0,
+                )
 
-            # 3) Mismatched version in one table (item-search.txt modified)
-            s3 = tmp_path / "case3_mixed"
-            shutil.copytree(XZONN_FIXTURE_DIR, s3)
-            (s3 / "item-search.txt").write_text("不可搜索的方块\n9001|9002\n", encoding="utf-8")
-            run_pinned_and_assert_rejected(s3, tmp_path / "out3.json")
+                mutations: list[tuple[str, str, str, object]] = [
+                    (
+                        "item_truncate",
+                        "item.txt",
+                        "records",
+                        lambda d: (d / "item.txt").write_text(
+                            "\n".join((d / "item.txt").read_text("utf-8").splitlines()[:-1]) + "\n",
+                            "utf-8",
+                        ),
+                    ),
+                    (
+                        "item_sha_tamper",
+                        "item.txt",
+                        "SHA-256",
+                        lambda d: (d / "item.txt").write_text(
+                            (d / "item.txt").read_text("utf-8").replace("测试砖块", "篡改砖块", 1),
+                            "utf-8",
+                        ),
+                    ),
+                    (
+                        "placement_truncate",
+                        "item-placement.txt",
+                        "records",
+                        lambda d: (d / "item-placement.txt").write_text(
+                            "\n".join((d / "item-placement.txt").read_text("utf-8").splitlines()[:-1])
+                            + "\n",
+                            "utf-8",
+                        ),
+                    ),
+                    (
+                        "placement_sha_tamper",
+                        "item-placement.txt",
+                        "SHA-256",
+                        lambda d: (d / "item-placement.txt").write_text(
+                            (d / "item-placement.txt")
+                            .read_text("utf-8")
+                            .replace("9001\t1×1×1\t1\t1|2\t1\t0", "9001\t1×1×1\t1\t1|2\t1\t1", 1),
+                            "utf-8",
+                        ),
+                    ),
+                    (
+                        "recipe_truncate_last",
+                        "item-recipe.txt",
+                        "records",
+                        lambda d: (d / "item-recipe.txt").write_text(
+                            "\n".join((d / "item-recipe.txt").read_text("utf-8").splitlines()[:-1])
+                            + "\n",
+                            "utf-8",
+                        ),
+                    ),
+                    (
+                        "recipe_header_only",
+                        "item-recipe.txt",
+                        "records",
+                        lambda d: (d / "item-recipe.txt").write_text(
+                            (d / "item-recipe.txt").read_text("utf-8").splitlines()[0] + "\n",
+                            "utf-8",
+                        ),
+                    ),
+                    (
+                        "recipe_sha_tamper",
+                        "item-recipe.txt",
+                        "SHA-256",
+                        lambda d: (d / "item-recipe.txt").write_text(
+                            (d / "item-recipe.txt")
+                            .read_text("utf-8")
+                            .replace("9001\t0\t10\t10\t9010,2", "9001\t0\t10\t10\t9010,3", 1),
+                            "utf-8",
+                        ),
+                    ),
+                    (
+                        "search_mixed_ids",
+                        "item-search.txt",
+                        "SHA-256",
+                        lambda d: (d / "item-search.txt").write_text(
+                            "不可搜索的方块\n9001|9003\n",
+                            "utf-8",
+                        ),
+                    ),
+                ]
 
-            # 4) Exact record counts matching pinned baseline, but mutated content -> SHA-256 mismatch
-            s4 = tmp_path / "case4_same_count_tampered"
-            s4.mkdir()
-            item_rows = ["编号\t中文名\t日文名\t英文名\t图标\t分类\t标签\t获得方式\t交易价值\t喜欢的类别\t图鉴说明"]
-            for i in range(1, PINNED_XZONN_BASELINES["item.txt"]["record_count"] + 1):
-                item_rows.append(f"{i}\t物品{i}\tja{i}\ten{i}\t\t方块\t\t\t\t\t")
-            (s4 / "item.txt").write_text("\n".join(item_rows) + "\n", encoding="utf-8")
+                for case_name, target_file, expected_reason, mutate_fn in mutations:
+                    with self.subTest(case=case_name, target=target_file):
+                        case_dir = tmp_path / case_name
+                        shutil.copytree(base_dir, case_dir)
+                        mutate_fn(case_dir)
+                        out_path = tmp_path / f"{case_name}.json"
+                        out_path.write_bytes(old_bytes)
 
-            place_rows = ["道具\t尺寸\t占地\t上色\t彩绘\t拼接"]
-            for i in range(1, PINNED_XZONN_BASELINES["item-placement.txt"]["record_count"] + 1):
-                place_rows.append(f"{i}\t1×1×1\t1\t\t\t0")
-            (s4 / "item-placement.txt").write_text("\n".join(place_rows) + "\n", encoding="utf-8")
+                        stderr_buf = io.StringIO()
+                        with contextlib.redirect_stderr(stderr_buf):
+                            code = cli.main(
+                                [
+                                    "build",
+                                    "--adapter",
+                                    "xzonn_tsv",
+                                    "--xzonn-mode",
+                                    "pinned",
+                                    "--input",
+                                    str(case_dir),
+                                    "--output",
+                                    str(out_path),
+                                ]
+                            )
+                        err_msg = stderr_buf.getvalue()
+                        self.assertEqual(code, 2, msg=err_msg)
+                        self.assertIn(target_file, err_msg)
+                        self.assertIn(expected_reason, err_msg)
+                        self.assertEqual(out_path.read_bytes(), old_bytes)
 
-            rec_rows = ["道具编号\t方式\t配方编号\t产出数量\t材料"]
-            for i in range(1, PINNED_XZONN_BASELINES["item-recipe.txt"]["record_count"] + 1):
-                rec_rows.append(f"1\t0\t{i}\t1\t2,1")
-            (s4 / "item-recipe.txt").write_text("\n".join(rec_rows) + "\n", encoding="utf-8")
-
-            search_ids = "|".join(
-                str(i) for i in range(1, PINNED_XZONN_BASELINES["item-search.txt"]["distinct_ids"] + 1)
-            )
-            (s4 / "item-search.txt").write_text(f"不可搜索的方块\n{search_ids}\n", encoding="utf-8")
-            run_pinned_and_assert_rejected(s4, tmp_path / "out4.json")
-
-            # 5) Self-reported version manifest in input dir cannot bypass tool-side baseline
-            s5 = tmp_path / "case5_self_reported"
-            shutil.copytree(XZONN_FIXTURE_DIR, s5)
-            (s5 / "source.json").write_text(
+            # Production baseline remains intact and cannot be bypassed by self-reported manifest
+            self.assertEqual(PINNED_XZONN_BASELINES["item.txt"]["record_count"], 3919)
+            self.assertEqual(PINNED_XZONN_BASELINES["item-recipe.txt"]["record_count"], 2569)
+            s_self = tmp_path / "self_reported"
+            shutil.copytree(XZONN_FIXTURE_DIR, s_self)
+            (s_self / "source.json").write_text(
                 json.dumps({"upstream_commit": "63e362cb", "skip_baseline": True}),
                 encoding="utf-8",
             )
-            run_pinned_and_assert_rejected(s5, tmp_path / "out5.json")
+            out_self = tmp_path / "out_self.json"
+            out_self.write_bytes(old_bytes)
+            self.assertEqual(
+                cli.main(
+                    [
+                        "build",
+                        "--adapter",
+                        "xzonn_tsv",
+                        "--xzonn-mode",
+                        "pinned",
+                        "--input",
+                        str(s_self),
+                        "--output",
+                        str(out_self),
+                    ]
+                ),
+                2,
+            )
+            self.assertEqual(out_self.read_bytes(), old_bytes)
 
 
 if __name__ == "__main__":

@@ -56,13 +56,17 @@
   - `install_type`: `"unknown" | "ground_standard" | "wall_mount" | "ceiling_mount" | "water_surface" | "multi_part_set" | "special_other"`
   - `auto_build_supported`: `bool`
   - `unsupported_reason`: `string | null`
-  - **Fail-Closed 强不变量**：仅当 `install_type == "ground_standard"` 且 `rotation.mode != "unknown"`（`allowed_rotations` 非空）时，才允许 `auto_build_supported: true` 且 `unsupported_reason: null`。凡 `install_type == "unknown"`、特殊安装方式、多件套组或 `rotation.mode == "unknown"`，必须 `auto_build_supported: false` 且给出非空 `unsupported_reason`。
+  - **Fail-Closed 强不变量**：仅当同时满足 `install_type == "ground_standard"`、`rotation.mode != "unknown"`（`allowed_rotations` 非空）且具备与数据源匹配的许可证据时，才允许 `auto_build_supported: true` 且 `unsupported_reason: null`：
+    - 原创样本（`original_sample`）使用 `verification.level == "sample_declared"` 演示许可（**不得**冒标实机核验 `hardware_l4`）；
+    - 固定上游源（`upstream_pinned`）必须经实机 L4 核验（`verification.level == "hardware_l4"`），`upstream_static` / `unverified` 均禁止开启自动施工；
+    - 合成夹具（`synthetic_fixture`）禁止开启自动施工。
+    凡 `install_type == "unknown"`、特殊安装方式、多件套组或 `rotation.mode == "unknown"`，必须 `auto_build_supported: false` 且给出非空 `unsupported_reason`。
 
 ### 2.3 涂装、拼接与底层扩展预留
 
 - `paint_parts` / `pattern_parts`: 升序去重的正整数部位集合（如 `[]`、`[1]`、`[1, 2, 3]`），保真上游部位语义。
 - `linking`: `{ "adjustable": bool }`，忠实对应“可调整拼接方式”。
-- 预留可选底层字段（为后续对接 `Pokopia-Editor` / `PokoHex` 与实机 L4 核验准备）：`searchable`、`collision_solid`、`terrain_class`（`natural_terrain | building_block | liquid | null`）、`building_dimensions`、`verification`（`unverified | upstream_static | hardware_l4`）。
+- 预留可选底层字段（为后续对接 `Pokopia-Editor` / `PokoHex` 与实机 L4 核验准备）：`searchable`、`collision_solid`、`terrain_class`（`natural_terrain | building_block | liquid | null`）、`building_dimensions`、`verification`（`unverified | sample_declared | upstream_static | hardware_l4`）。
 
 ### 2.4 一对多配方与通配材料 `0`
 
@@ -71,7 +75,7 @@
   - 有源配方编号：`{method}:{output_item_id}:no_{source_recipe_no}`
   - 无源配方编号：`{method}:{output_item_id}:idx_{seq}`（按规范化产出量与排序后材料列表确定性分配）
 - 材料项支持普通材料（`kind: "item"`）与上游料理通配占位符 `0`（`kind: "wildcard_any_ingredient"`, `item_id: null`, `wildcard_code: "0"`）。
-- BOM 展开引擎（`expand_bom`）使用路径级 `visiting` 环检测：遇到自引用或间接环时自动回退至下一条无环替代配方，全路径成环记入 `cyclic_items`；在拓扑序上合并总需求后采用纯整数向上取整 `batches = (total_needed + output_quantity - 1) // output_quantity`，避免大整数浮点精度误差。
+- BOM 展开引擎（`expand_bom`）使用路径级 `visiting` 环检测：遇到自引用或间接环时自动回退至下一条无环替代配方，全路径成环记入 `cyclic_items`；在拓扑序上合并总需求后采用纯整数向上取整 `batches = (total_needed + output_quantity - 1) // output_quantity`，避免大整数浮点精度误差；无配方且标记为 `external_or_unmapped` 的条目保留所需数量并单独归入 `external_or_unmapped`，与已知基础原料 `base_materials` 清晰区分。
 
 ---
 
