@@ -28,6 +28,8 @@ impl PerceptionPipeline {
     pub fn gate(&self) -> &Gate {
         &self.gate
     }
+    /// 开启独立新片段并清空参照、隔离窗与安全锁。
+    /// 调用前提：旧动作响应截止期已过，或已确认输入通道处于中立状态。
     pub fn reset_segment(&mut self) -> Option<Settlement> {
         self.background = None;
         self.sample = None;

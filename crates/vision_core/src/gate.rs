@@ -342,6 +342,8 @@ impl Gate {
         }
         Some(self.settle(event, reason, t))
     }
+    /// 开启独立新片段并清空隔离窗与安全锁。
+    /// 调用前提：旧动作响应截止期已过，或已确认输入通道处于中立状态。
     pub fn reset_segment(&mut self) -> Option<Settlement> {
         let result = self.close(Reason::SegmentReset, self.time());
         *self = Self {
@@ -441,7 +443,7 @@ impl Gate {
         };
         match baseline {
             Err(reason) => {
-                if event.action == Move {
+                if event.action != Place {
                     self.quarantine(deadline);
                 }
                 out.push(self.settle(*event, reason, t));

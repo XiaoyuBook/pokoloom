@@ -226,17 +226,18 @@ fn random_delayed_responses_and_faults() {
                     _ => ActionKind::Move,
                 };
                 let delay = [1, 20, 40, 80, 99, 100, 101][rnd(7) as usize];
-                if matches!(kind, ActionKind::Move | ActionKind::Place) && rnd(6) != 0 {
+                if rnd(6) != 0 {
                     scheduled.push((t + delay, kind));
                 }
-                open.insert(id, kind);
+                open.insert(id, (kind, t + 100));
                 for s in act(&mut g, id, t, kind) {
-                    assert_eq!(open.remove(&s.event_id), Some(s.kind));
+                    let (k, dl) = open.remove(&s.event_id).unwrap();
+                    assert_eq!(k, s.kind);
                     if s.kind == ActionKind::Place {
                         review = true;
                     }
-                    if s.kind == ActionKind::Move && s.event_id == id {
-                        isolated = t + 100;
+                    if s.kind != ActionKind::Place && !matches!(s.reason, Reason::TimedOut) {
+                        isolated = isolated.max(dl);
                     }
                     if s.reason == Reason::AmbiguousResponse {
                         conflicts += 1;
@@ -247,10 +248,10 @@ fn random_delayed_responses_and_faults() {
                 if due > t {
                     return true;
                 }
-                if kind == ActionKind::Move {
-                    x = if x == 16 { 32 } else { 16 };
-                } else {
+                if kind == ActionKind::Place {
                     occupied = true;
+                } else {
+                    x = if x == 16 { 32 } else { 16 };
                 }
                 false
             });
@@ -260,9 +261,15 @@ fn random_delayed_responses_and_faults() {
             }
             let e = frame(&mut g, seq, t, generation, x, occupied, fault);
             if let Some(s) = e.settlement {
-                assert_eq!(open.remove(&s.event_id), Some(s.kind));
+                let (k, dl) = open.remove(&s.event_id).unwrap();
+                assert_eq!(k, s.kind);
                 if s.kind == ActionKind::Place && s.reason != Reason::Confirmed {
                     review = true;
+                }
+                if s.kind != ActionKind::Place
+                    && !matches!(s.reason, Reason::Moved | Reason::TimedOut)
+                {
+                    isolated = isolated.max(dl);
                 }
                 if matches!(s.reason, Reason::Moved | Reason::Confirmed) {
                     assert!(t > isolated);
@@ -286,7 +293,7 @@ fn random_delayed_responses_and_faults() {
             s
         };
         if let Some(s) = end {
-            assert_eq!(open.remove(&s.event_id), Some(s.kind));
+            assert_eq!(open.remove(&s.event_id).map(|(k, _)| k), Some(s.kind));
         }
         assert!(open.is_empty());
     }
@@ -324,5 +331,78 @@ fn overlap_never_credits_a_delayed_displacement_and_eof_precedes_tail() {
             );
         }
         assert!(g.finish_stream().settlement.is_none());
+    }
+}
+
+#[test]
+fn non_place_immediate_actions_quarantine_delayed_displacement() {
+    // 最小反例（t=50/55/60/70/90）与多延迟遍历：Custom / CameraShift 的延迟位移不得归因于后续 Move 或提前 Allowed。
+    for (kind, expected_reason) in [
+        (ActionKind::Custom, Reason::Unsupported),
+        (ActionKind::CameraShift, Reason::ViewInvalidated),
+    ] {
+        // 1) 精确最小反例时序
+        {
+            let mut g = gate();
+            ready(&mut g);
+            let out = act(&mut g, 2, 50, kind);
+            assert_eq!(out.len(), 1);
+            assert_eq!((out[0].event_id, out[0].reason), (2, expected_reason));
+
+            let e55 = frame(&mut g, 5, 55, 1, 32, false, 0);
+            assert_eq!(e55.decision, PlaceDecision::Denied(DenyReason::Quarantined));
+
+            let out_move = act(&mut g, 3, 60, ActionKind::Move);
+            assert_eq!(out_move.len(), 1);
+            assert_eq!(
+                (out_move[0].event_id, out_move[0].reason),
+                (3, Reason::Quarantined)
+            );
+
+            for (seq, t) in [(6, 70), (7, 80), (8, 90), (9, 160)] {
+                let e = frame(&mut g, seq, t, 1, 48, false, 0);
+                assert_eq!(e.decision, PlaceDecision::Denied(DenyReason::Quarantined));
+                assert!(e.settlement.is_none());
+            }
+
+            // 严格越过隔离截止期 160ms 后，重采基线 -> 独立 Move -> 连续 2 帧稳定才放行。
+            frame(&mut g, 10, 161, 1, 48, false, 0);
+            assert!(act(&mut g, 4, 162, ActionKind::Move).is_empty());
+            assert_eq!(
+                frame(&mut g, 11, 180, 1, 64, false, 0)
+                    .settlement
+                    .unwrap()
+                    .reason,
+                Reason::Moved
+            );
+            assert_eq!(
+                frame(&mut g, 12, 190, 1, 64, false, 0).decision,
+                PlaceDecision::Denied(DenyReason::Stabilizing)
+            );
+            assert_eq!(
+                frame(&mut g, 13, 200, 1, 64, false, 0).decision,
+                PlaceDecision::Allowed
+            );
+        }
+
+        // 2) 1..=100ms 多档延迟属性核验：隔离窗内均不归因、不放行。
+        for delay in [1u64, 10, 20, 50, 99, 100] {
+            let mut g = gate();
+            ready(&mut g);
+            assert_eq!(act(&mut g, 2, 50, kind)[0].reason, expected_reason);
+            let move_at = 50 + (delay / 2).max(1);
+            if move_at > 51 {
+                frame(&mut g, 5, move_at - 1, 1, 32, false, 0);
+            }
+            assert_eq!(
+                act(&mut g, 3, move_at, ActionKind::Move)[0].reason,
+                Reason::Quarantined
+            );
+            for (seq, t) in (6..).zip([50 + delay, 50 + delay + 10, move_at + 100]) {
+                let e = frame(&mut g, seq, t, 1, 48, false, 0);
+                assert_eq!(e.decision, PlaceDecision::Denied(DenyReason::Quarantined));
+                assert!(e.settlement.is_none());
+            }
+        }
     }
 }
