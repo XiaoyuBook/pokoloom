@@ -163,6 +163,8 @@ pub struct CalibrationConfig {
 
     /// 帧龄与动作因果活性（LivenessGate）硬约束参数。
     pub max_frame_age_ms: u64,
+    #[serde(default = "default_max_baseline_age_ms")]
+    pub max_baseline_age_ms: u64,
     pub latency_upper_bound_ms: u64,
     pub liveness_ttl_ms: u64,
     /// 硬约束：必须为有限正值（> 0），实际判定亦要求位移 > 0 且 >= 该阈值。
@@ -175,6 +177,10 @@ pub struct CalibrationConfig {
 
 fn default_dialog_max_score() -> f64 {
     0.85
+}
+
+fn default_max_baseline_age_ms() -> u64 {
+    500
 }
 
 impl CalibrationConfig {
@@ -260,6 +266,9 @@ impl CalibrationConfig {
         }
         if self.max_frame_age_ms == 0 {
             return Err(invalid("max_frame_age_ms 必须 > 0"));
+        }
+        if self.max_baseline_age_ms == 0 {
+            return Err(invalid("max_baseline_age_ms 必须 > 0"));
         }
         // v4 硬约束：min_move_displacement_px 必须为有限正值，stable_frames 必须 >= 1。
         if !self.min_move_displacement_px.is_finite() || self.min_move_displacement_px <= 0.0 {
@@ -511,6 +520,7 @@ pub fn extract_local_calibration(
         occlusion_watch_roi: spec.occlusion_watch_roi,
         occlusion_max_frame_diff_mad: 22.0,
         max_frame_age_ms: 1000,
+        max_baseline_age_ms: 500,
         latency_upper_bound_ms: 120,
         liveness_ttl_ms: 5000,
         min_move_displacement_px: 3.0,

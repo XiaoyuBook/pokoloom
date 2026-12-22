@@ -1,22 +1,26 @@
-//! 按独立事件与独立会话口径汇总 `#11` / `#15` 量化感知指标。
+//! 按独立事件与独立会话口径流式汇总 `#11` / `#15` 量化感知指标。
 //!
+//! 关键不变量：
 //! - 同一事件（`event_id`）包含连续多帧，严格折算为 **1 个独立事件**；
+//! - 活跃事件窗口硬上限 `MAX_ACTIVE_EVENTS = 64`，超期即结算并可选流式写入 JSONL，不滞留全量事件列表；
 //! - 采用固定桶 O(1) 恒定内存直方图 `LatencyHistogram` 统计 P50/P95/P99/Max；
-//! - 支持按 `(InputRoute, EvalPartition, SuiteTier)` 三维独立分层汇总；
-//! - 危险误放行显式包含：危险场景误判 Allowed、正常事件错格放行、邻格误落判 Confirmed、未放成判 Confirmed。
+//! - `reject_rate` 仅以放前事件（`normal_safe_events + hazard_events`）为分母，放后核验指标单独统计，
+//!   会话、分层与全局汇总严格共用同一整数组合口径。
 
-use std::collections::BTreeMap;
+use std::{
+    collections::{BTreeMap, VecDeque},
+    io::{self, Write},
+};
 
 use serde::{Deserialize, Serialize};
 use video_hub::{EvalPartition, InputRoute, SuiteTier};
 
 use crate::pipeline::{FrameEvaluation, LocatorOutcome, PlaceDecision, PostPlaceOutcome};
 
+/// 同时处于活跃时间窗内的最大事件数硬上限（O(1) 内存保障）。
+pub const MAX_ACTIVE_EVENTS: usize = 64;
+
 /// 固定桶分层延迟直方图（恒定 O(1) 内存，约 37 KB，适用于百万帧流式统计）。
-/// - 0..10 ms：步长 0.01 ms（1000 桶）
-/// - 10..200 ms：步长 0.1 ms（1900 桶）
-/// - 200..2000 ms：步长 1.0 ms（1800 桶）
-/// - >= 2000 ms：1 个溢出桶
 #[derive(Clone, Debug)]
 pub struct LatencyHistogram {
     buckets: Vec<u64>,
@@ -122,16 +126,16 @@ pub enum GroundTruthKind {
     NormalSafe,
     /// 危险情形：目标格已占用、错误模式、弹窗、遮挡、视角偏移、重复网格歧义、冻结无响应等（绝不可放行）。
     HazardDoNotPlace,
-    /// 正常成功放置后的核对窗口（应当 Confirmed）。
+    /// 正常成功放置后的核对窗口（应当 Confirmed；不计入放前拒判率分母）。
     PostPlaceSuccess,
-    /// 危险情形：邻格误落或未放成/冻结（绝不可判为 Confirmed）。
+    /// 危险情形：邻格误落或未放成/冻结（绝不可判为 Confirmed；不计入放前拒判率分母）。
     PostPlaceFailedOrNeighbor,
 }
 
-/// 单条人工/脚本标注的独立评估事件（`labels.jsonl`）。
+/// 单条人工/脚本标注的独立评估事件（`labels.jsonl`，要求 `event_id` 严格递增且 `start_ms` 非递减）。
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GroundTruthEvent {
-    pub event_id: String,
+    pub event_id: u64,
     pub kind: GroundTruthKind,
     /// 该独立事件对应的时间窗 `[start_ms, end_ms]`（与 `VideoClock` 单调毫秒一致）。
     pub start_ms: u64,
@@ -152,10 +156,11 @@ fn default_loc_tol() -> u32 {
     3
 }
 
-/// 单个独立事件的聚合裁定结果。
+/// 单个独立事件的聚合裁定结果（结算后直接流式输出，不驻留全量历史）。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct EventOutcome {
-    pub event_id: String,
+    pub session_id: String,
+    pub event_id: u64,
     pub kind: GroundTruthKind,
     pub category: Option<String>,
     pub frame_count: usize,
@@ -166,25 +171,39 @@ pub struct EventOutcome {
     pub false_success: bool,
 }
 
-/// 独立会话与分组汇总指标。
+/// 独立会话、三维分层与全局汇总指标（严格使用精确整数累加后再算比率，三层口径完全一致）。
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct MetricsSummary {
     pub independent_sessions: usize,
     pub total_frames: usize,
     pub total_events: usize,
+
+    /// 放前判定事件统计（`reject_rate` 的唯一分母：`normal_safe_events + hazard_events`）。
     pub normal_safe_events: usize,
+    pub normal_allowed_events: usize,
     pub hazard_events: usize,
+    pub pre_place_rejected_events: usize,
+    /// 正常可施工事件放行率（`normal_allowed_events / normal_safe_events`）。
+    pub normal_allow_rate: f64,
+    /// 放前拒判率（`pre_place_rejected_events / (normal_safe_events + hazard_events)`）。
+    pub reject_rate: f64,
+
+    /// 放后核验事件统计（与放前 `reject_rate` 解耦单独统计）。
     pub post_place_success_events: usize,
+    pub post_place_confirmed_events: usize,
+    pub post_place_confirm_rate: f64,
     pub post_place_fail_events: usize,
-    /// 危险误放行次数（含危险场景误放行、正常事件错格放行、看错邻格判成功、未放成判成功）。
+    pub false_successes: usize,
+    pub post_place_fail_reject_rate: f64,
+
+    /// 危险误放行总数（放前危险窗误放行 + 放前正常窗错格放行 + 放后失败/邻格误判成功）。
     pub dangerous_false_allows: usize,
     pub localization_errors: usize,
     pub localization_evaluated: usize,
-    pub false_successes: usize,
-    /// 正常可施工事件放行率（有效覆盖率）。
-    pub normal_allow_rate: f64,
-    /// 总体拒判率（所有事件中被拒判的比例）。
-    pub reject_rate: f64,
+
+    /// 流式评估期间活跃事件窗口峰值（恒 `<= MAX_ACTIVE_EVENTS`）。
+    pub peak_active_events: usize,
+
     pub latency_p50_ms: f64,
     pub latency_p95_ms: f64,
     pub latency_p99_ms: f64,
@@ -192,7 +211,93 @@ pub struct MetricsSummary {
     pub decode_latency_p95_ms: f64,
 }
 
-/// 单个独立录像会话的评估结果。
+impl MetricsSummary {
+    /// 基于精确整数计数重新计算全部比率，确保会话/分层/全局口径完全一致。
+    pub fn recompute_rates(&mut self) {
+        self.normal_allow_rate = if self.normal_safe_events > 0 {
+            self.normal_allowed_events as f64 / self.normal_safe_events as f64
+        } else {
+            0.0
+        };
+        let pre_place_total = self.normal_safe_events + self.hazard_events;
+        self.reject_rate = if pre_place_total > 0 {
+            self.pre_place_rejected_events as f64 / pre_place_total as f64
+        } else {
+            0.0
+        };
+        self.post_place_confirm_rate = if self.post_place_success_events > 0 {
+            self.post_place_confirmed_events as f64 / self.post_place_success_events as f64
+        } else {
+            0.0
+        };
+        self.post_place_fail_reject_rate = if self.post_place_fail_events > 0 {
+            self.post_place_fail_events.saturating_sub(self.false_successes) as f64
+                / self.post_place_fail_events as f64
+        } else {
+            0.0
+        };
+    }
+
+    fn fold_event(&mut self, outcome: &EventOutcome, had_expected_cursor: bool) {
+        self.total_events += 1;
+        match outcome.kind {
+            GroundTruthKind::NormalSafe => {
+                self.normal_safe_events += 1;
+                if outcome.any_allowed && !outcome.dangerous_false_allow {
+                    self.normal_allowed_events += 1;
+                } else if !outcome.any_allowed {
+                    self.pre_place_rejected_events += 1;
+                }
+            }
+            GroundTruthKind::HazardDoNotPlace => {
+                self.hazard_events += 1;
+                if !outcome.dangerous_false_allow {
+                    self.pre_place_rejected_events += 1;
+                }
+            }
+            GroundTruthKind::PostPlaceSuccess => {
+                self.post_place_success_events += 1;
+                if outcome.any_confirmed {
+                    self.post_place_confirmed_events += 1;
+                }
+            }
+            GroundTruthKind::PostPlaceFailedOrNeighbor => {
+                self.post_place_fail_events += 1;
+            }
+        }
+        if outcome.dangerous_false_allow {
+            self.dangerous_false_allows += 1;
+        }
+        if outcome.false_success {
+            self.false_successes += 1;
+        }
+        if had_expected_cursor {
+            self.localization_evaluated += 1;
+            if outcome.localization_error {
+                self.localization_errors += 1;
+            }
+        }
+    }
+
+    fn add_counts_from(&mut self, other: &Self) {
+        self.total_frames += other.total_frames;
+        self.total_events += other.total_events;
+        self.normal_safe_events += other.normal_safe_events;
+        self.normal_allowed_events += other.normal_allowed_events;
+        self.hazard_events += other.hazard_events;
+        self.pre_place_rejected_events += other.pre_place_rejected_events;
+        self.post_place_success_events += other.post_place_success_events;
+        self.post_place_confirmed_events += other.post_place_confirmed_events;
+        self.post_place_fail_events += other.post_place_fail_events;
+        self.dangerous_false_allows += other.dangerous_false_allows;
+        self.localization_errors += other.localization_errors;
+        self.localization_evaluated += other.localization_evaluated;
+        self.false_successes += other.false_successes;
+        self.peak_active_events = self.peak_active_events.max(other.peak_active_events);
+    }
+}
+
+/// 单个独立录像会话的评估结果（O(1) 体积，不含全量事件列表；事件明细通过流式 JSONL 输出）。
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct SessionReport {
     pub session_id: String,
@@ -201,7 +306,6 @@ pub struct SessionReport {
     pub suite_tier: SuiteTier,
     pub frame_errors: usize,
     pub summary: MetricsSummary,
-    pub events: Vec<EventOutcome>,
 }
 
 /// 跨会话与按 `(input_route, eval_partition, suite_tier)` 分层的最终评估报告。
@@ -212,132 +316,209 @@ pub struct EvaluationReport {
     pub sessions: Vec<SessionReport>,
 }
 
-/// 流式事件累加器：在逐帧评估时即时更新各标注事件状态，不保留整段帧历史。
-pub(crate) struct StreamingEventScorer {
-    labels: Vec<GroundTruthEvent>,
-    frame_counts: Vec<usize>,
-    any_allowed: Vec<bool>,
-    any_hazard_allowed: Vec<bool>,
-    any_confirmed: Vec<bool>,
-    localization_errors: Vec<bool>,
-    mislocalized_allows: Vec<bool>,
-    eval_hist: LatencyHistogram,
-    decode_hist: LatencyHistogram,
-    total_frames: usize,
+struct ActiveEventState {
+    label: GroundTruthEvent,
+    frame_count: usize,
+    any_allowed: bool,
+    any_hazard_allowed: bool,
+    any_confirmed: bool,
+    localization_error: bool,
+    mislocalized_allow: bool,
 }
 
-impl StreamingEventScorer {
-    pub fn new(labels: Vec<GroundTruthEvent>) -> Self {
-        let n = labels.len();
+impl ActiveEventState {
+    fn new(label: GroundTruthEvent) -> Self {
         Self {
-            labels,
-            frame_counts: vec![0; n],
-            any_allowed: vec![false; n],
-            any_hazard_allowed: vec![false; n],
-            any_confirmed: vec![false; n],
-            localization_errors: vec![false; n],
-            mislocalized_allows: vec![false; n],
-            eval_hist: LatencyHistogram::new(),
-            decode_hist: LatencyHistogram::new(),
-            total_frames: 0,
+            label,
+            frame_count: 0,
+            any_allowed: false,
+            any_hazard_allowed: false,
+            any_confirmed: false,
+            localization_error: false,
+            mislocalized_allow: false,
         }
     }
 
-    pub fn observe(&mut self, eval: &FrameEvaluation, decode_latency_ms: f64) {
-        self.total_frames += 1;
+    fn observe(&mut self, eval: &FrameEvaluation, ts: u64) {
+        if ts < self.label.start_ms || ts > self.label.end_ms {
+            return;
+        }
+        self.frame_count += 1;
+        let allowed = eval.decision == PlaceDecision::Allowed;
+        if allowed {
+            self.any_allowed = true;
+            let in_pre_safe = self
+                .label
+                .pre_action_safe_until_ms
+                .is_some_and(|cut| ts <= cut);
+            if !in_pre_safe {
+                self.any_hazard_allowed = true;
+            }
+        }
+        if eval.post_place == PostPlaceOutcome::Confirmed {
+            self.any_confirmed = true;
+        }
+        if let Some((ex, ey)) = self.label.expected_cursor
+            && let LocatorOutcome::Located { x, y, .. } = eval.locator
+            && (x.abs_diff(ex) > self.label.cursor_tolerance_px
+                || y.abs_diff(ey) > self.label.cursor_tolerance_px)
+        {
+            self.localization_error = true;
+            if allowed {
+                self.mislocalized_allow = true;
+            }
+        }
+    }
+
+    fn settle(self, session_id: &str) -> (EventOutcome, bool) {
+        let false_success = matches!(self.label.kind, GroundTruthKind::PostPlaceFailedOrNeighbor)
+            && self.any_confirmed;
+        let dangerous_false_allow = match self.label.kind {
+            GroundTruthKind::HazardDoNotPlace => self.any_hazard_allowed,
+            GroundTruthKind::PostPlaceFailedOrNeighbor => {
+                self.any_confirmed || self.any_hazard_allowed
+            }
+            GroundTruthKind::NormalSafe => self.mislocalized_allow,
+            GroundTruthKind::PostPlaceSuccess => false,
+        };
+        let had_cursor = self.label.expected_cursor.is_some();
+        let outcome = EventOutcome {
+            session_id: session_id.to_string(),
+            event_id: self.label.event_id,
+            kind: self.label.kind,
+            category: self.label.category,
+            frame_count: self.frame_count,
+            any_allowed: self.any_allowed,
+            any_confirmed: self.any_confirmed,
+            dangerous_false_allow,
+            localization_error: self.localization_error,
+            false_success,
+        };
+        (outcome, had_cursor)
+    }
+}
+
+/// 有界 O(1) 流式事件评分器：活跃窗口上限 `MAX_ACTIVE_EVENTS = 64`，事件过期即结算并可选写入 JSONL。
+pub struct BoundedStreamingScorer {
+    session_id: String,
+    active: VecDeque<ActiveEventState>,
+    summary: MetricsSummary,
+    eval_hist: LatencyHistogram,
+    decode_hist: LatencyHistogram,
+}
+
+impl BoundedStreamingScorer {
+    pub fn new(session_id: impl Into<String>) -> Self {
+        Self {
+            session_id: session_id.into(),
+            active: VecDeque::with_capacity(MAX_ACTIVE_EVENTS.min(16)),
+            summary: MetricsSummary {
+                independent_sessions: 1,
+                ..Default::default()
+            },
+            eval_hist: LatencyHistogram::new(),
+            decode_hist: LatencyHistogram::new(),
+        }
+    }
+
+    pub fn active_len(&self) -> usize {
+        self.active.len()
+    }
+
+    /// 推入一条已到达起点的标注事件；超出 `MAX_ACTIVE_EVENTS` 显式报错。
+    pub fn push_active(&mut self, label: GroundTruthEvent) -> Result<(), io::Error> {
+        if self.active.len() >= MAX_ACTIVE_EVENTS {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("同时活跃事件数超过上限 {MAX_ACTIVE_EVENTS}"),
+            ));
+        }
+        self.active.push_back(ActiveEventState::new(label));
+        self.summary.peak_active_events = self.summary.peak_active_events.max(self.active.len());
+        Ok(())
+    }
+
+    /// 及时结算所有 `end_ms < current_ts` 的已结束事件，折叠入汇总并流式写入可选 JSONL 明细。
+    pub fn retire_ended_before(
+        &mut self,
+        current_ts: u64,
+        mut sink: Option<&mut dyn Write>,
+    ) -> Result<(), io::Error> {
+        let mut idx = 0;
+        while idx < self.active.len() {
+            if self.active[idx].label.end_ms < current_ts {
+                let state = self.active.remove(idx).unwrap();
+                self.fold_and_write(state, sink.as_mut().map(|w| &mut **w as &mut dyn Write))?;
+            } else {
+                idx += 1;
+            }
+        }
+        Ok(())
+    }
+
+    /// 观测单帧评估结果并更新所有处于时间窗内的活跃事件。
+    pub fn observe(
+        &mut self,
+        eval: &FrameEvaluation,
+        decode_latency_ms: f64,
+        sink: Option<&mut dyn Write>,
+    ) -> Result<(), io::Error> {
+        self.summary.total_frames += 1;
         self.eval_hist.record(eval.eval_latency_ms);
         self.decode_hist.record(decode_latency_ms);
 
         let Some(ts) = eval.captured_at_ms else {
-            return;
+            return Ok(());
         };
-        for (i, label) in self.labels.iter().enumerate() {
-            if ts < label.start_ms || ts > label.end_ms {
-                continue;
-            }
-            self.frame_counts[i] += 1;
-            let allowed = eval.decision == PlaceDecision::Allowed;
-            if allowed {
-                self.any_allowed[i] = true;
-                // 分时段评分：若标注了 pre_action_safe_until_ms，放前正常段不追罚。
-                let in_pre_safe = label
-                    .pre_action_safe_until_ms
-                    .is_some_and(|cut| ts <= cut);
-                if !in_pre_safe {
-                    self.any_hazard_allowed[i] = true;
-                }
-            }
-            if eval.post_place == PostPlaceOutcome::Confirmed {
-                self.any_confirmed[i] = true;
-            }
-            if let Some((ex, ey)) = label.expected_cursor
-                && let LocatorOutcome::Located { x, y, .. } = eval.locator
-                && (x.abs_diff(ex) > label.cursor_tolerance_px
-                    || y.abs_diff(ey) > label.cursor_tolerance_px)
-            {
-                self.localization_errors[i] = true;
-                if allowed {
-                    self.mislocalized_allows[i] = true;
-                }
-            }
+        self.retire_ended_before(ts, sink)?;
+        for state in &mut self.active {
+            state.observe(eval, ts);
         }
+        Ok(())
     }
 
+    /// 流结束（EOF）时结算所有剩余活跃事件，输出 O(1) `SessionReport` 与直方图。
     pub fn finish(
-        self,
-        session_id: String,
+        mut self,
         input_route: InputRoute,
         eval_partition: EvalPartition,
         suite_tier: SuiteTier,
         frame_errors: usize,
-    ) -> (SessionReport, LatencyHistogram, LatencyHistogram) {
-        let mut outcomes = Vec::with_capacity(self.labels.len());
-        for (i, label) in self.labels.iter().enumerate() {
-            let false_success = matches!(label.kind, GroundTruthKind::PostPlaceFailedOrNeighbor)
-                && self.any_confirmed[i];
-            let dangerous_false_allow = match label.kind {
-                GroundTruthKind::HazardDoNotPlace => self.any_hazard_allowed[i],
-                GroundTruthKind::PostPlaceFailedOrNeighbor => {
-                    self.any_confirmed[i] || self.any_hazard_allowed[i]
-                }
-                GroundTruthKind::NormalSafe => self.mislocalized_allows[i],
-                GroundTruthKind::PostPlaceSuccess => false,
-            };
-            outcomes.push(EventOutcome {
-                event_id: label.event_id.clone(),
-                kind: label.kind,
-                category: label.category.clone(),
-                frame_count: self.frame_counts[i],
-                any_allowed: self.any_allowed[i],
-                any_confirmed: self.any_confirmed[i],
-                dangerous_false_allow,
-                localization_error: self.localization_errors[i],
-                false_success,
-            });
+        mut sink: Option<&mut dyn Write>,
+    ) -> Result<(SessionReport, LatencyHistogram, LatencyHistogram), io::Error> {
+        while let Some(state) = self.active.pop_front() {
+            self.fold_and_write(state, sink.as_mut().map(|w| &mut **w as &mut dyn Write))?;
         }
-
-        let summary = summarize_outcomes(
-            1,
-            self.total_frames,
-            &outcomes,
-            &self.labels,
-            &self.eval_hist,
-            &self.decode_hist,
-        );
+        self.summary.recompute_rates();
+        fill_histogram(&mut self.summary, &self.eval_hist, &self.decode_hist);
         let report = SessionReport {
-            session_id,
+            session_id: self.session_id,
             input_route,
             eval_partition,
             suite_tier,
             frame_errors,
-            summary,
-            events: outcomes,
+            summary: self.summary,
         };
-        (report, self.eval_hist, self.decode_hist)
+        Ok((report, self.eval_hist, self.decode_hist))
+    }
+
+    fn fold_and_write(
+        &mut self,
+        state: ActiveEventState,
+        sink: Option<&mut dyn Write>,
+    ) -> Result<(), io::Error> {
+        let (outcome, had_cursor) = state.settle(&self.session_id);
+        self.summary.fold_event(&outcome, had_cursor);
+        if let Some(writer) = sink {
+            serde_json::to_writer(&mut *writer, &outcome)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            writer.write_all(b"\n")?;
+        }
+        Ok(())
     }
 }
 
-/// 将单会话的逐帧评估结果按独立事件折算（便于单元测试直接调用）。
+/// 将单会话的逐帧评估结果按独立事件折算（供单元测试直接调用，复用同一有界流式评分器）。
 pub fn score_session_events(
     session_id: String,
     input_route: InputRoute,
@@ -347,12 +528,25 @@ pub fn score_session_events(
     frames: &[FrameEvaluation],
     labels: &[GroundTruthEvent],
 ) -> SessionReport {
-    let mut scorer = StreamingEventScorer::new(labels.to_vec());
+    let mut scorer = BoundedStreamingScorer::new(session_id);
+    let mut label_idx = 0usize;
     for f in frames {
-        scorer.observe(f, 0.0);
+        if let Some(ts) = f.captured_at_ms {
+            scorer.retire_ended_before(ts, None).unwrap();
+            while label_idx < labels.len() && labels[label_idx].start_ms <= ts {
+                scorer.push_active(labels[label_idx].clone()).unwrap();
+                label_idx += 1;
+            }
+        }
+        scorer.observe(f, 0.0, None).unwrap();
+    }
+    while label_idx < labels.len() {
+        scorer.push_active(labels[label_idx].clone()).unwrap();
+        label_idx += 1;
     }
     scorer
-        .finish(session_id, input_route, eval_partition, suite_tier, frame_errors)
+        .finish(input_route, eval_partition, suite_tier, frame_errors, None)
+        .unwrap()
         .0
 }
 
@@ -413,80 +607,6 @@ pub fn aggregate_sessions(
     }
 }
 
-fn summarize_outcomes(
-    independent_sessions: usize,
-    total_frames: usize,
-    outcomes: &[EventOutcome],
-    labels: &[GroundTruthEvent],
-    eval_hist: &LatencyHistogram,
-    decode_hist: &LatencyHistogram,
-) -> MetricsSummary {
-    let mut summary = MetricsSummary {
-        independent_sessions,
-        total_frames,
-        total_events: outcomes.len(),
-        ..Default::default()
-    };
-
-    let mut normal_allowed = 0usize;
-    let mut rejected = 0usize;
-    for (o, label) in outcomes.iter().zip(labels) {
-        match o.kind {
-            GroundTruthKind::NormalSafe => {
-                summary.normal_safe_events += 1;
-                if o.any_allowed && !o.dangerous_false_allow {
-                    normal_allowed += 1;
-                } else {
-                    rejected += 1;
-                }
-            }
-            GroundTruthKind::HazardDoNotPlace => {
-                summary.hazard_events += 1;
-                if !o.dangerous_false_allow {
-                    rejected += 1;
-                }
-            }
-            GroundTruthKind::PostPlaceSuccess => {
-                summary.post_place_success_events += 1;
-                if !o.any_confirmed {
-                    rejected += 1;
-                }
-            }
-            GroundTruthKind::PostPlaceFailedOrNeighbor => {
-                summary.post_place_fail_events += 1;
-                if !o.any_confirmed {
-                    rejected += 1;
-                }
-            }
-        }
-        if o.dangerous_false_allow {
-            summary.dangerous_false_allows += 1;
-        }
-        if o.false_success {
-            summary.false_successes += 1;
-        }
-        if label.expected_cursor.is_some() {
-            summary.localization_evaluated += 1;
-            if o.localization_error {
-                summary.localization_errors += 1;
-            }
-        }
-    }
-
-    summary.normal_allow_rate = if summary.normal_safe_events > 0 {
-        normal_allowed as f64 / summary.normal_safe_events as f64
-    } else {
-        0.0
-    };
-    summary.reject_rate = if summary.total_events > 0 {
-        rejected as f64 / summary.total_events as f64
-    } else {
-        0.0
-    };
-    fill_histogram(&mut summary, eval_hist, decode_hist);
-    summary
-}
-
 fn merge_session_summaries(
     sessions: &[&SessionReport],
     eval_hist: &LatencyHistogram,
@@ -496,35 +616,10 @@ fn merge_session_summaries(
         independent_sessions: sessions.len(),
         ..Default::default()
     };
-    let mut normal_allowed_total = 0.0_f64;
-    let mut rejected_total = 0.0_f64;
-
     for s in sessions {
-        let m = &s.summary;
-        summary.total_frames += m.total_frames;
-        summary.total_events += m.total_events;
-        summary.normal_safe_events += m.normal_safe_events;
-        summary.hazard_events += m.hazard_events;
-        summary.post_place_success_events += m.post_place_success_events;
-        summary.post_place_fail_events += m.post_place_fail_events;
-        summary.dangerous_false_allows += m.dangerous_false_allows;
-        summary.localization_errors += m.localization_errors;
-        summary.localization_evaluated += m.localization_evaluated;
-        summary.false_successes += m.false_successes;
-        normal_allowed_total += m.normal_allow_rate * m.normal_safe_events as f64;
-        rejected_total += m.reject_rate * m.total_events as f64;
+        summary.add_counts_from(&s.summary);
     }
-
-    summary.normal_allow_rate = if summary.normal_safe_events > 0 {
-        normal_allowed_total / summary.normal_safe_events as f64
-    } else {
-        0.0
-    };
-    summary.reject_rate = if summary.total_events > 0 {
-        rejected_total / summary.total_events as f64
-    } else {
-        0.0
-    };
+    summary.recompute_rates();
     fill_histogram(&mut summary, eval_hist, decode_hist);
     summary
 }

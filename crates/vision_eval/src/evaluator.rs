@@ -3,13 +3,15 @@
 //! 恒定 O(1) 内存不变量：
 //! - 帧流：逐帧从 `RecordingReader` / `FreezeInjectingReader` 读取并按需单帧解码，不保留整段帧缓冲；
 //! - 动作流：`actions.jsonl` 按行流式读取（单行上限 64 KiB），仅保存 `(last_event_id, last_at_ms)` 验证严格递增去重；
+//! - 真值流：`labels.jsonl` 按行流式读取（单行上限 64 KiB），活跃事件窗硬上限 `MAX_ACTIVE_EVENTS = 64`，
+//!   事件结束立即结算并可选流式写出 JSONL 明细；
 //! - 延迟统计：固定桶 `LatencyHistogram`（恒定约 37 KB）；
-//! - 异常门禁：未完成会话、EOF 截断、损坏/严格解码失败、重复或逆序 `event_id`、重复 `session_id` 一律返回 `Err`。
+//! - 异常门禁：未完成会话、EOF 帧数/字节不符、损坏/严格解码失败、重复或逆序 `event_id`、重复 `session_id` 一律返回 `Err`。
 
 use std::{
     collections::HashSet,
     fs::File,
-    io::{self, BufRead, BufReader},
+    io::{self, BufRead, BufReader, Write},
     path::Path,
     time::Instant,
 };
@@ -22,15 +24,15 @@ use video_hub::{
 use crate::{
     calibration::LoadedCalibration,
     metrics::{
-        EvaluationReport, GroundTruthEvent, LatencyHistogram, SessionReport, StreamingEventScorer,
-        aggregate_sessions,
+        BoundedStreamingScorer, EvaluationReport, GroundTruthEvent, LatencyHistogram,
+        SessionReport, aggregate_sessions,
     },
     pipeline::{FrameInput, PerceptionPipeline},
 };
 
 const MAX_EVENT_LINE_BYTES: usize = 64 * 1024;
 
-/// 单会话离线流式评估结果（仅保留轻量汇总与固定桶直方图，不持有整段帧列表）。
+/// 单会话离线流式评估结果（仅保留 O(1) 轻量汇总与固定桶直方图，不持有整段帧或事件列表）。
 #[derive(Clone, Debug)]
 pub struct SessionEvalDetail {
     pub report: SessionReport,
@@ -148,62 +150,198 @@ impl StreamingActionReader {
     }
 }
 
-/// 读取 `labels.jsonl`（若不存在返回空列表）。
-pub fn read_ground_truth_labels(
-    path: impl AsRef<Path>,
-) -> Result<Vec<GroundTruthEvent>, io::Error> {
-    let path = path.as_ref();
-    if !path.exists() {
+/// 按行流式扫描 `actions.jsonl` 解析 `--freeze-after-action` 窗口，O(1) 内存不加载整份动作数组。
+pub fn resolve_freeze_windows_streaming(
+    actions_path: impl AsRef<Path>,
+    specs: &[(u64, u64, u64)],
+) -> Result<Vec<FreezeWindow>, io::Error> {
+    if specs.is_empty() {
         return Ok(Vec::new());
     }
-    let file = File::open(path)?;
-    let reader = BufReader::new(file);
-    let mut events = Vec::new();
-    let mut seen_ids = HashSet::new();
-    for line in reader.lines() {
-        let line = line?;
-        if line.len() > MAX_EVENT_LINE_BYTES {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                "labels.jsonl 单行长度超出 64 KiB 上限",
-            ));
+    let mut reader = StreamingActionReader::open(actions_path)?;
+    let mut windows = Vec::with_capacity(specs.len());
+    while let Some(ev) = reader.read_next_checked()? {
+        for &(target_id, offset_ms, duration_ms) in specs {
+            if ev.event_id == target_id {
+                let start = ev.at_ms.saturating_add(offset_ms);
+                let end = start.saturating_add(duration_ms);
+                windows.push(FreezeWindow {
+                    start_at_ms: start,
+                    end_at_ms: end,
+                });
+            }
         }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let ev: GroundTruthEvent = serde_json::from_str(trimmed)
-            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
-        if !seen_ids.insert(ev.event_id.clone()) {
-            return Err(io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("labels.jsonl 存在重复 event_id: {}", ev.event_id),
-            ));
-        }
-        events.push(ev);
     }
-    Ok(events)
+    Ok(windows)
 }
 
-/// 严格逐帧流式评估单个录制目录（支持可选冻结注入窗与真值标注文件）。
-///
-/// 任何未完成会话、EOF 帧数/字节不符、损坏/严格解码失败、`frame_seq`/时间回退、
-/// 或重复/逆序 `event_id` 均显式返回 `Err`。
+/// 严格递增流式真值标签读取器（O(1) 内存精确去重与逆序检出，绝不一次性加载全量 `labels.jsonl`）。
+pub struct StreamingLabelReader {
+    reader: Option<BufReader<File>>,
+    peeked: Option<GroundTruthEvent>,
+    last_event_id: Option<u64>,
+    last_start_ms: Option<u64>,
+    line_buf: String,
+}
+
+impl StreamingLabelReader {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, io::Error> {
+        let path = path.as_ref();
+        let reader = if path.exists() {
+            Some(BufReader::new(File::open(path)?))
+        } else {
+            None
+        };
+        Ok(Self {
+            reader,
+            peeked: None,
+            last_event_id: None,
+            last_start_ms: None,
+            line_buf: String::new(),
+        })
+    }
+
+    fn read_next_checked(&mut self) -> Result<Option<GroundTruthEvent>, io::Error> {
+        let Some(reader) = self.reader.as_mut() else {
+            return Ok(None);
+        };
+        loop {
+            self.line_buf.clear();
+            let n = reader.read_line(&mut self.line_buf)?;
+            if n == 0 {
+                return Ok(None);
+            }
+            if n > MAX_EVENT_LINE_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("labels.jsonl 单行长度 {n} 超出上限 {MAX_EVENT_LINE_BYTES}"),
+                ));
+            }
+            let trimmed = self.line_buf.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let ev: GroundTruthEvent = serde_json::from_str(trimmed)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            if ev.event_id == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "labels.jsonl 的 event_id 必须为正整数 (>= 1)",
+                ));
+            }
+            if ev.start_ms > ev.end_ms {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "labels.jsonl 事件 {} 时间窗无效: start_ms({}) > end_ms({})",
+                        ev.event_id, ev.start_ms, ev.end_ms
+                    ),
+                ));
+            }
+            if let Some(prev_id) = self.last_event_id
+                && ev.event_id <= prev_id
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "labels.jsonl 存在重复或逆序 event_id: {prev_id} -> {}",
+                        ev.event_id
+                    ),
+                ));
+            }
+            if let Some(prev_start) = self.last_start_ms
+                && ev.start_ms < prev_start
+            {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!(
+                        "labels.jsonl 存在逆序 start_ms: {prev_start} -> {}",
+                        ev.start_ms
+                    ),
+                ));
+            }
+            self.last_event_id = Some(ev.event_id);
+            self.last_start_ms = Some(ev.start_ms);
+            return Ok(Some(ev));
+        }
+    }
+
+    /// 推入所有 `start_ms <= frame_ts` 的标注事件到有界活跃窗（推入前先结算已过期的旧事件）。
+    pub fn admit_up_to(
+        &mut self,
+        scorer: &mut BoundedStreamingScorer,
+        frame_ts: u64,
+        mut sink: Option<&mut dyn Write>,
+    ) -> Result<(), io::Error> {
+        scorer.retire_ended_before(frame_ts, sink.as_mut().map(|w| &mut **w as &mut dyn Write))?;
+        loop {
+            if self.peeked.is_none() {
+                self.peeked = self.read_next_checked()?;
+            }
+            match self.peeked.as_ref() {
+                Some(ev) if ev.start_ms <= frame_ts => {
+                    let ev = self.peeked.take().unwrap();
+                    scorer.push_active(ev)?;
+                    // 若事件在当前帧之前就已结束（零命中），立即结算以防占用活跃槽位。
+                    scorer.retire_ended_before(
+                        frame_ts,
+                        sink.as_mut().map(|w| &mut **w as &mut dyn Write),
+                    )?;
+                }
+                _ => return Ok(()),
+            }
+        }
+    }
+
+    /// 流结束时逐条校验并结算所有尚未进入活跃窗的尾部标签。
+    pub fn drain_into_scorer(
+        &mut self,
+        scorer: &mut BoundedStreamingScorer,
+        mut sink: Option<&mut dyn Write>,
+    ) -> Result<(), io::Error> {
+        if let Some(ev) = self.peeked.take() {
+            scorer.push_active(ev)?;
+            scorer.retire_ended_before(
+                u64::MAX,
+                sink.as_mut().map(|w| &mut **w as &mut dyn Write),
+            )?;
+        }
+        while let Some(ev) = self.read_next_checked()? {
+            scorer.push_active(ev)?;
+            scorer.retire_ended_before(
+                u64::MAX,
+                sink.as_mut().map(|w| &mut **w as &mut dyn Write),
+            )?;
+        }
+        Ok(())
+    }
+}
+
+/// 严格逐帧流式评估单个录制目录（支持可选冻结注入窗、真值标注与流式事件明细输出）。
 pub fn evaluate_recording_dir(
     recording_dir: impl AsRef<Path>,
     calibration: Option<LoadedCalibration>,
     freeze_windows: Vec<FreezeWindow>,
     labels_path: Option<&Path>,
 ) -> Result<SessionEvalDetail, Box<dyn std::error::Error>> {
+    evaluate_recording_dir_with_sink(recording_dir, calibration, freeze_windows, labels_path, None)
+}
+
+/// 带流式 JSONL 事件明细输出口 (`events_sink`) 的单会话评估。
+pub fn evaluate_recording_dir_with_sink(
+    recording_dir: impl AsRef<Path>,
+    calibration: Option<LoadedCalibration>,
+    freeze_windows: Vec<FreezeWindow>,
+    labels_path: Option<&Path>,
+    mut events_sink: Option<&mut dyn Write>,
+) -> Result<SessionEvalDetail, Box<dyn std::error::Error>> {
     let dir = recording_dir.as_ref();
     let manifest = read_manifest(dir)?;
     let mut action_reader = StreamingActionReader::open(dir.join(&manifest.actions_file))?;
 
     let default_labels = dir.join("labels.jsonl");
-    let labels = match labels_path {
-        Some(p) => read_ground_truth_labels(p)?,
-        None => read_ground_truth_labels(&default_labels)?,
-    };
+    let effective_labels = labels_path.unwrap_or(&default_labels);
+    let mut label_reader = StreamingLabelReader::open(effective_labels)?;
 
     let reader = RecordingReader::open_dir(dir)?;
     let mut stream = FreezeInjectingReader::new(reader, freeze_windows);
@@ -211,11 +349,17 @@ pub fn evaluate_recording_dir(
         Some(cal) => PerceptionPipeline::new(cal),
         None => PerceptionPipeline::uncalibrated(),
     };
-    let mut scorer = StreamingEventScorer::new(labels);
+    let mut scorer = BoundedStreamingScorer::new(&manifest.session_id);
 
     while let Some(item) = stream.next_frame() {
         let sf = item?;
         action_reader.dispatch_up_to(&mut pipeline, sf.captured_at_ms)?;
+        label_reader.admit_up_to(
+            &mut scorer,
+            sf.captured_at_ms,
+            events_sink.as_mut().map(|w| &mut **w as &mut dyn Write),
+        )?;
+
         let decode_start = Instant::now();
         let raw = sf.decode_raw(&manifest.source_id)?;
         let decode_ms = decode_start.elapsed().as_secs_f64() * 1000.0;
@@ -223,17 +367,28 @@ pub fn evaluate_recording_dir(
             frame: &raw,
             eval_now_ms: None,
         });
-        scorer.observe(&eval, decode_ms);
+        scorer.observe(
+            &eval,
+            decode_ms,
+            events_sink.as_mut().map(|w| &mut **w as &mut dyn Write),
+        )?;
     }
+
+    // 流结束：显式结算未决动作、校验剩余动作行并流式结算剩余事件标签。
+    let _eof_settlement = pipeline.finish_stream();
     action_reader.drain_and_verify_remaining()?;
+    label_reader.drain_into_scorer(
+        &mut scorer,
+        events_sink.as_mut().map(|w| &mut **w as &mut dyn Write),
+    )?;
 
     let (report, eval_hist, decode_hist) = scorer.finish(
-        manifest.session_id,
         manifest.input_route,
         manifest.eval_partition,
         manifest.suite_tier,
         0,
-    );
+        events_sink,
+    )?;
     Ok(SessionEvalDetail {
         report,
         eval_hist,
@@ -248,6 +403,23 @@ pub fn evaluate_sessions(
     freeze_windows_per_session: &[Vec<FreezeWindow>],
     labels_per_session: &[Option<&Path>],
 ) -> Result<EvaluationReport, Box<dyn std::error::Error>> {
+    evaluate_sessions_with_sink(
+        dirs,
+        calibration,
+        freeze_windows_per_session,
+        labels_per_session,
+        None,
+    )
+}
+
+/// 带流式事件明细输出口 (`events_sink`) 的多会话批量评估。
+pub fn evaluate_sessions_with_sink(
+    dirs: &[impl AsRef<Path>],
+    calibration: Option<LoadedCalibration>,
+    freeze_windows_per_session: &[Vec<FreezeWindow>],
+    labels_per_session: &[Option<&Path>],
+    mut events_sink: Option<&mut dyn Write>,
+) -> Result<EvaluationReport, Box<dyn std::error::Error>> {
     let mut seen_sessions = HashSet::new();
     let mut reports = Vec::with_capacity(dirs.len());
     let mut eval_hists = Vec::with_capacity(dirs.len());
@@ -259,7 +431,13 @@ pub fn evaluate_sessions(
             .cloned()
             .unwrap_or_default();
         let labels = labels_per_session.get(idx).copied().flatten();
-        let detail = evaluate_recording_dir(dir, calibration.clone(), windows, labels)?;
+        let detail = evaluate_recording_dir_with_sink(
+            dir,
+            calibration.clone(),
+            windows,
+            labels,
+            events_sink.as_mut().map(|w| &mut **w as &mut dyn Write),
+        )?;
         if !seen_sessions.insert(detail.report.session_id.clone()) {
             return Err(format!(
                 "检测到重复导入或跨集复用的 session_id: {}",

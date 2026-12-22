@@ -625,3 +625,53 @@ fn eof_completeness_checks_reject_incomplete_and_boundary_truncated_sessions() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[test]
+fn repro_bug3_open_dir_must_refuse_overwrite_and_preserve_existing_bundle_files() {
+    let dir = temp_dir("refuse_overwrite");
+    let clock = VirtualVideoClock::new(500);
+    let hub = LatestFrameHub::new(NonZeroUsize::new(2).unwrap());
+    let generation = hub.generation();
+    let manifest = RecordingManifest::new(
+        "sess-orig",
+        "test-raw",
+        InputRoute::Gamepad,
+        SuiteTier::MustPass,
+    );
+    let recorder =
+        BoundedRecorder::open_dir(&dir, manifest, RecordingLimits::default(), None).unwrap();
+    let guard = hub.attach_recorder(generation, &recorder).unwrap();
+    for seq in 1..=3u64 {
+        hub.publish(raw_rgba_frame(generation, seq, clock.now_ms(), seq as u8 * 10))
+            .unwrap();
+        if seq == 2 {
+            recorder
+                .record_action(ActionKind::Move, &clock, Some("orig".into()))
+                .unwrap();
+        }
+        clock.advance_ms(20);
+    }
+    drop(guard);
+    let stats = recorder.finish();
+    assert_eq!(stats.written_frames, 3);
+
+    let orig_manifest = std::fs::read(dir.join("manifest.json")).unwrap();
+    let orig_frames = std::fs::read(dir.join("frames.bin")).unwrap();
+    let orig_actions = std::fs::read(dir.join("actions.jsonl")).unwrap();
+
+    // 重复向同一目录打开录制器必须被拒绝，且绝不得破坏旧目录中的任何文件！
+    let second_manifest = RecordingManifest::new(
+        "sess-overwrite-attempt",
+        "test-raw",
+        InputRoute::Mouse,
+        SuiteTier::Exploratory,
+    );
+    let reopen = BoundedRecorder::open_dir(&dir, second_manifest, RecordingLimits::default(), None);
+    assert!(reopen.is_err(), "reopening an existing recording dir must fail");
+    assert_eq!(std::fs::read(dir.join("manifest.json")).unwrap(), orig_manifest);
+    assert_eq!(std::fs::read(dir.join("frames.bin")).unwrap(), orig_frames);
+    assert_eq!(std::fs::read(dir.join("actions.jsonl")).unwrap(), orig_actions);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+

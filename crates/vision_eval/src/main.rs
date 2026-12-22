@@ -3,8 +3,9 @@
 #![forbid(unsafe_code)]
 
 use std::{
-    env, fs,
-    io::{self, BufRead},
+    env,
+    fs::{self, File},
+    io::{self, BufRead, BufWriter, Write},
     num::NonZeroUsize,
     path::{Path, PathBuf},
     process::ExitCode,
@@ -17,15 +18,15 @@ use std::{
 };
 
 use video_hub::{
-    ActionKind, BoundedRecorder, CaptureSource, FreezeWindow, InputRoute, RecordingLimits,
-    RecordingManifest, RecordingReader, RecordingWarning, SuiteTier, SystemVideoClock,
-    VideoCapture,
-    recording::read_actions,
+    ActionKind, BoundedRecorder, CaptureSource, EvalPartition, FreezeWindow, InputRoute,
+    RecordingLimits, RecordingManifest, RecordingReader, RecordingWarning, SuiteTier,
+    SystemVideoClock, VideoCapture,
+    recording::read_manifest,
     synthetic::{Fault, SyntheticSource},
 };
 use vision_eval::{
     calibration::{LoadedCalibration, LocalCalibrationCropSpec, RectCfg, extract_local_calibration},
-    evaluator::evaluate_sessions,
+    evaluator::{evaluate_sessions_with_sink, resolve_freeze_windows_streaming},
 };
 use vision_ops::pixel::{ImageView, PixelFormat, Plane, Rect, RgbaImage, decode_image};
 
@@ -68,6 +69,7 @@ fn print_usage() {
         --device <ID>                         设备路径或窗口句柄（缺省取首个可用设备）
         --session-id <ID>                     独立会话标识（默认 session-1）
         --route <gamepad|mouse>               输入路线（默认 gamepad）
+        --partition <tuning|holdout>          调参/留出分集（默认 holdout）
         --tier <must-pass|exploratory>        测试集分层（默认 must-pass）
         --width <N> --height <N> --fps <N>    可选请求采集分辨率与帧率
         --max-frames-buf <N>                  有界队列最大帧数（默认 64）
@@ -92,7 +94,8 @@ fn print_usage() {
         --calibration <FILE>                         本地 calibration.json（缺省则以未标定失败安全模式运行）
         --labels <FILE>                              可选外部 labels.jsonl（缺省读各录制目录下的 labels.jsonl）
         --freeze-window <START_MS:END_MS>            注入绝对时间冻结窗（可重复）
-        --freeze-after-action <EVENT_ID:OFF:DUR_MS>  按动作事件 ID 注入冻结窗（可重复）
+        --freeze-after-action <EVENT_ID:OFF:DUR_MS>  按动作事件 ID 注入冻结窗（可重复，流式解析）
+        --events-out <EVENTS_JSONL>                  可选流式事件明细 JSONL 输出路径
         --out <REPORT_JSON>                          保存 JSON 汇总报告路径"
     );
 }
@@ -147,6 +150,7 @@ fn cmd_record(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut device_id: Option<String> = None;
     let mut session_id = "session-1".to_string();
     let mut route = InputRoute::Gamepad;
+    let mut partition = EvalPartition::Holdout;
     let mut tier = SuiteTier::MustPass;
     let mut width: Option<u32> = None;
     let mut height: Option<u32> = None;
@@ -170,6 +174,7 @@ fn cmd_record(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "--device" => device_id = Some(next(&mut i)?),
             "--session-id" => session_id = next(&mut i)?,
             "--route" => route = parse_route(&next(&mut i)?)?,
+            "--partition" => partition = parse_partition(&next(&mut i)?)?,
             "--tier" => tier = parse_tier(&next(&mut i)?)?,
             "--width" => width = Some(next(&mut i)?.parse()?),
             "--height" => height = Some(next(&mut i)?.parse()?),
@@ -200,7 +205,8 @@ fn cmd_record(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         fps,
     )?;
 
-    let manifest = RecordingManifest::new(&session_id, &backend, route, tier);
+    let manifest =
+        RecordingManifest::new(&session_id, &backend, route, tier).with_partition(partition);
     let recorder = Arc::new(BoundedRecorder::open_dir(
         &out_dir,
         manifest,
@@ -484,6 +490,7 @@ fn cmd_eval(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     let mut labels_path: Option<PathBuf> = None;
     let mut raw_windows: Vec<FreezeWindow> = Vec::new();
     let mut action_windows: Vec<(u64, u64, u64)> = Vec::new();
+    let mut events_out: Option<PathBuf> = None;
     let mut out_report: Option<PathBuf> = None;
 
     let mut i = 0;
@@ -501,6 +508,7 @@ fn cmd_eval(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             "--labels" => labels_path = Some(PathBuf::from(next(&mut i)?)),
             "--freeze-window" => raw_windows.push(parse_freeze_window(&next(&mut i)?)?),
             "--freeze-after-action" => action_windows.push(parse_freeze_after_action(&next(&mut i)?)?),
+            "--events-out" => events_out = Some(PathBuf::from(next(&mut i)?)),
             "--out" => out_report = Some(PathBuf::from(next(&mut i)?)),
             other => return Err(format!("eval 未知参数: {other}").into()),
         }
@@ -529,12 +537,12 @@ fn cmd_eval(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     for rec in &recordings {
         let mut session_windows = raw_windows.clone();
         if !action_windows.is_empty() {
-            let actions = read_actions(rec)?;
-            for &(event_id, off_ms, dur_ms) in &action_windows {
-                if let Some(w) = FreezeWindow::after_action(&actions, event_id, off_ms, dur_ms) {
-                    session_windows.push(w);
-                }
-            }
+            let manifest = read_manifest(rec)?;
+            let resolved = resolve_freeze_windows_streaming(
+                rec.join(&manifest.actions_file),
+                &action_windows,
+            )?;
+            session_windows.extend(resolved);
         }
         windows_per_session.push(session_windows);
     }
@@ -543,7 +551,27 @@ fn cmd_eval(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         .iter()
         .map(|_| labels_path.as_deref())
         .collect();
-    let report = evaluate_sessions(&recordings, calibration, &windows_per_session, &labels_slice)?;
+    let mut events_writer = match &events_out {
+        Some(path) => {
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+            {
+                fs::create_dir_all(parent)?;
+            }
+            Some(BufWriter::new(File::create(path)?))
+        }
+        None => None,
+    };
+    let report = evaluate_sessions_with_sink(
+        &recordings,
+        calibration,
+        &windows_per_session,
+        &labels_slice,
+        events_writer.as_mut().map(|w| w as &mut dyn Write),
+    )?;
+    if let Some(mut w) = events_writer {
+        w.flush()?;
+    }
     let json = serde_json::to_string_pretty(&report)?;
     if let Some(out) = out_report {
         if let Some(parent) = out.parent()
@@ -563,6 +591,14 @@ fn parse_route(s: &str) -> Result<InputRoute, Box<dyn std::error::Error>> {
         "gamepad" => Ok(InputRoute::Gamepad),
         "mouse" => Ok(InputRoute::Mouse),
         _ => Err(format!("无效 --route: {s}（应为 gamepad 或 mouse）").into()),
+    }
+}
+
+fn parse_partition(s: &str) -> Result<EvalPartition, Box<dyn std::error::Error>> {
+    match s.to_ascii_lowercase().as_str() {
+        "tuning" => Ok(EvalPartition::Tuning),
+        "holdout" => Ok(EvalPartition::Holdout),
+        _ => Err(format!("无效 --partition: {s}（应为 tuning 或 holdout）").into()),
     }
 }
 

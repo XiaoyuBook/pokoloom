@@ -200,6 +200,7 @@ pub struct ActionEvent {
 #[derive(Debug)]
 pub enum RecordingError {
     InvalidLimits(&'static str),
+    OutputAlreadyExists(PathBuf),
     Io(io::Error),
     Json(serde_json::Error),
     InvalidHeader(String),
@@ -240,6 +241,9 @@ impl fmt::Display for RecordingError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::InvalidLimits(msg) => write!(f, "无效录制缓冲配置: {msg}"),
+            Self::OutputAlreadyExists(path) => {
+                write!(f, "录制输出目录或文件已存在，拒绝覆盖: {}", path.display())
+            }
             Self::Io(err) => write!(f, "录制 I/O 错误: {err}"),
             Self::Json(err) => write!(f, "录制元数据 JSON 错误: {err}"),
             Self::InvalidHeader(msg) => write!(f, "无效录制文件头: {msg}"),
@@ -601,6 +605,7 @@ pub struct BoundedRecorder {
 
 impl BoundedRecorder {
     /// 创建录制目录并启动后台顺序写盘线程（包含 `manifest.json`、`frames.bin`、`actions.jsonl`）。
+    /// 若输出路径已存在且非空（或已存在目标文件），写前立即拒绝并保留原有全部文件不变。
     pub fn open_dir(
         dir: impl AsRef<Path>,
         manifest: RecordingManifest,
@@ -609,16 +614,57 @@ impl BoundedRecorder {
     ) -> Result<Self, RecordingError> {
         limits.validate()?;
         let dir = dir.as_ref().to_path_buf();
-        fs::create_dir_all(&dir)?;
+        if dir.exists() {
+            if !dir.is_dir() {
+                return Err(RecordingError::OutputAlreadyExists(dir));
+            }
+            if fs::read_dir(&dir)?.next().is_some() {
+                return Err(RecordingError::OutputAlreadyExists(dir));
+            }
+        } else {
+            fs::create_dir_all(&dir)?;
+        }
 
         let frames_path = dir.join(&manifest.frames_file);
-        let frames_file = BufWriter::with_capacity(256 * 1024, File::create(&frames_path)?);
         let actions_path = dir.join(&manifest.actions_file);
+        let manifest_path = dir.join("manifest.json");
+        for p in [&manifest_path, &frames_path, &actions_path] {
+            if p.exists() {
+                return Err(RecordingError::OutputAlreadyExists(p.to_path_buf()));
+            }
+        }
+
+        let map_exists = |path: &Path, err: io::Error| {
+            if err.kind() == io::ErrorKind::AlreadyExists {
+                RecordingError::OutputAlreadyExists(path.to_path_buf())
+            } else {
+                RecordingError::Io(err)
+            }
+        };
+
+        let frames_raw = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&frames_path)
+            .map_err(|e| map_exists(&frames_path, e))?;
+        let frames_file = BufWriter::with_capacity(256 * 1024, frames_raw);
+
         let actions_file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&actions_path)?;
-        write_manifest_file(&dir, &manifest)?;
+            .write(true)
+            .create_new(true)
+            .open(&actions_path)
+            .map_err(|e| map_exists(&actions_path, e))?;
+
+        {
+            let mut mf = OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&manifest_path)
+                .map_err(|e| map_exists(&manifest_path, e))?;
+            let data = serde_json::to_vec_pretty(&manifest)?;
+            mf.write_all(&data)?;
+            mf.flush()?;
+        }
 
         let mut recorder = Self::with_writer(Box::new(frames_file), limits, on_warning)?;
         recorder.dir_state = Some((dir, manifest));

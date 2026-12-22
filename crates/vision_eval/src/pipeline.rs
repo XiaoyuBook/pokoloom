@@ -66,9 +66,13 @@ pub enum PostPlaceOutcome {
     Idle,
     Pending,
     Confirmed,
+    InvalidPrePlaceBaseline,
     NeighborChangedTargetUnchanged,
     NeighborChangedAmbiguous,
     FailedOrFrozen,
+    AbortedByGenerationChange,
+    AbortedByStreamFault,
+    IncompleteAtEof,
 }
 
 /// 拒放/观测失效原因。
@@ -109,6 +113,7 @@ pub struct RecoveryProbe {
     pub action_id: u64,
     pub action_at_ms: u64,
     pub deadline_ms: u64,
+    pub video_generation: Option<u64>,
     pub baseline_cursor: Option<(f64, f64)>,
 }
 
@@ -118,8 +123,9 @@ pub struct RecoveryProbe {
 /// - `Move` 或 `Place` 在截止时刻内未观测到可信画面响应即进入 `FrozenPendingRecovery`，
 ///   立即清空旧基线、放前快照与稳定窗口计数并在恢复前持续 `Denied`；
 /// - 绝不因 `frame_seq` 推进、等待超时或后续重复静止帧自动解除锁存；
-/// - 仅允许后续独立动作（`action_id > frozen_action_id`）带来实际位移 `> 0 && >= min_move_displacement_px`
-///   的可信响应后解除锁存，且解除后稳定窗口必须从 0 重核。
+/// - 超过截止期的迟到响应绝不解除锁存或确认成功；
+/// - 仅允许后续独立动作（`action_id > frozen_action_id`）在截止期内带来实际位移
+///   `> 0 && >= min_move_displacement_px` 的可信响应后解除锁存，且解除后稳定窗口必须从 0 重核。
 #[derive(Clone, Debug, PartialEq)]
 pub enum LivenessGate {
     Unverified,
@@ -128,6 +134,7 @@ pub enum LivenessGate {
         action_kind: ActionKind,
         action_at_ms: u64,
         deadline_ms: u64,
+        video_generation: Option<u64>,
         baseline_cursor: Option<(f64, f64)>,
     },
     Live {
@@ -139,6 +146,14 @@ pub enum LivenessGate {
         detected_at_ms: u64,
         recovery_probe: Option<RecoveryProbe>,
     },
+}
+
+/// 流结束（EOF）时对残留未决动作的显式结算结果。
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct EofSettlement {
+    pub post_place: PostPlaceOutcome,
+    pub had_pending_move: bool,
+    pub frozen_latched: bool,
 }
 
 /// 喂给管线的单帧输入。
@@ -180,7 +195,9 @@ pub struct FrameEvaluation {
 
 #[derive(Clone, Debug)]
 struct PrePlaceSnapshot {
+    video_generation: u64,
     view_rev: u64,
+    captured_at_ms: u64,
     target_rect: Rect,
     target_rgba: RgbaImage,
     neighbor_rects: Vec<Rect>,
@@ -208,6 +225,7 @@ pub struct PerceptionPipeline {
     last_clean_watch_gray: Option<GrayImage>,
     pre_place_snapshot: Option<PrePlaceSnapshot>,
     pending_place: Option<PendingPlaceVerify>,
+    pending_immediate_post_place: Option<PostPlaceOutcome>,
 }
 
 impl PerceptionPipeline {
@@ -223,6 +241,7 @@ impl PerceptionPipeline {
             last_clean_watch_gray: None,
             pre_place_snapshot: None,
             pending_place: None,
+            pending_immediate_post_place: None,
         }
     }
 
@@ -239,6 +258,7 @@ impl PerceptionPipeline {
             last_clean_watch_gray: None,
             pre_place_snapshot: None,
             pending_place: None,
+            pending_immediate_post_place: None,
         }
     }
 
@@ -261,6 +281,44 @@ impl PerceptionPipeline {
         self.last_clean_watch_gray = None;
         self.pre_place_snapshot = None;
         self.pending_place = None;
+        self.pending_immediate_post_place = None;
+    }
+
+    /// 流结束（EOF）时显式结算任何仍未决的 `Place` / `Move` / 恢复探针，并清空放前快照。
+    pub fn finish_stream(&mut self) -> EofSettlement {
+        self.pre_place_snapshot = None;
+        self.stable_count = 0;
+        self.last_settled_cursor = None;
+
+        let post_place = if self.pending_place.take().is_some() {
+            PostPlaceOutcome::IncompleteAtEof
+        } else if let Some(imm) = self.pending_immediate_post_place.take() {
+            imm
+        } else {
+            PostPlaceOutcome::Idle
+        };
+
+        let mut had_pending_move = false;
+        match &mut self.liveness {
+            LivenessGate::AwaitingResponse { action_kind, .. } => {
+                if *action_kind == ActionKind::Move {
+                    had_pending_move = true;
+                }
+                self.liveness = LivenessGate::Unverified;
+            }
+            LivenessGate::FrozenPendingRecovery { recovery_probe, .. } => {
+                if recovery_probe.take().is_some() {
+                    had_pending_move = true;
+                }
+            }
+            LivenessGate::Unverified | LivenessGate::Live { .. } => {}
+        }
+
+        EofSettlement {
+            post_place,
+            had_pending_move,
+            frozen_latched: matches!(self.liveness, LivenessGate::FrozenPendingRecovery { .. }),
+        }
     }
 
     /// 清除放前证据、稳定窗与旧基线（冻结/视角偏移/输入失效时调用）。
@@ -269,15 +327,73 @@ impl PerceptionPipeline {
         self.last_settled_cursor = None;
         self.pre_place_snapshot = None;
         self.pending_place = None;
+        self.pending_immediate_post_place = None;
+    }
+
+    /// 故障/断流/坏帧/序号回退时显式中止未决动作（不留悬空等待态）。
+    fn abort_pending_on_fault(&mut self) -> PostPlaceOutcome {
+        let had_place = self.pending_place.take().is_some();
+        self.pre_place_snapshot = None;
+        self.stable_count = 0;
+        self.last_settled_cursor = None;
+        self.pending_immediate_post_place = None;
+        match &mut self.liveness {
+            LivenessGate::FrozenPendingRecovery { recovery_probe, .. } => {
+                *recovery_probe = None;
+            }
+            LivenessGate::AwaitingResponse { .. } => {
+                self.liveness = LivenessGate::Unverified;
+            }
+            LivenessGate::Unverified | LivenessGate::Live { .. } => {}
+        }
+        if had_place {
+            PostPlaceOutcome::AbortedByStreamFault
+        } else {
+            PostPlaceOutcome::Idle
+        }
+    }
+
+    /// 若此前存在未决动作且在新动作到达时刻已超过其截止期，先行结算并锁存冻结。
+    fn expire_pending_before_action(&mut self, now_ms: u64) {
+        if let Some(pending) = &self.pending_place
+            && now_ms > pending.deadline_ms
+        {
+            let id = pending.action_id;
+            self.latch_frozen(id, now_ms);
+            return;
+        }
+        match self.liveness.clone() {
+            LivenessGate::AwaitingResponse {
+                action_id,
+                deadline_ms,
+                ..
+            } if now_ms > deadline_ms => {
+                self.latch_frozen(action_id, now_ms);
+            }
+            LivenessGate::FrozenPendingRecovery {
+                recovery_probe: Some(probe),
+                ..
+            } if now_ms > probe.deadline_ms => {
+                self.liveness = LivenessGate::FrozenPendingRecovery {
+                    frozen_action_id: probe.action_id,
+                    detected_at_ms: now_ms,
+                    recovery_probe: None,
+                };
+            }
+            _ => {}
+        }
     }
 
     /// 注册玩家操作动作事件（仅使用 `event_id`、`action`、`at_ms`，绝不读取真值或注入标记）。
     pub fn notify_action(&mut self, event: &ActionEvent) {
-        let Some(cal) = &self.calibration else {
+        let Some(cal) = self.calibration.clone() else {
             return;
         };
+        self.expire_pending_before_action(event.at_ms);
+
         let latency_bound = cal.config.latency_upper_bound_ms;
         let deadline_ms = event.at_ms.saturating_add(latency_bound);
+        let current_gen = self.last_gen_seq.map(|(g, _)| g);
 
         match &event.action {
             ActionKind::CameraShift => {
@@ -285,14 +401,21 @@ impl PerceptionPipeline {
                 self.invalidate_evidence();
                 self.last_observed_cursor = None;
                 self.last_clean_watch_gray = None;
-                if !matches!(self.liveness, LivenessGate::FrozenPendingRecovery { .. }) {
-                    self.liveness = LivenessGate::Unverified;
+                match &mut self.liveness {
+                    LivenessGate::FrozenPendingRecovery { recovery_probe, .. } => {
+                        *recovery_probe = None;
+                    }
+                    _ => {
+                        self.liveness = LivenessGate::Unverified;
+                    }
                 }
             }
             ActionKind::Move => {
                 self.stable_count = 0;
                 self.last_settled_cursor = None;
+                self.pre_place_snapshot = None;
                 self.pending_place = None;
+                self.pending_immediate_post_place = None;
                 if let LivenessGate::FrozenPendingRecovery {
                     frozen_action_id,
                     recovery_probe,
@@ -300,12 +423,13 @@ impl PerceptionPipeline {
                 } = &mut self.liveness
                 {
                     // 仅允许后续独立动作（action_id > frozen_action_id）发起恢复探测；
-                    // 在观测到可信位移前仍维持 FrozenPendingRecovery 锁存态。
+                    // 在截止期内观测到可信位移前仍维持 FrozenPendingRecovery 锁存态。
                     if event.event_id > *frozen_action_id {
                         *recovery_probe = Some(RecoveryProbe {
                             action_id: event.event_id,
                             action_at_ms: event.at_ms,
                             deadline_ms,
+                            video_generation: current_gen,
                             baseline_cursor: self.last_observed_cursor,
                         });
                     }
@@ -315,28 +439,50 @@ impl PerceptionPipeline {
                         action_kind: ActionKind::Move,
                         action_at_ms: event.at_ms,
                         deadline_ms,
+                        video_generation: current_gen,
                         baseline_cursor: self.last_observed_cursor,
                     };
                 }
             }
             ActionKind::Place => {
                 self.stable_count = 0;
+                self.last_settled_cursor = None;
                 if matches!(self.liveness, LivenessGate::FrozenPendingRecovery { .. }) {
                     // 冻结锁存期间绝不允许确认放置或解除锁存。
                     self.pre_place_snapshot = None;
                     self.pending_place = None;
+                    self.pending_immediate_post_place =
+                        Some(PostPlaceOutcome::InvalidPrePlaceBaseline);
                     return;
                 }
-                self.liveness = LivenessGate::AwaitingResponse {
-                    action_id: event.event_id,
-                    action_kind: ActionKind::Place,
-                    action_at_ms: event.at_ms,
-                    deadline_ms,
-                    baseline_cursor: self.last_observed_cursor,
+                // 严格前置正证：必须处于新鲜 Live、同代、同视角、且最近一帧稳定可信 Empty 快照未过期。
+                let liveness_fresh = matches!(
+                    self.liveness,
+                    LivenessGate::Live { proven_at_ms, .. }
+                        if event.at_ms.saturating_sub(proven_at_ms) <= cal.config.liveness_ttl_ms
+                );
+                let valid_snapshot = if liveness_fresh {
+                    self.pre_place_snapshot.take().filter(|snap| {
+                        snap.view_rev == self.view_rev
+                            && current_gen == Some(snap.video_generation)
+                            && snap.captured_at_ms <= event.at_ms
+                            && event.at_ms.saturating_sub(snap.captured_at_ms)
+                                <= cal.config.max_baseline_age_ms
+                    })
+                } else {
+                    self.pre_place_snapshot = None;
+                    None
                 };
-                if let Some(snapshot) = self.pre_place_snapshot.take()
-                    && snapshot.view_rev == self.view_rev
-                {
+
+                if let Some(snapshot) = valid_snapshot {
+                    self.liveness = LivenessGate::AwaitingResponse {
+                        action_id: event.event_id,
+                        action_kind: ActionKind::Place,
+                        action_at_ms: event.at_ms,
+                        deadline_ms,
+                        video_generation: Some(snapshot.video_generation),
+                        baseline_cursor: self.last_observed_cursor,
+                    };
                     self.pending_place = Some(PendingPlaceVerify {
                         action_id: event.event_id,
                         action_at_ms: event.at_ms,
@@ -344,8 +490,12 @@ impl PerceptionPipeline {
                         snapshot,
                         consecutive_confirmed: 0,
                     });
+                    self.pending_immediate_post_place = None;
                 } else {
+                    // 缺少合法放前 Empty 基线 -> 绝不复用旧快照，直接结案为 InvalidPrePlaceBaseline。
                     self.pending_place = None;
+                    self.pending_immediate_post_place =
+                        Some(PostPlaceOutcome::InvalidPrePlaceBaseline);
                 }
             }
             ActionKind::Custom(_) => {}
@@ -408,39 +558,60 @@ impl PerceptionPipeline {
                 captured_at_ms,
                 ..
             } => {
-                self.invalidate_evidence();
+                let aborted = self.abort_pending_on_fault();
                 return make_denied(
                     self,
                     frame_seq,
                     captured_at_ms,
                     DenyReason::ObservationFailure,
-                    PostPlaceOutcome::Idle,
+                    aborted,
                 );
             }
             FrameInput::FrameSeqRegression { current_seq, .. } => {
-                self.invalidate_evidence();
+                let aborted = self.abort_pending_on_fault();
                 return make_denied(
                     self,
                     Some(current_seq),
                     None,
                     DenyReason::FrameSeqRegression,
-                    PostPlaceOutcome::Idle,
+                    aborted,
                 );
             }
         };
 
-        if let Some((prev_gen, prev_seq)) = self.last_gen_seq
-            && prev_gen == frame.video_generation
-            && frame.frame_seq <= prev_seq
-        {
-            self.invalidate_evidence();
-            return make_denied(
-                self,
-                Some(frame.frame_seq),
-                Some(frame.captured_at_ms),
-                DenyReason::FrameSeqRegression,
-                PostPlaceOutcome::Idle,
-            );
+        let mut cross_gen_post_place: Option<PostPlaceOutcome> = None;
+        if let Some((prev_gen, prev_seq)) = self.last_gen_seq {
+            if prev_gen == frame.video_generation && frame.frame_seq <= prev_seq {
+                let aborted = self.abort_pending_on_fault();
+                return make_denied(
+                    self,
+                    Some(frame.frame_seq),
+                    Some(frame.captured_at_ms),
+                    DenyReason::FrameSeqRegression,
+                    aborted,
+                );
+            }
+            if prev_gen != frame.video_generation {
+                // 跨视频连接代数：立即作废旧基线/视角，并显式中止任何未决动作（绝不跨代确认）。
+                self.view_rev += 1;
+                self.stable_count = 0;
+                self.last_observed_cursor = None;
+                self.last_settled_cursor = None;
+                self.last_clean_watch_gray = None;
+                self.pre_place_snapshot = None;
+                self.pending_immediate_post_place = None;
+                if self.pending_place.take().is_some() {
+                    cross_gen_post_place = Some(PostPlaceOutcome::AbortedByGenerationChange);
+                }
+                match &mut self.liveness {
+                    LivenessGate::FrozenPendingRecovery { recovery_probe, .. } => {
+                        *recovery_probe = None;
+                    }
+                    _ => {
+                        self.liveness = LivenessGate::Unverified;
+                    }
+                }
+            }
         }
         self.last_gen_seq = Some((frame.video_generation, frame.frame_seq));
 
@@ -448,55 +619,65 @@ impl PerceptionPipeline {
             || frame.width != cal.config.frame_width
             || frame.height != cal.config.frame_height
         {
-            self.invalidate_evidence();
+            let aborted = self.abort_pending_on_fault();
             return make_denied(
                 self,
                 Some(frame.frame_seq),
                 Some(frame.captured_at_ms),
                 DenyReason::ObservationFailure,
-                PostPlaceOutcome::Idle,
+                cross_gen_post_place.unwrap_or(aborted),
             );
         }
 
         let now_ms = eval_now_ms.unwrap_or(frame.captured_at_ms);
         if now_ms.saturating_sub(frame.captured_at_ms) > cal.config.max_frame_age_ms {
-            self.invalidate_evidence();
+            let aborted = self.abort_pending_on_fault();
             return make_denied(
                 self,
                 Some(frame.frame_seq),
                 Some(frame.captured_at_ms),
                 DenyReason::StaleFrame,
-                PostPlaceOutcome::Idle,
+                cross_gen_post_place.unwrap_or(aborted),
             );
         }
 
         let Some(view) = raw_to_image_view(frame) else {
-            self.invalidate_evidence();
+            let aborted = self.abort_pending_on_fault();
             return make_denied(
                 self,
                 Some(frame.frame_seq),
                 Some(frame.captured_at_ms),
                 DenyReason::ObservationFailure,
-                PostPlaceOutcome::Idle,
+                cross_gen_post_place.unwrap_or(aborted),
             );
         };
 
         // 2. 视角锚点核对（判定 5a：观测驱动的 view_rev）。
         let anchor_ok = check_anchor(&view, &cal);
         if !anchor_ok {
+            let had_place = self.pending_place.take().is_some();
             self.view_rev += 1;
             self.invalidate_evidence();
             self.last_observed_cursor = None;
             self.last_clean_watch_gray = None;
-            if !matches!(self.liveness, LivenessGate::FrozenPendingRecovery { .. }) {
-                self.liveness = LivenessGate::Unverified;
+            match &mut self.liveness {
+                LivenessGate::FrozenPendingRecovery { recovery_probe, .. } => {
+                    *recovery_probe = None;
+                }
+                _ => {
+                    self.liveness = LivenessGate::Unverified;
+                }
             }
             return make_denied(
                 self,
                 Some(frame.frame_seq),
                 Some(frame.captured_at_ms),
                 DenyReason::ViewShift,
-                PostPlaceOutcome::Idle,
+                cross_gen_post_place.unwrap_or(if had_place {
+                    PostPlaceOutcome::AbortedByStreamFault
+                } else {
+                    PostPlaceOutcome::Idle
+                }),
             );
         }
 
@@ -545,17 +726,27 @@ impl PerceptionPipeline {
         };
 
         // 7. 放后单格变化核对（判定 4）与动作因果活性门控（判定 5c：LivenessGate）。
-        let mut post_place = PostPlaceOutcome::Idle;
+        let mut post_place = cross_gen_post_place
+            .or_else(|| self.pending_immediate_post_place.take())
+            .unwrap_or(PostPlaceOutcome::Idle);
         let mut just_moved = false;
         let frame_ts = frame.captured_at_ms;
 
-        // 7a. 处理放后单格变化验证（仅当非冻结且存在未结案的 Place 核对任务）。
+        // 7a. 处理放后单格变化验证（严格先核查跨代与截止期，绝不接受超截止期的迟到响应！）。
         if let Some(mut pending) = self.pending_place.take() {
-            if frame_ts < pending.action_at_ms {
+            if frame.video_generation != pending.snapshot.video_generation {
+                post_place = PostPlaceOutcome::AbortedByGenerationChange;
+                self.liveness = LivenessGate::Unverified;
+                self.stable_count = 0;
+            } else if frame_ts < pending.action_at_ms {
                 post_place = PostPlaceOutcome::Pending;
                 self.pending_place = Some(pending);
+            } else if frame_ts > pending.deadline_ms {
+                // 严格截止期门禁：超过 deadline_ms 的任何迟到画面变化绝不可确认成功！
+                post_place = PostPlaceOutcome::FailedOrFrozen;
+                self.latch_frozen(pending.action_id, frame_ts);
             } else if occluded {
-                if frame_ts >= pending.deadline_ms {
+                if frame_ts == pending.deadline_ms {
                     // 遮挡持续至截止时刻无法确认 -> 禁止误判成功。
                     post_place = PostPlaceOutcome::FailedOrFrozen;
                     self.latch_frozen(pending.action_id, frame_ts);
@@ -592,6 +783,10 @@ impl PerceptionPipeline {
                             if let Some(wg) = watch_gray.clone() {
                                 self.last_clean_watch_gray = Some(wg);
                             }
+                        } else if frame_ts == pending.deadline_ms {
+                            // 到达截止时刻仍未完成稳定窗确认 -> 判失败并锁存。
+                            post_place = PostPlaceOutcome::FailedOrFrozen;
+                            self.latch_frozen(pending.action_id, frame_ts);
                         } else {
                             post_place = PostPlaceOutcome::Pending;
                             self.pending_place = Some(pending);
@@ -599,7 +794,7 @@ impl PerceptionPipeline {
                     }
                     _ => {
                         pending.consecutive_confirmed = 0;
-                        if frame_ts >= pending.deadline_ms {
+                        if frame_ts == pending.deadline_ms {
                             // 截止期满目标格无变化 -> 判冻结/无响应并锁存 FrozenPendingRecovery。
                             post_place = PostPlaceOutcome::FailedOrFrozen;
                             self.latch_frozen(pending.action_id, frame_ts);
@@ -613,6 +808,7 @@ impl PerceptionPipeline {
         }
 
         // 7b. 更新 LivenessGate（Move 响应 / FrozenPendingRecovery 锁存与恢复 / TTL 过期）。
+        // 严格先核查截止期与代数，禁止任何迟到响应解除锁存或转 Live。
         let clean_for_liveness = !occluded && located_pos.is_some();
         match self.liveness.clone() {
             LivenessGate::FrozenPendingRecovery {
@@ -627,18 +823,40 @@ impl PerceptionPipeline {
                 if let Some(mut probe) = recovery_probe
                     && frame_ts >= probe.action_at_ms
                 {
-                    if probe.baseline_cursor.is_none() && clean_for_liveness {
-                        probe.baseline_cursor = located_pos;
+                    if probe.video_generation.is_some_and(|g| g != frame.video_generation) {
                         self.liveness = LivenessGate::FrozenPendingRecovery {
-                            frozen_action_id,
-                            detected_at_ms,
-                            recovery_probe: Some(probe),
+                            frozen_action_id: probe.action_id,
+                            detected_at_ms: frame_ts,
+                            recovery_probe: None,
                         };
+                    } else if frame_ts > probe.deadline_ms {
+                        // 超截止期的迟到位移绝不可解除 FrozenPendingRecovery！
+                        self.liveness = LivenessGate::FrozenPendingRecovery {
+                            frozen_action_id: probe.action_id,
+                            detected_at_ms: frame_ts,
+                            recovery_probe: None,
+                        };
+                    } else if probe.baseline_cursor.is_none() && clean_for_liveness {
+                        if frame_ts == probe.deadline_ms {
+                            self.liveness = LivenessGate::FrozenPendingRecovery {
+                                frozen_action_id: probe.action_id,
+                                detected_at_ms: frame_ts,
+                                recovery_probe: None,
+                            };
+                        } else {
+                            probe.baseline_cursor = located_pos;
+                            probe.video_generation = Some(frame.video_generation);
+                            self.liveness = LivenessGate::FrozenPendingRecovery {
+                                frozen_action_id,
+                                detected_at_ms,
+                                recovery_probe: Some(probe),
+                            };
+                        }
                     } else if let (Some(base), Some(cur)) = (probe.baseline_cursor, located_pos)
                         && clean_for_liveness
                     {
                         let disp = euclidean_dist(base, cur);
-                        // 硬约束：实际位移必须严格 > 0 且 >= min_move_displacement_px。
+                        // 硬约束：仅在截止期内（<= deadline_ms）且实际位移 > 0 && >= min_move_displacement_px 才解除锁存。
                         if disp > 0.0 && disp >= cal.config.min_move_displacement_px {
                             self.liveness = LivenessGate::Live {
                                 proven_at_ms: frame_ts,
@@ -648,15 +866,15 @@ impl PerceptionPipeline {
                             self.stable_count = 0;
                             self.last_settled_cursor = Some(cur);
                             just_moved = true;
-                        } else if frame_ts >= probe.deadline_ms {
-                            // 恢复动作同样无响应：继续锁存。
+                        } else if frame_ts == probe.deadline_ms {
+                            // 恢复动作截止期满仍无响应：继续锁存。
                             self.liveness = LivenessGate::FrozenPendingRecovery {
                                 frozen_action_id: probe.action_id,
                                 detected_at_ms: frame_ts,
                                 recovery_probe: None,
                             };
                         }
-                    } else if frame_ts >= probe.deadline_ms {
+                    } else if frame_ts == probe.deadline_ms {
                         self.liveness = LivenessGate::FrozenPendingRecovery {
                             frozen_action_id: probe.action_id,
                             detected_at_ms: frame_ts,
@@ -670,53 +888,61 @@ impl PerceptionPipeline {
                 action_kind,
                 action_at_ms,
                 deadline_ms,
+                video_generation,
                 baseline_cursor,
             } => {
                 if frame_ts >= action_at_ms {
-                    match action_kind {
-                        ActionKind::Move => {
-                            if let (Some(base), Some(cur)) = (baseline_cursor, located_pos)
-                                && clean_for_liveness
+                    if video_generation.is_some_and(|g| g != frame.video_generation) {
+                        self.liveness = LivenessGate::Unverified;
+                        self.stable_count = 0;
+                    } else {
+                        match action_kind {
+                            ActionKind::Move => {
+                                if frame_ts > deadline_ms {
+                                    // 严格截止期门禁：超过 deadline_ms 的迟到位移绝不转 Live！
+                                    self.latch_frozen(action_id, frame_ts);
+                                } else if let (Some(base), Some(cur)) = (baseline_cursor, located_pos)
+                                    && clean_for_liveness
+                                {
+                                    let disp = euclidean_dist(base, cur);
+                                    if disp > 0.0 && disp >= cal.config.min_move_displacement_px {
+                                        self.liveness = LivenessGate::Live {
+                                            proven_at_ms: frame_ts,
+                                            last_action_id: action_id,
+                                        };
+                                        self.stable_count = 0;
+                                        self.last_settled_cursor = Some(cur);
+                                        just_moved = true;
+                                    } else if frame_ts == deadline_ms {
+                                        self.latch_frozen(action_id, frame_ts);
+                                    }
+                                } else if baseline_cursor.is_none() && clean_for_liveness {
+                                    if frame_ts == deadline_ms {
+                                        self.latch_frozen(action_id, frame_ts);
+                                    } else {
+                                        self.liveness = LivenessGate::AwaitingResponse {
+                                            action_id,
+                                            action_kind,
+                                            action_at_ms,
+                                            deadline_ms,
+                                            video_generation: Some(frame.video_generation),
+                                            baseline_cursor: located_pos,
+                                        };
+                                    }
+                                } else if frame_ts == deadline_ms {
+                                    self.latch_frozen(action_id, frame_ts);
+                                }
+                            }
+                            ActionKind::Place
+                                if self.pending_place.is_none()
+                                    && post_place == PostPlaceOutcome::Idle
+                                    && frame_ts >= deadline_ms =>
                             {
-                                let disp = euclidean_dist(base, cur);
-                                if disp > 0.0 && disp >= cal.config.min_move_displacement_px {
-                                    self.liveness = LivenessGate::Live {
-                                        proven_at_ms: frame_ts,
-                                        last_action_id: action_id,
-                                    };
-                                    self.stable_count = 0;
-                                    self.last_settled_cursor = Some(cur);
-                                    just_moved = true;
-                                } else if frame_ts >= deadline_ms {
-                                    self.latch_frozen(action_id, frame_ts);
-                                }
-                            } else if baseline_cursor.is_none() && clean_for_liveness {
-                                // 若 Move 前尚未捕获基线，以当前帧建立基线等待后续帧变化；到期仍未动则锁存。
-                                if frame_ts >= deadline_ms {
-                                    self.latch_frozen(action_id, frame_ts);
-                                } else {
-                                    self.liveness = LivenessGate::AwaitingResponse {
-                                        action_id,
-                                        action_kind,
-                                        action_at_ms,
-                                        deadline_ms,
-                                        baseline_cursor: located_pos,
-                                    };
-                                }
-                            } else if frame_ts >= deadline_ms {
+                                post_place = PostPlaceOutcome::FailedOrFrozen;
                                 self.latch_frozen(action_id, frame_ts);
                             }
+                            _ => {}
                         }
-                        ActionKind::Place
-                            if self.pending_place.is_none()
-                                && post_place == PostPlaceOutcome::Idle
-                                && frame_ts >= deadline_ms =>
-                        {
-                            // 若未武装 pending_place（如放前无有效快照），到期也必须锁存冻结。
-                            post_place = PostPlaceOutcome::FailedOrFrozen;
-                            self.latch_frozen(action_id, frame_ts);
-                        }
-                        _ => {}
                     }
                 }
             }
@@ -724,6 +950,7 @@ impl PerceptionPipeline {
                 if frame_ts.saturating_sub(proven_at_ms) > cal.config.liveness_ttl_ms {
                     self.liveness = LivenessGate::Unverified;
                     self.stable_count = 0;
+                    self.pre_place_snapshot = None;
                 }
             }
             LivenessGate::Unverified => {}
@@ -810,8 +1037,14 @@ impl PerceptionPipeline {
                                 self.last_settled_cursor = Some(cur);
                                 if self.stable_count >= cal.config.stable_frames {
                                     if let Some(t_rect) = target_rect {
-                                        self.pre_place_snapshot =
-                                            capture_pre_place_snapshot(&view, t_rect, self.view_rev, &cal);
+                                        self.pre_place_snapshot = capture_pre_place_snapshot(
+                                            &view,
+                                            t_rect,
+                                            frame.video_generation,
+                                            self.view_rev,
+                                            frame.captured_at_ms,
+                                            &cal,
+                                        );
                                     }
                                     PlaceDecision::Allowed
                                 } else {
@@ -823,6 +1056,12 @@ impl PerceptionPipeline {
                 },
             }
         };
+
+        // 硬不变量（Finding 1）：任何非 Allowed 裁决必须立即清空旧放前空格快照，
+        // 严禁在目标格已 Occupied / 模式失效 / 遮挡 / 失活后仍复用旧快照误判放后成功。
+        if decision != PlaceDecision::Allowed {
+            self.pre_place_snapshot = None;
+        }
 
         FrameEvaluation {
             frame_seq: Some(frame.frame_seq),
@@ -1086,7 +1325,9 @@ fn detect_occlusion(
 fn capture_pre_place_snapshot(
     view: &ImageView<'_>,
     target_rect: Rect,
+    video_generation: u64,
     view_rev: u64,
+    captured_at_ms: u64,
     cal: &LoadedCalibration,
 ) -> Option<PrePlaceSnapshot> {
     let target_rgba = view.crop_rgba(target_rect).ok()?;
@@ -1112,7 +1353,9 @@ fn capture_pre_place_snapshot(
         }
     }
     Some(PrePlaceSnapshot {
+        video_generation,
         view_rev,
+        captured_at_ms,
         target_rect,
         target_rgba,
         neighbor_rects,

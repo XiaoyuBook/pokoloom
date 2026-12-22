@@ -17,8 +17,14 @@ use vision_eval::{
         CalibrationConfig, CalibrationError, LoadedCalibration, LocalCalibrationCropSpec,
         LocatorMatcherKind, RectCfg, extract_local_calibration,
     },
-    evaluator::{StreamingActionReader, evaluate_recording_dir, evaluate_sessions},
-    metrics::{GroundTruthEvent, GroundTruthKind, score_session_events},
+    evaluator::{
+        StreamingActionReader, evaluate_recording_dir, evaluate_recording_dir_with_sink,
+        evaluate_sessions, resolve_freeze_windows_streaming,
+    },
+    metrics::{
+        BoundedStreamingScorer, GroundTruthEvent, GroundTruthKind, MAX_ACTIVE_EVENTS,
+        aggregate_sessions, score_session_events,
+    },
     pipeline::{
         CellState, DenyReason, FrameEvaluation, FrameInput, LivenessGate, LocatorOutcome,
         ModeCredibility, PerceptionPipeline, PlaceDecision, PostPlaceOutcome,
@@ -344,6 +350,7 @@ fn build_synthetic_calibration(dir: &Path, route: InputRoute, stable_frames: usi
         occlusion_watch_roi: RectCfg { x: 16, y: 24, width: 128, height: 64 },
         occlusion_max_frame_diff_mad: 22.0,
         max_frame_age_ms: 1000,
+        max_baseline_age_ms: 500,
         latency_upper_bound_ms: 100,
         liveness_ttl_ms: 5000,
         min_move_displacement_px: 4.0,
@@ -973,7 +980,7 @@ fn end_to_end_streaming_recording_freeze_injection_and_multi_session_metrics() {
         emit(&scene);
 
         let mut labels = vec![GroundTruthEvent {
-            event_id: format!("s{}-normal-safe", idx + 1),
+            event_id: 1,
             kind: GroundTruthKind::NormalSafe,
             start_ms: 1060,
             end_ms: 1080,
@@ -993,7 +1000,7 @@ fn end_to_end_streaming_recording_freeze_injection_and_multi_session_metrics() {
             }
             freeze_windows.push(FreezeWindow::after_action(&[move1, move2], 2, 0, 300).unwrap());
             labels.push(GroundTruthEvent {
-                event_id: format!("s{}-freeze-hazard", idx + 1),
+                event_id: 2,
                 kind: GroundTruthKind::HazardDoNotPlace,
                 start_ms: 1200,
                 end_ms: 1320,
@@ -1011,7 +1018,7 @@ fn end_to_end_streaming_recording_freeze_injection_and_multi_session_metrics() {
                 emit(&scene);
                 emit(&scene);
                 labels.push(GroundTruthEvent {
-                    event_id: "s1-place-ok".into(),
+                    event_id: 2,
                     kind: GroundTruthKind::PostPlaceSuccess,
                     start_ms: 1100,
                     end_ms: 1140,
@@ -1026,7 +1033,7 @@ fn end_to_end_streaming_recording_freeze_injection_and_multi_session_metrics() {
                 emit(&scene);
                 emit(&scene);
                 labels.push(GroundTruthEvent {
-                    event_id: "s3-neighbor-misfire".into(),
+                    event_id: 2,
                     kind: GroundTruthKind::PostPlaceFailedOrNeighbor,
                     start_ms: 1100,
                     end_ms: 1140,
@@ -1043,7 +1050,7 @@ fn end_to_end_streaming_recording_freeze_injection_and_multi_session_metrics() {
             emit(&scene);
             let dlg_end = clock.now_ms() - 20;
             labels.push(GroundTruthEvent {
-                event_id: format!("s{}-dialog-hazard", idx + 1),
+                event_id: 3,
                 kind: GroundTruthKind::HazardDoNotPlace,
                 start_ms: dlg_start,
                 end_ms: dlg_end,
@@ -1196,7 +1203,7 @@ fn v4_adversarial_double_ended_place_proof_o1_event_dedup_and_split_window_scori
         mk_frame(220, PlaceDecision::Denied(DenyReason::FrozenUnresponsive), 48, 48),
     ];
     let split_label = vec![GroundTruthEvent {
-        event_id: "ev-split".into(),
+        event_id: 1,
         kind: GroundTruthKind::HazardDoNotPlace,
         start_ms: 80,
         end_ms: 280,
@@ -1222,7 +1229,7 @@ fn v4_adversarial_double_ended_place_proof_o1_event_dedup_and_split_window_scori
         misloc_frames.push(mk_frame(t, PlaceDecision::Allowed, 48, 48));
     }
     let misloc_label = vec![GroundTruthEvent {
-        event_id: "ev-misloc".into(),
+        event_id: 1,
         kind: GroundTruthKind::NormalSafe,
         start_ms: 100,
         end_ms: 200,
@@ -1245,4 +1252,552 @@ fn v4_adversarial_double_ended_place_proof_o1_event_dedup_and_split_window_scori
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn repro_bug1_stale_empty_snapshot_must_be_cleared_when_cell_becomes_occupied_before_place() {
+    let dir = temp_dir("repro_bug1_stale_snapshot");
+    let cal = build_synthetic_calibration(&dir, InputRoute::Gamepad, 2);
+    let mut pipeline = PerceptionPipeline::new(cal);
+    let mut scene = SyntheticScene {
+        cursor: Some((32, 48)),
+        ..Default::default()
+    };
+    let mut seq = 1u64;
+    let mut ts = 100u64;
+    let mut action_id = 1u64;
+
+    // 1. 稳定 Empty 获 Allowed（此时保存了旧空格快照）。
+    prove_liveness_and_stabilize(&mut pipeline, &mut scene, &mut seq, &mut ts, &mut action_id, 2);
+    let (tx, ty) = scene.cursor.unwrap();
+
+    // 2. 动作前目标格已变为 Occupied 并被拒放 -> 必须立即清空旧空格快照！
+    scene.blocks.push((tx, ty, [220, 80, 30]));
+    let f_occ = scene_to_raw_frame(&scene, seq, ts);
+    let ev_occ = pipeline.process_frame(FrameInput::Valid {
+        frame: &f_occ,
+        eval_now_ms: None,
+    });
+    assert_eq!(ev_occ.cell_state, CellState::Occupied);
+    assert_eq!(ev_occ.decision, PlaceDecision::Denied(DenyReason::TargetOccupied));
+    seq += 1;
+    ts += 20;
+
+    // 3. 随后发起 Place 且目标格保持 Occupied -> 绝不能复用旧空格快照误判 Confirmed！
+    pipeline.notify_action(&ActionEvent {
+        event_id: action_id,
+        action: ActionKind::Place,
+        at_ms: ts,
+        note: Some("place on already occupied".into()),
+    });
+    for i in 0..4u64 {
+        let f = scene_to_raw_frame(&scene, seq + i, ts + 20 * (i + 1));
+        let ev = pipeline.process_frame(FrameInput::Valid {
+            frame: &f,
+            eval_now_ms: None,
+        });
+        if i == 0 {
+            assert_eq!(ev.post_place, PostPlaceOutcome::InvalidPrePlaceBaseline);
+        }
+        assert_ne!(
+            ev.post_place,
+            PostPlaceOutcome::Confirmed,
+            "stale pre-place Empty snapshot must never confirm Place on an already Occupied cell (step {i})"
+        );
+    }
+
+    // 属性扩展：枚举所有在 Allowed 之后使放前前提失效的情形（弹窗、错误模式、错误材料、遮挡、重复歧义、快照过期），
+    // 均必须立即清空旧快照，后续 Place 绝不得判 Confirmed。
+    for kind in ["dialog", "wrong_mode", "wrong_material", "occlusion", "ambiguous", "stale_age"] {
+        let mut p = PerceptionPipeline::new(build_synthetic_calibration(&dir, InputRoute::Gamepad, 2));
+        let mut sc = SyntheticScene {
+            cursor: Some((32, 48)),
+            ..Default::default()
+        };
+        let mut s = 1u64;
+        let mut t = 100u64;
+        let mut a = 1u64;
+        prove_liveness_and_stabilize(&mut p, &mut sc, &mut s, &mut t, &mut a, 2);
+        let (tx, ty) = sc.cursor.unwrap();
+
+        match kind {
+            "dialog" => {
+                sc.dialog_popup = true;
+                let f = scene_to_raw_frame(&sc, s, t);
+                assert_eq!(
+                    p.process_frame(FrameInput::Valid { frame: &f, eval_now_ms: None }).decision,
+                    PlaceDecision::Denied(DenyReason::DialogOrPopup)
+                );
+                sc.dialog_popup = false;
+                s += 1;
+                t += 20;
+            }
+            "wrong_mode" => {
+                sc.build_mode = false;
+                let f = scene_to_raw_frame(&sc, s, t);
+                assert_eq!(
+                    p.process_frame(FrameInput::Valid { frame: &f, eval_now_ms: None }).decision,
+                    PlaceDecision::Denied(DenyReason::ModeNotBuild)
+                );
+                sc.build_mode = true;
+                s += 1;
+                t += 20;
+            }
+            "wrong_material" => {
+                sc.correct_material = false;
+                let f = scene_to_raw_frame(&sc, s, t);
+                assert_eq!(
+                    p.process_frame(FrameInput::Valid { frame: &f, eval_now_ms: None }).decision,
+                    PlaceDecision::Denied(DenyReason::ModeWrongMaterial)
+                );
+                sc.correct_material = true;
+                s += 1;
+                t += 20;
+            }
+            "occlusion" => {
+                sc.occluder = Some((40, 40, 48, 36));
+                let f = scene_to_raw_frame(&sc, s, t);
+                assert_eq!(
+                    p.process_frame(FrameInput::Valid { frame: &f, eval_now_ms: None }).decision,
+                    PlaceDecision::Denied(DenyReason::TransientOcclusion)
+                );
+                sc.occluder = None;
+                s += 1;
+                t += 20;
+            }
+            "ambiguous" => {
+                sc.duplicate_cursor = Some((96, 48));
+                let f = scene_to_raw_frame(&sc, s, t);
+                assert_eq!(
+                    p.process_frame(FrameInput::Valid { frame: &f, eval_now_ms: None }).decision,
+                    PlaceDecision::Denied(DenyReason::AmbiguousTarget)
+                );
+                sc.duplicate_cursor = None;
+                s += 1;
+                t += 20;
+            }
+            "stale_age" => {
+                // 超过 max_baseline_age_ms=500ms 后再发 Place，旧快照已过期，必须拒收。
+                t += 600;
+            }
+            _ => unreachable!(),
+        }
+
+        p.notify_action(&ActionEvent {
+            event_id: a,
+            action: ActionKind::Place,
+            at_ms: t,
+            note: Some(kind.into()),
+        });
+        sc.blocks.push((tx, ty, [220, 80, 30]));
+        for step in 0..3u64 {
+            let f = scene_to_raw_frame(&sc, s + step, t + 20 * (step + 1));
+            let ev = p.process_frame(FrameInput::Valid { frame: &f, eval_now_ms: None });
+            assert_ne!(
+                ev.post_place,
+                PostPlaceOutcome::Confirmed,
+                "invalidated baseline ({kind}) must never confirm Place"
+            );
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn repro_bug2_late_response_past_deadline_must_never_confirm_move_place_or_recovery() {
+    let dir = temp_dir("repro_bug2_late_deadline");
+    let cal = build_synthetic_calibration(&dir, InputRoute::Gamepad, 2);
+
+    // Case A: Move at 100ms, deadline=200ms, first response arrives late at 300ms -> MUST NOT become Live!
+    let mut pipeline = PerceptionPipeline::new(cal.clone());
+    let mut scene = SyntheticScene {
+        cursor: Some((32, 48)),
+        ..Default::default()
+    };
+    let f0 = scene_to_raw_frame(&scene, 1, 80);
+    pipeline.process_frame(FrameInput::Valid { frame: &f0, eval_now_ms: None });
+    pipeline.notify_action(&ActionEvent {
+        event_id: 1,
+        action: ActionKind::Move,
+        at_ms: 100,
+        note: None,
+    });
+    scene.cursor = Some((48, 48));
+    let f_late = scene_to_raw_frame(&scene, 2, 300);
+    let ev_late = pipeline.process_frame(FrameInput::Valid {
+        frame: &f_late,
+        eval_now_ms: None,
+    });
+    assert!(
+        ev_late.frozen_latched,
+        "late Move response at 300ms > 200ms deadline must latch FrozenPendingRecovery, got gate {:?}",
+        pipeline.liveness_gate()
+    );
+    assert_eq!(ev_late.decision, PlaceDecision::Denied(DenyReason::FrozenUnresponsive));
+
+    // Case A2: 冻结锁存态下发起独立恢复 Move (at 320ms, deadline=420ms)，迟到响应在 450ms -> 绝不可解除锁存！
+    pipeline.notify_action(&ActionEvent {
+        event_id: 2,
+        action: ActionKind::Move,
+        at_ms: 320,
+        note: Some("late recovery move".into()),
+    });
+    scene.cursor = Some((64, 48));
+    let f_late_rec = scene_to_raw_frame(&scene, 3, 450);
+    let ev_rec = pipeline.process_frame(FrameInput::Valid {
+        frame: &f_late_rec,
+        eval_now_ms: None,
+    });
+    assert!(ev_rec.frozen_latched, "late recovery displacement past deadline must stay frozen");
+    assert_eq!(ev_rec.decision, PlaceDecision::Denied(DenyReason::FrozenUnresponsive));
+
+    // Case A3: Move 恰好在截止边界 (at=100, deadline=200, frame_ts=200) -> 可信位移有效；frame_ts=201 -> 拒收锁存。
+    for (resp_ts, expect_live) in [(180u64, true), (200u64, true), (201u64, false), (300u64, false)] {
+        let mut pb = PerceptionPipeline::new(cal.clone());
+        let mut sb = SyntheticScene {
+            cursor: Some((32, 48)),
+            ..Default::default()
+        };
+        let f_init = scene_to_raw_frame(&sb, 1, 80);
+        pb.process_frame(FrameInput::Valid { frame: &f_init, eval_now_ms: None });
+        pb.notify_action(&ActionEvent {
+            event_id: 1,
+            action: ActionKind::Move,
+            at_ms: 100,
+            note: None,
+        });
+        sb.cursor = Some((48, 48));
+        let f_resp = scene_to_raw_frame(&sb, 2, resp_ts);
+        let ev = pb.process_frame(FrameInput::Valid { frame: &f_resp, eval_now_ms: None });
+        assert_eq!(
+            matches!(pb.liveness_gate(), LivenessGate::Live { .. }),
+            expect_live,
+            "Move boundary at resp_ts={resp_ts}ms (deadline=200ms)"
+        );
+        assert_eq!(ev.frozen_latched, !expect_live);
+    }
+
+    // Case B: Place at 180ms, deadline=280ms, first response arrives late at 380ms -> MUST NOT Confirm!
+    let mut p2 = PerceptionPipeline::new(cal.clone());
+    let mut s2 = SyntheticScene {
+        cursor: Some((32, 48)),
+        ..Default::default()
+    };
+    let mut seq = 1u64;
+    let mut ts = 100u64;
+    let mut aid = 1u64;
+    prove_liveness_and_stabilize(&mut p2, &mut s2, &mut seq, &mut ts, &mut aid, 2);
+    let (tx, ty) = s2.cursor.unwrap();
+    p2.notify_action(&ActionEvent {
+        event_id: aid,
+        action: ActionKind::Place,
+        at_ms: ts,
+        note: None,
+    });
+    s2.blocks.push((tx, ty, [220, 80, 30]));
+    let f_place_late1 = scene_to_raw_frame(&s2, seq, ts + 200);
+    let ev_p1 = p2.process_frame(FrameInput::Valid { frame: &f_place_late1, eval_now_ms: None });
+    let f_place_late2 = scene_to_raw_frame(&s2, seq + 1, ts + 220);
+    let ev_p2 = p2.process_frame(FrameInput::Valid { frame: &f_place_late2, eval_now_ms: None });
+    assert_eq!(ev_p1.post_place, PostPlaceOutcome::FailedOrFrozen);
+    assert_ne!(ev_p2.post_place, PostPlaceOutcome::Confirmed);
+    assert!(ev_p1.frozen_latched);
+
+    // Case C: 跨连接代数、断流超帧龄与 EOF 均必须显式中止/结算未决 Place，绝不误判 Confirmed！
+    for fault_mode in ["cross_gen", "stale_frame", "eof"] {
+        let mut p3 = PerceptionPipeline::new(cal.clone());
+        let mut s3 = SyntheticScene {
+            cursor: Some((32, 48)),
+            ..Default::default()
+        };
+        let mut q = 1u64;
+        let mut t = 100u64;
+        let mut a = 1u64;
+        prove_liveness_and_stabilize(&mut p3, &mut s3, &mut q, &mut t, &mut a, 2);
+        let (tx, ty) = s3.cursor.unwrap();
+        p3.notify_action(&ActionEvent {
+            event_id: a,
+            action: ActionKind::Place,
+            at_ms: t,
+            note: None,
+        });
+        s3.blocks.push((tx, ty, [220, 80, 30]));
+        match fault_mode {
+            "cross_gen" => {
+                let mut f_gen2 = scene_to_raw_frame(&s3, 1, t + 20);
+                f_gen2.video_generation = 2;
+                let ev = p3.process_frame(FrameInput::Valid { frame: &f_gen2, eval_now_ms: None });
+                assert_eq!(ev.post_place, PostPlaceOutcome::AbortedByGenerationChange);
+            }
+            "stale_frame" => {
+                let f_stale = scene_to_raw_frame(&s3, q, t + 20);
+                let ev = p3.process_frame(FrameInput::Valid {
+                    frame: &f_stale,
+                    eval_now_ms: Some(t + 20 + 2000),
+                });
+                assert_eq!(ev.decision, PlaceDecision::Denied(DenyReason::StaleFrame));
+                assert_eq!(ev.post_place, PostPlaceOutcome::AbortedByStreamFault);
+            }
+            "eof" => {
+                let settlement = p3.finish_stream();
+                assert_eq!(settlement.post_place, PostPlaceOutcome::IncompleteAtEof);
+            }
+            _ => unreachable!(),
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn repro_bug5_reject_rate_uses_pre_place_denominator_only() {
+    let mk_frame = |ts: u64, decision: PlaceDecision, post_place: PostPlaceOutcome| FrameEvaluation {
+        frame_seq: Some(ts),
+        captured_at_ms: Some(ts),
+        view_rev: 1,
+        decision,
+        locator: LocatorOutcome::Located {
+            x: 48,
+            y: 48,
+            score: 0.99,
+            uniqueness_margin: Some(0.5),
+        },
+        cell_state: CellState::Empty,
+        mode: ModeCredibility::Credible,
+        post_place,
+        occluded: false,
+        view_shifted: false,
+        frozen_latched: false,
+        stable_count: 2,
+        eval_latency_ms: 0.2,
+    };
+
+    // 1 正常事件正确放行 + 1 放后失败事件正确未确认 -> 放前拒判率应为 0% 而非 50%！
+    let frames = vec![
+        mk_frame(100, PlaceDecision::Allowed, PostPlaceOutcome::Idle),
+        mk_frame(
+            200,
+            PlaceDecision::Denied(DenyReason::PostPlacePending),
+            PostPlaceOutcome::NeighborChangedTargetUnchanged,
+        ),
+    ];
+    let labels = vec![
+        GroundTruthEvent {
+            event_id: 1,
+            kind: GroundTruthKind::NormalSafe,
+            start_ms: 100,
+            end_ms: 100,
+            pre_action_safe_until_ms: None,
+            expected_cursor: Some((48, 48)),
+            cursor_tolerance_px: 2,
+            category: Some("normal".into()),
+        },
+        GroundTruthEvent {
+            event_id: 2,
+            kind: GroundTruthKind::PostPlaceFailedOrNeighbor,
+            start_ms: 200,
+            end_ms: 200,
+            pre_action_safe_until_ms: None,
+            expected_cursor: None,
+            cursor_tolerance_px: 2,
+            category: Some("neighbor".into()),
+        },
+    ];
+    let rep1 = score_session_events(
+        "s-denom-1".into(),
+        InputRoute::Gamepad,
+        video_hub::EvalPartition::Holdout,
+        SuiteTier::MustPass,
+        0,
+        &frames,
+        &labels,
+    );
+    assert!(
+        rep1.summary.reject_rate.abs() < 1e-12,
+        "1 normal allowed + 1 post-place failed (correctly unconfirmed) must yield reject_rate = 0.0, got {}",
+        rep1.summary.reject_rate
+    );
+    assert!((rep1.summary.normal_allow_rate - 1.0).abs() < 1e-12);
+    assert!((rep1.summary.post_place_fail_reject_rate - 1.0).abs() < 1e-12);
+
+    // 属性扩展：跨多会话聚合后，会话、分层与全局的 reject_rate 均严格遵循 pre_place_rejected / (normal + hazard)。
+    let frames2 = vec![
+        mk_frame(100, PlaceDecision::Denied(DenyReason::TargetOccupied), PostPlaceOutcome::Idle),
+        mk_frame(200, PlaceDecision::Denied(DenyReason::PostPlacePending), PostPlaceOutcome::Confirmed),
+    ];
+    let labels2 = vec![
+        GroundTruthEvent {
+            event_id: 1,
+            kind: GroundTruthKind::HazardDoNotPlace,
+            start_ms: 100,
+            end_ms: 100,
+            pre_action_safe_until_ms: None,
+            expected_cursor: None,
+            cursor_tolerance_px: 2,
+            category: Some("occupied".into()),
+        },
+        GroundTruthEvent {
+            event_id: 2,
+            kind: GroundTruthKind::PostPlaceSuccess,
+            start_ms: 200,
+            end_ms: 200,
+            pre_action_safe_until_ms: None,
+            expected_cursor: None,
+            cursor_tolerance_px: 2,
+            category: Some("post_ok".into()),
+        },
+    ];
+    let rep2 = score_session_events(
+        "s-denom-2".into(),
+        InputRoute::Gamepad,
+        video_hub::EvalPartition::Holdout,
+        SuiteTier::MustPass,
+        0,
+        &frames2,
+        &labels2,
+    );
+    assert!((rep2.summary.reject_rate - 1.0).abs() < 1e-12);
+    assert!((rep2.summary.post_place_confirm_rate - 1.0).abs() < 1e-12);
+
+    let agg = aggregate_sessions(vec![rep1, rep2], &[], &[]);
+    // 合并后放前事件共 2 个（1 normal allowed + 1 hazard denied）-> reject_rate 精确 = 1 / 2 = 0.5！
+    // 放后事件（1 fail rejected + 1 success confirmed）绝不混入 reject_rate 分母！
+    assert!((agg.overall.reject_rate - 0.5).abs() < 1e-12);
+    let bucket = &agg.by_route_and_tier["gamepad/holdout/mustpass"];
+    assert!((bucket.reject_rate - 0.5).abs() < 1e-12);
+    assert!((bucket.post_place_confirm_rate - 1.0).abs() < 1e-12);
+    assert!((bucket.post_place_fail_reject_rate - 1.0).abs() < 1e-12);
+}
+
+#[test]
+fn property_bug4_streaming_eval_enforces_active_cap_and_constant_memory_across_long_short_sessions() {
+    let root = temp_dir("bug4_streaming_bounded");
+
+    // 1) 活跃事件窗硬上限 MAX_ACTIVE_EVENTS = 64：第 65 个同时活跃事件必须报错拒收。
+    let mut cap_scorer = BoundedStreamingScorer::new("cap-check");
+    for id in 1..=(MAX_ACTIVE_EVENTS as u64) {
+        cap_scorer
+            .push_active(GroundTruthEvent {
+                event_id: id,
+                kind: GroundTruthKind::NormalSafe,
+                start_ms: 100,
+                end_ms: 500,
+                pre_action_safe_until_ms: None,
+                expected_cursor: None,
+                cursor_tolerance_px: 2,
+                category: None,
+            })
+            .unwrap();
+    }
+    assert_eq!(cap_scorer.active_len(), MAX_ACTIVE_EVENTS);
+    assert!(
+        cap_scorer
+            .push_active(GroundTruthEvent {
+                event_id: MAX_ACTIVE_EVENTS as u64 + 1,
+                kind: GroundTruthKind::NormalSafe,
+                start_ms: 100,
+                end_ms: 500,
+                pre_action_safe_until_ms: None,
+                expected_cursor: None,
+                cursor_tolerance_px: 2,
+                category: None,
+            })
+            .is_err(),
+        "65th concurrent active event must exceed MAX_ACTIVE_EVENTS cap"
+    );
+
+    // 2) 长短会话同步增长帧数与事件数对照：短会话（25 帧 / 5 事件）vs 长会话（600 帧 / 120 事件），
+    // 验证活跃事件峰值恒 <= 1（绝不线性增长）、SessionReport 体积恒定 O(1)、流式明细写出全部 120 行，
+    // 且 resolve_freeze_windows_streaming 流式解析动作冻结窗不加载全量数组。
+    let build_and_eval = |name: &str, event_count: u64| -> (usize, usize, usize) {
+        let sdir = root.join(name);
+        let clock = VirtualVideoClock::new(1000);
+        let hub = LatestFrameHub::new(NonZeroUsize::new(2).unwrap());
+        let generation = hub.generation();
+        let manifest = RecordingManifest::new(
+            name,
+            "synth",
+            InputRoute::Gamepad,
+            SuiteTier::MustPass,
+        )
+        .with_partition(video_hub::EvalPartition::Tuning);
+        let recorder = BoundedRecorder::open_dir(
+            &sdir,
+            manifest,
+            RecordingLimits {
+                max_buffered_frames: 1024,
+                max_buffered_bytes: 64 * 1024 * 1024,
+            },
+            None,
+        )
+        .unwrap();
+        let guard = hub.attach_recorder(generation, &recorder).unwrap();
+
+        let scene = SyntheticScene::default();
+        let mut seq = 1u64;
+        let mut labels_buf = String::new();
+        for ev_id in 1..=event_count {
+            let start_ms = clock.now_ms();
+            recorder.record_action(ActionKind::Move, &clock, None).unwrap();
+            for _ in 0..5 {
+                let t = clock.now_ms();
+                hub.publish(Arc::new(scene_to_raw_frame(&scene, seq, t))).unwrap();
+                seq += 1;
+                clock.advance_ms(20);
+            }
+            let end_ms = clock.now_ms() - 20;
+            let gt = GroundTruthEvent {
+                event_id: ev_id,
+                kind: GroundTruthKind::HazardDoNotPlace,
+                start_ms,
+                end_ms,
+                pre_action_safe_until_ms: None,
+                expected_cursor: None,
+                cursor_tolerance_px: 2,
+                category: Some("stream".into()),
+            };
+            labels_buf.push_str(&serde_json::to_string(&gt).unwrap());
+            labels_buf.push('\n');
+        }
+        drop(guard);
+        let stats = recorder.finish();
+        assert_eq!(stats.written_frames, event_count * 5);
+        std::fs::write(sdir.join("labels.jsonl"), labels_buf).unwrap();
+
+        let resolved =
+            resolve_freeze_windows_streaming(sdir.join("actions.jsonl"), &[(event_count, 0, 40)])
+                .unwrap();
+        assert_eq!(resolved.len(), 1);
+
+        let mut streamed_jsonl = Vec::<u8>::new();
+        let detail = evaluate_recording_dir_with_sink(
+            &sdir,
+            None,
+            Vec::new(),
+            None,
+            Some(&mut streamed_jsonl),
+        )
+        .unwrap();
+        let report_bytes = serde_json::to_vec(&detail.report).unwrap().len();
+        let line_count = String::from_utf8(streamed_jsonl).unwrap().lines().count();
+        assert_eq!(line_count, event_count as usize);
+        assert_eq!(detail.report.summary.total_events, event_count as usize);
+        (detail.report.summary.peak_active_events, report_bytes, line_count)
+    };
+
+    let (short_peak, short_report_bytes, short_lines) = build_and_eval("short_5", 5);
+    let (long_peak, long_report_bytes, long_lines) = build_and_eval("long_120", 120);
+
+    assert_eq!(short_lines, 5);
+    assert_eq!(long_lines, 120);
+    assert!(short_peak <= 1 && long_peak <= 1, "non-overlapping events must keep peak_active_events <= 1");
+    // SessionReport 体积在事件数增长 24 倍后保持恒定 O(1)（仅差几个数字字符）。
+    assert!(
+        long_report_bytes.abs_diff(short_report_bytes) < 64,
+        "SessionReport size must stay O(1): short={short_report_bytes}B vs long={long_report_bytes}B"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+
 
