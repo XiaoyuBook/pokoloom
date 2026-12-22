@@ -910,6 +910,117 @@ class TestCatalogPipeline(unittest.TestCase):
             self.assertEqual(r6.returncode, 0, msg=r6.stderr)
             self.assertEqual(run_cli("validate", "--input", str(o6)).returncode, 0)
 
+    def test_computed_int_digit_overflow_exits_2_and_representable_n_digit_controls_pass(self) -> None:
+        """Round 4 Item 06b: N-digit inputs whose computed outputs/products exceed N digits
+        must exit 2 cleanly in subprocesses (no Traceback, no absolute path, no partial stdout JSON,
+        old catalog/report preserved, no temp leftovers), while representable N-digit / (N-1)-digit
+        demands still pass.
+        """
+        cli_script = str(TOOLS_CATALOG_DIR / "cli.py")
+        n_limit = sys.get_int_max_str_digits()
+        d_full = "9" * n_limit
+        d_minus_1 = "9" * (n_limit - 1)
+        old_cat = b'{"existing":"catalog"}\n'
+        old_rep = b'{"existing":"report"}\n'
+        cwd_marker = str(Path.cwd())
+
+        def run_cli(*args: str) -> subprocess.CompletedProcess[str]:
+            return subprocess.run(
+                [sys.executable, "-B", "-X", "utf8", cli_script, *args],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+            )
+
+        # Positive controls: 4299-digit furn_table_2x1x2 and 4300-digit blk_brick succeed
+        r_pos_table = run_cli("bom", "--input", str(SAMPLE_CATALOG_PATH), "--demand", f"furn_table_2x1x2={d_minus_1}")
+        self.assertEqual(r_pos_table.returncode, 0, msg=r_pos_table.stderr)
+        pos_table_data = json.loads(r_pos_table.stdout)
+        self.assertIn("mat_wood", pos_table_data["base_materials"])
+
+        r_pos_brick = run_cli("bom", "--input", str(SAMPLE_CATALOG_PATH), "--demand", f"blk_brick={d_full}")
+        self.assertEqual(r_pos_brick.returncode, 0, msg=r_pos_brick.stderr)
+        pos_brick_data = json.loads(r_pos_brick.stdout)
+        self.assertEqual(pos_brick_data["surplus"]["blk_brick"], 1)
+
+        # Overflow trigger 1a: BOM multiplication overflow (furn_table_2x1x2 = 9*N -> wood has N+1 digits)
+        r_ov_mul = run_cli("bom", "--input", str(SAMPLE_CATALOG_PATH), "--demand", f"furn_table_2x1x2={d_full}")
+        self.assertEqual(r_ov_mul.returncode, 2)
+        self.assertEqual(r_ov_mul.stdout, "")
+        self.assertNotIn("Traceback", r_ov_mul.stderr)
+        self.assertNotIn(cwd_marker, r_ov_mul.stderr)
+
+        # Overflow trigger 1b: BOM duplicate --demand sum overflow (mat_stone = 9*N twice)
+        r_ov_sum = run_cli(
+            "bom",
+            "--input",
+            str(SAMPLE_CATALOG_PATH),
+            "--demand",
+            f"mat_stone={d_full}",
+            "--demand",
+            f"mat_stone={d_full}",
+        )
+        self.assertEqual(r_ov_sum.returncode, 2)
+        self.assertEqual(r_ov_sum.stdout, "")
+        self.assertNotIn("Traceback", r_ov_sum.stderr)
+        self.assertNotIn(cwd_marker, r_ov_sum.stderr)
+
+        # Overflow trigger 2: footprint mismatch where width * depth exceeds N digits (build, validate, bom)
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+            marker = t.name
+
+            # 2a) build via placeables.csv with D×1×2 and footprint 1
+            src = t / "src"
+            shutil.copytree(SAMPLE_SOURCE_DIR, src)
+            pp = src / "placeables.csv"
+            pp.write_text(pp.read_text("utf-8").replace("1×1×1", f"{d_full}×1×2", 1), "utf-8")
+            out_p = t / "catalog.json"
+            rep_p = t / "report.json"
+            out_p.write_bytes(old_cat)
+            rep_p.write_bytes(old_rep)
+
+            r_build = run_cli(
+                "build",
+                "--adapter",
+                "local_csv",
+                "--input",
+                str(src),
+                "--output",
+                str(out_p),
+                "--report",
+                str(rep_p),
+            )
+            self.assertEqual(r_build.returncode, 2)
+            self.assertEqual(r_build.stdout, "")
+            self.assertEqual(out_p.read_bytes(), old_cat)
+            self.assertEqual(rep_p.read_bytes(), old_rep)
+            self.assertNotIn("Traceback", r_build.stderr)
+            self.assertNotIn(marker, r_build.stderr)
+            self.assertNotIn(cwd_marker, r_build.stderr)
+            self.assertEqual([p.name for p in t.glob("*.tmp")], [])
+
+            # 2b) validate & bom via JSON copy with width=int(D), depth=2, footprint_cells=1
+            bad_json = t / "fp_overflow.json"
+            bad_json.write_text(
+                SAMPLE_CATALOG_PATH.read_text("utf-8").replace(
+                    '"depth": 1,\n        "height": 1,\n        "width": 1',
+                    f'"depth": 2,\n        "height": 1,\n        "width": {d_full}',
+                    1,
+                ),
+                "utf-8",
+            )
+            for sub_args in (
+                ("validate", "--input", str(bad_json)),
+                ("bom", "--input", str(bad_json), "--demand", "blk_brick=1"),
+            ):
+                r_sub = run_cli(*sub_args)
+                self.assertEqual(r_sub.returncode, 2)
+                self.assertEqual(r_sub.stdout, "")
+                self.assertNotIn("Traceback", r_sub.stderr)
+                self.assertNotIn(marker, r_sub.stderr)
+                self.assertNotIn(cwd_marker, r_sub.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

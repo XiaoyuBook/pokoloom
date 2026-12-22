@@ -119,7 +119,7 @@ def _cmd_bom(args: argparse.Namespace) -> int:
         method_priority=method_priority,
         recipe_overrides=overrides,
     )
-    print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
+    print(serialize_deterministic_json(result), end="")
     return 0
 
 

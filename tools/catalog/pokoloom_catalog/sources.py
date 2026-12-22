@@ -588,7 +588,7 @@ class XzonnTsvSourceAdapter:
             footprint = _parse_positive_int(row["占地"], "占地", f"item-placement.txt line {row_idx}")
             if footprint != dims["width"] * dims["depth"]:
                 raise CatalogFormatError(
-                    f"Footprint mismatch for {pid!r}: expected {dims['width'] * dims['depth']}, got {footprint}"
+                    f"Footprint mismatch for {pid!r}: footprint_cells does not equal width * depth"
                 )
 
             paint_parts = _parse_int_parts(row["上色"], "上色", f"item-placement.txt line {row_idx}")

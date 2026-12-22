@@ -420,7 +420,7 @@ def validate_catalog(catalog: Mapping[str, Any]) -> ValidationReport:
         fp = p["footprint_cells"]
         if not is_strict_positive_int(fp) or fp != dims["width"] * dims["depth"]:
             raise CatalogFormatError(
-                f"footprint_cells mismatch in {pctx}: expected {dims['width'] * dims['depth']}, got {fp!r}"
+                f"footprint_cells mismatch in {pctx}: footprint_cells does not equal width * depth"
             )
 
         rot = p["rotation"]
