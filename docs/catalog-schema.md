@@ -140,6 +140,7 @@ python tools/catalog/cli.py bom \
 
 ### 告警与退出码
 
+- **POSIX 文件权限**：重建目录和报告时保留各自原有的普通权限位；新建文件按 `0666` 和当前 umask 创建。
 - **告警（输出至 `stderr` 与可选 `--report`，不丢弃条目）**：`MISSING_TRANSLATION`、`NO_RECIPE`、`DUPLICATE_NAME`、`WILDCARD_INGREDIENT`、`RECIPE_CYCLE_DETECTED`。
 - **退出码与拒覆盖保障**（四阶段管线，落盘先暂存全部临时文件并 `fsync`，先替换可选 `--report`、最后替换主 `catalog.json`；任何暂存/校验失败均清理临时文件且严格保护主 `catalog.json` 不被覆盖。注：若 `--report` 提交后主 `catalog.json` 替换失败，不提供跨文件回滚事务，仅保证主产物完好）：
   - `0`：成功

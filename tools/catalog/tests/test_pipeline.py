@@ -27,6 +27,25 @@ SAMPLE_CATALOG_PATH = TOOLS_CATALOG_DIR / "samples" / "catalog.sample.json"
 
 
 class TestCatalogPipeline(unittest.TestCase):
+    @unittest.skipUnless(os.name == "posix", "POSIX file modes and umask")
+    def test_atomic_outputs_keep_modes_or_follow_umask(self) -> None:
+        from pokoloom_catalog.builder import atomic_write_outputs
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for mask, old_mode in ((0o022, 0o640), (0o077, 0o644), (0o002, 0o600)):
+                with self.subTest(mask=mask, old_mode=old_mode):
+                    catalog = Path(tmp) / f"catalog-{mask}.json"
+                    report = Path(tmp) / f"report-{mask}.json"
+                    catalog.write_bytes(b"old")
+                    catalog.chmod(old_mode)
+                    previous = os.umask(mask)
+                    try:
+                        atomic_write_outputs(catalog, "new", report, "report")
+                    finally:
+                        os.umask(previous)
+                    self.assertEqual(catalog.stat().st_mode & 0o777, old_mode)
+                    self.assertEqual(report.stat().st_mode & 0o777, 0o666 & ~mask)
+
     def test_deep_json_and_recipe_chain_diagnostics(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / "deep.json"

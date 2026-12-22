@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import secrets
 import tempfile
 from typing import Any, Mapping, Sequence
 
@@ -72,16 +73,23 @@ def _stage_temp_file(target: Path, content: str) -> Path:
         if target.exists() and target.is_dir():
             raise CatalogIOError(f"Target path is an existing directory: {target.name}")
         target.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(
-            mode="wb",
-            dir=str(target.parent),
-            prefix=f".{target.name}.",
-            suffix=".tmp",
-            delete=False,
-        ) as tmp_file:
+        mode = None
+        if os.name == "posix" and target.is_file():
+            mode = target.stat().st_mode & 0o777
+        if os.name == "posix" and mode is None:
+            # Exclusive creation applies the caller's umask without changing it process-wide.
+            candidate = target.with_name(f".{target.name}.{secrets.token_hex(12)}.tmp")
+            staged = candidate.open("xb")
+        else:
+            staged = tempfile.NamedTemporaryFile(
+                mode="wb", dir=target.parent, prefix=f".{target.name}.", suffix=".tmp", delete=False,
+            )
+        with staged as tmp_file:
             tmp_path = Path(tmp_file.name)
             tmp_file.write(encoded)
             tmp_file.flush()
+            if mode is not None:
+                os.fchmod(tmp_file.fileno(), mode)
             os.fsync(tmp_file.fileno())
         ready_path = tmp_path
         tmp_path = None
