@@ -24,6 +24,7 @@ from pokoloom_catalog.models import (  # noqa: E402
     CatalogFormatError,
     CatalogIOError,
     expand_bom,
+    parse_ascii_positive_int,
 )
 from pokoloom_catalog.sources import (  # noqa: E402
     LocalCsvSourceAdapter,
@@ -70,7 +71,7 @@ def _cmd_validate(args: argparse.Namespace) -> int:
     report_path = Path(args.report) if args.report else None
     if report_path is not None:
         if report_path.exists() and report_path.is_dir():
-            raise CatalogIOError(f"Report path is an existing directory: {report_path}")
+            raise CatalogIOError(f"Report path is an existing directory: {report_path.name}")
         if report_path.resolve() == input_path.resolve():
             raise CatalogIOError("Report path conflicts with input catalog path")
 
@@ -99,9 +100,8 @@ def _parse_kv_pairs(pairs: Sequence[str], *, value_is_int: bool) -> dict:
         if not key or not val:
             raise CatalogFormatError(f"Empty key or value in {pair!r}")
         if value_is_int:
-            if not val.isdigit() or int(val) < 1:
-                raise CatalogFormatError(f"Expected positive integer quantity in {pair!r}")
-            result[key] = result.get(key, 0) + int(val)
+            qty = parse_ascii_positive_int(val, "quantity", f"argument {pair!r}")
+            result[key] = result.get(key, 0) + qty
         else:
             result[key] = val
     return result

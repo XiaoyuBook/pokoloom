@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
+import io
 import json
 import os
 from pathlib import Path
@@ -420,6 +422,259 @@ class TestCatalogPipeline(unittest.TestCase):
             bad_path = tmp_path / "bad_lic.json"
             bad_path.write_text(json.dumps(bad_cat), encoding="utf-8")
             self.assertEqual(cli.main(["validate", "--input", str(bad_path)]), 3)
+
+    def test_empty_comma_separated_csv_rows_rejected_across_all_three_tables(self) -> None:
+        """Item 01: 9-case matrix (3 tables x {header-1, header, header+1} empty comma fields)
+        must all exit 2 and preserve both existing catalog and report bytes.
+        """
+        old_cat = b'{"existing":"catalog"}\n'
+        old_rep = b'{"existing":"report"}\n'
+        targets = [
+            ("recipes.csv", 1, 5),      # line 2 (bulk brick recipe)
+            ("placeables.csv", 6, 24),  # line 7
+            ("items.csv", 10, 11),      # line 11
+        ]
+        for filename, row_idx, col_count in targets:
+            for delta in (-1, 0, 1):
+                field_count = col_count + delta
+                empty_row = "," * (field_count - 1)
+                with self.subTest(file=filename, fields=field_count):
+                    with tempfile.TemporaryDirectory() as tmp:
+                        t = Path(tmp)
+                        src = t / "src"
+                        shutil.copytree(SAMPLE_SOURCE_DIR, src)
+                        p = src / filename
+                        lines = p.read_text(encoding="utf-8").splitlines()
+                        lines[row_idx] = empty_row
+                        p.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+                        out_path = t / "catalog.json"
+                        rep_path = t / "report.json"
+                        out_path.write_bytes(old_cat)
+                        rep_path.write_bytes(old_rep)
+
+                        code = cli.main(
+                            [
+                                "build",
+                                "--adapter",
+                                "local_csv",
+                                "--input",
+                                str(src),
+                                "--output",
+                                str(out_path),
+                                "--report",
+                                str(rep_path),
+                            ]
+                        )
+                        self.assertEqual(code, 2)
+                        self.assertEqual(out_path.read_bytes(), old_cat)
+                        self.assertEqual(rep_path.read_bytes(), old_rep)
+
+    def test_original_sample_unknown_fields_allowlist_and_contradictory_source_and_coord_bool(self) -> None:
+        """Items 02, 03, 05: static allowlist on original_sample unknown_fields (exit 3, no value echo),
+        contradictory source identity on validate/bom (exit 2), and coordinate_system.rotations_deg bool (exit 2).
+        """
+        base = json.loads(SAMPLE_CATALOG_PATH.read_text(encoding="utf-8"))
+        secret = "SYNTHETIC_SECRET_VALUE_999"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+
+            # Item 02: unknown_fields disallowed keys on original_sample across all 3 buckets
+            for bucket in ("placeables", "items", "recipes"):
+                for bad_key in ("图鉴说明 ", "flavor_text", "https://example.com/icon.png"):
+                    with self.subTest(bucket=bucket, bad_key=bad_key):
+                        mut = copy.deepcopy(base)
+                        mut[bucket][0]["unknown_fields"] = {bad_key: secret}
+                        p = t / f"uf_{bucket}.json"
+                        p.write_text(json.dumps(mut, ensure_ascii=False), encoding="utf-8")
+
+                        err_v = io.StringIO()
+                        with contextlib.redirect_stderr(err_v):
+                            cv = cli.main(["validate", "--input", str(p)])
+                        self.assertEqual(cv, 3)
+                        self.assertNotIn(secret, err_v.getvalue())
+
+                        err_b = io.StringIO()
+                        with contextlib.redirect_stderr(err_b):
+                            cb = cli.main(["bom", "--input", str(p), "--demand", "blk_brick=1"])
+                        self.assertEqual(cb, 3)
+                        self.assertNotIn(secret, err_b.getvalue())
+
+            # Item 03: contradictory source identity in existing JSON rejected by validate & bom
+            c_repo = copy.deepcopy(base)
+            c_repo["sources"][0]["upstream_repo"] = "Xzonn/PokemonPokopiaDatabase"
+
+            c_sid = copy.deepcopy(base)
+            c_sid["sources"][0]["source_id"] = "xzonn_pokopia_db"
+            for bucket in ("placeables", "items", "recipes"):
+                for e in c_sid[bucket]:
+                    e["provenance"]["source_id"] = "xzonn_pokopia_db"
+
+            c_null_up = copy.deepcopy(base)
+            c_null_up["sources"][0]["kind"] = "upstream_pinned"
+            for p_entry in c_null_up["placeables"]:
+                if p_entry["placement_support"]["auto_build_supported"]:
+                    p_entry["verification"]["level"] = "hardware_l4"
+
+            for cname, payload in (
+                ("sample_reserved_repo", c_repo),
+                ("sample_reserved_sid", c_sid),
+                ("upstream_null_repo_commit", c_null_up),
+            ):
+                with self.subTest(source_case=cname):
+                    p = t / f"{cname}.json"
+                    p.write_text(json.dumps(payload, ensure_ascii=False), encoding="utf-8")
+                    self.assertEqual(cli.main(["validate", "--input", str(p)]), 2)
+                    self.assertEqual(
+                        cli.main(["bom", "--input", str(p), "--demand", "blk_brick=1"]), 2
+                    )
+
+            # Item 05: coordinate_system.rotations_deg[0] = False rejected by validate & bom
+            c_bool_deg = copy.deepcopy(base)
+            c_bool_deg["coordinate_system"]["rotations_deg"][0] = False
+            p_deg = t / "bool_deg.json"
+            p_deg.write_text(json.dumps(c_bool_deg, ensure_ascii=False), encoding="utf-8")
+            self.assertEqual(cli.main(["validate", "--input", str(p_deg)]), 2)
+            self.assertEqual(
+                cli.main(["bom", "--input", str(p_deg), "--demand", "blk_brick=1"]), 2
+            )
+
+    def test_fsync_and_write_interruptions_leave_no_temp_files(self) -> None:
+        """Item 04: os.fsync failure on 1st or 2nd call in build --report and in validate --report
+        must exit 1, preserve old catalog bytes, and leave zero *.tmp files behind.
+        """
+        old_cat = b'{"keep":"safe"}\n'
+        real_fsync = os.fsync
+
+        # Fail on 1st fsync (report staging) and 2nd fsync (catalog staging)
+        for fail_at in (1, 2):
+            with self.subTest(phase="build", fail_at=fail_at):
+                with tempfile.TemporaryDirectory() as tmp:
+                    d = Path(tmp)
+                    out_p = d / "catalog.json"
+                    rep_p = d / "report.json"
+                    out_p.write_bytes(old_cat)
+                    calls = {"n": 0}
+
+                    def flaky_fsync(fd):
+                        calls["n"] += 1
+                        if calls["n"] == fail_at:
+                            raise OSError("simulated fsync failure")
+                        return real_fsync(fd)
+
+                    with mock.patch("pokoloom_catalog.builder.os.fsync", side_effect=flaky_fsync):
+                        code = cli.main(
+                            [
+                                "build",
+                                "--adapter",
+                                "local_csv",
+                                "--input",
+                                str(SAMPLE_SOURCE_DIR),
+                                "--output",
+                                str(out_p),
+                                "--report",
+                                str(rep_p),
+                            ]
+                        )
+                    self.assertEqual(code, 1)
+                    self.assertEqual(out_p.read_bytes(), old_cat)
+                    self.assertEqual([p.name for p in d.glob("*.tmp")], [])
+
+        # Fail on validate --report fsync
+        with tempfile.TemporaryDirectory() as tmp:
+            d = Path(tmp)
+            rep_p = d / "val_report.json"
+            with mock.patch("pokoloom_catalog.builder.os.fsync", side_effect=OSError("fsync fail")):
+                code = cli.main(
+                    [
+                        "validate",
+                        "--input",
+                        str(SAMPLE_CATALOG_PATH),
+                        "--report",
+                        str(rep_p),
+                    ]
+                )
+            self.assertEqual(code, 1)
+            self.assertFalse(rep_p.exists())
+            self.assertEqual([p.name for p in d.glob("*.tmp")], [])
+
+    def test_invalid_utf8_and_unicode_superscript_digits_exit_2_without_traceback(self) -> None:
+        """Item 06: invalid UTF-8 bytes and Unicode superscript '²' must exit 2 cleanly without Traceback."""
+        old_cat = b'{"keep":"intact"}\n'
+        with tempfile.TemporaryDirectory() as tmp:
+            t = Path(tmp)
+
+            # Invalid UTF-8 in source.json
+            src_utf8 = t / "src_utf8"
+            shutil.copytree(SAMPLE_SOURCE_DIR, src_utf8)
+            (src_utf8 / "source.json").write_bytes(b"\xff\xfe\x80\x81")
+            out1 = t / "out1.json"
+            out1.write_bytes(old_cat)
+            err1 = io.StringIO()
+            with contextlib.redirect_stderr(err1):
+                c1 = cli.main(
+                    [
+                        "build",
+                        "--adapter",
+                        "local_csv",
+                        "--input",
+                        str(src_utf8),
+                        "--output",
+                        str(out1),
+                    ]
+                )
+            self.assertEqual(c1, 2)
+            self.assertEqual(out1.read_bytes(), old_cat)
+            self.assertNotIn("Traceback", err1.getvalue())
+
+            # Invalid UTF-8 in validate JSON
+            bad_json = t / "bad_utf8.json"
+            bad_json.write_bytes(b"\xff\xfe\x80\x81")
+            err2 = io.StringIO()
+            with contextlib.redirect_stderr(err2):
+                c2 = cli.main(["validate", "--input", str(bad_json)])
+            self.assertEqual(c2, 2)
+            self.assertNotIn("Traceback", err2.getvalue())
+
+            # Unicode superscript '²' in recipes.csv
+            src_sup = t / "src_sup"
+            shutil.copytree(SAMPLE_SOURCE_DIR, src_sup)
+            rp = src_sup / "recipes.csv"
+            rp.write_text(rp.read_text(encoding="utf-8").replace("mat_stone,2", "mat_stone,\u00b2", 1), encoding="utf-8")
+            out3 = t / "out3.json"
+            out3.write_bytes(old_cat)
+            err3 = io.StringIO()
+            with contextlib.redirect_stderr(err3):
+                c3 = cli.main(
+                    [
+                        "build",
+                        "--adapter",
+                        "local_csv",
+                        "--input",
+                        str(src_sup),
+                        "--output",
+                        str(out3),
+                    ]
+                )
+            self.assertEqual(c3, 2)
+            self.assertEqual(out3.read_bytes(), old_cat)
+            self.assertNotIn("Traceback", err3.getvalue())
+
+            # Unicode superscript '²' in --demand
+            err4 = io.StringIO()
+            with contextlib.redirect_stderr(err4):
+                c4 = cli.main(
+                    [
+                        "bom",
+                        "--input",
+                        str(SAMPLE_CATALOG_PATH),
+                        "--demand",
+                        "blk_brick=\u00b2",
+                    ]
+                )
+            self.assertEqual(c4, 2)
+            self.assertNotIn("Traceback", err4.getvalue())
 
 
 if __name__ == "__main__":

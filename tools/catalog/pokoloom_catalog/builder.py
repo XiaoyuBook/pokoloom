@@ -43,27 +43,28 @@ def check_path_conflicts(
     resolved_output = output_path.resolve()
 
     if output_path.exists() and output_path.is_dir():
-        raise CatalogIOError(f"Output path is an existing directory: {output_path}")
+        raise CatalogIOError(f"Output path is an existing directory: {output_path.name}")
     if resolved_output == resolved_input_dir or resolved_output in resolved_inputs:
-        raise CatalogIOError(f"Output path conflicts with input source: {output_path}")
+        raise CatalogIOError(f"Output path conflicts with input source: {output_path.name}")
 
     if report_path is not None:
         if report_path.exists() and report_path.is_dir():
-            raise CatalogIOError(f"Report path is an existing directory: {report_path}")
+            raise CatalogIOError(f"Report path is an existing directory: {report_path.name}")
         resolved_report = report_path.resolve()
         if resolved_report == resolved_output:
             raise CatalogIOError(
-                f"Report path conflicts with output path: {report_path} == {output_path}"
+                f"Report path conflicts with output path: {report_path.name}"
             )
         if resolved_report == resolved_input_dir or resolved_report in resolved_inputs:
-            raise CatalogIOError(f"Report path conflicts with input source: {report_path}")
+            raise CatalogIOError(f"Report path conflicts with input source: {report_path.name}")
 
 
 def _stage_temp_file(target: Path, content: str) -> Path:
-    """Stage UTF-8 LF content into a fsync'd temp file in target's parent directory."""
+    """Stage UTF-8 LF content into a fsync'd temp file; cleans up on any write/fsync failure."""
+    tmp_path: Path | None = None
     try:
         if target.exists() and target.is_dir():
-            raise CatalogIOError(f"Target path is an existing directory: {target}")
+            raise CatalogIOError(f"Target path is an existing directory: {target.name}")
         target.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(
             mode="wb",
@@ -76,11 +77,15 @@ def _stage_temp_file(target: Path, content: str) -> Path:
             tmp_file.write(content.encode("utf-8"))
             tmp_file.flush()
             os.fsync(tmp_file.fileno())
-        return tmp_path
+        ready_path = tmp_path
+        tmp_path = None
+        return ready_path
     except CatalogIOError:
         raise
     except OSError as exc:
-        raise CatalogIOError(f"Failed to stage output file {target}: {exc}") from exc
+        raise CatalogIOError(f"Failed to stage output file {target.name}: {exc}") from exc
+    finally:
+        _cleanup_temp(tmp_path)
 
 
 def _cleanup_temp(path: Path | None) -> None:

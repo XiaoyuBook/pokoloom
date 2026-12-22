@@ -24,6 +24,7 @@ from .models import (
     CatalogFormatError,
     compute_rotation,
     is_strict_positive_int,
+    validate_source_identity,
 )
 
 _FORBIDDEN_CONTENT_RE = re.compile(
@@ -31,20 +32,12 @@ _FORBIDDEN_CONTENT_RE = re.compile(
     re.IGNORECASE,
 )
 
-_FORBIDDEN_EXCLUDED_KEYS = frozenset(
-    (
-        "图标",
-        "图鉴说明",
-        "获得方式",
-        "交易价值",
-        "喜欢的类别",
-        "icon",
-        "description",
-        "obtain_method",
-        "trade_value",
-        "favorite_category",
-    )
-)
+# Tool-side static allowlist for unknown_fields per source kind (empty until explicitly authorized)
+UNKNOWN_FIELDS_ALLOWLIST_BY_KIND: dict[str, frozenset[str]] = {
+    "original_sample": frozenset(),
+    "upstream_pinned": frozenset(),
+    "synthetic_fixture": frozenset(),
+}
 
 _TOP_LEVEL_KEYS = frozenset(
     (
@@ -159,6 +152,10 @@ def _scan_redline_and_finite(obj: Any, path: str = "$") -> None:
             )
     elif isinstance(obj, dict):
         for k, v in obj.items():
+            if isinstance(k, str) and _FORBIDDEN_CONTENT_RE.search(k):
+                raise CatalogComplianceError(
+                    f"Redline compliance violation at {path}: URL or media file reference in key is forbidden"
+                )
             _scan_redline_and_finite(v, f"{path}.{k}")
     elif isinstance(obj, list):
         for i, v in enumerate(obj):
@@ -205,20 +202,15 @@ def _validate_unknown_fields(
     if not isinstance(uf, dict):
         raise CatalogFormatError(f"unknown_fields must be an object in {context}")
 
-    # Enforce source-scoped static allowlist (never echo cell values on compliance error!)
+    # Enforce static allowlist across ALL source kinds; never echo cell values
     if uf:
         source_kind = source["kind"]
-        if source_kind in ("upstream_pinned", "synthetic_fixture"):
-            offending_keys = sorted(str(k) for k in uf.keys())
+        allowed_keys = UNKNOWN_FIELDS_ALLOWLIST_BY_KIND.get(source_kind, frozenset())
+        disallowed = [k for k in uf.keys() if not isinstance(k, str) or k not in allowed_keys]
+        if disallowed:
             raise CatalogComplianceError(
-                f"unknown_fields must be empty for source kind {source_kind!r} in {context}; "
-                f"disallowed keys: {offending_keys}"
-            )
-        forbidden_present = sorted(str(k) for k in uf.keys() if k in _FORBIDDEN_EXCLUDED_KEYS)
-        if forbidden_present:
-            raise CatalogComplianceError(
-                f"Excluded fields are forbidden in unknown_fields of {context}; "
-                f"disallowed keys: {forbidden_present}"
+                f"Disallowed unknown_fields ({len(disallowed)} key(s)) for source kind "
+                f"{source_kind!r} in {context}"
             )
 
     for key, val in uf.items():
@@ -333,7 +325,13 @@ def validate_catalog(catalog: Mapping[str, Any]) -> ValidationReport:
         raise CatalogFormatError(
             f"geometry_authority must be {GEOMETRY_AUTHORITY!r}, got {catalog['geometry_authority']!r}"
         )
-    if catalog["coordinate_system"] != COORDINATE_SYSTEM:
+    cs = catalog["coordinate_system"]
+    if (
+        not isinstance(cs, dict)
+        or not isinstance(cs.get("rotations_deg"), list)
+        or not all(isinstance(deg, int) and not isinstance(deg, bool) for deg in cs["rotations_deg"])
+        or cs != COORDINATE_SYSTEM
+    ):
         raise CatalogFormatError("coordinate_system does not match standard PokoLoom coordinate system")
     if not isinstance(catalog["catalog_id"], str) or not CATALOG_ID_RE.match(catalog["catalog_id"]):
         raise CatalogFormatError(
@@ -365,6 +363,7 @@ def validate_catalog(catalog: Mapping[str, Any]) -> ValidationReport:
             raise CatalogFormatError(f"Invalid {sctx}.license")
         for opt_field in ("upstream_repo", "upstream_commit", "attribution", "notes"):
             _validate_optional_str(src[opt_field], opt_field, sctx)
+        validate_source_identity(src, sctx)
         sources_by_id[sid] = src
 
     placeables = catalog["placeables"]

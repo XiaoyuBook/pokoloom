@@ -19,19 +19,21 @@ from .models import (
     ALLOWED_VERIFICATION_LEVELS,
     COORDINATE_SYSTEM,
     GEOMETRY_AUTHORITY,
+    PINNED_XZONN_REPO,
+    RESERVED_UPSTREAM_SOURCE_IDS,
     SCHEMA_VERSION,
     CatalogComplianceError,
     CatalogError,
     CatalogFormatError,
     CatalogIOError,
     compute_rotation,
+    parse_ascii_positive_int,
     parse_dimensions,
+    validate_source_identity,
 )
 
 # Trusted tool-side baselines for Xzonn/PokemonPokopiaDatabase@63e362cb
-PINNED_XZONN_REPO = "Xzonn/PokemonPokopiaDatabase"
 PINNED_XZONN_COMMIT = "63e362cb"
-RESERVED_UPSTREAM_SOURCE_IDS = frozenset(("xzonn_pokopia_db",))
 PINNED_XZONN_BASELINES: dict[str, dict[str, Any]] = {
     "item.txt": {
         "sha256": "f3761450a0dae6d5780b390f462685586e89551856925cca4e12c1908eda5fe6",
@@ -118,24 +120,26 @@ LOCAL_RECIPES_COLUMNS = frozenset(
 
 
 def load_json_strict(path: Path) -> Any:
-    """Load JSON while rejecting duplicate object keys and non-finite constants (NaN/Infinity)."""
+    """Load JSON while rejecting duplicate object keys, invalid UTF-8, and non-finite constants."""
     if not path.is_file():
-        raise CatalogIOError(f"Missing required JSON file: {path}")
+        raise CatalogIOError(f"Missing required JSON file: {path.name}")
     try:
         raw = path.read_text(encoding="utf-8-sig")
+    except UnicodeDecodeError as exc:
+        raise CatalogFormatError(f"Invalid UTF-8 encoding in {path.name}: {exc}") from exc
     except OSError as exc:
-        raise CatalogIOError(f"Failed to read JSON file {path}: {exc}") from exc
+        raise CatalogIOError(f"Failed to read JSON file {path.name}: {exc}") from exc
 
     def _reject_duplicates(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
         result: dict[str, Any] = {}
         for key, value in pairs:
             if key in result:
-                raise CatalogFormatError(f"Duplicate JSON key {key!r} in {path}")
+                raise CatalogFormatError(f"Duplicate JSON key {key!r} in {path.name}")
             result[key] = value
         return result
 
     def _reject_non_finite(token: str) -> Any:
-        raise CatalogFormatError(f"Non-finite JSON constant {token!r} is forbidden in {path}")
+        raise CatalogFormatError(f"Non-finite JSON constant {token!r} is forbidden in {path.name}")
 
     try:
         return json.loads(
@@ -146,20 +150,20 @@ def load_json_strict(path: Path) -> Any:
     except CatalogError:
         raise
     except json.JSONDecodeError as exc:
-        raise CatalogFormatError(f"Invalid JSON in {path}: {exc}") from exc
+        raise CatalogFormatError(f"Invalid JSON in {path.name}: {exc}") from exc
 
 
 def _normalize_utf8_lf(path: Path) -> tuple[str, str]:
     if not path.is_file():
-        raise CatalogIOError(f"Missing required input file: {path}")
+        raise CatalogIOError(f"Missing required input file: {path.name}")
     try:
         raw = path.read_bytes()
     except OSError as exc:
-        raise CatalogIOError(f"Failed to read input file {path}: {exc}") from exc
+        raise CatalogIOError(f"Failed to read input file {path.name}: {exc}") from exc
     try:
         text = raw.decode("utf-8-sig").replace("\r\n", "\n").replace("\r", "\n")
     except UnicodeDecodeError as exc:
-        raise CatalogFormatError(f"Invalid UTF-8 encoding in {path}: {exc}") from exc
+        raise CatalogFormatError(f"Invalid UTF-8 encoding in {path.name}: {exc}") from exc
     sha256 = hashlib.sha256(text.encode("utf-8")).hexdigest()
     return text, sha256
 
@@ -257,7 +261,8 @@ def _parse_strict_csv(
     expected_len = len(header)
     try:
         for row_num, cells in enumerate(reader, start=2):
-            if not cells or all(c.strip() == "" for c in cells):
+            # Skip only true physical empty lines ([]); comma-separated empty fields must be validated
+            if not cells:
                 continue
             if len(cells) != expected_len:
                 raise CatalogFormatError(
@@ -281,10 +286,7 @@ def _parse_int_parts(raw: str, field_name: str, context: str) -> list[int]:
         return []
     parts: list[int] = []
     for token in value.split("|"):
-        token = token.strip()
-        if not token.isdigit() or int(token) < 1:
-            raise CatalogFormatError(f"Invalid {field_name} value {raw!r} in {context}")
-        parts.append(int(token))
+        parts.append(parse_ascii_positive_int(token, field_name, context))
     if len(parts) != len(set(parts)):
         raise CatalogFormatError(f"Duplicate {field_name} entries {raw!r} in {context}")
     return sorted(parts)
@@ -306,10 +308,7 @@ def _parse_optional_bool(raw: str, field_name: str, context: str) -> bool | None
 
 
 def _parse_positive_int(raw: str, field_name: str, context: str) -> int:
-    val = raw.strip()
-    if not val.isdigit() or int(val) < 1:
-        raise CatalogFormatError(f"Invalid positive integer {field_name}={raw!r} in {context}")
-    return int(val)
+    return parse_ascii_positive_int(raw, field_name, context)
 
 
 def _parse_ingredients_spec(raw: str, context: str) -> list[dict[str, Any]]:
@@ -433,7 +432,7 @@ class XzonnTsvSourceAdapter:
         catalog_version: str | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         if not input_dir.is_dir():
-            raise CatalogIOError(f"Input directory does not exist: {input_dir}")
+            raise CatalogIOError(f"Input directory does not exist: {input_dir.name}")
 
         texts: dict[str, str] = {}
         digests: dict[str, str] = {}
@@ -716,7 +715,7 @@ class LocalCsvSourceAdapter:
         catalog_version: str | None = None,
     ) -> tuple[dict[str, Any], dict[str, Any]]:
         if not input_dir.is_dir():
-            raise CatalogIOError(f"Input directory does not exist: {input_dir}")
+            raise CatalogIOError(f"Input directory does not exist: {input_dir.name}")
 
         manifest = load_json_strict(input_dir / "source.json")
         if not isinstance(manifest, dict):
@@ -749,15 +748,6 @@ class LocalCsvSourceAdapter:
                 f"LocalCsvSourceAdapter only permits kind='original_sample', "
                 f"got {manifest['kind']!r} (upstream_pinned identity requires pinned adapter verification)"
             )
-        if manifest["source_id"] in RESERVED_UPSTREAM_SOURCE_IDS:
-            raise CatalogFormatError(
-                f"Reserved upstream source_id {manifest['source_id']!r} cannot be declared by local_csv"
-            )
-        if manifest.get("upstream_repo") == PINNED_XZONN_REPO:
-            raise CatalogFormatError(
-                f"Reserved upstream_repo {PINNED_XZONN_REPO!r} cannot be declared by local_csv"
-            )
-
         source_obj: dict[str, Any] = {
             "source_id": manifest["source_id"],
             "name": manifest["name"],
@@ -768,6 +758,7 @@ class LocalCsvSourceAdapter:
             "attribution": manifest.get("attribution"),
             "notes": manifest.get("notes"),
         }
+        validate_source_identity(source_obj, "source.json")
         source_id = source_obj["source_id"]
         source_license = source_obj["license"]
 

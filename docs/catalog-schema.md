@@ -138,7 +138,7 @@ python tools/catalog/cli.py bom \
 ### 告警与退出码
 
 - **告警（输出至 `stderr` 与可选 `--report`，不丢弃条目）**：`MISSING_TRANSLATION`、`NO_RECIPE`、`DUPLICATE_NAME`、`WILDCARD_INGREDIENT`、`RECIPE_CYCLE_DETECTED`。
-- **退出码与拒覆盖保障**（四阶段管线，落盘采用同目录临时文件 `fsync` + `os.replace`，前三阶段任何报错均不触碰目标文件）：
+- **退出码与拒覆盖保障**（四阶段管线，落盘先暂存全部临时文件并 `fsync`，先替换可选 `--report`、最后替换主 `catalog.json`；任何暂存/校验失败均清理临时文件且严格保护主 `catalog.json` 不被覆盖。注：若 `--report` 提交后主 `catalog.json` 替换失败，不提供跨文件回滚事务，仅保证主产物完好）：
   - `0`：成功
   - `1`：输入源缺失、不可读，或 `--output` / `--report` 与输入源存在路径冲突
   - `2`：固定版本完整性失配、表头/列宽/JSON 重复键错误、几何/许可/配方规则不闭合

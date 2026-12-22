@@ -37,6 +37,8 @@ ALLOWED_TERRAIN_CLASSES = ("natural_terrain", "building_block", "liquid")
 
 CATALOG_ID_RE = re.compile(r"^[a-z0-9][a-z0-9._-]*$")
 ASSET_KEY_RE = re.compile(r"^[a-z0-9_]+:[a-z0-9_/-]+$")
+PINNED_XZONN_REPO = "Xzonn/PokemonPokopiaDatabase"
+RESERVED_UPSTREAM_SOURCE_IDS = frozenset(("xzonn_pokopia_db",))
 _DIMENSIONS_RE = re.compile(r"^\s*([1-9][0-9]*)\s*[×xX]\s*([1-9][0-9]*)\s*[×xX]\s*([1-9][0-9]*)\s*$")
 
 
@@ -71,6 +73,52 @@ class CatalogComplianceError(CatalogError):
 
 def is_strict_positive_int(value: Any) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value >= 1
+
+
+def parse_ascii_positive_int(raw: str, field_name: str, context: str) -> int:
+    """Strictly parse ASCII base-10 positive integer (rejects Unicode superscripts like '²')."""
+    val = raw.strip()
+    if not (val and val.isascii() and val.isdigit()):
+        raise CatalogFormatError(f"Invalid positive integer {field_name}={raw!r} in {context}")
+    num = int(val)
+    if num < 1:
+        raise CatalogFormatError(f"Invalid positive integer {field_name}={raw!r} in {context}")
+    return num
+
+
+def validate_source_identity(src: Mapping[str, Any], context: str) -> None:
+    """Enforce consistent source identity rules across both ingestion and standalone validation."""
+    kind = src.get("kind")
+    source_id = src.get("source_id")
+    upstream_repo = src.get("upstream_repo")
+    upstream_commit = src.get("upstream_commit")
+
+    if kind in ("original_sample", "synthetic_fixture"):
+        if source_id in RESERVED_UPSTREAM_SOURCE_IDS:
+            raise CatalogFormatError(
+                f"Reserved upstream source_id {source_id!r} cannot be used with kind={kind!r} in {context}"
+            )
+        if upstream_repo == PINNED_XZONN_REPO:
+            raise CatalogFormatError(
+                f"Reserved upstream_repo {PINNED_XZONN_REPO!r} cannot be used with kind={kind!r} in {context}"
+            )
+    elif kind == "upstream_pinned":
+        if not isinstance(upstream_repo, str) or not upstream_repo.strip():
+            raise CatalogFormatError(
+                f"upstream_pinned source requires non-empty upstream_repo in {context}"
+            )
+        if not isinstance(upstream_commit, str) or not upstream_commit.strip():
+            raise CatalogFormatError(
+                f"upstream_pinned source requires non-empty upstream_commit in {context}"
+            )
+        if source_id == "xzonn_pokopia_db" and upstream_repo != PINNED_XZONN_REPO:
+            raise CatalogFormatError(
+                f"source_id 'xzonn_pokopia_db' requires upstream_repo={PINNED_XZONN_REPO!r} in {context}"
+            )
+        if upstream_repo == PINNED_XZONN_REPO and source_id != "xzonn_pokopia_db":
+            raise CatalogFormatError(
+                f"upstream_repo {PINNED_XZONN_REPO!r} requires source_id='xzonn_pokopia_db' in {context}"
+            )
 
 
 def parse_dimensions(text: str) -> dict[str, int]:

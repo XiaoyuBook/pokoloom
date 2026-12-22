@@ -165,6 +165,7 @@ class TestGeometryAndPermissions(unittest.TestCase):
                 self.assertEqual(ctx_syn.exception.exit_code, 2)
 
         # upstream_pinned rejects upstream_static/unverified/sample_declared, accepts hardware_l4
+        # (using consistent upstream_pinned metadata)
         for ver_level, should_pass in (
             ("upstream_static", False),
             ("unverified", False),
@@ -173,7 +174,19 @@ class TestGeometryAndPermissions(unittest.TestCase):
         ):
             with self.subTest(kind="upstream_pinned", ver_level=ver_level):
                 up = copy.deepcopy(catalog)
-                up["sources"][0]["kind"] = "upstream_pinned"
+                up["sources"][0].update(
+                    {
+                        "source_id": "xzonn_pokopia_db",
+                        "license": "GPL-3.0-only",
+                        "kind": "upstream_pinned",
+                        "upstream_repo": "Xzonn/PokemonPokopiaDatabase",
+                        "upstream_commit": "63e362cb",
+                    }
+                )
+                for bucket in ("placeables", "items", "recipes"):
+                    for entry in up[bucket]:
+                        entry["provenance"]["source_id"] = "xzonn_pokopia_db"
+                        entry["provenance"]["license"] = "GPL-3.0-only"
                 for p in up["placeables"]:
                     p["verification"]["level"] = "upstream_static"
                     p["placement_support"] = {
