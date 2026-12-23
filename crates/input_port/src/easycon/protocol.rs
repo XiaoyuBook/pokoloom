@@ -85,7 +85,7 @@ mod tests {
     fn wire(p: PadState) -> [u8; 8] {
         p.encode().0.try_into().unwrap()
     }
-    // Archived wire bytes from the imported implementation's tests.
+    // Neutral and the all-buttons frame below are archived upstream literals.
     const NEUTRAL: [u8; 8] = [0x00, 0x00, 0x01, 0x08, 0x04, 0x02, 0x01, 0x80];
 
     #[test]
@@ -120,6 +120,57 @@ mod tests {
             right: StickPos { x: 1, y: 254 },
         };
         assert_eq!(wire(all), [0x1F, 0x7F, 0x60, 0x70, 0x07, 0x7C, 0x03, 0xFE]);
+    }
+
+    /// Written out by name on purpose: the other tests derive their expectation
+    /// from declaration order, so two swapped names would go unnoticed there.
+    #[test]
+    fn wire_values_by_name() {
+        let mut board = SimEasyCon::new(115_200, Duration::from_millis(8));
+        board.open_at(115_200, Duration::MAX).unwrap();
+        let mut seen = |pad: PadState| {
+            board.write_at(pad.encode(), Duration::MAX).unwrap();
+            board.report()
+        };
+        for (button, bit) in [
+            (PadButton::Y, 0x0001),
+            (PadButton::B, 0x0002),
+            (PadButton::A, 0x0004),
+            (PadButton::X, 0x0008),
+            (PadButton::L, 0x0010),
+            (PadButton::R, 0x0020),
+            (PadButton::Zl, 0x0040),
+            (PadButton::Zr, 0x0080),
+            (PadButton::Minus, 0x0100),
+            (PadButton::Plus, 0x0200),
+            (PadButton::LStick, 0x0400),
+            (PadButton::RStick, 0x0800),
+            (PadButton::Home, 0x1000),
+            (PadButton::Capture, 0x2000),
+        ] {
+            let pad = PadState {
+                buttons: Buttons::NONE.with(button),
+                ..PadState::NEUTRAL
+            };
+            assert_eq!(seen(pad).buttons, bit, "{button:?}");
+        }
+        for (hat, value) in [
+            (Hat::Up, 0),
+            (Hat::UpRight, 1),
+            (Hat::Right, 2),
+            (Hat::DownRight, 3),
+            (Hat::Down, 4),
+            (Hat::DownLeft, 5),
+            (Hat::Left, 6),
+            (Hat::UpLeft, 7),
+            (Hat::Center, 8),
+        ] {
+            let pad = PadState {
+                hat,
+                ..PadState::NEUTRAL
+            };
+            assert_eq!(seen(pad).hat, value, "{hat:?}");
+        }
     }
 
     #[test]

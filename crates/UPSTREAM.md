@@ -30,7 +30,10 @@ at `d7f012d0f3cec3446b306a6f8b27635f5cc0acb7` (xiaoyu) was imported verbatim as
 reports the short license notice as "Other". Follow-up commits changed:
 
 - Kept: the 7-bit report packing and decoding, button and hat order, baud order,
-  hello bytes and the archived golden frames from `tests/easycon.rs`.
+  hello bytes. From `tests/easycon.rs`, the neutral and all-buttons byte literals
+  and the formulas for single buttons and hats. The per-name wire values are
+  written by hand and were checked against `EasyConNS/EasyCon` at
+  `76cdb216d00fc5e0fb8510dede85390a6c5f3d40` (GPL-3.0).
 - Dropped: blocking serial exchange, error mapping, polar stick conversion, serde
   and specta derives, the controller thread, keyboard channel, recording and mock.
 - Rewritten: pad types (`manual.rs`), session reducer and simulator. The upstream

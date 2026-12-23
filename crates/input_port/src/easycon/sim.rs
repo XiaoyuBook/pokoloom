@@ -11,6 +11,8 @@ pub enum Injection {
     /// The bytes arrive, but the host is told only at the deadline that it timed out.
     LostCompletion,
     Partial(usize),
+    /// Line noise eats this byte of the next write. The host sees a success.
+    LoseByte(usize),
     /// The host end disappears. The board keeps its power and its last report.
     Unplug,
     /// The board reboots: neutral outputs, empty parser. The host link stays up.
@@ -69,6 +71,7 @@ pub struct SimEasyCon {
     block: Duration,
     lost_completion: bool,
     partial: Option<usize>,
+    lose_byte: Option<usize>,
     drop_reply: bool,
     delay: Duration,
     corrupt: Option<u8>,
@@ -95,6 +98,7 @@ impl SimEasyCon {
             block: Duration::ZERO,
             lost_completion: false,
             partial: None,
+            lose_byte: None,
             drop_reply: false,
             delay: Duration::ZERO,
             corrupt: None,
@@ -132,6 +136,7 @@ impl SimEasyCon {
             Block(d) => self.block = d,
             LostCompletion => self.lost_completion = true,
             Partial(n) => self.partial = Some(n),
+            LoseByte(n) => self.lose_byte = Some(n),
             Unplug => {
                 self.plugged = false;
                 self.host_baud = None;
@@ -156,6 +161,7 @@ impl SimEasyCon {
         self.block = Duration::ZERO;
         self.lost_completion = false;
         self.partial = None;
+        self.lose_byte = None;
         self.drop_reply = false;
         self.delay = Duration::ZERO;
         self.corrupt = None;
@@ -183,7 +189,11 @@ impl SimEasyCon {
         }
         self.advance_to(finish);
         let sent = self.partial.take().unwrap_or(usize::MAX).min(frame.0.len());
-        for &byte in &frame.0[..sent] {
+        let lost = self.lose_byte.take();
+        for (i, &byte) in frame.0[..sent].iter().enumerate() {
+            if lost == Some(i) {
+                continue;
+            }
             // At the wrong speed the board sees noise. Zeros are the nastiest
             // kind: they pile up as an unfinished packet.
             self.receive(if baud == self.board_baud { byte } else { 0 });

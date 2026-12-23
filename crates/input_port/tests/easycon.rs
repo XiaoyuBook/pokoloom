@@ -45,6 +45,8 @@ struct Rig {
     d: SimEasyCon,
     grant: ManualGrant,
     link: u64,
+    /// Which half of the owner loop comes first. Both orders must be safe.
+    read_first: bool,
 }
 impl Rig {
     fn new(baud: u32) -> Self {
@@ -55,6 +57,7 @@ impl Rig {
             d: SimEasyCon::new(baud, PERIOD),
             grant,
             link: 0,
+            read_first: false,
         }
     }
     fn ready() -> (Self, Lease) {
@@ -91,18 +94,25 @@ impl Rig {
     }
     fn pump(&mut self) {
         for _ in 0..50 {
-            if self.step() {
+            if !self.read_first && self.step() {
                 continue;
             }
-            match self.d.read_at(self.d.now()) {
-                Ok(bytes) => self.s.on_bytes(self.link, &bytes, self.d.now()),
+            let idle = match self.d.read_at(self.d.now()) {
+                Ok(bytes) => {
+                    self.s.on_bytes(self.link, &bytes, self.d.now());
+                    false
+                }
                 Err(Failure::Disconnected) => {
                     self.s.disconnect(self.link);
-                    if !self.step() {
-                        return;
-                    }
+                    true
                 }
-                Err(_) => return,
+                Err(_) => {
+                    self.s.on_bytes(self.link, &[], self.d.now());
+                    true
+                }
+            };
+            if !self.step() && idle {
+                return;
             }
         }
         panic!("unbounded immediate work")
@@ -140,6 +150,12 @@ impl Rig {
     }
 }
 const ZERO: Observed = Observed::Applied(Report::NEUTRAL);
+/// If the wire eats the last byte of the first neutral, the hello's first byte
+/// takes its place: no button, but a tilted right stick until the next neutral.
+const SPOILED_PREFACE: Report = Report {
+    right: (128, 0xA5),
+    ..Report::NEUTRAL
+};
 
 #[test]
 fn handshake_is_neutral_hello_neutral_at_either_baud() {
@@ -457,9 +473,11 @@ fn hold_is_exact_and_actions_do_not_queue() {
     assert_eq!(r.s.release(&lease), Err(Error::Busy));
     r.run(ms(100));
     let trace: Vec<_> = r.d.trace().iter().filter(|(at, _)| *at >= t).collect();
-    // Written once, without refresh. Policy "down" is a larger wire value.
-    assert!(matches!(trace[..], [(p, Observed::Applied(r)), (q, ZERO)]
-        if *p == t && *q == t + ms(100) && r.left == (204, 153) && r.buttons == 0));
+    // Pressed once, without refresh, and released twice. Policy "down" is a larger wire value.
+    assert!(
+        matches!(trace[..], [(p, Observed::Applied(r)), (q, ZERO), (_, ZERO)]
+        if *p == t && *q == t + ms(100) && r.left == (204, 153) && r.buttons == 0)
+    );
     // Two button presses need a visible gap.
     r.request(&lease, place(1)).unwrap();
     r.run(ms(60));
@@ -555,6 +573,175 @@ fn manual_control_needs_its_own_grant_and_expires() {
     assert_eq!(r.s.drive(&manual, home, r.d.now()), Err(Error::StaleLease));
 }
 
+/// The refusal is already in the host's buffer; the owner just reads it late.
+#[test]
+fn regression_a_refusal_read_after_the_window_still_downgrades() {
+    for (late, read_first) in [10, 49, 50, 60, 5000]
+        .into_iter()
+        .flat_map(|t| [(t, false), (t, true)])
+    {
+        let (mut r, lease) = Rig::ready();
+        r.read_first = read_first;
+        r.request(&lease, place(1)).unwrap();
+        r.run(ms(10));
+        r.d.inject(Injection::Script(true));
+        r.stop();
+        assert!(r.step() && r.step());
+        r.d.advance_to(r.d.now() + ms(late));
+        // Neither polling nor asking again may settle the question.
+        r.s.tick(r.d.now());
+        assert_eq!(r.stop(), None, "{late}");
+        r.run(ms(60));
+        assert_eq!(r.d.report().buttons, A);
+        assert_eq!(r.stop(), Some(ReleaseResult::Unconfirmed), "{late}");
+    }
+}
+
+#[test]
+fn regression_replies_read_late_count_during_the_handshake() {
+    // The hello reply waits in the buffer for exactly its whole window or more.
+    for late in [199, 200, 201, 5000] {
+        let mut r = Rig::new(115_200);
+        for _ in 0..3 {
+            r.step();
+        }
+        r.d.advance_to(ms(late));
+        r.run(ms(60));
+        assert_eq!(r.s.state(), State::Ready, "{late}");
+        assert_eq!(r.d.opens(), [115_200]);
+    }
+    // A refused neutral must not turn into Ready because the owner was slow.
+    for late in [49, 50, 51, 5000] {
+        let mut r = Rig::new(115_200);
+        r.d.inject(Injection::Script(true));
+        for _ in 0..3 {
+            r.step();
+        }
+        let hello = r.d.read_at(ms(0)).unwrap();
+        r.s.on_bytes(r.link, &hello, ms(0));
+        assert!(r.step());
+        r.d.advance_to(ms(late));
+        r.run(ms(200));
+        assert_eq!(r.s.state(), State::Invalid(Fault::Refused), "{late}");
+        assert!(!r.events().contains(&Event::Ready));
+    }
+}
+
+/// A read that began before the deadline says nothing about what came after it.
+#[test]
+fn only_a_read_begun_after_the_window_concludes_it() {
+    let (mut r, _lease) = Rig::ready();
+    r.stop();
+    assert!(r.step() && r.step());
+    let written = r.d.now();
+    r.s.tick(written + ms(80));
+    r.s.on_bytes(r.link, &[], written + ms(49));
+    assert_eq!(r.s.state(), State::Stopping);
+    r.s.on_bytes(r.link, &[], written + ms(50));
+    assert_eq!(r.s.state(), State::Stopped(ReleaseResult::HostWritten));
+}
+
+/// Plausible reply latency at 9600 baud behind a USB adapter.
+#[test]
+fn windows_leave_room_for_a_slow_refusal() {
+    let mut r = Rig::new(115_200);
+    r.d.inject(Injection::Script(true));
+    for _ in 0..3 {
+        r.step();
+    }
+    let hello = r.d.read_at(ms(0)).unwrap();
+    r.s.on_bytes(r.link, &hello, ms(0));
+    r.d.inject(Injection::DelayReply(ms(40)));
+    r.run(ms(200));
+    assert!(!r.events().contains(&Event::Ready));
+
+    let (mut r, _lease) = Rig::ready();
+    r.d.inject(Injection::Script(true));
+    r.d.inject(Injection::DelayReply(ms(40)));
+    r.stop();
+    r.run(ms(200));
+    assert_eq!(r.stop(), Some(ReleaseResult::Unconfirmed));
+}
+
+#[test]
+fn regression_release_survives_a_byte_lost_on_the_wire() {
+    for lost in 0..8 {
+        for request in [place(1), steer(45)] {
+            let (mut r, lease) = Rig::ready();
+            r.request(&lease, request).unwrap();
+            r.run(ms(44));
+            assert_ne!(r.d.report(), Report::NEUTRAL);
+            r.d.inject(Injection::LoseByte(lost));
+            r.run(ms(1));
+            assert_eq!(r.d.report(), Report::NEUTRAL, "byte {lost}");
+        }
+        let (mut r, lease) = Rig::ready();
+        r.s.release(&lease).unwrap();
+        let manual = r.s.acquire_manual(&r.grant).unwrap();
+        r.s.drive(&manual, pad(PadButton::Home), r.d.now()).unwrap();
+        r.run(ms(30));
+        r.d.inject(Injection::LoseByte(lost));
+        r.s.drive(&manual, PadState::NEUTRAL, r.d.now()).unwrap();
+        r.run(ms(1));
+        assert_eq!(r.d.report(), Report::NEUTRAL, "byte {lost}");
+    }
+}
+
+#[test]
+fn a_byte_lost_before_the_hello_is_corrected_before_ready() {
+    for lost in 0..8 {
+        let mut r = Rig::new(115_200);
+        r.d.inject(Injection::LoseByte(lost));
+        r.run(ms(100));
+        assert_eq!(r.s.state(), State::Ready);
+        assert_eq!(r.d.report(), Report::NEUTRAL);
+        assert!(
+            r.applied()
+                .iter()
+                .all(|p| *p == Report::NEUTRAL || (lost == 7 && *p == SPOILED_PREFACE))
+        );
+    }
+}
+
+#[test]
+fn stop_notices_that_its_neutral_was_spoiled() {
+    // Losing the last byte of the first neutral spoils the second as well.
+    for lost in 0..8 {
+        let (mut r, lease) = Rig::ready();
+        r.request(&lease, steer(400)).unwrap();
+        r.run(ms(10));
+        r.d.inject(Injection::LoseByte(lost));
+        r.stop();
+        r.run(ms(200));
+        assert_eq!(r.stop(), Some(ReleaseResult::HostWritten));
+        assert_eq!(r.d.report(), Report::NEUTRAL, "byte {lost}");
+    }
+}
+
+#[test]
+fn reconnecting_forgets_an_earlier_refusal_and_manual_state() {
+    let (mut r, lease) = Rig::ready();
+    r.s.release(&lease).unwrap();
+    let manual = r.s.acquire_manual(&r.grant).unwrap();
+    r.s.drive(&manual, pad(PadButton::Home), r.d.now()).unwrap();
+    r.run(ms(10));
+    r.d.inject(Injection::Script(true));
+    r.stop();
+    r.run(ms(100));
+    assert_eq!(r.stop(), Some(ReleaseResult::Unconfirmed));
+    r.d.inject(Injection::Script(false));
+    r.s.connect(r.d.now()).unwrap();
+    r.run(ms(100));
+    let lease = r.s.acquire().unwrap();
+    r.events();
+    r.run(ms(600));
+    assert_eq!(r.events(), [], "no manual state is left to expire");
+    r.s.release(&lease).unwrap();
+    r.stop();
+    r.run(ms(100));
+    assert_eq!(r.stop(), Some(ReleaseResult::HostWritten));
+}
+
 struct SplitMix64(u64);
 impl SplitMix64 {
     fn next(&mut self) -> u64 {
@@ -586,9 +773,20 @@ fn check(first: u64, scenario: fn(&mut SplitMix64, &mut Vec<String>)) {
     }
 }
 
+/// Performs a few operations, then leaves the owner unscheduled for a while.
+/// Whatever the board answered meanwhile waits unread.
+fn stall(r: &mut Rig, rng: &mut SplitMix64, history: &mut Vec<String>) {
+    let (steps, pause) = (rng.pick(4), ms(rng.pick(300)));
+    history.push(format!("  stall {pause:?} after {steps} operations"));
+    for _ in 0..steps {
+        r.step();
+    }
+    r.d.advance_to(r.d.now() + pause);
+}
+
 fn random_fault(rng: &mut SplitMix64) -> Injection {
     use Injection::*;
-    match rng.pick(10) {
+    match rng.pick(13) {
         0 => Block(ms(rng.pick(300))),
         1 => LostCompletion,
         2 | 3 => Partial(rng.pick(8) as usize),
@@ -596,6 +794,8 @@ fn random_fault(rng: &mut SplitMix64) -> Injection {
         6 => Restart,
         7 => DropReply,
         8 => DelayReply(ms(rng.pick(400))),
+        9 => LoseByte(rng.pick(8) as usize),
+        10 | 11 => Script(rng.pick(3) > 0),
         _ => CorruptReply(rng.next() as u8),
     }
 }
@@ -604,6 +804,10 @@ fn random_fault(rng: &mut SplitMix64) -> Injection {
 fn automation(rng: &mut SplitMix64, history: &mut Vec<String>) {
     let baud = [115_200, 9_600][rng.pick(2) as usize];
     let mut r = Rig::new(baud);
+    r.read_first = rng.pick(2) == 0;
+    // Without the board's complaint a failed release cannot be known: when a
+    // reply is delayed past every window, or lost on top of a lost byte.
+    let (mut late_reply, mut lost_reply, mut lost_byte) = (false, false, false);
     let mut lease: Option<Lease> = None;
     let mut old: Vec<Lease> = vec![];
     let mut presses = 0;
@@ -612,7 +816,7 @@ fn automation(rng: &mut SplitMix64, history: &mut Vec<String>) {
     let mut due = Duration::ZERO;
     for _ in 0..60 {
         let seen = r.d.trace().len();
-        let action = rng.pick(12);
+        let action = rng.pick(13);
         history.push(format!("{:?} {action} {:?}", r.d.now(), r.s.state()));
         match action {
             0..=4 => {
@@ -646,6 +850,12 @@ fn automation(rng: &mut SplitMix64, history: &mut Vec<String>) {
             5 | 6 => {
                 let fault = random_fault(rng);
                 history.push(format!("  {fault:?}"));
+                match fault {
+                    Injection::DelayReply(_) => late_reply = true,
+                    Injection::DropReply | Injection::CorruptReply(_) => lost_reply = true,
+                    Injection::LoseByte(_) => lost_byte = true,
+                    _ => {}
+                }
                 r.d.inject(fault);
             }
             7 => {
@@ -657,10 +867,14 @@ fn automation(rng: &mut SplitMix64, history: &mut Vec<String>) {
                 let n = r.d.trace().len();
                 r.stop();
                 let settled = r.stop();
+                stall(&mut r, rng, history);
                 r.run(ms(1500));
                 for (_, o) in &r.d.trace()[n..] {
                     if let Observed::Applied(report) = o {
-                        assert_eq!(*report, Report::NEUTRAL, "pressed after stop");
+                        assert!(
+                            *report == Report::NEUTRAL || (lost_byte && report.buttons == 0),
+                            "pressed after stop: {report:?}"
+                        );
                     }
                 }
                 assert!(r.stop().is_some(), "stop must conclude");
@@ -674,9 +888,12 @@ fn automation(rng: &mut SplitMix64, history: &mut Vec<String>) {
                 ) =>
             {
                 r.d.replug();
+                r.d.inject(Injection::Script(false));
+                (late_reply, lost_reply, lost_byte) = (false, false, false);
                 let n = r.d.trace().len();
                 r.s.connect(r.d.now()).unwrap();
                 old.extend(lease.take());
+                stall(&mut r, rng, history);
                 r.run(ms(500));
                 assert_eq!(r.s.state(), State::Ready);
                 assert_eq!(r.d.report(), Report::NEUTRAL, "ready while holding");
@@ -690,6 +907,7 @@ fn automation(rng: &mut SplitMix64, history: &mut Vec<String>) {
                     assert_eq!(r.request(l, place(999)), Err(Error::StaleLease));
                 }
             }
+            10 => stall(&mut r, rng, history),
             _ => r.run(ms(rng.pick(120))),
         }
         for (_, o) in &r.d.trace()[seen..] {
@@ -697,6 +915,11 @@ fn automation(rng: &mut SplitMix64, history: &mut Vec<String>) {
                 && *p != Report::NEUTRAL
             {
                 presses += u32::from(p.buttons == A);
+                if lost_byte && p.buttons == 0 {
+                    // A neutral cut short can line up with leftovers and tilt a
+                    // stick for one packet. That is the wire, not the driver.
+                    continue;
+                }
                 assert!((p.hat, p.right) == (8, (128, 128)), "{p:?}");
                 assert!(
                     match p.buttons {
@@ -708,16 +931,17 @@ fn automation(rng: &mut SplitMix64, history: &mut Vec<String>) {
                 );
             }
         }
+        let complaint_lost = late_reply || (lost_reply && lost_byte);
         // While the link works, no hold outlives its deadline. After it is
         // lost nothing can be promised, except that we never claim otherwise.
         if r.s.state() == State::Ready && r.d.now() > due {
             r.pump();
-            if r.s.state() == State::Ready {
+            if r.s.state() == State::Ready && !complaint_lost {
                 assert_eq!(r.d.report(), Report::NEUTRAL, "held past its deadline");
             }
         }
         for event in r.events() {
-            if event == Event::Stopped(ReleaseResult::HostWritten) {
+            if event == Event::Stopped(ReleaseResult::HostWritten) && !complaint_lost {
                 assert_eq!(r.d.report(), Report::NEUTRAL, "false release claim");
             }
         }
@@ -735,7 +959,9 @@ fn manual_reconnect(rng: &mut SplitMix64, history: &mut Vec<String>) {
     let mut r = Rig::new([115_200, 9_600][rng.pick(2) as usize]);
     for _ in 0..4 {
         r.d.replug();
+        r.d.inject(Injection::Script(false));
         let n = r.d.trace().len();
+        stall(&mut r, rng, history);
         r.run(ms(500));
         assert_eq!(r.s.state(), State::Ready);
         assert_eq!(r.d.report(), Report::NEUTRAL);

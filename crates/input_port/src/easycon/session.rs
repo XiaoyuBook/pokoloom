@@ -1,9 +1,25 @@
-//! Pure reducer. The owner supplies monotonic time, performs one [`Io`] at a
-//! time and reports its result, even when that result is late.
+//! Pure reducer. The owner supplies monotonic time and performs one [`Io`] at
+//! a time.
 //!
 //! Every connection writes neutral before and after the hello. The first one
 //! also acts as the resynchronizer: any unfinished packet left on the board
 //! makes it too long to be a report, so no stale press can be completed.
+//! Releases are written twice for the same reason: if one loses its last byte,
+//! the next is spoiled too, and its complaint triggers a stop.
+//!
+//! # Owner contract
+//!
+//! - Report the result of an [`Io`] before calling anything else, however late
+//!   it is. `tick`, `stop` or `request` in between would see a stuck driver and
+//!   may give up without writing neutral.
+//! - Keep reading, and report every read through [`Session::on_bytes`], also
+//!   one that found nothing. The session never concludes "no complaint from the
+//!   board" from the clock alone, so without reads it neither becomes ready nor
+//!   finishes stopping. Report a failed read through [`Session::disconnect`].
+//! - Close the port once the state is `Stopped` or `Invalid`. That includes a
+//!   port whose opening succeeds only after that point, when its result is
+//!   ignored here. A port that opened late but was reported in time may be
+//!   superseded by another [`Io::Open`]; close it before opening again.
 use super::{
     manual::{ManualGrant, ManualLease, PadState},
     protocol::{self, BAUD_RATES, REPLY_ACK, REPLY_BUSY, REPLY_HELLO},
@@ -105,6 +121,7 @@ enum Step {
     Press,
     Manual,
     Release,
+    ReleaseAgain,
     StopFlush,
     StopZero,
 }
@@ -146,6 +163,8 @@ pub struct Session {
     /// The board answered hello on this link.
     verified: bool,
     refused: bool,
+    /// The last reply during a stop was a complaint, so neutral may be spoiled.
+    spoiled: bool,
     stop_retries: u8,
     next: Option<Step>,
     flight: Option<Flight>,
@@ -180,6 +199,7 @@ impl Session {
             baud: 0,
             verified: false,
             refused: false,
+            spoiled: false,
             stop_retries: 0,
             next: None,
             flight: None,
@@ -344,6 +364,7 @@ impl Session {
         Ok(())
     }
     /// Repeated calls never enqueue a second stop. A stale handle cannot stop a new connection.
+    /// `None` means unfinished. Treat it as unconfirmed if you cannot wait any longer.
     pub fn stop(&mut self, generation: u64, now: Duration) -> Option<ReleaseResult> {
         if let Some((g, result)) = self.last_stop
             && g == generation
@@ -393,6 +414,7 @@ impl Session {
         self.state = State::Stopping;
         self.invalidating = fault;
         self.waiting = None;
+        self.spoiled = false;
         self.stop_retries = STOP_RETRIES;
         // An operation in flight cannot be recalled; neutral follows its result.
         self.next = Some(Step::StopFlush);
@@ -439,6 +461,30 @@ impl Session {
             self.begin_stop(Some(Fault::Timeout))
         }
     }
+    /// Only for a read that began after the window closed and has been processed.
+    fn conclude(&mut self, wait: Wait) {
+        self.waiting = None;
+        match wait {
+            Wait::Hello => self.attempt_failed(Fault::Handshake),
+            Wait::Settle => {
+                self.state = State::Ready;
+                self.events.push_back(Event::Ready);
+            }
+            Wait::Stop if self.spoiled && !self.refused => self.retry_stop(),
+            Wait::Stop => self.stopped(ReleaseResult::HostWritten),
+        }
+    }
+    /// Without a watchdog a key would stay down, so neutral is worth repeating.
+    fn retry_stop(&mut self) {
+        if self.stop_retries == 0 {
+            return self.stopped(ReleaseResult::Unconfirmed);
+        }
+        self.stop_retries -= 1;
+        self.spoiled = false;
+        self.next = Some(Step::StopFlush);
+    }
+    /// Advances time. Deadlines of writes and holds expire here, reply windows
+    /// only in [`Session::on_bytes`].
     pub fn tick(&mut self, now: Duration) {
         self.now = self.now.max(now);
         let now = self.now;
@@ -451,22 +497,7 @@ impl Session {
             }
             return;
         }
-        if let Some((wait, until)) = self.waiting {
-            if now < until {
-                return;
-            }
-            self.waiting = None;
-            match wait {
-                Wait::Hello => self.attempt_failed(Fault::Handshake),
-                Wait::Settle => {
-                    self.state = State::Ready;
-                    self.events.push_back(Event::Ready);
-                }
-                Wait::Stop => self.stopped(ReleaseResult::HostWritten),
-            }
-            return;
-        }
-        if self.state != State::Ready {
+        if self.state != State::Ready || self.next == Some(Step::ReleaseAgain) {
             return;
         }
         if self.action.as_ref().is_some_and(|a| now >= a.deadline) {
@@ -571,14 +602,7 @@ impl Session {
                 Step::StopZero if written => {
                     self.waiting = Some((Wait::Stop, self.now.saturating_add(REPLY_WINDOW)))
                 }
-                Step::StopFlush | Step::StopZero => {
-                    // Without a watchdog a key would stay down, so neutral is worth repeating.
-                    if self.stop_retries == 0 {
-                        return self.stopped(ReleaseResult::Unconfirmed);
-                    }
-                    self.stop_retries -= 1;
-                    self.next = Some(Step::StopFlush);
-                }
+                Step::StopFlush | Step::StopZero => self.retry_stop(),
                 // The stop overtook this write and has already queued neutral.
                 _ => {}
             },
@@ -598,7 +622,8 @@ impl Session {
             Step::Settle => {
                 self.waiting = Some((Wait::Settle, self.now.saturating_add(REPLY_WINDOW)));
             }
-            Step::Release => {
+            Step::Release => self.next = Some(Step::ReleaseAgain),
+            Step::ReleaseAgain => {
                 if self.manual.take().is_some() || self.action.as_ref().is_some_and(|a| a.button) {
                     self.last_button_release_at = Some(self.now)
                 }
@@ -607,12 +632,16 @@ impl Session {
             _ => {}
         }
     }
-    /// Bytes read from the handle tagged `link`, in any chunking. Do not log them.
-    pub fn on_bytes(&mut self, link: u64, bytes: &[u8], now: Duration) {
+    /// One finished read from the handle tagged `link`. Do not log the bytes.
+    ///
+    /// `bytes` is everything that was available; empty means "read, but nothing
+    /// was there" and must be reported too. `read_from` is the time taken
+    /// **before** the read began: a reply window only closes on a read that
+    /// began after its end, once the bytes of that read are taken into account.
+    pub fn on_bytes(&mut self, link: u64, bytes: &[u8], read_from: Duration) {
         if link != self.link {
             return;
         }
-        self.tick(now);
         for &byte in bytes {
             if !self.link_open {
                 return;
@@ -627,7 +656,10 @@ impl Session {
                 continue;
             }
             let fault = match byte {
-                REPLY_ACK => continue,
+                REPLY_ACK => {
+                    self.spoiled = false;
+                    continue;
+                }
                 REPLY_BUSY => {
                     self.refused = true;
                     Fault::Refused
@@ -636,8 +668,16 @@ impl Session {
             };
             if self.state != State::Stopping {
                 self.begin_stop(Some(fault))
+            } else {
+                self.spoiled = true;
             }
         }
+        if let Some((wait, until)) = self.waiting
+            && read_from >= until
+        {
+            self.conclude(wait)
+        }
+        self.tick(read_from);
     }
 }
 
