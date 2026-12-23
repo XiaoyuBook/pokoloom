@@ -574,6 +574,15 @@ fn scenario(property: Property, seed: u64, history: &mut Vec<String>) {
             stop_index = Some(r.d.trace().len());
         }
         r.pump();
+        if !stop_now && !stall && fault.is_none() && matches!(action, Request::Nudge(_)) {
+            let delay = ms(rng.pick(200));
+            history.push(format!("place during drift after {delay:?}"));
+            r.advance(start + delay);
+            assert_eq!(
+                r.request(&lease, place(1000)),
+                Err(Error::Policy(PolicyError::TooSoon))
+            );
+        }
         let end = deadline + ms(680);
         if stall && !stop_now {
             // No ticks at all: only the simulated board's expiry can clear a hold.
@@ -625,6 +634,9 @@ fn scenario(property: Property, seed: u64, history: &mut Vec<String>) {
         let mut pressed = false;
         for s in samples {
             let down = s.controls.key == Some(key);
+            if down && s.external.is_none() {
+                assert_eq!(s.displacement, (0, 0), "place overlaps drift: {s:?}");
+            }
             if down && !pressed {
                 let Request::Place(p) = action else {
                     panic!("unrequested tap")
@@ -827,6 +839,32 @@ fn periodic_probe_blocks_requests_and_precedes_stop_in_fifo() {
     }
     r.read_one();
     assert_eq!(r.stop(), Some(StopResult::FirmwareProcessed));
+}
+#[test]
+fn place_waits_for_confirmed_pointer_to_settle() {
+    let (mut r, l) = Rig::ready(Route::Mouse);
+    r.request(&l, nudge()).unwrap();
+    r.write_one();
+    r.d.inject(Injection::Delay(ms(30)));
+    r.write_one();
+    r.advance(ms(30));
+    for t in [30, 229] {
+        r.advance(ms(t));
+        assert_eq!(
+            r.request(&l, place(8)),
+            Err(Error::Policy(PolicyError::TooSoon))
+        )
+    }
+    r.advance(ms(230));
+    r.request(&l, place(8)).unwrap();
+    r.pump();
+    r.advance(ms(275));
+    assert!(r.d.samples().iter().any(|s| s.controls.key == Some(Key::R)));
+    assert!(
+        r.d.samples()
+            .iter()
+            .all(|s| s.controls.key.is_none() || s.displacement == (0, 0))
+    );
 }
 #[test]
 fn audit_write_is_bounded_by_release_and_stop_can_preempt_it() {

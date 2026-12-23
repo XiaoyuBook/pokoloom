@@ -17,6 +17,7 @@ const REFRESH: Duration = Duration::from_millis(50);
 const FRAME_LIFETIME: Duration = Duration::from_millis(150);
 const AUDIT: Duration = Duration::from_secs(1);
 const SLEEP_AFTER: Duration = Duration::from_secs(10);
+const POINTER_SETTLE: Duration = Duration::from_millis(200);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum DisconnectCapability {
     HostTimedOnly,
@@ -196,6 +197,7 @@ pub struct Session {
     period: Duration,
     audit_at: Duration,
     sleep_at: Option<Duration>,
+    pointer_settled_at: Duration,
     last_button_release_at: Option<Duration>,
     action: Option<Action>,
     accepted_attempt_ids: HashSet<u64>,
@@ -226,6 +228,7 @@ impl Session {
             period: Duration::ZERO,
             audit_at: Duration::ZERO,
             sleep_at: None,
+            pointer_settled_at: Duration::ZERO,
             last_button_release_at: None,
             action: None,
             accepted_attempt_ids: HashSet::new(),
@@ -263,6 +266,7 @@ impl Session {
         self.motion = None;
         self.stream_ambiguous = false;
         self.sleep_at = None;
+        self.pointer_settled_at = Duration::ZERO;
         Ok(self.generation)
     }
     pub fn acquire(&mut self) -> Result<Lease, Error> {
@@ -332,10 +336,13 @@ impl Session {
             ),
             None => None,
         };
-        if let Request::Place(p) = request
-            && !self.accepted_attempt_ids.insert(p.attempt_id)
-        {
-            return Err(Error::Policy(PolicyError::DuplicateAttempt));
+        if let Request::Place(p) = request {
+            if self.now < self.pointer_settled_at {
+                return Err(Error::Policy(PolicyError::TooSoon));
+            }
+            if !self.accepted_attempt_ids.insert(p.attempt_id) {
+                return Err(Error::Policy(PolicyError::DuplicateAttempt));
+            }
         }
         self.action_seq += 1;
         self.action = Some(Action {
@@ -766,6 +773,8 @@ impl Session {
             }
             ConfirmMove => {
                 self.sleep_at = Some(self.now.saturating_add(SLEEP_AFTER));
+                // F3: even a confirmed MOVE may still be draining on the device.
+                self.pointer_settled_at = self.now.saturating_add(POINTER_SETTLE);
                 // Acceptance of a displacement is not evidence of a release or a visible move.
                 self.finish(StopResult::HostWritten, true);
                 None
