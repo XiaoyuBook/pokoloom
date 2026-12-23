@@ -1,0 +1,13 @@
+//! Deterministic input driver. A write is not evidence of an in-game effect.
+#![forbid(unsafe_code)]
+pub mod serial;
+
+/// One complete, policy-checked output. No public raw constructor or cloning.
+pub struct Frame(pub(crate) Vec<u8>);
+
+/// Transport input is intentionally opaque: never log raw lines.
+pub struct ReceivedLine(pub(crate) Vec<u8>);
+pub mod policy;
+pub mod session;
+pub mod sim;
+mod twinjoy;
