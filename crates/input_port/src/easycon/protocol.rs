@@ -1,82 +1,61 @@
-use std::{io, time::Instant};
+//! EasyCon serial packets: seven data bits per byte, high bit ends a packet.
+//! Only reports and the hello command exist here; flashing, scripts and
+//! pairing are deliberately not representable.
+use super::manual::{Buttons, Hat, PadState, StickPos};
+use crate::{Frame, policy::Stick};
 
-use crate::{ControllerError, HatDir, SerialTransport, StickPos, SwitchButton, SwitchReport};
+pub(super) const BAUD_RATES: [u32; 2] = [115_200, 9_600];
+pub(super) const REPLY_HELLO: u8 = 0x80;
+pub(super) const REPLY_ACK: u8 = 0xFF;
+/// The board runs its own script and refuses every report.
+pub(super) const REPLY_BUSY: u8 = 0xFE;
 
-pub(crate) const BAUD_RATES: [u32; 2] = [115_200, 9_600];
-pub(crate) const HELLO: [u8; 3] = [0xA5, 0xA5, 0x81];
-pub(crate) const HELLO_REPLY: u8 = 0x80;
+/// Full deflection of [`Stick`], shared with the TwinJoy route.
+const AXIS_FULL: i32 = 1500;
 
-const BUTTONS: [SwitchButton; 14] = {
-    use SwitchButton::*;
-    [
-        Y, B, A, X, L, R, Zl, Zr, Minus, Plus, LStick, RStick, Home, Capture,
-    ]
-};
-
-const HATS: [HatDir; 9] = {
-    use HatDir::*;
-    [
-        Up, UpRight, Right, DownRight, Down, DownLeft, Left, UpLeft, Center,
-    ]
-};
-
-impl StickPos {
-    /// 从极坐标换算绝对摇杆值。角度单位为度，`0°` 向右、`90°` 向上，角度按一圈循环。
-    /// 半径 `0.0..=1.0` 表示从中心到方形摇杆边界的比例，超范围值钳制。
-    /// 全幅在斜向可到达方形角点。非有限角度或半径返回中心。
-    pub fn from_polar(angle_degrees: f64, radius: f64) -> Self {
-        if !angle_degrees.is_finite() || !radius.is_finite() {
-            return Self::CENTER;
-        }
-        let (y, x) = angle_degrees.rem_euclid(360.0).to_radians().sin_cos();
-        let scale = radius.clamp(0.0, 1.0) / x.abs().max(y.abs());
-        // 和旧脚本一样先对方向量取四位小数，再截断到原始字节。
-        let byte =
-            |v: f64| ((1.0 + (v * 10_000.0).round() / 10_000.0) * 128.0).clamp(0.0, 255.0) as u8;
-        Self {
-            x: byte(x * scale),
-            y: byte(-y * scale),
-        }
-    }
+/// `READY READY HELLO`. The second READY covers a board that was mid-packet.
+pub(super) fn hello() -> Frame {
+    Frame(vec![0xA5, 0xA5, 0x81])
 }
 
-impl SwitchReport {
-    /// 编成 EasyCon 的 8 字节串口帧。将 7 字节原始状态视为大端位流，
-    /// 每 7 位取一组，最后一组置最高位结束标记。按键次序及重复项不影响帧。
-    pub fn to_easycon_bytes(&self) -> [u8; 8] {
-        let buttons = BUTTONS
-            .iter()
-            .enumerate()
-            .fold(0_u16, |mask, (bit, button)| {
-                if self.buttons.contains(button) {
-                    mask | (1 << bit)
-                } else {
-                    mask
-                }
-            });
-        let hat = HATS
-            .iter()
-            .position(|dir| *dir == self.hat)
-            .expect("完整方向帽映射") as u8;
-        let [high, low] = buttons.to_be_bytes();
+/// Policy sticks point up for positive `y`; the wire grows downwards.
+/// `None` when the deflection is too small to leave the center.
+pub(super) fn stick(s: Stick) -> Option<StickPos> {
+    let axis = |v: i32| {
+        let span = if v < 0 { 128 } else { 127 };
+        let half = if v < 0 { -AXIS_FULL } else { AXIS_FULL } / 2;
+        (128 + (v * span + half) / AXIS_FULL).clamp(0, 255) as u8
+    };
+    let pos = StickPos {
+        x: axis(s.x.into()),
+        y: axis(-i32::from(s.y)),
+    };
+    (pos != StickPos::CENTER).then_some(pos)
+}
+
+impl PadState {
+    /// The seven state bytes are one big-endian bit stream cut into 7-bit groups.
+    pub(super) fn encode(&self) -> Frame {
+        let [high, low] = self.buttons.0.to_be_bytes();
         let word = u64::from_be_bytes([
             0,
             high,
             low,
-            hat,
-            self.left_stick.x,
-            self.left_stick.y,
-            self.right_stick.x,
-            self.right_stick.y,
+            self.hat as u8,
+            self.left.x,
+            self.left.y,
+            self.right.x,
+            self.right.y,
         ]);
-        let mut frame = std::array::from_fn(|i| ((word >> ((7 - i) * 7)) & 0x7F) as u8);
+        let mut frame: Vec<_> = (0..8)
+            .map(|i| ((word >> ((7 - i) * 7)) & 0x7F) as u8)
+            .collect();
         frame[7] |= 0x80;
-        frame
+        Frame(frame)
     }
 
-    /// 解码单个 8 字节帧。结束标记、按键保留位或方向帽值无效时返回 `None`。
-    /// 返回的按键按设备位序排列，每种键只出现一次。
-    pub fn from_easycon_bytes(frame: [u8; 8]) -> Option<Self> {
+    /// Rejects a misplaced end marker, reserved button bits and unknown hats.
+    pub fn decode(frame: [u8; 8]) -> Option<Self> {
         if frame[..7].iter().any(|byte| byte & 0x80 != 0) || frame[7] & 0x80 == 0 {
             return None;
         }
@@ -89,56 +68,122 @@ impl SwitchReport {
             return None;
         }
         Some(Self {
-            buttons: BUTTONS
-                .iter()
-                .enumerate()
-                .filter_map(|(bit, key)| (buttons & (1 << bit) != 0).then_some(*key))
-                .collect(),
-            hat: *HATS.get(hat as usize)?,
-            left_stick: StickPos { x: lx, y: ly },
-            right_stick: StickPos { x: rx, y: ry },
+            buttons: Buttons(buttons),
+            hat: *Hat::ALL.get(usize::from(hat))?,
+            left: StickPos { x: lx, y: ly },
+            right: StickPos { x: rx, y: ry },
         })
     }
 }
 
-pub(crate) fn exchange(
-    transport: &mut dyn SerialTransport,
-    bytes: &[u8],
-    expected: u8,
-    deadline: Instant,
-) -> io::Result<()> {
-    transport.clear_input(deadline)?;
-    transport.write_all(bytes, deadline)?;
-    let mut buffer = [0; 32];
-    loop {
-        if Instant::now() >= deadline {
-            return Err(io::ErrorKind::TimedOut.into());
+#[cfg(test)]
+mod tests {
+    use super::super::{manual::PadButton, sim::SimEasyCon};
+    use super::*;
+    use core::time::Duration;
+
+    fn wire(p: PadState) -> [u8; 8] {
+        p.encode().0.try_into().unwrap()
+    }
+    // Archived wire bytes from the imported implementation's tests.
+    const NEUTRAL: [u8; 8] = [0x00, 0x00, 0x01, 0x08, 0x04, 0x02, 0x01, 0x80];
+
+    #[test]
+    fn golden_frames() {
+        assert_eq!(hello().0, [0xA5, 0xA5, 0x81]);
+        assert_eq!(wire(PadState::NEUTRAL), NEUTRAL);
+        for (bit, button) in PadButton::ALL.into_iter().enumerate() {
+            let mut expected = NEUTRAL;
+            expected[(55 - 40 - bit) / 7] |= 1 << ((40 + bit) % 7);
+            let pad = PadState {
+                buttons: Buttons::NONE.with(button),
+                ..PadState::NEUTRAL
+            };
+            assert_eq!(wire(pad), expected, "{button:?}");
         }
-        let count = transport.read(&mut buffer, deadline)?;
-        if Instant::now() >= deadline {
-            return Err(io::ErrorKind::TimedOut.into());
+        for (value, hat) in Hat::ALL.into_iter().enumerate() {
+            let mut expected = NEUTRAL;
+            expected[2] = (value >> 3) as u8;
+            expected[3] = (((value & 7) << 4) | 8) as u8;
+            let pad = PadState {
+                hat,
+                ..PadState::NEUTRAL
+            };
+            assert_eq!(wire(pad), expected, "{hat:?}");
         }
-        if count == 0 {
-            return Err(io::ErrorKind::UnexpectedEof.into());
-        }
-        if buffer[..count].contains(&expected) {
-            return Ok(());
+        let all = PadState {
+            buttons: PadButton::ALL
+                .into_iter()
+                .fold(Buttons::NONE, Buttons::with),
+            hat: Hat::UpLeft,
+            left: StickPos { x: 0, y: 255 },
+            right: StickPos { x: 1, y: 254 },
+        };
+        assert_eq!(wire(all), [0x1F, 0x7F, 0x60, 0x70, 0x07, 0x7C, 0x03, 0xFE]);
+    }
+
+    #[test]
+    fn every_button_set_round_trips_and_matches_the_independent_decoder() {
+        let mut board = SimEasyCon::new(115_200, Duration::from_millis(8));
+        board.open_at(115_200, Duration::MAX).unwrap();
+        for mask in 0..1_u32 << 14 {
+            // Odd multipliers walk every axis value and hat across the masks.
+            let byte = |k: u32| (mask.wrapping_mul(k) >> 3) as u8;
+            let pad = PadState {
+                buttons: Buttons(mask as u16),
+                hat: Hat::ALL[mask as usize % 9],
+                left: StickPos {
+                    x: byte(1),
+                    y: byte(3),
+                },
+                right: StickPos {
+                    x: byte(5),
+                    y: byte(7),
+                },
+            };
+            assert_eq!(PadState::decode(wire(pad)), Some(pad));
+            board.write_at(pad.encode(), Duration::MAX).unwrap();
+            let seen = board.report();
+            assert_eq!(u32::from(seen.buttons), mask);
+            assert_eq!(usize::from(seen.hat), mask as usize % 9);
+            assert_eq!(seen.left, (pad.left.x, pad.left.y));
+            assert_eq!(seen.right, (pad.right.x, pad.right.y));
         }
     }
-}
 
-pub(crate) fn io_error(error: io::Error) -> ControllerError {
-    if matches!(
-        error.kind(),
-        io::ErrorKind::TimedOut
-            | io::ErrorKind::PermissionDenied
-            | io::ErrorKind::NotConnected
-            | io::ErrorKind::BrokenPipe
-            | io::ErrorKind::UnexpectedEof
-    ) || matches!(error.raw_os_error(), Some(22 | 31 | 995 | 1167))
-    {
-        ControllerError::ControllerLost
-    } else {
-        ControllerError::WriteFailed(error.to_string())
+    #[test]
+    fn decode_rejects_malformed_frames() {
+        for i in 0..8 {
+            let mut bad = NEUTRAL;
+            bad[i] ^= 0x80;
+            assert_eq!(PadState::decode(bad), None);
+        }
+        let mut reserved = NEUTRAL;
+        reserved[0] = 0x20;
+        assert_eq!(PadState::decode(reserved), None);
+        let mut hat = NEUTRAL;
+        hat[3] |= 0x10;
+        assert_eq!(PadState::decode(hat), None);
+    }
+
+    #[test]
+    fn stick_scale_keeps_sign_center_and_full_range() {
+        let at = |x, y| {
+            stick(Stick {
+                x,
+                y,
+                hold: Duration::ZERO,
+            })
+        };
+        assert_eq!(at(1500, 1500), Some(StickPos { x: 255, y: 0 }));
+        assert_eq!(at(-1500, -1500), Some(StickPos { x: 0, y: 255 }));
+        assert_eq!(at(0, 750), Some(StickPos { x: 128, y: 64 }));
+        assert_eq!(at(5, -5), None);
+        assert_eq!(at(6, 0), Some(StickPos { x: 129, y: 128 }));
+        for v in 1..=1500 {
+            let (pos, neg) = (at(v, 0), at(-v, 0));
+            assert!(pos.is_none_or(|p| p.x > 128) && neg.is_none_or(|p| p.x < 128));
+            assert!(at(v, 0).map_or(128, |p| p.x) >= at(v - 1, 0).map_or(128, |p| p.x));
+        }
     }
 }
