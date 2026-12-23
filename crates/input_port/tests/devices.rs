@@ -1,6 +1,7 @@
 //! One set of rules for every device, checked on what each simulated board
 //! does. Real worker thread, virtual time. Replay a property failure with
-//! INPUT_SEED=<decimal>; INPUT_SEEDS=<decimal> runs more of them.
+//! INPUT_SEED=<decimal>; thread timing may still shift a few milliseconds.
+//! INPUT_SEEDS=<decimal> runs more of them.
 mod common;
 use common::{PERIOD, Random, Trap, Trapped, Traps, ms};
 use input_port::{
@@ -21,6 +22,9 @@ use std::{
 
 /// Two reports of minimum hold, one of sampling, and the polling granularity.
 const LAG: Duration = Duration::from_millis(50);
+/// A second tap waits for the first and the gap between them, so it may start
+/// two minimum holds later. A stop drops it.
+const QUEUE: Duration = Duration::from_millis(60);
 const KEYS: [PadButton; 3] = [PadButton::A, PadButton::B, PadButton::Up];
 
 /// What the console sees, in terms both boards share.
@@ -844,8 +848,10 @@ fn connection<B: Board>(r: &Rig<B>, random: &mut Random, faulty: bool) {
             break;
         }
         let because = |key: Option<PadButton>| {
+            let late = seen.at.saturating_sub(lag(seen.at));
+            let queue = if key.is_some() { QUEUE } else { ms(0) };
             reasons.iter().any(|(k, from, until)| {
-                *k == key && *from <= seen.at && seen.at <= (*until).min(stopped) + lag(seen.at)
+                *k == key && *from <= seen.at && late <= (*until + queue).min(stopped)
             })
         };
         for key in &seen.keys {
