@@ -1,0 +1,9 @@
+{
+  "schema_version":"1.0.0",
+  "cases":[
+    {"name":"catalog.sample.json","path":"catalog.sample.json","valid":true,"code":null},
+    {"name":"wrong schema version","path":"catalog.sample.json","valid":false,"code":"format","mutations":[{"op":"replace","path":"/schema_version","value":"9.9.9"}]},
+    {"name":"bad footprint","path":"catalog.sample.json","valid":false,"code":"format","mutations":[{"op":"replace","path":"/placeables/0/footprint_cells","value":99}]},
+    {"name":"unknown field redline","path":"catalog.sample.json","valid":false,"code":"compliance","mutations":[{"op":"add","path":"/placeables/0/unknown_fields/private","value":true}]}
+  ]
+}

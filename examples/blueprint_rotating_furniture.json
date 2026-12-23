@@ -1,0 +1,10 @@
+{
+  "schema_version":"1.0.0",
+  "catalog_ref":{"catalog_id":"pokopia-original-sample","catalog_version":"1.0.0-sample"},
+  "bounds":{"origin":{"width_x":0,"height_y":0,"depth_z":0},"size":{"width_x":8,"height_y":4,"depth_z":8}},
+  "entities":[
+    {"uid":"table-a","placeable_id":"furn_table_2x1x2","at":{"width_x":1,"height_y":0,"depth_z":1},"rotation_deg":90},
+    {"uid":"bench-a","placeable_id":"furn_bench_2x1x1","at":{"width_x":4,"height_y":0,"depth_z":1},"rotation_deg":270}
+  ],
+  "zones":[{"kind":"must_be_empty","bounds":{"origin":{"width_x":0,"height_y":0,"depth_z":0},"size":{"width_x":1,"height_y":1,"depth_z":1}}}]
+}
