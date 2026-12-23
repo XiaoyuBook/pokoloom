@@ -41,11 +41,12 @@ fn error(b: &Blueprint, c: &Catalog, code: &str) {
     let report = b.diagnose(c);
     assert_eq!(report.capability.level, ViewOnly);
     assert!(
-        report.errors.iter().any(|e| e.message.contains(code)),
+        report.errors.iter().any(|e| e.code == code),
         "{code}: {:?}",
         report.errors
     );
-    assert!(b.validate(c).is_err());
+    assert!(b.validate(c).unwrap_err().iter().any(|e| e.code == code));
+    assert!(b.capability(c).unwrap_err().iter().any(|e| e.code == code));
 }
 
 #[test]
@@ -136,7 +137,7 @@ fn rotated_occupancy_matches_the_catalog_for_every_cell() {
     }
     b.fills.clear();
     b.entities[0].at.depth_z = 9;
-    error(&b, &c, "outside");
+    error(&b, &c, "out_of_bounds");
     b.entities[0].rotation_deg = RotationDeg::D0;
     b.validate(&c).unwrap();
     let mut b = benches();
@@ -150,27 +151,27 @@ fn every_axis_has_a_strict_upper_bound() {
     for outside in [point(10, 0, 0), point(0, 1, 0), point(0, 0, 10)] {
         let mut b = ground();
         b.anchor = Some(outside.clone());
-        error(&b, &c, "within bounds");
+        error(&b, &c, "anchor_out_of_bounds");
         b.anchor = None;
         b.fills[0].bounds.min = outside.clone();
-        error(&b, &c, "outside");
+        error(&b, &c, "out_of_bounds");
         let f = b.fills.remove(0);
         b.zones.push(Zone {
             kind: ZoneKind::Place,
             bounds: f.bounds,
         });
-        error(&b, &c, "outside");
+        error(&b, &c, "out_of_bounds");
         b.zones.clear();
         b.entities.push(bench());
         b.entities[0].at = outside;
-        error(&b, &c, "outside");
+        error(&b, &c, "out_of_bounds");
     }
     let mut b = ground();
     b.bounds.min.width_x = u32::MAX;
-    error(&b, &c, "overflow");
+    error(&b, &c, "bounds_overflow");
     let mut b = ground();
     b.fills[0].bounds.size.height_y = 0;
-    error(&b, &c, "positive");
+    error(&b, &c, "bounds_invalid");
 }
 
 #[test]
@@ -180,7 +181,7 @@ fn fill_and_entity_ids_are_checked_in_the_right_table() {
     b.fills[0].placeable_id = "mat_wood".into();
     error(&b, &c, "placeable_missing");
     b.fills[0].placeable_id = "furn_bench_2x1x1".into();
-    error(&b, &c, "1×1×1");
+    error(&b, &c, "fill_requires_unit_placeable");
     let mut b = benches();
     b.entities[0].placeable_id = "missing".into();
     error(&b, &c, "placeable_missing");
@@ -190,8 +191,8 @@ fn fill_and_entity_ids_are_checked_in_the_right_table() {
 fn zone_rules_cover_both_kinds_of_occupancy() {
     let c = catalog();
     for (kind, reason) in [
-        (ZoneKind::Keep, "geometry.keep_overlap"),
-        (ZoneKind::MustBeEmpty, "geometry.must_be_empty_overlap"),
+        (ZoneKind::Keep, "keep_overlap"),
+        (ZoneKind::MustBeEmpty, "must_be_empty_overlap"),
     ] {
         for mut b in [ground(), benches()] {
             b.zones = vec![Zone {
@@ -208,7 +209,7 @@ fn zone_rules_cover_both_kinds_of_occupancy() {
             bounds: cell(0, 0, 0),
         });
     }
-    error(&b, &c, "geometry.zone_conflict");
+    error(&b, &c, "zone_conflict");
     b.zones.pop();
     b.validate(&c).unwrap();
 }
@@ -236,13 +237,13 @@ fn mismatched_catalog_skips_only_directory_dependent_checks() {
         kind: ZoneKind::Keep,
         bounds: cell(0, 0, 0),
     });
-    error(&b, &c, "geometry.keep_overlap");
+    error(&b, &c, "keep_overlap");
     b.zones.clear();
     b.entities[0].at.width_x = 10;
-    error(&b, &c, "outside");
+    error(&b, &c, "out_of_bounds");
     b.entities[0].at.width_x = 1;
     b.entities[0].paint[0].color = Some("blue".into());
-    error(&b, &c, "#RRGGBB");
+    error(&b, &c, "paint_color_invalid");
 }
 
 #[test]
@@ -250,17 +251,17 @@ fn independent_color_and_pattern_slots() {
     let c = catalog();
     let mut b = ground();
     b.fills[0].placeable_id = "blk_paint_tile".into();
-    for (part, color, pattern, valid) in [
-        (1, Some("#fF1234"), None, true),
-        (1, None, Some("wave"), true),
-        (1, Some("#123456"), Some("wave"), true),
-        (1, None, None, false),
-        (2, Some("#123456"), None, true),
-        (2, None, Some("x"), false),
-        (4, Some("#000000"), None, false),
-        (1, None, Some(""), false),
-        (1, Some("#GG3333"), None, false),
-        (0, None, Some("x"), false),
+    for (part, color, pattern, expected_error) in [
+        (1, Some("#fF1234"), None, None),
+        (1, None, Some("wave"), None),
+        (1, Some("#123456"), Some("wave"), None),
+        (1, None, None, Some("paint_empty")),
+        (2, Some("#123456"), None, None),
+        (2, None, Some("x"), Some("paint_slot_invalid")),
+        (4, Some("#000000"), None, Some("paint_slot_invalid")),
+        (1, None, Some(""), Some("paint_pattern_invalid")),
+        (1, Some("#GG3333"), None, Some("paint_color_invalid")),
+        (0, None, Some("x"), Some("paint_part_invalid")),
     ] {
         b.fills[0].paint = vec![Paint {
             part,
@@ -268,15 +269,19 @@ fn independent_color_and_pattern_slots() {
             pattern: pattern.map(String::from),
         }];
         let result = b.validate(&c);
-        assert_eq!(result.is_ok(), valid);
-        if !valid {
-            assert_eq!(result.unwrap_err().len(), 1);
+        if let Some(code) = expected_error {
+            let errors = result.unwrap_err();
+            assert_eq!(errors.len(), 1);
+            assert_eq!(errors[0].code, code);
+            assert_eq!(errors[0].path, "fills[0].paint[0]");
+        } else {
+            result.unwrap();
         }
     }
     let mut b = benches();
     let paint = b.entities[0].paint[0].clone();
     b.entities[0].paint.push(paint);
-    error(&b, &c, "duplicate paint");
+    error(&b, &c, "paint_part_invalid");
     b.entities[0].paint.pop();
     b.entities[0].paint[0].part = 2;
     error(&b, &c, "paint_slot_invalid");
@@ -394,7 +399,7 @@ fn omitted_anchor_defaults_to_translated_minimum() {
         point(16, 2, 3),
     ] {
         b.anchor = Some(outside);
-        error(&b, &c, "within bounds");
+        error(&b, &c, "anchor_out_of_bounds");
     }
 }
 
@@ -408,7 +413,17 @@ fn disabled_samples_and_unauthorized_rotations_fail_closed() {
     let mut b = ground();
     assert_eq!(b.capability(&c).unwrap().level, ViewOnly);
     b.fills[0].rotation_deg = RotationDeg::D90;
-    error(&b, &catalog(), "rotation_not_allowed");
+    let original = catalog();
+    error(&b, &original, "rotation_not_allowed");
+    let report = b.diagnose(&original);
+    assert_eq!(report.entries[0].level, ViewOnly);
+    assert!(
+        report.entries[0]
+            .reasons
+            .iter()
+            .any(|r| r == "rotation_not_allowed")
+    );
+    assert_eq!(report.errors[0].path, "fills[0].rotation_deg");
     b.fills.clear();
     b.bounds.size = size(10, 5, 10);
     let mut e = bench();
@@ -421,6 +436,10 @@ fn disabled_samples_and_unauthorized_rotations_fail_closed() {
     for code in ["multi_part_set", "rotation_unverified"] {
         assert!(entries[0].reasons.iter().any(|r| r == code));
     }
+    // Unknown rotation must not skip the gazebo's multi-cell bounds check.
+    b.entities[0].at = point(9, 0, 0);
+    error(&b, &c, "out_of_bounds");
+    b.entities[0].at = point(1, 0, 1);
     b.entities[0].placeable_id = "furn_table_2x1x2".into();
     b.entities[0].rotation_deg = RotationDeg::D180;
     error(&b, &c, "rotation_not_allowed");
@@ -480,8 +499,25 @@ fn reference_checks_survive_mismatch() {
     for uid in ["", "bad uid", "bench-1"] {
         let mut b = benches();
         b.entities[0].uid = uid.into();
-        error(&b, &c, "uid");
+        error(&b, &c, "invalid_uid");
     }
+}
+
+#[test]
+fn structured_errors_survive_in_memory_edits() {
+    let c = catalog();
+    let mut b = ground();
+    b.schema_version = "other".into();
+    error(&b, &c, "invalid_header");
+    let report = b.diagnose(&c);
+    let err = &report.errors[0];
+    let display = (err as &dyn std::error::Error).to_string();
+    assert!(display.contains(err.code));
+    assert!(display.contains(&err.path));
+    assert!(display.contains(&err.message));
+    let mut b = ground();
+    b.catalog_ref.catalog_version = "asset.svg".into();
+    error(&b, &c, "redline_url_media");
 }
 
 #[test]
@@ -505,8 +541,9 @@ fn json_boundary_rejects_extensions_aliases_and_redlines() {
     ] {
         let mut bad = raw.clone();
         bad.pointer_mut(path).unwrap()["linking"] = json!({"adjustable":true});
-        assert!(
-            Blueprint::from_json_str(&bad.to_string()).is_err(),
+        assert_eq!(
+            Blueprint::from_json_str(&bad.to_string()).unwrap_err().code,
+            "schema_key_mismatch",
             "{path}"
         );
     }
@@ -529,11 +566,11 @@ fn json_boundary_rejects_extensions_aliases_and_redlines() {
         } else {
             "redline_url_media"
         };
-        assert_eq!(Blueprint::from_json_str(bad).unwrap_err().message, code);
+        assert_eq!(Blueprint::from_json_str(bad).unwrap_err().code, code);
     }
     let deep = "[".repeat(10000) + &"]".repeat(10000);
     assert_eq!(
-        Blueprint::from_json_str(&deep).unwrap_err().message,
+        Blueprint::from_json_str(&deep).unwrap_err().code,
         "json_depth"
     );
     assert_eq!(

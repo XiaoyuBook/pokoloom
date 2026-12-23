@@ -2,6 +2,8 @@
 
 蓝图是待建计划，不是对现场的观测。用 `Blueprint::from_json_str` 读取，再用 `diagnose(&catalog)` 取得全部诊断。`validate` 和 `capability` 对硬错误返回 `Err`，不能从失败结果取得施工许可。
 
+硬错误用 `BlueprintError.code` 分类，`path` 定位字段，`message` 提供说明。调用方应比较错误码，不解析说明文字。例如 `keep_overlap` 表示计划占用了保留区。`rotation_unverified` 则是能力降级原因，不是硬错误。
+
 ## 文件与坐标
 
 [正式 Schema](../schemas/blueprint.schema.json) 使用 Draft 2020-12。对象不接受额外字段，可选字段省略而非写 `null`。两类资产都拒绝解码后重复的键、超过 64 层的嵌套、键或值中的网址和媒体文件引用。`to_json_string` 按结构字段顺序输出 UTF-8、两空格缩进、LF 结尾；保留数组顺序，显式写出默认旋转和空涂装数组。
