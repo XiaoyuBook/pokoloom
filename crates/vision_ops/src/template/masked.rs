@@ -139,8 +139,7 @@ impl MaskedTemplate {
                         }
                         let win_var =
                             (sq_i as f64 - (sum_i as f64 * sum_i as f64) / count).max(0.0);
-                        let zero_cutoff =
-                            0.5_f64.min(10.0 * f64::from(f32::EPSILON) * sq_i as f64);
+                        let zero_cutoff = 0.5_f64.min(10.0 * f64::from(f32::EPSILON) * sq_i as f64);
                         let score = if win_var <= zero_cutoff {
                             0.0
                         } else {
