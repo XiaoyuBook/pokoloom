@@ -1,0 +1,22 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/video_hub",
+    "crates/vision_ops",
+    "crates/vision_core",
+    "crates/vision_eval",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97.1"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace.dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+specta = { version = "=2.0.0-rc.28", features = ["derive"] }
+specta-serde = "=0.0.15"
+specta-typescript = "=0.0.15"
