@@ -12,7 +12,8 @@ const STATE: ControllerState = {
 
 /**
  * 手动控制通道。Rust 端尚未接入，因此始终是未连接状态，不模拟任何设备。
- * 接入时在这里换成调用 Tauri 命令的实现，界面不需要改动。
+ * 接入时在这里换成调用 Tauri 命令的实现。急停、状态栏和手柄页已按这个接口工作；
+ * 选择设备、断线后的恢复步骤，以及系统对话框打开时如何急停，还需要另做界面。
  */
 export function createController(): ControllerClient {
   return {

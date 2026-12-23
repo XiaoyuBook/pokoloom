@@ -1,6 +1,6 @@
 //! 素材包读取只能落在选定的文件夹内。
 
-use pokoloom_desktop::asset_pack::AssetPack;
+use pokoloom_desktop::asset_pack::{AssetPack, LIMITS, Limits};
 use pokoloom_desktop::workspace::MAX_FILE_BYTES;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -106,4 +106,91 @@ fn oversized_files_are_refused() {
     assert_eq!(pack.read("big.bin").unwrap().len() as u64, MAX_FILE_BYTES);
     file.set_len(MAX_FILE_BYTES + 1).unwrap();
     assert_eq!(pack.read("big.bin"), Err("file_too_large"));
+}
+
+/// 穷举小额度和两轮读取：成功读到的不同文件，个数和总大小从不越过上限；
+/// 重读不会重复计算，放得下的文件一定读得到。
+#[test]
+fn whole_pack_is_limited_and_rereads_are_free() {
+    let (base, _) = fixture("pack-total");
+    let sizes = [3_u64, 0, 5, 2];
+    let name = |i: usize| format!("{i}.bin");
+    for (i, size) in sizes.iter().enumerate() {
+        let file = fs::File::create(base.join("pack").join(name(i))).unwrap();
+        file.set_len(*size).unwrap();
+    }
+    for files in 0..=sizes.len() {
+        for bytes in 0..=sizes.iter().sum::<u64>() {
+            let pack = AssetPack::with_limits(&base.join("pack"), Limits { files, bytes }).unwrap();
+            let mut read = [false; 4];
+            for i in (0..sizes.len()).chain(0..sizes.len()) {
+                let count = read.iter().filter(|r| **r).count();
+                let total: u64 = (0..4).filter(|i| read[*i]).map(|i| sizes[i]).sum();
+                let expected = if read[i] {
+                    Ok(())
+                } else if count == files {
+                    Err("pack_too_many_files")
+                } else if total + sizes[i] > bytes {
+                    Err("pack_too_large")
+                } else {
+                    Ok(())
+                };
+                // 复制出来的一份也共用额度，桌面外壳每次读取都会复制。
+                let actual = pack.clone().read(&name(i)).map(|b| {
+                    assert_eq!(b.len() as u64, sizes[i]);
+                });
+                assert_eq!(actual, expected, "上限 {files} 个 {bytes} 字节，读 {i}");
+                read[i] |= actual.is_ok();
+            }
+        }
+    }
+}
+
+/// 同时读取时也不能一起越过上限，文件变大后按新的大小计算。
+#[test]
+fn concurrent_and_growing_reads_stay_within_the_limit() {
+    let (base, _) = fixture("pack-parallel");
+    let path = |i: usize| base.join("pack").join(format!("{i}.bin"));
+    for i in 0..8 {
+        fs::write(path(i), [0; 1000]).unwrap();
+    }
+    let limits = Limits {
+        files: 8,
+        bytes: 3500,
+    };
+    for _ in 0..50 {
+        let pack = AssetPack::with_limits(&base.join("pack"), limits).unwrap();
+        let start = std::sync::Barrier::new(8);
+        let done = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..8)
+                .map(|i| {
+                    let (pack, start) = (&pack, &start);
+                    scope.spawn(move || {
+                        start.wait();
+                        pack.read(&format!("{i}.bin")).is_ok()
+                    })
+                })
+                .collect();
+            threads
+                .into_iter()
+                .map(|t| t.join().unwrap())
+                .filter(|ok| *ok)
+                .count()
+        });
+        assert_eq!(done, 3);
+    }
+
+    let pack = AssetPack::with_limits(&base.join("pack"), limits).unwrap();
+    pack.read("0.bin").unwrap();
+    fs::write(path(0), [0; 3000]).unwrap();
+    assert_eq!(pack.read("0.bin").unwrap().len(), 3000);
+    assert_eq!(pack.read("1.bin"), Err("pack_too_large"));
+    fs::write(path(0), [0; 10]).unwrap();
+    pack.read("0.bin").unwrap();
+    pack.read("1.bin").unwrap();
+}
+
+#[test]
+fn messages_state_the_real_limits() {
+    assert_eq!((LIMITS.files, LIMITS.bytes), (4096, 512 << 20));
 }

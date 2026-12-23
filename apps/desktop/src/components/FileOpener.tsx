@@ -23,7 +23,7 @@ export function FileOpener({ kind, files }: { kind: FileKind; files: WorkspaceSt
         disabled={!available || busy !== null}
         onClick={() => void open(kind)}
       >
-        {busy === kind ? "正在打开…" : current ? `换一份${name}` : `打开${name}`}
+        {busy === kind ? "正在打开…" : busy === "save" ? "正在保存…" : current ? `换一份${name}` : `打开${name}`}
       </button>
       {!available && <p className="pl-app-hint">浏览器里只能看界面，打开文件需要桌面软件。</p>}
       <div role="status">

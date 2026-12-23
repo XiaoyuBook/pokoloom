@@ -8,32 +8,36 @@ const IslandEditorPane = lazy(() => import("./IslandEditorPane"));
 export function IslandPage({ files }: { files: WorkspaceState }) {
   const { session, blocked, workspace, busy, unsaved } = files;
   const { catalog, blueprint } = workspace;
-  const pane = useRef<HTMLDivElement>(null);
-  const opening = busy !== null;
+  const waiting = busy !== null;
 
-  // 打开文件期间编辑器不可操作，结束后把焦点还回去，快捷键才能继续用。
+  // 文件操作期间编辑器不可操作，结束后把焦点还回去，快捷键才能继续用。
   const focused = useRef<Element | null>(null);
   useEffect(() => {
-    if (!opening) return;
+    if (!waiting) return;
     return () => {
       if (focused.current instanceof HTMLElement) focused.current.focus();
       focused.current = null;
     };
-  }, [opening]);
+  }, [waiting]);
 
   if (session) {
     return (
       <>
         <p className="pl-app-doc">
           <span className="pl-app-file">{blueprint?.fileName ?? "新规划"}</span>
-          <span className="pl-app-hint">
-            {unsaved ? "有未保存的改动" : blueprint ? "已保存" : "还没有保存成文件"}
+          <span className="pl-app-hint" role="status">
+            {busy === "save"
+              ? "正在保存…"
+              : unsaved
+                ? "有未保存的改动"
+                : blueprint
+                  ? "已保存"
+                  : "还没有保存成文件"}
           </span>
         </p>
         <div
-          ref={pane}
           className="pl-app-editor"
-          inert={opening}
+          inert={waiting}
           onFocus={(event) => {
             focused.current = event.target;
           }}
@@ -60,7 +64,7 @@ export function IslandPage({ files }: { files: WorkspaceState }) {
         <button
           type="button"
           className="pl-app-button pl-app-secondary"
-          disabled={opening}
+          disabled={waiting}
           onClick={() => void files.newPlan()}
         >
           新建空白规划

@@ -35,8 +35,8 @@ export interface UnsavedQuestion {
 export interface WorkspaceState extends EditorState {
   available: boolean;
   workspace: Workspace;
-  /** 正在打开的文件；`start` 表示启动时恢复内容。 */
-  busy: FileKind | "start" | null;
+  /** 正在做的文件操作，期间编辑器和其他文件操作停用。`start` 表示启动时恢复内容。 */
+  busy: FileKind | "start" | "save" | "new" | "pack" | null;
   notices: Partial<Record<FileKind, Notice>>;
   /** 沙盘里有没写入文件的改动。 */
   unsaved: boolean;
@@ -47,7 +47,7 @@ export interface WorkspaceState extends EditorState {
   save: () => Promise<Notice | undefined>;
   /** 放下当前蓝图，改为编辑这份新规划。不传时用当前目录新建空白规划。 */
   newPlan: (plan?: Plan) => Promise<Notice | undefined>;
-  chooseAssetPack: () => Promise<void>;
+  chooseAssetPack: () => Promise<Notice | undefined>;
 }
 
 const EMPTY: Workspace = { catalog: null, blueprint: null };
@@ -97,6 +97,7 @@ export function useWorkspace(): WorkspaceState {
     const write = async (): Promise<Notice | undefined> => {
       const session = current.current;
       if (!session) return CANCELLED;
+      setBusy("save");
       const { revision } = session.state;
       const outcome = await saveBlueprint(session.exportBlueprint());
       if (outcome.status === "failed") return { type: "failed", failure: outcome.failure };
@@ -116,12 +117,15 @@ export function useWorkspace(): WorkspaceState {
         if (choice === "cancel") return false;
         if (choice === "discard") return true;
         const failure = await write().catch(crashed);
+        setBusy(null);
         problem = failure?.type === "cancelled" ? undefined : failure;
       }
       return true;
     };
 
     const open = async (kind: FileKind) => {
+      // 被正在进行的操作挡住时什么都没发生，不能说成没有选择文件。
+      if (running) return CANCELLED;
       const notice = await exclusive(async () => {
         if (!(await mayDiscard())) return CANCELLED;
         setBusy(kind);
@@ -142,14 +146,25 @@ export function useWorkspace(): WorkspaceState {
       newPlan: (plan?: Plan) =>
         exclusive(async () => {
           if (!(await mayDiscard())) return CANCELLED;
+          setBusy("new");
           const snapshot = await closeBlueprint();
           show(snapshot, plan && { session: new EditorSession(plan), blocked: null });
           return undefined;
         }),
-      chooseAssetPack: async () => {
-        const id = await openAssetPack();
-        if (id !== null) setAssetPack(packSource(id));
-      },
+      chooseAssetPack: () =>
+        exclusive(async () => {
+          setBusy("pack");
+          try {
+            const id = await openAssetPack();
+            if (id === null) return CANCELLED;
+            setAssetPack(packSource(id));
+            return undefined;
+          } catch (code) {
+            // 后端以错误码拒绝，其余是命令本身没有执行成功。
+            if (typeof code !== "string") throw code;
+            return { type: "failed", failure: { fileName: "", code, detail: "" } };
+          }
+        }),
     };
   }, []);
 

@@ -15,7 +15,11 @@ const ISSUES: Record<string, Message> = {
   file_read_failed: { title: "文件读取失败", fix: "确认文件没有被其他程序占用，磁盘仍已连接。" },
   file_too_large: { title: "文件超过 32 MB", fix: "正常的目录和蓝图远小于此，确认选对了文件。" },
   pack_path_forbidden: { title: "素材包里有不允许读取的文件", fix: "素材须放在所选文件夹之内，并使用支持的类型。" },
+  pack_not_readable: { title: "素材包文件夹打不开", fix: "确认文件夹还在、有读取权限，再选一次。" },
+  pack_too_large: { title: "素材包总共超过 512 MB", fix: "删掉用不到的模型和贴图，或降低贴图尺寸。" },
+  pack_too_many_files: { title: "素材包用到的文件超过 4096 个", fix: "合并贴图，或把模型换成自包含的 .glb。" },
   // 保存
+  blueprint_too_large: { title: "蓝图超过 32 MB，保存后会打不开", fix: "原文件没有改动。减少内容，或拆成几份再保存。" },
   catalog_not_open: { title: "还没有打开素材目录", fix: "先打开素材目录，再保存。" },
   catalog_ref_mismatch: { title: "规划与当前素材目录不匹配", fix: "换回这份规划所用的素材目录后再保存。" },
   file_write_denied: { title: "没有写入权限", fix: "文件可能是只读的，或正被其他程序占用。原文件没有改动，可以换个位置保存。" },

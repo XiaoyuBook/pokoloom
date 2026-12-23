@@ -1,27 +1,77 @@
 //! 素材包读取。前端已检查过路径，这里不依赖它，重新做一遍约束。
 
 use crate::workspace::{MAX_FILE_BYTES, read};
+use std::collections::HashMap;
 use std::fs;
 use std::io;
 use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, Mutex, PoisonError};
 
 /// 素材包里可能用到的文件类型。其他文件即使在文件夹内也不读取。
 const EXTENSIONS: &[&str] = &["json", "png", "jpg", "jpeg", "webp", "gltf", "glb", "bin"];
 
-/// 用户选定的素材包文件夹。
+/// 整个素材包的上限。读过的文件都留在界面的内存和显存里，单个文件不大也可能累计占满。
+#[derive(Debug, Clone, Copy)]
+pub struct Limits {
+    pub files: usize,
+    pub bytes: u64,
+}
+pub const LIMITS: Limits = Limits {
+    files: 4096,
+    bytes: 512 * 1024 * 1024,
+};
+
+/// 用户选定的素材包文件夹。复制出来的各份共用同一份累计。
 #[derive(Debug, Clone)]
 pub struct AssetPack {
     /// 已解析符号链接的真实路径。
     root: PathBuf,
+    limits: Limits,
+    used: Arc<Mutex<Used>>,
+}
+
+/// 读过的文件和各自的大小。界面切页后会重读整个包，同一个文件只算一次。
+#[derive(Debug, Default)]
+struct Used {
+    sizes: HashMap<PathBuf, u64>,
+    total: u64,
+}
+
+impl Used {
+    /// 这个文件最多还能有多大。
+    fn room(&self, path: &Path, limits: Limits) -> Result<u64, &'static str> {
+        let before = self.sizes.get(path);
+        if before.is_none() && self.sizes.len() >= limits.files {
+            return Err("pack_too_many_files");
+        }
+        Ok(limits.bytes - (self.total - before.unwrap_or(&0)))
+    }
+
+    fn add(&mut self, path: PathBuf, size: u64, limits: Limits) -> Result<(), &'static str> {
+        if size > self.room(&path, limits)? {
+            return Err("pack_too_large");
+        }
+        self.total += size;
+        self.total -= self.sizes.insert(path, size).unwrap_or(0);
+        Ok(())
+    }
 }
 
 impl AssetPack {
     pub fn open(folder: &Path) -> io::Result<Self> {
+        Self::with_limits(folder, LIMITS)
+    }
+
+    pub fn with_limits(folder: &Path, limits: Limits) -> io::Result<Self> {
         let root = fs::canonicalize(folder)?;
         if !root.is_dir() {
             return Err(io::ErrorKind::NotADirectory.into());
         }
-        Ok(Self { root })
+        Ok(Self {
+            root,
+            limits,
+            used: Arc::default(),
+        })
     }
 
     /// 读取包内文件。失败时返回错误码，不带任何本机路径。
@@ -48,6 +98,14 @@ impl AssetPack {
         if !real.starts_with(&self.root) || !real.is_file() {
             return Err("pack_path_forbidden");
         }
-        read(&real, MAX_FILE_BYTES).map_err(|(code, _)| code)
+        let used = || self.used.lock().unwrap_or_else(PoisonError::into_inner);
+        // 先按剩余额度限制读取量，读完再记账：同时读取的其他文件可能已经用掉了额度。
+        let room = used().room(&real, self.limits)?;
+        let bytes = read(&real, room.min(MAX_FILE_BYTES)).map_err(|(code, _)| match code {
+            "file_too_large" if room < MAX_FILE_BYTES => "pack_too_large",
+            _ => code,
+        })?;
+        used().add(real, bytes.len() as u64, self.limits)?;
+        Ok(bytes)
     }
 }

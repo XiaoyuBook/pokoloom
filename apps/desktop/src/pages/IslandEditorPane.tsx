@@ -28,7 +28,7 @@ export default function IslandEditorPane({ files, session }: { files: WorkspaceS
         return !notice;
       },
       async openAssetPack() {
-        await chooseAssetPack();
+        check(await chooseAssetPack());
         return null;
       },
       async newPlan(plan) {
