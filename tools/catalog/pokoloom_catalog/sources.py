@@ -128,7 +128,7 @@ def load_json_strict(path: Path) -> Any:
     try:
         raw = path.read_text(encoding="utf-8-sig")
     except UnicodeDecodeError as exc:
-        raise CatalogFormatError(f"Invalid UTF-8 encoding in {path.name}") from exc
+        raise CatalogFormatError(f"Invalid UTF-8 encoding in {path.name}", code="invalid_json") from exc
     except OSError as exc:
         raise CatalogIOError(
             f"Failed to read JSON file {path.name}: {format_safe_os_error(exc)}"
@@ -138,12 +138,12 @@ def load_json_strict(path: Path) -> Any:
         result: dict[str, Any] = {}
         for key, value in pairs:
             if key in result:
-                raise CatalogFormatError(f"Duplicate JSON key {key!r} in {path.name}")
+                raise CatalogFormatError(f"Duplicate JSON key {key!r} in {path.name}", code="duplicate_json_key")
             result[key] = value
         return result
 
     def _reject_non_finite(token: str) -> Any:
-        raise CatalogFormatError(f"Non-finite JSON constant {token!r} is forbidden in {path.name}")
+        raise CatalogFormatError(f"Non-finite JSON constant {token!r} is forbidden in {path.name}", code="invalid_json")
 
     try:
         return json.loads(
@@ -154,9 +154,9 @@ def load_json_strict(path: Path) -> Any:
     except CatalogError:
         raise
     except RecursionError as exc:
-        raise CatalogFormatError(f"JSON nesting exceeds depth limit in {path.name}") from exc
+        raise CatalogFormatError(f"JSON nesting exceeds depth limit in {path.name}", code="json_depth") from exc
     except (json.JSONDecodeError, ValueError) as exc:
-        raise CatalogFormatError(f"Invalid JSON or unrepresentable value in {path.name}") from exc
+        raise CatalogFormatError(f"Invalid JSON or unrepresentable value in {path.name}", code="invalid_json") from exc
 
 
 def _normalize_utf8_lf(path: Path) -> tuple[str, str]:

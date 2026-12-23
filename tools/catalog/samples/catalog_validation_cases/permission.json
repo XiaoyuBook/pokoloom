@@ -1,0 +1,110 @@
+{
+  "catalog_id": "test",
+  "catalog_version": "1",
+  "coordinate_system": {
+    "axes": [
+      "width_x",
+      "height_y",
+      "depth_z"
+    ],
+    "rotation_axis": "y_cw",
+    "rotations_deg": [
+      0,
+      90,
+      180,
+      270
+    ],
+    "units": "grid_cell"
+  },
+  "geometry_authority": "catalog",
+  "items": [],
+  "placeables": [
+    {
+      "acquisition_status": "external_or_unmapped",
+      "asset_key": "test:a",
+      "building_dimensions": null,
+      "category": null,
+      "collision_solid": true,
+      "dimensions": {
+        "depth": 1,
+        "height": 1,
+        "width": 1
+      },
+      "disambiguation": null,
+      "footprint_cells": 1,
+      "id": "a",
+      "linking": {
+        "adjustable": false
+      },
+      "names": {
+        "zh": "甲",
+        "ja": null,
+        "en": null
+      },
+      "official_id": "A",
+      "paint_parts": [],
+      "pattern_parts": [],
+      "placement_support": {
+        "auto_build_supported": true,
+        "install_type": "ground_standard",
+        "unsupported_reason": null
+      },
+      "provenance": {
+        "source_id": "s",
+        "source_record_id": "1",
+        "license": "GPL-3.0-or-later"
+      },
+      "recipe_ids": [],
+      "rotation": {
+        "allowed_rotations": [
+          0
+        ],
+        "bounds_by_deg": {
+          "0": {
+            "depth": 1,
+            "height": 1,
+            "width": 1
+          },
+          "90": {
+            "depth": 1,
+            "height": 1,
+            "width": 1
+          },
+          "180": {
+            "depth": 1,
+            "height": 1,
+            "width": 1
+          },
+          "270": {
+            "depth": 1,
+            "height": 1,
+            "width": 1
+          }
+        },
+        "mode": "none"
+      },
+      "searchable": true,
+      "tags": [],
+      "terrain_class": "building_block",
+      "unknown_fields": {},
+      "verification": {
+        "level": "hardware_l4",
+        "notes": null
+      }
+    }
+  ],
+  "recipes": [],
+  "schema_version": "1.0.0",
+  "sources": [
+    {
+      "source_id": "s",
+      "name": "Fixture",
+      "kind": "original_sample",
+      "license": "GPL-3.0-or-later",
+      "upstream_repo": null,
+      "upstream_commit": null,
+      "notes": null,
+      "attribution": null
+    }
+  ]
+}

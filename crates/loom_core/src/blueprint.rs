@@ -1,0 +1,690 @@
+use crate::catalog::{Catalog, Placeable};
+use crate::json;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use std::fmt;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct CatalogRef {
+    pub catalog_id: String,
+    pub catalog_version: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Point {
+    pub width_x: u32,
+    pub height_y: u32,
+    pub depth_z: u32,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GridBox {
+    pub min: Point,
+    pub size: Dimensions,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Dimensions {
+    pub width_x: u32,
+    pub height_y: u32,
+    pub depth_z: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Blueprint {
+    pub schema_version: String,
+    pub catalog_ref: CatalogRef,
+    pub bounds: GridBox,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub anchor: Option<Point>,
+    pub fills: Vec<Fill>,
+    pub entities: Vec<Entity>,
+    pub zones: Vec<Zone>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Fill {
+    pub placeable_id: String,
+    pub bounds: GridBox,
+    #[serde(default)]
+    pub rotation_deg: RotationDeg,
+    #[serde(default)]
+    pub paint: Vec<Paint>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Entity {
+    pub uid: String,
+    pub placeable_id: String,
+    pub at: Point,
+    pub rotation_deg: RotationDeg,
+    #[serde(default)]
+    pub paint: Vec<Paint>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub attach: Option<Attach>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub fine_offset: Option<FineOffset>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub support_entity_uid: Option<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Attach {
+    pub entity_uid: String,
+    pub socket: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct FineOffset {
+    pub width_x: i32,
+    pub height_y: i32,
+    pub depth_z: i32,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Paint {
+    pub part: u32,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub color: Option<String>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "present"
+    )]
+    pub pattern: Option<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
+pub struct Zone {
+    pub kind: ZoneKind,
+    pub bounds: GridBox,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ZoneKind {
+    Keep,
+    Place,
+    MustBeEmpty,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum CapabilityLevel {
+    HardwareAutoBuild,
+    OfflineSample,
+    ViewOnly,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EntryCapability {
+    pub level: CapabilityLevel,
+    pub reasons: Vec<String>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlueprintError {
+    /// Stable discriminator for consumers. The human-readable message may change.
+    pub code: &'static str,
+    pub path: String,
+    pub message: String,
+}
+impl BlueprintError {
+    fn new(code: &'static str, path: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code,
+            path: path.into(),
+            message: message.into(),
+        }
+    }
+
+    fn redline() -> Self {
+        Self::new(
+            "redline_url_media",
+            "$",
+            "URLs and media references are forbidden",
+        )
+    }
+}
+impl fmt::Display for BlueprintError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{} at {}: {}", self.code, self.path, self.message)
+    }
+}
+impl std::error::Error for BlueprintError {}
+
+// Optional fields may be absent, but explicit null cannot hide an extension.
+fn present<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    de: D,
+) -> Result<Option<T>, D::Error> {
+    T::deserialize(de).map(Some)
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(try_from = "u16", into = "u16")]
+#[repr(u16)]
+pub enum RotationDeg {
+    #[default]
+    D0 = 0,
+    D90 = 90,
+    D180 = 180,
+    D270 = 270,
+}
+impl TryFrom<u16> for RotationDeg {
+    type Error = &'static str;
+    fn try_from(n: u16) -> Result<Self, Self::Error> {
+        match n {
+            0 => Ok(Self::D0),
+            90 => Ok(Self::D90),
+            180 => Ok(Self::D180),
+            270 => Ok(Self::D270),
+            _ => Err("invalid rotation_deg"),
+        }
+    }
+}
+impl From<RotationDeg> for u16 {
+    fn from(r: RotationDeg) -> u16 {
+        r as u16
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlueprintCapability {
+    pub level: CapabilityLevel,
+    pub reasons: Vec<String>,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Diagnostics {
+    /// Fills in input order followed by entities in input order.
+    pub entries: Vec<EntryCapability>,
+    pub capability: BlueprintCapability,
+    pub errors: Vec<BlueprintError>,
+}
+
+impl Blueprint {
+    pub fn from_json_str(text: &str) -> Result<Self, BlueprintError> {
+        let raw = json::parse(text)
+            .map_err(|code| BlueprintError::new(code, "$", "invalid blueprint JSON"))?;
+        if json::redline(&raw) {
+            return Err(BlueprintError::redline());
+        }
+        serde_json::from_value(raw)
+            .map_err(|e| BlueprintError::new("schema_key_mismatch", "$", e.to_string()))
+    }
+    pub fn to_json_string(&self) -> Result<String, BlueprintError> {
+        let mut out = serde_json::to_string_pretty(self)
+            .map_err(|e| BlueprintError::new("serialization_failed", "$", e.to_string()))?;
+        out.push('\n');
+        Ok(out)
+    }
+    pub fn validate(&self, catalog: &Catalog) -> Result<Vec<EntryCapability>, Vec<BlueprintError>> {
+        let report = self.diagnose(catalog);
+        if report.errors.is_empty() {
+            Ok(report.entries)
+        } else {
+            Err(report.errors)
+        }
+    }
+    pub fn capability(
+        &self,
+        catalog: &Catalog,
+    ) -> Result<BlueprintCapability, Vec<BlueprintError>> {
+        let report = self.diagnose(catalog);
+        if report.errors.is_empty() {
+            Ok(report.capability)
+        } else {
+            Err(report.errors)
+        }
+    }
+    /// Preserve all reasons even for documents that cannot be used for construction.
+    pub fn diagnose(&self, catalog: &Catalog) -> Diagnostics {
+        let mut errors = Vec::new();
+        if self.schema_version != "1.0.0"
+            || !crate::catalog::valid_id(&self.catalog_ref.catalog_id)
+            || self.catalog_ref.catalog_version.is_empty()
+        {
+            errors.push(BlueprintError::new(
+                "invalid_header",
+                "$",
+                "invalid schema version or catalog reference",
+            ));
+        }
+        // Also protect callers editing a typed blueprint in memory.
+        if !serde_json::to_value(self).is_ok_and(|value| !json::redline(&value)) {
+            errors.push(BlueprintError::redline());
+        }
+        let matched = self.catalog_ref.catalog_id == catalog.catalog_id
+            && self.catalog_ref.catalog_version == catalog.catalog_version;
+        if let Err(e) = validate_box(&self.bounds, "bounds") {
+            errors.push(e);
+        }
+        let anchor = self.anchor.as_ref().unwrap_or(&self.bounds.min);
+        if !contains_point(&self.bounds, anchor) {
+            errors.push(BlueprintError::new(
+                "anchor_out_of_bounds",
+                "anchor",
+                "must lie within bounds",
+            ));
+        }
+        let mut occupied = Vec::new();
+        let mut entries = Vec::new();
+        for (i, f) in self.fills.iter().enumerate() {
+            let path = format!("fills[{i}]");
+            if let Err(e) = validate_box(&f.bounds, &path) {
+                errors.push(e);
+            }
+            if let Err(e) = check_inside(&self.bounds, &f.bounds, &path) {
+                errors.push(e);
+            }
+            let p = lookup(
+                matched.then_some(catalog),
+                &f.placeable_id,
+                &path,
+                &mut errors,
+            );
+            if p.is_some_and(|p| {
+                (p.dimensions.width, p.dimensions.height, p.dimensions.depth) != (1, 1, 1)
+            }) {
+                errors.push(BlueprintError::new(
+                    "fill_requires_unit_placeable",
+                    &path,
+                    "fills require a 1×1×1 placeable",
+                ));
+            }
+            validate_paint(&f.paint, p, &path, &mut errors);
+            entries.push(entry_capability(
+                p,
+                matched,
+                false,
+                f.rotation_deg,
+                &path,
+                &mut errors,
+            ));
+            occupied.push((path, f.bounds.clone()));
+        }
+        let uids: BTreeSet<_> = self.entities.iter().map(|e| e.uid.as_str()).collect();
+        let mut seen = BTreeSet::new();
+        for (i, e) in self.entities.iter().enumerate() {
+            let path = format!("entities[{i}]({})", e.uid);
+            if e.uid.is_empty()
+                || !e
+                    .uid
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+                || !seen.insert(&e.uid)
+            {
+                errors.push(BlueprintError::new(
+                    "invalid_uid",
+                    format!("{path}.uid"),
+                    "invalid or duplicate uid",
+                ));
+            }
+            for (field, target) in [
+                (
+                    "attach.entity_uid",
+                    e.attach.as_ref().map(|a| &a.entity_uid),
+                ),
+                ("support_entity_uid", e.support_entity_uid.as_ref()),
+            ] {
+                if target.is_some_and(|s| s == &e.uid || !uids.contains(s.as_str())) {
+                    errors.push(BlueprintError::new(
+                        "support_reference_invalid",
+                        format!("{path}.{field}"),
+                        "must reference another entity in this blueprint",
+                    ));
+                }
+            }
+            let p = lookup(
+                matched.then_some(catalog),
+                &e.placeable_id,
+                &path,
+                &mut errors,
+            );
+            validate_paint(&e.paint, p, &path, &mut errors);
+            let extended =
+                e.attach.is_some() || e.support_entity_uid.is_some() || e.fine_offset.is_some();
+            entries.push(entry_capability(
+                p,
+                matched,
+                extended,
+                e.rotation_deg,
+                &path,
+                &mut errors,
+            ));
+            if let Some(p) = p {
+                let d = &p.rotation.bounds_by_deg[&u16::from(e.rotation_deg).to_string()];
+                let b = GridBox {
+                    min: e.at.clone(),
+                    size: Dimensions {
+                        width_x: d.width,
+                        height_y: d.height,
+                        depth_z: d.depth,
+                    },
+                };
+                if let Err(err) = check_inside(&self.bounds, &b, &path) {
+                    errors.push(err);
+                }
+                occupied.push((path, b));
+            } else if !contains_point(&self.bounds, &e.at) {
+                errors.push(BlueprintError::new(
+                    "out_of_bounds",
+                    format!("{path}.at"),
+                    "entity position lies outside bounds",
+                ));
+            }
+        }
+        for (i, (name, a)) in occupied.iter().enumerate() {
+            for (other, b) in occupied.iter().skip(i + 1) {
+                if boxes_overlap(a, b) {
+                    errors.push(BlueprintError::new(
+                        "geometry_conflict",
+                        name,
+                        format!("{a:?} overlaps {other} {b:?}"),
+                    ));
+                }
+            }
+        }
+        for (idx, z) in self.zones.iter().enumerate() {
+            let path = format!("zones[{idx}]");
+            if let Err(e) = validate_box(&z.bounds, &format!("{path}.bounds")) {
+                errors.push(e)
+            };
+            if let Err(e) = check_inside(&self.bounds, &z.bounds, &path) {
+                errors.push(e)
+            };
+            for prior in self.zones.iter().take(idx) {
+                if matches!(
+                    (&prior.kind, &z.kind),
+                    (ZoneKind::Keep, ZoneKind::MustBeEmpty)
+                        | (ZoneKind::MustBeEmpty, ZoneKind::Keep)
+                ) && boxes_overlap(&prior.bounds, &z.bounds)
+                {
+                    errors.push(BlueprintError::new(
+                        "zone_conflict",
+                        &path,
+                        "keep and must_be_empty zones intersect",
+                    ));
+                }
+            }
+            if matches!(z.kind, ZoneKind::Keep | ZoneKind::MustBeEmpty) {
+                for (name, occupied_box) in &occupied {
+                    if boxes_overlap(&z.bounds, occupied_box) {
+                        let code = if matches!(z.kind, ZoneKind::Keep) {
+                            "keep_overlap"
+                        } else {
+                            "must_be_empty_overlap"
+                        };
+                        errors.push(BlueprintError::new(
+                            code,
+                            &path,
+                            format!("zone overlaps planned occupancy at {name} {occupied_box:?}"),
+                        ));
+                    }
+                }
+            }
+        }
+        let mut reasons = Vec::new();
+        if entries.is_empty() {
+            reasons.push("empty_blueprint".into());
+        }
+        if !matched && entries.is_empty() {
+            reasons.push("catalog_ref_mismatch".into());
+        }
+        if !errors.is_empty() {
+            // Never hand out a usable entry permit from an invalid plan.
+            for entry in &mut entries {
+                entry.level = CapabilityLevel::ViewOnly;
+                entry.reasons.push("invalid_blueprint".into());
+            }
+            reasons.extend(errors.iter().map(|e| e.code.to_owned()));
+        }
+        reasons.extend(
+            entries
+                .iter()
+                .flat_map(|entry| entry.reasons.iter().cloned()),
+        );
+        let level =
+            if entries.is_empty() || entries.iter().any(|c| c.level == CapabilityLevel::ViewOnly) {
+                CapabilityLevel::ViewOnly
+            } else if entries
+                .iter()
+                .any(|c| c.level == CapabilityLevel::OfflineSample)
+            {
+                CapabilityLevel::OfflineSample
+            } else {
+                CapabilityLevel::HardwareAutoBuild
+            };
+        Diagnostics {
+            entries,
+            errors,
+            capability: BlueprintCapability { level, reasons },
+        }
+    }
+}
+
+impl Fill {
+    /// Iterate lazily: even a large box needs no per-cell allocation.
+    pub fn cells(&self) -> Result<impl Iterator<Item = Point> + use<>, BlueprintError> {
+        validate_box(&self.bounds, "fill.bounds")?;
+        let min = self.bounds.min.clone();
+        let end = checked_end(&min, &self.bounds.size).map_err(|_| {
+            BlueprintError::new("bounds_overflow", "fill.bounds", "coordinate overflow")
+        })?;
+        Ok((min.height_y..end.height_y).flat_map(move |height_y| {
+            (min.depth_z..end.depth_z).flat_map(move |depth_z| {
+                (min.width_x..end.width_x).map(move |width_x| Point {
+                    width_x,
+                    height_y,
+                    depth_z,
+                })
+            })
+        }))
+    }
+}
+fn lookup<'a>(
+    catalog: Option<&'a Catalog>,
+    id: &str,
+    path: &str,
+    errors: &mut Vec<BlueprintError>,
+) -> Option<&'a Placeable> {
+    let p = catalog.and_then(|c| c.placeable(id));
+    if id.is_empty() || (catalog.is_some() && p.is_none()) {
+        errors.push(BlueprintError::new(
+            "placeable_missing",
+            format!("{path}.placeable_id"),
+            "expected a non-empty ID of a catalog placeable",
+        ));
+    }
+    p
+}
+fn entry_capability(
+    p: Option<&Placeable>,
+    matched: bool,
+    extended: bool,
+    rotation: RotationDeg,
+    path: &str,
+    errors: &mut Vec<BlueprintError>,
+) -> EntryCapability {
+    let mut reasons = Vec::new();
+    if extended {
+        reasons.push("unverified_extension".into());
+    }
+    let Some(p) = p else {
+        reasons.push(
+            if matched {
+                "placeable_missing"
+            } else {
+                "catalog_ref_mismatch"
+            }
+            .into(),
+        );
+        return EntryCapability {
+            level: CapabilityLevel::ViewOnly,
+            reasons,
+        };
+    };
+    match &p.rotation.allowed_rotations {
+        // Unknown permissions still have theoretical bounds for preview and validation.
+        None => reasons.push("rotation_unverified".into()),
+        Some(allowed) if !allowed.contains(&u16::from(rotation)) => {
+            reasons.push("rotation_not_allowed".into());
+            errors.push(BlueprintError::new(
+                "rotation_not_allowed",
+                format!("{path}.rotation_deg"),
+                format!(
+                    "{}° is not in the allowed rotation list {allowed:?}",
+                    u16::from(rotation)
+                ),
+            ));
+        }
+        Some(_) => {}
+    }
+    let ps = &p.placement_support;
+    if !ps.auto_build_supported {
+        reasons.push("auto_build_disabled".into());
+    }
+    match ps.install_type.as_str() {
+        "ground_standard" => {}
+        "multi_part_set" => reasons.push("multi_part_set".into()),
+        _ => reasons.push("install_type_unsupported".into()),
+    }
+    let level = match p.verification.level.as_str() {
+        "hardware_l4" => CapabilityLevel::HardwareAutoBuild,
+        "sample_declared" => CapabilityLevel::OfflineSample,
+        _ => {
+            reasons.push("verification_insufficient".into());
+            CapabilityLevel::ViewOnly
+        }
+    };
+    EntryCapability {
+        level: if reasons.is_empty() {
+            level
+        } else {
+            CapabilityLevel::ViewOnly
+        },
+        reasons,
+    }
+}
+fn validate_paint(
+    paint: &[Paint],
+    p: Option<&Placeable>,
+    path: &str,
+    errors: &mut Vec<BlueprintError>,
+) {
+    let mut seen = BTreeSet::new();
+    for (i, x) in paint.iter().enumerate() {
+        let reason = if x.part == 0 || !seen.insert(x.part) {
+            Some(("paint_part_invalid", "invalid or duplicate paint part"))
+        } else if x.color.is_none() && x.pattern.is_none() {
+            Some(("paint_empty", "color or pattern is required"))
+        } else if x.color.as_ref().is_some_and(|s| !is_hex_color(s)) {
+            Some(("paint_color_invalid", "color must be #RRGGBB"))
+        } else if x.pattern.as_ref().is_some_and(String::is_empty) {
+            Some(("paint_pattern_invalid", "pattern must not be empty"))
+        } else if p.is_some_and(|p| {
+            (x.color.is_some() && !p.paint_parts.contains(&x.part))
+                || (x.pattern.is_some() && !p.pattern_parts.contains(&x.part))
+        }) {
+            Some((
+                "paint_slot_invalid",
+                "part does not support the requested color or pattern",
+            ))
+        } else {
+            None
+        };
+        if let Some((code, message)) = reason {
+            errors.push(BlueprintError::new(
+                code,
+                format!("{path}.paint[{i}]"),
+                message,
+            ));
+        }
+    }
+}
+fn is_hex_color(value: &str) -> bool {
+    value.len() == 7 && value.starts_with('#') && value[1..].bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn validate_box(b: &GridBox, path: &str) -> Result<(), BlueprintError> {
+    if b.size.width_x == 0 || b.size.height_y == 0 || b.size.depth_z == 0 {
+        return Err(BlueprintError::new(
+            "bounds_invalid",
+            path,
+            "size must be positive",
+        ));
+    }
+    checked_end(&b.min, &b.size)
+        .map_err(|_| BlueprintError::new("bounds_overflow", path, "coordinate overflow"))?;
+    Ok(())
+}
+fn checked_end(p: &Point, s: &Dimensions) -> Result<Point, ()> {
+    Ok(Point {
+        width_x: p.width_x.checked_add(s.width_x).ok_or(())?,
+        height_y: p.height_y.checked_add(s.height_y).ok_or(())?,
+        depth_z: p.depth_z.checked_add(s.depth_z).ok_or(())?,
+    })
+}
+fn contains_point(b: &GridBox, p: &Point) -> bool {
+    checked_end(&b.min, &b.size).is_ok_and(|e| {
+        p.width_x >= b.min.width_x
+            && p.width_x < e.width_x
+            && p.height_y >= b.min.height_y
+            && p.height_y < e.height_y
+            && p.depth_z >= b.min.depth_z
+            && p.depth_z < e.depth_z
+    })
+}
+fn check_inside(outer: &GridBox, inner: &GridBox, path: &str) -> Result<(), BlueprintError> {
+    let oe = checked_end(&outer.min, &outer.size)
+        .map_err(|_| BlueprintError::new("bounds_overflow", "bounds", "coordinate overflow"))?;
+    let ie = checked_end(&inner.min, &inner.size)
+        .map_err(|_| BlueprintError::new("bounds_overflow", path, "coordinate overflow"))?;
+    if inner.min.width_x < outer.min.width_x
+        || inner.min.height_y < outer.min.height_y
+        || inner.min.depth_z < outer.min.depth_z
+        || ie.width_x > oe.width_x
+        || ie.height_y > oe.height_y
+        || ie.depth_z > oe.depth_z
+    {
+        Err(BlueprintError::new(
+            "out_of_bounds",
+            path,
+            format!("box lies outside blueprint bounds: {inner:?}"),
+        ))
+    } else {
+        Ok(())
+    }
+}
+fn boxes_overlap(a: &GridBox, b: &GridBox) -> bool {
+    let Ok(ae) = checked_end(&a.min, &a.size) else {
+        return true;
+    };
+    let Ok(be) = checked_end(&b.min, &b.size) else {
+        return true;
+    };
+    a.min.width_x < be.width_x
+        && b.min.width_x < ae.width_x
+        && a.min.height_y < be.height_y
+        && b.min.height_y < ae.height_y
+        && a.min.depth_z < be.depth_z
+        && b.min.depth_z < ae.depth_z
+}
