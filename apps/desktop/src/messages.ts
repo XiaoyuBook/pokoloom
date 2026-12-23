@@ -1,0 +1,120 @@
+/** 把后端错误码翻译成中文说明。只负责措辞，不做任何判断。 */
+
+interface Message {
+  title: string;
+  /** 怎么处理。 */
+  fix: string;
+}
+
+const CHECK_FILE = "确认选对了文件，或重新导出后再打开。";
+
+const ISSUES: Record<string, Message> = {
+  // 读取文件
+  file_not_found: { title: "文件不存在", fix: "它可能已被移动或删除，重新选择一次。" },
+  file_permission_denied: { title: "没有读取权限", fix: "检查文件权限，或换一个位置保存后再打开。" },
+  file_read_failed: { title: "文件读取失败", fix: "确认文件没有被其他程序占用，磁盘仍已连接。" },
+  file_too_large: { title: "文件超过 32 MB", fix: "正常的目录和蓝图远小于此，确认选对了文件。" },
+  // 文件格式
+  invalid_json: { title: "不是有效的 JSON 文件", fix: CHECK_FILE },
+  invalid_unicode: { title: "文件里有损坏的文字编码", fix: CHECK_FILE },
+  json_depth: { title: "数据嵌套过深", fix: CHECK_FILE },
+  duplicate_json_key: { title: "同一对象里有重复的字段", fix: "删掉多余的一项后再打开。" },
+  schema_key_mismatch: {
+    title: "字段不符合格式要求",
+    fix: "确认没有把素材目录和蓝图选反，再对照技术信息修正字段。",
+  },
+  redline_url_media: {
+    title: "文件里有网址或媒体文件引用",
+    fix: "PokoLoom 只接受结构化数据，删掉这些引用后再打开。",
+  },
+  // 素材目录
+  coordinate_system_mismatch: { title: "坐标系约定不一致", fix: "用配套的目录工具重新生成。" },
+  source_identity_mismatch: { title: "数据来源信息不一致", fix: "核对来源的标识、仓库和版本。" },
+  license_mismatch: { title: "许可证信息不一致", fix: "条目的许可证须与它的来源相同。" },
+  unknown_field_forbidden: { title: "含有未登记的扩展字段", fix: "删掉扩展字段，或先在目录规范中登记。" },
+  asset_key_invalid: { title: "外观标识格式不正确", fix: "应为“命名空间:路径”，只用小写字母、数字和下划线。" },
+  footprint_mismatch: { title: "占地格数与尺寸不符", fix: "占地格数应等于宽乘深。" },
+  rotation_mode_mismatch: { title: "旋转方式与允许角度不符", fix: "按旋转方式改正允许角度。" },
+  rotation_bounds_mismatch: { title: "旋转后的尺寸不正确", fix: "转 90° 和 270° 时宽与深应互换。" },
+  permission_matrix: { title: "施工许可缺少依据", fix: "没有核验记录的物件不能标为可自动施工。" },
+  cross_table_duplicate_id: { title: "标识重复", fix: "物品和可摆放物件的标识与编号都不能重复。" },
+  recipe_index_mismatch: { title: "配方索引对不上", fix: "核对条目列出的配方与配方表。" },
+  acquisition_recipe_mismatch: { title: "获取方式与配方不符", fix: "有配方的条目应标为可制作。" },
+  // 蓝图
+  invalid_header: { title: "蓝图版本或目录信息无效", fix: "当前只支持 1.0.0 版蓝图，并须写明素材目录。" },
+  bounds_invalid: { title: "尺寸不能为零", fix: "宽、高、深都至少为 1 格。" },
+  bounds_overflow: { title: "坐标超出可表示的范围", fix: "减小起点或尺寸。" },
+  anchor_out_of_bounds: { title: "定位点在蓝图范围外", fix: "把定位点移到蓝图范围内。" },
+  out_of_bounds: { title: "超出蓝图范围", fix: "移动或缩小它，或扩大蓝图范围。" },
+  geometry_conflict: { title: "两处占用同一格", fix: "移开其中一处，另一处的编号见技术信息。" },
+  placeable_missing: { title: "素材目录里没有这个物件", fix: "改用目录中的物件，或换用包含它的目录。" },
+  fill_requires_unit_placeable: { title: "填充只能用 1×1×1 的方块", fix: "较大的物件须逐个摆放。" },
+  rotation_not_allowed: { title: "这个物件不能转到该角度", fix: "改用目录允许的角度。" },
+  invalid_uid: { title: "物件编号无效或重复", fix: "编号须唯一，只用字母、数字、点、下划线和连字符。" },
+  support_reference_invalid: { title: "依附的物件不存在", fix: "应指向同一蓝图里的另一个物件。" },
+  paint_part_invalid: { title: "涂装部位无效或重复", fix: "部位从 1 开始，每个部位只写一次。" },
+  paint_empty: { title: "涂装没有颜色或图案", fix: "至少填写一项，或删掉这条涂装。" },
+  paint_color_invalid: { title: "颜色格式不正确", fix: "使用 #RRGGBB，例如 #266C68。" },
+  paint_pattern_invalid: { title: "图案名称为空", fix: "填写图案，或删掉这一项。" },
+  paint_slot_invalid: { title: "该部位不能这样涂装", fix: "改用目录开放的部位。" },
+  zone_conflict: { title: "保留区与须为空区相交", fix: "调整其中一个区域。" },
+  keep_overlap: { title: "计划占用了保留区", fix: "移开物件，或缩小保留区。" },
+  must_be_empty_overlap: { title: "计划占用了须为空的区域", fix: "移开物件，或缩小该区域。" },
+};
+
+const LIMITS: Record<string, string> = {
+  empty_blueprint: "蓝图里没有要摆放的内容",
+  catalog_ref_mismatch: "蓝图与当前素材目录不匹配",
+  invalid_blueprint: "蓝图有校验错误",
+  unverified_extension: "用到了依附、支撑或微调，尚未核实",
+  rotation_unverified: "部分物件的可用角度尚未核实",
+  auto_build_disabled: "部分物件未开放自动施工",
+  multi_part_set: "含有多件套组",
+  install_type_unsupported: "部分物件的安装方式不支持自动施工",
+  verification_insufficient: "部分物件缺少实机核验",
+};
+
+const LEVELS: Record<string, string> = {
+  hardware_auto_build: "数据达到自动施工的门槛，施工前仍需核对现场。",
+  offline_sample: "只供离线测试，不能用于实机施工。",
+  view_only: "只能查看和核算材料，不能自动施工。",
+};
+
+const ACQUISITION: Record<string, string> = {
+  craftable: "可制作",
+  base_material: "基础材料",
+  external_or_unmapped: "来源待补",
+};
+
+const VERIFICATION: Record<string, string> = {
+  hardware_l4: "实机核验",
+  sample_declared: "样本声明",
+  upstream_static: "静态数据",
+  unverified: "未核验",
+};
+
+const lookup = <T,>(table: Record<string, T>, key: string): T | undefined =>
+  Object.hasOwn(table, key) ? table[key] : undefined;
+
+export const issueMessage = (code: string): Message =>
+  lookup(ISSUES, code) ?? { title: `未收录的问题（${code}）`, fix: "查看技术信息，并在反馈时附上它。" };
+export const limitMessage = (code: string): string => lookup(LIMITS, code) ?? `未收录的限制（${code}）`;
+export const levelMessage = (level: string): string => lookup(LEVELS, level) ?? LEVELS.view_only!;
+export const acquisitionLabel = (status: string): string => lookup(ACQUISITION, status) ?? status;
+export const verificationLabel = (level: string): string => lookup(VERIFICATION, level) ?? level;
+
+/** `fills[0].paint[1]` → `填充 1，涂装 2`。认不出的部分原样保留。 */
+export function pathLabel(path: string): string {
+  if (path === "$") return "整个文件";
+  if (path === "anchor") return "定位点";
+  if (path === "bounds") return "蓝图范围";
+  const paint = /\.paint\[(\d+)\]$/.exec(path);
+  const owner = paint ? path.slice(0, paint.index) : path;
+  const suffix = paint ? `，涂装 ${Number(paint[1]) + 1}` : "";
+  const match = /^(fills|entities|zones)\[(\d+)\](?:\((.*?)\))?/.exec(owner);
+  if (!match) return path;
+  const [, table, index, uid] = match;
+  const order = Number(index) + 1;
+  if (table === "entities") return `物件 ${uid || order}${suffix}`;
+  return `${table === "fills" ? "填充" : "区域"} ${order}${suffix}`;
+}

@@ -1,0 +1,390 @@
+{
+  "blueprint": {
+    "bounds": {
+      "min": [
+        0,
+        0,
+        0
+      ],
+      "size": [
+        6,
+        1,
+        6
+      ]
+    },
+    "catalogId": "pokopia-original-sample",
+    "catalogVersion": "1.0.0-sample",
+    "check": {
+      "catalogMatches": true,
+      "errorCount": 0,
+      "errors": [],
+      "level": "offline_sample",
+      "reasons": [],
+      "state": "checked"
+    },
+    "entityCount": 4,
+    "fileName": "blueprint_rotating_furniture.json",
+    "fillCount": 0,
+    "materials": [
+      {
+        "name": "旋转长椅",
+        "placeableId": "furn_bench_2x1x1",
+        "quantity": "4"
+      }
+    ],
+    "parts": [
+      {
+        "kind": "entity",
+        "label": "bench-0",
+        "min": [
+          1,
+          0,
+          1
+        ],
+        "name": "旋转长椅",
+        "placeableId": "furn_bench_2x1x1",
+        "rotationDeg": 0,
+        "size": [
+          2,
+          1,
+          1
+        ]
+      },
+      {
+        "kind": "entity",
+        "label": "bench-1",
+        "min": [
+          3,
+          0,
+          1
+        ],
+        "name": "旋转长椅",
+        "placeableId": "furn_bench_2x1x1",
+        "rotationDeg": 90,
+        "size": [
+          1,
+          1,
+          2
+        ]
+      },
+      {
+        "kind": "entity",
+        "label": "bench-2",
+        "min": [
+          1,
+          0,
+          3
+        ],
+        "name": "旋转长椅",
+        "placeableId": "furn_bench_2x1x1",
+        "rotationDeg": 180,
+        "size": [
+          2,
+          1,
+          1
+        ]
+      },
+      {
+        "kind": "entity",
+        "label": "bench-3",
+        "min": [
+          3,
+          0,
+          3
+        ],
+        "name": "旋转长椅",
+        "placeableId": "furn_bench_2x1x1",
+        "rotationDeg": 270,
+        "size": [
+          1,
+          1,
+          2
+        ]
+      },
+      {
+        "kind": "zone_place",
+        "label": "区域 1",
+        "min": [
+          1,
+          0,
+          1
+        ],
+        "name": null,
+        "placeableId": null,
+        "rotationDeg": null,
+        "size": [
+          4,
+          1,
+          4
+        ]
+      },
+      {
+        "kind": "zone_keep",
+        "label": "区域 2",
+        "min": [
+          0,
+          0,
+          0
+        ],
+        "name": null,
+        "placeableId": null,
+        "rotationDeg": null,
+        "size": [
+          1,
+          1,
+          6
+        ]
+      },
+      {
+        "kind": "zone_must_be_empty",
+        "label": "区域 3",
+        "min": [
+          5,
+          0,
+          0
+        ],
+        "name": null,
+        "placeableId": null,
+        "rotationDeg": null,
+        "size": [
+          1,
+          1,
+          6
+        ]
+      }
+    ],
+    "zoneCount": 3
+  },
+  "catalog": {
+    "catalogId": "pokopia-original-sample",
+    "catalogVersion": "1.0.0-sample",
+    "entries": [
+      {
+        "acquisitionStatus": "craftable",
+        "category": "方块",
+        "disambiguation": null,
+        "id": "blk_brick",
+        "name": "红砖方块",
+        "placeable": {
+          "autoBuildSupported": true,
+          "size": [
+            1,
+            1,
+            1
+          ],
+          "verification": "sample_declared"
+        }
+      },
+      {
+        "acquisitionStatus": "craftable",
+        "category": "方块",
+        "disambiguation": null,
+        "id": "blk_paint_tile",
+        "name": "彩绘花砖",
+        "placeable": {
+          "autoBuildSupported": true,
+          "size": [
+            1,
+            1,
+            1
+          ],
+          "verification": "sample_declared"
+        }
+      },
+      {
+        "acquisitionStatus": "craftable",
+        "category": "装饰",
+        "disambiguation": "普通款",
+        "id": "decor_stone_dup",
+        "name": "石灯笼",
+        "placeable": {
+          "autoBuildSupported": true,
+          "size": [
+            1,
+            2,
+            1
+          ],
+          "verification": "sample_declared"
+        }
+      },
+      {
+        "acquisitionStatus": "craftable",
+        "category": "装饰",
+        "disambiguation": "青苔款",
+        "id": "decor_stone_dup_2",
+        "name": "石灯笼",
+        "placeable": {
+          "autoBuildSupported": true,
+          "size": [
+            1,
+            2,
+            1
+          ],
+          "verification": "sample_declared"
+        }
+      },
+      {
+        "acquisitionStatus": "craftable",
+        "category": "家具",
+        "disambiguation": null,
+        "id": "furn_bench_2x1x1",
+        "name": "旋转长椅",
+        "placeable": {
+          "autoBuildSupported": true,
+          "size": [
+            2,
+            1,
+            1
+          ],
+          "verification": "sample_declared"
+        }
+      },
+      {
+        "acquisitionStatus": "craftable",
+        "category": "家具",
+        "disambiguation": null,
+        "id": "furn_table_2x1x2",
+        "name": "长木桌",
+        "placeable": {
+          "autoBuildSupported": true,
+          "size": [
+            2,
+            1,
+            2
+          ],
+          "verification": "sample_declared"
+        }
+      },
+      {
+        "acquisitionStatus": "craftable",
+        "category": "栅栏",
+        "disambiguation": null,
+        "id": "path_fence_link",
+        "name": "可拼接木栅栏",
+        "placeable": {
+          "autoBuildSupported": true,
+          "size": [
+            1,
+            1,
+            1
+          ],
+          "verification": "sample_declared"
+        }
+      },
+      {
+        "acquisitionStatus": "external_or_unmapped",
+        "category": "套组",
+        "disambiguation": null,
+        "id": "set_gazebo_01",
+        "name": "凉亭套组",
+        "placeable": {
+          "autoBuildSupported": false,
+          "size": [
+            3,
+            3,
+            3
+          ],
+          "verification": "unverified"
+        }
+      },
+      {
+        "acquisitionStatus": "external_or_unmapped",
+        "category": "照明",
+        "disambiguation": null,
+        "id": "wall_lamp_01",
+        "name": "复古壁灯",
+        "placeable": {
+          "autoBuildSupported": false,
+          "size": [
+            1,
+            1,
+            1
+          ],
+          "verification": "unverified"
+        }
+      },
+      {
+        "acquisitionStatus": "craftable",
+        "category": "料理",
+        "disambiguation": null,
+        "id": "dish_pure_cycle",
+        "name": "永动料理",
+        "placeable": null
+      },
+      {
+        "acquisitionStatus": "craftable",
+        "category": "料理",
+        "disambiguation": null,
+        "id": "dish_soup",
+        "name": "田园浓汤",
+        "placeable": null
+      },
+      {
+        "acquisitionStatus": "craftable",
+        "category": "料理",
+        "disambiguation": null,
+        "id": "dish_stew",
+        "name": "循味炖菜",
+        "placeable": null
+      },
+      {
+        "acquisitionStatus": "external_or_unmapped",
+        "category": "杂项",
+        "disambiguation": "仅示例",
+        "id": "item_unmapped_relic",
+        "name": "古代陶片",
+        "placeable": null
+      },
+      {
+        "acquisitionStatus": "base_material",
+        "category": "食材",
+        "disambiguation": null,
+        "id": "mat_flour",
+        "name": "面粉",
+        "placeable": null
+      },
+      {
+        "acquisitionStatus": "base_material",
+        "category": "食材",
+        "disambiguation": null,
+        "id": "mat_herb",
+        "name": "香草",
+        "placeable": null
+      },
+      {
+        "acquisitionStatus": "craftable",
+        "category": "材料",
+        "disambiguation": null,
+        "id": "mat_plank",
+        "name": "加工木板",
+        "placeable": null
+      },
+      {
+        "acquisitionStatus": "base_material",
+        "category": "材料",
+        "disambiguation": null,
+        "id": "mat_resin",
+        "name": "打印树脂",
+        "placeable": null
+      },
+      {
+        "acquisitionStatus": "base_material",
+        "category": "材料",
+        "disambiguation": null,
+        "id": "mat_stone",
+        "name": "石材",
+        "placeable": null
+      },
+      {
+        "acquisitionStatus": "base_material",
+        "category": "材料",
+        "disambiguation": null,
+        "id": "mat_wood",
+        "name": "木材",
+        "placeable": null
+      }
+    ],
+    "fileName": "catalog.sample.json",
+    "recipeCount": 13
+  }
+}

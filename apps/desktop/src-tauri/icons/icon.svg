@@ -1,0 +1,7 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512">
+  <!-- 原创图形：图纸底板上的一格方块，左侧实线为已建，右上虚线为计划。 -->
+  <rect x="24" y="24" width="464" height="464" rx="72" fill="#1a2226"/>
+  <path d="M256 104 388 180 256 256 124 180Z" fill="#e6ece9"/>
+  <path d="M124 180 256 256V408L124 332Z" fill="#4fb39a"/>
+  <path d="M388 180V332L256 408V256Z" fill="none" stroke="#e6b450" stroke-width="20" stroke-linejoin="round" stroke-dasharray="44 26"/>
+</svg>

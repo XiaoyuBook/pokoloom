@@ -1,0 +1,142 @@
+{
+  "bounds": {
+    "min": [
+      0,
+      0,
+      0
+    ],
+    "size": [
+      6,
+      1,
+      6
+    ]
+  },
+  "catalogId": "pokopia-original-sample",
+  "catalogVersion": "2.0.0",
+  "check": {
+    "catalogMatches": false,
+    "errorCount": 0,
+    "errors": [],
+    "level": "view_only",
+    "reasons": [
+      "catalog_ref_mismatch"
+    ],
+    "state": "checked"
+  },
+  "entityCount": 4,
+  "fileName": "mismatched.json",
+  "fillCount": 0,
+  "materials": [
+    {
+      "name": null,
+      "placeableId": "furn_bench_2x1x1",
+      "quantity": "4"
+    }
+  ],
+  "parts": [
+    {
+      "kind": "entity",
+      "label": "bench-0",
+      "min": [
+        1,
+        0,
+        1
+      ],
+      "name": null,
+      "placeableId": "furn_bench_2x1x1",
+      "rotationDeg": 0,
+      "size": null
+    },
+    {
+      "kind": "entity",
+      "label": "bench-1",
+      "min": [
+        3,
+        0,
+        1
+      ],
+      "name": null,
+      "placeableId": "furn_bench_2x1x1",
+      "rotationDeg": 90,
+      "size": null
+    },
+    {
+      "kind": "entity",
+      "label": "bench-2",
+      "min": [
+        1,
+        0,
+        3
+      ],
+      "name": null,
+      "placeableId": "furn_bench_2x1x1",
+      "rotationDeg": 180,
+      "size": null
+    },
+    {
+      "kind": "entity",
+      "label": "bench-3",
+      "min": [
+        3,
+        0,
+        3
+      ],
+      "name": null,
+      "placeableId": "furn_bench_2x1x1",
+      "rotationDeg": 270,
+      "size": null
+    },
+    {
+      "kind": "zone_place",
+      "label": "区域 1",
+      "min": [
+        1,
+        0,
+        1
+      ],
+      "name": null,
+      "placeableId": null,
+      "rotationDeg": null,
+      "size": [
+        4,
+        1,
+        4
+      ]
+    },
+    {
+      "kind": "zone_keep",
+      "label": "区域 2",
+      "min": [
+        0,
+        0,
+        0
+      ],
+      "name": null,
+      "placeableId": null,
+      "rotationDeg": null,
+      "size": [
+        1,
+        1,
+        6
+      ]
+    },
+    {
+      "kind": "zone_must_be_empty",
+      "label": "区域 3",
+      "min": [
+        5,
+        0,
+        0
+      ],
+      "name": null,
+      "placeableId": null,
+      "rotationDeg": null,
+      "size": [
+        1,
+        1,
+        6
+      ]
+    }
+  ],
+  "zoneCount": 3
+}

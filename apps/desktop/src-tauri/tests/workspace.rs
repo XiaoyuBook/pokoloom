@@ -1,0 +1,250 @@
+//! 用仓库自带的样本走完整的打开流程，并把结果固定成前端测试使用的样例。
+
+use loom_core::{Blueprint, Catalog};
+use pokoloom_desktop::view::{self, CheckView, MAX_ROWS};
+use pokoloom_desktop::workspace::Workspace;
+use serde_json::{Value, json};
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+fn repo(path: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .join(path)
+}
+const CATALOG: &str = "tools/catalog/samples/catalog.sample.json";
+const GROUND: &str = "examples/blueprint_m1_ground_10x10.json";
+const FURNITURE: &str = "examples/blueprint_rotating_furniture.json";
+
+fn text(path: &str) -> String {
+    fs::read_to_string(repo(path)).unwrap()
+}
+fn sample_catalog() -> Catalog {
+    Catalog::from_json_str(&text(CATALOG)).unwrap()
+}
+fn edited(path: &str, edit: impl FnOnce(&mut Value)) -> Blueprint {
+    let mut raw: Value = serde_json::from_str(&text(path)).unwrap();
+    edit(&mut raw);
+    Blueprint::from_json_str(&raw.to_string()).unwrap()
+}
+fn sample_workspace(blueprint: &str) -> Workspace {
+    let mut workspace = Workspace::default();
+    workspace.open_catalog(&repo(CATALOG)).unwrap();
+    workspace.open_blueprint(&repo(blueprint)).unwrap();
+    workspace
+}
+
+/// 前后端共用的样例。改动接口后用 `UPDATE_FIXTURES=1` 重新生成。
+fn assert_fixture(name: &str, actual: impl serde::Serialize) {
+    let path = repo("apps/desktop/src/api/fixtures").join(name);
+    let actual = serde_json::to_value(actual).unwrap();
+    if std::env::var_os("UPDATE_FIXTURES").is_some() {
+        let text = serde_json::to_string_pretty(&actual).unwrap() + "\n";
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, text).unwrap();
+    }
+    let expected: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    assert_eq!(actual, expected, "{name} 与前端样例不一致");
+}
+
+#[test]
+fn views_match_frontend_fixtures() {
+    assert_fixture("ground.json", sample_workspace(GROUND).view());
+    assert_fixture("furniture.json", sample_workspace(FURNITURE).view());
+
+    let catalog = sample_catalog();
+    let broken = edited(FURNITURE, |raw| {
+        raw["entities"][1]["at"]["depth_z"] = json!(2); // 与 bench-3 重叠
+        raw["entities"][0]["paint"][0]["part"] = json!(2); // 槽位未开放
+        raw["entities"][2]["placeable_id"] = json!("not_in_catalog");
+    });
+    assert_fixture(
+        "broken-blueprint.json",
+        view::blueprint("broken.json", &broken, Some(&catalog)),
+    );
+    let mismatched = edited(FURNITURE, |raw| {
+        raw["catalog_ref"]["catalog_version"] = json!("2.0.0");
+    });
+    assert_fixture(
+        "mismatched-blueprint.json",
+        view::blueprint("mismatched.json", &mismatched, Some(&catalog)),
+    );
+    let mut unchecked = Workspace::default();
+    unchecked.open_blueprint(&repo(GROUND)).unwrap();
+    assert_fixture("unchecked.json", unchecked.view());
+}
+
+#[test]
+fn quantities_equal_core_expansion() {
+    // 穷举小尺寸，并叠加第二个填充和实体，核对同一物件的合计。
+    for (w, h, d) in
+        (1..=4).flat_map(|w| (1..=4).flat_map(move |h| (1..=4).map(move |d| (w, h, d))))
+    {
+        let plan = edited(GROUND, |raw| {
+            raw["fills"][0]["bounds"]["size"] = json!({"width_x": w, "height_y": h, "depth_z": d});
+            let mut second = raw["fills"][0].clone();
+            second["bounds"]["size"] = json!({"width_x": d, "height_y": 1, "depth_z": 2});
+            raw["fills"].as_array_mut().unwrap().push(second);
+            raw["entities"] = json!([{
+                "uid": "one", "placeable_id": "furn_bench_2x1x1", "rotation_deg": 0,
+                "at": {"width_x": 0, "height_y": 0, "depth_z": 0}
+            }]);
+        });
+        let mut expected: BTreeMap<String, usize> = BTreeMap::new();
+        for fill in &plan.fills {
+            *expected.entry(fill.placeable_id.clone()).or_default() +=
+                fill.cells().unwrap().count();
+        }
+        for entity in &plan.entities {
+            *expected.entry(entity.placeable_id.clone()).or_default() += 1;
+        }
+        let actual: BTreeMap<String, usize> = view::blueprint("x.json", &plan, None)
+            .materials
+            .into_iter()
+            .map(|m| (m.placeable_id, m.quantity.parse().unwrap()))
+            .collect();
+        assert_eq!(actual, expected, "{w}×{h}×{d}");
+    }
+}
+
+#[test]
+fn huge_and_invalid_fills_do_not_overflow() {
+    let max = u32::MAX;
+    let resized = |min: u32, size: [u32; 3]| {
+        let plan = edited(GROUND, |raw| {
+            let bounds = &mut raw["fills"][0]["bounds"];
+            bounds["min"]["width_x"] = json!(min);
+            bounds["size"] = json!({"width_x": size[0], "height_y": size[1], "depth_z": size[2]});
+        });
+        view::blueprint("x.json", &plan, None).materials[0]
+            .quantity
+            .clone()
+    };
+    assert_eq!(
+        resized(0, [max; 3]),
+        u128::from(max).pow(3).to_string(),
+        "超过 u64 也须精确"
+    );
+    assert_eq!(resized(1, [max; 3]), "0", "坐标溢出的填充没有可用体积");
+    assert_eq!(resized(0, [0, 1, 1]), "0");
+}
+
+#[test]
+fn failures_keep_opened_content() {
+    let mut workspace = sample_workspace(FURNITURE);
+    let before = serde_json::to_value(workspace.view()).unwrap();
+
+    // 素材目录和蓝图互相选错、文件不存在、选中的是目录。
+    let failure = workspace.open_catalog(&repo(GROUND)).unwrap_err();
+    assert_eq!(failure.code, "schema_key_mismatch");
+    assert_eq!(failure.file_name, "blueprint_m1_ground_10x10.json");
+    let failure = workspace.open_blueprint(&repo(CATALOG)).unwrap_err();
+    assert_eq!(failure.code, "schema_key_mismatch");
+    let failure = workspace
+        .open_blueprint(&repo("examples/missing.json"))
+        .unwrap_err();
+    assert_eq!(failure.code, "file_not_found");
+    assert!(workspace.open_catalog(&repo("examples")).is_err());
+
+    assert_eq!(serde_json::to_value(workspace.view()).unwrap(), before);
+}
+
+#[test]
+fn malformed_bytes_are_reported() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    let mut workspace = Workspace::default();
+    for (name, bytes, code) in [
+        ("empty.json", &b""[..], "invalid_json"),
+        ("binary.json", &[0xff, 0xfe, 0x00][..], "invalid_json"),
+        ("array.json", b"[]", "schema_key_mismatch"),
+        ("twice.json", br#"{"a":1,"a":2}"#, "duplicate_json_key"),
+        ("link.json", br#"{"a":"https://x"}"#, "redline_url_media"),
+    ] {
+        let path = dir.join(name);
+        fs::write(&path, bytes).unwrap();
+        for failure in [
+            workspace.open_blueprint(&path).unwrap_err(),
+            workspace.open_catalog(&path).unwrap_err(),
+        ] {
+            assert_eq!(
+                (failure.code.as_str(), failure.file_name.as_str()),
+                (code, name)
+            );
+            assert!(!failure.detail.contains(&*dir.to_string_lossy()));
+        }
+    }
+}
+
+#[test]
+fn opening_a_catalog_rechecks_the_blueprint() {
+    let mut workspace = Workspace::default();
+    workspace.open_blueprint(&repo(GROUND)).unwrap();
+    let check = |w: &Workspace| w.view().blueprint.unwrap().check;
+    assert!(matches!(check(&workspace), CheckView::NotChecked));
+    workspace.open_catalog(&repo(CATALOG)).unwrap();
+    assert!(matches!(
+        check(&workspace),
+        CheckView::Checked {
+            catalog_matches: true,
+            level: "offline_sample",
+            error_count: 0,
+            ..
+        }
+    ));
+}
+
+#[test]
+fn mismatched_catalog_lends_no_names_or_sizes() {
+    let plan = edited(FURNITURE, |raw| {
+        raw["catalog_ref"]["catalog_id"] = json!("another-catalog");
+    });
+    let shown = view::blueprint("x.json", &plan, Some(&sample_catalog()));
+    assert!(shown.materials.iter().all(|m| m.name.is_none()));
+    assert!(
+        shown
+            .parts
+            .iter()
+            .filter(|p| p.kind == "entity")
+            .all(|p| p.name.is_none() && p.size.is_none())
+    );
+    let CheckView::Checked {
+        catalog_matches,
+        level,
+        reasons,
+        ..
+    } = shown.check
+    else {
+        panic!("应已检查结构");
+    };
+    assert!(!catalog_matches);
+    assert_eq!(level, "view_only");
+    assert_eq!(reasons, ["catalog_ref_mismatch"]);
+}
+
+#[test]
+fn long_lists_are_capped_but_counted() {
+    let plan = edited(GROUND, |raw| {
+        let fill = raw["fills"][0].clone();
+        raw["fills"] = Value::Array(vec![fill; MAX_ROWS + 1]);
+    });
+    let shown = view::blueprint("x.json", &plan, Some(&sample_catalog()));
+    assert_eq!(
+        (shown.fill_count, shown.parts.len()),
+        (MAX_ROWS + 1, MAX_ROWS)
+    );
+    assert_eq!(
+        shown.materials[0].quantity,
+        ((MAX_ROWS + 1) * 100).to_string()
+    );
+    let CheckView::Checked {
+        error_count,
+        errors,
+        ..
+    } = shown.check
+    else {
+        panic!("应已校验");
+    };
+    assert_eq!(error_count, (MAX_ROWS + 1) * MAX_ROWS / 2, "两两重叠");
+    assert_eq!(errors.len(), MAX_ROWS);
+}
