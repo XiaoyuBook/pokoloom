@@ -1,0 +1,386 @@
+//! Find overlapping boxes without comparing every pair or expanding cells.
+//!
+//! Two intervals intersect exactly when one starts inside the other. On each axis,
+//! intervals are assigned to the balanced-tree nodes whose start points they fully
+//! cover, and only those candidates descend to the next axis. The cost is
+//! O(n log³ n) for any layout: unlike a single-axis sweep or spatial buckets, one
+//! plane, long strips or mixed sizes cannot degrade it to all pairs.
+
+use crate::blueprint::{GridBox, checked_end};
+use std::ops::Range;
+
+/// Below this size on either side, compare directly.
+const SMALL: usize = 8;
+
+/// A box on doubled coordinates with inclusive ends, so touching faces stay apart.
+pub(crate) struct Item {
+    /// Unique among all items of a query; also breaks ties between equal starts.
+    id: usize,
+    lo: [i64; 3],
+    hi: [i64; 3],
+    /// Axes with zero size. Two items flat on the same axis never overlap.
+    flat: usize,
+}
+impl Item {
+    pub(crate) fn new(id: usize, b: &GridBox) -> Self {
+        let Ok(end) = checked_end(&b.min, &b.size) else {
+            // An overflowing box counts as overlapping everything.
+            return Self {
+                id,
+                lo: [i64::MIN; 3],
+                hi: [i64::MAX; 3],
+                flat: 0,
+            };
+        };
+        let mut lo = [b.min.width_x, b.min.height_y, b.min.depth_z].map(|v| 2 * i64::from(v));
+        let mut hi = [end.width_x, end.height_y, end.depth_z].map(|v| 2 * i64::from(v));
+        let mut flat = 0;
+        for axis in 0..3 {
+            if lo[axis] == hi[axis] {
+                flat |= 1 << axis;
+            } else {
+                lo[axis] += 1;
+                hi[axis] -= 1;
+            }
+        }
+        Self { id, lo, hi, flat }
+    }
+    fn start(&self, axis: usize) -> (i64, usize) {
+        (self.lo[axis], self.id)
+    }
+    fn holds_start_of(&self, other: &Item, axis: usize) -> bool {
+        self.start(axis) < other.start(axis) && other.lo[axis] <= self.hi[axis]
+    }
+    fn meets(&self, other: &Item, axis: usize) -> bool {
+        self.lo[axis] <= other.hi[axis] && other.lo[axis] <= self.hi[axis]
+    }
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Pairs {
+    /// The first pairs in lexicographic order, up to the requested limit.
+    pub(crate) listed: Vec<(usize, usize)>,
+    /// All pairs, including those not listed.
+    pub(crate) total: usize,
+}
+impl Pairs {
+    /// Listed pairs of one primary id.
+    pub(crate) fn of(&self, id: usize) -> &[(usize, usize)] {
+        let start = self.listed.partition_point(|&(primary, _)| primary < id);
+        let end = self.listed.partition_point(|&(primary, _)| primary <= id);
+        &self.listed[start..end]
+    }
+}
+
+/// Pairs inside one set as `(earlier id, later id)`. `items` must be in id order.
+pub(crate) fn within(items: &[Item], limit: usize) -> Pairs {
+    first(items.len(), limit, |range, found| {
+        let own = by_flat(&items[range.clone()]);
+        // Starts against intervals of the same set already visits each pair once.
+        stab(&sorted(&own[0], 0), &own[0], 0, found);
+        for a in 0..own.len() {
+            for b in a + 1..own.len() {
+                if a & b == 0 {
+                    cross(&own[a], &own[b], 0, found);
+                }
+            }
+        }
+        cross_all(&own, &by_flat(&items[range.end..]), found);
+    })
+}
+
+/// Pairs between two sets as `(primary id, secondary id)`.
+/// Both must be in id order, with every primary id below every secondary id.
+pub(crate) fn between(primary: &[Item], secondary: &[Item], limit: usize) -> Pairs {
+    let secondary = by_flat(secondary);
+    first(primary.len(), limit, |range, found| {
+        cross_all(&by_flat(&primary[range]), &secondary, found);
+    })
+}
+
+/// Pairs between two sets sharing the id space `0..ids`, as `(later id, earlier id)`.
+/// Both must be in id order.
+pub(crate) fn opposing(a: &[Item], b: &[Item], ids: usize, limit: usize) -> Pairs {
+    let upto = |items: &[Item], id| items.partition_point(|item| item.id < id);
+    first(ids, limit, |range, found| {
+        found.later_first = true;
+        let (a_start, a_end) = (upto(a, range.start), upto(a, range.end));
+        let (b_start, b_end) = (upto(b, range.start), upto(b, range.end));
+        cross_all(&by_flat(&a[a_start..a_end]), &by_flat(&b[..b_end]), found);
+        cross_all(&by_flat(&b[b_start..b_end]), &by_flat(&a[..a_start]), found);
+    })
+}
+
+struct Found {
+    pairs: Vec<(usize, usize)>,
+    total: usize,
+    /// Beyond this many, pairs are only counted.
+    limit: usize,
+    later_first: bool,
+}
+impl Found {
+    fn add(&mut self, a: &[&Item], b: &[&Item]) {
+        self.total += a.len() * b.len();
+        // Once over the limit the pairs are searched again in order.
+        if self.total <= self.limit {
+            for a in a {
+                work(b.len());
+                for b in b {
+                    let (early, late) = (a.id.min(b.id), a.id.max(b.id));
+                    self.pairs.push(if self.later_first {
+                        (late, early)
+                    } else {
+                        (early, late)
+                    });
+                }
+            }
+        }
+    }
+}
+
+/// `search` must report exactly the pairs whose primary position is in its range.
+fn first(n: usize, limit: usize, search: impl Fn(Range<usize>, &mut Found)) -> Pairs {
+    let run = |range, limit| {
+        let mut found = Found {
+            pairs: Vec::new(),
+            total: 0,
+            limit,
+            later_first: false,
+        };
+        search(range, &mut found);
+        found.pairs.sort_unstable();
+        found
+    };
+    let all = run(0..n, limit);
+    if all.total <= limit {
+        return Pairs {
+            listed: all.pairs,
+            total: all.total,
+        };
+    }
+    // Too many to keep: bisect for the primaries that fill the list, in order.
+    let mut listed = Vec::new();
+    let mut range = 0..n;
+    while listed.len() < limit {
+        let left = limit - listed.len();
+        if range.len() == 1 {
+            let last = run(range, usize::MAX);
+            listed.extend(last.pairs.into_iter().take(left));
+            break;
+        }
+        let mid = range.start + range.len() / 2;
+        let half = run(range.start..mid, left);
+        if half.total <= left {
+            listed.extend(half.pairs);
+            range.start = mid;
+        } else {
+            range.end = mid;
+        }
+    }
+    Pairs {
+        listed,
+        total: all.total,
+    }
+}
+
+type ByFlat<'a> = [Vec<&'a Item>; 8];
+
+fn by_flat(items: &[Item]) -> ByFlat<'_> {
+    work(items.len());
+    let mut groups = ByFlat::default();
+    for item in items {
+        groups[item.flat].push(item);
+    }
+    groups
+}
+
+fn cross_all(a: &ByFlat, b: &ByFlat, found: &mut Found) {
+    for (i, a) in a.iter().enumerate() {
+        for (j, b) in b.iter().enumerate() {
+            if i & j == 0 {
+                cross(a, b, 0, found);
+            }
+        }
+    }
+}
+
+/// Pairs of `a` × `b` that meet on `axis` and all later axes.
+fn cross(a: &[&Item], b: &[&Item], axis: usize, found: &mut Found) {
+    if a.is_empty() || b.is_empty() {
+        return;
+    }
+    if axis == 3 {
+        return found.add(a, b);
+    }
+    if a.len().min(b.len()) <= SMALL {
+        return compare(a, b, found, |a, b| (axis..3).all(|k| a.meets(b, k)));
+    }
+    stab(&sorted(b, axis), a, axis, found);
+    stab(&sorted(a, axis), b, axis, found);
+}
+
+/// Pairs where the interval holds the point's start on `axis`, and both meet on all
+/// later axes. `points` must be sorted by start.
+fn stab(points: &[&Item], intervals: &[&Item], axis: usize, found: &mut Found) {
+    let (Some(min), Some(max)) = (points.first(), points.last()) else {
+        return;
+    };
+    if intervals.is_empty() {
+        return;
+    }
+    if points.len().min(intervals.len()) <= SMALL {
+        return compare(points, intervals, found, |point, interval| {
+            interval.holds_start_of(point, axis) && (axis + 1..3).all(|k| interval.meets(point, k))
+        });
+    }
+    work(intervals.len());
+    let mut cover = Vec::new();
+    let mut partial = Vec::new();
+    for &interval in intervals {
+        if interval.holds_start_of(min, axis) && interval.holds_start_of(max, axis) {
+            cover.push(interval);
+        } else if interval.start(axis) < max.start(axis) && min.lo[axis] <= interval.hi[axis] {
+            partial.push(interval);
+        }
+    }
+    cross(&cover, points, axis + 1, found);
+    drop(cover);
+    let (left, right) = points.split_at(points.len() / 2);
+    stab(left, &partial, axis, found);
+    stab(right, &partial, axis, found);
+}
+
+fn compare(a: &[&Item], b: &[&Item], found: &mut Found, hit: impl Fn(&Item, &Item) -> bool) {
+    for a in a {
+        work(b.len());
+        for b in b {
+            if hit(a, b) {
+                found.add(&[*a], &[*b]);
+            }
+        }
+    }
+}
+
+fn sorted<'a>(items: &[&'a Item], axis: usize) -> Vec<&'a Item> {
+    work(items.len());
+    let mut items = items.to_vec();
+    items.sort_unstable_by_key(|item| item.start(axis));
+    items
+}
+
+// Items visited and pairs compared, so tests can bound the cost without a clock.
+#[cfg(test)]
+thread_local!(static WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
+#[inline]
+fn work(_n: usize) {
+    #[cfg(test)]
+    WORK.with(|w| w.set(w.get() + _n));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::blueprint::{Dimensions, Fill, Zone, ZoneKind};
+    use crate::{Blueprint, Catalog, Point};
+
+    fn work_of(b: &Blueprint, c: &Catalog) -> usize {
+        WORK.set(0);
+        b.diagnose(c);
+        WORK.get()
+    }
+
+    fn cuboid(min: [u32; 3], size: [u32; 3]) -> GridBox {
+        GridBox {
+            min: Point {
+                width_x: min[0],
+                height_y: min[1],
+                depth_z: min[2],
+            },
+            size: Dimensions {
+                width_x: size[0],
+                height_y: size[1],
+                depth_z: size[2],
+            },
+        }
+    }
+
+    type Layout = fn(u32, u32) -> GridBox;
+    const SIDE: u32 = u32::MAX - 1;
+    /// Every layout yields `n` boxes; the first three have no overlap at all.
+    const LAYOUTS: [(&str, Layout); 7] = [
+        ("one plane", |i, _| cuboid([i % 300, 0, i / 300], [1, 1, 1])),
+        ("long strips in three directions", |i, _| {
+            let at = i / 3 * 6;
+            match i % 3 {
+                0 => cuboid([0, at, at], [SIDE, 1, 1]),
+                1 => cuboid([at, 0, at + 2], [1, SIDE, 1]),
+                _ => cuboid([at + 2, at + 2, 0], [1, 1, SIDE]),
+            }
+        }),
+        // Overlap on two axes everywhere; only the smallest axis tells them apart.
+        ("stacked slabs", |i, n| {
+            cuboid([i * 7919 % n * 9999, i, i], [SIDE / 2, 1, SIDE / 2])
+        }),
+        ("few huge, many tiny", |i, _| match i % 1000 {
+            0 => cuboid([0, i, 0], [SIDE, 1, SIDE]),
+            _ => cuboid([i * 7919 % 100_000, i + 1, i], [1, 1, 1]),
+        }),
+        ("all identical", |_, _| {
+            cuboid([5, 5, 5], [SIDE / 2, SIDE / 2, 9])
+        }),
+        ("nested, largest last", |i, n| {
+            cuboid([n - i, n - i, n - i], [2 * i + 1, 2 * i + 1, 2 * i + 1])
+        }),
+        ("zero size and overflowing", |i, _| match i % 2 {
+            0 => cuboid([7, 7, 7], [0, 5, 5]),
+            _ => cuboid([u32::MAX, i, 0], [1, 1, 1]),
+        }),
+    ];
+
+    /// Issue #38: all three pairwise checks took n²/2 comparisons.
+    #[test]
+    fn work_grows_almost_linearly_for_every_layout() {
+        let c = Catalog::from_json_str(include_str!(
+            "../../../tools/catalog/samples/catalog.sample.json"
+        ))
+        .unwrap();
+        let sample = Blueprint::from_json_str(include_str!(
+            "../../../examples/blueprint_m1_ground_10x10.json"
+        ))
+        .unwrap();
+        let unit = sample.fills[0].clone();
+        for (name, layout) in LAYOUTS {
+            for (use_name, zones) in [("occupied", 0), ("zones", 1), ("both", 2)] {
+                let build = |n: u32| {
+                    let mut b = sample.clone();
+                    b.bounds = cuboid([0; 3], [u32::MAX; 3]);
+                    b.fills.clear();
+                    for i in 0..n {
+                        let bounds = layout(i, n);
+                        if zones == 0 || (zones == 2 && i % 2 == 0) {
+                            b.fills.push(Fill {
+                                bounds,
+                                ..unit.clone()
+                            });
+                        } else {
+                            let kind = if i < n / 2 {
+                                ZoneKind::Keep
+                            } else {
+                                ZoneKind::MustBeEmpty
+                            };
+                            b.zones.push(Zone { kind, bounds });
+                        }
+                    }
+                    work_of(&b, &c)
+                };
+                let (small, large) = (build(2_000), build(16_000));
+                println!("{name} / {use_name}: {small} {large}");
+                assert!(large < 16_000 * 500, "{name} / {use_name}: {large}");
+                assert!(
+                    large < small * 8 * 3,
+                    "{name} / {use_name}: {small} -> {large}"
+                );
+            }
+        }
+    }
+}

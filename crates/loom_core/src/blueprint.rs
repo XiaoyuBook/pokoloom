@@ -1,7 +1,8 @@
 use crate::catalog::{Catalog, Placeable};
 use crate::json;
+use crate::overlap::{self, Item};
 use serde::{Deserialize, Serialize};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -217,7 +218,44 @@ pub struct Diagnostics {
     /// Fills in input order followed by entities in input order.
     pub entries: Vec<EntryCapability>,
     pub capability: BlueprintCapability,
+    /// At most `MAX_ERRORS_PER_CODE` errors of each code, the earliest ones first.
     pub errors: Vec<BlueprintError>,
+    /// Number of errors found. More than `errors.len()` means some are not listed.
+    pub error_total: usize,
+}
+impl Diagnostics {
+    fn into_errors(self) -> Vec<BlueprintError> {
+        let mut errors = self.errors;
+        let omitted = self.error_total - errors.len();
+        if omitted > 0 {
+            errors.push(BlueprintError::new(
+                "errors_truncated",
+                "$",
+                format!("{omitted} more errors are not listed"),
+            ));
+        }
+        errors
+    }
+}
+
+/// The limit is per code, so a flood of one problem never hides another kind.
+pub const MAX_ERRORS_PER_CODE: usize = 1000;
+
+#[derive(Default)]
+struct Errors {
+    listed: Vec<BlueprintError>,
+    per_code: BTreeMap<&'static str, usize>,
+    total: usize,
+}
+impl Errors {
+    fn push(&mut self, error: BlueprintError) {
+        self.total += 1;
+        let count = self.per_code.entry(error.code).or_default();
+        if *count < MAX_ERRORS_PER_CODE {
+            *count += 1;
+            self.listed.push(error);
+        }
+    }
 }
 
 impl Blueprint {
@@ -236,14 +274,16 @@ impl Blueprint {
         out.push('\n');
         Ok(out)
     }
+    /// If some errors are not listed, the last one has the code `errors_truncated`.
     pub fn validate(&self, catalog: &Catalog) -> Result<Vec<EntryCapability>, Vec<BlueprintError>> {
         let report = self.diagnose(catalog);
         if report.errors.is_empty() {
             Ok(report.entries)
         } else {
-            Err(report.errors)
+            Err(report.into_errors())
         }
     }
+    /// Reports errors in the same way as `validate`.
     pub fn capability(
         &self,
         catalog: &Catalog,
@@ -252,12 +292,12 @@ impl Blueprint {
         if report.errors.is_empty() {
             Ok(report.capability)
         } else {
-            Err(report.errors)
+            Err(report.into_errors())
         }
     }
-    /// Preserve all reasons even for documents that cannot be used for construction.
+    /// Preserve every kind of reason even for documents that cannot be used for construction.
     pub fn diagnose(&self, catalog: &Catalog) -> Diagnostics {
-        let mut errors = Vec::new();
+        let mut errors = Errors::default();
         if self.schema_version != "1.0.0"
             || !crate::catalog::valid_id(&self.catalog_ref.catalog_id)
             || self.catalog_ref.catalog_version.is_empty()
@@ -392,16 +432,40 @@ impl Blueprint {
                 ));
             }
         }
-        for (i, (name, a)) in occupied.iter().enumerate() {
-            for (other, b) in occupied.iter().skip(i + 1) {
-                if boxes_overlap(a, b) {
-                    errors.push(BlueprintError::new(
-                        "geometry_conflict",
-                        name,
-                        format!("{a:?} overlaps {other} {b:?}"),
-                    ));
-                }
-            }
+        // Zones come first in the shared id space, followed by the occupied boxes.
+        let zone_count = self.zones.len();
+        let occupied_items: Vec<_> = occupied
+            .iter()
+            .enumerate()
+            .map(|(i, (_, b))| Item::new(zone_count + i, b))
+            .collect();
+        let conflicts = overlap::within(&occupied_items, MAX_ERRORS_PER_CODE);
+        errors.total += conflicts.total - conflicts.listed.len();
+        for (i, j) in conflicts.listed {
+            let (name, a) = &occupied[i - zone_count];
+            let (other, b) = &occupied[j - zone_count];
+            errors.push(BlueprintError::new(
+                "geometry_conflict",
+                name,
+                format!("{a:?} overlaps {other} {b:?}"),
+            ));
+        }
+        let zone_items = |kind: ZoneKind| -> Vec<_> {
+            let zones = self.zones.iter().enumerate();
+            zones
+                .filter(|(_, z)| z.kind == kind)
+                .map(|(i, z)| Item::new(i, &z.bounds))
+                .collect()
+        };
+        let (keep, empty) = (
+            zone_items(ZoneKind::Keep),
+            zone_items(ZoneKind::MustBeEmpty),
+        );
+        let opposing = overlap::opposing(&keep, &empty, zone_count, MAX_ERRORS_PER_CODE);
+        let keep = overlap::between(&keep, &occupied_items, MAX_ERRORS_PER_CODE);
+        let empty = overlap::between(&empty, &occupied_items, MAX_ERRORS_PER_CODE);
+        for pairs in [&opposing, &keep, &empty] {
+            errors.total += pairs.total - pairs.listed.len();
         }
         for (idx, z) in self.zones.iter().enumerate() {
             let path = format!("zones[{idx}]");
@@ -411,37 +475,26 @@ impl Blueprint {
             if let Err(e) = check_inside(&self.bounds, &z.bounds, &path) {
                 errors.push(e)
             };
-            for prior in self.zones.iter().take(idx) {
-                if matches!(
-                    (&prior.kind, &z.kind),
-                    (ZoneKind::Keep, ZoneKind::MustBeEmpty)
-                        | (ZoneKind::MustBeEmpty, ZoneKind::Keep)
-                ) && boxes_overlap(&prior.bounds, &z.bounds)
-                {
+            for _ in opposing.of(idx) {
+                errors.push(BlueprintError::new(
+                    "zone_conflict",
+                    &path,
+                    "keep and must_be_empty zones intersect",
+                ));
+            }
+            for (code, pairs) in [("keep_overlap", &keep), ("must_be_empty_overlap", &empty)] {
+                for &(_, id) in pairs.of(idx) {
+                    let (name, occupied_box) = &occupied[id - zone_count];
                     errors.push(BlueprintError::new(
-                        "zone_conflict",
+                        code,
                         &path,
-                        "keep and must_be_empty zones intersect",
+                        format!("zone overlaps planned occupancy at {name} {occupied_box:?}"),
                     ));
                 }
             }
-            if matches!(z.kind, ZoneKind::Keep | ZoneKind::MustBeEmpty) {
-                for (name, occupied_box) in &occupied {
-                    if boxes_overlap(&z.bounds, occupied_box) {
-                        let code = if matches!(z.kind, ZoneKind::Keep) {
-                            "keep_overlap"
-                        } else {
-                            "must_be_empty_overlap"
-                        };
-                        errors.push(BlueprintError::new(
-                            code,
-                            &path,
-                            format!("zone overlaps planned occupancy at {name} {occupied_box:?}"),
-                        ));
-                    }
-                }
-            }
         }
+        let error_total = errors.total;
+        let errors = errors.listed;
         let mut reasons = Vec::new();
         if entries.is_empty() {
             reasons.push("empty_blueprint".into());
@@ -476,6 +529,7 @@ impl Blueprint {
         Diagnostics {
             entries,
             errors,
+            error_total,
             capability: BlueprintCapability { level, reasons },
         }
     }
@@ -504,7 +558,7 @@ fn lookup<'a>(
     catalog: Option<&'a Catalog>,
     id: &str,
     path: &str,
-    errors: &mut Vec<BlueprintError>,
+    errors: &mut Errors,
 ) -> Option<&'a Placeable> {
     let p = catalog.and_then(|c| c.placeable(id));
     if id.is_empty() || (catalog.is_some() && p.is_none()) {
@@ -522,7 +576,7 @@ fn entry_capability(
     extended: bool,
     rotation: RotationDeg,
     path: &str,
-    errors: &mut Vec<BlueprintError>,
+    errors: &mut Errors,
 ) -> EntryCapability {
     let mut reasons = Vec::new();
     if extended {
@@ -584,12 +638,7 @@ fn entry_capability(
         reasons,
     }
 }
-fn validate_paint(
-    paint: &[Paint],
-    p: Option<&Placeable>,
-    path: &str,
-    errors: &mut Vec<BlueprintError>,
-) {
+fn validate_paint(paint: &[Paint], p: Option<&Placeable>, path: &str, errors: &mut Errors) {
     let mut seen = BTreeSet::new();
     for (i, x) in paint.iter().enumerate() {
         let reason = if x.part == 0 || !seen.insert(x.part) {
@@ -636,7 +685,7 @@ fn validate_box(b: &GridBox, path: &str) -> Result<(), BlueprintError> {
         .map_err(|_| BlueprintError::new("bounds_overflow", path, "coordinate overflow"))?;
     Ok(())
 }
-fn checked_end(p: &Point, s: &Dimensions) -> Result<Point, ()> {
+pub(crate) fn checked_end(p: &Point, s: &Dimensions) -> Result<Point, ()> {
     Ok(Point {
         width_x: p.width_x.checked_add(s.width_x).ok_or(())?,
         height_y: p.height_y.checked_add(s.height_y).ok_or(())?,
@@ -673,18 +722,4 @@ fn check_inside(outer: &GridBox, inner: &GridBox, path: &str) -> Result<(), Blue
     } else {
         Ok(())
     }
-}
-fn boxes_overlap(a: &GridBox, b: &GridBox) -> bool {
-    let Ok(ae) = checked_end(&a.min, &a.size) else {
-        return true;
-    };
-    let Ok(be) = checked_end(&b.min, &b.size) else {
-        return true;
-    };
-    a.min.width_x < be.width_x
-        && b.min.width_x < ae.width_x
-        && a.min.height_y < be.height_y
-        && b.min.height_y < ae.height_y
-        && a.min.depth_z < be.depth_z
-        && b.min.depth_z < ae.depth_z
 }
