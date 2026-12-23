@@ -97,12 +97,6 @@ struct Flight {
     step: Step,
     deadline: Duration,
 }
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Recovery {
-    None,
-    ShortWrite,
-    WriteTimeout { deadline: Duration },
-}
 #[derive(Default)]
 struct Seen {
     sides: [bool; 2],
@@ -130,7 +124,6 @@ pub(crate) struct ManualSession {
     owed_motion: u32,
     /// Replies can no longer be matched, so nothing may be called confirmed.
     ambiguous: bool,
-    recovery: Recovery,
     invalidating: Option<Fault>,
     operation: Option<Operation>,
     refused: Option<Refusal>,
@@ -161,7 +154,6 @@ impl ManualSession {
             seen: Seen::default(),
             owed_motion: 0,
             ambiguous: false,
-            recovery: Recovery::None,
             invalidating: None,
             operation: None,
             refused: None,
@@ -214,19 +206,6 @@ impl ManualSession {
     /// The state most recently written to the device.
     pub fn written(&self) -> PadState {
         self.written
-    }
-    pub(crate) fn is_stop_write(&self, id: u64) -> bool {
-        self.state == State::Stopping
-            && self.flight.is_some_and(|flight| {
-                flight.id == id && matches!(flight.step, Step::Sync | Step::Zero | Step::Center)
-            })
-    }
-    pub(crate) fn cancel_unsubmitted_write(&mut self, id: u64) -> bool {
-        if self.state != State::Stopping && self.flight.is_some_and(|flight| flight.id == id) {
-            self.flight = None;
-            return true;
-        }
-        false
     }
     pub fn pointer_may_be_asleep(&self) -> bool {
         self.travelled < POINTER_WAKE_UNITS
@@ -312,23 +291,13 @@ impl ManualSession {
         }
     }
     fn stopped(&mut self, result: StopResult) {
-        if self.state == State::Off {
-            return;
-        }
         self.state = State::Off;
-        self.recovery = Recovery::None;
         self.script.clear();
         self.flight = None;
         self.waiting = None;
-        if let Some(operation) = self.operation.take() {
-            // The stop releases just as well as a release would have. If it is
-            // not confirmed, the side taking over confirms it, or nobody does.
-            let done = match (operation, result) {
-                (Operation::Neutralize, StopResult::FirmwareProcessed) => Some(Ok(())),
-                (Operation::Neutralize, _) => None,
-                _ => Some(Err(ActionError::Closed)),
-            };
-            self.events.extend(done.map(Event::OperationDone))
+        if self.operation.take().is_some() {
+            let closed = Event::OperationDone(Err(ActionError::Closed));
+            self.events.push_back(closed)
         }
         if let Some(fault) = self.invalidating.take() {
             self.events.push_back(Event::Invalid(fault))
@@ -351,46 +320,17 @@ impl ManualSession {
         match self.state {
             State::Off => {}
             State::Stopping => {
-                if matches!(self.recovery, Recovery::WriteTimeout { .. }) {
-                    // Noise during bounded recovery cannot cancel the
-                    // Sync/Zero/Center release attempt.
-                } else if matches!(self.waiting, Some((Step::Center, _))) {
+                if matches!(self.waiting, Some((Step::Center, _))) {
                     self.stopped(StopResult::HostWritten)
                 }
             }
             _ => self.begin_stop(Some(fault)),
         }
     }
-    fn begin_timeout_recovery(&mut self) {
-        if matches!(self.recovery, Recovery::WriteTimeout { .. }) {
-            self.stopped(StopResult::Unconfirmed);
-            return;
-        }
-        self.ambiguous = true;
-        if self.state != State::Stopping {
-            self.begin_stop(Some(Fault::Timeout));
-        }
-        self.recovery = Recovery::WriteTimeout {
-            deadline: self.now.saturating_add(IO_BUDGET),
-        };
-        self.flight = None;
-        self.waiting = None;
-        self.script = [Step::Sync, Step::Zero, Step::Center].into();
-    }
     pub fn tick(&mut self, now: Duration) {
         self.now = self.now.max(now);
-        if self.state == State::Stopping
-            && let Recovery::WriteTimeout { deadline } = self.recovery
-            && self.now >= deadline
-        {
-            return self.stopped(StopResult::Unconfirmed);
-        }
         if self.flight.is_some_and(|w| self.now >= w.deadline) {
-            // A write timeout is recoverable only through the bounded
-            // Sync -> Zero -> Center release path. It is never evidence that
-            // firmware processed the release.
-            self.begin_timeout_recovery();
-            return;
+            return self.abort(Fault::Timeout);
         }
         if self.waiting.is_some_and(|(_, at)| self.now >= at) {
             return self.fail(Fault::Timeout);
@@ -403,8 +343,7 @@ impl ManualSession {
         let ready = self.state == State::Ready && self.operation.is_none();
         if ready {
             // Before the reply check: input must stay fresh during a listing.
-            let (output, pointer) = self.desk.output(self.written, self.now);
-            let output = twinjoy::for_sides(output, self.periods.map(|p| p.is_some()));
+            let (output, pointer) = self.desk.output(self.now);
             let refresh = !output.is_neutral() && self.now >= self.refresh_at;
             if output != self.written || refresh {
                 return Some(Step::Pad(output));
@@ -450,10 +389,7 @@ impl ManualSession {
             self.poll_at = self.now.saturating_add(POLL)
         }
         self.write_seq += 1;
-        let deadline = match self.recovery {
-            Recovery::WriteTimeout { deadline } => deadline.min(self.now.saturating_add(IO_BUDGET)),
-            _ => self.now.saturating_add(IO_BUDGET),
-        };
+        let deadline = self.now.saturating_add(IO_BUDGET);
         self.flight = Some(Flight {
             id: self.write_seq,
             step,
@@ -468,50 +404,23 @@ impl ManualSession {
         })
     }
     pub fn on_write_result(&mut self, id: u64, result: WriteResult, now: Duration) {
-        let Some(
-            flight @ Flight {
-                id: flight_id,
-                step,
-                ..
-            },
-        ) = self.flight.take()
-        else {
+        if self.flight.is_none_or(|w| w.id != id) {
+            return;
+        }
+        self.tick(now);
+        let Some(Flight { step, .. }) = self.flight.take() else {
             return;
         };
-        if flight_id != id {
-            self.flight = Some(flight);
-            return;
-        };
-        let late = now >= flight.deadline;
-        self.now = self.now.max(now);
-        // The flight is removed before ticking so a late result cannot be
-        // mistaken for the still-active write and then silently resurrected.
         let releasing = self.state == State::Stopping;
         match result {
-            WriteResult::Disconnected => return self.abort(Fault::Disconnected),
-            WriteResult::TimedOut => {
-                if matches!(self.recovery, Recovery::WriteTimeout { .. }) {
-                    return self.stopped(StopResult::Unconfirmed);
-                }
-                self.begin_timeout_recovery();
-                self.tick(now);
-                return;
-            }
-            WriteResult::Written if late => {
-                if matches!(self.recovery, Recovery::WriteTimeout { .. }) {
-                    return self.stopped(StopResult::Unconfirmed);
-                }
-                self.begin_timeout_recovery();
-                self.tick(now);
-                return;
-            }
             WriteResult::Written => {}
+            WriteResult::TimedOut => return self.abort(Fault::Timeout),
+            WriteResult::Disconnected => return self.abort(Fault::Disconnected),
             WriteResult::Failed if releasing => return self.abort(Fault::Write),
             WriteResult::Failed => {
                 // Half a line may be left in the device; end it before releasing.
-                self.recovery = Recovery::ShortWrite;
                 self.fail(Fault::Write);
-                self.script = [Step::Sync, Step::Zero, Step::Center].into();
+                self.script.push_front(Step::Sync);
                 return;
             }
         }
@@ -519,6 +428,7 @@ impl ManualSession {
             Step::Pad(state) => {
                 self.written = state;
                 self.refresh_at = self.now.saturating_add(REFRESH);
+                self.desk.note_written(state, self.now);
             }
             Step::Zero => self.written = PadState::default(),
             Step::Center => self.travelled = 0,
@@ -526,11 +436,7 @@ impl ManualSession {
             _ => {}
         }
         if releasing && step == Step::Center && self.ambiguous {
-            return self.stopped(if matches!(self.recovery, Recovery::WriteTimeout { .. }) {
-                StopResult::Unconfirmed
-            } else {
-                StopResult::HostWritten
-            });
+            return self.stopped(StopResult::HostWritten);
         }
         // Regroup answers nothing if a sequence is already running.
         let silent =
@@ -540,7 +446,6 @@ impl ManualSession {
             self.waiting = Some((step, self.now.saturating_add(REPLY_BUDGET)));
         }
         self.advance();
-        self.tick(now);
     }
     pub fn on_line(&mut self, line: ReceivedLine, now: Duration) {
         self.tick(now);
@@ -582,8 +487,8 @@ impl ManualSession {
                 self.seen.motion = true;
             }
             BoardReply::Side(index, period) => {
-                // Nothing from before may be pressed on a side that returns.
-                if self.periods[index].is_some() != period.is_some() {
+                // What was held must not reappear when that side returns.
+                if self.periods[index].is_some() && period.is_none() {
                     self.desk.clear()
                 }
                 self.periods[index] = period;

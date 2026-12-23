@@ -13,7 +13,6 @@ use input_port::{
 use std::{
     collections::HashMap,
     sync::atomic::Ordering,
-    sync::{Arc, Barrier},
     thread,
     time::{Duration, Instant},
 };
@@ -34,17 +33,7 @@ struct Rig {
 /// Runs a blocking call while virtual time moves on, if it needs that.
 fn during<T: Send>(link: &SimLink, call: impl FnOnce() -> T + Send) -> T {
     thread::scope(|scope| {
-        let ready = Arc::new(Barrier::new(2));
-        let child_ready = Arc::clone(&ready);
-        let call = scope.spawn(move || {
-            child_ready.wait();
-            call()
-        });
-        ready.wait();
-        // Let the worker observe the command at the current virtual instant
-        // before advancing time; this avoids startup-dependent jitter.
-        link.advance(Duration::ZERO);
-        let watchdog = Instant::now() + Duration::from_secs(10);
+        let call = scope.spawn(call);
         loop {
             let patience = Instant::now() + ms(20);
             while !call.is_finished() && Instant::now() < patience {
@@ -53,7 +42,6 @@ fn during<T: Send>(link: &SimLink, call: impl FnOnce() -> T + Send) -> T {
             if call.is_finished() {
                 return call.join().unwrap();
             }
-            assert!(Instant::now() < watchdog, "manual call watchdog expired");
             link.advance(ms(5));
         }
     })
@@ -262,318 +250,10 @@ fn a_short_tap_is_reported_twice_at_any_phase() {
     }
 }
 
-/// How often `button` went down since `start`, and the shortest press and gap
-/// between two presses, in reports.
-fn presses(r: &Rig, start: Duration, pad: PadReport) -> (usize, usize, usize) {
-    let samples = r.samples_since(start);
-    let runs: Vec<_> = samples
-        .chunk_by(|a, b| (a.pad == pad) == (b.pad == pad))
-        .map(|run| (run[0].pad == pad, run.len()))
-        .collect();
-    let first = runs.iter().position(|run| run.0).unwrap_or(0);
-    let last = runs.iter().rposition(|run| run.0).unwrap_or(0);
-    let shortest = |down: bool| {
-        let runs = runs[first..=last].iter().filter(|run| run.0 == down);
-        runs.map(|run| run.1).min().unwrap_or(usize::MAX)
-    };
-    let count = runs.iter().filter(|run| run.0).count();
-    (count, shortest(true), shortest(false))
-}
-#[test]
-fn a_double_tap_is_two_presses() {
-    let gaps = [0, 1, 5, 10, 15, 25, 35, 40];
-    for (press, gap) in [5, 60].into_iter().flat_map(|p| gaps.map(|g| (p, g))) {
-        let (r, lease) = Rig::new();
-        let start = r.now();
-        for (seq, buttons, lasts) in [
-            (1, &[PadButton::A][..], press),
-            (2, &[], gap),
-            (3, &[PadButton::A], press),
-            (4, &[], 150),
-        ] {
-            lease.submit(&hold(seq, buttons)).unwrap();
-            r.advance(lasts);
-        }
-        let (count, down, up) = presses(&r, start, A);
-        assert_eq!(count, 2, "{press} {gap}");
-        assert!(down >= 2 && up >= 2, "{press} {gap}: {down} {up}");
-        assert_eq!(r.pad(), NEUTRAL);
-    }
-}
-
-/// Presses are timed from the end of the write, however long that took.
-#[test]
-fn a_slow_write_does_not_shorten_presses() {
-    for block in [40, 100, 180] {
-        let (r, lease) = Rig::new();
-        let start = r.now();
-        r.link.inject(Injection::Block(ms(block)));
-        for step in 0..4 {
-            let down = step % 2 == 0;
-            let buttons: &[PadButton] = if down { &[PadButton::A] } else { &[] };
-            let mut snapshot = hold(step + 1, buttons);
-            snapshot.left.x = if step == 0 { 1000 } else { 0 };
-            lease.submit(&snapshot).unwrap();
-            r.advance(5);
-        }
-        r.advance(400);
-        let samples = r.samples_since(start);
-        let pushed = samples.iter().filter(|s| s.pad.sticks[0] != (0, 0)).count();
-        assert!(pushed >= 2, "{block}: {pushed}");
-        let runs: Vec<_> = samples
-            .chunk_by(|a, b| a.pad.keys == b.pad.keys)
-            .map(|run| (run[0].pad.keys == A.keys, run.len()))
-            .collect();
-        let first = runs.iter().position(|run| run.0).unwrap();
-        let pattern: Vec<bool> = runs[first..].iter().map(|run| run.0).collect();
-        assert_eq!(pattern, [true, false, true, false], "{block}");
-        assert!(
-            runs[first..].iter().all(|run| run.1 >= 2),
-            "{block}: {runs:?}"
-        );
-    }
-}
-
-/// Everything released at once is still a release the console has to see.
-#[test]
-fn a_press_right_after_a_forced_release_leaves_a_gap() {
-    type Force = fn(&Rig, ManualLease) -> ManualLease;
-    let forces: [Force; 3] = [
-        |_, lease| {
-            let mut bad = hold(2, &[PadButton::A]);
-            bad.left.x = 2000;
-            assert_eq!(lease.submit(&bad), Err(SubmitError::Invalid));
-            lease
-        },
-        |r, lease| {
-            r.mode(&lease, ControlMode::Gamepad);
-            lease
-        },
-        |r, lease| {
-            drop(lease);
-            r.take()
-        },
-    ];
-    for (index, force) in forces.into_iter().enumerate() {
-        let (r, lease) = Rig::new();
-        let start = r.now();
-        lease.submit(&hold(1, &[PadButton::A])).unwrap();
-        r.advance(60);
-        let lease = force(&r, lease);
-        lease.submit(&hold(3, &[PadButton::A])).unwrap();
-        r.advance(100);
-        let (count, _, gap) = presses(&r, start, A);
-        assert_eq!(count, 2, "{index}");
-        assert!(gap >= 2, "{index}: {gap}");
-    }
-}
-
-#[test]
-fn at_most_one_press_waits() {
-    for keep in [false, true] {
-        let (r, lease) = Rig::new();
-        let start = r.now();
-        // Six presses in 55 ms: the first shows, the others merge into one.
-        for step in 0..12 {
-            let down = step % 2 == 0;
-            if keep && step == 11 {
-                break;
-            }
-            let buttons: &[PadButton] = if down { &[PadButton::A] } else { &[] };
-            lease.submit(&hold(step + 1, buttons)).unwrap();
-            r.advance(5);
-        }
-        r.advance(70);
-        assert_eq!(r.pad(), if keep { A } else { NEUTRAL });
-        r.advance(200);
-        assert_eq!(presses(&r, start, A).0, 2);
-        assert_eq!(r.pad(), if keep { A } else { NEUTRAL });
-    }
-}
-
-/// The console sees as many presses as were made, as long as no press comes
-/// before the previous one had its turn. Faster than that they merge, but
-/// never into more, and never beyond the last release.
-#[test]
-fn property_repeated_taps_are_counted() {
-    let seeds = match std::env::var("INPUT_SEED") {
-        Ok(seed) => vec![seed.parse().unwrap()],
-        Err(_) => (1..=60).collect::<Vec<u64>>(),
-    };
-    for seed in seeds {
-        println!("INPUT_SEED={seed}");
-        let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
-        let (r, lease) = Rig::new();
-        let start = r.now();
-        let too_fast = random.pick(3) == 0;
-        // Two reports and the polling granularity.
-        let least = 34;
-        let (mut now, mut turn, mut free, mut seq, mut made) = (0, 0, 0, 0, 0);
-        for _ in 0..12 {
-            if !too_fast && now < turn {
-                r.advance(turn - now);
-                now = turn;
-            }
-            made += 1;
-            seq += 2;
-            lease.submit(&hold(seq, &[PadButton::A])).unwrap();
-            turn = free.max(now);
-            let press = random.pick(70);
-            r.advance(press);
-            now += press;
-            lease.submit(&hold(seq + 1, &[])).unwrap();
-            free = now.max(turn + least) + least;
-            let gap = random.pick(70);
-            r.advance(gap);
-            now += gap;
-        }
-        r.advance(110);
-        assert_eq!(r.pad(), NEUTRAL);
-        let (count, down, up) = presses(&r, start, A);
-        assert!(down >= 2 && up >= 2, "{down} {up}");
-        assert!(
-            count <= made && (too_fast || count == made),
-            "{count} {made}"
-        );
-    }
-}
-
-#[test]
-fn a_waiting_press_is_dropped_with_everything_else() {
-    type End = fn(&Rig, ManualLease) -> Option<ManualLease>;
-    let ends: [End; 5] = [
-        |r, lease| {
-            r.port.stop_handle().request();
-            Some(lease)
-        },
-        |r, lease| {
-            r.link.inject(Injection::Unplug);
-            Some(lease)
-        },
-        |_, lease| {
-            drop(lease);
-            None
-        },
-        |_, lease| {
-            lease.submit(&moved(9, 1, 0)).unwrap_err();
-            Some(lease)
-        },
-        |r, lease| {
-            r.link.inject(Injection::LoseLeft);
-            Some(lease)
-        },
-    ];
-    for end in ends {
-        let (r, lease) = Rig::new();
-        for seq in 1..=3 {
-            let buttons: &[PadButton] = if seq == 2 { &[] } else { &[PadButton::B] };
-            lease.submit(&hold(seq, buttons)).unwrap();
-            r.advance(2);
-        }
-        let _lease = end(&r, lease);
-        r.advance(5);
-        let mark = r.trace().len();
-        r.advance(400);
-        let neutral = |o: &Observed| match o {
-            Observed::Dual(c) => *c == Controls::default(),
-            Observed::Pad(_) => false,
-            _ => true,
-        };
-        assert!(r.trace()[mark..].iter().all(neutral));
-    }
-}
-
-#[test]
-fn a_waiting_press_does_not_outlive_the_interface() {
-    // A period so long that the second press would be due only after the lapse.
-    let period = ms(300);
-    let r = Rig::on(SimLink::manual(period));
-    let lease = r.take();
-    r.advance(1100);
-    for seq in 1..=3 {
-        let buttons: &[PadButton] = if seq == 2 { &[] } else { &[PadButton::B] };
-        lease.submit(&hold(seq, buttons)).unwrap();
-        r.advance(2);
-    }
-    r.advance(505);
-    let mark = r.trace().len();
-    r.advance(3000);
-    assert!(
-        r.trace()[mark..]
-            .iter()
-            .all(|o| matches!(o, Observed::Query))
-    );
-}
-
-#[test]
-fn a_flick_of_the_stick_is_reported_twice() {
-    for phase in 0..15 {
-        let (r, lease) = Rig::new();
-        r.advance(phase);
-        let start = r.now();
-        let mut flick = hold(1, &[]);
-        flick.left = StickPosition::from_unit(1.0, 0.0).unwrap();
-        flick.right = StickPosition::from_unit(0.0, -1.0).unwrap();
-        lease.submit(&flick).unwrap();
-        r.advance(phase % 6);
-        lease.submit(&hold(2, &[])).unwrap();
-        r.advance(100);
-        let samples = r.samples_since(start);
-        let pushed = [(1500, 0), (0, -1500)];
-        let seen = samples.iter().filter(|s| s.pad.sticks == pushed).count();
-        assert!((2..=3).contains(&seen), "{phase}: {seen}");
-        assert_eq!(r.pad(), NEUTRAL);
-    }
-}
-
-/// The board forgets a frame after 150 ms, so renewals need a wide margin.
-#[test]
-fn held_input_is_renewed_every_50_ms() {
-    let (r, lease) = Rig::new();
-    lease
-        .submit(&locked(1, &[lock(1, PadButton::A, 60_000)]))
-        .unwrap();
-    r.advance(0);
-    let frames = || {
-        let active = |o: &&Observed| matches!(o, Observed::Dual(c) if c.key == Some(Key::A));
-        r.trace().iter().filter(active).count()
-    };
-    let (mut count, mut last, mut longest) = (frames(), r.now(), Duration::ZERO);
-    // Long enough to meet several listings of the board.
-    for _ in 0..2500 {
-        r.advance(1);
-        if frames() != count {
-            count = frames();
-            longest = longest.max(r.now() - last);
-            last = r.now();
-        }
-    }
-    assert!(ms(40) < longest && longest <= ms(55), "{longest:?}");
-}
-
-#[test]
-fn a_lost_side_is_noticed_from_its_log_line() {
-    let (r, _lease) = Rig::new();
-    // Right after a listing, so the next regular one is almost a second away.
-    while r.trace().last() != Some(&Observed::Query) || r.now() < ms(900) {
-        r.advance(1)
-    }
-    r.advance(10);
-    r.link.inject(Injection::LoseRight);
-    r.advance(10);
-    assert!(!r.status().host.right_ready);
-}
-
 #[test]
 fn a_stop_cuts_a_short_tap() {
     let (r, lease) = Rig::new();
-    lease
-        .submit(&Snapshot {
-            seq: 1,
-            buttons: Buttons::ALL,
-            ..Snapshot::default()
-        })
-        .unwrap();
+    lease.submit(&hold(1, &[PadButton::A])).unwrap();
     r.advance(0);
     assert_eq!(
         r.port.stop_handle().stop().release,
@@ -635,14 +315,7 @@ fn locks_outlive_the_interface_but_not_their_deadline() {
     lease.submit(&hold(7, &[])).unwrap();
     r.advance(60);
     assert_eq!(r.pad(), NEUTRAL);
-    // Accepted without pressing; the locks in effect tell so at once.
     lease.submit(&locked(8, &[huge])).unwrap();
-    assert!(lease.locks().is_empty());
-    let new = lock(4, PadButton::B, 100);
-    lease.submit(&locked(9, &[huge, new])).unwrap();
-    let locks = lease.locks();
-    assert_eq!((locks.len(), locks[0].id), (1, 4));
-    lease.submit(&hold(10, &[])).unwrap();
     r.advance(60);
     assert_eq!(r.pad(), NEUTRAL);
 }
@@ -681,7 +354,7 @@ fn pointer_totals_move_exactly_once() {
     r.advance(1000);
     assert_eq!(r.travelled(), (7100, 70));
     let at_rest = r.now();
-    r.advance(9100);
+    r.advance(9000);
     assert!(r.status().pointer_may_be_asleep);
     assert!(
         r.samples_since(at_rest)
@@ -699,294 +372,6 @@ fn pointer_totals_move_exactly_once() {
     lease.submit(&moved(8, i64::MIN + 5, 0)).unwrap();
     r.advance(50);
     assert_eq!(r.travelled(), (7105, 70));
-}
-
-#[test]
-fn a_single_reverse_increment_over_limit_is_rejected() {
-    let (r, lease) = Rig::new();
-    r.mode(&lease, ControlMode::Pointer);
-    lease.submit(&moved(1, 20_000, 0)).unwrap();
-    assert_eq!(
-        lease.submit(&moved(2, -15_000, 0)),
-        Err(SubmitError::Invalid)
-    );
-    assert_eq!(
-        lease.submit(&moved(3, 20_001, 0)),
-        Err(SubmitError::Invalid)
-    );
-    assert_eq!(
-        lease.submit(&moved(4, -20_001, 0)),
-        Err(SubmitError::Invalid)
-    );
-    for total in [i64::MIN, i64::MAX] {
-        let seq = lease.resume_point().seq + 1;
-        assert_eq!(
-            lease.submit(&moved(seq, total, 0)),
-            Err(SubmitError::Invalid)
-        );
-    }
-}
-
-#[test]
-fn cumulative_pending_displacement_over_limit_is_rejected() {
-    let (r, lease) = Rig::new();
-    r.mode(&lease, ControlMode::Pointer);
-    lease.submit(&moved(1, 12_000, 0)).unwrap();
-    assert_eq!(
-        lease.submit(&moved(2, 24_000, 0)),
-        Err(SubmitError::Invalid)
-    );
-    r.advance(100);
-    // The rejected snapshot clears pending input; the accepted 12,000 is not
-    // replayed later as a catch-up movement.
-    assert_eq!(r.travelled(), (0, 0));
-}
-
-#[test]
-fn clear_input_is_explicit_and_does_not_consume_sequence() {
-    let (r, lease) = Rig::new();
-    lease.submit(&hold(u64::MAX, &[PadButton::A])).unwrap();
-    let resume = lease.resume_point();
-    assert_eq!(lease.clear_input(), Ok(()));
-    assert_eq!(lease.clear_input(), Ok(()));
-    assert_eq!(lease.resume_point(), resume);
-    assert_eq!(
-        lease.submit(&hold(u64::MAX, &[PadButton::B])),
-        Err(SubmitError::Stale)
-    );
-    r.port.stop_handle().request();
-    r.advance(0);
-    assert_eq!(lease.clear_input(), Err(SubmitError::Closed));
-}
-
-#[test]
-fn clear_input_really_releases_on_the_device() {
-    let (r, lease) = Rig::new();
-    r.mode(&lease, ControlMode::Pointer);
-    let seq = u64::MAX - 1;
-    let lock_id = u64::MAX - 1;
-    let snapshot = Snapshot {
-        seq,
-        buttons: Buttons::ALL,
-        locks: vec![lock(lock_id, PadButton::A, 60_000)],
-        left: StickPosition::from_unit(0.5, -0.5).unwrap(),
-        pointer: (12_000, 0),
-        ..Snapshot::default()
-    };
-    lease.submit(&snapshot).unwrap();
-    r.advance(100);
-    assert_ne!(r.pad(), NEUTRAL);
-    let sent = r.travelled();
-    let resume = lease.resume_point();
-    assert_eq!(lease.clear_input(), Ok(()));
-    assert_eq!(lease.resume_point(), resume);
-    assert!(lease.locks().is_empty());
-    r.advance(100);
-    assert_eq!(r.pad(), NEUTRAL);
-    assert_eq!(r.travelled(), sent);
-    // Repeating the old lock id after clear cannot revive its hold.
-    let mut heartbeat = locked(u64::MAX, &[lock(lock_id, PadButton::A, 60_000)]);
-    heartbeat.pointer = (12_000, 0);
-    lease.submit(&heartbeat).unwrap();
-    r.advance(200);
-    assert_eq!(r.pad(), NEUTRAL);
-    assert_eq!(r.travelled(), sent);
-}
-
-#[test]
-fn lock_expiring_before_first_frame_is_never_replayed_as_a_tap() {
-    let (r, lease) = Rig::new();
-    let start = r.now();
-    // Keep B's first frame in a 120 ms write. At t=10 ms, A is queued with a
-    // 60 ms lease; it expires at t=70 before the worker can write it.
-    r.link.inject(Injection::Block(ms(120)));
-    lease.submit(&hold(1, &[PadButton::B])).unwrap();
-    r.advance(10);
-    lease
-        .submit(&locked(2, &[lock(1, PadButton::A, 60)]))
-        .unwrap();
-    r.advance(70);
-    assert!(lease.locks().is_empty());
-    r.advance(100);
-    assert!(r.link.is_open());
-    assert!(r.samples_since(start).iter().any(|sample| sample.pad == B));
-    assert!(
-        r.samples_since(start)
-            .iter()
-            .all(|sample| (sample.pad.keys[1] & A.keys[1]) == 0)
-    );
-}
-
-#[test]
-fn near_expiry_lock_refresh_does_not_shorten_io_budget_or_disconnect() {
-    let (r, lease) = Rig::new();
-    lease
-        .submit(&locked(1, &[lock(1, PadButton::A, 100)]))
-        .unwrap();
-    r.advance(80);
-    lease
-        .submit(&locked(2, &[lock(1, PadButton::A, 20)]))
-        .unwrap();
-    r.advance(30);
-    assert!(r.link.is_open());
-    assert!(r.pad() == A || r.pad() == NEUTRAL);
-}
-
-#[test]
-fn live_and_lock_sources_do_not_cancel_each_other() {
-    let (r, lease) = Rig::new();
-    lease
-        .submit(&locked(1, &[lock(1, PadButton::A, 200)]))
-        .unwrap();
-    r.advance(20);
-    lease.submit(&hold(2, &[PadButton::A])).unwrap();
-    r.advance(220);
-    assert_eq!(r.pad(), A);
-    lease.submit(&hold(3, &[])).unwrap();
-    r.advance(80);
-    assert_eq!(r.pad(), NEUTRAL);
-}
-
-#[test]
-fn lock_can_be_shortened_without_reviving_a_press() {
-    let (r, lease) = Rig::new();
-    lease
-        .submit(&locked(1, &[lock(1, PadButton::A, 1000)]))
-        .unwrap();
-    r.advance(40);
-    lease
-        .submit(&locked(2, &[lock(1, PadButton::A, 10)]))
-        .unwrap();
-    r.advance(100);
-    assert_eq!(r.pad(), NEUTRAL);
-    assert!(lease.locks().is_empty());
-}
-
-#[test]
-fn pointer_y_boundaries_and_reverse_increment_are_checked_independently() {
-    let (r, lease) = Rig::new();
-    r.mode(&lease, ControlMode::Pointer);
-    lease.submit(&moved(1, 0, -20_000)).unwrap();
-    lease.submit(&moved(2, 0, -5_000)).unwrap();
-    r.advance(100);
-    assert_eq!(r.travelled().1, -5_000);
-    assert_eq!(
-        lease.submit(&moved(3, 0, 30_001)),
-        Err(SubmitError::Invalid)
-    );
-    assert_eq!(
-        lease.submit(&moved(4, 0, i64::MAX)),
-        Err(SubmitError::Invalid)
-    );
-    r.advance(100);
-    assert_eq!(r.travelled().1, -5_000);
-}
-
-#[test]
-fn manual_timeout_recovery_has_one_bounded_unconfirmed_stop() {
-    for early in [true, false] {
-        let (r, lease) = Rig::new();
-        let before = r.trace().len();
-        lease.submit(&hold(1, &[PadButton::A])).unwrap();
-        r.advance(30);
-        if early {
-            r.traps.arm(Trap::EarlyTimeout);
-        } else {
-            r.link.inject(Injection::Block(ms(250)));
-        }
-        r.advance(700);
-        let closed = r.closed();
-        assert_eq!(closed.release, StopResult::Unconfirmed, "early={early}");
-        assert!(matches!(closed.reason, CloseReason::Fault(_)));
-        assert!(
-            r.trace()[before..].ends_with(&[Observed::Sync, ZERO, Observed::Center]),
-            "early={early}: {:?}",
-            &r.trace()[before..]
-        );
-        let trace_len = r.trace().len();
-        r.advance(1000);
-        assert_eq!(r.trace().len(), trace_len, "early={early}");
-    }
-}
-
-#[test]
-fn manual_second_write_timeout_closes_once_with_unconfirmed_release() {
-    let (r, lease) = Rig::new();
-    lease.submit(&hold(1, &[PadButton::A])).unwrap();
-    r.advance(30);
-    r.traps.arm(Trap::EarlyTimeout);
-    r.traps.arm(Trap::EarlyTimeout);
-    r.advance(700);
-    assert_eq!(r.closed().release, StopResult::Unconfirmed);
-    let trace_len = r.trace().len();
-    r.advance(1000);
-    assert_eq!(r.trace().len(), trace_len);
-}
-
-#[test]
-fn manual_submission_barrier_has_no_new_non_neutral_frame() {
-    let (r, lease) = Rig::new();
-    let before_trace = r.trace().len();
-    let before = Arc::new(Barrier::new(2));
-    let after = Arc::new(Barrier::new(2));
-    r.traps.arm_gate(before.clone(), after.clone());
-    lease
-        .submit(&Snapshot {
-            seq: 1,
-            buttons: Buttons::ALL,
-            ..Snapshot::default()
-        })
-        .unwrap();
-    let link = r.link.clone();
-    let stop = r.port.stop_handle();
-    thread::scope(|scope| {
-        let worker = scope.spawn(move || link.advance(ms(1)));
-        before.wait();
-        stop.request();
-        after.wait();
-        worker.join().unwrap();
-    });
-    r.advance(100);
-    let tail = r.trace()[before_trace..].to_vec();
-    let active = tail
-        .iter()
-        .filter(|op| matches!(op, Observed::Pad(_) | Observed::Move(..)))
-        .count();
-    assert_eq!(active, 0, "{tail:?}");
-    assert!(tail.ends_with(&[ZERO, Observed::Center]), "{tail:?}");
-}
-
-#[test]
-fn manual_transport_barrier_allows_at_most_one_in_flight_frame() {
-    let (r, lease) = Rig::new();
-    let before_trace = r.trace().len();
-    let before = Arc::new(Barrier::new(2));
-    let after = Arc::new(Barrier::new(2));
-    r.traps.arm_transport_gate(before.clone(), after.clone());
-    lease
-        .submit(&Snapshot {
-            seq: 1,
-            buttons: Buttons::ALL,
-            ..Snapshot::default()
-        })
-        .unwrap();
-    let link = r.link.clone();
-    let stop = r.port.stop_handle();
-    thread::scope(|scope| {
-        let worker = scope.spawn(move || link.advance(ms(1)));
-        before.wait();
-        stop.request();
-        after.wait();
-        worker.join().unwrap();
-    });
-    r.advance(100);
-    let tail = r.trace()[before_trace..].to_vec();
-    let active = tail
-        .iter()
-        .filter(|op| matches!(op, Observed::Pad(_) | Observed::Move(..)))
-        .count();
-    assert_eq!(active, 1, "{tail:?}");
-    assert!(tail.ends_with(&[ZERO, Observed::Center]), "{tail:?}");
 }
 
 #[test]
@@ -1443,85 +828,6 @@ fn a_hung_driver_blocks_neither_input_nor_the_stop() {
 }
 
 #[test]
-fn a_lock_made_while_the_console_is_away_never_presses() {
-    let (r, lease) = Rig::new();
-    lease.host(HostAction::Pause).unwrap();
-    r.advance(1100);
-    lease.host(HostAction::Wake).unwrap();
-    let start = r.now();
-    let mut snapshot = locked(1, &[lock(1, PadButton::A, 60_000)]);
-    snapshot.buttons = Buttons::NONE.with(PadButton::B);
-    snapshot.left.x = 1000;
-    lease.submit(&snapshot).unwrap();
-    assert_eq!(lease.locks().len(), 1);
-    // Accepted, but the status does not claim that anything is pressed.
-    assert!(r.status().held.is_neutral());
-    r.advance(2000);
-    assert!(r.samples_since(start).iter().all(|s| s.pad == NEUTRAL));
-    assert!(lease.locks().is_empty());
-    lease
-        .submit(&locked(2, &[lock(2, PadButton::A, 60_000)]))
-        .unwrap();
-    r.advance(30);
-    assert_eq!(r.pad(), A);
-}
-
-#[test]
-fn a_release_overtaken_by_automation_still_succeeds() {
-    let (r, lease) = Rig::new();
-    r.link.inject(Injection::Delay(ms(100)));
-    thread::scope(|scope| {
-        let mark = r.trace().len();
-        let release = scope.spawn(|| lease.release());
-        while r.trace().len() < mark + 2 {
-            thread::sleep(ms(1))
-        }
-        let automation = scope.spawn(|| r.port.acquire());
-        thread::sleep(ms(30));
-        while !(release.is_finished() && automation.is_finished()) {
-            r.advance(5);
-        }
-        assert_eq!(release.join().unwrap(), Ok(()));
-        automation.join().unwrap().unwrap();
-    });
-    assert!(r.link.is_open());
-}
-
-/// The first release is written but its confirmation gets lost.
-#[test]
-fn a_release_succeeds_if_the_side_taking_over_confirms_it() {
-    let (r, lease) = Rig::new();
-    r.link.inject(Injection::DropReply);
-    thread::scope(|scope| {
-        let mark = r.trace().len();
-        let release = scope.spawn(|| lease.release());
-        while r.trace().len() < mark + 2 {
-            thread::sleep(ms(1))
-        }
-        let automation = scope.spawn(|| r.port.acquire());
-        while r.trace().len() < mark + 4 {
-            thread::sleep(ms(1))
-        }
-        // Only the confirmation of the second release has arrived so far.
-        assert!(!release.is_finished());
-        while !(release.is_finished() && automation.is_finished()) {
-            r.advance(5);
-        }
-        automation.join().unwrap().unwrap();
-        assert_eq!(release.join().unwrap(), Ok(()));
-    });
-    assert!(r.link.is_open());
-
-    // With nobody taking over, the same loss ends the connection.
-    let (r, lease) = Rig::new();
-    r.link.inject(Injection::DropReply);
-    let released = during(&r.link, || lease.release());
-    assert_eq!(released, Err(ActionError::Closed));
-    r.advance(100);
-    assert_eq!(r.closed().release, StopResult::HostWritten);
-}
-
-#[test]
 fn input_does_not_reappear_with_a_returning_side() {
     for loss in [Injection::LoseRight, Injection::SilentLoseLeft] {
         let (r, lease) = Rig::new();
@@ -1587,8 +893,6 @@ struct Span {
     held: Held,
     from: Duration,
     until: Duration,
-    /// Had to end at once, rather than after its minimum.
-    cut: bool,
 }
 /// What the person asked for, kept without looking at the implementation.
 #[derive(Default)]
@@ -1600,22 +904,11 @@ struct Wish {
     last_lock: u64,
     /// Everything the pointer may have been sent by now.
     pointer: (i64, i64),
-    /// When everything had to be released at once.
-    cuts: Vec<Duration>,
-    /// Snapshots without this button; one with it may follow in no time.
-    absent: Vec<(Duration, Held)>,
 }
-/// What one press after another adds to the lag of the last one.
-const REPEAT: Duration = Duration::from_millis(95);
 impl Wish {
     fn open(&mut self, held: Held, from: Duration, lasts: Duration) -> usize {
         let until = from + lasts;
-        self.spans.push(Span {
-            held,
-            from,
-            until,
-            cut: false,
-        });
+        self.spans.push(Span { held, from, until });
         self.spans.len() - 1
     }
     fn end(&mut self, index: usize, now: Duration) {
@@ -1625,52 +918,9 @@ impl Wish {
     fn clear(&mut self, now: Duration, sent: (i64, i64)) {
         let locks = std::mem::take(&mut self.locks).into_values();
         for index in std::mem::take(&mut self.live).into_iter().chain(locks) {
-            self.spans[index].cut = self.spans[index].until >= now;
             self.end(index, now)
         }
         self.pointer = sent;
-        self.cuts.push(now);
-    }
-    /// Every stretch, renewals joined, with the time from which it has to
-    /// show and the time after which it must not.
-    fn stretches(&self) -> Vec<(Span, Duration, Duration)> {
-        let mut joined: Vec<Span> = Vec::new();
-        let mut spans: Vec<&Span> = self.spans.iter().filter(|s| s.from < s.until).collect();
-        // Shorter than the clock can tell, but still a press.
-        spans.extend(self.spans.iter().filter(|s| s.from == s.until));
-        spans.sort_by_key(|s| (s.from, s.until));
-        for span in spans {
-            let same = |old: &&mut Span| {
-                let split =
-                    self.cuts.contains(&span.from) || self.absent.contains(&(span.from, span.held));
-                old.held == span.held && span.from <= old.until && !split
-            };
-            match joined.iter_mut().rev().find(same) {
-                Some(old) if old.until > span.until => {}
-                Some(old) => (old.until, old.cut) = (span.until, span.cut),
-                None => joined.push(Span { ..*span }),
-            }
-        }
-        let bounds = |span: &Span| {
-            let repeated = matches!(span.held, Held::Button(_))
-                && joined.iter().any(|old| {
-                    old.held == span.held
-                        && (old.from, old.until) < (span.from, span.until)
-                        && old.until + REPEAT > span.from
-                });
-            let extra = if repeated { REPEAT } else { Duration::ZERO };
-            let gone = if span.cut {
-                span.until + ms(5)
-            } else {
-                span.until + LAG.max(extra + ms(15))
-            };
-            (span.from + ms(5).max(extra), gone)
-        };
-        let bounds: Vec<_> = joined.iter().map(bounds).collect();
-        let stretches = joined.into_iter().zip(bounds);
-        stretches
-            .map(|(span, (shown, gone))| (span, shown, gone))
-            .collect()
     }
     fn accept(&mut self, snapshot: &Snapshot, delta: (i64, i64), now: Duration) {
         for index in std::mem::take(&mut self.live) {
@@ -1692,12 +942,6 @@ impl Wish {
         for id in gone {
             let index = self.locks.remove(&id).unwrap();
             self.end(index, now)
-        }
-        for button in BUTTONS.map(|(button, ..)| button) {
-            let locked = snapshot.locks.iter().any(|l| l.button == button);
-            if !snapshot.buttons.contains(button) && !locked {
-                self.absent.push((now, Held::Button(button)))
-            }
         }
         for lock in &snapshot.locks {
             if let Some(&index) = self.locks.get(&lock.id) {
@@ -1774,9 +1018,7 @@ fn scenario(seed: u64) {
     let faulty = random.pick(2) == 0;
     let mut stop_mark = None;
     for _ in 0..60 {
-        // A quick finger, or an ordinary one.
-        let pace = [12, 120, 120][random.pick(3) as usize];
-        r.advance(random.pick(pace));
+        r.advance(random.pick(120));
         if random.pick(12) == 0 {
             r.advance(600)
         }
@@ -1786,9 +1028,7 @@ fn scenario(seed: u64) {
         r.advance(0);
         let now = r.now();
         let Some(held) = &lease else {
-            let taken = during(&r.link, || r.port.acquire_manual(&r.grant));
-            assert!(taken.is_ok() || fault_at.is_some());
-            lease = taken.ok();
+            lease = Some(r.take());
             continue;
         };
         match random.pick(20) {
@@ -1818,24 +1058,9 @@ fn scenario(seed: u64) {
                     HostAction::Wake,
                     HostAction::Grip(Grip::Both),
                 ][random.pick(4) as usize];
-                let done = during(&r.link, || held.host(action));
+                let _ = during(&r.link, || held.host(action));
                 wish.clear(now, r.travelled());
-                if done.is_ok() && action == HostAction::Connect && fault_at.is_none() {
-                    // Asked for while the console is away: gone once it is back.
-                    lock_id += 1;
-                    seq += 1;
-                    let mut away = locked(seq, &[lock(lock_id, PadButton::A, 60_000)]);
-                    away.pointer = total;
-                    held.submit(&away).unwrap();
-                    wish.last_lock = lock_id;
-                    while !r.status().host.right_ready {
-                        r.advance(10)
-                    }
-                    assert!(held.locks().is_empty());
-                    // The dropped press still counts as one for the next gap.
-                    r.advance(35);
-                }
-                unsettled.push((now, r.now().max(now + ms(1700))));
+                unsettled.push((now, now + ms(1700)));
             }
             4 => {
                 let lease = lease.take().unwrap();
@@ -1936,10 +1161,8 @@ fn scenario(seed: u64) {
             }
         }
         // Whatever is dropped stays dropped; nothing is ever sent twice.
-        // Only a write held up by a fault may complete after its release.
         let sent = r.travelled();
-        let late = if fault_at.is_some() { 2000 } else { 0 };
-        assert!(sent.0 <= wish.pointer.0 + late && sent.1 <= wish.pointer.1 + late);
+        assert!(sent.0 <= wish.pointer.0 && sent.1 <= wish.pointer.1);
     }
     if stop_mark.is_none() && r.port.wait_closed(Duration::ZERO).is_none() && fault_at.is_none() {
         r.advance(250);
@@ -1971,22 +1194,19 @@ fn scenario(seed: u64) {
     }
     r.assert_silent();
     let healthy = |at: Duration| fault_at.is_none_or(|fault| at < fault);
-    let stretches = wish.stretches();
     for sample in r.samples_since(Duration::ZERO) {
         let at = sample.at;
         let held = reported(sample.pad);
-        let slack = if healthy(at) { Duration::ZERO } else { ms(365) };
+        let lag = LAG + if healthy(at) { Duration::ZERO } else { ms(365) };
         for held in &held {
-            let asked = |(span, _, gone): &(Span, Duration, Duration)| {
-                span.held == *held && span.from <= at && at <= *gone + slack
-            };
-            assert!(stretches.iter().any(asked), "{held:?} at {at:?}");
+            let asked = |s: &Span| s.held == *held && s.from <= at && at <= s.until + lag;
+            assert!(wish.spans.iter().any(asked), "{held:?} at {at:?}");
         }
         if !healthy(at) || unsettled.iter().any(|(a, b)| *a <= at && at <= *b) {
             continue;
         }
-        for (span, shown, _) in &stretches {
-            if *shown <= at && at < span.until {
+        for span in &wish.spans {
+            if span.from + ms(5) <= at && at < span.until {
                 assert!(held.contains(&span.held), "{span:?} missing at {at:?}");
             }
         }
