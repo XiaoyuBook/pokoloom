@@ -322,6 +322,8 @@ on_each_device! {
     a_tap_is_seen_twice_at_any_phase
     quick_taps_stay_apart
     a_release_cut_by_a_stop_is_still_a_release
+    a_release_overtaken_by_automation_succeeds
+    a_failed_connection_takes_no_input
     input_lapses_and_locks_end_on_time
     long_locks_survive_a_silent_interface
     the_sides_exclude_each_other_and_change_only_through_neutral
@@ -392,6 +394,37 @@ fn a_release_cut_by_a_stop_is_still_a_release<B: Board>() {
     });
     assert_eq!(released, Ok(()));
     assert_eq!(r.finish().release, B::BEST);
+}
+
+/// How far a release got decides, not who asked for the device meanwhile.
+fn a_release_overtaken_by_automation_succeeds<B: Board>() {
+    let (r, lease) = Rig::<B>::new();
+    lease.submit(&hold(1, &[PadButton::A])).unwrap();
+    r.advance(40);
+    let automation = thread::scope(|scope| {
+        let release = scope.spawn(|| lease.release());
+        thread::sleep(ms(10));
+        let automation = scope.spawn(|| r.automate());
+        while !(release.is_finished() && automation.is_finished()) {
+            r.advance(5)
+        }
+        assert_eq!(release.join().unwrap(), Ok(()));
+        automation.join().unwrap().unwrap()
+    });
+    assert!(r.last().is_neutral());
+    assert_eq!(r.state().owner, Owner::Automation);
+    drop(automation);
+    assert_eq!(r.stop().release, B::BEST);
+}
+
+fn a_failed_connection_takes_no_input<B: Board>() {
+    let (r, lease) = Rig::<B>::new();
+    lease.submit(&hold(1, &[PadButton::A])).unwrap();
+    r.advance(40);
+    r.link.trouble(Trouble::Unplug);
+    r.advance(100);
+    assert_eq!(lease.submit(&hold(2, &[])), Err(SubmitError::Closed));
+    assert_eq!(r.finish().release, StopResult::Unconfirmed);
 }
 
 fn input_lapses_and_locks_end_on_time<B: Board>() {
@@ -973,6 +1006,37 @@ fn easycon_partial_release_survives_a_lost_byte() {
         r.advance(1);
         assert_eq!(r.report(), Report::NEUTRAL, "byte {lost}");
     }
+}
+
+/// Both wait for the board's silence, which only time can prove.
+#[test]
+fn easycon_stops_at_once_while_a_change_is_under_way() {
+    let (r, lease) = easycon();
+    lease.submit(&hold(1, &[PadButton::A])).unwrap();
+    r.advance(40);
+    let mode = thread::scope(|scope| {
+        let mode = scope.spawn(|| lease.set_mode(ControlMode::Gamepad));
+        thread::sleep(ms(20));
+        r.port.stop_handle().request();
+        r.advance(100);
+        mode.join().unwrap()
+    });
+    // Released, but the mode was not entered.
+    assert_eq!(mode, Err(ActionError::Closed));
+
+    let (r, lease) = easycon();
+    drop(lease);
+    r.advance(0);
+    thread::scope(|scope| {
+        let automation = scope.spawn(|| r.port.acquire());
+        thread::sleep(ms(20));
+        let packets = r.link.packets();
+        r.port.stop_handle().request();
+        r.advance(0);
+        assert_eq!(r.link.packets(), packets + 2, "the stop had to wait");
+        r.advance(100);
+        assert_eq!(automation.join().unwrap().unwrap_err(), Error::Closed);
+    });
 }
 
 /// The board objects to the release that precedes a handover.

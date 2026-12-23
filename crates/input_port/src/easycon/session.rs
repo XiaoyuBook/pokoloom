@@ -792,3 +792,106 @@ fn automation_pad(request: Request) -> Result<PadState, PolicyError> {
     }
     Ok(pad)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manual::{PadButton as Key, Snapshot, StickPosition};
+
+    const LINK: u64 = 1;
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+    fn ready() -> (Session, Arc<Desk>) {
+        let desk = Arc::new(Desk::new(pad::CAPABILITIES));
+        let mut s = Session::build(None, Some(desk.clone())).unwrap();
+        s.connect(ms(0)).unwrap();
+        let Some(Io::Open(open)) = s.next_io(ms(0)) else {
+            panic!()
+        };
+        s.on_open_result(open.open_id, true, ms(0));
+        write(&mut s, ms(0));
+        write(&mut s, ms(0));
+        s.on_bytes(LINK, &[REPLY_HELLO], ms(0));
+        write(&mut s, ms(0));
+        s.on_bytes(LINK, &[], ms(50));
+        assert!(s.acquire_manual());
+        (s, desk)
+    }
+    fn write(s: &mut Session, now: Duration) -> Vec<u8> {
+        let Some(Io::Write(write)) = s.next_io(now) else {
+            panic!("nothing to write")
+        };
+        s.on_write_result(write.write_id, WriteResult::Written, now);
+        write.frame.0
+    }
+    /// The next turn of the owner, from which the desk times what was written.
+    fn rest(s: &mut Session, now: Duration) {
+        assert!(s.next_io(now).is_none())
+    }
+    fn state(buttons: &[Key], x: i16) -> manual::PadState {
+        manual::PadState {
+            buttons: buttons.iter().copied().collect(),
+            left: StickPosition { x, y: 0 },
+            ..Default::default()
+        }
+    }
+    fn submit(desk: &Desk, seq: u64, state: manual::PadState, now: Duration) {
+        let snapshot = Snapshot {
+            seq,
+            buttons: state.buttons,
+            left: state.left,
+            ..Default::default()
+        };
+        desk.submit(&snapshot, now).unwrap()
+    }
+
+    /// The first packet may have been spoiled. If only it counted, the next
+    /// press could follow without a gap the console can see.
+    #[test]
+    fn letting_go_counts_only_after_the_second_packet() {
+        let before = state(&[Key::A, Key::B], 1000);
+        for after in [
+            state(&[], 0),
+            state(&[Key::B], 1000),
+            state(&[Key::A, Key::B], 0),
+        ] {
+            let (mut s, desk) = ready();
+            submit(&desk, 1, before, ms(60));
+            write(&mut s, ms(60));
+            assert_eq!(s.written(), before);
+            rest(&mut s, ms(61));
+            submit(&desk, 2, after, ms(100));
+            let first = write(&mut s, ms(100));
+            assert_eq!(s.written(), before, "{after:?}");
+            assert_eq!(write(&mut s, ms(120)), first);
+            assert_eq!(s.written(), after);
+            rest(&mut s, ms(122));
+            // Pressing more needs one packet, and it counts at once.
+            submit(&desk, 3, before, ms(160));
+            write(&mut s, ms(160));
+            assert_eq!(s.written(), before);
+            rest(&mut s, ms(165));
+        }
+    }
+    #[test]
+    fn an_unknown_release_never_counts_as_one() {
+        for failed in 0..2 {
+            let (mut s, desk) = ready();
+            submit(&desk, 1, state(&[Key::A], 0), ms(60));
+            write(&mut s, ms(60));
+            rest(&mut s, ms(61));
+            submit(&desk, 2, state(&[], 0), ms(100));
+            for _ in 0..failed {
+                write(&mut s, ms(100));
+            }
+            let Some(Io::Write(w)) = s.next_io(ms(100)) else {
+                panic!()
+            };
+            s.on_write_result(w.write_id, WriteResult::Failed, ms(100));
+            assert_eq!(s.written(), state(&[Key::A], 0));
+            assert_eq!(s.state(), State::Stopping);
+            assert!(!s.is_owned_manually());
+        }
+    }
+}
