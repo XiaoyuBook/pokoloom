@@ -99,6 +99,7 @@ enum Step {
     Active,
     Release,
     ConfirmMove,
+    StopSync,
     StopZero,
     StopCenter,
 }
@@ -158,6 +159,10 @@ pub struct Session {
     route: Route,
     limits: Limits,
     state: State,
+    // A fault revokes the lease now, but keep the transport generation until
+    // the single stop sequence has finished (including any in-flight write).
+    invalidating: Option<Fault>,
+    last_stop: Option<(u64, StopResult)>,
     generation: u64,
     owner: Option<Arc<()>>,
     now: Duration,
@@ -186,6 +191,8 @@ impl Session {
             route,
             limits,
             state: State::Disconnected,
+            invalidating: None,
+            last_stop: None,
             generation: 0,
             owner: None,
             now: Duration::ZERO,
@@ -234,6 +241,7 @@ impl Session {
         self.now = self.now.max(now);
         self.generation += 1;
         self.state = State::Connecting;
+        self.last_stop = None;
         self.next = Some(Step::Sync);
         self.sides = [None; 2];
         self.motion = None;
@@ -330,6 +338,11 @@ impl Session {
     }
     /// Repeated calls never enqueue a second stop. A stale handle cannot stop a new connection.
     pub fn stop(&mut self, generation: u64, now: Duration) -> Option<StopResult> {
+        if let Some((g, result)) = self.last_stop
+            && g == generation
+        {
+            return Some(result);
+        }
         if generation != self.generation {
             return Some(StopResult::Unconfirmed);
         }
@@ -337,23 +350,14 @@ impl Session {
             State::Stopped(r) => return Some(r),
             State::Invalid(_) | State::Disconnected => return Some(StopResult::Unconfirmed),
             State::Stopping => {}
-            _ => {
-                self.owner = None;
-                self.state = State::Stopping;
-                self.next = Some(Step::StopZero);
-                self.waiting = None;
-            }
+            _ => self.begin_stop(None),
         }
         self.tick(now);
-        if let State::Stopped(r) = self.state {
-            Some(r)
-        } else {
-            None
-        }
+        self.last_stop.map(|(_, result)| result)
     }
     pub fn disconnect(&mut self, generation: u64) {
         if generation == self.generation {
-            self.fail(Fault::Disconnected)
+            self.abort_link(Fault::Disconnected)
         }
     }
     fn finish(&mut self, result: StopResult, accepted: bool) {
@@ -373,30 +377,39 @@ impl Session {
         self.waiting = None;
         self.outstanding_motion_replies.clear();
     }
+    fn begin_stop(&mut self, fault: Option<Fault>) {
+        self.owner = None;
+        self.state = State::Stopping;
+        self.invalidating = fault;
+        self.next = Some(Step::StopZero);
+        self.waiting = None;
+        // Neither the flight nor earlier MOTION slots can be cancelled.
+    }
     fn stopped(&mut self, result: StopResult) {
         self.finish(result, false);
         self.clear();
-        self.state = State::Stopped(result);
+        self.last_stop = Some((self.generation, result));
+        if let Some(fault) = self.invalidating.take() {
+            self.state = State::Invalid(fault);
+            self.generation += 1;
+            self.events.push_back(Event::Invalid(fault));
+        } else {
+            self.state = State::Stopped(result);
+        }
         self.events.push_back(Event::Stopped(result));
     }
-    fn fail(&mut self, fault: Fault) {
+    fn abort_link(&mut self, fault: Fault) {
+        if matches!(self.state, State::Ready | State::Connecting) {
+            self.begin_stop(Some(fault));
+        }
         if self.state == State::Stopping {
             self.stopped(StopResult::Unconfirmed);
-            return;
         }
-        if !matches!(self.state, State::Ready | State::Connecting) {
-            return;
-        }
-        self.finish(StopResult::Unconfirmed, false);
-        self.clear();
-        self.state = State::Invalid(fault);
-        self.generation += 1;
-        self.events.push_back(Event::Invalid(fault));
     }
     fn ambiguous(&mut self, fault: Fault) {
         self.stream_ambiguous = true;
         if self.state != State::Stopping {
-            self.fail(fault);
+            self.begin_stop(Some(fault));
         } else if matches!(self.waiting, Some((Step::StopCenter, _))) {
             self.stopped(StopResult::HostWritten)
         }
@@ -405,7 +418,7 @@ impl Session {
         self.now = self.now.max(now);
         let now = self.now;
         if self.flight.is_some_and(|w| now >= w.deadline) {
-            self.fail(Fault::Timeout);
+            self.abort_link(Fault::Timeout);
             return;
         }
         if self.waiting.is_some_and(|(_, t)| now >= t)
@@ -451,7 +464,7 @@ impl Session {
     fn command(&self, step: Step) -> Command {
         use Step::*;
         match step {
-            Sync => Command::Sync,
+            Sync | StopSync => Command::Sync,
             Clear | Neutral | Release | StopZero => Command::Neutral,
             Inspect | Verify | Audit => Command::Query,
             Mute => Command::Mute,
@@ -545,9 +558,16 @@ impl Session {
             return;
         }
         match result {
-            WriteResult::Failed => return self.fail(Fault::Write),
-            WriteResult::TimedOut => return self.fail(Fault::Timeout),
-            WriteResult::Disconnected => return self.fail(Fault::Disconnected),
+            WriteResult::Failed if !matches!(w.step, StopSync | StopZero | StopCenter) => {
+                // A failed write can leave a prefix in the device parser. Do
+                // not let it swallow the neutral frame or retry the action.
+                self.ambiguous(Fault::Write);
+                self.next = Some(StopSync);
+                return;
+            }
+            WriteResult::Failed => return self.abort_link(Fault::Write),
+            WriteResult::TimedOut => return self.abort_link(Fault::Timeout),
+            WriteResult::Disconnected => return self.abort_link(Fault::Disconnected),
             WriteResult::Written => {}
         }
         let deadline = self.now.saturating_add(IO_BUDGET);
@@ -565,7 +585,7 @@ impl Session {
         {
             self.last_button_release_at = Some(self.now)
         }
-        if self.state == State::Stopping && !matches!(w.step, StopZero | StopCenter) {
+        if self.state == State::Stopping && !matches!(w.step, StopSync | StopZero | StopCenter) {
             return;
         }
         self.next = match w.step {
@@ -573,6 +593,7 @@ impl Session {
             Clear => Some(Inspect),
             Mute => Some(Hid),
             Neutral => Some(Center),
+            StopSync => Some(StopZero),
             StopZero => Some(StopCenter),
             StopCenter if self.stream_ambiguous => {
                 self.stopped(StopResult::HostWritten);
@@ -840,11 +861,15 @@ mod tests {
             s.tick(AUDIT);
             write(&mut s);
             input(&mut s, &bad);
+            write(&mut s);
+            write(&mut s);
             assert_eq!(s.state(), State::Invalid(Fault::CounterRollback));
         }
         for bad in ["HID-M muted=0", "HID-K muted=0"] {
             let mut s = verified();
             input(&mut s, bad);
+            write(&mut s);
+            write(&mut s);
             assert_eq!(s.state(), State::Invalid(Fault::Configuration));
         }
     }

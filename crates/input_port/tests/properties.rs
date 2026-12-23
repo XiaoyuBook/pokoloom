@@ -42,6 +42,7 @@ struct Rig {
     s: Session,
     d: SimDevice,
     g: u64,
+    motion_end: Duration,
 }
 impl Rig {
     fn start(route: Route, limits: Limits, period: Duration) -> Self {
@@ -51,6 +52,7 @@ impl Rig {
             s,
             d: SimDevice::new(period),
             g,
+            motion_end: Duration::ZERO,
         }
     }
     fn ready(route: Route) -> (Self, Lease) {
@@ -68,6 +70,13 @@ impl Rig {
             Err(Failure::Partial) => WriteResult::Failed,
             Err(Failure::Disconnected) => WriteResult::Disconnected,
         };
+        if result == WriteResult::Written {
+            match self.d.trace().last() {
+                Some(Observed::Move(..)) => self.motion_end = self.d.now() + ms(200),
+                Some(Observed::Center) => self.motion_end = self.d.now(),
+                _ => {}
+            }
+        }
         self.s.on_write_result(w.write_id, result, self.d.now());
     }
     fn write_one(&mut self) {
@@ -536,7 +545,9 @@ fn scenario(property: Property, seed: u64, history: &mut Vec<String>) {
         assert_eq!(r.request(&lease, rng.action()), Err(Error::Busy));
         // Vary whether the fault hits the active write, an acknowledgement, refresh or stop.
         let late = rng.pick(2) == 1;
-        if late {
+        if property == Property::Bound && matches!(action, Request::Nudge(_)) && late {
+            r.write_one(); // fault between MOVE and its confirmation
+        } else if late {
             r.pump()
         }
         if let Some(f) = fault {
@@ -576,6 +587,24 @@ fn scenario(property: Property, seed: u64, history: &mut Vec<String>) {
         }
         let samples = &r.d.samples()[sample_start..];
         let trace = &r.d.trace()[before..];
+        assert!(
+            samples
+                .iter()
+                .filter(|s| s.at > r.motion_end)
+                .all(|s| s.displacement == (0, 0))
+        );
+        if matches!(
+            r.s.state(),
+            State::Invalid(
+                Fault::Configuration
+                    | Fault::Grip
+                    | Fault::MoveCount
+                    | Fault::NotReady
+                    | Fault::Write
+            )
+        ) {
+            assert!(trace.ends_with(&[zero(), Observed::Center]));
+        }
         let bound = deadline
             + period
             + if fault.is_some() || stall {
@@ -639,11 +668,19 @@ fn scenario(property: Property, seed: u64, history: &mut Vec<String>) {
                     assert!(x.unsigned_abs().max(y.unsigned_abs()) <= limits.max_nudge as u16)
                 }
                 Observed::Motion | Observed::Query | Observed::Center => {}
+                // The simulator records the interrupted command when Sync
+                // terminates its prefix. Only that specific tail is allowed.
+                Observed::Rejected if matches!(fault, Some(Injection::Partial(_))) => {
+                    assert!(trace.ends_with(&[Observed::Rejected, zero(), Observed::Center]));
+                }
                 _ => panic!("out-of-policy write {op:?}"),
             }
         }
         if let Some(i) = stop_index {
             let stop_trace = &r.d.trace()[i..];
+            let stop_trace = stop_trace
+                .strip_prefix(&[Observed::Rejected])
+                .unwrap_or(stop_trace);
             assert!([zero(), Observed::Center].starts_with(stop_trace));
             let State::Stopped(outcome) = r.s.state() else {
                 panic!("stop did not settle: {:?}", r.s.state())
@@ -743,6 +780,8 @@ fn link_faults_expire_but_partial_device_input_survives_reopen() {
     r.request(&l, nudge()).unwrap();
     r.d.inject(Injection::Partial(4));
     r.write_one();
+    // Lose the link before the automatic Sync can be sent.
+    r.s.disconnect(r.g);
     assert_eq!(r.s.state(), State::Invalid(Fault::Write));
     r.d.inject(Injection::DropReply);
     let mark = r.d.trace().len();
@@ -799,7 +838,7 @@ fn invalid_status_during_motion_revokes_lease_before_next_refresh() {
         r.advance(ms(10));
         assert!(matches!(r.s.state(), State::Invalid(_)));
         r.advance(ms(300));
-        assert_eq!(r.d.trace().len(), n);
+        assert_eq!(&r.d.trace()[n..], &[zero(), Observed::Center]);
         assert_eq!(r.request(&l, steer(200)), Err(Error::StaleLease));
     }
 }
@@ -857,4 +896,121 @@ fn silent_move_rejection_is_not_acceptance() {
             .iter()
             .any(|e| matches!(e, Event::MoveAccepted(_)))
     );
+}
+#[test]
+fn configuration_fault_cancels_outstanding_displacement() {
+    let (mut r, l) = Rig::ready(Route::Mouse);
+    r.request(&l, nudge()).unwrap();
+    r.write_one();
+    r.d.inject(Injection::Acceleration);
+    r.d.advance_to(ms(15));
+    let mark = r.d.trace().len();
+    r.pump();
+    r.advance(ms(240));
+    assert_eq!(r.s.state(), State::Invalid(Fault::Configuration));
+    let dx: i64 = r.d.samples().iter().map(|s| s.displacement.0).sum();
+    assert!(dx > 0 && dx < 10000, "uncancelled dx={dx}");
+    assert!(r.d.samples()[1..].iter().all(|s| s.displacement == (0, 0)));
+    assert_eq!(
+        &r.d.trace()[mark..],
+        &[Observed::Motion, zero(), Observed::Center]
+    );
+    assert_eq!(r.stop(), Some(StopResult::HostWritten));
+}
+#[test]
+fn grip_revokes_before_cleanup_and_stop_joins_it() {
+    let (mut r, l) = Rig::ready(Route::Controller);
+    r.request(&l, steer(300)).unwrap();
+    r.pump();
+    r.advance(ms(15));
+    let mark = r.d.trace().len();
+    r.d.inject(Injection::Grip);
+    r.read_one();
+    assert_eq!(r.request(&l, steer(300)), Err(Error::StaleLease));
+    assert_eq!(r.stop(), None);
+    assert_eq!(r.stop(), None);
+    assert_eq!(r.s.connect(r.d.now()), Err(Error::Busy));
+    r.pump();
+    r.advance(ms(45));
+    assert_eq!(r.s.state(), State::Invalid(Fault::Grip));
+    assert_eq!(&r.d.trace()[mark..], &[zero(), Observed::Center]);
+    assert_eq!(r.stop(), Some(StopResult::HostWritten));
+    assert_eq!(
+        r.events()
+            .iter()
+            .filter(|e| matches!(e, Event::Stopped(_)))
+            .count(),
+        1
+    );
+}
+#[test]
+fn partial_write_requires_sync_before_zero() {
+    let (mut r, l) = Rig::ready(Route::Mouse);
+    r.request(&l, nudge()).unwrap();
+    let mark = r.d.trace().len();
+    r.d.inject(Injection::Partial(4));
+    r.pump();
+    // A newline alone first terminates the stale "MOVE" as an invalid line.
+    assert_eq!(
+        &r.d.trace()[mark..],
+        &[Observed::Rejected, zero(), Observed::Center]
+    );
+    assert_eq!(r.s.state(), State::Invalid(Fault::Write));
+    assert_eq!(r.stop(), Some(StopResult::HostWritten));
+}
+#[test]
+fn transport_loss_or_write_timeout_does_not_attempt_cleanup() {
+    for fault in [Injection::Unplug, Injection::Block(ms(250))] {
+        let (mut r, l) = Rig::ready(Route::Controller);
+        r.request(&l, steer(300)).unwrap();
+        r.pump();
+        let n = r.d.trace().len();
+        r.d.inject(fault);
+        r.advance(ms(50));
+        assert_eq!(r.stop(), Some(StopResult::Unconfirmed));
+        assert!(r.s.next_write(r.d.now()).is_none());
+        assert_eq!(r.d.trace().len(), n);
+        assert!(r.events().iter().any(|e| matches!(
+            e,
+            Event::Finished(Receipt {
+                release_result: StopResult::Unconfirmed,
+                ..
+            })
+        )));
+    }
+}
+#[test]
+fn failed_cleanup_is_never_retried() {
+    for completed in 0..3 {
+        for fault in [
+            Injection::Partial(0),
+            Injection::Block(ms(250)),
+            Injection::Unplug,
+        ] {
+            let (mut r, l) = Rig::ready(Route::Mouse);
+            r.request(&l, nudge()).unwrap();
+            r.d.inject(Injection::Partial(4));
+            r.write_one();
+            for _ in 0..completed {
+                r.write_one()
+            }
+            r.d.inject(fault);
+            r.write_one();
+            assert_eq!(r.stop(), Some(StopResult::Unconfirmed));
+            assert_eq!(r.s.state(), State::Invalid(Fault::Write));
+            assert!(r.s.next_write(r.d.now()).is_none());
+        }
+    }
+}
+#[test]
+fn response_timeout_still_cleans_up() {
+    let (mut r, l) = Rig::ready(Route::Mouse);
+    r.request(&l, nudge()).unwrap();
+    r.d.inject(Injection::DropReply);
+    r.pump();
+    let mark = r.d.trace().len();
+    r.advance(ms(200));
+    assert_eq!(&r.d.trace()[mark..], &[zero(), Observed::Center]);
+    assert_eq!(r.s.state(), State::Invalid(Fault::Timeout));
+    assert_eq!(r.stop(), Some(StopResult::HostWritten));
 }

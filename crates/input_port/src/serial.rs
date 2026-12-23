@@ -10,7 +10,7 @@ pub const SERIAL_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// 单个连接的字节传输。由同一个串口线程依次调用，一个实例按打开、读写、关闭的顺序使用。
 /// 各方法须遵守共享单调时钟 `Instant` 的绝对截止时间，发生超时应返回 `TimedOut`。
-/// 写失败可能已提交部分字节，仲裁器会废弃该连接，不会重发旧帧。
+/// 写失败可能已提交部分字节，不重发旧帧。通道仍可写时仅尝试换行、松键与归中。
 pub trait SerialTransport: Send + 'static {
     /// 打开端口。`port` 为设备名，`baud_rate` 单位位/秒，采用 8N1、无流控。
     /// 成功后可收发，失败后实例会先关闭，才会重新打开。
