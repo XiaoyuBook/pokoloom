@@ -285,15 +285,14 @@ impl ManualSession {
         self.flight = None;
         self.waiting = None;
         if let Some(operation) = self.operation.take() {
-            // The stop has released just as well as a release would have.
-            let released =
-                operation == Operation::Neutralize && result == StopResult::FirmwareProcessed;
-            let done = if released {
-                Ok(())
-            } else {
-                Err(ActionError::Closed)
+            // The stop releases just as well as a release would have. If it is
+            // not confirmed, the side taking over confirms it, or nobody does.
+            let done = match (operation, result) {
+                (Operation::Neutralize, StopResult::FirmwareProcessed) => Some(Ok(())),
+                (Operation::Neutralize, _) => None,
+                _ => Some(Err(ActionError::Closed)),
             };
-            self.events.push_back(Event::OperationDone(done))
+            self.events.extend(done.map(Event::OperationDone))
         }
         if let Some(fault) = self.invalidating.take() {
             self.events.push_back(Event::Invalid(fault))

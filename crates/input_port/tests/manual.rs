@@ -290,6 +290,73 @@ fn a_double_tap_is_two_presses() {
     }
 }
 
+/// Presses are timed from the end of the write, however long that took.
+#[test]
+fn a_slow_write_does_not_shorten_presses() {
+    for block in [40, 100, 180] {
+        let (r, lease) = Rig::new();
+        let start = r.now();
+        r.link.inject(Injection::Block(ms(block)));
+        for step in 0..4 {
+            let down = step % 2 == 0;
+            let buttons: &[PadButton] = if down { &[PadButton::A] } else { &[] };
+            let mut snapshot = hold(step + 1, buttons);
+            snapshot.left.x = if step == 0 { 1000 } else { 0 };
+            lease.submit(&snapshot).unwrap();
+            r.advance(5);
+        }
+        r.advance(400);
+        let samples = r.samples_since(start);
+        let pushed = samples.iter().filter(|s| s.pad.sticks[0] != (0, 0)).count();
+        assert!(pushed >= 2, "{block}: {pushed}");
+        let runs: Vec<_> = samples
+            .chunk_by(|a, b| a.pad.keys == b.pad.keys)
+            .map(|run| (run[0].pad.keys == A.keys, run.len()))
+            .collect();
+        let first = runs.iter().position(|run| run.0).unwrap();
+        let pattern: Vec<bool> = runs[first..].iter().map(|run| run.0).collect();
+        assert_eq!(pattern, [true, false, true, false], "{block}");
+        assert!(
+            runs[first..].iter().all(|run| run.1 >= 2),
+            "{block}: {runs:?}"
+        );
+    }
+}
+
+/// Everything released at once is still a release the console has to see.
+#[test]
+fn a_press_right_after_a_forced_release_leaves_a_gap() {
+    type Force = fn(&Rig, ManualLease) -> ManualLease;
+    let forces: [Force; 3] = [
+        |_, lease| {
+            let mut bad = hold(2, &[PadButton::A]);
+            bad.left.x = 2000;
+            assert_eq!(lease.submit(&bad), Err(SubmitError::Invalid));
+            lease
+        },
+        |r, lease| {
+            r.mode(&lease, ControlMode::Gamepad);
+            lease
+        },
+        |r, lease| {
+            drop(lease);
+            r.take()
+        },
+    ];
+    for (index, force) in forces.into_iter().enumerate() {
+        let (r, lease) = Rig::new();
+        let start = r.now();
+        lease.submit(&hold(1, &[PadButton::A])).unwrap();
+        r.advance(60);
+        let lease = force(&r, lease);
+        lease.submit(&hold(3, &[PadButton::A])).unwrap();
+        r.advance(100);
+        let (count, _, gap) = presses(&r, start, A);
+        assert_eq!(count, 2, "{index}");
+        assert!(gap >= 2, "{index}: {gap}");
+    }
+}
+
 #[test]
 fn at_most_one_press_waits() {
     for keep in [false, true] {
@@ -1113,6 +1180,40 @@ fn a_release_overtaken_by_automation_still_succeeds() {
         automation.join().unwrap().unwrap();
     });
     assert!(r.link.is_open());
+}
+
+/// The first release is written but its confirmation gets lost.
+#[test]
+fn a_release_succeeds_if_the_side_taking_over_confirms_it() {
+    let (r, lease) = Rig::new();
+    r.link.inject(Injection::DropReply);
+    thread::scope(|scope| {
+        let mark = r.trace().len();
+        let release = scope.spawn(|| lease.release());
+        while r.trace().len() < mark + 2 {
+            thread::sleep(ms(1))
+        }
+        let automation = scope.spawn(|| r.port.acquire());
+        while r.trace().len() < mark + 4 {
+            thread::sleep(ms(1))
+        }
+        // Only the confirmation of the second release has arrived so far.
+        assert!(!release.is_finished());
+        while !(release.is_finished() && automation.is_finished()) {
+            r.advance(5);
+        }
+        automation.join().unwrap().unwrap();
+        assert_eq!(release.join().unwrap(), Ok(()));
+    });
+    assert!(r.link.is_open());
+
+    // With nobody taking over, the same loss ends the connection.
+    let (r, lease) = Rig::new();
+    r.link.inject(Injection::DropReply);
+    let released = during(&r.link, || lease.release());
+    assert_eq!(released, Err(ActionError::Closed));
+    r.advance(100);
+    assert_eq!(r.closed().release, StopResult::HostWritten);
 }
 
 #[test]

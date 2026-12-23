@@ -575,6 +575,10 @@ impl<T: SerialTransport> Worker<T> {
             report_period,
             capability: DisconnectCapability::HostTimedOnly,
         });
+        // A release the previous side could not confirm: starting up has.
+        if let Some(reply) = self.operating.take() {
+            reply.send(Ok(()))
+        }
         self.join();
     }
     fn ended(&mut self, result: StopResult) {
