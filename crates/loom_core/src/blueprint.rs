@@ -253,12 +253,8 @@ impl Blueprint {
         if let Err(e) = validate_box(&self.bounds, "bounds") {
             errors.push(e);
         }
-        let origin = Point {
-            width_x: 0,
-            height_y: 0,
-            depth_z: 0,
-        };
-        if !contains_point(&self.bounds, self.anchor.as_ref().unwrap_or(&origin)) {
+        let anchor = self.anchor.as_ref().unwrap_or(&self.bounds.min);
+        if !contains_point(&self.bounds, anchor) {
             errors.push(BlueprintError::new("anchor", "must lie within bounds"));
         }
         let mut occupied = Vec::new();
@@ -506,17 +502,17 @@ fn entry_capability(
             reasons,
         };
     };
-    if !p
-        .rotation
-        .allowed_rotations
-        .as_ref()
-        .is_some_and(|a| a.contains(&u16::from(rotation)))
-    {
-        reasons.push("rotation_not_allowed".into());
-        errors.push(BlueprintError::new(
-            format!("{path}.rotation_deg"),
-            "rotation_not_allowed",
-        ));
+    match &p.rotation.allowed_rotations {
+        // Unknown permissions still have theoretical bounds for preview and validation.
+        None => reasons.push("rotation_unverified".into()),
+        Some(allowed) if !allowed.contains(&u16::from(rotation)) => {
+            reasons.push("rotation_not_allowed".into());
+            errors.push(BlueprintError::new(
+                format!("{path}.rotation_deg"),
+                "rotation_not_allowed",
+            ));
+        }
+        Some(_) => {}
     }
     let ps = &p.placement_support;
     if !ps.auto_build_supported {

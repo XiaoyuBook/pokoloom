@@ -11,7 +11,7 @@
 | `schema_version` | 固定为 `1.0.0` |
 | `catalog_ref` | `catalog_id` 和 `catalog_version` 逐字匹配当前目录；不以文件名匹配 |
 | `bounds` | 容纳所有计划占用和区域的网格盒 `{min, size}` |
-| `anchor` | 可选蓝图定位点，默认原点，必须在盒内，不能等于任一轴的上界 |
+| `anchor` | 可选蓝图定位点，省略时取 `bounds.min`。显式指定时每轴都须满足 `min ≤ anchor < min + size`。 |
 | `fills`、`entities`、`zones` | 必填数组，允许为空，分别表示填充、实体、意图区 |
 
 点和尺寸均按 `width_x / height_y / depth_z` 表达，单位为一格。点为非负 u32，尺寸为正 u32；各轴用受检加法计算上界。盒为半开区间 `[min, min + size)`，只有三个轴都存在正长度交集才重叠。以下沿 x 轴切片，另两轴相同：
@@ -23,7 +23,7 @@ flowchart LR
   B -->|"x = 1"| D["乙占 [1, 3)：第 1 格重叠"]
 ```
 
-- **填充**：`placeable_id` 只能引用目录中 1×1×1 的 placeable，不能引用 item。`bounds` 是整体填充盒。`rotation_deg` 默认为 0，仍须授权；每格应用相同的可选 `paint`。`Fill::cells()` 按 (y,z,x) 顺序惰性展开，x 最快变化。碰撞直接比较盒，不分配逐格数组。
+- **填充**：`placeable_id` 只能引用目录中 1×1×1 的 placeable，不能引用 item。`bounds` 是整体填充盒。`rotation_deg` 默认为 0，与显式角度遵循相同的校验规则；每格应用相同的可选 `paint`。`Fill::cells()` 按 (y,z,x) 顺序惰性展开，x 最快变化。碰撞直接比较盒，不分配逐格数组。
 - **实体**：`uid` 在蓝图内唯一，只用 ASCII 字母、数字、点、下划线和连字符。`placeable_id` 查目录。`rotation_deg` 必填，绕 y 顺时针（`y_cw`）取 0、90、180 或 270。`at` 是旋转后包围盒的最小角，并非游戏内转轴。尺寸只取 `rotation.bounds_by_deg`；理论尺寸不代表旋转已获授权。可调整拼接方式只查 `linking.adjustable`，不写入蓝图。
 - **涂装**：每个填充或实体的 `paint[]` 中正整数 `part` 不重复。`color`（`#RRGGBB`）只能选 `paint_parts`，非空 `pattern` 只能选 `pattern_parts`；至少一项，两者并存须同时合法。
 - **未核实扩展**：实体可带 `attach: {entity_uid, socket}`、`fine_offset`（三轴 i32）、`support_entity_uid`。引用允许前向声明，禁止自引用和悬空。扩展可往返，不参与几何求解，出现即禁施工（含全零偏移）。
@@ -31,7 +31,12 @@ flowchart LR
 
 ## Schema 通过不等于可施工
 
-先用 `Catalog::from_json_bytes` 加载通过校验的只读目录。匹配时，缺失条目、未授权旋转、非法槽位、越界、重叠和引用错误都会使整图无效。目录失配时仍可打开：只检查结构、红线、引用、锚点、区域、填充盒和实体落点；不借错误目录推算实体尺寸或涂装槽位。无论检查结果如何，失配都不允许施工。
+先用 `Catalog::from_json_bytes` 加载通过校验的只读目录。匹配时，缺失条目、非法槽位、越界、重叠和引用错误都会使整图无效。填充和实体的旋转还要区分两种情况：
+
+- **旋转未核实**（`allowed_rotations = null`）：仍按 `bounds_by_deg` 校验几何。若其余检查通过，`validate()` 和 `capability()` 均返回 `Ok`，允许编辑、预览和核算材料。条目和整图均为 `ViewOnly`，原因包含 `rotation_unverified`，不能离线或实机自动施工。
+- **所选角度不在明确的允许列表中**：这是硬错误 `rotation_not_allowed`。例如允许列表为 `[0, 90]` 时，选择 180° 会使 `validate()` 和 `capability()` 返回 `Err`。
+
+目录失配时仍可打开：只检查结构、红线、引用、锚点、区域、填充盒和实体落点；不借错误目录推算实体尺寸或涂装槽位。无论检查结果如何，失配都不允许施工。
 
 | 等级 | 条目条件 | 整图规则 |
 | --- | --- | --- |

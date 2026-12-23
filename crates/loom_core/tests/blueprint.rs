@@ -346,6 +346,59 @@ fn empty_hardware_mixed_and_disabled_plans() {
 }
 
 #[test]
+fn unverified_rotation_keeps_m1_viewable_at_every_angle() {
+    let mut raw: Value = serde_json::from_str(SAMPLE).unwrap();
+    let brick = raw["placeables"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|p| p["id"] == "blk_brick")
+        .unwrap();
+    brick["verification"]["level"] = json!("unverified");
+    brick["rotation"]["mode"] = json!("unknown");
+    brick["rotation"]["allowed_rotations"] = Value::Null;
+    brick["placement_support"]["auto_build_supported"] = json!(false);
+    brick["placement_support"]["unsupported_reason"] = json!("unverified placement");
+    let c = Catalog::from_json_str(&raw.to_string()).unwrap();
+    let mut b = ground();
+    for angle in [0, 90, 180, 270] {
+        b.fills[0].rotation_deg = RotationDeg::try_from(angle).unwrap();
+        let entries = b.validate(&c).unwrap();
+        let cap = b.capability(&c).unwrap();
+        assert_eq!(entries[0].level, ViewOnly);
+        assert_eq!(cap.level, ViewOnly);
+        for reasons in [&entries[0].reasons, &cap.reasons] {
+            assert!(reasons.iter().any(|r| r == "rotation_unverified"));
+            assert!(!reasons.iter().any(|r| r == "rotation_not_allowed"));
+        }
+    }
+}
+
+#[test]
+fn omitted_anchor_defaults_to_translated_minimum() {
+    let c = catalog();
+    let mut b = ground();
+    b.bounds.min = point(5, 2, 3);
+    b.fills[0].bounds = b.bounds.clone();
+    assert!(b.anchor.is_none());
+    b.validate(&c).unwrap();
+    b.anchor = Some(b.bounds.min.clone());
+    b.validate(&c).unwrap();
+    for outside in [
+        point(4, 2, 3),
+        point(5, 1, 3),
+        point(5, 2, 2),
+        point(15, 2, 3),
+        point(5, 3, 3),
+        point(5, 2, 13),
+        point(16, 2, 3),
+    ] {
+        b.anchor = Some(outside);
+        error(&b, &c, "within bounds");
+    }
+}
+
+#[test]
 fn disabled_samples_and_unauthorized_rotations_fail_closed() {
     let mut raw: Value = serde_json::from_str(SAMPLE).unwrap();
     let ps = &mut raw["placeables"][0]["placement_support"];
@@ -362,10 +415,11 @@ fn disabled_samples_and_unauthorized_rotations_fail_closed() {
     e.paint.clear();
     e.placeable_id = "set_gazebo_01".into();
     b.entities.push(e);
-    let report = b.diagnose(&c);
-    assert_eq!(report.entries[0].level, ViewOnly);
-    for code in ["multi_part_set", "rotation_not_allowed"] {
-        assert!(report.entries[0].reasons.iter().any(|r| r == code));
+    let entries = b.validate(&c).unwrap();
+    assert_eq!(entries[0].level, ViewOnly);
+    assert_eq!(b.capability(&c).unwrap().level, ViewOnly);
+    for code in ["multi_part_set", "rotation_unverified"] {
+        assert!(entries[0].reasons.iter().any(|r| r == code));
     }
     b.entities[0].placeable_id = "furn_table_2x1x2".into();
     b.entities[0].rotation_deg = RotationDeg::D180;
