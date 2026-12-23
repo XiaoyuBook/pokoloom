@@ -22,7 +22,8 @@ based on the public v1.7 serial protocol and Issue #19, not firmware source.
 
 The second phase (`port.rs`, `worker.rs`, `sim/transport.rs`, `bin/pokoloom-input.rs`) is
 original code. No further upstream files were imported; `controller_port`'s worker was not
-copied. `serial.rs` additionally states RTS and DTR as inactive after opening the port.
+copied. `serial.rs` additionally states RTS and DTR as inactive after opening the port. Its
+line reading was removed later: each device splits the raw bytes itself.
 
 ## Issue #27: input_port EasyCon core
 
@@ -40,7 +41,7 @@ reports the short license notice as "Other". Follow-up commits changed:
   `76cdb216d00fc5e0fb8510dede85390a6c5f3d40` (GPL-3.0).
 - Dropped: blocking serial exchange, error mapping, polar stick conversion, serde
   and specta derives, the controller thread, keyboard channel, recording and mock.
-- Rewritten: pad types (`manual.rs`), session reducer and simulator. The upstream
+- Rewritten: pad types (`pad.rs`), session reducer and simulator. The upstream
   controller sent only a hello after reconnecting, leaving a key held from before
   the disconnect; every connection here writes neutral before and after the hello.
 

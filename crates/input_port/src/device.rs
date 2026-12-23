@@ -85,7 +85,7 @@ pub(crate) trait Device: Send {
 
     /// Present while the manual side runs.
     fn manual(&self) -> Option<ManualView>;
-    /// False if somebody else holds it, or the side is not up.
+    /// False if it is free but not up yet; `Ready` follows then.
     fn acquire_manual(&mut self) -> bool;
     /// `Neutralize` also gives up ownership.
     fn operate(&mut self, operation: Operation, now: Duration) -> Result<(), ActionError>;

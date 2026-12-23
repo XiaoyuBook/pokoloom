@@ -448,7 +448,6 @@ impl InputPort {
         let worker = Worker::new(
             device,
             route,
-            name,
             transport,
             time.clone(),
             shared.clone(),
@@ -457,7 +456,7 @@ impl InputPort {
         );
         thread::Builder::new()
             .name("input-port".into())
-            .spawn(move || worker.run())
+            .spawn(move || worker.run(name))
             .map_err(|_| ConnectError::Thread)?;
         let settled = shared.wait(CONNECT_GUARD, |progress| match progress.phase {
             Phase::Connecting => None,

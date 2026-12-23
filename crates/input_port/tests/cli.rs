@@ -134,3 +134,33 @@ fn a_closed_output_does_not_change_the_exit_code() {
         assert_eq!(child.wait().unwrap().code(), Some(code), "{script}");
     }
 }
+#[test]
+fn the_other_board_runs_the_same_script() {
+    let run = |route: &str, script: &str| {
+        let mut child = Command::new(env!("CARGO_BIN_EXE_pokoloom-input"))
+            .args(["--sim", "--device", "easycon", "--route", route])
+            .args("--place-button A --place-hold-ms 60 --max-move-ms 500".split(' '))
+            .args("--max-axis 900 --max-nudge 1 --mouse-gain 240".split(' '))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut stdin = child.stdin.take().unwrap();
+        // The process may already have refused its options.
+        let _ = stdin.write_all(script.as_bytes());
+        drop(stdin);
+        let output = child.wait_with_output().unwrap();
+        let text = String::from_utf8(output.stdout).unwrap();
+        (output.status.code(), text)
+    };
+    let (code, text) = run("controller", "steer 500 0 100\nwait 50\ntap-place\nquit\n");
+    assert_eq!(code, Some(0), "{text}");
+    assert!(text.contains("EasyCon") && text.contains("不会自动松键"));
+    assert_eq!(text.matches("已完成").count(), 2, "{text}");
+    assert!(
+        text.contains("已停止；松键已写入串口，固件未确认"),
+        "{text}"
+    );
+    let (code, text) = run("mouse", "status\n");
+    assert_eq!(code, Some(2), "{text}");
+}

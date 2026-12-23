@@ -154,7 +154,9 @@ impl Device for EasyCon {
         })
     }
     fn acquire_manual(&mut self) -> bool {
-        self.session.acquire_manual()
+        // Input refused as `Busy` would be used up, so wait for the release to end.
+        self.switching |= self.session.state() == State::Ready && !self.session.is_settled();
+        !self.switching && self.session.acquire_manual()
     }
     fn operate(&mut self, operation: Operation, _: Duration) -> Result<(), ActionError> {
         let kept = match operation {

@@ -26,6 +26,8 @@ pub enum Trap {
     /// Reads fail while the port stays open.
     BrokenRead,
     Open,
+    /// The port opens, then the thread panics.
+    AfterOpen,
     Hang,
     /// The driver gives up before the deadline; how much was sent is unknown.
     EarlyTimeout,
@@ -47,19 +49,21 @@ impl Traps {
         found.map(|i| armed.remove(i)).is_some()
     }
 }
-pub struct Trapped(pub SimSerialTransport, pub Traps, pub SimLink);
-impl Trapped {
+pub struct Trapped<T = SimSerialTransport, C = SimLink>(pub T, pub Traps, pub C);
+impl<T, C> Trapped<T, C> {
     fn note(&self, call: &'static str) {
         self.1.calls.lock().unwrap().push(call)
     }
 }
-impl SerialTransport for Trapped {
+impl<T: SerialTransport, C: Clock> SerialTransport for Trapped<T, C> {
     fn open(&mut self, port: &str, baud: u32, deadline: Instant) -> io::Result<()> {
         self.note("open");
         if self.1.hit(Trap::Open) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        self.0.open(port, baud, deadline)
+        let result = self.0.open(port, baud, deadline);
+        assert!(!self.1.hit(Trap::AfterOpen), "injected panic");
+        result
     }
     fn write_all(&mut self, frame: Frame, deadline: Instant) -> io::Result<()> {
         self.note("write");

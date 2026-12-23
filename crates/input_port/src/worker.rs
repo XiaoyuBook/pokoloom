@@ -92,7 +92,6 @@ impl<T: SerialTransport> Worker<T> {
     pub fn new(
         device: Box<dyn Device>,
         route: Option<Route>,
-        port: String,
         transport: T,
         time: Timebase,
         shared: Arc<Shared>,
@@ -103,7 +102,7 @@ impl<T: SerialTransport> Worker<T> {
             device,
             capabilities: desk.capabilities(),
             route,
-            port,
+            port: String::new(),
             link: 0,
             opened: false,
             open_error: None,
@@ -124,7 +123,8 @@ impl<T: SerialTransport> Worker<T> {
             release: None,
         }
     }
-    pub fn run(mut self) {
+    pub fn run(mut self, port: String) {
+        self.port = port;
         let side = if self.device.supports(Side::Manual) {
             Side::Manual
         } else {
@@ -299,7 +299,7 @@ impl<T: SerialTransport> Worker<T> {
         match self.device.manual() {
             Some(manual) if manual.owned => reply.send(Err(Error::Busy)),
             Some(_) if self.device.acquire_manual() => reply.send(Ok(())),
-            // Still starting, after automation did not qualify.
+            // Still starting, after automation did not qualify, or releasing.
             Some(_) => self.joining = Some(reply),
             None => self.change_to(Side::Manual, reply),
         }

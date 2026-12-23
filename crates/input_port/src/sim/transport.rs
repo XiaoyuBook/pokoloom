@@ -178,6 +178,10 @@ impl<B: Board> SimLink<B> {
     pub fn with_device<R>(&self, f: impl FnOnce(&B) -> R) -> R {
         f(&self.lock().device)
     }
+    /// For what no fault covers, such as plugging a cable back in.
+    pub fn with_device_mut<R>(&self, f: impl FnOnce(&mut B) -> R) -> R {
+        f(&mut self.lock().device)
+    }
     pub fn is_open(&self) -> bool {
         self.lock().open
     }
