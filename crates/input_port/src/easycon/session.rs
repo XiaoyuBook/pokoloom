@@ -15,7 +15,13 @@
 //! - Keep reading, and report every read through [`Session::on_bytes`], also
 //!   one that found nothing. The session never concludes "no complaint from the
 //!   board" from the clock alone, so without reads it neither becomes ready nor
-//!   finishes stopping. Report a failed read through [`Session::disconnect`].
+//!   finishes stopping.
+//! - Report a failed read through [`Session::read_failed`] and keep performing
+//!   the writes that follow: the port may still carry the release. Use
+//!   [`Session::disconnect`] only when the handle itself is gone, because
+//!   nothing is written after it.
+//! - Put your own overall time limit on [`Session::stop`]. When it runs out,
+//!   treat the release as unconfirmed.
 //! - Close the port once the state is `Stopped` or `Invalid`. That includes a
 //!   port whose opening succeeds only after that point, when its result is
 //!   ignored here. A port that opened late but was reported in time may be
@@ -39,6 +45,8 @@ const LATE_RESULT: Duration = Duration::from_millis(200);
 const REPLY_WINDOW: Duration = Duration::from_millis(50);
 /// Two of these are the shortest press or gap, matching EasyCon's 30 ms
 /// report interval. The board does not disclose its real period.
+/// Gaps count from the finished host write, not from the wire. At 9600 baud,
+/// three packets (two releases and the next movement) take about 25 ms.
 const REPORT_PERIOD: Duration = Duration::from_millis(15);
 /// A manual state is dropped unless the UI repeats it within this time.
 pub const MANUAL_KEEPALIVE: Duration = Duration::from_millis(500);
@@ -60,6 +68,7 @@ pub enum Fault {
     Write,
     Timeout,
     Disconnected,
+    Read,
     /// The board refuses reports because it is running its own script.
     Refused,
     UnexpectedReply,
@@ -163,6 +172,8 @@ pub struct Session {
     /// The board answered hello on this link.
     verified: bool,
     refused: bool,
+    /// Reads failed, so the board's complaints can no longer be heard.
+    deaf: bool,
     /// The last reply during a stop was a complaint, so neutral may be spoiled.
     spoiled: bool,
     stop_retries: u8,
@@ -199,6 +210,7 @@ impl Session {
             baud: 0,
             verified: false,
             refused: false,
+            deaf: false,
             spoiled: false,
             stop_retries: 0,
             next: None,
@@ -242,6 +254,7 @@ impl Session {
         self.baud = 0;
         self.verified = false;
         self.refused = false;
+        self.deaf = false;
         self.next = Some(Step::Open);
         Ok(self.generation)
     }
@@ -382,7 +395,22 @@ impl Session {
         self.tick(now);
         self.last_stop.map(|(_, result)| result)
     }
-    /// The handle identified by `link` is gone.
+    /// Reading from `link` failed, but the handle still exists. Stops like any
+    /// fault, writing neutral without waiting for replies. The result can only
+    /// be unconfirmed.
+    pub fn read_failed(&mut self, link: u64, now: Duration) {
+        if link != self.link || !self.link_open {
+            return;
+        }
+        self.deaf = true;
+        if self.state != State::Stopping {
+            self.begin_stop(Some(Fault::Read))
+        } else if self.waiting.is_some() {
+            self.stopped(ReleaseResult::Unconfirmed)
+        }
+        self.tick(now);
+    }
+    /// The handle identified by `link` is gone. No release can be written any more.
     pub fn disconnect(&mut self, link: u64) {
         if link == self.link && self.link_open {
             self.link_lost(Fault::Disconnected)
@@ -599,6 +627,7 @@ impl Session {
         match self.state {
             State::Stopping => match step {
                 Step::StopFlush if written => self.next = Some(Step::StopZero),
+                Step::StopZero if written && self.deaf => self.stopped(ReleaseResult::Unconfirmed),
                 Step::StopZero if written => {
                     self.waiting = Some((Wait::Stop, self.now.saturating_add(REPLY_WINDOW)))
                 }

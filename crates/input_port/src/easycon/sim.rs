@@ -17,11 +17,20 @@ pub enum Injection {
     Unplug,
     /// The board reboots: neutral outputs, empty parser. The host link stays up.
     Restart,
+    /// Reads fail until the port is reopened. Writes still get through.
+    ReadFails,
     DropReply,
     DelayReply(Duration),
     CorruptReply(u8),
     /// An on-board script starts or ends. While running, reports are refused.
     Script(bool),
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReadFailure {
+    Timeout,
+    /// Reading is broken, but the port still takes writes.
+    Failed,
+    Disconnected,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Report {
@@ -61,17 +70,22 @@ pub struct SimEasyCon {
     host_baud: Option<u32>,
     plugged: bool,
     packet: Vec<u8>,
+    /// Which write each byte of `packet` came from.
+    origins: Vec<u64>,
+    writes: u64,
     ready: bool,
     script: bool,
     report: Report,
     replies: VecDeque<(Duration, u8)>,
     samples: Vec<Sample>,
     trace: Vec<(Duration, Observed)>,
+    spliced: Vec<bool>,
     opens: Vec<u32>,
     block: Duration,
     lost_completion: bool,
     partial: Option<usize>,
     lose_byte: Option<usize>,
+    read_fails: bool,
     drop_reply: bool,
     delay: Duration,
     corrupt: Option<u8>,
@@ -88,17 +102,21 @@ impl SimEasyCon {
             host_baud: None,
             plugged: true,
             packet: vec![],
+            origins: vec![],
+            writes: 0,
             ready: false,
             script: false,
             report: Report::NEUTRAL,
             replies: VecDeque::new(),
             samples: vec![],
             trace: vec![],
+            spliced: vec![],
             opens: vec![],
             block: Duration::ZERO,
             lost_completion: false,
             partial: None,
             lose_byte: None,
+            read_fails: false,
             drop_reply: false,
             delay: Duration::ZERO,
             corrupt: None,
@@ -115,6 +133,11 @@ impl SimEasyCon {
     }
     pub fn trace(&self) -> &[(Duration, Observed)] {
         &self.trace
+    }
+    /// Whether packet `index` of the trace mixes bytes of several writes. That
+    /// takes a damaged wire, so its content is not what the driver sent.
+    pub fn spliced(&self, index: usize) -> bool {
+        self.spliced[index]
     }
     pub fn opens(&self) -> &[u32] {
         &self.opens
@@ -144,11 +167,13 @@ impl SimEasyCon {
             }
             Restart => {
                 self.packet.clear();
+                self.origins.clear();
                 self.ready = false;
                 self.script = false;
                 self.report = Report::NEUTRAL;
                 self.replies.clear();
             }
+            ReadFails => self.read_fails = true,
             DropReply => self.drop_reply = true,
             DelayReply(d) => self.delay = d,
             CorruptReply(b) => self.corrupt = Some(b),
@@ -169,6 +194,7 @@ impl SimEasyCon {
     /// Reopening discards unread input. Board state, including a half packet, survives.
     pub fn open_at(&mut self, baud: u32, deadline: Duration) -> Result<(), Failure> {
         self.host_baud = None;
+        self.read_fails = false;
         self.replies.clear();
         self.opens.push(baud);
         if !self.plugged {
@@ -190,6 +216,7 @@ impl SimEasyCon {
         self.advance_to(finish);
         let sent = self.partial.take().unwrap_or(usize::MAX).min(frame.0.len());
         let lost = self.lose_byte.take();
+        self.writes += 1;
         for (i, &byte) in frame.0[..sent].iter().enumerate() {
             if lost == Some(i) {
                 continue;
@@ -208,9 +235,12 @@ impl SimEasyCon {
         Ok(())
     }
     /// Bytes available by `deadline`, or a timeout once the clock has reached it.
-    pub fn read_at(&mut self, deadline: Duration) -> Result<Vec<u8>, Failure> {
+    pub fn read_at(&mut self, deadline: Duration) -> Result<Vec<u8>, ReadFailure> {
         if self.host_baud.is_none() {
-            return Err(Failure::Disconnected);
+            return Err(ReadFailure::Disconnected);
+        }
+        if self.read_fails {
+            return Err(ReadFailure::Failed);
         }
         if let Some(&(due, _)) = self.replies.front()
             && due <= deadline
@@ -226,7 +256,7 @@ impl SimEasyCon {
             return Ok(bytes);
         }
         self.advance_to(self.now.max(deadline));
-        Err(Failure::Timeout)
+        Err(ReadFailure::Timeout)
     }
     fn reply(&mut self, byte: u8) {
         let due = self.now.saturating_add(std::mem::take(&mut self.delay));
@@ -238,13 +268,16 @@ impl SimEasyCon {
     }
     fn receive(&mut self, byte: u8) {
         self.packet.push(byte);
+        self.origins.push(self.writes);
         if byte < 0x80 {
             if self.packet.len() == 20 {
                 self.packet.clear();
+                self.origins.clear();
             }
             return;
         }
         let packet = std::mem::take(&mut self.packet);
+        let origins = std::mem::take(&mut self.origins);
         // READY changes only the next packet and is never answered.
         if byte == 0xA5 && packet.len() != 8 && (packet.len() == 1 || self.ready) {
             self.ready = true;
@@ -267,6 +300,7 @@ impl SimEasyCon {
             (Observed::Discarded, packet.len() as u8)
         };
         self.trace.push((self.now, observed));
+        self.spliced.push(origins.iter().any(|w| *w != origins[0]));
         self.reply(reply);
     }
 }

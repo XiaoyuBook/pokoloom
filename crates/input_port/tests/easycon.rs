@@ -47,6 +47,8 @@ struct Rig {
     link: u64,
     /// Which half of the owner loop comes first. Both orders must be safe.
     read_first: bool,
+    /// A read failed since the port was last opened.
+    read_failed: bool,
 }
 impl Rig {
     fn new(baud: u32) -> Self {
@@ -58,6 +60,7 @@ impl Rig {
             grant,
             link: 0,
             read_first: false,
+            read_failed: false,
         }
     }
     fn ready() -> (Self, Lease) {
@@ -77,20 +80,39 @@ impl Rig {
         match io {
             Io::Open(o) => {
                 self.link = o.link;
+                self.read_failed = false;
                 let opened = self.d.open_at(o.baud_rate, o.deadline).is_ok();
                 self.s.on_open_result(o.open_id, opened, self.d.now());
             }
             Io::Write(w) => {
+                let stopping = self.s.state() == State::Stopping;
+                let first = self.d.trace().len();
                 let result = match self.d.write_at(w.frame, w.deadline) {
                     Ok(()) => WriteResult::Written,
                     Err(Failure::Timeout) => WriteResult::TimedOut,
                     Err(Failure::Partial) => WriteResult::Failed,
                     Err(Failure::Disconnected) => WriteResult::Disconnected,
                 };
+                if stopping {
+                    self.assert_neutral_since(first);
+                }
                 self.s.on_write_result(w.write_id, result, self.d.now());
             }
         }
         true
+    }
+    /// Every complete packet counts, applied or refused. The one exception is a
+    /// packet the wire pieced together from a cut-off press and a damaged
+    /// neutral: only its first byte is stale, which holds the high button bits.
+    fn assert_neutral_since(&self, first: usize) {
+        for (i, (_, o)) in self.d.trace().iter().enumerate().skip(first) {
+            if let Observed::Applied(p) | Observed::Refused(p) = o {
+                assert!(
+                    *p == Report::NEUTRAL || (self.d.spliced(i) && p.buttons & 0x1FF == 0),
+                    "pressed while stopping: {p:?}"
+                );
+            }
+        }
     }
     fn pump(&mut self) {
         for _ in 0..50 {
@@ -102,11 +124,16 @@ impl Rig {
                     self.s.on_bytes(self.link, &bytes, self.d.now());
                     false
                 }
-                Err(Failure::Disconnected) => {
+                Err(ReadFailure::Failed) => {
+                    self.read_failed = true;
+                    self.s.read_failed(self.link, self.d.now());
+                    true
+                }
+                Err(ReadFailure::Disconnected) => {
                     self.s.disconnect(self.link);
                     true
                 }
-                Err(_) => {
+                Err(ReadFailure::Timeout) => {
                     self.s.on_bytes(self.link, &[], self.d.now());
                     true
                 }
@@ -703,6 +730,74 @@ fn a_byte_lost_before_the_hello_is_corrected_before_ready() {
     }
 }
 
+/// The port still takes writes, so a failed read must not cancel the release.
+#[test]
+fn regression_a_failed_read_still_releases() {
+    for read_first in [false, true] {
+        let (mut r, lease) = Rig::ready();
+        r.read_first = read_first;
+        r.request(&lease, place(1)).unwrap();
+        assert!(r.step());
+        assert_eq!(r.d.report().buttons, A);
+        r.d.inject(Injection::ReadFails);
+        // No reply can be awaited, so this ends without the clock moving.
+        r.pump();
+        assert_eq!(r.d.report(), Report::NEUTRAL);
+        assert_eq!(r.s.state(), State::Invalid(Fault::Read));
+        assert_eq!(r.request(&lease, place(2)), Err(Error::StaleLease));
+        assert!(matches!(
+            r.events()[..],
+            [
+                Event::Finished(Receipt {
+                    release_result: ReleaseResult::Unconfirmed,
+                    ..
+                }),
+                Event::Invalid(Fault::Read),
+                Event::Stopped(ReleaseResult::Unconfirmed)
+            ]
+        ));
+        r.s.connect(r.d.now()).unwrap();
+        r.run(ms(100));
+        r.stop();
+        r.run(ms(100));
+        assert_eq!(r.stop(), Some(ReleaseResult::HostWritten));
+    }
+}
+
+#[test]
+fn a_failed_read_at_any_moment_ends_unconfirmed_without_more_reads() {
+    // While stopping: before, between and after the two neutral writes.
+    for steps in 0..=2 {
+        let (mut r, lease) = Rig::ready();
+        r.request(&lease, steer(400)).unwrap();
+        r.run(ms(10));
+        r.stop();
+        for _ in 0..steps {
+            assert!(r.step());
+        }
+        r.s.read_failed(r.link, r.d.now());
+        while r.step() {}
+        assert_eq!(r.stop(), Some(ReleaseResult::Unconfirmed), "{steps}");
+        assert_eq!(r.d.report(), Report::NEUTRAL);
+    }
+    // While connecting, including before anything was written.
+    for steps in 1..=4 {
+        let mut r = Rig::new(115_200);
+        for _ in 0..steps {
+            r.step();
+        }
+        r.s.read_failed(r.link, r.d.now());
+        while r.step() {}
+        assert_eq!(r.s.state(), State::Invalid(Fault::Read), "{steps}");
+        assert!(r.applied().ends_with(&[Report::NEUTRAL; 2]));
+        assert_eq!(r.d.opens(), [115_200]);
+    }
+    // A closed or superseded handle no longer matters.
+    let (mut r, _lease) = Rig::ready();
+    r.s.read_failed(r.link - 1, r.d.now());
+    assert_eq!(r.s.state(), State::Ready);
+}
+
 #[test]
 fn stop_notices_that_its_neutral_was_spoiled() {
     // Losing the last byte of the first neutral spoils the second as well.
@@ -786,7 +881,7 @@ fn stall(r: &mut Rig, rng: &mut SplitMix64, history: &mut Vec<String>) {
 
 fn random_fault(rng: &mut SplitMix64) -> Injection {
     use Injection::*;
-    match rng.pick(13) {
+    match rng.pick(14) {
         0 => Block(ms(rng.pick(300))),
         1 => LostCompletion,
         2 | 3 => Partial(rng.pick(8) as usize),
@@ -795,7 +890,8 @@ fn random_fault(rng: &mut SplitMix64) -> Injection {
         7 => DropReply,
         8 => DelayReply(ms(rng.pick(400))),
         9 => LoseByte(rng.pick(8) as usize),
-        10 | 11 => Script(rng.pick(3) > 0),
+        10 => ReadFails,
+        11 | 12 => Script(rng.pick(3) > 0),
         _ => CorruptReply(rng.next() as u8),
     }
 }
@@ -808,6 +904,7 @@ fn automation(rng: &mut SplitMix64, history: &mut Vec<String>) {
     // Without the board's complaint a failed release cannot be known: when a
     // reply is delayed past every window, or lost on top of a lost byte.
     let (mut late_reply, mut lost_reply, mut lost_byte) = (false, false, false);
+    let mut script_ran = false;
     let mut lease: Option<Lease> = None;
     let mut old: Vec<Lease> = vec![];
     let mut presses = 0;
@@ -854,6 +951,7 @@ fn automation(rng: &mut SplitMix64, history: &mut Vec<String>) {
                     Injection::DelayReply(_) => late_reply = true,
                     Injection::DropReply | Injection::CorruptReply(_) => lost_reply = true,
                     Injection::LoseByte(_) => lost_byte = true,
+                    Injection::Script(true) => script_ran = true,
                     _ => {}
                 }
                 r.d.inject(fault);
@@ -869,14 +967,7 @@ fn automation(rng: &mut SplitMix64, history: &mut Vec<String>) {
                 let settled = r.stop();
                 stall(&mut r, rng, history);
                 r.run(ms(1500));
-                for (_, o) in &r.d.trace()[n..] {
-                    if let Observed::Applied(report) = o {
-                        assert!(
-                            *report == Report::NEUTRAL || (lost_byte && report.buttons == 0),
-                            "pressed after stop: {report:?}"
-                        );
-                    }
-                }
+                r.assert_neutral_since(n);
                 assert!(r.stop().is_some(), "stop must conclude");
                 assert!(settled.is_none() || settled == r.stop());
                 old.extend(lease.take());
@@ -890,6 +981,7 @@ fn automation(rng: &mut SplitMix64, history: &mut Vec<String>) {
                 r.d.replug();
                 r.d.inject(Injection::Script(false));
                 (late_reply, lost_reply, lost_byte) = (false, false, false);
+                script_ran = false;
                 let n = r.d.trace().len();
                 r.s.connect(r.d.now()).unwrap();
                 old.extend(lease.take());
@@ -910,12 +1002,12 @@ fn automation(rng: &mut SplitMix64, history: &mut Vec<String>) {
             10 => stall(&mut r, rng, history),
             _ => r.run(ms(rng.pick(120))),
         }
-        for (_, o) in &r.d.trace()[seen..] {
+        for (i, (_, o)) in r.d.trace().iter().enumerate().skip(seen) {
             if let Observed::Applied(p) = o
                 && *p != Report::NEUTRAL
             {
                 presses += u32::from(p.buttons == A);
-                if lost_byte && p.buttons == 0 {
+                if lost_byte && r.d.spliced(i) && p.buttons == 0 {
                     // A neutral cut short can line up with leftovers and tilt a
                     // stick for one packet. That is the wire, not the driver.
                     continue;
@@ -931,7 +1023,7 @@ fn automation(rng: &mut SplitMix64, history: &mut Vec<String>) {
                 );
             }
         }
-        let complaint_lost = late_reply || (lost_reply && lost_byte);
+        let complaint_lost = (late_reply && (lost_byte || script_ran)) || (lost_reply && lost_byte);
         // While the link works, no hold outlives its deadline. After it is
         // lost nothing can be promised, except that we never claim otherwise.
         if r.s.state() == State::Ready && r.d.now() > due {
@@ -941,6 +1033,7 @@ fn automation(rng: &mut SplitMix64, history: &mut Vec<String>) {
             }
         }
         for event in r.events() {
+            assert!(!(r.read_failed && event == Event::Stopped(ReleaseResult::HostWritten)));
             if event == Event::Stopped(ReleaseResult::HostWritten) && !complaint_lost {
                 assert_eq!(r.d.report(), Report::NEUTRAL, "false release claim");
             }
