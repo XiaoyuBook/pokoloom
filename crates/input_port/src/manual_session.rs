@@ -284,9 +284,16 @@ impl ManualSession {
         self.script.clear();
         self.flight = None;
         self.waiting = None;
-        if self.operation.take().is_some() {
-            let closed = Event::OperationDone(Err(ActionError::Closed));
-            self.events.push_back(closed)
+        if let Some(operation) = self.operation.take() {
+            // The stop has released just as well as a release would have.
+            let released =
+                operation == Operation::Neutralize && result == StopResult::FirmwareProcessed;
+            let done = if released {
+                Ok(())
+            } else {
+                Err(ActionError::Closed)
+            };
+            self.events.push_back(Event::OperationDone(done))
         }
         if let Some(fault) = self.invalidating.take() {
             self.events.push_back(Event::Invalid(fault))
@@ -332,7 +339,8 @@ impl ManualSession {
         let ready = self.state == State::Ready && self.operation.is_none();
         if ready {
             // Before the reply check: input must stay fresh during a listing.
-            let (output, pointer) = self.desk.output(self.now);
+            let (output, pointer) = self.desk.output(self.written, self.now);
+            let output = twinjoy::for_sides(output, self.periods.map(|p| p.is_some()));
             let refresh = !output.is_neutral() && self.now >= self.refresh_at;
             if output != self.written || refresh {
                 return Some(Step::Pad(output));
@@ -417,7 +425,6 @@ impl ManualSession {
             Step::Pad(state) => {
                 self.written = state;
                 self.refresh_at = self.now.saturating_add(REFRESH);
-                self.desk.note_written(state, self.now);
             }
             Step::Zero => self.written = PadState::default(),
             Step::Center => self.travelled = 0,
@@ -476,8 +483,8 @@ impl ManualSession {
                 self.seen.motion = true;
             }
             BoardReply::Side(index, period) => {
-                // What was held must not reappear when that side returns.
-                if self.periods[index].is_some() && period.is_none() {
+                // Nothing from before may be pressed on a side that returns.
+                if self.periods[index].is_some() != period.is_some() {
                     self.desk.clear()
                 }
                 self.periods[index] = period;

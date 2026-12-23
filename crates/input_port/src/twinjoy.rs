@@ -1,8 +1,7 @@
 //! TwinJoy SERIAL.md @ 3b95b6e, v1.7 only. No raw command escape hatch.
 use crate::{
     Frame,
-    link::Fault,
-    manual::{ControlMode, Grip, HostAction, PadButton, PadState, Refusal, StickPosition},
+    manual::{Buttons, ControlMode, Grip, HostAction, PadButton, PadState, Refusal, StickPosition},
     policy::{Button, Pointer, Route},
 };
 use core::time::Duration;
@@ -109,6 +108,23 @@ fn masks(pad: PadState) -> (u16, u16) {
     }
     (left, right)
 }
+/// The state without the parts whose side is away. The firmware remembers a
+/// frame for a missing side, so sending one could press on a side just back.
+pub(crate) fn for_sides(pad: PadState, [left, right]: [bool; 2]) -> PadState {
+    let on_left = |button| {
+        masks(PadState {
+            buttons: Buttons::NONE.with(button),
+            ..pad
+        })
+        .0 != 0
+    };
+    let here = |button: &PadButton| if on_left(*button) { left } else { right };
+    PadState {
+        buttons: pad.buttons.iter().filter(here).collect(),
+        left: if left { pad.left } else { Default::default() },
+        right: if right { pad.right } else { Default::default() },
+    }
+}
 fn dual(left: u16, x: i16, y: i16, right: u16) -> String {
     format!("D {left:X} {x} {y} {right:X} 0 0")
 }
@@ -145,6 +161,22 @@ pub(crate) enum Reply {
     Motion(Motion),
     Log,
 }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Fault {
+    Version,
+    NotReady,
+    Grip,
+    Malformed,
+    Configuration,
+    CounterRollback,
+    MoveCount,
+    Limits,
+    Write,
+    Disconnected,
+    Timeout,
+    UnexpectedReply,
+}
+
 struct Fields<'a>(&'a str);
 impl Fields<'_> {
     fn get(&self, key: &str) -> Result<&str, Fault> {

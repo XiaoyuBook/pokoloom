@@ -113,7 +113,8 @@ impl PadState {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct LockRequest {
     /// Increases with every new lock on a connection. Repeating an id can only
-    /// shorten that lock, and an id that has ended never comes back.
+    /// shorten that lock. An id that has ended is ignored without an error;
+    /// [`crate::port::ManualLease::locks`] tells which locks are in effect.
     pub id: u64,
     pub button: PadButton,
     pub remaining: Duration,
@@ -131,7 +132,8 @@ pub struct Snapshot {
     pub right: StickPosition,
     /// Running total since the connection was made, right and down positive.
     /// Only the difference to the previous snapshot moves the pointer. What a
-    /// refused snapshot added is dropped, never caught up later.
+    /// refused snapshot added is dropped, never caught up later. Movement
+    /// while the console is away is not guaranteed to arrive either.
     pub pointer: (i64, i64),
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -254,50 +256,152 @@ pub(crate) struct Lock {
     pub button: PadButton,
     pub until: Duration,
 }
-/// Keeps a new press alive until the console must have sampled it.
+/// One button as the console is meant to see it. Every press, and every gap
+/// between two presses, lasts long enough to be sampled.
 #[derive(Clone, Copy, Debug)]
-struct Latch {
-    button: PadButton,
+struct Key {
+    down: bool,
+    /// The current level may end from here on. `None` until it was written.
+    until: Option<Duration>,
+    /// Changes of level still to follow the current one.
+    waiting: u8,
+}
+impl Key {
+    const UP: Self = Self {
+        down: false,
+        until: Some(Duration::ZERO),
+        waiting: 0,
+    };
+    fn want(&mut self, down: bool) {
+        if down == (self.down ^ (self.waiting % 2 == 1)) {
+            return;
+        }
+        self.waiting += 1;
+        // At most one press waits. A further one merges into it.
+        if self.waiting > 2 + u8::from(self.down) {
+            self.waiting -= 2
+        }
+    }
+    fn output(&mut self, written: bool, now: Duration, min_hold: Duration) -> bool {
+        if self.until.is_none() && written == self.down {
+            self.until = Some(now.saturating_add(min_hold))
+        }
+        if self.waiting > 0 && self.until.is_some_and(|at| now >= at) {
+            self.waiting -= 1;
+            self.down = !self.down;
+            self.until = None;
+        }
+        self.down
+    }
+    fn release(&mut self) {
+        self.waiting = 0;
+        if self.down {
+            self.down = false;
+            self.until = None;
+        }
+    }
+}
+/// One stick. Leaving neutral lasts long enough to be sampled; movement
+/// between other positions is passed on at once.
+#[derive(Clone, Copy, Debug, Default)]
+struct Push {
+    target: StickPosition,
+    /// The last position away from neutral.
+    away: StickPosition,
+    /// Left neutral, but not written yet.
+    unwritten: bool,
     until: Duration,
-    written: bool,
+}
+impl Push {
+    fn want(&mut self, target: StickPosition) {
+        if target != StickPosition::default() {
+            self.unwritten |= self.target == StickPosition::default();
+            self.away = target;
+        }
+        self.target = target;
+    }
+    fn output(
+        &mut self,
+        written: StickPosition,
+        now: Duration,
+        min_hold: Duration,
+    ) -> StickPosition {
+        if self.unwritten && written == self.away {
+            self.unwritten = false;
+            self.until = now.saturating_add(min_hold);
+        }
+        if self.unwritten || now < self.until {
+            self.away
+        } else {
+            self.target
+        }
+    }
 }
 /// Pure input rules, shared by every device. The owner supplies the time.
 #[derive(Debug)]
 struct Input {
     resume: ResumePoint,
-    live: PadState,
+    /// Held without a lock.
+    live: Buttons,
     expires: Option<Duration>,
     locks: Vec<Lock>,
-    latches: Vec<Latch>,
+    keys: [Key; PadButton::ALL.len()],
+    sticks: [Push; 2],
     min_hold: Duration,
     pending: (i32, i32),
 }
 impl Input {
     /// Release everything at once. Used up ids and distances stay used up.
     fn clear(&mut self) {
-        self.live = PadState::default();
-        self.expires = None;
+        self.lapse();
         self.locks.clear();
-        self.latches.clear();
+        self.keys.iter_mut().for_each(Key::release);
         self.pending = (0, 0);
     }
-    fn tick(&mut self, now: Duration) {
-        if self.expires.is_some_and(|at| now >= at) {
-            self.live = PadState::default();
-            self.expires = None;
+    /// Release what is not locked, presses still waiting included.
+    fn lapse(&mut self) {
+        self.live = Buttons::NONE;
+        self.expires = None;
+        self.sticks = Default::default();
+        let held = self.held();
+        for (key, button) in self.keys.iter_mut().zip(PadButton::ALL) {
+            if !held.contains(button) {
+                key.release()
+            }
         }
+    }
+    fn tick(&mut self, now: Duration) {
         self.locks.retain(|lock| now < lock.until);
-        self.latches.retain(|latch| now < latch.until);
+        if self.expires.is_some_and(|at| now >= at) {
+            self.lapse()
+        }
+        self.follow();
     }
     fn held(&self) -> Buttons {
         let locked = self.locks.iter().map(|lock| lock.button);
-        self.live.buttons.iter().chain(locked).collect()
+        self.live.iter().chain(locked).collect()
     }
-    fn output(&self) -> PadState {
-        let latched = self.latches.iter().map(|latch| latch.button);
+    fn follow(&mut self) {
+        let held = self.held();
+        for (key, button) in self.keys.iter_mut().zip(PadButton::ALL) {
+            key.want(held.contains(button))
+        }
+    }
+    fn output(&mut self, written: PadState, now: Duration) -> PadState {
+        self.tick(now);
+        let min_hold = self.min_hold;
+        let down = self.keys.iter_mut().zip(PadButton::ALL);
+        let buttons = down
+            .filter_map(|(key, button)| {
+                key.output(written.buttons.contains(button), now, min_hold)
+                    .then_some(button)
+            })
+            .collect();
+        let [left, right] = &mut self.sticks;
         PadState {
-            buttons: self.held().iter().chain(latched).collect(),
-            ..self.live
+            buttons,
+            left: left.output(written.left, now, min_hold),
+            right: right.output(written.right, now, min_hold),
         }
     }
     fn submit(
@@ -325,24 +429,13 @@ impl Input {
         };
         let checked = self.check(snapshot, seen, capabilities, mode, now);
         let (locks, pending) = checked.inspect_err(|_| self.clear())?;
-        let before = self.held();
         self.locks = locks;
         self.pending = pending;
         self.expires = Some(now.saturating_add(INPUT_TTL));
-        self.live = PadState {
-            buttons: snapshot.buttons,
-            left: snapshot.left,
-            right: snapshot.right,
-        };
-        for button in self.held().iter().filter(|b| !before.contains(*b)) {
-            self.latches.retain(|latch| latch.button != button);
-            self.latches.push(Latch {
-                button,
-                // A press that could not be written by then is too old to send.
-                until: now.saturating_add(INPUT_TTL),
-                written: false,
-            });
-        }
+        self.live = snapshot.buttons;
+        self.sticks[0].want(snapshot.left);
+        self.sticks[1].want(snapshot.right);
+        self.follow();
         Ok(())
     }
     fn check(
@@ -442,10 +535,11 @@ impl Desk {
     pub fn new(capabilities: Capabilities) -> Self {
         let input = Input {
             resume: ResumePoint::default(),
-            live: PadState::default(),
+            live: Buttons::NONE,
             expires: None,
             locks: Vec::new(),
-            latches: Vec::new(),
+            keys: [Key::UP; PadButton::ALL.len()],
+            sticks: Default::default(),
             min_hold: Duration::ZERO,
             pending: (0, 0),
         };
@@ -485,25 +579,18 @@ impl Desk {
         self.lock().1.min_hold = min_hold
     }
     /// What the device should be holding now, and whether the pointer is owed.
-    pub fn output(&self, now: Duration) -> (PadState, bool) {
+    /// `written` is what it holds; presses are timed from their first write.
+    pub fn output(&self, written: PadState, now: Duration) -> (PadState, bool) {
+        let input = &mut self.lock().1;
+        (input.output(written, now), input.pending != (0, 0))
+    }
+    pub fn locks(&self, now: Duration) -> Vec<Lock> {
         let input = &mut self.lock().1;
         input.tick(now);
-        (input.output(), input.pending != (0, 0))
-    }
-    pub fn locks(&self) -> Vec<Lock> {
-        self.lock().1.locks.clone()
+        input.locks.clone()
     }
     pub fn is_live(&self) -> bool {
         self.lock().1.expires.is_some()
-    }
-    pub fn note_written(&self, state: PadState, now: Duration) {
-        let input = &mut self.lock().1;
-        for latch in &mut input.latches {
-            if !latch.written && state.buttons.contains(latch.button) {
-                latch.written = true;
-                latch.until = now.saturating_add(input.min_hold);
-            }
-        }
     }
     /// Taken once: whatever happens to the write, it is never sent again.
     pub fn take_pointer(&self) -> (i16, i16) {
