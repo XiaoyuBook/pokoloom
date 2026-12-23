@@ -16,6 +16,35 @@ fn duplicate_json_keys_are_rejected() {
 }
 
 #[test]
+fn shared_validation_cases_match_expected_outcome() {
+    let fixture: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../tools/catalog/samples/catalog.validation.cases.json"
+    ))
+    .unwrap();
+    let base: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../tools/catalog/samples/catalog.sample.json"
+    ))
+    .unwrap();
+    for case in fixture["cases"].as_array().unwrap() {
+        let mut value = base.clone();
+        for mutation in case["mutations"].as_array().unwrap_or(&Vec::new()) {
+            let path = mutation["path"].as_str().unwrap();
+            if path == "/schema_version" {
+                value["schema_version"] = mutation["value"].clone();
+            }
+            if path.ends_with("/footprint_cells") {
+                value["placeables"][0]["footprint_cells"] = mutation["value"].clone();
+            }
+            if path.contains("unknown_fields/private") {
+                value["placeables"][0]["unknown_fields"]["private"] = mutation["value"].clone();
+            }
+        }
+        let valid = Catalog::from_json_str(&serde_json::to_string(&value).unwrap()).is_ok();
+        assert_eq!(valid, case["valid"].as_bool().unwrap(), "{}", case["name"]);
+    }
+}
+
+#[test]
 fn half_open_boxes_allow_edge_touching() {
     let catalog = Catalog::from_json_str(include_str!(
         "../../../tools/catalog/samples/catalog.sample.json"
@@ -28,7 +57,7 @@ fn half_open_boxes_allow_edge_touching() {
             catalog_version: catalog.catalog_version.clone(),
         },
         bounds: GridBox {
-            origin: Point {
+            min: Point {
                 width_x: 0,
                 height_y: 0,
                 depth_z: 0,
@@ -44,7 +73,7 @@ fn half_open_boxes_allow_edge_touching() {
             loom_core::blueprint::Fill {
                 placeable_id: "blk_brick".into(),
                 bounds: GridBox {
-                    origin: Point {
+                    min: Point {
                         width_x: 0,
                         height_y: 0,
                         depth_z: 0,
@@ -61,7 +90,7 @@ fn half_open_boxes_allow_edge_touching() {
             loom_core::blueprint::Fill {
                 placeable_id: "blk_brick".into(),
                 bounds: GridBox {
-                    origin: Point {
+                    min: Point {
                         width_x: 1,
                         height_y: 0,
                         depth_z: 0,
@@ -96,7 +125,7 @@ fn catalog_mismatch_is_not_automatic() {
             catalog_version: "1.0.0".into(),
         },
         bounds: GridBox {
-            origin: Point {
+            min: Point {
                 width_x: 0,
                 height_y: 0,
                 depth_z: 0,
@@ -111,7 +140,7 @@ fn catalog_mismatch_is_not_automatic() {
         fills: vec![loom_core::blueprint::Fill {
             placeable_id: "blk_brick".into(),
             bounds: GridBox {
-                origin: Point {
+                min: Point {
                     width_x: 0,
                     height_y: 0,
                     depth_z: 0,
@@ -130,7 +159,7 @@ fn catalog_mismatch_is_not_automatic() {
     };
     assert_eq!(
         blueprint.validate(&catalog).unwrap()[0].level,
-        CapabilityLevel::NotAutomatic
+        CapabilityLevel::ViewOnly
     );
     blueprint.catalog_ref.catalog_id = catalog.catalog_id.clone();
     assert!(blueprint.validate(&catalog).is_ok());

@@ -49,8 +49,9 @@ class CatalogError(Exception):
 
     exit_code: int = 2
 
-    def __init__(self, message: str, exit_code: int | None = None) -> None:
+    def __init__(self, message: str, exit_code: int | None = None, code: str | None = None) -> None:
         super().__init__(message)
+        self.code = code
         if exit_code is not None:
             self.exit_code = exit_code
 

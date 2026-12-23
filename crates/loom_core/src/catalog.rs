@@ -59,6 +59,8 @@ pub struct CoordinateSystem {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Item {
     pub id: String,
+    pub asset_key: String,
+    pub acquisition_status: String,
     #[serde(default)]
     pub official_id: Option<String>,
     #[serde(default)]
@@ -71,6 +73,8 @@ pub struct Item {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Placeable {
     pub id: String,
+    pub asset_key: String,
+    pub acquisition_status: String,
     #[serde(default)]
     pub official_id: Option<String>,
     pub dimensions: Dimensions,
@@ -177,6 +181,45 @@ impl Catalog {
         if self.catalog_version.is_empty() {
             return Err(CatalogError::format("catalog_version must not be empty"));
         }
+        if self.catalog_id.is_empty()
+            || !self.catalog_id.bytes().all(|b| {
+                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.')
+            })
+        {
+            return Err(CatalogError::format("invalid catalog_id"));
+        }
+        if self.sources.is_empty() {
+            return Err(CatalogError::format("sources must not be empty"));
+        }
+        let source_ids: BTreeSet<String> = self
+            .sources
+            .iter()
+            .filter_map(|s| {
+                s.get("source_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .collect();
+        if source_ids.is_empty() {
+            return Err(CatalogError::format("sources require source_id"));
+        }
+        for source in &self.sources {
+            if let Some(kind) = source.get("kind").and_then(Value::as_str) {
+                if kind == "upstream_pinned" {
+                    let repo = source
+                        .get("upstream_repo")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let commit = source
+                        .get("upstream_commit")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if repo == "Xzonn/PokemonPokopiaDatabase" && commit != "63e362cb" {
+                        return Err(CatalogError::format("unsupported Xzonn upstream_commit"));
+                    }
+                }
+            }
+        }
         if self.geometry_authority != "catalog" {
             return Err(CatalogError::format("geometry_authority must be catalog"));
         }
@@ -193,6 +236,7 @@ impl Catalog {
         let mut official = BTreeSet::new();
         for item in &self.items {
             check_id(&item.id, "item")?;
+            check_asset_key(&item.asset_key)?;
             unique(&mut ids, &item.id, "id")?;
             if let Some(v) = &item.official_id {
                 unique(&mut official, v, "official_id")?;
@@ -202,6 +246,7 @@ impl Catalog {
         }
         for p in &self.placeables {
             check_id(&p.id, "placeable")?;
+            check_asset_key(&p.asset_key)?;
             unique(&mut ids, &p.id, "id")?;
             if let Some(v) = &p.official_id {
                 unique(&mut official, v, "official_id")?;
@@ -318,6 +363,28 @@ fn check_id(id: &str, kind: &str) -> Result<(), CatalogError> {
     }
     Ok(())
 }
+fn check_asset_key(value: &str) -> Result<(), CatalogError> {
+    let mut split = value.split(':');
+    let Some(ns) = split.next() else {
+        return Err(CatalogError::compliance("asset_key_invalid"));
+    };
+    let Some(path) = split.next() else {
+        return Err(CatalogError::compliance("asset_key_invalid"));
+    };
+    if split.next().is_some()
+        || ns.is_empty()
+        || path.is_empty()
+        || !ns
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        || !path.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'/' | b'-')
+        })
+    {
+        return Err(CatalogError::compliance("asset_key_invalid"));
+    }
+    Ok(())
+}
 fn unique(set: &mut BTreeSet<String>, value: &str, field: &str) -> Result<(), CatalogError> {
     if !set.insert(value.to_owned()) {
         return Err(CatalogError::format(format!("duplicate {field}: {value}")));
@@ -346,7 +413,9 @@ fn validate_rotation(p: &Placeable) -> Result<(), CatalogError> {
                 p.id
             )));
         };
-        let want = if deg == 90 || deg == 270 {
+        let want = if p.rotation.mode == "none" {
+            p.dimensions.clone()
+        } else if deg == 90 || deg == 270 {
             Dimensions {
                 width: p.dimensions.depth,
                 height: p.dimensions.height,
@@ -372,6 +441,19 @@ fn validate_rotation(p: &Placeable) -> Result<(), CatalogError> {
                 p.id
             )));
         }
+    }
+    let expected: Option<Vec<u16>> = match p.rotation.mode.as_str() {
+        "unknown" => None,
+        "none" => Some(vec![0]),
+        "2_way" => Some(vec![0, 90]),
+        "4_way" => Some(vec![0, 90, 180, 270]),
+        _ => return Err(CatalogError::format("invalid rotation mode")),
+    };
+    if p.rotation.allowed_rotations != expected {
+        return Err(CatalogError::format(format!(
+            "{} rotation allowed_rotations mismatch",
+            p.id
+        )));
     }
     Ok(())
 }
@@ -414,7 +496,6 @@ fn validate_shape(raw: &Value) -> Result<(), CatalogError> {
                 "searchable",
                 "tags",
                 "unknown_fields",
-                "is_base_material",
             ][..],
         ),
         (
@@ -480,11 +561,14 @@ fn reject_redlines(value: &Value) -> Result<(), CatalogError> {
     match value {
         Value::String(s) => {
             let lower = s.to_ascii_lowercase();
-            if lower.starts_with("http://")
-                || lower.starts_with("https://")
-                || [".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp"]
-                    .iter()
-                    .any(|suffix| lower.ends_with(suffix))
+            if lower.contains("http://")
+                || lower.contains("https://")
+                || [
+                    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", ".ico", ".glb",
+                    ".gltf", ".obj", ".fbx", ".dae", ".mp4", ".webm", ".wav", ".mp3", ".ogg",
+                ]
+                .iter()
+                .any(|suffix| lower.ends_with(suffix))
             {
                 return Err(CatalogError::compliance(
                     "URL or media reference is forbidden",
@@ -497,7 +581,14 @@ fn reject_redlines(value: &Value) -> Result<(), CatalogError> {
             }
         }
         Value::Object(values) => {
-            for item in values.values() {
+            for (key, item) in values {
+                if key.to_ascii_lowercase().contains("url")
+                    || key.to_ascii_lowercase().contains("image")
+                {
+                    return Err(CatalogError::compliance(
+                        "URL or media reference is forbidden",
+                    ));
+                }
                 reject_redlines(item)?
             }
         }

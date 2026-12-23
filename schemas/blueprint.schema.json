@@ -3,7 +3,7 @@
   "$id":"https://pokoloom.local/schemas/blueprint.schema.json",
   "title":"PokoLoom Blueprint",
   "type":"object","additionalProperties":false,
-  "required":["schema_version","catalog_ref","bounds"],
+  "required":["schema_version","catalog_ref","bounds","fills","entities","zones"],
   "properties":{
     "schema_version":{"const":"1.0.0"},
     "catalog_ref":{"type":"object","additionalProperties":false,"required":["catalog_id","catalog_version"],"properties":{"catalog_id":{"type":"string","pattern":"^[a-z0-9][a-z0-9._-]*$"},"catalog_version":{"type":"string","minLength":1}}},
@@ -11,10 +11,10 @@
     "fills":{"type":"array","items":{"$ref":"#/$defs/fill"}},"entities":{"type":"array","items":{"$ref":"#/$defs/entity"}},"zones":{"type":"array","items":{"$ref":"#/$defs/zone"}}
   },
   "$defs":{
-    "point":{"type":"object","additionalProperties":false,"required":["width_x","height_y","depth_z"],"properties":{"width_x":{"type":"integer"},"height_y":{"type":"integer"},"depth_z":{"type":"integer"}}},
+    "point":{"type":"object","additionalProperties":false,"required":["width_x","height_y","depth_z"],"properties":{"width_x":{"type":"integer","minimum":0},"height_y":{"type":"integer","minimum":0},"depth_z":{"type":"integer","minimum":0}}},
     "size":{"type":"object","additionalProperties":false,"required":["width_x","height_y","depth_z"],"properties":{"width_x":{"type":"integer","minimum":1},"height_y":{"type":"integer","minimum":1},"depth_z":{"type":"integer","minimum":1}}},
-    "grid_box":{"type":"object","additionalProperties":false,"required":["origin","size"],"properties":{"origin":{"$ref":"#/$defs/point"},"size":{"$ref":"#/$defs/size"}}},
-    "paint":{"type":"object","additionalProperties":false,"required":["part"],"properties":{"part":{"type":"string","minLength":1},"color":{"type":"string","minLength":1},"pattern":{"type":"string","minLength":1}},"anyOf":[{"required":["color"]},{"required":["pattern"]}]},
+    "grid_box":{"type":"object","additionalProperties":false,"required":["min","size"],"properties":{"min":{"$ref":"#/$defs/point"},"size":{"$ref":"#/$defs/size"}}},
+    "paint":{"type":"object","additionalProperties":false,"required":["part"],"properties":{"part":{"type":"integer","minimum":1},"color":{"type":"string","pattern":"^#[0-9A-Fa-f]{6}$"},"pattern":{"type":"string","minLength":1}},"anyOf":[{"required":["color"]},{"required":["pattern"]}]},
     "fill":{"type":"object","additionalProperties":false,"required":["placeable_id","bounds"],"properties":{"placeable_id":{"type":"string","minLength":1},"bounds":{"$ref":"#/$defs/grid_box"},"rotation_deg":{"enum":[0,90,180,270]},"paint":{"type":"array","items":{"$ref":"#/$defs/paint"}}}},
     "entity":{"type":"object","additionalProperties":false,"required":["uid","placeable_id","at"],"properties":{"uid":{"type":"string","minLength":1},"placeable_id":{"type":"string","minLength":1},"at":{"$ref":"#/$defs/point"},"rotation_deg":{"enum":[0,90,180,270]},"paint":{"type":"array","items":{"$ref":"#/$defs/paint"}},"attach":{"type":"object","additionalProperties":false,"required":["entity_uid"],"properties":{"entity_uid":{"type":"string","minLength":1},"slot":{"type":"string"}}},"fine_offset":{"$ref":"#/$defs/point"},"support_entity_uid":{"type":"string","minLength":1}}},
     "zone":{"type":"object","additionalProperties":false,"required":["kind","bounds"],"properties":{"kind":{"enum":["keep","place","must_be_empty"]},"bounds":{"$ref":"#/$defs/grid_box"}}}

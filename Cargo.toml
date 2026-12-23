@@ -6,7 +6,6 @@ members = [
     "crates/vision_core",
     "crates/vision_eval",
     "crates/loom_core",
-    "crates/loom_core",
 ]
 
 [workspace.package]
