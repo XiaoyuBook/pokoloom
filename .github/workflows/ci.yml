@@ -12,6 +12,11 @@ concurrency:
   group: ci-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: true
 
+# bash stops a multi-line step at the first failing command; the Windows default shell does not.
+defaults:
+  run:
+    shell: bash
+
 jobs:
   rust:
     name: Rust workspace
@@ -114,7 +119,6 @@ jobs:
           persist-credentials: false
       - name: Detect Tauri project
         id: detect
-        shell: bash
         run: |
           if [ -d apps/desktop/src-tauri ]; then
             echo "exists=true" >> "$GITHUB_OUTPUT"
