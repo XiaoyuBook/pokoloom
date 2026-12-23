@@ -16,6 +16,20 @@ pub struct WorkspaceView {
     pub blueprint: Option<BlueprintView>,
 }
 
+/// 界面显示的内容，以及编辑器所用的同一份原始数据。
+#[derive(Debug, Clone, Serialize)]
+pub struct Snapshot {
+    pub workspace: WorkspaceView,
+    pub editor: EditorSource,
+}
+
+/// 字段与磁盘上的素材目录、蓝图格式相同。
+#[derive(Debug, Clone, Serialize)]
+pub struct EditorSource {
+    pub catalog: Option<Catalog>,
+    pub blueprint: Option<Blueprint>,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CatalogView {

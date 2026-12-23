@@ -78,20 +78,47 @@ h1:focus-visible { outline: none; }
   border: 1.5px solid var(--pl-muted);
   border-radius: 50%;
 }
+.pl-app-devices [data-state="connected"]::before { background: var(--pl-ok); border-color: var(--pl-ok); }
+.pl-app-devices [data-state="connecting"]::before { border-color: var(--pl-plan); }
+.pl-app-devices [data-state="stopped"]::before { background: var(--pl-danger); border-color: var(--pl-danger); }
 .pl-app-estop {
   display: flex;
   align-items: center;
   gap: 8px;
   height: 44px;
   padding: 0 14px;
-  background: var(--pl-surface-2);
-  border: 2px solid var(--pl-muted);
+  color: var(--pl-bg);
+  background: var(--pl-danger);
+  border: 2px solid var(--pl-danger);
   border-radius: var(--pl-radius);
   white-space: nowrap;
+  cursor: pointer;
 }
-.pl-app-estop:disabled { color: var(--pl-text); cursor: not-allowed; }
-.pl-app-estop svg { width: 24px; fill: none; stroke: var(--pl-danger); stroke-width: 2.5; }
+.pl-app-estop svg { width: 24px; fill: none; stroke: currentColor; stroke-width: 2.5; }
 .pl-app-estop strong { font-size: 17px; }
+.pl-app-estop:focus-visible { outline-color: var(--pl-text); }
+.pl-app-estop:disabled {
+  color: var(--pl-text);
+  background: var(--pl-surface-2);
+  border-color: var(--pl-muted);
+  cursor: not-allowed;
+}
+.pl-app-estop:disabled svg { stroke: var(--pl-danger); }
+/* 急停结果贴在顶栏下方，滚动时也看得到。 */
+.pl-app-stop-result { position: sticky; top: 60px; z-index: 9; }
+.pl-app-stop-result:empty { display: none; }
+.pl-app-stop-result p {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 16px;
+  padding: 10px 16px;
+  background: var(--pl-surface-2);
+  border: 1px solid var(--pl-muted);
+  border-left: 6px solid var(--pl-muted);
+}
+.pl-app-stop-result [data-result="firmwareProcessed"] { border-left-color: var(--pl-ok); }
+.pl-app-stop-result [data-result="hostWritten"] { border-left: 6px dashed var(--pl-plan); }
+.pl-app-stop-result [data-result="unconfirmed"] { border: 2px solid var(--pl-danger); border-left-width: 6px; }
 
 .pl-app-nav {
   position: sticky;
@@ -147,7 +174,6 @@ h1:focus-visible { outline: none; }
 }
 .pl-app-main .pl-app-soon { gap: 8px; }
 .pl-app-soon ul, .pl-app-list { padding-left: 1.3em; }
-.pl-app-slot { flex: 1; display: grid; align-content: start; min-height: 320px; }
 .pl-app-verdict { display: flex; align-items: baseline; gap: 9px; font-size: 17px; font-weight: 600; }
 .pl-app-verdict::before {
   content: "";
@@ -190,6 +216,29 @@ summary { width: max-content; cursor: pointer; }
   border-color: var(--pl-muted);
   cursor: not-allowed;
 }
+.pl-app-button.pl-app-secondary:enabled { color: var(--pl-text); background: none; border-color: var(--pl-muted); }
+.pl-app-button.pl-app-secondary:hover:enabled { background: var(--pl-surface-2); }
+.pl-app-dialog {
+  display: grid;
+  gap: 14px;
+  width: min(480px, calc(100vw - 32px));
+  padding: 22px 24px;
+  color: var(--pl-text);
+  background: var(--pl-surface);
+  border: 1px solid var(--pl-muted);
+  border-radius: var(--pl-radius);
+}
+.pl-app-answers { display: flex; flex-wrap: wrap; gap: 10px; }
+/* 只盖住顶栏以下的部分，急停始终可用。 */
+.pl-app-overlay {
+  position: fixed;
+  inset: 60px 0 0;
+  z-index: 20;
+  display: grid;
+  place-items: center;
+  overflow: auto;
+  background: rgb(0 0 0 / 0.5);
+}
 .pl-app-opener { display: grid; gap: 10px; }
 .pl-app-opener > div:empty { display: none; }
 .pl-app-steps {
@@ -227,6 +276,27 @@ input { accent-color: var(--pl-accent); }
 .pl-app-choices { display: flex; flex-wrap: wrap; gap: 8px 24px; margin: 0; padding: 0; border: 0; }
 .pl-app-choices legend { margin-bottom: 8px; padding: 0; font-size: 18px; font-weight: 600; }
 .pl-app-choices label { display: flex; align-items: center; gap: 8px; }
+
+/* 沙盘页占满顶栏和导航以外的空间，编辑器按容器尺寸布局 */
+.pl-app[data-page="island"]:has(.pl-app-editor) { height: 100dvh; min-height: 480px; }
+.pl-app-main:has(> .pl-app-editor) { gap: 0; max-width: none; min-height: 0; padding: 0; }
+.pl-app-main:has(> .pl-app-editor) > h1 {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+.pl-app-doc {
+  display: flex;
+  gap: 14px;
+  padding: 7px 14px;
+  background: var(--pl-surface);
+  border-bottom: 1px solid var(--pl-border);
+}
+.pl-app-doc .pl-app-file { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.pl-app-doc .pl-app-hint { flex: none; }
+.pl-app-editor { flex: 1; min-height: 0; }
 
 /* 表格 */
 .pl-app-scroll {

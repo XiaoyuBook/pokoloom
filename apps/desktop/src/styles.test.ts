@@ -29,6 +29,7 @@ describe.each([
   it.each(backgrounds)("danger 标记在 %s 上达到图形 AA", (back) =>
     expect(contrast(theme.danger!, theme[back]!)).toBeGreaterThanOrEqual(3),
   );
+  it("急停按钮上的文字达到 AA", () => expect(contrast(theme.bg!, theme.danger!)).toBeGreaterThanOrEqual(4.5));
 });
 
 it("danger 不用作文字颜色", () => {

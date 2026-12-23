@@ -372,3 +372,119 @@ fn error_sampling_preserves_each_code_under_a_flood() {
     assert_eq!(error_count, report.error_total);
     assert!(errors.len() <= MAX_ROWS);
 }
+
+/// 每个用例用自己的目录，便于确认没有残留的临时文件。
+fn scratch(name: &str) -> PathBuf {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join(name);
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+fn names(dir: &Path) -> Vec<String> {
+    let mut names: Vec<_> = fs::read_dir(dir)
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .collect();
+    names.sort();
+    names
+}
+
+#[test]
+fn saving_replaces_the_file_and_becomes_the_open_blueprint() {
+    let dir = scratch("save");
+    let path = dir.join("计划.json");
+    fs::write(&path, "原来的内容，比新内容长也不能留下尾巴".repeat(1000)).unwrap();
+    let mut workspace = sample_workspace(GROUND);
+    let checked = workspace.check_for_save(&text(FURNITURE)).unwrap();
+    workspace.save_blueprint(&path, checked).unwrap();
+
+    let saved = fs::read_to_string(&path).unwrap();
+    let expected = Blueprint::from_json_str(&text(FURNITURE)).unwrap();
+    assert_eq!(Blueprint::from_json_str(&saved).unwrap(), expected);
+    assert_eq!(names(&dir), ["计划.json"], "不留临时文件");
+    assert_eq!(workspace.blueprint_file_name(), Some("计划.json"));
+    assert_eq!(workspace.snapshot().editor.blueprint, Some(expected));
+    assert_eq!(workspace.view().blueprint.unwrap().entity_count, 4);
+}
+
+#[test]
+fn failed_save_keeps_file_and_workspace() {
+    let dir = scratch("save-failed");
+    let mut workspace = sample_workspace(GROUND);
+    let before = serde_json::to_value(workspace.view()).unwrap();
+    let mut refuse = |path: &Path| {
+        let checked = workspace.check_for_save(&text(FURNITURE)).unwrap();
+        let failure = workspace.save_blueprint(path, checked).unwrap_err();
+        assert_eq!(serde_json::to_value(workspace.view()).unwrap(), before);
+        failure
+    };
+
+    // 目标是非空目录，替换这一步必然失败。
+    let occupied = dir.join("occupied.json");
+    fs::create_dir(&occupied).unwrap();
+    fs::write(occupied.join("keep.txt"), "原内容").unwrap();
+    refuse(&occupied);
+    assert_eq!(
+        fs::read_to_string(occupied.join("keep.txt")).unwrap(),
+        "原内容"
+    );
+    assert_eq!(names(&dir), ["occupied.json"], "失败后也不留临时文件");
+
+    let failure = refuse(&dir.join("missing/plan.json"));
+    assert_eq!(failure.code, "file_write_failed");
+    assert_eq!(failure.file_name, "plan.json");
+
+    // Windows 上只读文件不能被替换。
+    #[cfg(windows)]
+    {
+        let path = dir.join("readonly.json");
+        fs::write(&path, "原内容").unwrap();
+        let mut permissions = fs::metadata(&path).unwrap().permissions();
+        permissions.set_readonly(true);
+        fs::set_permissions(&path, permissions.clone()).unwrap();
+        assert_eq!(refuse(&path).code, "file_write_denied");
+        assert_eq!(fs::read_to_string(&path).unwrap(), "原内容");
+        #[expect(
+            clippy::permissions_set_readonly_false,
+            reason = "只在 Windows 上清理测试文件"
+        )]
+        permissions.set_readonly(false);
+        fs::set_permissions(&path, permissions).unwrap();
+    }
+}
+
+#[test]
+fn invalid_plans_are_refused_before_writing() {
+    let workspace = sample_workspace(GROUND);
+    let refused = |edit: fn(&mut Value)| {
+        let mut raw: Value = serde_json::from_str(&text(FURNITURE)).unwrap();
+        edit(&mut raw);
+        workspace.check_for_save(&raw.to_string()).unwrap_err().code
+    };
+    assert_eq!(
+        refused(|raw| raw["entities"][1]["at"]["depth_z"] = json!(2)),
+        "geometry_conflict"
+    );
+    assert_eq!(
+        refused(|raw| raw["catalog_ref"]["catalog_version"] = json!("2.0.0")),
+        "catalog_ref_mismatch"
+    );
+    assert_eq!(
+        refused(|raw| raw["extra"] = json!(1)),
+        "schema_key_mismatch"
+    );
+    let empty = Workspace::default();
+    assert_eq!(
+        empty.check_for_save(&text(FURNITURE)).unwrap_err().code,
+        "catalog_not_open"
+    );
+}
+
+#[test]
+fn closing_keeps_the_catalog() {
+    let mut workspace = sample_workspace(GROUND);
+    workspace.close_blueprint();
+    let snapshot = workspace.snapshot();
+    assert!(snapshot.workspace.blueprint.is_none() && snapshot.editor.blueprint.is_none());
+    assert_eq!(snapshot.editor.catalog, Some(sample_catalog()));
+}

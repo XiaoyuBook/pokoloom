@@ -2,5 +2,6 @@
 
 //! PokoLoom 桌面软件的后端逻辑，不依赖 Tauri，便于单独测试。
 
+pub mod asset_pack;
 pub mod view;
 pub mod workspace;

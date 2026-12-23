@@ -32,6 +32,7 @@ loom_core = { path = "../../../crates/loom_core" }
 serde = { version = "1", features = ["derive"] }
 tauri = "2"
 tauri-plugin-dialog = "2"
+tempfile = "3"
 
 [dev-dependencies]
 serde_json = "1"

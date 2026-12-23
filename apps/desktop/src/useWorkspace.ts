@@ -1,6 +1,21 @@
-import { useCallback, useEffect, useRef, useState } from "react";
-import { getWorkspace, hasBackend, openFile } from "./api";
-import type { Failure, FileKind, Workspace } from "./api";
+import { EditorSession } from "@pokoloom/island-editor/core";
+import type { Plan } from "@pokoloom/island-editor/core";
+import type { AssetPackSource } from "@pokoloom/island-editor";
+import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import {
+  closeBlueprint,
+  getSnapshot,
+  hasBackend,
+  openAssetPack,
+  openFile,
+  readAssetPackFile,
+  saveBlueprint,
+  setUnsaved,
+} from "./api";
+import type { Failure, FileKind, Snapshot, Workspace } from "./api";
+import { issueMessage } from "./messages";
+import { startEditing } from "./plan";
+import type { EditorState } from "./plan";
 
 export type Notice =
   | { type: "cancelled" }
@@ -8,56 +23,185 @@ export type Notice =
   /** 命令本身没有执行成功，与文件内容无关。 */
   | { type: "crashed"; detail: string };
 
-export interface WorkspaceState {
+export type UnsavedChoice = "save" | "discard" | "cancel";
+
+/** 正在询问用户怎么处理未保存的改动。 */
+export interface UnsavedQuestion {
+  /** 刚才选了保存但没有成功的原因。 */
+  problem: Notice | undefined;
+  answer: (choice: UnsavedChoice) => void;
+}
+
+export interface WorkspaceState extends EditorState {
   available: boolean;
   workspace: Workspace;
-  /** 正在读取或等待选择的文件；`start` 表示启动时恢复内容。 */
+  /** 正在打开的文件；`start` 表示启动时恢复内容。 */
   busy: FileKind | "start" | null;
   notices: Partial<Record<FileKind, Notice>>;
-  open: (kind: FileKind) => void;
+  /** 沙盘里有没写入文件的改动。 */
+  unsaved: boolean;
+  question: UnsavedQuestion | null;
+  assetPack: AssetPackSource | null;
+  /** 没有成功时返回原因；用户在提示里选择返回时算取消。 */
+  open: (kind: FileKind) => Promise<Notice | undefined>;
+  save: () => Promise<Notice | undefined>;
+  /** 放下当前蓝图，改为编辑这份新规划。不传时用当前目录新建空白规划。 */
+  newPlan: (plan?: Plan) => Promise<Notice | undefined>;
+  chooseAssetPack: () => Promise<void>;
 }
 
 const EMPTY: Workspace = { catalog: null, blueprint: null };
+const CANCELLED: Notice = { type: "cancelled" };
+const crashed = (error: unknown): Notice => ({ type: "crashed", detail: String(error) });
+const never = () => () => {};
 
+/**
+ * 当前打开的素材目录、蓝图和编辑会话。所有页面共用这一份：
+ * 已保存的内容以 Rust 端为准，会话里只多出还没保存的改动。
+ */
 export function useWorkspace(): WorkspaceState {
   const [available] = useState(hasBackend);
   const [workspace, setWorkspace] = useState(EMPTY);
+  const [editor, setEditor] = useState<EditorState>({ session: null, blocked: null });
   const [busy, setBusy] = useState<WorkspaceState["busy"]>(available ? "start" : null);
   const [notices, setNotices] = useState<WorkspaceState["notices"]>({});
-  // 状态更新前的连续点击也只弹一个对话框。
-  const opening = useRef(false);
+  const [question, setQuestion] = useState<UnsavedQuestion | null>(null);
+  const [assetPack, setAssetPack] = useState<AssetPackSource | null>(null);
+
+  const { session } = editor;
+  const unsaved = useSyncExternalStore(session?.subscribe ?? never, () => session?.state.dirty ?? false);
+  // 异步操作完成时要用最新的会话，而不是发起时那次渲染的。
+  const current = useRef(session);
+  current.current = session;
+
+  const actions = useMemo(() => {
+    // 状态更新前的连续点击也只执行一次。
+    let running = false;
+    const exclusive = async (work: () => Promise<Notice | undefined>): Promise<Notice | undefined> => {
+      if (running) return CANCELLED;
+      running = true;
+      try {
+        return await work();
+      } catch (error) {
+        return crashed(error);
+      } finally {
+        running = false;
+        setBusy(null);
+      }
+    };
+    const show = ({ workspace, editor }: Snapshot, state = startEditing(editor)) => {
+      setWorkspace(workspace);
+      setEditor(state);
+    };
+
+    const write = async (): Promise<Notice | undefined> => {
+      const session = current.current;
+      if (!session) return CANCELLED;
+      const { revision } = session.state;
+      const outcome = await saveBlueprint(session.exportBlueprint());
+      if (outcome.status === "failed") return { type: "failed", failure: outcome.failure };
+      if (outcome.status === "cancelled") return CANCELLED;
+      setWorkspace(outcome.workspace);
+      // 等待期间又改过的内容不在这份文件里。
+      if (session.state.revision === revision) session.markExported();
+      return undefined;
+    };
+
+    /** 返回 false 时必须放弃接下来的操作。保存失败或取消后继续询问。 */
+    const mayDiscard = async (): Promise<boolean> => {
+      let problem: Notice | undefined;
+      while (current.current?.state.dirty) {
+        const choice = await new Promise<UnsavedChoice>((answer) => setQuestion({ problem, answer }));
+        setQuestion(null);
+        if (choice === "cancel") return false;
+        if (choice === "discard") return true;
+        const failure = await write().catch(crashed);
+        problem = failure?.type === "cancelled" ? undefined : failure;
+      }
+      return true;
+    };
+
+    const open = async (kind: FileKind) => {
+      const notice = await exclusive(async () => {
+        if (!(await mayDiscard())) return CANCELLED;
+        setBusy(kind);
+        const outcome = await openFile(kind);
+        if (outcome.status === "failed") return { type: "failed", failure: outcome.failure };
+        if (outcome.status === "cancelled") return CANCELLED;
+        show(outcome.snapshot);
+        return undefined;
+      });
+      setNotices((all) => ({ ...all, [kind]: notice }));
+      return notice;
+    };
+
+    return {
+      show,
+      open,
+      save: () => exclusive(write),
+      newPlan: (plan?: Plan) =>
+        exclusive(async () => {
+          if (!(await mayDiscard())) return CANCELLED;
+          const snapshot = await closeBlueprint();
+          show(snapshot, plan && { session: new EditorSession(plan), blocked: null });
+          return undefined;
+        }),
+      chooseAssetPack: async () => {
+        const id = await openAssetPack();
+        if (id !== null) setAssetPack(packSource(id));
+      },
+    };
+  }, []);
 
   useEffect(() => {
     if (!available) return;
     let stale = false;
-    getWorkspace()
-      .then((current) => !stale && setWorkspace(current))
+    getSnapshot()
+      .then((snapshot) => !stale && actions.show(snapshot))
       .catch((error: unknown) => {
-        if (!stale) setNotices({ catalog: { type: "crashed", detail: String(error) } });
+        if (!stale) setNotices({ catalog: crashed(error) });
       })
       .finally(() => !stale && setBusy(null));
     return () => {
       stale = true;
     };
-  }, [available]);
+  }, [available, actions]);
 
-  const open = useCallback(async (kind: FileKind) => {
-    if (opening.current) return;
-    opening.current = true;
-    setBusy(kind);
-    let notice: Notice | undefined;
-    try {
-      const outcome = await openFile(kind);
-      if (outcome.status === "opened") setWorkspace(outcome.workspace);
-      else if (outcome.status === "failed") notice = { type: "failed", failure: outcome.failure };
-      else notice = { type: "cancelled" };
-    } catch (error) {
-      notice = { type: "crashed", detail: String(error) };
-    }
-    setNotices((all) => ({ ...all, [kind]: notice }));
-    setBusy(null);
-    opening.current = false;
-  }, []);
+  useEffect(() => {
+    if (available) setUnsaved(unsaved).catch((error: unknown) => console.error("同步未保存状态失败", error));
+    if (!unsaved) return;
+    // 关闭窗口由 Rust 端提示，这里拦住刷新。
+    const keep = (event: BeforeUnloadEvent) => event.preventDefault();
+    addEventListener("beforeunload", keep);
+    return () => removeEventListener("beforeunload", keep);
+  }, [available, unsaved]);
 
-  return { available, workspace, busy, notices, open };
+  const { open, save, newPlan, chooseAssetPack } = actions;
+  return {
+    ...editor,
+    available,
+    workspace,
+    busy,
+    notices,
+    unsaved,
+    question,
+    assetPack,
+    open,
+    save,
+    newPlan,
+    chooseAssetPack,
+  };
+}
+
+function packSource(pack: number): AssetPackSource {
+  return {
+    async read(path) {
+      try {
+        return new Blob([await readAssetPackFile(pack, path)]);
+      } catch (code) {
+        if (code === "file_not_found") return null;
+        throw new Error(`${issueMessage(String(code)).title}：${path}`);
+      }
+    },
+  };
 }

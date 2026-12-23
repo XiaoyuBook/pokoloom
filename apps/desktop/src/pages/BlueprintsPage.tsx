@@ -3,6 +3,7 @@ import { CheckReport } from "../components/CheckReport";
 import { FileOpener } from "../components/FileOpener";
 import { PlanDrawing } from "../components/PlanDrawing";
 import { count, position, size } from "../format";
+import { href } from "../routes";
 import type { WorkspaceState } from "../useWorkspace";
 
 const KINDS: Record<PartKind, string> = {
@@ -15,10 +16,17 @@ const KINDS: Record<PartKind, string> = {
 
 export function BlueprintsPage({ files }: { files: WorkspaceState }) {
   const { catalog, blueprint: plan } = files.workspace;
+  const unsaved = files.unsaved && (
+    <p>
+      <a href={href("island")}>岛屿沙盘</a>里有没保存的改动。
+      {plan ? "这里显示的是文件里的内容，保存后会更新。" : "保存后会显示在这里。"}
+    </p>
+  );
   if (!plan) {
     return (
       <>
         <FileOpener kind="blueprint" files={files} />
+        {unsaved}
         <p className="pl-app-empty">还没有打开蓝图。打开后，这里显示分层平面图、材料数量和校验结果。</p>
       </>
     );
@@ -27,6 +35,13 @@ export function BlueprintsPage({ files }: { files: WorkspaceState }) {
   return (
     <>
       <FileOpener kind="blueprint" files={files} />
+      {unsaved || (
+        files.session && (
+          <p>
+            可以在<a href={href("island")}>岛屿沙盘</a>里编辑这份蓝图。
+          </p>
+        )
+      )}
       <div className="pl-app-review">
         <PlanDrawing plan={plan} />
         <div>
