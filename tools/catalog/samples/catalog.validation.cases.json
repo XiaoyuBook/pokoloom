@@ -1,9 +1,233 @@
 {
-  "schema_version":"1.0.0",
-  "cases":[
-    {"name":"catalog.sample.json","path":"catalog.sample.json","valid":true,"code":null},
-    {"name":"wrong schema version","path":"catalog.sample.json","valid":false,"code":"format","mutations":[{"op":"replace","path":"/schema_version","value":"9.9.9"}]},
-    {"name":"bad footprint","path":"catalog.sample.json","valid":false,"code":"format","mutations":[{"op":"replace","path":"/placeables/0/footprint_cells","value":99}]},
-    {"name":"unknown field redline","path":"catalog.sample.json","valid":false,"code":"compliance","mutations":[{"op":"add","path":"/placeables/0/unknown_fields/private","value":true}]}
+  "schema_version": "1.0.0",
+  "cases": [
+    {
+      "name": "sample_valid",
+      "input": "catalog.sample.json",
+      "expected": {
+        "valid": true
+      }
+    },
+    {
+      "name": "minimal",
+      "input": "catalog_validation_cases/minimal.json",
+      "expected": {
+        "valid": true
+      }
+    },
+    {
+      "name": "invalid_json",
+      "input": "catalog_validation_cases/invalid_json.json",
+      "expected": {
+        "valid": false,
+        "class": "format",
+        "code": "invalid_json"
+      }
+    },
+    {
+      "name": "duplicate_json_key",
+      "input": "catalog_validation_cases/duplicate_json_key.json",
+      "expected": {
+        "valid": false,
+        "class": "format",
+        "code": "duplicate_json_key"
+      }
+    },
+    {
+      "name": "invalid_unicode",
+      "input": "catalog_validation_cases/invalid_unicode.json",
+      "expected": {
+        "valid": false,
+        "class": "format",
+        "code": "invalid_unicode"
+      }
+    },
+    {
+      "name": "deep",
+      "input": "catalog_validation_cases/deep.json",
+      "expected": {
+        "valid": false,
+        "class": "format",
+        "code": "json_depth"
+      }
+    },
+    {
+      "name": "missing_key",
+      "input": "catalog_validation_cases/missing_key.json",
+      "expected": {
+        "valid": false,
+        "class": "format",
+        "code": "schema_key_mismatch"
+      }
+    },
+    {
+      "name": "coordinates",
+      "input": "catalog_validation_cases/coordinates.json",
+      "expected": {
+        "valid": false,
+        "class": "format",
+        "code": "coordinate_system_mismatch"
+      }
+    },
+    {
+      "name": "duplicate_id",
+      "input": "catalog_validation_cases/duplicate_id.json",
+      "expected": {
+        "valid": false,
+        "class": "format",
+        "code": "cross_table_duplicate_id"
+      }
+    },
+    {
+      "name": "footprint",
+      "input": "catalog_validation_cases/footprint.json",
+      "expected": {
+        "valid": false,
+        "class": "format",
+        "code": "footprint_mismatch"
+      }
+    },
+    {
+      "name": "rotation_bounds",
+      "input": "catalog_validation_cases/rotation_bounds.json",
+      "expected": {
+        "valid": false,
+        "class": "format",
+        "code": "rotation_bounds_mismatch"
+      }
+    },
+    {
+      "name": "rotation_mode",
+      "input": "catalog_validation_cases/rotation_mode.json",
+      "expected": {
+        "valid": false,
+        "class": "format",
+        "code": "rotation_mode_mismatch"
+      }
+    },
+    {
+      "name": "recipe_index",
+      "input": "catalog_validation_cases/recipe_index.json",
+      "expected": {
+        "valid": false,
+        "class": "format",
+        "code": "recipe_index_mismatch"
+      }
+    },
+    {
+      "name": "acquisition",
+      "input": "catalog_validation_cases/acquisition.json",
+      "expected": {
+        "valid": false,
+        "class": "format",
+        "code": "acquisition_recipe_mismatch"
+      }
+    },
+    {
+      "name": "pinned_commit",
+      "input": "catalog_validation_cases/pinned_commit.json",
+      "expected": {
+        "valid": false,
+        "class": "format",
+        "code": "source_identity_mismatch"
+      }
+    },
+    {
+      "name": "unregistered",
+      "input": "catalog_validation_cases/unregistered.json",
+      "expected": {
+        "valid": false,
+        "class": "format",
+        "code": "source_identity_mismatch"
+      }
+    },
+    {
+      "name": "permission",
+      "input": "catalog_validation_cases/permission.json",
+      "expected": {
+        "valid": false,
+        "class": "format",
+        "code": "permission_matrix"
+      }
+    },
+    {
+      "name": "media_key",
+      "input": "catalog_validation_cases/media_key.json",
+      "expected": {
+        "valid": false,
+        "class": "compliance",
+        "code": "redline_url_media"
+      }
+    },
+    {
+      "name": "url",
+      "input": "catalog_validation_cases/url.json",
+      "expected": {
+        "valid": false,
+        "class": "compliance",
+        "code": "redline_url_media"
+      }
+    },
+    {
+      "name": "no_media",
+      "input": "catalog_validation_cases/no_media.json",
+      "expected": {
+        "valid": true
+      }
+    },
+    {
+      "name": "unknown",
+      "input": "catalog_validation_cases/unknown.json",
+      "expected": {
+        "valid": false,
+        "class": "compliance",
+        "code": "unknown_field_forbidden"
+      }
+    },
+    {
+      "name": "asset",
+      "input": "catalog_validation_cases/asset.json",
+      "expected": {
+        "valid": false,
+        "class": "compliance",
+        "code": "asset_key_invalid"
+      }
+    },
+    {
+      "name": "license",
+      "input": "catalog_validation_cases/license.json",
+      "expected": {
+        "valid": false,
+        "class": "compliance",
+        "code": "license_mismatch"
+      }
+    },
+    {
+      "name": "pinned_license",
+      "input": "catalog_validation_cases/pinned_license.json",
+      "expected": {
+        "valid": false,
+        "class": "compliance",
+        "code": "license_mismatch"
+      }
+    },
+    {
+      "name": "array_names",
+      "input": "catalog_validation_cases/array_names.json",
+      "expected": {
+        "valid": false,
+        "class": "format",
+        "code": "schema_key_mismatch"
+      }
+    },
+    {
+      "name": "duplicate_recipe_index",
+      "input": "catalog_validation_cases/duplicate_recipe_index.json",
+      "expected": {
+        "valid": false,
+        "class": "format",
+        "code": "recipe_index_mismatch"
+      }
+    }
   ]
 }

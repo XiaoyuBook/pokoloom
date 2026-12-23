@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0.0",
   "catalog_ref": {
-    "catalog_id": "pokopia-minal-sample",
+    "catalog_id": "pokopia-original-sample",
     "catalog_version": "1.0.0-sample"
   },
   "bounds": {
@@ -11,36 +11,101 @@
       "depth_z": 0
     },
     "size": {
-      "width_x": 8,
-      "height_y": 4,
-      "depth_z": 8
+      "width_x": 6,
+      "height_y": 1,
+      "depth_z": 6
     }
   },
+  "anchor": {
+    "width_x": 1,
+    "height_y": 0,
+    "depth_z": 1
+  },
+  "fills": [],
   "entities": [
     {
-      "uid": "table-a",
-      "placeable_id": "furn_table_2x1x2",
+      "uid": "bench-0",
+      "placeable_id": "furn_bench_2x1x1",
       "at": {
         "width_x": 1,
         "height_y": 0,
         "depth_z": 1
       },
-      "rotation_deg": 90
+      "rotation_deg": 0,
+      "paint": [
+        {
+          "part": 1,
+          "color": "#266C68"
+        }
+      ]
     },
     {
-      "uid": "bench-a",
+      "uid": "bench-1",
       "placeable_id": "furn_bench_2x1x1",
       "at": {
-        "width_x": 4,
+        "width_x": 3,
         "height_y": 0,
         "depth_z": 1
       },
-      "rotation_deg": 270
+      "rotation_deg": 90,
+      "paint": [
+        {
+          "part": 1,
+          "color": "#DF913C"
+        }
+      ]
+    },
+    {
+      "uid": "bench-2",
+      "placeable_id": "furn_bench_2x1x1",
+      "at": {
+        "width_x": 1,
+        "height_y": 0,
+        "depth_z": 3
+      },
+      "rotation_deg": 180,
+      "paint": [
+        {
+          "part": 1,
+          "color": "#463874"
+        }
+      ]
+    },
+    {
+      "uid": "bench-3",
+      "placeable_id": "furn_bench_2x1x1",
+      "at": {
+        "width_x": 3,
+        "height_y": 0,
+        "depth_z": 3
+      },
+      "rotation_deg": 270,
+      "paint": [
+        {
+          "part": 1,
+          "color": "#AB4E41"
+        }
+      ]
     }
   ],
   "zones": [
     {
-      "kind": "must_be_empty",
+      "kind": "place",
+      "bounds": {
+        "min": {
+          "width_x": 1,
+          "height_y": 0,
+          "depth_z": 1
+        },
+        "size": {
+          "width_x": 4,
+          "height_y": 1,
+          "depth_z": 4
+        }
+      }
+    },
+    {
+      "kind": "keep",
       "bounds": {
         "min": {
           "width_x": 0,
@@ -50,10 +115,24 @@
         "size": {
           "width_x": 1,
           "height_y": 1,
-          "depth_z": 1
+          "depth_z": 6
+        }
+      }
+    },
+    {
+      "kind": "must_be_empty",
+      "bounds": {
+        "min": {
+          "width_x": 5,
+          "height_y": 0,
+          "depth_z": 0
+        },
+        "size": {
+          "width_x": 1,
+          "height_y": 1,
+          "depth_z": 6
         }
       }
     }
-  ],
-  "fills": []
+  ]
 }

@@ -112,40 +112,48 @@ def validate_source_identity(src: Mapping[str, Any], context: str) -> None:
     if kind in ("original_sample", "synthetic_fixture"):
         if source_id in RESERVED_UPSTREAM_SOURCE_IDS:
             raise CatalogFormatError(
-                f"Reserved upstream source_id {source_id!r} cannot be used with kind={kind!r} in {context}"
+                f"Reserved upstream source_id {source_id!r} cannot be used with kind={kind!r} in {context}",
+                code="source_identity_mismatch",
             )
         if upstream_repo == PINNED_XZONN_REPO:
             raise CatalogFormatError(
-                f"Reserved upstream_repo {PINNED_XZONN_REPO!r} cannot be used with kind={kind!r} in {context}"
+                f"Reserved upstream_repo {PINNED_XZONN_REPO!r} cannot be used with kind={kind!r} in {context}",
+                code="source_identity_mismatch",
             )
     elif kind == "upstream_pinned":
         if not isinstance(upstream_repo, str) or not upstream_repo.strip():
             raise CatalogFormatError(
-                f"upstream_pinned source requires non-empty upstream_repo in {context}"
+                f"upstream_pinned source requires non-empty upstream_repo in {context}",
+                code="source_identity_mismatch",
             )
         if not isinstance(upstream_commit, str) or not upstream_commit.strip():
             raise CatalogFormatError(
-                f"upstream_pinned source requires non-empty upstream_commit in {context}"
+                f"upstream_pinned source requires non-empty upstream_commit in {context}",
+                code="source_identity_mismatch",
             )
         is_xzonn = source_id == "xzonn_pokopia_db" or upstream_repo == PINNED_XZONN_REPO
         if is_xzonn:
             if source_id != "xzonn_pokopia_db":
                 raise CatalogFormatError(
-                    f"upstream_repo {PINNED_XZONN_REPO!r} requires source_id='xzonn_pokopia_db' in {context}"
+                    f"upstream_repo {PINNED_XZONN_REPO!r} requires source_id='xzonn_pokopia_db' in {context}",
+                    code="source_identity_mismatch",
                 )
             if upstream_repo != PINNED_XZONN_REPO:
                 raise CatalogFormatError(
-                    f"source_id 'xzonn_pokopia_db' requires upstream_repo={PINNED_XZONN_REPO!r} in {context}"
+                    f"source_id 'xzonn_pokopia_db' requires upstream_repo={PINNED_XZONN_REPO!r} in {context}",
+                    code="source_identity_mismatch",
                 )
             if upstream_commit != PINNED_XZONN_COMMIT:
                 raise CatalogFormatError(
                     f"Unsupported Xzonn upstream_commit {upstream_commit!r} in {context} "
-                    f"(expected pinned commit {PINNED_XZONN_COMMIT!r})"
+                    f"(expected pinned commit {PINNED_XZONN_COMMIT!r})",
+                    code="source_identity_mismatch",
                 )
             if license_str != PINNED_XZONN_LICENSE:
                 raise CatalogComplianceError(
                     f"Xzonn pinned source license mismatch in {context}: "
-                    f"expected {PINNED_XZONN_LICENSE!r}, got {license_str!r}"
+                    f"expected {PINNED_XZONN_LICENSE!r}, got {license_str!r}",
+                    code="license_mismatch",
                 )
 
 

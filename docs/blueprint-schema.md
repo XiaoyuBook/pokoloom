@@ -1,17 +1,49 @@
-# Blueprint schema
+# 蓝图契约 1.0.0
 
-Blueprint is a pure JSON description of a grid construction. Coordinates use the
-catalog coordinate system (width_x, height_y, depth_z) and half-open boxes. The at
-point is the minimum corner of the entity rotated bounding box. Rotation is clockwise
-around the y axis and is restricted to 0, 90, 180, or 270 degrees.
+蓝图是待建计划，不是对现场的观测。用 `Blueprint::from_json_str` 读取，再用 `diagnose(&catalog)` 取得全部诊断。`validate` 和 `capability` 对硬错误返回 `Err`，不能从失败结果取得施工许可。
 
-fills reference only catalog placeables whose dimensions are 1x1x1; their boxes can
-be expanded deterministically into cells, which covers the M1 ground sample. Entities
-obtain geometry and adjustable-linking metadata from Catalog; the blueprint never
-duplicates linking.adjustable.
+## 文件与坐标
 
-Validation is fail-closed: matching catalog entries with auto_build_supported and
-hardware_l4 are eligible for hardware automatic building; sample_declared entries are
-offline-test only. Catalog-reference mismatch still permits viewing but never permits
-automatic building. attach, fine_offset and support_entity_uid are retained as
-unverified extensions and disable automatic building.
+[正式 Schema](../schemas/blueprint.schema.json) 使用 Draft 2020-12。对象不接受额外字段，可选字段省略而非写 `null`。两类资产都拒绝解码后重复的键、超过 64 层的嵌套、键或值中的网址和媒体文件引用。`to_json_string` 按结构字段顺序输出 UTF-8、两空格缩进、LF 结尾；保留数组顺序，显式写出默认旋转和空涂装数组。
+
+| 顶层字段 | 约束 |
+| --- | --- |
+| `schema_version` | 固定为 `1.0.0` |
+| `catalog_ref` | `catalog_id` 和 `catalog_version` 逐字匹配当前目录；不以文件名匹配 |
+| `bounds` | 容纳所有计划占用和区域的网格盒 `{min, size}` |
+| `anchor` | 可选蓝图定位点，默认原点，必须在盒内，不能等于任一轴的上界 |
+| `fills`、`entities`、`zones` | 必填数组，允许为空，分别表示填充、实体、意图区 |
+
+点和尺寸均按 `width_x / height_y / depth_z` 表达，单位为一格。点为非负 u32，尺寸为正 u32；各轴用受检加法计算上界。盒为半开区间 `[min, min + size)`，只有三个轴都存在正长度交集才重叠。以下沿 x 轴切片，另两轴相同：
+
+```mermaid
+flowchart LR
+  A["甲占第 0、1 格：[0, 2)"] --> B{"乙的最小角"}
+  B -->|"x = 2"| C["乙占 [2, 4)：仅贴面"]
+  B -->|"x = 1"| D["乙占 [1, 3)：第 1 格重叠"]
+```
+
+- **填充**：`placeable_id` 只能引用目录中 1×1×1 的 placeable，不能引用 item。`bounds` 是整体填充盒。`rotation_deg` 默认为 0，仍须授权；每格应用相同的可选 `paint`。`Fill::cells()` 按 (y,z,x) 顺序惰性展开，x 最快变化。碰撞直接比较盒，不分配逐格数组。
+- **实体**：`uid` 在蓝图内唯一，只用 ASCII 字母、数字、点、下划线和连字符。`placeable_id` 查目录。`rotation_deg` 必填，绕 y 顺时针（`y_cw`）取 0、90、180 或 270。`at` 是旋转后包围盒的最小角，并非游戏内转轴。尺寸只取 `rotation.bounds_by_deg`；理论尺寸不代表旋转已获授权。可调整拼接方式只查 `linking.adjustable`，不写入蓝图。
+- **涂装**：每个填充或实体的 `paint[]` 中正整数 `part` 不重复。`color`（`#RRGGBB`）只能选 `paint_parts`，非空 `pattern` 只能选 `pattern_parts`；至少一项，两者并存须同时合法。
+- **未核实扩展**：实体可带 `attach: {entity_uid, socket}`、`fine_offset`（三轴 i32）、`support_entity_uid`。引用允许前向声明，禁止自引用和悬空。扩展可往返，不参与几何求解，出现即禁施工（含全零偏移）。
+- **区域**：每项为 `{kind, bounds}`。`keep`（保留）和 `must_be_empty`（须为空）不得彼此相交，也不得与计划占用相交。同类可重叠；`place` 可与其他区重叠，但不能抵消冲突。
+
+## Schema 通过不等于可施工
+
+先用 `Catalog::from_json_bytes` 加载通过校验的只读目录。匹配时，缺失条目、未授权旋转、非法槽位、越界、重叠和引用错误都会使整图无效。目录失配时仍可打开：只检查结构、红线、引用、锚点、区域、填充盒和实体落点；不借错误目录推算实体尺寸或涂装槽位。无论检查结果如何，失配都不允许施工。
+
+| 等级 | 条目条件 | 整图规则 |
+| --- | --- | --- |
+| `HardwareAutoBuild` | 通过共同条件且为 `hardware_l4` | 非空，所有条目均为此级 |
+| `OfflineSample` | 通过共同条件且为 `sample_declared`，只供离线测试 | 至少一个样本，其余为样本或实机级 |
+| `ViewOnly` | 其他情况，包括套组、未核实扩展 | 空图、任一错误或任一条目不可施工 |
+
+共同条件：目录匹配、校验无错误、所选角度在 `allowed_rotations` 内、`auto_build_supported=true`、安装类型为 `ground_standard`、非套组且无未核实扩展。诊断按填充再实体的顺序保留每项原因。能力只表示数据门槛，不是实机核验记录。
+
+## 示例与反例
+
+配合 [原创样本目录](../tools/catalog/samples/catalog.sample.json)，两份示例均为离线级：
+
+- [M1 地面](../examples/blueprint_m1_ground_10x10.json)：10×1×10 的填充展开为 100 格。只把填充的宽改为 11 就越界。
+- [四向长凳](../examples/blueprint_rotating_furniture.json)：2×1×1 的长凳转 90° 后为 1×1×2；把第二张的 z 改为 2 会与第四张重叠。若改为第 2 槽涂色，则因样本只开放第 1 槽而失败。

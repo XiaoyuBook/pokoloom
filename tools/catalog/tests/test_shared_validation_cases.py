@@ -1,28 +1,41 @@
-import copy
-import json
+"""Run the same raw inputs as loom_core, including parser failures."""
+
+import sys
+import tempfile
 import unittest
 from pathlib import Path
 
-from pokoloom_catalog.validator import validate_catalog
+ROOT = Path(__file__).resolve().parents[1]
+if str(ROOT) not in sys.path:
+    sys.path.insert(0, str(ROOT))
 
-ROOT = Path(__file__).parents[1]
+from pokoloom_catalog.models import CatalogComplianceError, CatalogFormatError
+from pokoloom_catalog.sources import load_json_strict
+from pokoloom_catalog.validator import validate_catalog
 
 
 class TestSharedValidationCases(unittest.TestCase):
-    def test_cases_are_language_neutral_and_deterministic(self):
-        fixture = json.loads((ROOT / "samples" / "catalog.validation.cases.json").read_text(encoding="utf-8"))
-        base = json.loads((ROOT / "samples" / "catalog.sample.json").read_text(encoding="utf-8"))
+    def test_invalid_encoding(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "invalid.json"
+            path.write_bytes(b"\xff")
+            with self.assertRaises(CatalogFormatError) as raised:
+                load_json_strict(path)
+            self.assertEqual(raised.exception.code, "invalid_json")
+
+    def test_shared_cases(self):
+        samples = ROOT / "samples"
+        fixture = load_json_strict(samples / "catalog.validation.cases.json")
         self.assertEqual(fixture["schema_version"], "1.0.0")
+        self.assertTrue(fixture["cases"])
         for case in fixture["cases"]:
-            value = copy.deepcopy(base)
-            for mutation in case.get("mutations", []):
-                target = value
-                parts = mutation["path"].strip("/").split("/")
-                for part in parts[:-1]: target = target[int(part)] if isinstance(target, list) else target[part]
-                key = parts[-1]
-                if mutation["op"] == "replace": target[int(key) if isinstance(target, list) else key] = mutation["value"]
-                elif mutation["op"] == "add": target[int(key) if isinstance(target, list) else key] = mutation["value"]
-            if case["valid"]:
-                validate_catalog(value)
-            else:
-                with self.assertRaises(Exception): validate_catalog(value)
+            with self.subTest(name=case["name"]):
+                try:
+                    validate_catalog(load_json_strict(samples / case["input"]))
+                except (CatalogFormatError, CatalogComplianceError) as exc:
+                    compliance = isinstance(exc, CatalogComplianceError)
+                    self.assertEqual(exc.exit_code, 3 if compliance else 2)
+                    actual = {"valid": False, "class": "compliance" if compliance else "format", "code": exc.code}
+                else:
+                    actual = {"valid": True}
+                self.assertEqual(actual, case["expected"])

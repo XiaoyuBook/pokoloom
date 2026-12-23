@@ -1,7 +1,7 @@
 {
   "schema_version": "1.0.0",
   "catalog_ref": {
-    "catalog_id": "pokopia-minal-sample",
+    "catalog_id": "pokopia-original-sample",
     "catalog_version": "1.0.0-sample"
   },
   "bounds": {
@@ -30,7 +30,9 @@
           "height_y": 1,
           "depth_z": 10
         }
-      }
+      },
+      "rotation_deg": 0,
+      "paint": []
     }
   ],
   "entities": [],

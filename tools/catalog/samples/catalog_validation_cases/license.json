@@ -1,0 +1,59 @@
+{
+  "catalog_id": "test",
+  "catalog_version": "1",
+  "coordinate_system": {
+    "axes": [
+      "width_x",
+      "height_y",
+      "depth_z"
+    ],
+    "rotation_axis": "y_cw",
+    "rotations_deg": [
+      0,
+      90,
+      180,
+      270
+    ],
+    "units": "grid_cell"
+  },
+  "geometry_authority": "catalog",
+  "items": [
+    {
+      "id": "a",
+      "official_id": "A",
+      "names": {
+        "zh": "甲",
+        "ja": null,
+        "en": null
+      },
+      "category": null,
+      "disambiguation": null,
+      "asset_key": "test:a",
+      "tags": [],
+      "searchable": true,
+      "acquisition_status": "external_or_unmapped",
+      "recipe_ids": [],
+      "provenance": {
+        "source_id": "s",
+        "source_record_id": "1",
+        "license": "MIT"
+      },
+      "unknown_fields": {}
+    }
+  ],
+  "placeables": [],
+  "recipes": [],
+  "schema_version": "1.0.0",
+  "sources": [
+    {
+      "source_id": "s",
+      "name": "Fixture",
+      "kind": "original_sample",
+      "license": "GPL-3.0-or-later",
+      "upstream_repo": null,
+      "upstream_commit": null,
+      "notes": null,
+      "attribution": null
+    }
+  ]
+}

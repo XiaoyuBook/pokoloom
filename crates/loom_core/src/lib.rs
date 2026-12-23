@@ -1,10 +1,13 @@
 #![forbid(unsafe_code)]
-#![allow(clippy::collapsible_if)]
 
 //! Pure, deterministic domain models for catalog and blueprint validation.
 
 pub mod blueprint;
 pub mod catalog;
+mod json;
 
-pub use blueprint::{Blueprint, BlueprintError, CapabilityLevel, EntryCapability, GridBox, Point};
+pub use blueprint::{
+    Blueprint, BlueprintCapability, BlueprintError, CapabilityLevel, Diagnostics, EntryCapability,
+    GridBox, Point, RotationDeg,
+};
 pub use catalog::{Catalog, CatalogError, Placeable};

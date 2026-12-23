@@ -1,3 +1,4 @@
+use crate::json;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -6,38 +7,55 @@ use std::fmt;
 pub const SCHEMA_VERSION: &str = "1.0.0";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CatalogErrorCode {
-    Format,
-    Compliance,
-}
-#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CatalogError {
-    pub code: CatalogErrorCode,
+    pub class: &'static str,
+    pub code: &'static str,
     pub message: String,
 }
 impl CatalogError {
-    fn format(message: impl Into<String>) -> Self {
+    fn format(code: &'static str, context: impl Into<String>) -> Self {
         Self {
-            code: CatalogErrorCode::Format,
-            message: message.into(),
+            class: "format",
+            code,
+            message: context.into(),
         }
     }
-    fn compliance(message: impl Into<String>) -> Self {
+    fn compliance(code: &'static str, context: impl Into<String>) -> Self {
         Self {
-            code: CatalogErrorCode::Compliance,
-            message: message.into(),
+            class: "compliance",
+            code,
+            message: context.into(),
         }
     }
 }
 impl fmt::Display for CatalogError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{:?}: {}", self.code, self.message)
+        write!(f, "{}.{}: {}", self.class, self.code, self.message)
     }
 }
 impl std::error::Error for CatalogError {}
 
+// Unlike a default Option field, a nullable catalog field must still be present.
+fn required_nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
+    de: D,
+) -> Result<Option<T>, D::Error> {
+    Option::deserialize(de)
+}
+
+/// Only the strict loader can construct this immutable, validated snapshot.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+#[serde(transparent)]
+pub struct Catalog(CatalogData);
+impl std::ops::Deref for Catalog {
+    type Target = CatalogData;
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
-pub struct Catalog {
+#[serde(deny_unknown_fields)]
+pub struct CatalogData {
     pub schema_version: String,
     pub catalog_id: String,
     pub catalog_version: String,
@@ -46,10 +64,10 @@ pub struct Catalog {
     pub items: Vec<Item>,
     pub placeables: Vec<Placeable>,
     pub recipes: Vec<Recipe>,
-    #[serde(default)]
-    pub sources: Vec<Value>,
+    pub sources: Vec<Source>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct CoordinateSystem {
     pub axes: Vec<String>,
     pub units: String,
@@ -57,654 +75,490 @@ pub struct CoordinateSystem {
     pub rotation_axis: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct Item {
     pub id: String,
     pub asset_key: String,
     pub acquisition_status: String,
-    #[serde(default)]
-    pub official_id: Option<String>,
-    #[serde(default)]
+    pub official_id: String,
+    pub names: Names,
+    #[serde(deserialize_with = "required_nullable")]
+    pub category: Option<String>,
+    #[serde(deserialize_with = "required_nullable")]
+    pub disambiguation: Option<String>,
+    pub tags: Vec<String>,
+    pub searchable: bool,
     pub recipe_ids: Vec<String>,
-    #[serde(default)]
-    pub provenance: Option<Provenance>,
-    #[serde(default)]
+    pub provenance: Provenance,
     pub unknown_fields: BTreeMap<String, Value>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct Placeable {
     pub id: String,
     pub asset_key: String,
     pub acquisition_status: String,
-    #[serde(default)]
-    pub official_id: Option<String>,
+    pub official_id: String,
+    pub names: Names,
+    #[serde(deserialize_with = "required_nullable")]
+    pub category: Option<String>,
+    #[serde(deserialize_with = "required_nullable")]
+    pub disambiguation: Option<String>,
+    pub tags: Vec<String>,
+    pub searchable: bool,
     pub dimensions: Dimensions,
+    #[serde(deserialize_with = "required_nullable")]
+    pub terrain_class: Option<String>,
+    #[serde(deserialize_with = "required_nullable")]
+    pub collision_solid: Option<bool>,
+    #[serde(deserialize_with = "required_nullable")]
+    pub building_dimensions: Option<Dimensions>,
     pub footprint_cells: u64,
     pub rotation: Rotation,
-    #[serde(default)]
-    pub placement_support: Option<PlacementSupport>,
-    #[serde(default)]
-    pub linking: Option<Linking>,
-    #[serde(default)]
-    pub paint_parts: Vec<Value>,
-    #[serde(default)]
-    pub pattern_parts: Vec<Value>,
-    #[serde(default)]
+    pub placement_support: PlacementSupport,
+    pub linking: Linking,
+    pub paint_parts: Vec<u32>,
+    pub pattern_parts: Vec<u32>,
     pub recipe_ids: Vec<String>,
-    #[serde(default)]
-    pub provenance: Option<Provenance>,
-    #[serde(default)]
-    pub verification: Option<Verification>,
-    #[serde(default)]
+    pub provenance: Provenance,
+    pub verification: Verification,
     pub unknown_fields: BTreeMap<String, Value>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct Dimensions {
-    pub width: u64,
-    pub height: u64,
-    pub depth: u64,
+    pub width: u32,
+    pub height: u32,
+    pub depth: u32,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct Rotation {
     pub mode: String,
-    #[serde(default)]
+    #[serde(deserialize_with = "required_nullable")]
     pub allowed_rotations: Option<Vec<u16>>,
     pub bounds_by_deg: BTreeMap<String, Dimensions>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct PlacementSupport {
     pub auto_build_supported: bool,
-    #[serde(default)]
-    pub install_type: Option<String>,
-    #[serde(default)]
+    pub install_type: String,
+    #[serde(deserialize_with = "required_nullable")]
     pub unsupported_reason: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct Linking {
     pub adjustable: bool,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct Verification {
     pub level: String,
-    #[serde(default)]
+    #[serde(deserialize_with = "required_nullable")]
     pub notes: Option<String>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct Provenance {
     pub license: String,
     pub source_id: String,
-    #[serde(default)]
-    pub source_record_id: Option<String>,
+    pub source_record_id: String,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields)]
 pub struct Recipe {
     pub id: String,
+    #[serde(deserialize_with = "required_nullable")]
+    pub source_recipe_no: Option<String>,
     pub method: String,
     pub output_item_id: String,
     pub output_quantity: u64,
-    #[serde(default)]
     pub ingredients: Vec<Ingredient>,
-    #[serde(default)]
-    pub provenance: Option<Provenance>,
-    #[serde(default)]
+    pub provenance: Provenance,
     pub unknown_fields: BTreeMap<String, Value>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct Ingredient {
+    #[serde(deserialize_with = "required_nullable")]
     pub item_id: Option<String>,
     pub kind: String,
     pub quantity: u64,
-    #[serde(default)]
+    #[serde(deserialize_with = "required_nullable")]
     pub wildcard_code: Option<String>,
 }
 
-impl Catalog {
-    pub fn from_json_str(text: &str) -> Result<Self, CatalogError> {
-        reject_duplicate_keys(text.as_bytes())?;
-        let raw: Value = serde_json::from_str(text)
-            .map_err(|e| CatalogError::format(format!("invalid catalog JSON: {e}")))?;
-        validate_shape(&raw)?;
-        reject_redlines(&raw)?;
-        let catalog: Self = serde_json::from_str(text)
-            .map_err(|e| CatalogError::format(format!("invalid catalog JSON: {e}")))?;
-        catalog.validate()?;
-        Ok(catalog)
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Source {
+    pub source_id: String,
+    pub name: String,
+    pub kind: String,
+    pub license: String,
+    #[serde(deserialize_with = "required_nullable")]
+    pub upstream_repo: Option<String>,
+    #[serde(deserialize_with = "required_nullable")]
+    pub upstream_commit: Option<String>,
+    #[serde(deserialize_with = "required_nullable")]
+    pub attribution: Option<String>,
+    #[serde(deserialize_with = "required_nullable")]
+    pub notes: Option<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Names {
+    pub zh: String,
+    #[serde(deserialize_with = "required_nullable")]
+    pub ja: Option<String>,
+    #[serde(deserialize_with = "required_nullable")]
+    pub en: Option<String>,
+}
+type Check = Result<(), CatalogError>;
+fn require(ok: bool, code: &'static str, context: &str) -> Check {
+    if ok {
+        Ok(())
+    } else {
+        Err(CatalogError::format(code, context))
     }
-    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, CatalogError> {
-        let text = std::str::from_utf8(bytes)
-            .map_err(|_| CatalogError::format("catalog must be UTF-8"))?;
-        Self::from_json_str(text)
-    }
-    pub fn validate(&self) -> Result<(), CatalogError> {
-        if self.schema_version != SCHEMA_VERSION {
-            return Err(CatalogError::format("schema_version must be 1.0.0"));
-        }
-        if self.catalog_version.is_empty() {
-            return Err(CatalogError::format("catalog_version must not be empty"));
-        }
-        if self.catalog_id.is_empty()
-            || !self.catalog_id.bytes().all(|b| {
-                b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'-' | b'.')
-            })
-        {
-            return Err(CatalogError::format("invalid catalog_id"));
-        }
-        if self.sources.is_empty() {
-            return Err(CatalogError::format("sources must not be empty"));
-        }
-        let source_ids: BTreeSet<String> = self
-            .sources
-            .iter()
-            .filter_map(|s| {
-                s.get("source_id")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned)
-            })
-            .collect();
-        if source_ids.is_empty() {
-            return Err(CatalogError::format("sources require source_id"));
-        }
-        for source in &self.sources {
-            if let Some(kind) = source.get("kind").and_then(Value::as_str) {
-                if kind == "upstream_pinned" {
-                    let repo = source
-                        .get("upstream_repo")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    let commit = source
-                        .get("upstream_commit")
-                        .and_then(Value::as_str)
-                        .unwrap_or("");
-                    if repo == "Xzonn/PokemonPokopiaDatabase" && commit != "63e362cb" {
-                        return Err(CatalogError::format("unsupported Xzonn upstream_commit"));
-                    }
-                }
+}
+fn schema(ok: bool, context: &str) -> Check {
+    require(ok, "schema_key_mismatch", context)
+}
+fn blank(s: &str) -> bool {
+    s.trim().is_empty()
+}
+pub(crate) fn valid_id(id: &str) -> bool {
+    id.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && id.bytes().all(|b| {
+            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'_' | b'-')
+        })
+}
+fn asset_key(s: &str) -> bool {
+    let Some((ns, path)) = s.split_once(':') else {
+        return false;
+    };
+    let simple = |b: u8| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_';
+    !ns.is_empty()
+        && !path.is_empty()
+        && ns.bytes().all(simple)
+        && path.bytes().all(|b| simple(b) || matches!(b, b'/' | b'-'))
+}
+impl Source {
+    fn validate(&self) -> Check {
+        let repo = self.upstream_repo.as_deref().unwrap_or_default();
+        let commit = self.upstream_commit.as_deref().unwrap_or_default();
+        let reserved_id = self.source_id == "xzonn_pokopia_db";
+        let reserved_repo = repo == "Xzonn/PokemonPokopiaDatabase";
+        let valid = match self.kind.as_str() {
+            "original_sample" | "synthetic_fixture" => !reserved_id && !reserved_repo,
+            "upstream_pinned" => {
+                !blank(repo)
+                    && !blank(commit)
+                    && reserved_id == reserved_repo
+                    && (!reserved_id || commit == "63e362cb")
             }
-        }
-        if self.geometry_authority != "catalog" {
-            return Err(CatalogError::format("geometry_authority must be catalog"));
-        }
-        if self.coordinate_system.axes != ["width_x", "height_y", "depth_z"]
-            || self.coordinate_system.units != "grid_cell"
-            || self.coordinate_system.rotations_deg != [0, 90, 180, 270]
-            || self.coordinate_system.rotation_axis != "y_cw"
-        {
-            return Err(CatalogError::format(
-                "coordinate_system does not match catalog contract",
+            _ => false,
+        };
+        require(
+            valid && valid_id(&self.source_id) && !blank(&self.name) && !blank(&self.license),
+            "source_identity_mismatch",
+            "sources",
+        )?;
+        if reserved_id && self.license != "GPL-3.0-only" {
+            return Err(CatalogError::compliance(
+                "license_mismatch",
+                "sources.license",
             ));
         }
-        let mut ids = BTreeSet::new();
-        let mut official = BTreeSet::new();
-        for item in &self.items {
-            check_id(&item.id, "item")?;
-            check_asset_key(&item.asset_key)?;
-            unique(&mut ids, &item.id, "id")?;
-            if let Some(v) = &item.official_id {
-                unique(&mut official, v, "official_id")?;
-            }
-            check_unknown(&item.unknown_fields)?;
-            check_provenance(item.provenance.as_ref())?;
-        }
-        for p in &self.placeables {
-            check_id(&p.id, "placeable")?;
-            check_asset_key(&p.asset_key)?;
-            unique(&mut ids, &p.id, "id")?;
-            if let Some(v) = &p.official_id {
-                unique(&mut official, v, "official_id")?;
-            }
-            if p.dimensions.width == 0 || p.dimensions.height == 0 || p.dimensions.depth == 0 {
-                return Err(CatalogError::format(format!(
-                    "placeable {} has non-positive dimensions",
-                    p.id
-                )));
-            }
-            let footprint = p
-                .dimensions
-                .width
-                .checked_mul(p.dimensions.depth)
-                .ok_or_else(|| CatalogError::format("footprint overflow"))?;
-            if p.footprint_cells != footprint {
-                return Err(CatalogError::format(format!(
-                    "placeable {} footprint_cells mismatch",
-                    p.id
-                )));
-            }
-            validate_rotation(p)?;
-            check_unknown(&p.unknown_fields)?;
-            check_provenance(p.provenance.as_ref())?;
-        }
-        for recipe in &self.recipes {
-            check_id(&recipe.id, "recipe")?;
-            unique(&mut ids, &recipe.id, "id")?;
-            check_unknown(&recipe.unknown_fields)?;
-            check_provenance(recipe.provenance.as_ref())?;
-            if recipe.output_quantity == 0 {
-                return Err(CatalogError::format(format!(
-                    "recipe {} has zero output_quantity",
-                    recipe.id
-                )));
-            }
-            if !["craft", "cook", "print_3d"].contains(&recipe.method.as_str()) {
-                return Err(CatalogError::format(format!(
-                    "recipe {} has invalid method",
-                    recipe.id
-                )));
-            }
-            for ingredient in &recipe.ingredients {
-                if ingredient.quantity == 0 {
-                    return Err(CatalogError::format(format!(
-                        "recipe {} has zero ingredient quantity",
-                        recipe.id
-                    )));
-                }
-            }
-        }
-        let item_ids: BTreeSet<_> = self.items.iter().map(|x| x.id.as_str()).collect();
-        let placeable_ids: BTreeSet<_> = self.placeables.iter().map(|x| x.id.as_str()).collect();
-        let recipe_ids: BTreeSet<_> = self.recipes.iter().map(|x| x.id.as_str()).collect();
-        for p in &self.placeables {
-            for r in &p.recipe_ids {
-                if !recipe_ids.contains(r.as_str()) {
-                    return Err(CatalogError::format(format!(
-                        "{} references missing recipe {}",
-                        p.id, r
-                    )));
-                }
-            }
-        }
-        for i in &self.items {
-            for r in &i.recipe_ids {
-                if !recipe_ids.contains(r.as_str()) {
-                    return Err(CatalogError::format(format!(
-                        "{} references missing recipe {}",
-                        i.id, r
-                    )));
-                }
-            }
-        }
-        for r in &self.recipes {
-            if !item_ids.contains(r.output_item_id.as_str())
-                && !placeable_ids.contains(r.output_item_id.as_str())
-            {
-                return Err(CatalogError::format(format!(
-                    "recipe {} output missing",
-                    r.id
-                )));
-            }
-            for ing in &r.ingredients {
-                if let Some(id) = &ing.item_id {
-                    if !item_ids.contains(id.as_str()) && !placeable_ids.contains(id.as_str()) {
-                        return Err(CatalogError::format(format!(
-                            "recipe {} ingredient missing",
-                            r.id
-                        )));
-                    }
-                }
-            }
-        }
         Ok(())
+    }
+}
+fn provenance<'a>(
+    sources: &BTreeMap<&str, &'a Source>,
+    p: &Provenance,
+    unknown: &BTreeMap<String, Value>,
+) -> Result<&'a Source, CatalogError> {
+    let source = *sources
+        .get(p.source_id.as_str())
+        .ok_or_else(|| CatalogError::format("source_identity_mismatch", "provenance.source_id"))?;
+    schema(
+        !p.source_record_id.is_empty(),
+        "provenance.source_record_id",
+    )?;
+    if source.license != p.license {
+        return Err(CatalogError::compliance(
+            "license_mismatch",
+            "provenance.license",
+        ));
+    }
+    // All three static allowlists are empty in 1.0.0. Never echo unknown keys or values.
+    if !unknown.is_empty() {
+        return Err(CatalogError::compliance(
+            "unknown_field_forbidden",
+            "unknown_fields",
+        ));
+    }
+    Ok(source)
+}
+impl Dimensions {
+    fn positive(&self) -> bool {
+        self.width > 0 && self.height > 0 && self.depth > 0
+    }
+}
+impl Placeable {
+    fn geometry(&self) -> Check {
+        let d = &self.dimensions;
+        schema(
+            d.positive()
+                && self
+                    .building_dimensions
+                    .as_ref()
+                    .is_none_or(Dimensions::positive),
+            "dimensions",
+        )?;
+        require(
+            u64::from(d.width).checked_mul(u64::from(d.depth)) == Some(self.footprint_cells),
+            "footprint_mismatch",
+            &self.id,
+        )?;
+        let r = &self.rotation;
+        let allowed: Option<&[u16]> = match r.mode.as_str() {
+            "none" => Some(&[0]),
+            "2_way" => Some(&[0, 90]),
+            "4_way" => Some(&[0, 90, 180, 270]),
+            "unknown" => None,
+            _ => return Err(CatalogError::format("rotation_mode_mismatch", &self.id)),
+        };
+        require(
+            r.allowed_rotations.as_deref() == allowed,
+            "rotation_mode_mismatch",
+            &self.id,
+        )?;
+        let turned = Dimensions {
+            width: d.depth,
+            height: d.height,
+            depth: d.width,
+        };
+        let valid = r.bounds_by_deg.len() == 4
+            && ["0", "90", "180", "270"].iter().all(|&angle| {
+                let swap = r.mode != "none" && matches!(angle, "90" | "270");
+                r.bounds_by_deg.get(angle) == Some(if swap { &turned } else { d })
+            });
+        require(valid, "rotation_bounds_mismatch", &self.id)?;
+        for parts in [&self.paint_parts, &self.pattern_parts] {
+            schema(
+                !parts.contains(&0) && parts.windows(2).all(|w| w[0] < w[1]),
+                "part slots",
+            )?;
+        }
+        schema(
+            matches!(
+                self.terrain_class.as_deref(),
+                None | Some("natural_terrain" | "building_block" | "liquid")
+            ),
+            "terrain_class",
+        )
+    }
+    fn permissions(&self, source: &Source) -> Check {
+        let ps = &self.placement_support;
+        let evidence = match (source.kind.as_str(), self.verification.level.as_str()) {
+            ("original_sample", "sample_declared") | ("upstream_pinned", "hardware_l4") => true,
+            (_, "unverified" | "upstream_static") => false,
+            _ => return Err(CatalogError::format("permission_matrix", &self.id)),
+        };
+        let valid = if ps.auto_build_supported {
+            evidence
+                && ps.install_type == "ground_standard"
+                && ps.unsupported_reason.is_none()
+                && self
+                    .rotation
+                    .allowed_rotations
+                    .as_ref()
+                    .is_some_and(|a| !a.is_empty())
+        } else {
+            ps.unsupported_reason.as_deref().is_some_and(|s| !blank(s))
+                && matches!(
+                    ps.install_type.as_str(),
+                    "unknown"
+                        | "ground_standard"
+                        | "wall_mount"
+                        | "ceiling_mount"
+                        | "water_surface"
+                        | "multi_part_set"
+                        | "special_other"
+                )
+        };
+        require(valid, "permission_matrix", &self.id)
+    }
+}
+
+impl Catalog {
+    pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, CatalogError> {
+        Self::from_json_str(
+            std::str::from_utf8(bytes)
+                .map_err(|_| CatalogError::format("invalid_json", "UTF-8"))?,
+        )
+    }
+    pub fn from_json_str(text: &str) -> Result<Self, CatalogError> {
+        let raw = json::parse(text).map_err(|code| CatalogError::format(code, "catalog JSON"))?;
+        if json::redline(&raw) {
+            return Err(CatalogError::compliance("redline_url_media", "catalog"));
+        }
+        // A non-string asset key is a compliance violation, not a serde type error.
+        for table in ["items", "placeables"] {
+            for row in raw[table].as_array().into_iter().flatten() {
+                if row
+                    .get("asset_key")
+                    .is_some_and(|k| !k.as_str().is_some_and(asset_key))
+                {
+                    return Err(CatalogError::compliance("asset_key_invalid", table));
+                }
+            }
+        }
+        let data = serde_json::from_value(raw)
+            .map_err(|e| CatalogError::format("schema_key_mismatch", e.to_string()))?;
+        let catalog = Catalog(data);
+        catalog.validate()?;
+        Ok(catalog)
     }
     pub fn placeable(&self, id: &str) -> Option<&Placeable> {
         self.placeables.iter().find(|p| p.id == id)
     }
-}
-
-fn check_id(id: &str, kind: &str) -> Result<(), CatalogError> {
-    if id.is_empty()
-        || !id.bytes().all(|b| {
-            b.is_ascii_lowercase()
-                || b.is_ascii_digit()
-                || b == b'_'
-                || b == b'-'
-                || b == b'.'
-                || b == b':'
-        })
-    {
-        return Err(CatalogError::format(format!("invalid {kind} id")));
-    }
-    Ok(())
-}
-fn check_asset_key(value: &str) -> Result<(), CatalogError> {
-    let mut split = value.split(':');
-    let Some(ns) = split.next() else {
-        return Err(CatalogError::compliance("asset_key_invalid"));
-    };
-    let Some(path) = split.next() else {
-        return Err(CatalogError::compliance("asset_key_invalid"));
-    };
-    if split.next().is_some()
-        || ns.is_empty()
-        || path.is_empty()
-        || !ns
-            .bytes()
-            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
-        || !path.bytes().all(|b| {
-            b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'/' | b'-')
-        })
-    {
-        return Err(CatalogError::compliance("asset_key_invalid"));
-    }
-    Ok(())
-}
-fn unique(set: &mut BTreeSet<String>, value: &str, field: &str) -> Result<(), CatalogError> {
-    if !set.insert(value.to_owned()) {
-        return Err(CatalogError::format(format!("duplicate {field}: {value}")));
-    }
-    Ok(())
-}
-fn check_unknown(fields: &BTreeMap<String, Value>) -> Result<(), CatalogError> {
-    if !fields.is_empty() {
-        return Err(CatalogError::compliance("unauthorized unknown_fields"));
-    }
-    Ok(())
-}
-fn check_provenance(p: Option<&Provenance>) -> Result<(), CatalogError> {
-    if let Some(p) = p {
-        if p.license.is_empty() || p.source_id.is_empty() {
-            return Err(CatalogError::compliance("invalid provenance"));
+    pub fn validate(&self) -> Check {
+        schema(
+            self.schema_version == SCHEMA_VERSION
+                && self.geometry_authority == "catalog"
+                && valid_id(&self.catalog_id)
+                && !blank(&self.catalog_version),
+            "catalog header",
+        )?;
+        let cs = &self.coordinate_system;
+        require(
+            cs.axes == ["width_x", "height_y", "depth_z"]
+                && cs.units == "grid_cell"
+                && cs.rotations_deg == [0, 90, 180, 270]
+                && cs.rotation_axis == "y_cw",
+            "coordinate_system_mismatch",
+            "coordinate_system",
+        )?;
+        let mut sources = BTreeMap::new();
+        require(
+            !self.sources.is_empty(),
+            "source_identity_mismatch",
+            "sources",
+        )?;
+        for s in &self.sources {
+            s.validate()?;
+            require(
+                sources.insert(s.source_id.as_str(), s).is_none(),
+                "source_identity_mismatch",
+                "source_id",
+            )?;
         }
-    }
-    Ok(())
-}
-fn validate_rotation(p: &Placeable) -> Result<(), CatalogError> {
-    for deg in [0u16, 90, 180, 270] {
-        let Some(d) = p.rotation.bounds_by_deg.get(&deg.to_string()) else {
-            return Err(CatalogError::format(format!(
-                "{} missing bounds_by_deg",
-                p.id
-            )));
-        };
-        let want = if p.rotation.mode == "none" {
-            p.dimensions.clone()
-        } else if deg == 90 || deg == 270 {
-            Dimensions {
-                width: p.dimensions.depth,
-                height: p.dimensions.height,
-                depth: p.dimensions.width,
-            }
-        } else {
-            p.dimensions.clone()
-        };
-        if *d != want {
-            return Err(CatalogError::format(format!(
-                "{} bounds_by_deg mismatch",
-                p.id
-            )));
+        let mut entries = BTreeMap::new();
+        let mut official = BTreeSet::new();
+        for p in &self.placeables {
+            let source = provenance(&sources, &p.provenance, &p.unknown_fields)?;
+            p.geometry()?;
+            p.permissions(source)?;
         }
-    }
-    if let Some(allowed) = &p.rotation.allowed_rotations {
-        if allowed.is_empty()
-            || allowed.iter().any(|d| ![0, 90, 180, 270].contains(d))
-            || allowed.windows(2).any(|w| w[0] >= w[1])
-        {
-            return Err(CatalogError::format(format!(
-                "{} invalid allowed_rotations",
-                p.id
-            )));
+        for item in &self.items {
+            provenance(&sources, &item.provenance, &item.unknown_fields)?;
         }
-    }
-    let expected: Option<Vec<u16>> = match p.rotation.mode.as_str() {
-        "unknown" => None,
-        "none" => Some(vec![0]),
-        "2_way" => Some(vec![0, 90]),
-        "4_way" => Some(vec![0, 90, 180, 270]),
-        _ => return Err(CatalogError::format("invalid rotation mode")),
-    };
-    if p.rotation.allowed_rotations != expected {
-        return Err(CatalogError::format(format!(
-            "{} rotation allowed_rotations mismatch",
-            p.id
-        )));
-    }
-    Ok(())
-}
-
-fn validate_shape(raw: &Value) -> Result<(), CatalogError> {
-    let Some(root) = raw.as_object() else {
-        return Err(CatalogError::format("catalog root must be an object"));
-    };
-    let allowed = [
-        "schema_version",
-        "catalog_id",
-        "catalog_version",
-        "coordinate_system",
-        "geometry_authority",
-        "items",
-        "placeables",
-        "recipes",
-        "sources",
-    ];
-    for key in root.keys() {
-        if !allowed.contains(&key.as_str()) {
-            return Err(CatalogError::format(format!(
-                "unexpected top-level field: {key}"
-            )));
-        }
-    }
-    for (name, fields) in [
-        (
-            "items",
-            &[
-                "acquisition_status",
-                "asset_key",
-                "category",
-                "disambiguation",
-                "id",
+        let placeables = self.placeables.iter().map(|p| {
+            (
+                &p.id,
+                &p.official_id,
+                &p.names,
+                &p.tags,
+                &p.recipe_ids,
+                &p.acquisition_status,
+                false,
+            )
+        });
+        let items = self.items.iter().map(|p| {
+            (
+                &p.id,
+                &p.official_id,
+                &p.names,
+                &p.tags,
+                &p.recipe_ids,
+                &p.acquisition_status,
+                true,
+            )
+        });
+        for (id, oid, names, tags, recipes, status, item) in placeables.chain(items) {
+            schema(!id.is_empty() && !oid.is_empty(), "id")?;
+            require(
+                entries.insert(id, recipes).is_none() && official.insert(oid),
+                "cross_table_duplicate_id",
+                id,
+            )?;
+            schema(
+                !blank(&names.zh)
+                    && !names.ja.as_deref().is_some_and(blank)
+                    && !names.en.as_deref().is_some_and(blank),
                 "names",
-                "official_id",
-                "provenance",
-                "recipe_ids",
-                "searchable",
+            )?;
+            schema(
+                tags.iter().all(|t| !blank(t))
+                    && tags.iter().collect::<BTreeSet<_>>().len() == tags.len(),
                 "tags",
-                "unknown_fields",
-            ][..],
-        ),
-        (
-            "placeables",
-            &[
-                "acquisition_status",
-                "asset_key",
-                "building_dimensions",
-                "category",
-                "collision_solid",
-                "dimensions",
-                "disambiguation",
-                "footprint_cells",
-                "id",
-                "linking",
-                "names",
-                "official_id",
-                "paint_parts",
-                "pattern_parts",
-                "placement_support",
-                "provenance",
-                "recipe_ids",
-                "rotation",
-                "searchable",
-                "tags",
-                "terrain_class",
-                "unknown_fields",
-                "verification",
-            ][..],
-        ),
-        (
-            "recipes",
-            &[
-                "id",
-                "ingredients",
-                "method",
-                "output_item_id",
-                "output_quantity",
-                "provenance",
-                "source_recipe_no",
-                "unknown_fields",
-            ][..],
-        ),
-    ] {
-        if let Some(values) = root.get(name).and_then(Value::as_array) {
-            for value in values {
-                if let Some(obj) = value.as_object() {
-                    for key in obj.keys() {
-                        if !fields.contains(&key.as_str()) {
-                            return Err(CatalogError::format(format!(
-                                "unexpected {name} field: {key}"
-                            )));
-                        }
-                    }
-                }
-            }
-        }
-    }
-    Ok(())
-}
-
-fn reject_redlines(value: &Value) -> Result<(), CatalogError> {
-    match value {
-        Value::String(s) => {
-            let lower = s.to_ascii_lowercase();
-            if lower.contains("http://")
-                || lower.contains("https://")
-                || [
-                    ".png", ".jpg", ".jpeg", ".gif", ".webp", ".bmp", ".svg", ".ico", ".glb",
-                    ".gltf", ".obj", ".fbx", ".dae", ".mp4", ".webm", ".wav", ".mp3", ".ogg",
-                ]
-                .iter()
-                .any(|suffix| lower.ends_with(suffix))
-            {
-                return Err(CatalogError::compliance(
-                    "URL or media reference is forbidden",
-                ));
-            }
-        }
-        Value::Array(values) => {
-            for item in values {
-                reject_redlines(item)?
-            }
-        }
-        Value::Object(values) => {
-            for (key, item) in values {
-                if key.to_ascii_lowercase().contains("url")
-                    || key.to_ascii_lowercase().contains("image")
-                {
-                    return Err(CatalogError::compliance(
-                        "URL or media reference is forbidden",
-                    ));
-                }
-                reject_redlines(item)?
-            }
-        }
-        _ => {}
-    }
-    Ok(())
-}
-
-// serde_json otherwise keeps the last value for duplicate keys; catalog parsing is strict.
-fn reject_duplicate_keys(bytes: &[u8]) -> Result<(), CatalogError> {
-    let mut i = 0;
-    scan_value(bytes, &mut i)?;
-    skip_ws(bytes, &mut i);
-    if i != bytes.len() {
-        return Err(CatalogError::format("trailing JSON data"));
-    }
-    Ok(())
-}
-fn skip_ws(b: &[u8], i: &mut usize) {
-    while *i < b.len() && b" \t\r\n".contains(&b[*i]) {
-        *i += 1;
-    }
-}
-fn scan_string(b: &[u8], i: &mut usize) -> Result<String, CatalogError> {
-    let start = *i;
-    if b.get(*i) != Some(&b'"') {
-        return Err(CatalogError::format("expected JSON string"));
-    }
-    *i += 1;
-    let mut escaped = false;
-    while *i < b.len() {
-        let c = b[*i];
-        *i += 1;
-        if escaped {
-            escaped = false;
-            continue;
-        }
-        if c == b'\\' {
-            escaped = true;
-        } else if c == b'"' {
-            let s = std::str::from_utf8(&b[start..*i])
-                .map_err(|_| CatalogError::format("invalid UTF-8"))?;
-            return serde_json::from_str(s)
-                .map_err(|e| CatalogError::format(format!("invalid string: {e}")));
-        }
-    }
-    Err(CatalogError::format("unterminated JSON string"))
-}
-fn scan_value(b: &[u8], i: &mut usize) -> Result<(), CatalogError> {
-    skip_ws(b, i);
-    match b.get(*i) {
-        Some(b'{') => {
-            *i += 1;
-            skip_ws(b, i);
-            let mut keys = BTreeSet::new();
-            if b.get(*i) == Some(&b'}') {
-                *i += 1;
-                return Ok(());
-            }
-            loop {
-                skip_ws(b, i);
-                let k = scan_string(b, i)?;
-                if !keys.insert(k) {
-                    return Err(CatalogError::format("duplicate JSON object key"));
-                }
-                skip_ws(b, i);
-                if b.get(*i) != Some(&b':') {
-                    return Err(CatalogError::format("expected colon"));
-                }
-                *i += 1;
-                scan_value(b, i)?;
-                skip_ws(b, i);
-                match b.get(*i) {
-                    Some(b',') => *i += 1,
-                    Some(b'}') => {
-                        *i += 1;
-                        break;
-                    }
-                    _ => return Err(CatalogError::format("expected comma or object end")),
-                }
-            }
-            Ok(())
-        }
-        Some(b'[') => {
-            *i += 1;
-            skip_ws(b, i);
-            if b.get(*i) == Some(&b']') {
-                *i += 1;
-                return Ok(());
-            }
-            loop {
-                scan_value(b, i)?;
-                skip_ws(b, i);
-                match b.get(*i) {
-                    Some(b',') => *i += 1,
-                    Some(b']') => {
-                        *i += 1;
-                        break;
-                    }
-                    _ => return Err(CatalogError::format("expected comma or array end")),
-                }
-            }
-            Ok(())
-        }
-        Some(b'"') => scan_string(b, i).map(|_| ()),
-        Some(_) => {
-            let start = *i;
-            while *i < b.len() && !b" \t\r\n,]}".contains(&b[*i]) {
-                *i += 1;
-            }
-            if *i == start {
-                Err(CatalogError::format("invalid JSON value"))
+            )?;
+            require(
+                recipes.iter().all(|r| !blank(r)) && recipes.windows(2).all(|w| w[0] < w[1]),
+                "recipe_index_mismatch",
+                id,
+            )?;
+            let valid = if recipes.is_empty() {
+                status == "external_or_unmapped" || (item && status == "base_material")
             } else {
-                Ok(())
-            }
+                status == "craftable"
+            };
+            require(valid, "acquisition_recipe_mismatch", id)?;
         }
-        None => Err(CatalogError::format("unexpected end of JSON")),
+        let mut ids = BTreeSet::new();
+        let mut outputs: BTreeMap<&String, Vec<&String>> = BTreeMap::new();
+        for r in &self.recipes {
+            schema(
+                !r.id.is_empty()
+                    && matches!(r.method.as_str(), "craft" | "cook" | "print_3d")
+                    && !r.source_recipe_no.as_deref().is_some_and(blank)
+                    && r.output_quantity > 0,
+                "recipe",
+            )?;
+            require(
+                ids.insert(&r.id) && entries.contains_key(&r.output_item_id),
+                "recipe_index_mismatch",
+                &r.id,
+            )?;
+            provenance(&sources, &r.provenance, &r.unknown_fields)?;
+            let mut ingredients = BTreeSet::new();
+            schema(!r.ingredients.is_empty(), "ingredients")?;
+            for ing in &r.ingredients {
+                let valid = match (
+                    ing.kind.as_str(),
+                    &ing.item_id,
+                    ing.wildcard_code.as_deref(),
+                ) {
+                    ("item", Some(id), None) => entries.contains_key(id),
+                    ("wildcard_any_ingredient", None, Some("0")) => true,
+                    _ => false,
+                };
+                schema(
+                    valid && ing.quantity > 0 && ingredients.insert(&ing.item_id),
+                    "ingredient",
+                )?;
+            }
+            outputs.entry(&r.output_item_id).or_default().push(&r.id);
+        }
+        for (id, index) in entries {
+            let mut expected = outputs.remove(id).unwrap_or_default();
+            expected.sort_unstable();
+            require(index.iter().eq(expected), "recipe_index_mismatch", id)?;
+        }
+        Ok(())
     }
 }
