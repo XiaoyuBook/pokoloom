@@ -1,10 +1,16 @@
+import type { Plan } from "../core";
 import { type AssetPackSource, filesSource } from "../render/packLoader";
 
-/** 文件操作由宿主提供；桌面软件可换成系统对话框。取消时返回 null / false。 */
+/**
+ * 文件操作由宿主提供；桌面软件可换成系统对话框。取消时返回 null / false。
+ * 宿主自己更换会话或素材包时也返回 null，组件不再重复处理。
+ */
 export interface EditorHost {
   openBlueprint(): Promise<string | null>;
   saveBlueprint(json: string): Promise<boolean>;
   openAssetPack(): Promise<AssetPackSource | null>;
+  /** 提供后，新建的规划交给宿主处理；否则在当前会话里替换，可以撤销。 */
+  newPlan?(plan: Plan): Promise<void>;
 }
 
 function pickFiles(setup: (input: HTMLInputElement) => void): Promise<File[]> {

@@ -34,7 +34,7 @@ const session = new GamepadSession(client);
 
 - `client` 实现 `ControllerClient`，约定写在 `src/client.ts`。模拟实现 `@pokoloom/virtual-gamepad/mock` 可作参照。
 - `settings` 由宿主保存，读回时先经过 `parseSettings`。
-- 其他页面上的急停按钮也调用 `session.emergencyStop()`，结果从 `session.getView().stop` 读取。
+- 其他页面上的急停按钮也调用 `session.emergencyStop()`，按钮状态和结果的措辞取自 `describeStopButton`、`describeStop`。宿主的急停和结果常驻可见时，给组件传 `hostStop`，避免同屏出现两份。
 - 用 `file:` 引用本包时，先在这里执行 `npm run build`，并在宿主的 Vite 配置里设置 `resolve.dedupe: ["react", "react-dom"]`。
 
 ## 前端与 Rust 的责任

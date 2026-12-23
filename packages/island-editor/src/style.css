@@ -270,7 +270,7 @@
   border-radius: var(--_radius);
   background: var(--_surface);
 }
-.pl-hint {
+:where(.pl-island) .pl-hint {
   position: absolute;
   top: 14px;
   left: 16px;
@@ -465,19 +465,19 @@
   margin-left: 6px;
   font-style: normal;
 }
-.pl-key {
+:where(.pl-island) .pl-key {
   width: 14px;
   height: 14px;
   margin-left: 6px;
 }
-.pl-key-plan {
+:where(.pl-island) .pl-key-plan {
   border: 1px dashed var(--_plan);
 }
-.pl-key-confirmed {
+:where(.pl-island) .pl-key-confirmed {
   border: 1.5px solid var(--_accent);
   background: linear-gradient(135deg, var(--_accent) 38%, transparent 38%);
 }
-.pl-key-unknown {
+:where(.pl-island) .pl-key-unknown {
   background: repeating-linear-gradient(135deg, var(--_muted) 0 1px, transparent 1px 4px);
 }
 

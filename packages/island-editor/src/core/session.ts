@@ -54,7 +54,7 @@ export interface SessionState {
   readonly grab: Vec3 | null;
   readonly preview: Preview | null;
   readonly notice: Notice | null;
-  /** 有未导出的修改。 */
+  /** 有未保存的修改。 */
   readonly dirty: boolean;
 }
 

@@ -5,7 +5,7 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { type EditorHost, EditorSession, IslandEditor, vec } from "../src";
 import { sampleCatalog } from "./helpers";
 
-// jsdom 没有 WebGL，这里同时验证三维画面不可用时，规划仍能编辑和导出。
+// jsdom 没有 WebGL，这里同时验证三维画面不可用时，规划仍能编辑和保存。
 
 let session: EditorSession;
 let container: HTMLElement;
@@ -43,38 +43,72 @@ afterEach(async () => {
 });
 
 describe("编辑器界面", () => {
-  it("三维画面不可用时说明原因，仍可导出", async () => {
+  it("三维画面不可用时说明原因，仍可保存", async () => {
     expect(container.querySelector('[role="alert"]')?.textContent).toContain("无法显示三维画面");
     host.saveBlueprint.mockResolvedValueOnce(true);
-    await click("导出");
+    await click("保存");
     expect(host.saveBlueprint).toHaveBeenCalledWith(session.exportBlueprint());
   });
 
-  it("导入失败时提示原因并保留计划，取消时没有变化", async () => {
+  it("打开失败时提示原因并保留计划，取消时没有变化", async () => {
     session.hover(vec(1, 0, 1));
     session.apply();
     const before = session.exportBlueprint();
     host.openBlueprint.mockResolvedValueOnce("{}");
-    await click("导入");
-    expect(container.querySelector(".pl-message")?.textContent).toContain("导入失败");
+    await click("打开");
+    expect(container.querySelector(".pl-message")?.textContent).toContain("打开失败");
     expect(session.exportBlueprint()).toBe(before);
     await act(async () => session.dismissNotice());
     host.openBlueprint.mockResolvedValueOnce(null);
-    await click("导入");
+    await click("打开");
     expect(container.querySelector(".pl-message")).toBeNull();
   });
 
-  it("取消保存不算已导出", async () => {
+  it("取消保存不算已保存", async () => {
     await act(async () => {
       session.hover(vec(1, 0, 1));
       session.apply();
     });
     host.saveBlueprint.mockResolvedValueOnce(false);
-    await click("导出");
-    expect(container.querySelector(".pl-status")?.textContent).toContain("未导出");
+    await click("保存");
+    expect(container.querySelector(".pl-status")?.textContent).toContain("未保存");
     host.saveBlueprint.mockResolvedValueOnce(true);
-    await click("导出");
-    expect(container.querySelector(".pl-status")?.textContent).not.toContain("未导出");
+    await click("保存");
+    expect(container.querySelector(".pl-status")?.textContent).not.toContain("未保存");
+  });
+
+  it("保存期间又有改动时，仍算未保存", async () => {
+    session.hover(vec(1, 0, 1));
+    session.apply();
+    host.saveBlueprint.mockImplementationOnce(async () => {
+      session.hover(vec(3, 0, 3));
+      session.apply();
+      return true;
+    });
+    await click("保存");
+    expect(session.state.dirty).toBe(true);
+  });
+
+  it("尺寸按宽、高、深的顺序显示", async () => {
+    expect(container.querySelector(".pl-status")?.textContent).toContain("6×3×6");
+    expect(button("石灯笼（普通款）").textContent).toContain("1×2×1");
+    await act(async () => {
+      session.choose("decor_stone_dup");
+      session.hover(vec(1, 0, 1));
+      session.apply();
+      session.selectVisible();
+    });
+    expect(container.querySelector(".pl-selection")?.textContent).toContain("宽 1 高 2 深 1");
+  });
+
+  it("宿主接管新建时，当前会话保持不变", async () => {
+    const newPlan = vi.fn<NonNullable<EditorHost["newPlan"]>>(async () => {});
+    await act(async () => root.render(<IslandEditor session={session} host={{ ...host, newPlan }} />));
+    const { plan } = session.state;
+    const form = container.querySelector("dialog form")!;
+    await act(async () => form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+    expect(newPlan.mock.calls[0]![0].bounds.size).toEqual(vec(24, 8, 24));
+    expect(session.state.plan).toBe(plan);
   });
 
   it("旧导出完成后不清掉新编辑的脏标记", async () => {
