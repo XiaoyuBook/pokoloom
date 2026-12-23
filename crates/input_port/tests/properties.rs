@@ -1233,3 +1233,16 @@ fn pan_refresh_and_release_preempt_a_delayed_audit() {
     r.read_one();
     assert_eq!(r.stop(), Some(StopResult::FirmwareProcessed));
 }
+#[test]
+fn stop_with_the_generation_left_by_a_fault_is_unconfirmed() {
+    let (mut r, _) = Rig::ready(Route::Controller);
+    r.d.inject(Injection::LoseLeft);
+    r.pump();
+    assert_eq!(r.s.state(), State::Invalid(Fault::NotReady));
+    let result = r.s.stop(r.g, r.d.now());
+    assert_eq!(result, Some(StopResult::HostWritten));
+    assert_ne!(r.s.generation(), r.g);
+    // No release belongs to the generation that has not been connected yet.
+    let unconnected = r.s.stop(r.s.generation(), r.d.now());
+    assert_eq!(unconnected, Some(StopResult::Unconfirmed));
+}

@@ -5,6 +5,8 @@ use crate::{
 };
 use core::time::Duration;
 
+pub(crate) const BAUD_RATE: u32 = 115_200;
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub(crate) enum Command {
     Sync,

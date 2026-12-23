@@ -90,16 +90,19 @@ impl SystemSerialTransport {
 impl SerialTransport for SystemSerialTransport {
     fn open(&mut self, port: &str, baud_rate: u32, deadline: Instant) -> io::Result<()> {
         self.close();
-        self.port = Some(
-            serialport::new(port, baud_rate)
-                .data_bits(serialport::DataBits::Eight)
-                .parity(serialport::Parity::None)
-                .stop_bits(serialport::StopBits::One)
-                .flow_control(serialport::FlowControl::None)
-                .timeout(remaining(deadline)?)
-                .open()
-                .map_err(serial_error)?,
-        );
+        let mut port = serialport::new(port, baud_rate)
+            .data_bits(serialport::DataBits::Eight)
+            .parity(serialport::Parity::None)
+            .stop_bits(serialport::StopBits::One)
+            .flow_control(serialport::FlowControl::None)
+            .timeout(remaining(deadline)?)
+            .open()
+            .map_err(serial_error)?;
+        // ESP32 的自动下载电路在 RTS 有效且 DTR 无效时复位。先撤 RTS 再撤 DTR，不经过该组合。
+        port.write_request_to_send(false).map_err(serial_error)?;
+        port.write_data_terminal_ready(false)
+            .map_err(serial_error)?;
+        self.port = Some(port);
         Ok(())
     }
 

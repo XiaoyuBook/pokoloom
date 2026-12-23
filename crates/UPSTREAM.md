@@ -19,3 +19,7 @@ was imported verbatim as `crates/input_port/src/serial.rs` in the initial import
 commit (Git blob `13a125f01a57e63352a4078ef3480ede01d58925`). Transport adaptations
 follow separately. The TwinJoy driver and simulator are original implementations
 based on the public v1.7 serial protocol and Issue #19, not firmware source.
+
+The second phase (`port.rs`, `worker.rs`, `sim/transport.rs`, `bin/pokoloom-input.rs`) is
+original code. No further upstream files were imported; `controller_port`'s worker was not
+copied. `serial.rs` additionally clears RTS and then DTR after opening the port.
