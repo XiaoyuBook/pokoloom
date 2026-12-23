@@ -3,7 +3,7 @@
 use crate::{
     ReceivedLine,
     policy::{Request, Route},
-    port::{Clock, CloseReason, Closed, Error, Info, Outcome, Receipt, Shared},
+    port::{Clock, CloseReason, Closed, Error, Info, Outcome, Receipt, ReceiptSlot, Shared},
     serial::{SERIAL_TIMEOUT, SerialTransport},
     session::{self, Event, Fault, PendingWrite, Session, State, StopResult, WriteResult},
     twinjoy::BAUD_RATE,
@@ -27,13 +27,13 @@ pub(crate) enum Command {
     Start {
         request: Request,
         reply: Sender<Result<(u64, u64), Error>>,
-        done: Sender<Receipt>,
+        done: ReceiptSlot,
     },
 }
 struct Pending {
     request: Request,
     reply: Sender<Result<(u64, u64), Error>>,
-    done: Sender<Receipt>,
+    done: ReceiptSlot,
 }
 
 pub(crate) struct Worker<T, C> {
@@ -49,7 +49,7 @@ pub(crate) struct Worker<T, C> {
     lease: Option<session::Lease>,
     /// At most one request, held only while a periodic status check finishes.
     pending: Option<Pending>,
-    active: Option<Sender<Receipt>>,
+    active: Option<ReceiptSlot>,
     /// Set while the transport owns a frame whose result is unknown.
     writing: Option<u64>,
     fault: Option<Fault>,
@@ -283,15 +283,17 @@ impl<T: SerialTransport, C: Clock> Worker<T, C> {
     }
     fn finish(&mut self, receipt: session::Receipt, outcome: Outcome) {
         if let Some(done) = self.active.take() {
-            let _ = done.send(Receipt {
+            let first_active_frame_written_at = receipt
+                .first_active_frame_written_at
+                .map(|at| self.epoch + at);
+            let receipt = Receipt {
                 connection: self.connection,
                 action_id: receipt.action_id,
-                first_active_frame_written_at: receipt
-                    .first_active_frame_written_at
-                    .map(|at| self.epoch + at),
+                first_active_frame_written_at,
                 outcome,
                 release: receipt.release_result,
-            });
+            };
+            self.shared.deliver(&done, receipt);
         }
     }
 }

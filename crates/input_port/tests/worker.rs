@@ -79,6 +79,8 @@ enum Trap {
 struct Traps {
     armed: Arc<Mutex<Vec<Trap>>>,
     released: Arc<AtomicBool>,
+    calls: Arc<Mutex<Vec<&'static str>>>,
+    longest_read: Arc<Mutex<Duration>>,
 }
 impl Traps {
     fn arm(&self, trap: Trap) {
@@ -90,15 +92,22 @@ impl Traps {
         found.map(|i| armed.remove(i)).is_some()
     }
 }
-struct Trapped(SimSerialTransport, Traps);
+struct Trapped(SimSerialTransport, Traps, SimLink);
+impl Trapped {
+    fn note(&self, call: &'static str) {
+        self.1.calls.lock().unwrap().push(call)
+    }
+}
 impl SerialTransport for Trapped {
     fn open(&mut self, port: &str, baud: u32, deadline: Instant) -> io::Result<()> {
+        self.note("open");
         if self.1.hit(Trap::Open) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
         self.0.open(port, baud, deadline)
     }
     fn write_all(&mut self, frame: Frame, deadline: Instant) -> io::Result<()> {
+        self.note("write");
         assert!(!self.1.hit(Trap::Write), "injected panic");
         if self.1.hit(Trap::Hang) {
             // A driver that ignores its timeout.
@@ -117,6 +126,10 @@ impl SerialTransport for Trapped {
         self.0.read(buffer, deadline)
     }
     fn read_line_deadline(&mut self, deadline: Instant) -> io::Result<ReceivedLine> {
+        let budget = deadline.saturating_duration_since(self.2.now());
+        let mut longest = self.1.longest_read.lock().unwrap();
+        *longest = budget.max(*longest);
+        drop(longest);
         assert!(!self.1.hit(Trap::Read), "injected panic");
         if self.1.hit(Trap::BrokenRead) {
             return Err(io::ErrorKind::InvalidData.into());
@@ -124,6 +137,7 @@ impl SerialTransport for Trapped {
         self.0.read_line_deadline(deadline)
     }
     fn clear_input(&mut self, deadline: Instant) -> io::Result<()> {
+        self.note("clear");
         self.0.clear_input(deadline)
     }
     fn is_connected(&self) -> bool {
@@ -142,7 +156,7 @@ struct Rig {
 fn connect(link: &SimLink, traps: &Traps, route: Route) -> Result<InputPort, ConnectError> {
     InputPort::connect_with(
         options(route),
-        Trapped(link.transport(), traps.clone()),
+        Trapped(link.transport(), traps.clone(), link.clone()),
         link.clone(),
     )
 }
@@ -521,6 +535,42 @@ fn hung_driver_gives_a_bounded_sticky_unconfirmed() {
     assert!(ends_with_release(&r.trace()));
     assert_eq!(r.closed(), closed);
     assert_eq!(action.wait().outcome, Outcome::Interrupted);
+}
+#[test]
+fn a_bare_stop_request_ends_every_wait_despite_a_hung_driver() {
+    let (r, lease) = Rig::new(Route::Controller);
+    r.traps.arm(Trap::Hang);
+    let action = lease.steer(stick(5000)).unwrap();
+    let started = Instant::now();
+    r.port.stop_handle().request();
+    let receipt = thread::scope(|scope| {
+        let closed = scope.spawn(|| r.port.wait_closed(Duration::from_secs(60)));
+        let receipt = action.wait();
+        let closed = closed.join().unwrap().expect("gave up");
+        assert_eq!(closed.reason, CloseReason::Unresponsive);
+        assert_eq!(closed.release, StopResult::Unconfirmed);
+        receipt
+    });
+    assert!(started.elapsed() < ms(3000), "{:?}", started.elapsed());
+    assert_eq!(receipt.outcome, Outcome::Interrupted);
+    assert_eq!(receipt.release, StopResult::Unconfirmed);
+    r.traps.released.store(true, Ordering::SeqCst);
+}
+#[test]
+fn a_quiet_line_never_holds_the_thread_for_long() {
+    let (r, lease) = Rig::new(Route::Controller);
+    let action = lease.steer(stick(200)).unwrap();
+    r.advance(1500);
+    assert_eq!(action.wait().outcome, Outcome::Completed);
+    // Stops and releases are only noticed between reads.
+    let longest = *r.traps.longest_read.lock().unwrap();
+    assert!(longest <= ms(5), "{longest:?}");
+}
+#[test]
+fn stale_input_is_dropped_before_the_first_write() {
+    let (r, _lease) = Rig::new(Route::Controller);
+    let calls = r.traps.calls.lock().unwrap();
+    assert_eq!(calls[..3], ["open", "clear", "write"]);
 }
 #[test]
 fn failed_connections_explain_themselves_and_free_the_port() {

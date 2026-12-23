@@ -1,21 +1,25 @@
 //! The real binary against its built-in simulator. Never names a serial port.
 use std::{
-    io::Write,
-    process::{Command, Output, Stdio},
+    io::{BufRead, BufReader, Read, Write},
+    process::{Child, Command, Output, Stdio},
     time::{Duration, Instant},
 };
 
 const LIMITS: &str = "--sim --route mouse --place-button R --place-hold-ms 45 \
     --max-move-ms 60000 --max-axis 900 --max-nudge 12000 --mouse-gain 240";
-fn run(script: &str) -> (Output, String) {
-    let mut child = Command::new(env!("CARGO_BIN_EXE_pokoloom-input"))
+fn start() -> Child {
+    Command::new(env!("CARGO_BIN_EXE_pokoloom-input"))
         .args(LIMITS.split_whitespace())
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
         .spawn()
-        .unwrap();
+        .unwrap()
+}
+fn run(script: impl AsRef<[u8]>) -> (Output, String) {
+    let mut child = start();
     let mut stdin = child.stdin.take().unwrap();
-    stdin.write_all(script.as_bytes()).unwrap();
+    stdin.write_all(script.as_ref()).unwrap();
     drop(stdin);
     let output = child.wait_with_output().unwrap();
     let text = String::from_utf8(output.stdout.clone()).unwrap();
@@ -41,10 +45,45 @@ fn a_refused_command_ends_the_script() {
     );
 }
 #[test]
-fn stop_does_not_wait_for_the_running_command() {
+fn stop_interrupts_the_running_command() {
+    let mut child = start();
+    let mut stdin = child.stdin.take().unwrap();
+    let mut output = BufReader::new(child.stdout.take().unwrap());
+    stdin.write_all(b"steer 50 0 60000\n").unwrap();
+    let mut text = String::new();
+    while !text.contains("动作 1：已开始") {
+        assert_ne!(output.read_line(&mut text).unwrap(), 0, "{text}");
+    }
     let started = Instant::now();
-    let (output, text) = run("steer 50 0 60000\nstop\n");
-    assert_eq!(output.status.code(), Some(0), "{text}");
-    assert!(started.elapsed() < Duration::from_secs(30));
-    assert!(text.contains("已停止"), "{text}");
+    stdin.write_all(b"stop\n").unwrap();
+    output.read_to_string(&mut text).unwrap();
+    assert_eq!(child.wait().unwrap().code(), Some(0), "{text}");
+    assert!(started.elapsed() < Duration::from_secs(10));
+    assert!(text.contains("动作 1：被中断"), "{text}");
+    assert!(text.contains("已停止；固件已处理松键"), "{text}");
+}
+#[test]
+fn an_unreadable_line_stops_instead_of_ending_quietly() {
+    for script in [
+        &b"steer 50 0 60000\n\xff\xfe\nstop\n"[..],
+        b"\xffstop\nnudge 100 20\n",
+    ] {
+        let started = Instant::now();
+        let (output, text) = run(script);
+        assert_eq!(output.status.code(), Some(1), "{text}");
+        assert!(started.elapsed() < Duration::from_secs(10));
+        assert!(!text.contains("固件已接受位移"), "{text}");
+    }
+}
+#[test]
+fn a_closed_output_does_not_change_the_exit_code() {
+    for (script, code) in [("status\nquit\n", 0), ("pan 1 1 100\n", 1)] {
+        let mut child = start();
+        drop(child.stdout.take());
+        drop(child.stderr.take());
+        let mut stdin = child.stdin.take().unwrap();
+        stdin.write_all(script.as_bytes()).unwrap();
+        drop(stdin);
+        assert_eq!(child.wait().unwrap().code(), Some(code), "{script}");
+    }
 }

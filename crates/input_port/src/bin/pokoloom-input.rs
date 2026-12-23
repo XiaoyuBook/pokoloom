@@ -13,7 +13,7 @@ use input_port::{
 };
 use std::{
     collections::HashMap,
-    io::{BufRead, IsTerminal},
+    io::{BufRead, IsTerminal, Write},
     process::ExitCode,
     str::FromStr,
     sync::{
@@ -24,6 +24,14 @@ use std::{
     thread,
     time::Duration,
 };
+
+/// A closed output must not turn into a panic that hides the release result.
+macro_rules! say {
+    ($($text:tt)*) => {{ let _ = writeln!(std::io::stdout(), $($text)*); }};
+}
+macro_rules! complain {
+    ($($text:tt)*) => {{ let _ = writeln!(std::io::stderr(), $($text)*); }};
+}
 
 const FAILED: u8 = 1;
 const USAGE: u8 = 2;
@@ -102,7 +110,7 @@ fn parse_line(line: &str) -> Result<Line, String> {
         ["wait", time] => Line::Wait(Duration::from_millis(number("时长", time)?)),
         ["stop"] => Line::Stop,
         ["quit"] => Line::Quit,
-        _ => return Err(format!("无法识别的命令：{line}")),
+        _ => return Err(format!("无法识别的命令：{}", line.trim())),
     })
 }
 fn parse_setup(args: &[String]) -> Result<Setup, String> {
@@ -193,7 +201,10 @@ fn report(closed: Closed) -> u8 {
         CloseReason::Panicked => "串口线程异常退出".into(),
         CloseReason::Unresponsive => "串口线程没有响应".into(),
     };
-    println!("{reason}；{}", release_text(closed.release));
+    say!("{reason}；{}", release_text(closed.release));
+    if closed.release == StopResult::Unconfirmed {
+        complain!("{}", release_text(closed.release));
+    }
     match closed {
         Closed {
             release: StopResult::Unconfirmed,
@@ -264,7 +275,7 @@ impl Console {
             }
             Line::Status => {
                 let info = self.port.info();
-                println!(
+                say!(
                     "已就绪：固件 v1.7，路线 {:?}，报告周期 {} 微秒，断线能力 {:?}",
                     info.route,
                     info.report_period.as_micros(),
@@ -282,6 +293,9 @@ impl Console {
                 })
             }
         };
+        if let Ok(action) = &action {
+            say!("动作 {}：已开始", action.id());
+        }
         match action.map(Action::wait) {
             Ok(receipt) => {
                 let outcome = match receipt.outcome {
@@ -290,9 +304,9 @@ impl Console {
                     Outcome::Interrupted => "被中断，可能已生效，不会重发",
                 };
                 if receipt.outcome == Outcome::MoveAccepted {
-                    println!("动作 {}：{outcome}；请以画面核对", receipt.action_id);
+                    say!("动作 {}：{outcome}；请以画面核对", receipt.action_id);
                 } else {
-                    println!(
+                    say!(
                         "动作 {}：{outcome}；{}；请以画面核对",
                         receipt.action_id,
                         release_text(receipt.release)
@@ -301,7 +315,7 @@ impl Console {
                 Next::Continue
             }
             Err(error) => {
-                println!("{}", error_text(error));
+                say!("{}", error_text(error));
                 match error {
                     Error::Busy | Error::Policy(_) => Next::Rejected,
                     Error::Closed | Error::Unresponsive => Next::End,
@@ -317,7 +331,7 @@ impl Console {
                 return true;
             }
             if self.port.take_pointer_asleep_hint() {
-                println!("提示：指针可能已休眠，请先唤醒并在画面上重新定位");
+                say!("提示：指针可能已休眠，请先唤醒并在画面上重新定位");
             }
             let line = match lines.recv_timeout(Duration::from_millis(50)) {
                 Ok(line) => line,
@@ -326,7 +340,7 @@ impl Console {
             };
             let next = parse_line(&line).map_or_else(
                 |message| {
-                    println!("{message}");
+                    say!("{message}");
                     Next::Rejected
                 },
                 |line| self.run(line),
@@ -340,10 +354,22 @@ impl Console {
     }
 }
 /// `stop` acts as soon as it is read, even while an earlier command is running.
-fn read_lines(stop: StopHandle) -> Receiver<String> {
+/// So does a line that cannot be read, because it might have said so.
+fn read_lines(stop: StopHandle, unreadable: Arc<AtomicBool>) -> Receiver<String> {
     let (sender, lines) = mpsc::channel();
     thread::spawn(move || {
-        for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+        let mut input = std::io::stdin().lock();
+        loop {
+            let mut bytes = Vec::new();
+            let line = match input.read_until(b'\n', &mut bytes) {
+                Ok(0) => return,
+                Ok(_) => String::from_utf8(bytes).ok(),
+                Err(_) => None,
+            };
+            let Some(line) = line else {
+                unreadable.store(true, Ordering::SeqCst);
+                return stop.request();
+            };
             if parse_line(&line) == Ok(Line::Stop) {
                 stop.request()
             }
@@ -359,21 +385,21 @@ fn run() -> u8 {
     let args: Vec<_> = std::env::args().skip(1).collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         [] | ["--help" | "-h" | "help"] => {
-            println!("{HELP}");
+            say!("{HELP}");
             return if args.is_empty() { USAGE } else { 0 };
         }
         ["ports"] => {
             return match SystemSerialTransport::available_ports() {
                 Ok(ports) if ports.is_empty() => {
-                    println!("没有找到串口");
+                    say!("没有找到串口");
                     0
                 }
                 Ok(ports) => {
-                    println!("{}", ports.join("\n"));
+                    say!("{}", ports.join("\n"));
                     0
                 }
                 Err(error) => {
-                    eprintln!("无法列出串口（{}）", error.kind());
+                    complain!("无法列出串口（{}）", error.kind());
                     FAILED
                 }
             };
@@ -383,20 +409,20 @@ fn run() -> u8 {
     let setup = match parse_setup(&args) {
         Ok(setup) => setup,
         Err(message) => {
-            eprintln!("{message}\n使用 --help 查看用法");
+            complain!("{message}\n使用 --help 查看用法");
             return USAGE;
         }
     };
     let interrupt = Interrupt::default();
     let handler = interrupt.clone();
     if ctrlc::set_handler(move || handler.raise()).is_err() {
-        eprintln!("无法接管 Ctrl+C，已放弃连接");
+        complain!("无法接管 Ctrl+C，已放弃连接");
         return FAILED;
     }
     let (route, limits) = (setup.route, setup.limits);
     let connected = match setup.real {
         Some(port) => {
-            println!("正在连接真实设备 {port}");
+            say!("正在连接真实设备 {port}");
             InputPort::connect(ConnectOptions {
                 port,
                 route,
@@ -404,7 +430,7 @@ fn run() -> u8 {
             })
         }
         None => {
-            println!("正在连接模拟器，不会操作真实设备");
+            say!("正在连接模拟器，不会操作真实设备");
             let link = SimLink::realtime(Duration::from_millis(15));
             let options = ConnectOptions {
                 port: "sim".into(),
@@ -417,19 +443,19 @@ fn run() -> u8 {
     let port = match connected {
         Ok(port) => port,
         Err(ConnectError::Closed(closed)) => {
-            print!("连接失败：");
+            say!("连接失败");
             return report(closed).max(FAILED);
         }
         Err(ConnectError::Open(kind)) => {
-            println!("无法打开串口（{kind}）");
+            say!("无法打开串口（{kind}）");
             return FAILED;
         }
         Err(ConnectError::Policy(policy)) => {
-            println!("上限无效，未连接（{policy:?}）");
+            say!("上限无效，未连接（{policy:?}）");
             return USAGE;
         }
         Err(ConnectError::Thread) => {
-            println!("无法启动串口线程，未连接");
+            say!("无法启动串口线程，未连接");
             return FAILED;
         }
     };
@@ -444,13 +470,19 @@ fn run() -> u8 {
         attempts: 0,
     };
     console.run(Line::Status);
+    let unreadable = Arc::new(AtomicBool::new(false));
     let accepted = match setup.command {
         Some(line) => !matches!(console.run(line), Next::Rejected),
         None => {
             let interactive = std::io::stdin().is_terminal();
-            console.serve(read_lines(stop), interactive)
+            console.serve(read_lines(stop, unreadable.clone()), interactive)
         }
     };
+    let unreadable = unreadable.load(Ordering::SeqCst);
+    if unreadable {
+        say!("输入无法读取或不是 UTF-8，已急停");
+    }
+    let accepted = accepted && !unreadable;
     let code = report(console.port.close());
     if code == 0 && !accepted { FAILED } else { code }
 }

@@ -22,4 +22,4 @@ based on the public v1.7 serial protocol and Issue #19, not firmware source.
 
 The second phase (`port.rs`, `worker.rs`, `sim/transport.rs`, `bin/pokoloom-input.rs`) is
 original code. No further upstream files were imported; `controller_port`'s worker was not
-copied. `serial.rs` additionally clears RTS and then DTR after opening the port.
+copied. `serial.rs` additionally states RTS and DTR as inactive after opening the port.

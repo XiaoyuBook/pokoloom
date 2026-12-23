@@ -98,7 +98,8 @@ impl SerialTransport for SystemSerialTransport {
             .timeout(remaining(deadline)?)
             .open()
             .map_err(serial_error)?;
-        // ESP32 的自动下载电路在 RTS 有效且 DTR 无效时复位。先撤 RTS 再撤 DTR，不经过该组合。
+        // Windows 上 serialport 4.10.1 的 open() 已用一次 SetCommState 同时撤掉 RTS 和 DTR。
+        // 这里再明确写一次，不依赖该库的默认值。实际线路上的变化尚待实机核实。
         port.write_request_to_send(false).map_err(serial_error)?;
         port.write_data_terminal_ready(false)
             .map_err(serial_error)?;

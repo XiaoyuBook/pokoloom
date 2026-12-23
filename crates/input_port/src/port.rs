@@ -11,7 +11,7 @@ use std::{
     sync::{
         Arc, Condvar, Mutex, MutexGuard, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc::{self, Receiver, RecvTimeoutError, Sender},
+        mpsc::{self, RecvTimeoutError, Sender},
     },
     thread,
     time::{Duration, Instant},
@@ -45,7 +45,7 @@ pub enum ConnectError {
     Policy(PolicyError),
     /// The worker thread could not be started.
     Thread,
-    /// The port was never opened, so nothing was sent.
+    /// Opening the port or draining its old input failed. No command was sent.
     Open(io::ErrorKind),
     /// The port was opened but the handshake did not complete.
     Closed(Closed),
@@ -95,10 +95,15 @@ pub enum Outcome {
 pub struct Receipt {
     pub connection: u64,
     pub action_id: u64,
+    /// `None` means no completed write was seen. It does **not** prove that
+    /// nothing was pressed, so it never justifies repeating an action.
     pub first_active_frame_written_at: Option<Instant>,
     pub outcome: Outcome,
+    /// For a nudge that was accepted this says nothing about the pointer: the
+    /// device may still be moving it, and only a stop cancels the rest.
     pub release: StopResult,
 }
+pub(crate) type ReceiptSlot = Arc<Mutex<Option<Receipt>>>;
 
 #[derive(Clone, Copy, Debug)]
 enum Phase {
@@ -107,58 +112,111 @@ enum Phase {
     Closed(Closed),
 }
 #[derive(Debug)]
+struct Progress {
+    phase: Phase,
+    /// Every waiter gets an answer within `GUARD` of this.
+    stopped_at: Option<Instant>,
+}
+#[derive(Debug)]
 pub(crate) struct Shared {
     stop: AtomicBool,
     pointer_asleep: AtomicBool,
-    phase: Mutex<Phase>,
+    progress: Mutex<Progress>,
     changed: Condvar,
 }
 impl Shared {
-    fn phase(&self) -> MutexGuard<'_, Phase> {
-        self.phase.lock().unwrap_or_else(PoisonError::into_inner)
+    fn new() -> Self {
+        Self {
+            stop: AtomicBool::new(false),
+            pointer_asleep: AtomicBool::new(false),
+            progress: Mutex::new(Progress {
+                phase: Phase::Connecting,
+                stopped_at: None,
+            }),
+            changed: Condvar::new(),
+        }
+    }
+    fn progress(&self) -> MutexGuard<'_, Progress> {
+        self.progress.lock().unwrap_or_else(PoisonError::into_inner)
     }
     pub fn stop_requested(&self) -> bool {
         self.stop.load(Ordering::SeqCst)
+    }
+    fn request_stop(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        self.progress().stopped_at.get_or_insert_with(Instant::now);
+        self.changed.notify_all();
     }
     pub fn pointer_may_be_asleep(&self) {
         self.pointer_asleep.store(true, Ordering::SeqCst)
     }
     pub fn ready(&self, info: Info) {
-        let mut phase = self.phase();
-        if matches!(*phase, Phase::Connecting) {
-            *phase = Phase::Ready(info);
+        let mut progress = self.progress();
+        if matches!(progress.phase, Phase::Connecting) {
+            progress.phase = Phase::Ready(info);
             self.changed.notify_all();
         }
     }
+    pub fn deliver(&self, slot: &ReceiptSlot, receipt: Receipt) {
+        // Under the same lock as the waiters, so none can miss it.
+        let _progress = self.progress();
+        *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(receipt);
+        self.changed.notify_all();
+    }
     /// The first report wins, so repeated stops always see the same result.
     pub fn close(&self, closed: Closed) -> Closed {
-        let mut phase = self.phase();
-        if let Phase::Closed(first) = *phase {
+        let mut progress = self.progress();
+        if let Phase::Closed(first) = progress.phase {
             return first;
         }
-        *phase = Phase::Closed(closed);
+        progress.phase = Phase::Closed(closed);
         self.changed.notify_all();
         closed
     }
-    fn wait(&self, timeout: Duration, done: impl Fn(&Phase) -> bool) -> Phase {
-        *self
-            .changed
-            .wait_timeout_while(self.phase(), timeout, |phase| !done(phase))
-            .unwrap_or_else(PoisonError::into_inner)
-            .0
-    }
-    fn wait_closed(&self, timeout: Duration) -> Option<Closed> {
-        match self.wait(timeout, |phase| matches!(phase, Phase::Closed(_))) {
-            Phase::Closed(closed) => Some(closed),
-            _ => None,
+    /// Wait until `poll` answers. Returns `None` after `timeout`. Once a stop
+    /// is raised by anyone, a worker that does not finish in time is given up.
+    fn wait<T>(&self, timeout: Duration, poll: impl Fn(&Phase) -> Option<T>) -> Option<T> {
+        let started = Instant::now();
+        let mut progress = self.progress();
+        loop {
+            if let Some(answer) = poll(&progress.phase) {
+                return Some(answer);
+            }
+            let mut left = timeout.saturating_sub(started.elapsed());
+            if let Some(at) = progress.stopped_at
+                && !matches!(progress.phase, Phase::Closed(_))
+            {
+                let patience = GUARD.saturating_sub(at.elapsed());
+                if patience.is_zero() {
+                    drop(progress);
+                    self.give_up();
+                    progress = self.progress();
+                    continue;
+                }
+                left = left.min(patience);
+            }
+            if started.elapsed() >= timeout {
+                return None;
+            }
+            progress = self
+                .changed
+                .wait_timeout(progress, left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
         }
     }
+    fn wait_closed(&self, timeout: Duration) -> Option<Closed> {
+        self.wait(timeout, |phase| match phase {
+            Phase::Closed(closed) => Some(*closed),
+            _ => None,
+        })
+    }
     fn stop(&self) -> Closed {
-        self.stop.store(true, Ordering::SeqCst);
+        self.request_stop();
         self.wait_closed(GUARD).unwrap_or_else(|| self.give_up())
     }
     fn give_up(&self) -> Closed {
-        self.stop.store(true, Ordering::SeqCst);
+        self.request_stop();
         self.close(Closed {
             reason: CloseReason::Unresponsive,
             release: StopResult::Unconfirmed,
@@ -173,7 +231,7 @@ pub struct StopHandle(Arc<Shared>);
 impl StopHandle {
     /// Raise the stop without waiting for its result.
     pub fn request(&self) {
-        self.0.stop.store(true, Ordering::SeqCst)
+        self.0.request_stop()
     }
     /// Raise the stop and wait for the release result. Bounded; idempotent.
     pub fn stop(&self) -> Closed {
@@ -202,12 +260,7 @@ impl InputPort {
     ) -> Result<Self, ConnectError> {
         let limits = options.limits;
         let session = Session::new(options.route, limits).map_err(ConnectError::Policy)?;
-        let shared = Arc::new(Shared {
-            stop: AtomicBool::new(false),
-            pointer_asleep: AtomicBool::new(false),
-            phase: Mutex::new(Phase::Connecting),
-            changed: Condvar::new(),
-        });
+        let shared = Arc::new(Shared::new());
         let (commands, receiver) = mpsc::channel();
         let worker = Worker::new(
             session,
@@ -222,9 +275,12 @@ impl InputPort {
             .name("input-port".into())
             .spawn(move || worker.run(&options.port))
             .map_err(|_| ConnectError::Thread)?;
-        let phase = shared.wait(CONNECT_GUARD, |phase| !matches!(phase, Phase::Connecting));
-        let closed = match phase {
-            Phase::Ready(info) => {
+        let settled = shared.wait(CONNECT_GUARD, |phase| match phase {
+            Phase::Connecting => None,
+            phase => Some(*phase),
+        });
+        let closed = match settled {
+            Some(Phase::Ready(info)) => {
                 return Ok(Self {
                     shared,
                     commands,
@@ -232,8 +288,8 @@ impl InputPort {
                     longest_hold: limits.max_move.max(limits.place_hold),
                 });
             }
-            Phase::Closed(closed) => closed,
-            Phase::Connecting => shared.give_up(),
+            Some(Phase::Closed(closed)) => closed,
+            _ => shared.give_up(),
         };
         Err(match closed.reason {
             CloseReason::Open(kind) => ConnectError::Open(kind),
@@ -300,11 +356,11 @@ impl Lease {
         self.start(Request::Place(tap))
     }
     fn start(&self, request: Request) -> Result<Action, Error> {
-        let (done, receipt) = mpsc::channel();
+        let receipt = ReceiptSlot::default();
         let id = call(&self.shared, &self.commands, |reply| Command::Start {
             request,
             reply,
-            done,
+            done: receipt.clone(),
         })?;
         Ok(Action {
             shared: self.shared.clone(),
@@ -337,28 +393,33 @@ pub struct Action {
     shared: Arc<Shared>,
     connection: u64,
     id: u64,
-    receipt: Receiver<Receipt>,
+    receipt: ReceiptSlot,
     guard: Duration,
 }
 impl Action {
     pub fn id(&self) -> u64 {
         self.id
     }
-    /// Bounded. Without a receipt from the worker the release is `Unconfirmed`.
+    /// Returns at the latest shortly after the action's longest duration, or
+    /// two seconds after any stop. Without a receipt the release is `Unconfirmed`.
     pub fn wait(self) -> Receipt {
-        self.receipt
-            .recv_timeout(self.guard)
-            .unwrap_or_else(|error| {
-                if error == RecvTimeoutError::Timeout {
-                    self.shared.give_up();
-                }
-                Receipt {
-                    connection: self.connection,
-                    action_id: self.id,
-                    first_active_frame_written_at: None,
-                    outcome: Outcome::Interrupted,
-                    release: StopResult::Unconfirmed,
-                }
+        let taken = |slot: &ReceiptSlot| slot.lock().unwrap_or_else(PoisonError::into_inner).take();
+        self.shared
+            .wait(self.guard, |phase| match taken(&self.receipt) {
+                Some(receipt) => Some(Some(receipt)),
+                None if matches!(phase, Phase::Closed(_)) => Some(None),
+                None => None,
+            })
+            .unwrap_or_else(|| {
+                self.shared.give_up();
+                None
+            })
+            .unwrap_or(Receipt {
+                connection: self.connection,
+                action_id: self.id,
+                first_active_frame_written_at: None,
+                outcome: Outcome::Interrupted,
+                release: StopResult::Unconfirmed,
             })
     }
 }
