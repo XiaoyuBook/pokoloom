@@ -829,6 +829,45 @@ fn periodic_probe_blocks_requests_and_precedes_stop_in_fifo() {
     assert_eq!(r.stop(), Some(StopResult::FirmwareProcessed));
 }
 #[test]
+fn audit_write_is_bounded_by_release_and_stop_can_preempt_it() {
+    let (mut r, _) = long_move(1040);
+    for t in (250..1000).step_by(50) {
+        r.advance(ms(t))
+    }
+    r.d.advance_to(ms(1000));
+    let audit = r.s.next_write(ms(1000)).unwrap();
+    assert_eq!(audit.deadline, ms(1040));
+    assert_eq!(r.stop(), None);
+    r.d.inject(Injection::DropReply);
+    r.send(audit);
+    r.pump();
+    assert!(
+        r.d.trace()
+            .ends_with(&[Observed::Query, zero(), Observed::Center])
+    );
+    assert_eq!(r.s.state(), State::Stopping);
+    r.advance(ms(1200));
+    assert_eq!(r.stop(), Some(StopResult::HostWritten));
+}
+#[test]
+fn two_periodic_probes_during_continuous_steering() {
+    let (mut r, _) = long_move(3000);
+    let start = r.d.trace().len();
+    for t in 201..=2999 {
+        r.advance(ms(t))
+    }
+    assert_eq!(
+        r.d.trace()[start..]
+            .iter()
+            .filter(|&&op| op == Observed::Query)
+            .count(),
+        2
+    );
+    assert!(r.d.samples().iter().all(|s| s.controls.stick == (55, -10)));
+    r.advance(ms(3000));
+    assert!(r.d.trace().ends_with(&[zero(), Observed::Query]));
+}
+#[test]
 fn invalid_status_during_motion_revokes_lease_before_next_refresh() {
     for fault in [Injection::LoseLeft, Injection::LoseRight, Injection::Grip] {
         let (mut r, l) = Rig::ready(Route::Mouse);
@@ -1058,4 +1097,101 @@ fn refresh_near_deadline_keeps_session_ready() {
         }
     }
     assert!(failures.is_empty(), "failed (latency,hold): {failures:?}");
+}
+fn long_move(hold: u64) -> (Rig, Lease) {
+    let mut lim = limits(Route::Mouse);
+    lim.max_move = ms(5000);
+    let mut r = Rig::start(Route::Mouse, lim, ms(15));
+    r.pump();
+    let l = r.s.acquire().unwrap();
+    r.request(&l, steer(hold)).unwrap();
+    for t in (0..=200).step_by(10) {
+        r.advance(ms(t))
+    }
+    (r, l)
+}
+#[test]
+fn restart_detected_during_long_move() {
+    let (mut r, _) = long_move(3000);
+    r.d.inject(Injection::Restart);
+    for t in (210..=1200).step_by(10) {
+        r.advance(ms(t))
+    }
+    assert!(matches!(r.s.state(), State::Invalid(_)));
+    assert!(
+        r.d.trace()
+            .ends_with(&[Observed::Query, zero(), Observed::Center])
+    );
+}
+#[test]
+fn logged_and_silent_disconnects_during_motion() {
+    use Injection::*;
+    for fault in [LoseLeft, LoseRight, SilentLoseLeft, SilentLoseRight] {
+        let (mut r, l) = long_move(3000);
+        let mark = r.d.trace().len();
+        r.d.inject(fault);
+        r.pump();
+        if matches!(fault, LoseLeft | LoseRight) {
+            assert_eq!(&r.d.trace()[mark..], &[zero(), Observed::Center]);
+        } else {
+            assert_eq!(r.s.state(), State::Ready);
+            for t in (210..=1200).step_by(10) {
+                r.advance(ms(t))
+            }
+            assert!(
+                r.d.trace()
+                    .ends_with(&[Observed::Query, zero(), Observed::Center])
+            );
+        }
+        assert_eq!(r.s.state(), State::Invalid(Fault::NotReady));
+        assert_eq!(r.request(&l, steer(300)), Err(Error::StaleLease));
+        let end = r.d.trace().len();
+        r.advance(ms(3100));
+        assert_eq!(r.d.trace().len(), end);
+    }
+}
+#[test]
+fn pan_refresh_and_release_preempt_a_delayed_audit() {
+    let route = Route::Controller;
+    let mut lim = limits(route);
+    lim.max_move = ms(5000);
+    let mut r = Rig::start(route, lim, ms(15));
+    r.pump();
+    let l = r.s.acquire().unwrap();
+    r.request(
+        &l,
+        Request::Pan(Stick {
+            x: 20,
+            y: 0,
+            hold: ms(1100),
+        }),
+    )
+    .unwrap();
+    for t in (0..1000).step_by(50) {
+        r.advance(ms(t))
+    }
+    let mark = r.d.trace().len();
+    r.d.inject(Injection::Delay(ms(150)));
+    r.advance(ms(1000));
+    let active = Observed::Dual(Controls {
+        key: Some(Key::Zl),
+        stick: (20, 0),
+    });
+    assert_eq!(&r.d.trace()[mark..], &[active, Observed::Query]);
+    r.advance(ms(1050));
+    r.advance(ms(1100));
+    assert_eq!(
+        &r.d.trace()[mark..],
+        &[active, Observed::Query, active, zero()]
+    );
+    assert_eq!(r.request(&l, steer(300)), Err(Error::Busy));
+    assert_eq!(r.stop(), None);
+    r.pump();
+    r.d.advance_to(ms(1150));
+    for _ in 0..6 {
+        r.read_one();
+        assert_eq!(r.s.state(), State::Stopping)
+    }
+    r.read_one();
+    assert_eq!(r.stop(), Some(StopResult::FirmwareProcessed));
 }

@@ -453,16 +453,25 @@ impl Session {
             self.sleep_at = None;
             self.events.push_back(Event::PointerMayBeAsleep)
         }
-        if self.flight.is_some() || self.waiting.is_some() {
+        if self.flight.is_some() || self.waiting.is_some_and(|(step, _)| step != Step::Audit) {
             return;
         }
-        if let Some(a) = &self.action {
-            if let Some((due, step)) = a.movement_write(now) {
-                self.next = (now >= due).then_some(step);
-            } else if a.deadline.is_some_and(|d| now >= d) {
+        if let Some((due, step)) = self.action.as_ref().and_then(|a| a.movement_write(now)) {
+            // A pending status *reply* never owns the write channel. Start a
+            // probe only in the roomy part of a refresh interval; otherwise
+            // service the next movement write first and reconsider immediately.
+            self.next = if now >= due {
+                Some(step)
+            } else if self.waiting.is_none() && now >= self.audit_at && due - now >= REFRESH / 2 {
+                Some(Step::Audit)
+            } else {
+                None
+            };
+        } else if let Some(a) = &self.action {
+            if a.deadline.is_some_and(|d| now >= d) {
                 self.next = Some(Step::Release)
             }
-        } else if now >= self.audit_at {
+        } else if self.waiting.is_none() && now >= self.audit_at {
             self.next = Some(Step::Audit)
         }
     }
@@ -514,7 +523,13 @@ impl Session {
     }
     pub fn next_write(&mut self, now: Duration) -> Option<PendingWrite> {
         self.tick(now);
-        if self.flight.is_some() || self.waiting.is_some() {
+        if self.flight.is_some()
+            || (self.waiting.is_some()
+                && !matches!(
+                    (self.waiting, self.next),
+                    (Some((Step::Audit, _)), Some(Step::Active | Step::Release))
+                ))
+        {
             return None;
         }
         let step = self.next.take()?;
@@ -523,6 +538,16 @@ impl Session {
             && let Some(limit) = self.action.as_ref()?.deadline
         {
             deadline = deadline.min(limit)
+        }
+        if step == Step::Audit {
+            if let Some((due, _)) = self
+                .action
+                .as_ref()
+                .and_then(|a| a.movement_write(self.now))
+            {
+                deadline = deadline.min(due);
+            }
+            self.audit_at = self.now.saturating_add(AUDIT);
         }
         self.write_seq += 1;
         let write_id = self.write_seq;
@@ -729,8 +754,8 @@ impl Session {
             Mode | Tune => Some(Neutral),
             Center => Some(Verify),
             Verify | Audit => {
-                self.audit_at = self.now.saturating_add(AUDIT);
                 if step == Verify {
+                    self.audit_at = self.now.saturating_add(AUDIT);
                     self.state = State::Ready;
                     self.events.push_back(Event::Ready);
                     if self.route == Route::Mouse {

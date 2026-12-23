@@ -15,6 +15,8 @@ pub enum Injection {
     Log,
     LoseLeft,
     LoseRight,
+    SilentLoseLeft,
+    SilentLoseRight,
     Restart,
     Grip,
     Acceleration,
@@ -343,9 +345,13 @@ impl SimDevice {
             DropReply => self.drop_reply = true,
             Delay(d) => self.delay = d,
             Log => self.log = true,
-            LoseLeft | LoseRight => {
-                self.board.linked[usize::from(fault == LoseRight)] = false;
-                self.enqueue(self.board.status(self.period));
+            LoseLeft | LoseRight | SilentLoseLeft | SilentLoseRight => {
+                let right = matches!(fault, LoseRight | SilentLoseRight);
+                self.board.linked[usize::from(right)] = false;
+                if matches!(fault, LoseLeft | LoseRight) {
+                    let side = if right { "right" } else { "left" };
+                    self.enqueue(vec![format!("{side} DISCONNECT reason=8")]);
+                }
             }
             Restart => {
                 self.board = Board::default();

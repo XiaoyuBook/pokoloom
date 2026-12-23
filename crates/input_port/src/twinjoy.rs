@@ -139,6 +139,9 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Reply, Fault> {
     };
     let f = Fields(line);
     match head {
+        // A controller link was lost, not the USB transport. We can still
+        // attempt neutralization. Do not retain the rest of the log line.
+        "left" | "right" if parts.next() == Some("DISCONNECT") => Err(Fault::NotReady),
         "C3-L" | "C3-R" | "S3-L" | "S3-R" | "C6-L" | "C6-R" => {
             if parts.next() != Some("v1.7") {
                 return Err(Fault::Version);
@@ -196,6 +199,15 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Reply, Fault> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn disconnect_is_a_two_token_prefix() {
+        for line in ["left DISCONNECT reason=8", "right DISCONNECT reason=19"] {
+            assert_eq!(parse(line.as_bytes()), Err(Fault::NotReady));
+        }
+        for line in ["left DISCONNECTED", "LOG right DISCONNECT", "right CONNECT"] {
+            assert_eq!(parse(line.as_bytes()), Ok(Reply::Log));
+        }
+    }
     use super::*;
     use Command::*;
     #[test]
