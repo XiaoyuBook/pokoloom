@@ -1,0 +1,1320 @@
+{
+  "catalog_id": "pokopia-original-sample",
+  "catalog_version": "1.0.0-sample",
+  "coordinate_system": {
+    "axes": [
+      "width_x",
+      "height_y",
+      "depth_z"
+    ],
+    "rotation_axis": "y_cw",
+    "rotations_deg": [
+      0,
+      90,
+      180,
+      270
+    ],
+    "units": "grid_cell"
+  },
+  "geometry_authority": "catalog",
+  "items": [
+    {
+      "acquisition_status": "craftable",
+      "asset_key": "pokopia:sample/dish_pure_cycle",
+      "category": "料理",
+      "disambiguation": null,
+      "id": "dish_pure_cycle",
+      "names": {
+        "en": "Loop Dish",
+        "ja": "ループりょうり",
+        "zh": "永动料理"
+      },
+      "official_id": "S1009",
+      "provenance": {
+        "license": "GPL-3.0-or-later",
+        "source_id": "pokoloom_original_sample",
+        "source_record_id": "item:dish_pure_cycle"
+      },
+      "recipe_ids": [
+        "cook:dish_pure_cycle:no_204"
+      ],
+      "searchable": true,
+      "tags": [
+        "食物"
+      ],
+      "unknown_fields": {}
+    },
+    {
+      "acquisition_status": "craftable",
+      "asset_key": "pokopia:sample/dish_soup",
+      "category": "料理",
+      "disambiguation": null,
+      "id": "dish_soup",
+      "names": {
+        "en": "Country Soup",
+        "ja": "カントリースープ",
+        "zh": "田园浓汤"
+      },
+      "official_id": "S1007",
+      "provenance": {
+        "license": "GPL-3.0-or-later",
+        "source_id": "pokoloom_original_sample",
+        "source_record_id": "item:dish_soup"
+      },
+      "recipe_ids": [
+        "cook:dish_soup:no_201"
+      ],
+      "searchable": true,
+      "tags": [
+        "食物"
+      ],
+      "unknown_fields": {}
+    },
+    {
+      "acquisition_status": "craftable",
+      "asset_key": "pokopia:sample/dish_stew",
+      "category": "料理",
+      "disambiguation": null,
+      "id": "dish_stew",
+      "names": {
+        "en": "Savory Stew",
+        "ja": "シチュー",
+        "zh": "循味炖菜"
+      },
+      "official_id": "S1008",
+      "provenance": {
+        "license": "GPL-3.0-or-later",
+        "source_id": "pokoloom_original_sample",
+        "source_record_id": "item:dish_stew"
+      },
+      "recipe_ids": [
+        "cook:dish_stew:no_202",
+        "cook:dish_stew:no_203"
+      ],
+      "searchable": true,
+      "tags": [
+        "食物"
+      ],
+      "unknown_fields": {}
+    },
+    {
+      "acquisition_status": "external_or_unmapped",
+      "asset_key": "pokopia:sample/item_unmapped_relic",
+      "category": "杂项",
+      "disambiguation": "仅示例",
+      "id": "item_unmapped_relic",
+      "names": {
+        "en": null,
+        "ja": null,
+        "zh": "古代陶片"
+      },
+      "official_id": "S1010",
+      "provenance": {
+        "license": "GPL-3.0-or-later",
+        "source_id": "pokoloom_original_sample",
+        "source_record_id": "item:item_unmapped_relic"
+      },
+      "recipe_ids": [],
+      "searchable": false,
+      "tags": [],
+      "unknown_fields": {}
+    },
+    {
+      "acquisition_status": "base_material",
+      "asset_key": "pokopia:sample/mat_flour",
+      "category": "食材",
+      "disambiguation": null,
+      "id": "mat_flour",
+      "names": {
+        "en": "Flour",
+        "ja": "こむぎこ",
+        "zh": "面粉"
+      },
+      "official_id": "S1004",
+      "provenance": {
+        "license": "GPL-3.0-or-later",
+        "source_id": "pokoloom_original_sample",
+        "source_record_id": "item:mat_flour"
+      },
+      "recipe_ids": [],
+      "searchable": true,
+      "tags": [
+        "食物"
+      ],
+      "unknown_fields": {}
+    },
+    {
+      "acquisition_status": "base_material",
+      "asset_key": "pokopia:sample/mat_herb",
+      "category": "食材",
+      "disambiguation": null,
+      "id": "mat_herb",
+      "names": {
+        "en": "Herb",
+        "ja": "ハーブ",
+        "zh": "香草"
+      },
+      "official_id": "S1005",
+      "provenance": {
+        "license": "GPL-3.0-or-later",
+        "source_id": "pokoloom_original_sample",
+        "source_record_id": "item:mat_herb"
+      },
+      "recipe_ids": [],
+      "searchable": true,
+      "tags": [
+        "食物"
+      ],
+      "unknown_fields": {}
+    },
+    {
+      "acquisition_status": "craftable",
+      "asset_key": "pokopia:sample/mat_plank",
+      "category": "材料",
+      "disambiguation": null,
+      "id": "mat_plank",
+      "names": {
+        "en": "Processed Plank",
+        "ja": "かこういた",
+        "zh": "加工木板"
+      },
+      "official_id": "S1006",
+      "provenance": {
+        "license": "GPL-3.0-or-later",
+        "source_id": "pokoloom_original_sample",
+        "source_record_id": "item:mat_plank"
+      },
+      "recipe_ids": [
+        "craft:mat_plank:no_103"
+      ],
+      "searchable": true,
+      "tags": [
+        "建材"
+      ],
+      "unknown_fields": {}
+    },
+    {
+      "acquisition_status": "base_material",
+      "asset_key": "pokopia:sample/mat_resin",
+      "category": "材料",
+      "disambiguation": null,
+      "id": "mat_resin",
+      "names": {
+        "en": "Print Resin",
+        "ja": "レジン",
+        "zh": "打印树脂"
+      },
+      "official_id": "S1003",
+      "provenance": {
+        "license": "GPL-3.0-or-later",
+        "source_id": "pokoloom_original_sample",
+        "source_record_id": "item:mat_resin"
+      },
+      "recipe_ids": [],
+      "searchable": true,
+      "tags": [
+        "建材"
+      ],
+      "unknown_fields": {}
+    },
+    {
+      "acquisition_status": "base_material",
+      "asset_key": "pokopia:sample/mat_stone",
+      "category": "材料",
+      "disambiguation": null,
+      "id": "mat_stone",
+      "names": {
+        "en": "Stone",
+        "ja": "いしざい",
+        "zh": "石材"
+      },
+      "official_id": "S1001",
+      "provenance": {
+        "license": "GPL-3.0-or-later",
+        "source_id": "pokoloom_original_sample",
+        "source_record_id": "item:mat_stone"
+      },
+      "recipe_ids": [],
+      "searchable": true,
+      "tags": [
+        "建材"
+      ],
+      "unknown_fields": {}
+    },
+    {
+      "acquisition_status": "base_material",
+      "asset_key": "pokopia:sample/mat_wood",
+      "category": "材料",
+      "disambiguation": null,
+      "id": "mat_wood",
+      "names": {
+        "en": "Wood",
+        "ja": "もくざい",
+        "zh": "木材"
+      },
+      "official_id": "S1002",
+      "provenance": {
+        "license": "GPL-3.0-or-later",
+        "source_id": "pokoloom_original_sample",
+        "source_record_id": "item:mat_wood"
+      },
+      "recipe_ids": [],
+      "searchable": true,
+      "tags": [
+        "建材"
+      ],
+      "unknown_fields": {}
+    }
+  ],
+  "placeables": [
+    {
+      "acquisition_status": "craftable",
+      "asset_key": "pokopia:sample/blk_brick",
+      "building_dimensions": null,
+      "category": "方块",
+      "collision_solid": true,
+      "dimensions": {
+        "depth": 1,
+        "height": 1,
+        "width": 1
+      },
+      "disambiguation": null,
+      "footprint_cells": 1,
+      "id": "blk_brick",
+      "linking": {
+        "adjustable": false
+      },
+      "names": {
+        "en": "Brick Block",
+        "ja": "レンガブロック",
+        "zh": "红砖方块"
+      },
+      "official_id": "P2001",
+      "paint_parts": [],
+      "pattern_parts": [],
+      "placement_support": {
+        "auto_build_supported": true,
+        "install_type": "ground_standard",
+        "unsupported_reason": null
+      },
+      "provenance": {
+        "license": "GPL-3.0-or-later",
+        "source_id": "pokoloom_original_sample",
+        "source_record_id": "placeable:blk_brick"
+      },
+      "recipe_ids": [
+        "craft:blk_brick:no_101",
+        "print_3d:blk_brick:idx_1"
+      ],
+      "rotation": {
+        "allowed_rotations": [
+          0
+        ],
+        "bounds_by_deg": {
+          "0": {
+            "depth": 1,
+            "height": 1,
+            "width": 1
+          },
+          "180": {
+            "depth": 1,
+            "height": 1,
+            "width": 1
+          },
+          "270": {
+            "depth": 1,
+            "height": 1,
+            "width": 1
+          },
+          "90": {
+            "depth": 1,
+            "height": 1,
+            "width": 1
+          }
+        },
+        "mode": "none"
+      },
+      "searchable": true,
+      "tags": [
+        "建材",
+        "道路"
+      ],
+      "terrain_class": "building_block",
+      "unknown_fields": {},
+      "verification": {
+        "level": "sample_declared",
+        "notes": "Sample-declared ground block (not hardware L4)"
+      }
+    },
+    {
+      "acquisition_status": "craftable",
+      "asset_key": "pokopia:sample/blk_paint_tile",
+      "building_dimensions": null,
+      "category": "方块",
+      "collision_solid": true,
+      "dimensions": {
+        "depth": 1,
+        "height": 1,
+        "width": 1
+      },
+      "disambiguation": null,
+      "footprint_cells": 1,
+      "id": "blk_paint_tile",
+      "linking": {
+        "adjustable": false
+      },
+      "names": {
+        "en": "Painted Tile",
+        "ja": "ペイントタイル",
+        "zh": "彩绘花砖"
+      },
+      "official_id": "P2002",
+      "paint_parts": [
+        1,
+        2,
+        3
+      ],
+      "pattern_parts": [
+        1
+      ],
+      "placement_support": {
+        "auto_build_supported": true,
+        "install_type": "ground_standard",
+        "unsupported_reason": null
+      },
+      "provenance": {
+        "license": "GPL-3.0-or-later",
+        "source_id": "pokoloom_original_sample",
+        "source_record_id": "placeable:blk_paint_tile"
+      },
+      "recipe_ids": [
+        "craft:blk_paint_tile:no_102"
+      ],
+      "rotation": {
+        "allowed_rotations": [
+          0,
+          90,
+          180,
+          270
+        ],
+        "bounds_by_deg": {
+          "0": {
+            "depth": 1,
+            "height": 1,
+            "width": 1
+          },
+          "180": {
+            "depth": 1,
+            "height": 1,
+            "width": 1
+          },
+          "270": {
+            "depth": 1,
+            "height": 1,
+            "width": 1
+          },
+          "90": {
+            "depth": 1,
+            "height": 1,
+            "width": 1
+          }
+        },
+        "mode": "4_way"
+      },
+      "searchable": true,
+      "tags": [
+        "装饰"
+      ],
+      "terrain_class": "building_block",
+      "unknown_fields": {},
+      "verification": {
+        "level": "sample_declared",
+        "notes": "Sample-declared multi-part paint and pattern tile"
+      }
+    },
+    {
+      "acquisition_status": "craftable",
+      "asset_key": "pokopia:sample/decor_stone_dup",
+      "building_dimensions": null,
+      "category": "装饰",
+      "collision_solid": true,
+      "dimensions": {
+        "depth": 1,
+        "height": 2,
+        "width": 1
+      },
+      "disambiguation": "普通款",
+      "footprint_cells": 1,
+      "id": "decor_stone_dup",
+      "linking": {
+        "adjustable": false
+      },
+      "names": {
+        "en": null,
+        "ja": "いしどうろう",
+        "zh": "石灯笼"
+      },
+      "official_id": "P2008",
+      "paint_parts": [],
+      "pattern_parts": [],
+      "placement_support": {
+        "auto_build_supported": true,
+        "install_type": "ground_standard",
+        "unsupported_reason": null
+      },
+      "provenance": {
+        "license": "GPL-3.0-or-later",
+        "source_id": "pokoloom_original_sample",
+        "source_record_id": "placeable:decor_stone_dup"
+      },
+      "recipe_ids": [
+        "craft:decor_stone_dup:no_107"
+      ],
+      "rotation": {
+        "allowed_rotations": [
+          0
+        ],
+        "bounds_by_deg": {
+          "0": {
+            "depth": 1,
+            "height": 2,
+            "width": 1
+          },
+          "180": {
+            "depth": 1,
+            "height": 2,
+            "width": 1
+          },
+          "270": {
+            "depth": 1,
+            "height": 2,
+            "width": 1
+          },
+          "90": {
+            "depth": 1,
+            "height": 2,
+            "width": 1
+          }
+        },
+        "mode": "none"
+      },
+      "searchable": true,
+      "tags": [
+        "装饰"
+      ],
+      "terrain_class": null,
+      "unknown_fields": {},
+      "verification": {
+        "level": "sample_declared",
+        "notes": "Sample-declared duplicate name and missing English entry"
+      }
+    },
+    {
+      "acquisition_status": "craftable",
+      "asset_key": "pokopia:sample/decor_stone_dup_2",
+      "building_dimensions": null,
+      "category": "装饰",
+      "collision_solid": true,
+      "dimensions": {
+        "depth": 1,
+        "height": 2,
+        "width": 1
+      },
+      "disambiguation": "青苔款",
+      "footprint_cells": 1,
+      "id": "decor_stone_dup_2",
+      "linking": {
+        "adjustable": false
+      },
+      "names": {
+        "en": "Mossy Stone Lantern",
+        "ja": "こけいしどうろう",
+        "zh": "石灯笼"
+      },
+      "official_id": "P2009",
+      "paint_parts": [],
+      "pattern_parts": [],
+      "placement_support": {
+        "auto_build_supported": true,
+        "install_type": "ground_standard",
+        "unsupported_reason": null
+      },
+      "provenance": {
+        "license": "GPL-3.0-or-later",
+        "source_id": "pokoloom_original_sample",
+        "source_record_id": "placeable:decor_stone_dup_2"
+      },
+      "recipe_ids": [
+        "craft:decor_stone_dup_2:no_108"
+      ],
+      "rotation": {
+        "allowed_rotations": [
+          0
+        ],
+        "bounds_by_deg": {
+          "0": {
+            "depth": 1,
+            "height": 2,
+            "width": 1
+          },
+          "180": {
+            "depth": 1,
+            "height": 2,
+            "width": 1
+          },
+          "270": {
+            "depth": 1,
+            "height": 2,
+            "width": 1
+          },
+          "90": {
+            "depth": 1,
+            "height": 2,
+            "width": 1
+          }
+        },
+        "mode": "none"
+      },
+      "searchable": true,
+      "tags": [
+        "装饰"
+      ],
+      "terrain_class": null,
+      "unknown_fields": {},
+      "verification": {
+        "level": "sample_declared",
+        "notes": "Sample-declared second entry with same Chinese name"
+      }
+    },
+    {
+      "acquisition_status": "craftable",
+      "asset_key": "pokopia:sample/furn_bench_2x1x1",
+      "building_dimensions": null,
+      "category": "家具",
+      "collision_solid": true,
+      "dimensions": {
+        "depth": 1,
+        "height": 1,
+        "width": 2
+      },
+      "disambiguation": null,
+      "footprint_cells": 2,
+      "id": "furn_bench_2x1x1",
+      "linking": {
+        "adjustable": false
+      },
+      "names": {
+        "en": "Rotatable Bench",
+        "ja": "ベンチ",
+        "zh": "旋转长椅"
+      },
+      "official_id": "P2004",
+      "paint_parts": [
+        1
+      ],
+      "pattern_parts": [],
+      "placement_support": {
+        "auto_build_supported": true,
+        "install_type": "ground_standard",
+        "unsupported_reason": null
+      },
+      "provenance": {
+        "license": "GPL-3.0-or-later",
+        "source_id": "pokoloom_original_sample",
+        "source_record_id": "placeable:furn_bench_2x1x1"
+      },
+      "recipe_ids": [
+        "craft:furn_bench_2x1x1:no_105"
+      ],
+      "rotation": {
+        "allowed_rotations": [
+          0,
+          90,
+          180,
+          270
+        ],
+        "bounds_by_deg": {
+          "0": {
+            "depth": 1,
+            "height": 1,
+            "width": 2
+          },
+          "180": {
+            "depth": 1,
+            "height": 1,
+            "width": 2
+          },
+          "270": {
+            "depth": 2,
+            "height": 1,
+            "width": 1
+          },
+          "90": {
+            "depth": 2,
+            "height": 1,
+            "width": 1
+          }
+        },
+        "mode": "4_way"
+      },
+      "searchable": true,
+      "tags": [
+        "休息"
+      ],
+      "terrain_class": null,
+      "unknown_fields": {},
+      "verification": {
+        "level": "sample_declared",
+        "notes": "Sample-declared asymmetric 4-way rotation bench"
+      }
+    },
+    {
+      "acquisition_status": "craftable",
+      "asset_key": "pokopia:sample/furn_table_2x1x2",
+      "building_dimensions": null,
+      "category": "家具",
+      "collision_solid": true,
+      "dimensions": {
+        "depth": 2,
+        "height": 1,
+        "width": 2
+      },
+      "disambiguation": null,
+      "footprint_cells": 4,
+      "id": "furn_table_2x1x2",
+      "linking": {
+        "adjustable": false
+      },
+      "names": {
+        "en": "Long Wooden Table",
+        "ja": "ながいテーブル",
+        "zh": "长木桌"
+      },
+      "official_id": "P2003",
+      "paint_parts": [
+        1,
+        2
+      ],
+      "pattern_parts": [],
+      "placement_support": {
+        "auto_build_supported": true,
+        "install_type": "ground_standard",
+        "unsupported_reason": null
+      },
+      "provenance": {
+        "license": "GPL-3.0-or-later",
+        "source_id": "pokoloom_original_sample",
+        "source_record_id": "placeable:furn_table_2x1x2"
+      },
+      "recipe_ids": [
+        "craft:furn_table_2x1x2:no_104"
+      ],
+      "rotation": {
+        "allowed_rotations": [
+          0,
+          90
+        ],
+        "bounds_by_deg": {
+          "0": {
+            "depth": 2,
+            "height": 1,
+            "width": 2
+          },
+          "180": {
+            "depth": 2,
+            "height": 1,
+            "width": 2
+          },
+          "270": {
+            "depth": 2,
+            "height": 1,
+            "width": 2
+          },
+          "90": {
+            "depth": 2,
+            "height": 1,
+            "width": 2
+          }
+        },
+        "mode": "2_way"
+      },
+      "searchable": true,
+      "tags": [
+        "休息"
+      ],
+      "terrain_class": null,
+      "unknown_fields": {},
+      "verification": {
+        "level": "sample_declared",
+        "notes": "Sample-declared multi-cell rectangular furniture"
+      }
+    },
+    {
+      "acquisition_status": "craftable",
+      "asset_key": "pokopia:sample/path_fence_link",
+      "building_dimensions": null,
+      "category": "栅栏",
+      "collision_solid": true,
+      "dimensions": {
+        "depth": 1,
+        "height": 1,
+        "width": 1
+      },
+      "disambiguation": null,
+      "footprint_cells": 1,
+      "id": "path_fence_link",
+      "linking": {
+        "adjustable": true
+      },
+      "names": {
+        "en": "Adjustable Fence",
+        "ja": "れんけつフェンス",
+        "zh": "可拼接木栅栏"
+      },
+      "official_id": "P2005",
+      "paint_parts": [
+        1
+      ],
+      "pattern_parts": [],
+      "placement_support": {
+        "auto_build_supported": true,
+        "install_type": "ground_standard",
+        "unsupported_reason": null
+      },
+      "provenance": {
+        "license": "GPL-3.0-or-later",
+        "source_id": "pokoloom_original_sample",
+        "source_record_id": "placeable:path_fence_link"
+      },
+      "recipe_ids": [
+        "craft:path_fence_link:no_106"
+      ],
+      "rotation": {
+        "allowed_rotations": [
+          0,
+          90,
+          180,
+          270
+        ],
+        "bounds_by_deg": {
+          "0": {
+            "depth": 1,
+            "height": 1,
+            "width": 1
+          },
+          "180": {
+            "depth": 1,
+            "height": 1,
+            "width": 1
+          },
+          "270": {
+            "depth": 1,
+            "height": 1,
+            "width": 1
+          },
+          "90": {
+            "depth": 1,
+            "height": 1,
+            "width": 1
+          }
+        },
+        "mode": "4_way"
+      },
+      "searchable": true,
+      "tags": [
+        "装饰"
+      ],
+      "terrain_class": null,
+      "unknown_fields": {},
+      "verification": {
+        "level": "sample_declared",
+        "notes": "Sample-declared adjustable linking fence"
+      }
+    },
+    {
+      "acquisition_status": "external_or_unmapped",
+      "asset_key": "pokopia:sample/set_gazebo_01",
+      "building_dimensions": {
+        "depth": 3,
+        "height": 3,
+        "width": 3
+      },
+      "category": "套组",
+      "collision_solid": true,
+      "dimensions": {
+        "depth": 3,
+        "height": 3,
+        "width": 3
+      },
+      "disambiguation": null,
+      "footprint_cells": 9,
+      "id": "set_gazebo_01",
+      "linking": {
+        "adjustable": false
+      },
+      "names": {
+        "en": "Gazebo Set",
+        "ja": "ガゼボセット",
+        "zh": "凉亭套组"
+      },
+      "official_id": "P2007",
+      "paint_parts": [],
+      "pattern_parts": [],
+      "placement_support": {
+        "auto_build_supported": false,
+        "install_type": "multi_part_set",
+        "unsupported_reason": "multi_part_set_requires_manual_assembly"
+      },
+      "provenance": {
+        "license": "GPL-3.0-or-later",
+        "source_id": "pokoloom_original_sample",
+        "source_record_id": "placeable:set_gazebo_01"
+      },
+      "recipe_ids": [],
+      "rotation": {
+        "allowed_rotations": null,
+        "bounds_by_deg": {
+          "0": {
+            "depth": 3,
+            "height": 3,
+            "width": 3
+          },
+          "180": {
+            "depth": 3,
+            "height": 3,
+            "width": 3
+          },
+          "270": {
+            "depth": 3,
+            "height": 3,
+            "width": 3
+          },
+          "90": {
+            "depth": 3,
+            "height": 3,
+            "width": 3
+          }
+        },
+        "mode": "unknown"
+      },
+      "searchable": false,
+      "tags": [
+        "装饰"
+      ],
+      "terrain_class": null,
+      "unknown_fields": {},
+      "verification": {
+        "level": "unverified",
+        "notes": "Multi-part set disabled for auto-build"
+      }
+    },
+    {
+      "acquisition_status": "external_or_unmapped",
+      "asset_key": "pokopia:sample/wall_lamp_01",
+      "building_dimensions": null,
+      "category": "照明",
+      "collision_solid": false,
+      "dimensions": {
+        "depth": 1,
+        "height": 1,
+        "width": 1
+      },
+      "disambiguation": null,
+      "footprint_cells": 1,
+      "id": "wall_lamp_01",
+      "linking": {
+        "adjustable": false
+      },
+      "names": {
+        "en": "Vintage Wall Lamp",
+        "ja": "ウォールランプ",
+        "zh": "复古壁灯"
+      },
+      "official_id": "P2006",
+      "paint_parts": [],
+      "pattern_parts": [],
+      "placement_support": {
+        "auto_build_supported": false,
+        "install_type": "wall_mount",
+        "unsupported_reason": "wall_mount_not_supported_in_v1"
+      },
+      "provenance": {
+        "license": "GPL-3.0-or-later",
+        "source_id": "pokoloom_original_sample",
+        "source_record_id": "placeable:wall_lamp_01"
+      },
+      "recipe_ids": [],
+      "rotation": {
+        "allowed_rotations": [
+          0,
+          90,
+          180,
+          270
+        ],
+        "bounds_by_deg": {
+          "0": {
+            "depth": 1,
+            "height": 1,
+            "width": 1
+          },
+          "180": {
+            "depth": 1,
+            "height": 1,
+            "width": 1
+          },
+          "270": {
+            "depth": 1,
+            "height": 1,
+            "width": 1
+          },
+          "90": {
+            "depth": 1,
+            "height": 1,
+            "width": 1
+          }
+        },
+        "mode": "4_way"
+      },
+      "searchable": true,
+      "tags": [
+        "装饰"
+      ],
+      "terrain_class": null,
+      "unknown_fields": {},
+      "verification": {
+        "level": "unverified",
+        "notes": "Wall mount disabled for auto-build"
+      }
+    }
+  ],
+  "recipes": [
+    {
+      "id": "cook:dish_pure_cycle:no_204",
+      "ingredients": [
+        {
+          "item_id": "dish_pure_cycle",
+          "kind": "item",
+          "quantity": 1,
+          "wildcard_code": null
+        },
+        {
+          "item_id": "mat_herb",
+          "kind": "item",
+          "quantity": 1,
+          "wildcard_code": null
+        }
+      ],
+      "method": "cook",
+      "output_item_id": "dish_pure_cycle",
+      "output_quantity": 1,
+      "provenance": {
+        "license": "GPL-3.0-or-later",
+        "source_id": "pokoloom_original_sample",
+        "source_record_id": "recipe:cook:dish_pure_cycle:204"
+      },
+      "source_recipe_no": "204",
+      "unknown_fields": {}
+    },
+    {
+      "id": "cook:dish_soup:no_201",
+      "ingredients": [
+        {
+          "item_id": "mat_flour",
+          "kind": "item",
+          "quantity": 1,
+          "wildcard_code": null
+        },
+        {
+          "item_id": null,
+          "kind": "wildcard_any_ingredient",
+          "quantity": 2,
+          "wildcard_code": "0"
+        }
+      ],
+      "method": "cook",
+      "output_item_id": "dish_soup",
+      "output_quantity": 1,
+      "provenance": {
+        "license": "GPL-3.0-or-later",
+        "source_id": "pokoloom_original_sample",
+        "source_record_id": "recipe:cook:dish_soup:201"
+      },
+      "source_recipe_no": "201",
+      "unknown_fields": {}
+    },
+    {
+      "id": "cook:dish_stew:no_202",
+      "ingredients": [
+        {
+          "item_id": "dish_stew",
+          "kind": "item",
+          "quantity": 1,
+          "wildcard_code": null
+        },
+        {
+          "item_id": "mat_herb",
+          "kind": "item",
+          "quantity": 1,
+          "wildcard_code": null
+        }
+      ],
+      "method": "cook",
+      "output_item_id": "dish_stew",
+      "output_quantity": 1,
+      "provenance": {
+        "license": "GPL-3.0-or-later",
+        "source_id": "pokoloom_original_sample",
+        "source_record_id": "recipe:cook:dish_stew:202"
+      },
+      "source_recipe_no": "202",
+      "unknown_fields": {}
+    },
+    {
+      "id": "cook:dish_stew:no_203",
+      "ingredients": [
+        {
+          "item_id": "mat_flour",
+          "kind": "item",
+          "quantity": 1,
+          "wildcard_code": null
+        },
+        {
+          "item_id": "mat_herb",
+          "kind": "item",
+          "quantity": 1,
+          "wildcard_code": null
+        }
+      ],
+      "method": "cook",
+      "output_item_id": "dish_stew",
+      "output_quantity": 1,
+      "provenance": {
+        "license": "GPL-3.0-or-later",
+        "source_id": "pokoloom_original_sample",
+        "source_record_id": "recipe:cook:dish_stew:203"
+      },
+      "source_recipe_no": "203",
+      "unknown_fields": {}
+    },
+    {
+      "id": "craft:blk_brick:no_101",
+      "ingredients": [
+        {
+          "item_id": "mat_stone",
+          "kind": "item",
+          "quantity": 2,
+          "wildcard_code": null
+        }
+      ],
+      "method": "craft",
+      "output_item_id": "blk_brick",
+      "output_quantity": 10,
+      "provenance": {
+        "license": "GPL-3.0-or-later",
+        "source_id": "pokoloom_original_sample",
+        "source_record_id": "recipe:craft:blk_brick:101"
+      },
+      "source_recipe_no": "101",
+      "unknown_fields": {}
+    },
+    {
+      "id": "craft:blk_paint_tile:no_102",
+      "ingredients": [
+        {
+          "item_id": "mat_resin",
+          "kind": "item",
+          "quantity": 1,
+          "wildcard_code": null
+        },
+        {
+          "item_id": "mat_stone",
+          "kind": "item",
+          "quantity": 1,
+          "wildcard_code": null
+        }
+      ],
+      "method": "craft",
+      "output_item_id": "blk_paint_tile",
+      "output_quantity": 4,
+      "provenance": {
+        "license": "GPL-3.0-or-later",
+        "source_id": "pokoloom_original_sample",
+        "source_record_id": "recipe:craft:blk_paint_tile:102"
+      },
+      "source_recipe_no": "102",
+      "unknown_fields": {}
+    },
+    {
+      "id": "craft:decor_stone_dup:no_107",
+      "ingredients": [
+        {
+          "item_id": "mat_stone",
+          "kind": "item",
+          "quantity": 3,
+          "wildcard_code": null
+        }
+      ],
+      "method": "craft",
+      "output_item_id": "decor_stone_dup",
+      "output_quantity": 1,
+      "provenance": {
+        "license": "GPL-3.0-or-later",
+        "source_id": "pokoloom_original_sample",
+        "source_record_id": "recipe:craft:decor_stone_dup:107"
+      },
+      "source_recipe_no": "107",
+      "unknown_fields": {}
+    },
+    {
+      "id": "craft:decor_stone_dup_2:no_108",
+      "ingredients": [
+        {
+          "item_id": "mat_herb",
+          "kind": "item",
+          "quantity": 1,
+          "wildcard_code": null
+        },
+        {
+          "item_id": "mat_stone",
+          "kind": "item",
+          "quantity": 3,
+          "wildcard_code": null
+        }
+      ],
+      "method": "craft",
+      "output_item_id": "decor_stone_dup_2",
+      "output_quantity": 1,
+      "provenance": {
+        "license": "GPL-3.0-or-later",
+        "source_id": "pokoloom_original_sample",
+        "source_record_id": "recipe:craft:decor_stone_dup_2:108"
+      },
+      "source_recipe_no": "108",
+      "unknown_fields": {}
+    },
+    {
+      "id": "craft:furn_bench_2x1x1:no_105",
+      "ingredients": [
+        {
+          "item_id": "mat_plank",
+          "kind": "item",
+          "quantity": 2,
+          "wildcard_code": null
+        }
+      ],
+      "method": "craft",
+      "output_item_id": "furn_bench_2x1x1",
+      "output_quantity": 1,
+      "provenance": {
+        "license": "GPL-3.0-or-later",
+        "source_id": "pokoloom_original_sample",
+        "source_record_id": "recipe:craft:furn_bench_2x1x1:105"
+      },
+      "source_recipe_no": "105",
+      "unknown_fields": {}
+    },
+    {
+      "id": "craft:furn_table_2x1x2:no_104",
+      "ingredients": [
+        {
+          "item_id": "mat_plank",
+          "kind": "item",
+          "quantity": 3,
+          "wildcard_code": null
+        },
+        {
+          "item_id": "mat_wood",
+          "kind": "item",
+          "quantity": 2,
+          "wildcard_code": null
+        }
+      ],
+      "method": "craft",
+      "output_item_id": "furn_table_2x1x2",
+      "output_quantity": 1,
+      "provenance": {
+        "license": "GPL-3.0-or-later",
+        "source_id": "pokoloom_original_sample",
+        "source_record_id": "recipe:craft:furn_table_2x1x2:104"
+      },
+      "source_recipe_no": "104",
+      "unknown_fields": {}
+    },
+    {
+      "id": "craft:mat_plank:no_103",
+      "ingredients": [
+        {
+          "item_id": "mat_wood",
+          "kind": "item",
+          "quantity": 3,
+          "wildcard_code": null
+        }
+      ],
+      "method": "craft",
+      "output_item_id": "mat_plank",
+      "output_quantity": 2,
+      "provenance": {
+        "license": "GPL-3.0-or-later",
+        "source_id": "pokoloom_original_sample",
+        "source_record_id": "recipe:craft:mat_plank:103"
+      },
+      "source_recipe_no": "103",
+      "unknown_fields": {}
+    },
+    {
+      "id": "craft:path_fence_link:no_106",
+      "ingredients": [
+        {
+          "item_id": "mat_wood",
+          "kind": "item",
+          "quantity": 4,
+          "wildcard_code": null
+        }
+      ],
+      "method": "craft",
+      "output_item_id": "path_fence_link",
+      "output_quantity": 5,
+      "provenance": {
+        "license": "GPL-3.0-or-later",
+        "source_id": "pokoloom_original_sample",
+        "source_record_id": "recipe:craft:path_fence_link:106"
+      },
+      "source_recipe_no": "106",
+      "unknown_fields": {}
+    },
+    {
+      "id": "print_3d:blk_brick:idx_1",
+      "ingredients": [
+        {
+          "item_id": "mat_resin",
+          "kind": "item",
+          "quantity": 1,
+          "wildcard_code": null
+        }
+      ],
+      "method": "print_3d",
+      "output_item_id": "blk_brick",
+      "output_quantity": 1,
+      "provenance": {
+        "license": "GPL-3.0-or-later",
+        "source_id": "pokoloom_original_sample",
+        "source_record_id": "recipe:print_3d:blk_brick:row_3"
+      },
+      "source_recipe_no": null,
+      "unknown_fields": {}
+    }
+  ],
+  "schema_version": "1.0.0",
+  "sources": [
+    {
+      "attribution": "PokoLoom Contributors",
+      "kind": "original_sample",
+      "license": "GPL-3.0-or-later",
+      "name": "PokoLoom Original Legal Sample Set",
+      "notes": "Original synthetic sample covering geometry, rotation, batch BOM, cycles, wildcard ingredients, and warning boundaries.",
+      "source_id": "pokoloom_original_sample",
+      "upstream_commit": null,
+      "upstream_repo": null
+    }
+  ]
+}

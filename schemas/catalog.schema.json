@@ -1,0 +1,531 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://pokoloom.local/schemas/catalog.schema.json",
+  "title": "PokoLoom Pokopia Material Catalog",
+  "description": "Language-agnostic, deterministic schema for Pokopia placeables, base items, and recipes. Construction geometry and rules are strictly governed by this catalog.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schema_version",
+    "catalog_id",
+    "catalog_version",
+    "geometry_authority",
+    "coordinate_system",
+    "sources",
+    "placeables",
+    "items",
+    "recipes"
+  ],
+  "properties": {
+    "schema_version": {
+      "type": "string",
+      "const": "1.0.0"
+    },
+    "catalog_id": {
+      "type": "string",
+      "minLength": 1,
+      "pattern": "^[a-z0-9][a-z0-9._-]*$"
+    },
+    "catalog_version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "geometry_authority": {
+      "type": "string",
+      "const": "catalog"
+    },
+    "coordinate_system": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "axes",
+        "units",
+        "rotations_deg",
+        "rotation_axis"
+      ],
+      "properties": {
+        "axes": {
+          "type": "array",
+          "prefixItems": [
+            { "const": "width_x" },
+            { "const": "height_y" },
+            { "const": "depth_z" }
+          ],
+          "minItems": 3,
+          "maxItems": 3
+        },
+        "units": {
+          "type": "string",
+          "const": "grid_cell"
+        },
+        "rotations_deg": {
+          "type": "array",
+          "prefixItems": [
+            { "const": 0 },
+            { "const": 90 },
+            { "const": 180 },
+            { "const": 270 }
+          ],
+          "minItems": 4,
+          "maxItems": 4
+        },
+        "rotation_axis": {
+          "type": "string",
+          "const": "y_cw"
+        }
+      }
+    },
+    "sources": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "$ref": "#/$defs/source"
+      }
+    },
+    "placeables": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/placeable"
+      }
+    },
+    "items": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/item"
+      }
+    },
+    "recipes": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/recipe"
+      }
+    }
+  },
+  "$defs": {
+    "scalar": {
+      "type": ["string", "integer", "number", "boolean", "null"]
+    },
+    "unknownFields": {
+      "type": "object",
+      "additionalProperties": {
+        "oneOf": [
+          { "$ref": "#/$defs/scalar" },
+          {
+            "type": "array",
+            "items": { "$ref": "#/$defs/scalar" }
+          }
+        ]
+      }
+    },
+    "source": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "source_id",
+        "name",
+        "license",
+        "kind",
+        "upstream_repo",
+        "upstream_commit",
+        "attribution",
+        "notes"
+      ],
+      "properties": {
+        "source_id": {
+          "type": "string",
+          "minLength": 1,
+          "pattern": "^[a-z0-9][a-z0-9._-]*$"
+        },
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "license": {
+          "type": "string",
+          "minLength": 1
+        },
+        "kind": {
+          "type": "string",
+          "enum": ["original_sample", "upstream_pinned", "synthetic_fixture"]
+        },
+        "upstream_repo": {
+          "type": ["string", "null"]
+        },
+        "upstream_commit": {
+          "type": ["string", "null"]
+        },
+        "attribution": {
+          "type": ["string", "null"]
+        },
+        "notes": {
+          "type": ["string", "null"]
+        }
+      }
+    },
+    "provenance": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["source_id", "source_record_id", "license"],
+      "properties": {
+        "source_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "source_record_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "license": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "localizedNames": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["zh", "ja", "en"],
+      "properties": {
+        "zh": {
+          "type": "string",
+          "minLength": 1
+        },
+        "ja": {
+          "type": ["string", "null"],
+          "minLength": 1
+        },
+        "en": {
+          "type": ["string", "null"],
+          "minLength": 1
+        }
+      }
+    },
+    "dimensions3d": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["width", "height", "depth"],
+      "properties": {
+        "width": { "type": "integer", "minimum": 1 },
+        "height": { "type": "integer", "minimum": 1 },
+        "depth": { "type": "integer", "minimum": 1 }
+      }
+    },
+    "rotation": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["mode", "allowed_rotations", "bounds_by_deg"],
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["unknown", "none", "2_way", "4_way"]
+        },
+        "allowed_rotations": {
+          "type": ["array", "null"],
+          "items": {
+            "type": "integer",
+            "enum": [0, 90, 180, 270]
+          },
+          "uniqueItems": true
+        },
+        "bounds_by_deg": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["0", "90", "180", "270"],
+          "properties": {
+            "0": { "$ref": "#/$defs/dimensions3d" },
+            "90": { "$ref": "#/$defs/dimensions3d" },
+            "180": { "$ref": "#/$defs/dimensions3d" },
+            "270": { "$ref": "#/$defs/dimensions3d" }
+          }
+        }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "mode": { "const": "unknown" } } },
+          "then": { "properties": { "allowed_rotations": { "type": "null" } } }
+        },
+        {
+          "if": { "properties": { "mode": { "const": "none" } } },
+          "then": { "properties": { "allowed_rotations": { "const": [0] } } }
+        },
+        {
+          "if": { "properties": { "mode": { "const": "2_way" } } },
+          "then": { "properties": { "allowed_rotations": { "const": [0, 90] } } }
+        },
+        {
+          "if": { "properties": { "mode": { "const": "4_way" } } },
+          "then": { "properties": { "allowed_rotations": { "const": [0, 90, 180, 270] } } }
+        }
+      ]
+    },
+    "linking": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["adjustable"],
+      "properties": {
+        "adjustable": { "type": "boolean" }
+      }
+    },
+    "placementSupport": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["auto_build_supported", "install_type", "unsupported_reason"],
+      "properties": {
+        "auto_build_supported": { "type": "boolean" },
+        "install_type": {
+          "type": "string",
+          "enum": [
+            "unknown",
+            "ground_standard",
+            "wall_mount",
+            "ceiling_mount",
+            "water_surface",
+            "multi_part_set",
+            "special_other"
+          ]
+        },
+        "unsupported_reason": {
+          "type": ["string", "null"],
+          "minLength": 1
+        }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "auto_build_supported": { "const": true } } },
+          "then": {
+            "properties": {
+              "install_type": { "const": "ground_standard" },
+              "unsupported_reason": { "type": "null" }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "auto_build_supported": { "const": false } } },
+          "then": {
+            "properties": {
+              "unsupported_reason": { "type": "string", "minLength": 1 }
+            }
+          }
+        }
+      ]
+    },
+    "verification": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["level", "notes"],
+      "properties": {
+        "level": {
+          "type": "string",
+          "enum": ["unverified", "sample_declared", "upstream_static", "hardware_l4"]
+        },
+        "notes": {
+          "type": ["string", "null"]
+        }
+      }
+    },
+    "placeable": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "official_id",
+        "names",
+        "disambiguation",
+        "category",
+        "tags",
+        "asset_key",
+        "dimensions",
+        "footprint_cells",
+        "rotation",
+        "paint_parts",
+        "pattern_parts",
+        "linking",
+        "placement_support",
+        "searchable",
+        "collision_solid",
+        "terrain_class",
+        "building_dimensions",
+        "verification",
+        "recipe_ids",
+        "acquisition_status",
+        "provenance",
+        "unknown_fields"
+      ],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "official_id": { "type": "string", "minLength": 1 },
+        "names": { "$ref": "#/$defs/localizedNames" },
+        "disambiguation": { "type": ["string", "null"] },
+        "category": { "type": ["string", "null"] },
+        "tags": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "uniqueItems": true
+        },
+        "asset_key": {
+          "type": "string",
+          "pattern": "^[a-z0-9_]+:[a-z0-9_/-]+$"
+        },
+        "dimensions": { "$ref": "#/$defs/dimensions3d" },
+        "footprint_cells": { "type": "integer", "minimum": 1 },
+        "rotation": { "$ref": "#/$defs/rotation" },
+        "paint_parts": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 1 },
+          "uniqueItems": true
+        },
+        "pattern_parts": {
+          "type": "array",
+          "items": { "type": "integer", "minimum": 1 },
+          "uniqueItems": true
+        },
+        "linking": { "$ref": "#/$defs/linking" },
+        "placement_support": { "$ref": "#/$defs/placementSupport" },
+        "searchable": { "type": "boolean" },
+        "collision_solid": { "type": ["boolean", "null"] },
+        "terrain_class": {
+          "type": ["string", "null"],
+          "enum": ["natural_terrain", "building_block", "liquid", null]
+        },
+        "building_dimensions": {
+          "oneOf": [
+            { "$ref": "#/$defs/dimensions3d" },
+            { "type": "null" }
+          ]
+        },
+        "verification": { "$ref": "#/$defs/verification" },
+        "recipe_ids": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "uniqueItems": true
+        },
+        "acquisition_status": {
+          "type": "string",
+          "enum": ["craftable", "external_or_unmapped"]
+        },
+        "provenance": { "$ref": "#/$defs/provenance" },
+        "unknown_fields": { "$ref": "#/$defs/unknownFields" }
+      }
+    },
+    "item": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "official_id",
+        "names",
+        "disambiguation",
+        "category",
+        "tags",
+        "asset_key",
+        "searchable",
+        "recipe_ids",
+        "acquisition_status",
+        "provenance",
+        "unknown_fields"
+      ],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "official_id": { "type": "string", "minLength": 1 },
+        "names": { "$ref": "#/$defs/localizedNames" },
+        "disambiguation": { "type": ["string", "null"] },
+        "category": { "type": ["string", "null"] },
+        "tags": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "uniqueItems": true
+        },
+        "asset_key": {
+          "type": "string",
+          "pattern": "^[a-z0-9_]+:[a-z0-9_/-]+$"
+        },
+        "searchable": { "type": "boolean" },
+        "recipe_ids": {
+          "type": "array",
+          "items": { "type": "string", "minLength": 1 },
+          "uniqueItems": true
+        },
+        "acquisition_status": {
+          "type": "string",
+          "enum": ["craftable", "base_material", "external_or_unmapped"]
+        },
+        "provenance": { "$ref": "#/$defs/provenance" },
+        "unknown_fields": { "$ref": "#/$defs/unknownFields" }
+      }
+    },
+    "recipeIngredient": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["kind", "item_id", "wildcard_code", "quantity"],
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": ["item", "wildcard_any_ingredient"]
+        },
+        "item_id": { "type": ["string", "null"], "minLength": 1 },
+        "wildcard_code": { "type": ["string", "null"], "minLength": 1 },
+        "quantity": { "type": "integer", "minimum": 1 }
+      },
+      "allOf": [
+        {
+          "if": { "properties": { "kind": { "const": "item" } } },
+          "then": {
+            "properties": {
+              "item_id": { "type": "string", "minLength": 1 },
+              "wildcard_code": { "type": "null" }
+            }
+          }
+        },
+        {
+          "if": { "properties": { "kind": { "const": "wildcard_any_ingredient" } } },
+          "then": {
+            "properties": {
+              "item_id": { "type": "null" },
+              "wildcard_code": { "const": "0" }
+            }
+          }
+        }
+      ]
+    },
+    "recipe": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "method",
+        "source_recipe_no",
+        "output_item_id",
+        "output_quantity",
+        "ingredients",
+        "provenance",
+        "unknown_fields"
+      ],
+      "properties": {
+        "id": { "type": "string", "minLength": 1 },
+        "method": {
+          "type": "string",
+          "enum": ["craft", "cook", "print_3d"]
+        },
+        "source_recipe_no": {
+          "type": ["string", "null"],
+          "minLength": 1
+        },
+        "output_item_id": {
+          "type": "string",
+          "minLength": 1
+        },
+        "output_quantity": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "ingredients": {
+          "type": "array",
+          "minItems": 1,
+          "items": { "$ref": "#/$defs/recipeIngredient" }
+        },
+        "provenance": { "$ref": "#/$defs/provenance" },
+        "unknown_fields": { "$ref": "#/$defs/unknownFields" }
+      }
+    }
+  }
+}
