@@ -1,0 +1,16 @@
+{
+  "format": "pokoloom-asset-pack",
+  "format_version": "0.1",
+  "name": "原创示例",
+  "assets": {
+    "pokopia:sample/blk_brick": {
+      "texture": "textures/brick.png"
+    },
+    "pokopia:sample/blk_paint_tile": {
+      "color": "#7fa3a0"
+    },
+    "pokopia:sample/wall_lamp_01": {
+      "model": "models/lamp.gltf"
+    }
+  }
+}

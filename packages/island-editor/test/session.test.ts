@@ -1,0 +1,175 @@
+import { beforeEach, describe, expect, it } from "vitest";
+import { EditorSession, SiteIndex, vec } from "../src/core";
+import { sampleCatalog } from "./helpers";
+
+let session: EditorSession;
+const pieces = () => [...session.state.plan.pieces.values()];
+function place(id: string, x: number, z: number, rotations = 0) {
+  session.choose(id);
+  for (let i = 0; i < rotations; i++) session.rotate();
+  session.hover(vec(x, session.state.layer, z));
+  return session.apply();
+}
+
+beforeEach(() => {
+  session = EditorSession.empty(sampleCatalog, vec(10, 4, 10));
+});
+
+describe("编辑会话", () => {
+  it("非法放置有提示，计划和撤销记录不变", () => {
+    place("blk_brick", 1, 1);
+    const before = session.exportBlueprint();
+    session.choose("furn_bench_2x1x1");
+    session.hover(vec(0, 0, 1));
+    expect(session.state.preview?.problems.map((p) => p.code)).toEqual(["overlap"]);
+    expect(session.apply()).toBe(false);
+    expect(session.state.notice).toMatchObject({ tone: "error" });
+    expect(session.state.notice?.text).toContain("红砖方块");
+
+    session.hover(vec(9, 0, 5));
+    expect(session.apply()).toBe(false);
+    expect(session.state.notice?.text).toContain("超出规划范围");
+    expect(session.exportBlueprint()).toBe(before);
+    session.undo();
+    expect(pieces()).toEqual([]);
+    expect(session.canUndo).toBe(false);
+  });
+
+  it("刚放下后不把自己当成冲突，光标离开再回来才提示", () => {
+    place("blk_brick", 1, 1);
+    expect(session.state.preview).toBeNull();
+    session.hover(vec(2, 0, 1));
+    session.hover(vec(1, 0, 1));
+    expect(session.state.preview?.problems).toHaveLength(1);
+  });
+
+  it("区域放置整体成功或整体失败", () => {
+    session.choose("blk_brick");
+    session.setTool("area");
+    session.setRepeat(2);
+    session.startArea(vec(4, 0, 4));
+    session.hover(vec(2, 0, 2));
+    expect(session.apply()).toBe(true);
+    expect(pieces()).toHaveLength(18);
+
+    session.startArea(vec(0, 0, 0));
+    session.hover(vec(2, 0, 2));
+    expect(session.apply()).toBe(false);
+    expect(pieces()).toHaveLength(18);
+    session.undo();
+    expect(pieces()).toHaveLength(0);
+  });
+
+  it("区域放不下一个完整物件时说明原因", () => {
+    session.choose("set_gazebo_01");
+    session.setTool("area");
+    session.startArea(vec(0, 0, 0));
+    session.hover(vec(1, 0, 5));
+    expect(session.apply()).toBe(false);
+    expect(session.state.notice?.text).toContain("区域太小");
+  });
+
+  it("移动到非法位置时留在原处，合法移动保持选中", () => {
+    place("furn_bench_2x1x1", 2, 2, 1);
+    session.setTool("select");
+    session.select([pieces()[0]!.id]);
+    session.startMove(vec(2, 0, 3));
+    session.hover(vec(2, 0, 10));
+    expect(session.apply()).toBe(false);
+    expect(pieces()[0]!.at).toEqual(vec(2, 0, 2));
+
+    session.startMove(vec(2, 0, 3));
+    session.hover(vec(5, 0, 4));
+    expect(session.apply()).toBe(true);
+    expect(pieces()[0]!.at).toEqual(vec(5, 0, 3));
+    session.nudge(vec(0, 1, 0));
+    expect(pieces()[0]!.at).toEqual(vec(5, 1, 3));
+    expect(session.state.selection.size).toBe(1);
+  });
+
+  it("成组旋转四次回到原样，中间占格不重叠", () => {
+    place("furn_bench_2x1x1", 2, 2);
+    place("furn_bench_2x1x1", 4, 2, 1);
+    place("blk_paint_tile", 2, 3, 3);
+    session.selectVisible();
+    const before = session.exportBlueprint();
+    const seen = new Set([before]);
+    for (let i = 0; i < 4; i++) {
+      session.rotate();
+      expect(session.state.notice).toBeNull();
+      seen.add(session.exportBlueprint());
+    }
+    expect(session.exportBlueprint()).toBe(before);
+    expect(seen.size).toBe(4);
+    session.rotate();
+    session.rotate(-1);
+    expect(session.exportBlueprint()).toBe(before);
+  });
+
+  it("只有一个朝向的物件不能旋转，两向物件只在两个朝向间切换", () => {
+    session.choose("blk_brick");
+    session.rotate();
+    expect(session.state.rotation).toBe(0);
+    expect(session.state.notice?.text).toContain("只有一个朝向");
+    session.choose("furn_table_2x1x2");
+    session.rotate();
+    session.rotate();
+    expect(session.state.rotation).toBe(0);
+  });
+
+  it("导入失败保留当前计划，导入成功可以撤销", () => {
+    place("blk_brick", 1, 1);
+    const before = session.exportBlueprint();
+    expect(() => session.importBlueprint("{}")).toThrow();
+    expect(session.exportBlueprint()).toBe(before);
+
+    const other = EditorSession.empty(sampleCatalog, vec(3, 1, 3)).exportBlueprint();
+    session.importBlueprint(other);
+    expect(session.exportBlueprint()).toBe(other);
+    session.undo();
+    expect(session.exportBlueprint()).toBe(before);
+    expect(session.state.dirty).toBe(true);
+    session.redo();
+    expect(session.exportBlueprint()).toBe(other);
+  });
+
+  it("按层查看只影响显示和框选，不改计划", () => {
+    place("decor_stone_dup", 1, 1);
+    session.setLayer(2);
+    place("blk_brick", 1, 1);
+    const [lantern, brick] = pieces();
+    const shown = () => [session.visible(lantern!), session.visible(brick!)];
+    expect(shown()).toEqual([true, true]);
+    session.setView("only");
+    expect(shown()).toEqual([false, true]);
+    session.setLayer(1);
+    expect(shown()).toEqual([true, false]);
+    session.setView("below");
+    session.setLayer(3);
+    expect(shown()).toEqual([true, true]);
+    session.setLayer(99);
+    expect(session.state.layer).toBe(3);
+  });
+});
+
+describe("现场状态", () => {
+  const box = (x: number, w = 1) => ({ min: vec(x, 0, 0), size: vec(w, 1, 1) });
+  const site = new SiteIndex({ confirmed: [box(0, 3)], empty: [box(2, 2), box(-5, 6)] }, box(0, 6));
+
+  it("没有记录、互相矛盾或在范围外的格一律未知", () => {
+    const at = (x: number) => site.at(vec(x, 0, 0));
+    expect([-1, 0, 1, 2, 3, 4, 6].map(at)).toEqual([
+      "unknown",
+      "unknown",
+      "confirmed",
+      "unknown",
+      "empty",
+      "unknown",
+      "unknown",
+    ]);
+  });
+  it("物件的每一格都确认后才算已确认", () => {
+    expect(site.confirmed(box(1))).toBe(true);
+    expect(site.confirmed(box(1, 2))).toBe(false);
+  });
+});

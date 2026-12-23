@@ -1,0 +1,49 @@
+import { describe, expect, it } from "vitest";
+import {
+  BlueprintError,
+  Plan,
+  type Rotation,
+  add,
+  cellsOf,
+  parseBlueprint,
+  rotateCell,
+  vec,
+} from "../src/core";
+import loomCore from "./fixtures/loom-core.json";
+import { syntheticCatalog as catalog } from "./helpers";
+
+// 固定数据由 loom_core 实际运行得出：占格是在每个格子上放一个 1×1×1 填充，
+// 逐格询问 validate() 是否报 geometry_conflict 得到的，不是读取尺寸换算的。
+
+const text = (cells: Iterable<{ x: number; y: number; z: number }>) =>
+  [...cells].map((c) => `${c.x},${c.y},${c.z}`).sort();
+
+describe("与 loom_core 对照", () => {
+  it.each(loomCore.occupancy)("$id 转到 $rotation° 时占格一致", ({ id, rotation, at, cells }) => {
+    const placeable = catalog.placeables.get(id)!;
+    const origin = vec(at[0]!, at[1]!, at[2]!);
+    const plan = new Plan(catalog, { min: vec(0, 0, 0), size: vec(9, 5, 9) });
+    const draft = { placeableId: id, at: origin, rotation: rotation as Rotation };
+    const expected = cells.map(([x, y, z]) => vec(x!, y!, z!));
+
+    expect(plan.commit([], [draft]).problems).toEqual([]);
+    const occupied = [...cellsOf(plan.bounds)].filter((c) => plan.pieceAt(c) !== undefined);
+    expect(text(occupied)).toEqual(text(expected));
+
+    // 渲染用的逐格旋转必须落在同一批格子上。
+    const local = [...cellsOf({ min: vec(0, 0, 0), size: placeable.size })];
+    const rotated = local.map((c) =>
+      add(origin, rotateCell(c, placeable.size, rotation as Rotation)),
+    );
+    expect(text(rotated)).toEqual(text(expected));
+  });
+
+  it("对合法与非法蓝图的判定一致", () => {
+    // 非法样例各只违反一条规则，漏掉任何一条都会失败。
+    for (const { codes, blueprint } of loomCore.verdicts) {
+      const load = () => Plan.fromBlueprint(parseBlueprint(JSON.stringify(blueprint)), catalog);
+      if (codes.length === 0) expect(load).not.toThrow();
+      else expect(load, codes.join()).toThrow(BlueprintError);
+    }
+  });
+});

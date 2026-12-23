@@ -1,0 +1,180 @@
+import { readFile } from "node:fs/promises";
+import * as fc from "fast-check";
+import { Box3, Vector3 } from "three";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { PACK_MANIFEST, Plan, ROTATIONS, add, cellsOf, rotateCell, vec } from "../src/core";
+import { boxMatrix, pieceMatrix } from "../src/render/orientation";
+import { type AssetPackSource, fitModel, loadAssetPack } from "../src/render/packLoader";
+import { buildShape, shapeKind } from "../src/render/shapes";
+import { sampleCatalog, syntheticCatalog } from "./helpers";
+
+const cell = fc.record({
+  x: fc.integer({ min: 0, max: 20 }),
+  y: fc.integer({ min: 0, max: 20 }),
+  z: fc.integer({ min: 0, max: 20 }),
+});
+
+describe("画面朝向", () => {
+  it("模型的每一格都画在占格表对应的格子里", async () => {
+    await fc.assert(
+      fc.property(
+        fc.constantFrom(
+          ...[...syntheticCatalog.placeables.values()].filter(
+            (p) => !p.allowedRotations || p.allowedRotations.length === 4,
+          ),
+        ),
+        fc.constantFrom(...ROTATIONS),
+        cell,
+        cell,
+        (p, rotation, origin, offset) => {
+          const box = { min: add(origin, offset), size: p.boundsByRotation[rotation] };
+          const matrix = pieceMatrix(box, rotation, origin);
+          const { x: w, z: d } = p.size;
+          for (const c of cellsOf({ min: vec(0, 0, 0), size: p.size })) {
+            const drawn = new Vector3(c.x + 0.5 - w / 2, c.y + 0.5, c.z + 0.5 - d / 2).applyMatrix4(
+              matrix,
+            );
+            const at = add(offset, rotateCell(c, p.size, rotation));
+            expect(drawn.x).toBeCloseTo(at.x + 0.5, 6);
+            expect(drawn.y).toBeCloseTo(at.y + 0.5, 6);
+            expect(drawn.z).toBeCloseTo(at.z + 0.5, 6);
+          }
+        },
+      ),
+    );
+  });
+
+  it("正面依次朝向 +z、-x、-z、+x（俯视顺时针）", () => {
+    const box = { min: vec(0, 0, 0), size: vec(1, 1, 1) };
+    const fronts = ROTATIONS.map((r) =>
+      new Vector3(0, 0, 1)
+        .transformDirection(pieceMatrix(box, r, vec(0, 0, 0)))
+        .toArray()
+        .map((v) => Math.round(v) + 0),
+    );
+    expect(fronts).toEqual([
+      [0, 0, 1],
+      [-1, 0, 0],
+      [0, 0, -1],
+      [1, 0, 0],
+    ]);
+  });
+
+  it("外框与占用盒重合", () => {
+    const matrix = boxMatrix({ min: vec(5, 2, 7), size: vec(3, 1, 2) }, vec(4, 1, 4));
+    expect(new Vector3(0, 0, 0).applyMatrix4(matrix).toArray()).toEqual([1, 1, 3]);
+    expect(new Vector3(1, 1, 1).applyMatrix4(matrix).toArray()).toEqual([4, 2, 5]);
+  });
+});
+
+const inside = (box: Box3, size: { x: number; y: number; z: number }) => {
+  const e = 1e-5;
+  return (
+    box.min.x >= -size.x / 2 - e &&
+    box.max.x <= size.x / 2 + e &&
+    box.min.y >= -e &&
+    box.max.y <= size.y + e &&
+    box.min.z >= -size.z / 2 - e &&
+    box.max.z <= size.z / 2 + e
+  );
+};
+
+describe("默认外观", () => {
+  it.each([...sampleCatalog.placeables.values()].map((p) => [p.name, p] as const))(
+    "%s 不超出目录尺寸",
+    (_name, p) => {
+      const shape = buildShape(shapeKind(p), p.size);
+      shape.computeBoundingBox();
+      expect(inside(shape.boundingBox!, p.size)).toBe(true);
+    },
+  );
+});
+
+describe("载入素材包", () => {
+  // Node 没有 ProgressEvent，Three.js 读取数据时会用到。
+  beforeAll(() => vi.stubGlobal("ProgressEvent", class extends Event {}));
+  afterEach(() => vi.restoreAllMocks());
+
+  const root = new URL("../demo/sample-pack/", import.meta.url);
+  const onDisk: AssetPackSource = {
+    read: (path) =>
+      readFile(new URL(path, root)).then(
+        (bytes) => new Blob([bytes]),
+        () => null,
+      ),
+  };
+  const files = (entries: Record<string, string | object>): AssetPackSource => ({
+    async read(path) {
+      const value = entries[path];
+      if (value === undefined) return null;
+      return new Blob([typeof value === "string" ? value : JSON.stringify(value)]);
+    },
+  });
+  const pack = (assets: object) => ({
+    format: "pokoloom-asset-pack",
+    format_version: "0.1",
+    name: "测试",
+    assets,
+  });
+
+  it("随附的示例模型可用，缩放后不超出目录尺寸", async () => {
+    const { assets, issues } = await loadAssetPack(
+      onDisk,
+      new Set(["pokopia:sample/wall_lamp_01"]),
+    );
+    expect(issues).toEqual([]);
+    const model = assets.get("pokopia:sample/wall_lamp_01")!.model!;
+    for (const size of [vec(1, 1, 1), vec(3, 1, 2), vec(1, 5, 1)]) {
+      const bounds = new Box3();
+      for (const { geometry } of fitModel(model, size)) {
+        geometry.computeBoundingBox();
+        bounds.union(geometry.boundingBox!);
+      }
+      expect(inside(bounds, size)).toBe(true);
+    }
+  });
+
+  it("越权引用、缺文件和损坏的素材各自退回，不影响其他项，也不发出外部请求", async () => {
+    const fetched = vi.spyOn(globalThis, "fetch");
+    const read = vi.fn(
+      files({
+        [PACK_MANIFEST]: pack({
+          "t:good": { color: "#102030" },
+          "t:missing": { texture: "a.png" },
+          "t:escape": { model: "../a.gltf" },
+          "t:remote": { model: "remote.gltf" },
+          "t:nested": { model: "nested.gltf" },
+          "t:broken": { model: "broken.gltf" },
+          "t:unwanted": { texture: "unwanted.png" },
+        }),
+        "remote.gltf": {
+          asset: { version: "2.0" },
+          buffers: [{ uri: "https://example.test/a.bin" }],
+        },
+        "nested.gltf": { asset: { version: "2.0" }, images: [{ uri: "%2e%2e/secret.png" }] },
+        "broken.gltf": "not json",
+      }).read,
+    );
+    const keys = ["good", "missing", "escape", "remote", "nested", "broken"].map((k) => `t:${k}`);
+    const { assets, issues } = await loadAssetPack({ read }, new Set(keys));
+    expect([...assets.keys()]).toEqual(["t:good"]);
+    expect(issues.map((i) => i.assetKey)).toEqual(keys.slice(1).sort());
+    expect(fetched).not.toHaveBeenCalled();
+    expect(read.mock.calls.flat().some((path) => /\.\.|unwanted|:/.test(path))).toBe(false);
+  });
+
+  it("没有清单时整个包无效", async () => {
+    await expect(loadAssetPack(files({}), new Set())).rejects.toThrow(PACK_MANIFEST);
+  });
+
+  it("不接触计划：载入前后占格相同", async () => {
+    const plan = new Plan(sampleCatalog, { min: vec(0, 0, 0), size: vec(4, 1, 4) });
+    plan.commit([], [{ placeableId: "furn_bench_2x1x1", at: vec(1, 0, 1), rotation: 90 }]);
+    const before = plan.toBlueprint();
+    await loadAssetPack(
+      onDisk,
+      new Set([...sampleCatalog.placeables.values()].map((p) => p.assetKey)),
+    );
+    expect(plan.toBlueprint()).toEqual(before);
+  });
+});
