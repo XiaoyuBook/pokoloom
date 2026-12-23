@@ -781,4 +781,71 @@ mod tests {
         assert_eq!(s.next_event(), None);
         assert_eq!(s.stop(g, t), Some(StopResult::HostWritten));
     }
+
+    // Explicit status fixtures independent of the simulator's (symmetric) sampling period.
+    fn write(s: &mut Session) {
+        let w = s.next_write(s.now).unwrap();
+        s.on_write_result(w.write_id, WriteResult::Written, s.now);
+    }
+    fn input(s: &mut Session, line: &str) {
+        s.on_line(s.generation, ReceivedLine(line.as_bytes().to_vec()), s.now)
+    }
+    const MOTION: &str =
+        "MOTION mode=0 mouse=100 gyro=40 accel=0 ix=0 iy=0 swap=1 moves=5 pointer=7 rotation=3";
+    const LEFT: &str = "S3-L v1.7 enabled=1 enc=1 stream=1 sub=1 conn=1 us=15001 sent=9 drop=0";
+    const RIGHT: &str = "S3-R v1.7 enabled=1 enc=1 stream=1 sub=1 conn=1 us=16003 sent=4 drop=1";
+    fn status(s: &mut Session) {
+        for line in [
+            LEFT,
+            RIGHT,
+            "GRIP BOTH state=idle",
+            MOTION,
+            "HID-K muted=1",
+            "HID-M muted=1",
+        ] {
+            input(s, line)
+        }
+    }
+    fn verified() -> Session {
+        let mut s = connecting();
+        for _ in 0..3 {
+            write(&mut s)
+        }
+        status(&mut s);
+        write(&mut s);
+        write(&mut s);
+        input(&mut s, "HID-K muted=1");
+        assert!(s.next_write(s.now).is_none());
+        input(&mut s, "HID-M muted=1");
+        write(&mut s);
+        input(&mut s, MOTION);
+        write(&mut s);
+        write(&mut s);
+        input(&mut s, MOTION);
+        write(&mut s);
+        status(&mut s);
+        assert_eq!(s.report_period(), Some(Duration::from_micros(16003)));
+        s
+    }
+    #[test]
+    fn audit_rejects_each_counter_rollback_and_each_unmuted_side() {
+        for bad in [
+            LEFT.replace("sent=9", "sent=8"),
+            RIGHT.replace("sent=4", "sent=0"),
+            MOTION.replace("moves=5", "moves=4"),
+            MOTION.replace("pointer=7", "pointer=6"),
+            MOTION.replace("rotation=3", "rotation=2"),
+        ] {
+            let mut s = verified();
+            s.tick(AUDIT);
+            write(&mut s);
+            input(&mut s, &bad);
+            assert_eq!(s.state(), State::Invalid(Fault::CounterRollback));
+        }
+        for bad in ["HID-M muted=0", "HID-K muted=0"] {
+            let mut s = verified();
+            input(&mut s, bad);
+            assert_eq!(s.state(), State::Invalid(Fault::Configuration));
+        }
+    }
 }
