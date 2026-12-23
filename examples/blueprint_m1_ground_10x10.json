@@ -1,0 +1,40 @@
+{
+  "schema_version": "1.0.0",
+  "catalog_ref": {
+    "catalog_id": "pokopia-original-sample",
+    "catalog_version": "1.0.0-sample"
+  },
+  "bounds": {
+    "min": {
+      "width_x": 0,
+      "height_y": 0,
+      "depth_z": 0
+    },
+    "size": {
+      "width_x": 10,
+      "height_y": 1,
+      "depth_z": 10
+    }
+  },
+  "fills": [
+    {
+      "placeable_id": "blk_brick",
+      "bounds": {
+        "min": {
+          "width_x": 0,
+          "height_y": 0,
+          "depth_z": 0
+        },
+        "size": {
+          "width_x": 10,
+          "height_y": 1,
+          "depth_z": 10
+        }
+      },
+      "rotation_deg": 0,
+      "paint": []
+    }
+  ],
+  "entities": [],
+  "zones": []
+}

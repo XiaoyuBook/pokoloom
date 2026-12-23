@@ -1,0 +1,36 @@
+{
+  "catalog_id": "test",
+  "catalog_version": "1",
+  "coordinate_system": {
+    "axes": [
+      "width_x",
+      "height_y",
+      "depth_z"
+    ],
+    "rotation_axis": "y_cw",
+    "rotations_deg": [
+      0,
+      90,
+      180,
+      270
+    ],
+    "units": "grid_cell"
+  },
+  "geometry_authority": "catalog",
+  "items": [],
+  "placeables": [],
+  "recipes": [],
+  "schema_version": "1.0.0",
+  "sources": [
+    {
+      "source_id": "xzonn_pokopia_db",
+      "name": "Fixture",
+      "kind": "upstream_pinned",
+      "license": "MIT",
+      "upstream_repo": "Xzonn/PokemonPokopiaDatabase",
+      "upstream_commit": "63e362cb",
+      "notes": null,
+      "attribution": null
+    }
+  ]
+}
