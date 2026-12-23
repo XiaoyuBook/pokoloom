@@ -3,9 +3,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{ControllerError, protocol::io_error};
+use crate::{Frame, ReceivedLine};
 
-/// 伊机控每次协议交换的最大读写预算，单位毫秒。
+/// 每次协议交换的最大读写预算，单位毫秒。
 pub const SERIAL_TIMEOUT: Duration = Duration::from_millis(200);
 
 /// 单个连接的字节传输。由同一个串口线程依次调用，一个实例按打开、读写、关闭的顺序使用。
@@ -13,16 +13,19 @@ pub const SERIAL_TIMEOUT: Duration = Duration::from_millis(200);
 /// 写失败可能已提交部分字节，仲裁器会废弃该连接，不会重发旧帧。
 pub trait SerialTransport: Send + 'static {
     /// 打开端口。`port` 为设备名，`baud_rate` 单位位/秒，采用 8N1、无流控。
-    /// 成功后可收发，失败后实例会先关闭，才会以备用波特率重试。
+    /// 成功后可收发，失败后实例会先关闭，才会重新打开。
     fn open(&mut self, port: &str, baud_rate: u32, deadline: Instant) -> io::Result<()>;
 
     /// 在截止时间前提交完整字节序列。成功只证明串口写入，设备应答须另读。
-    fn write_all(&mut self, bytes: &[u8], deadline: Instant) -> io::Result<()>;
+    fn write_all(&mut self, frame: Frame, deadline: Instant) -> io::Result<()>;
 
     /// 读最多 `buffer.len()` 字节，在截止时间前返回已读数据，`0` 表示流结束。
     fn read(&mut self, buffer: &mut [u8], deadline: Instant) -> io::Result<usize>;
 
-    /// 丢弃已缓存的输入字节。握手和槽位指令发送前调用，防止上一条命令的残留字节被当成本次应答。
+    /// 超时保留半行。不得把旧行跨连接传递。
+    fn read_line_deadline(&mut self, deadline: Instant) -> io::Result<ReceivedLine>;
+
+    /// 仅在新连接握手前清空，不能吞掉在途回复。
     fn clear_input(&mut self, deadline: Instant) -> io::Result<()>;
 
     /// 空闲时快速查询当前句柄，不收发字节。返回 false 使连接失效；不支持探测时沿用读写判错。
@@ -38,6 +41,7 @@ pub trait SerialTransport: Send + 'static {
 #[derive(Default)]
 pub struct SystemSerialTransport {
     port: Option<Box<dyn serialport::SerialPort>>,
+    line: LineBuffer,
 }
 
 impl SystemSerialTransport {
@@ -47,10 +51,9 @@ impl SystemSerialTransport {
     }
 
     /// 同步枚举原生串口名。Windows 仅返回 `COM` 设备，枚举失败返回错误。
-    pub fn available_ports() -> Result<Vec<String>, ControllerError> {
+    pub fn available_ports() -> io::Result<Vec<String>> {
         let mut ports: Vec<_> = serialport::available_ports()
-            .map_err(serial_error)
-            .map_err(io_error)?
+            .map_err(serial_error)?
             .into_iter()
             .map(|port| port.port_name)
             .filter(|name| {
@@ -75,7 +78,7 @@ impl SystemSerialTransport {
         // 将端口视为不可继续使用，避免拔线发生在配置阶段时丢失原生错误码所代表的掉线语义。
         port.set_timeout(timeout).map_err(|error| {
             if cfg!(windows) {
-                io::Error::new(io::ErrorKind::NotConnected, error)
+                io::Error::from(io::ErrorKind::NotConnected)
             } else {
                 serial_error(error)
             }
@@ -100,7 +103,8 @@ impl SerialTransport for SystemSerialTransport {
         Ok(())
     }
 
-    fn write_all(&mut self, mut bytes: &[u8], deadline: Instant) -> io::Result<()> {
+    fn write_all(&mut self, frame: Frame, deadline: Instant) -> io::Result<()> {
+        let mut bytes = frame.0.as_slice();
         // 每次部分写入后以剩余预算重设超时，整帧共享同一截止时间。
         while !bytes.is_empty() {
             match self.port(deadline)?.write(bytes) {
@@ -140,10 +144,18 @@ impl SerialTransport for SystemSerialTransport {
         }
     }
 
+    fn read_line_deadline(&mut self, deadline: Instant) -> io::Result<ReceivedLine> {
+        let mut line = std::mem::take(&mut self.line);
+        let result = line.read_with(|buf| self.read(buf, deadline));
+        self.line = line;
+        result
+    }
+
     fn clear_input(&mut self, deadline: Instant) -> io::Result<()> {
+        self.line.0.clear();
         self.port(deadline)?
             .clear(serialport::ClearBuffer::Input)
-            .map_err(|error| io::Error::new(io::ErrorKind::NotConnected, error))
+            .map_err(|_| io::Error::from(io::ErrorKind::NotConnected))
     }
 
     fn is_connected(&self) -> bool {
@@ -154,6 +166,7 @@ impl SerialTransport for SystemSerialTransport {
     }
 
     fn close(&mut self) {
+        self.line.0.clear();
         self.port = None;
     }
 }
@@ -172,9 +185,58 @@ fn remaining(deadline: Instant) -> io::Result<Duration> {
 
 fn serial_error(error: serialport::Error) -> io::Error {
     match error.kind() {
-        serialport::ErrorKind::NoDevice => io::Error::new(io::ErrorKind::NotConnected, error),
-        serialport::ErrorKind::InvalidInput => io::Error::new(io::ErrorKind::InvalidInput, error),
-        serialport::ErrorKind::Io(kind) => io::Error::new(kind, error),
-        _ => io::Error::other(error),
+        serialport::ErrorKind::NoDevice => io::Error::from(io::ErrorKind::NotConnected),
+        serialport::ErrorKind::InvalidInput => io::ErrorKind::InvalidInput.into(),
+        serialport::ErrorKind::Io(kind) => kind.into(),
+        _ => io::ErrorKind::Other.into(),
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct LineBuffer(pub(crate) Vec<u8>);
+impl LineBuffer {
+    pub(crate) fn read_with(
+        &mut self,
+        mut read: impl FnMut(&mut [u8]) -> io::Result<usize>,
+    ) -> io::Result<ReceivedLine> {
+        let mut byte = [0];
+        loop {
+            if read(&mut byte)? == 0 {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+            if byte[0] == b'\n' {
+                return Ok(ReceivedLine(std::mem::take(&mut self.0)));
+            }
+            if self.0.len() >= 4096 {
+                return Err(io::ErrorKind::InvalidData.into());
+            }
+            self.0.push(byte[0]);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn timeout_preserves_every_split() {
+        let line = b"HID-K muted=1\n";
+        for split in 0..line.len() {
+            let mut buffer = LineBuffer::default();
+            let mut data = line.iter().enumerate().peekable();
+            let mut timeout = true;
+            let mut read = |out: &mut [u8]| {
+                if timeout && data.peek().unwrap().0 == split {
+                    timeout = false;
+                    return Err(io::ErrorKind::TimedOut.into());
+                }
+                out[0] = *data.next().unwrap().1;
+                Ok(1)
+            };
+            assert!(
+                matches!(buffer.read_with(&mut read),Err(e) if e.kind()==io::ErrorKind::TimedOut)
+            );
+            assert_eq!(buffer.read_with(read).unwrap().0, b"HID-K muted=1");
+        }
     }
 }
