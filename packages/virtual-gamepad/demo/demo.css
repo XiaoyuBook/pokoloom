@@ -1,0 +1,40 @@
+/* 与桌面软件的主题变量一致，便于对照两套主题 */
+:root {
+  color-scheme: dark;
+  --pl-bg: #12181b;
+  --pl-surface: #1a2226;
+  --pl-surface-2: #222c31;
+  --pl-text: #e6ece9;
+  --pl-muted: #8fa09c;
+  --pl-border: #2e3b40;
+  --pl-accent: #4fb39a;
+  --pl-plan: #e6b450;
+  --pl-danger: #e5484d;
+  --pl-ok: #5fbf77;
+}
+:root[data-theme="light"] {
+  color-scheme: light;
+  --pl-bg: #e8edeb;
+  --pl-surface: #f6f9f8;
+  --pl-surface-2: #dae2df;
+  --pl-text: #16211f;
+  --pl-muted: #4a5b58;
+  --pl-border: #b3c0bc;
+  --pl-accent: #0b6451;
+  --pl-plan: #7a4f00;
+  --pl-danger: #b3202a;
+  --pl-ok: #22652f;
+}
+body {
+  margin: 0;
+  background: var(--pl-bg);
+  color: var(--pl-text);
+  font-family: "Noto Sans SC", "Microsoft YaHei", "PingFang SC", sans-serif;
+}
+.demo { max-width: 1400px; margin: 0 auto; padding: 16px; font-size: 14px; }
+.demo-panel { padding: 12px 16px; border: 1px dashed var(--pl-plan); border-radius: 6px; }
+.demo-panel summary { cursor: pointer; }
+.demo-panel form { display: flex; flex-wrap: wrap; gap: 10px 20px; margin: 12px 0; }
+.demo-panel label { display: flex; align-items: center; gap: 6px; }
+.demo-panel :is(select, button, input) { font: inherit; color: inherit; background: var(--pl-surface-2); border: 1px solid var(--pl-border); border-radius: 6px; padding: 4px 8px; }
+.demo-panel output { font-variant-numeric: tabular-nums; }
