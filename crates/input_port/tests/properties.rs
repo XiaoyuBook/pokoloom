@@ -200,8 +200,9 @@ fn regression_stalled_caller_cannot_extend_deadline() {
         r.advance(ms(t))
     }
     let trace = &r.d.trace()[n..];
-    assert_eq!(trace.len(), 6);
-    assert_eq!(trace[5], zero());
+    // Last refresh at 386 covers the deadline (483); skip the one at 436.
+    assert_eq!(trace.len(), 5);
+    assert_eq!(trace[4], zero());
     for s in r.d.samples().iter().filter(|s| s.at > ms(236)) {
         assert_eq!(s.controls.stick.0, if s.at < ms(483) { 55 } else { 0 })
     }
@@ -1013,4 +1014,48 @@ fn response_timeout_still_cleans_up() {
     assert_eq!(&r.d.trace()[mark..], &[zero(), Observed::Center]);
     assert_eq!(r.s.state(), State::Invalid(Fault::Timeout));
     assert_eq!(r.stop(), Some(StopResult::HostWritten));
+}
+#[test]
+fn refresh_near_deadline_keeps_session_ready() {
+    let mut failures = vec![];
+    for latency in [2, 1, 5, 10, 20] {
+        for hold in 100..=300 {
+            let route = Route::Controller;
+            let mut r = Rig::start(route, limits(route), ms(20));
+            r.pump();
+            let l = r.s.acquire().unwrap();
+            r.request(&l, steer(hold)).unwrap();
+            let mut released = None;
+            while r.d.now() <= ms(hold) {
+                let t = r.d.now();
+                if let Some(w) = r.s.next_write(t) {
+                    r.d.inject(Injection::Block(ms(latency)));
+                    r.send(w);
+                    if r.d.trace().last() == Some(&zero()) {
+                        released = Some(t)
+                    }
+                } else {
+                    r.d.advance_to(t + ms(1))
+                }
+                if r.s.state() != State::Ready {
+                    failures.push((latency, hold));
+                    break;
+                }
+            }
+            if r.s.state() != State::Ready {
+                continue;
+            }
+            assert_eq!(released, Some(ms(hold)), "latency={latency} hold={hold}");
+            r.advance(ms(hold + 60));
+            for s in r.d.samples() {
+                assert_eq!(
+                    s.controls.stick != (0, 0),
+                    s.at > ms(latency) && s.at <= ms(hold + latency),
+                    "latency={latency} hold={hold} sample={s:?}"
+                );
+            }
+            assert_eq!(r.s.state(), State::Ready);
+        }
+    }
+    assert!(failures.is_empty(), "failed (latency,hold): {failures:?}");
 }

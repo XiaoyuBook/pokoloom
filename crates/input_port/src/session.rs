@@ -14,6 +14,7 @@ use std::{
 
 const IO_BUDGET: Duration = Duration::from_millis(200);
 const REFRESH: Duration = Duration::from_millis(50);
+const FRAME_LIFETIME: Duration = Duration::from_millis(150);
 const AUDIT: Duration = Duration::from_secs(1);
 const SLEEP_AFTER: Duration = Duration::from_secs(10);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -150,6 +151,21 @@ struct Action {
     receipt: Receipt,
 }
 impl Action {
+    fn movement_write(&self, now: Duration) -> Option<(Duration, Step)> {
+        if !matches!(self.request, Request::Steer(_) | Request::Pan(_)) {
+            return None;
+        }
+        let end = self.deadline?;
+        // F1: a completed frame lasts 150 ms. Avoid a short final write
+        // budget only when that frame already covers the remaining hold.
+        let covered = self.receipt.first_active_frame_written_at.is_some()
+            && end < self.refresh.saturating_add(FRAME_LIFETIME - REFRESH);
+        if now >= end || (covered && end.saturating_sub(now.max(self.refresh)) < REFRESH) {
+            Some((end, Step::Release))
+        } else {
+            Some((self.refresh, Step::Active))
+        }
+    }
     fn button(&self) -> bool {
         matches!(self.request, Request::Pan(_) | Request::Place(_))
     }
@@ -441,10 +457,10 @@ impl Session {
             return;
         }
         if let Some(a) = &self.action {
-            if a.deadline.is_some_and(|d| now >= d) {
+            if let Some((due, step)) = a.movement_write(now) {
+                self.next = (now >= due).then_some(step);
+            } else if a.deadline.is_some_and(|d| now >= d) {
                 self.next = Some(Step::Release)
-            } else if matches!(a.request, Request::Steer(_) | Request::Pan(_)) && now >= a.refresh {
-                self.next = Some(Step::Active)
             }
         } else if now >= self.audit_at {
             self.next = Some(Step::Audit)
