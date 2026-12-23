@@ -61,6 +61,7 @@ impl Rig {
         let traps = Traps::default();
         let transport = Trapped(link.transport(), traps.clone(), link.clone());
         let options = SharedOptions {
+            device: DeviceKind::TwinJoy,
             port: "sim".into(),
             automation: Some((Route::Mouse, limits())),
         };

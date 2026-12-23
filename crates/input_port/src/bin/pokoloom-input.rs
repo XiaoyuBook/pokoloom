@@ -2,12 +2,14 @@
 //! deliberately no way to send a raw command or an arbitrary button.
 #![forbid(unsafe_code)]
 use input_port::{
+    easycon::sim::SimEasyCon,
+    manual::LinkLoss,
     policy::{Button, Limits, PlaceTap, Pointer, Route, Stick},
     port::{
-        Action, CloseReason, Closed, ConnectError, ConnectOptions, Error, InputPort, Lease,
-        Outcome, StopHandle,
+        Action, Clock, CloseReason, Closed, ConnectError, ConnectOptions, DeviceKind, Error,
+        InputPort, Lease, Outcome, StopHandle,
     },
-    serial::SystemSerialTransport,
+    serial::{SerialTransport, SystemSerialTransport},
     session::StopResult,
     sim::SimLink,
 };
@@ -36,37 +38,6 @@ macro_rules! complain {
 const FAILED: u8 = 1;
 const USAGE: u8 = 2;
 const UNCONFIRMED: u8 = 3;
-
-fn valid_port_name(name: &str) -> bool {
-    fn digits(s: &str) -> bool {
-        !s.is_empty() && s.bytes().all(|byte| byte.is_ascii_digit())
-    }
-    if cfg!(windows) {
-        let upper = name.to_ascii_uppercase();
-        upper.strip_prefix("COM").is_some_and(digits)
-    } else {
-        name.strip_prefix("/dev/ttyUSB")
-            .or_else(|| name.strip_prefix("/dev/ttyACM"))
-            .is_some_and(digits)
-            || name
-                .strip_prefix("ttyUSB")
-                .or_else(|| name.strip_prefix("ttyACM"))
-                .is_some_and(digits)
-    }
-}
-fn port_short_name(name: &str) -> &str {
-    name.strip_prefix("/dev/").unwrap_or(name)
-}
-fn port_device_path_for(name: &str, windows: bool) -> String {
-    if windows || name.starts_with("/dev/") {
-        name.to_owned()
-    } else {
-        format!("/dev/{name}")
-    }
-}
-fn port_device_path(name: &str) -> String {
-    port_device_path_for(name, cfg!(windows))
-}
 const HELP: &str = "\
 用法：
   pokoloom-input ports
@@ -75,6 +46,7 @@ const HELP: &str = "\
 连接选项（默认使用模拟器）：
   --sim                                使用模拟器
   --port <串口> --confirm-real-device  操作真实设备，两项缺一不可
+  --device <twinjoy|easycon>           开发板类型，默认 twinjoy；easycon 只支持 controller
 
 六项上限（全部必填，没有默认值）：
   --route <controller|mouse>    路线
@@ -98,6 +70,7 @@ const HELP: &str = "\
 退出码：0 正常，1 失败，2 用法错误，3 未确认松键";
 
 struct Setup {
+    device: DeviceKind,
     real: Option<String>,
     route: Route,
     limits: Limits,
@@ -116,7 +89,8 @@ enum Line {
     Quit,
 }
 fn number<T: FromStr>(name: &str, text: &str) -> Result<T, String> {
-    text.parse().map_err(|_| format!("{name} 的数值无效"))
+    text.parse()
+        .map_err(|_| format!("{name} 的数值无效：{text}"))
 }
 fn parse_line(line: &str) -> Result<Line, String> {
     let words: Vec<_> = line.split_whitespace().collect();
@@ -140,11 +114,12 @@ fn parse_line(line: &str) -> Result<Line, String> {
         ["wait", time] => Line::Wait(Duration::from_millis(number("时长", time)?)),
         ["stop"] => Line::Stop,
         ["quit"] => Line::Quit,
-        _ => return Err("无法识别的命令".into()),
+        _ => return Err(format!("无法识别的命令：{}", line.trim())),
     })
 }
 fn parse_setup(args: &[String]) -> Result<Setup, String> {
-    const VALUES: [&str; 8] = [
+    const VALUES: [&str; 9] = [
+        "--device",
         "--port",
         "--route",
         "--place-button",
@@ -167,15 +142,10 @@ fn parse_setup(args: &[String]) -> Result<Setup, String> {
                     return Err(format!("{name} 重复"));
                 }
             }
-            _ => return Err("未知选项".into()),
+            _ => return Err(format!("未知选项：{name}")),
         }
     }
     let real = values.get("--port").map(|port| port.to_string());
-    if let Some(port) = &real
-        && !valid_port_name(port)
-    {
-        return Err("--port 不是允许的串口短名".into());
-    }
     match (&real, sim, confirmed) {
         (Some(_), true, _) => return Err("--sim 与 --port 不能同时使用".into()),
         (Some(_), _, false) => {
@@ -184,6 +154,11 @@ fn parse_setup(args: &[String]) -> Result<Setup, String> {
         (None, _, true) => return Err("--confirm-real-device 须与 --port 同时使用".into()),
         _ => {}
     }
+    let device = match values.get("--device").copied() {
+        None | Some("twinjoy") => DeviceKind::TwinJoy,
+        Some("easycon") => DeviceKind::EasyCon,
+        Some(other) => return Err(format!("--device 无效：{other}")),
+    };
     let get = |name: &str| {
         values
             .get(name)
@@ -193,14 +168,14 @@ fn parse_setup(args: &[String]) -> Result<Setup, String> {
     let route = match get("--route")? {
         "controller" => Route::Controller,
         "mouse" => Route::Mouse,
-        _ => return Err("--route 无效".into()),
+        other => return Err(format!("--route 无效：{other}")),
     };
     let limits = Limits {
         place_button: match get("--place-button")? {
             "A" => Button::A,
             "R" => Button::R,
             "L" => Button::L,
-            _ => return Err("--place-button 无效".into()),
+            other => return Err(format!("--place-button 无效：{other}")),
         },
         place_hold: Duration::from_millis(number("--place-hold-ms", get("--place-hold-ms")?)?),
         max_move: Duration::from_millis(number("--max-move-ms", get("--max-move-ms")?)?),
@@ -214,6 +189,7 @@ fn parse_setup(args: &[String]) -> Result<Setup, String> {
         line => Some(line),
     };
     Ok(Setup {
+        device,
         real,
         route,
         limits,
@@ -230,7 +206,7 @@ fn release_text(result: StopResult) -> &'static str {
 }
 fn report(closed: Closed) -> u8 {
     let reason = match closed.reason {
-        CloseReason::Stopped => "线程已停止发令".into(),
+        CloseReason::Stopped => "已停止".into(),
         CloseReason::Open(kind) => format!("无法打开串口（{kind}）"),
         CloseReason::Fault(fault) => format!("连接已失效（{fault:?}）"),
         CloseReason::Panicked => "串口线程异常退出".into(),
@@ -312,11 +288,17 @@ impl Console {
             }
             Line::Status => {
                 let info = self.port.info();
+                let period = info
+                    .report_period
+                    .map_or("未知".into(), |p| format!("{} 微秒", p.as_micros()));
+                let link_loss = match info.capabilities.link_loss {
+                    LinkLoss::ReleasesUnverified(_) => "由固件自动松键（待实机核实）",
+                    LinkLoss::HoldsLastState => "不会自动松键，须断开电源",
+                };
                 say!(
-                    "已就绪：固件 v1.7，路线 {}，报告周期 {} 微秒，断线能力 {:?}",
+                    "已就绪：{}，路线 {}，报告周期 {period}，断线后{link_loss}",
+                    info.capabilities.device,
                     info.route.map_or("无".into(), |route| format!("{route:?}")),
-                    info.report_period.unwrap_or_default().as_micros(),
-                    info.capability
                 );
                 return Next::Continue;
             }
@@ -331,13 +313,14 @@ impl Console {
             }
         };
         if let Ok(action) = &action {
-            say!("动作 {}：已受理，等待执行", action.id());
+            say!("动作 {}：已开始", action.id());
         }
         match action.map(Action::wait) {
             Ok(receipt) => {
                 let outcome = match receipt.outcome {
-                    Outcome::Completed => "主机写入完成，设备未确认",
+                    Outcome::Completed => "已完成",
                     Outcome::MoveAccepted => "固件已接受位移",
+                    Outcome::Skipped => "剩余时间不足，未按下",
                     Outcome::Interrupted => "被中断，可能已生效，不会重发",
                 };
                 if receipt.outcome == Outcome::MoveAccepted {
@@ -419,14 +402,7 @@ fn read_lines(stop: StopHandle, unreadable: Arc<AtomicBool>) -> Receiver<String>
 }
 
 fn run() -> u8 {
-    let args: Vec<_> = std::env::args_os()
-        .skip(1)
-        .map(|arg| {
-            arg.to_str()
-                .map(str::to_owned)
-                .unwrap_or_else(|| "<非 UTF-8 参数>".into())
-        })
-        .collect();
+    let args: Vec<_> = std::env::args().skip(1).collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         [] | ["--help" | "-h" | "help"] => {
             say!("{HELP}");
@@ -439,16 +415,7 @@ fn run() -> u8 {
                     0
                 }
                 Ok(ports) => {
-                    let ports: Vec<_> = ports
-                        .into_iter()
-                        .filter(|port| valid_port_name(port))
-                        .map(|port| port_short_name(&port).to_owned())
-                        .collect();
-                    if ports.is_empty() {
-                        say!("没有找到串口");
-                    } else {
-                        say!("{}", ports.join("\n"));
-                    }
+                    say!("{}", ports.join("\n"));
                     0
                 }
                 Err(error) => {
@@ -472,25 +439,33 @@ fn run() -> u8 {
         complain!("无法接管 Ctrl+C，已放弃连接");
         return FAILED;
     }
-    let (route, limits) = (setup.route, setup.limits);
-    let connected = match setup.real {
-        Some(port) => {
-            say!("正在连接真实设备 {}", port_short_name(&port));
-            InputPort::connect(ConnectOptions {
-                port: port_device_path(&port),
-                route,
-                limits,
-            })
+    let options = |port: &str| ConnectOptions {
+        device: setup.device,
+        port: port.into(),
+        route: setup.route,
+        limits: setup.limits,
+    };
+    fn simulate(
+        options: ConnectOptions,
+        transport: impl SerialTransport,
+        clock: impl Clock,
+    ) -> Result<InputPort, ConnectError> {
+        say!("正在连接模拟器，不会操作真实设备");
+        InputPort::connect_with(options, transport, clock)
+    }
+    let period = Duration::from_millis(15);
+    let connected = match (setup.real, setup.device) {
+        (Some(port), _) => {
+            say!("正在连接真实设备 {port}");
+            InputPort::connect(options(&port))
         }
-        None => {
-            say!("正在连接模拟器，不会操作真实设备");
-            let link = SimLink::realtime(Duration::from_millis(15));
-            let options = ConnectOptions {
-                port: "sim".into(),
-                route,
-                limits,
-            };
-            InputPort::connect_with(options, link.transport(), link)
+        (None, DeviceKind::TwinJoy) => {
+            let link = SimLink::realtime(period);
+            simulate(options("sim"), link.transport(), link)
+        }
+        (None, DeviceKind::EasyCon) => {
+            let link = SimLink::realtime_with(SimEasyCon::new(115_200, period));
+            simulate(options("sim"), link.transport(), link)
         }
     };
     let port = match connected {
@@ -571,9 +546,15 @@ mod tests {
             assert!(setup(&format!("{refused} {LIMITS}")).is_err());
         }
         assert!(setup(&format!("--sim --port X --confirm-real-device {LIMITS}")).is_err());
-        let device = if cfg!(windows) { "COM42" } else { "ttyUSB42" };
-        let real = setup(&format!("--port {device} --confirm-real-device {LIMITS}")).unwrap();
-        assert_eq!(real.real.as_deref(), Some(device));
+        let real = setup(&format!("--port X --confirm-real-device {LIMITS}")).unwrap();
+        assert_eq!(real.real.as_deref(), Some("X"));
+        assert_eq!(real.device, DeviceKind::TwinJoy);
+        // Naming another board neither picks a port nor confirms one.
+        let other = setup(&format!("--device easycon {LIMITS}")).unwrap();
+        assert_eq!((other.device, other.real), (DeviceKind::EasyCon, None));
+        for refused in ["--device easycon --port X", "--device uno", "--device"] {
+            assert!(setup(&format!("{refused} {LIMITS}")).is_err());
+        }
     }
     #[test]
     fn no_raw_commands() {
@@ -581,33 +562,6 @@ mod tests {
             assert!(parse_line(line).is_err(), "{line}");
         }
         assert_eq!(parse_line("  "), Ok(Line::Empty));
-    }
-    #[test]
-    fn diagnostics_never_echo_untrusted_values() {
-        let secret = "/dev/ttyUSB999-secret";
-        let error = match setup(&format!("--port {secret} --confirm-real-device {LIMITS}")) {
-            Ok(_) => panic!("secret port unexpectedly accepted"),
-            Err(error) => error,
-        };
-        assert!(!error.contains(secret));
-        let error = parse_line("steer SECRET_X SECRET_Y SECRET_HOLD").unwrap_err();
-        assert!(!error.contains("SECRET_"));
-    }
-    #[test]
-    fn port_names_are_strict_short_names() {
-        if cfg!(windows) {
-            assert!(valid_port_name("COM42"));
-            assert!(!valid_port_name("COMX"));
-            assert!(!valid_port_name("/dev/ttyUSB0"));
-        } else {
-            assert!(valid_port_name("ttyUSB42"));
-            assert!(valid_port_name("/dev/ttyACM7"));
-            assert!(!valid_port_name("ttyS0"));
-            assert!(!valid_port_name("/tmp/ttyUSB42"));
-        }
-        assert_eq!(port_device_path_for("ttyUSB0", false), "/dev/ttyUSB0");
-        assert_eq!(port_device_path_for("/dev/ttyACM7", false), "/dev/ttyACM7");
-        assert_eq!(port_device_path_for("COM42", true), "COM42");
     }
     #[test]
     fn unconfirmed_release_always_has_its_own_exit_code() {

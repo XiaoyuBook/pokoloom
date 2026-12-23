@@ -7,7 +7,9 @@ pub struct Frame(pub(crate) Vec<u8>);
 
 /// Transport input is intentionally opaque: never log raw lines.
 pub struct ReceivedLine(pub(crate) Vec<u8>);
+mod device;
 pub mod easycon;
+mod link;
 pub mod manual;
 mod manual_session;
 pub mod policy;

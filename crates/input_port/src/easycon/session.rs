@@ -1,6 +1,9 @@
 //! Pure reducer. The owner supplies monotonic time and performs one [`Io`] at
 //! a time.
 //!
+//! Manual input is never pushed in: the session reads what should be held now
+//! from the [`Desk`], which alone decides about expiry, taps and locks.
+//!
 //! Every connection writes neutral before and after the hello. The first one
 //! also acts as the resynchronizer: any unfinished packet left on the board
 //! makes it too long to be a report, so no stale press can be completed.
@@ -11,9 +14,7 @@
 //!
 //! - Report the result of an [`Io`] before calling anything else, however late
 //!   it is. `tick`, `stop` or `request` in between would see a stuck driver and
-//!   may give up without writing neutral. A normal release remains unresolved
-//!   until its reply window is read through: it neither becomes ready nor
-//!   finishes releasing or stopping early.
+//!   may give up without writing neutral.
 //! - Keep reading, and report every read through [`Session::on_bytes`], also
 //!   one that found nothing. The session never concludes "no complaint from the
 //!   board" from the clock alone, so without reads it neither becomes ready nor
@@ -29,11 +30,17 @@
 //!   ignored here. A port that opened late but was reported in time may be
 //!   superseded by another [`Io::Open`]; close it before opening again.
 use super::{
-    manual::{ManualGrant, ManualLease, PadState},
+    pad::{self, Buttons, PadButton, PadState},
     protocol::{self, BAUD_RATES, REPLY_ACK, REPLY_BUSY, REPLY_HELLO},
 };
-use crate::policy::{Limits, PolicyError, Request, Route};
-pub use crate::session::{DisconnectCapability, Error, PendingWrite, WriteResult};
+pub use crate::link::{
+    DisconnectCapability, Error, Fault, Io, PendingOpen, PendingWrite, Receipt, StopResult,
+    WriteResult,
+};
+use crate::{
+    manual::{self, ActionError, ControlMode, Desk, Gate},
+    policy::{Limits, PolicyError, Request, Route},
+};
 use core::time::Duration;
 use std::{
     collections::{HashSet, VecDeque},
@@ -50,79 +57,36 @@ const REPLY_WINDOW: Duration = Duration::from_millis(50);
 /// Gaps count from the finished host write, not from the wire. At 9600 baud,
 /// three packets (two releases and the next movement) take about 25 ms.
 const REPORT_PERIOD: Duration = Duration::from_millis(15);
-/// A manual state is dropped unless the UI repeats it within this time.
-pub const MANUAL_KEEPALIVE: Duration = Duration::from_millis(500);
+/// How often a manual state is repeated. A packet that lost its last byte
+/// becomes effective, or is complained about, with the next one only.
+const REFRESH: Duration = Duration::from_millis(50);
 const STOP_RETRIES: u8 = 2;
 
-/// How sure we are that everything was released. The protocol cannot tie a
-/// reply to one report, so there is no "processed by the firmware" level.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum ReleaseResult {
-    /// The serial write of neutral succeeded, and nothing more is known.
-    HostWritten,
-    /// Keys may still be held, indefinitely. Ask for the power to be cut.
-    Unconfirmed,
-}
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Fault {
-    Open,
-    Handshake,
-    Write,
-    Timeout,
-    Disconnected,
-    Read,
-    /// The board refuses reports because it is running its own script.
-    Refused,
-    UnexpectedReply,
-}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum State {
     Disconnected,
     Connecting,
     Ready,
-    Releasing,
     Stopping,
-    Stopped(ReleaseResult),
+    Stopped(StopResult),
     Invalid(Fault),
-}
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Receipt {
-    pub generation: u64,
-    pub action_id: u64,
-    /// `None` is not proof that nothing was pressed: a failed write may have arrived.
-    pub first_active_frame_written_at: Option<Duration>,
-    pub release_result: ReleaseResult,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Event {
     Ready,
     Finished(Receipt),
-    ManualExpired,
+    /// Too little of the hold was left, so nothing was pressed.
+    Skipped(Receipt),
+    /// The manual side has released everything, and the board did not object.
+    Settled(Result<(), ActionError>),
     Invalid(Fault),
-    Stopped(ReleaseResult),
+    Stopped(StopResult),
 }
 
-/// Unique while held, so a revoked token never matches a later owner.
+/// Exclusive automation control. Unique while held, so a revoked lease never
+/// matches a later owner.
 #[derive(Debug)]
-pub(super) struct Token(Arc<()>);
-/// Exclusive automation control. Accepts whitelisted [`Request`]s only.
-#[derive(Debug)]
-pub struct Lease(Token);
-
-/// Close any previous handle, open a fresh one and drop unread input.
-#[derive(Debug)]
-pub struct PendingOpen {
-    pub open_id: u64,
-    pub generation: u64,
-    /// Tag for bytes read from this handle.
-    pub link: u64,
-    pub baud_rate: u32,
-    pub deadline: Duration,
-}
-pub enum Io {
-    Open(PendingOpen),
-    Write(PendingWrite),
-}
+pub struct Lease(Arc<()>);
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Step {
@@ -142,12 +106,13 @@ struct Flight {
     step: Step,
     deadline: Duration,
     overdue: bool,
+    /// Reported to the desk once written.
+    state: manual::PadState,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Wait {
     Hello,
     Settle,
-    Release,
     Stop,
 }
 struct Action {
@@ -157,13 +122,33 @@ struct Action {
     receipt: Receipt,
 }
 
+/// The manual side. While automation runs, nobody owns it.
+struct Manual {
+    desk: Arc<Desk>,
+    owned: bool,
+    /// Last state written.
+    written: manual::PadState,
+    refresh_at: Duration,
+    /// Release everything, then listen for complaints.
+    settling: bool,
+}
+impl Manual {
+    fn open_gate(&self) {
+        self.desk.set_gate(match (self.owned, self.settling) {
+            (false, _) => Gate::Closed,
+            (true, true) => Gate::Busy,
+            (true, false) => Gate::Open(ControlMode::Gamepad),
+        })
+    }
+}
+
 pub struct Session {
-    limits: Limits,
-    grant: Arc<()>,
+    limits: Option<Limits>,
+    manual: Option<Manual>,
     state: State,
     /// Why the running stop sequence will end in `Invalid`.
     invalidating: Option<Fault>,
-    last_stop: Option<(u64, ReleaseResult)>,
+    last_stop: Option<(u64, StopResult)>,
     generation: u64,
     owner: Option<Arc<()>>,
     now: Duration,
@@ -185,21 +170,33 @@ pub struct Session {
     flight: Option<Flight>,
     waiting: Option<(Wait, Duration)>,
     action: Option<Action>,
-    manual: Option<(PadState, Duration)>,
+    /// When the wire will have carried everything written so far.
+    wire_free_at: Duration,
     last_button_release_at: Option<Duration>,
     accepted_attempt_ids: HashSet<u64>,
 }
 impl Session {
-    /// Automation only: without the grant nothing can take manual control.
+    /// Automation only.
     pub fn new(limits: Limits) -> Result<Self, PolicyError> {
-        Self::with_manual(limits).map(|(session, _)| session)
+        Self::build(Some(limits), None)
     }
-    pub fn with_manual(limits: Limits) -> Result<(Self, ManualGrant), PolicyError> {
-        limits.validate(Route::Controller, REPORT_PERIOD)?;
-        let grant = Arc::new(());
-        let session = Self {
+    /// Without limits there is no automation, without a desk no manual control.
+    pub(super) fn build(
+        limits: Option<Limits>,
+        desk: Option<Arc<Desk>>,
+    ) -> Result<Self, PolicyError> {
+        if let Some(limits) = limits {
+            limits.validate(Route::Controller, REPORT_PERIOD)?
+        }
+        Ok(Self {
             limits,
-            grant: grant.clone(),
+            manual: desk.map(|desk| Manual {
+                desk,
+                owned: false,
+                written: manual::PadState::default(),
+                refresh_at: Duration::ZERO,
+                settling: false,
+            }),
             state: State::Disconnected,
             invalidating: None,
             last_stop: None,
@@ -221,11 +218,10 @@ impl Session {
             flight: None,
             waiting: None,
             action: None,
-            manual: None,
+            wire_free_at: Duration::ZERO,
             last_button_release_at: None,
             accepted_attempt_ids: HashSet::new(),
-        };
-        Ok((session, ManualGrant(grant)))
+        })
     }
     pub fn state(&self) -> State {
         self.state
@@ -260,56 +256,79 @@ impl Session {
         self.refused = false;
         self.deaf = false;
         self.next = Some(Step::Open);
+        self.wire_free_at = self.now;
+        if let Some(manual) = &self.manual {
+            manual.desk.set_min_hold(REPORT_PERIOD * 2)
+        }
         Ok(self.generation)
     }
-    fn take_ownership(&mut self) -> Result<Token, Error> {
-        if self.state != State::Ready {
+    pub fn acquire(&mut self) -> Result<Lease, Error> {
+        if self.state != State::Ready || self.limits.is_none() {
             return Err(Error::NotReady);
         }
-        if self.owner.is_some() {
+        let manual = |m: &Manual| m.owned || m.settling;
+        if self.owner.is_some() || self.manual.as_ref().is_some_and(manual) {
             return Err(Error::Busy);
         }
         let owner = Arc::new(());
         self.owner = Some(owner.clone());
-        Ok(Token(owner))
+        Ok(Lease(owner))
     }
-    pub fn acquire(&mut self) -> Result<Lease, Error> {
-        self.take_ownership().map(Lease)
-    }
-    /// A grant issued with another session is as good as none.
-    pub fn acquire_manual(&mut self, grant: &ManualGrant) -> Result<ManualLease, Error> {
-        if !Arc::ptr_eq(&self.grant, &grant.0) {
+    fn validate(&self, lease: &Lease) -> Result<(), Error> {
+        if !(self.owner.as_ref()).is_some_and(|id| Arc::ptr_eq(id, &lease.0)) {
             return Err(Error::StaleLease);
         }
-        self.take_ownership().map(ManualLease)
-    }
-    fn validate(&self, token: &Token) -> Result<(), Error> {
-        if !self
-            .owner
-            .as_ref()
-            .is_some_and(|id| Arc::ptr_eq(id, &token.0))
-        {
-            return Err(Error::StaleLease);
+        if self.state != State::Ready {
+            return Err(Error::NotReady);
         }
-        match self.state {
-            State::Ready => Ok(()),
-            State::Releasing => Err(Error::Busy),
-            _ => Err(Error::NotReady),
-        }
+        Ok(())
     }
-    fn yield_ownership(&mut self, token: &Token) -> Result<(), Error> {
-        self.validate(token)?;
-        if self.action.is_some() || self.manual.is_some() {
+    pub fn release(&mut self, lease: &Lease) -> Result<(), Error> {
+        self.validate(lease)?;
+        if self.action.is_some() {
             return Err(Error::Busy);
         }
         self.owner = None;
         Ok(())
     }
-    pub fn release(&mut self, lease: &Lease) -> Result<(), Error> {
-        self.yield_ownership(&lease.0)
+    /// Ready with no release under way.
+    pub(super) fn is_settled(&self) -> bool {
+        self.state == State::Ready && !self.manual.as_ref().is_some_and(|m| m.settling)
     }
-    pub fn release_manual(&mut self, lease: &ManualLease) -> Result<(), Error> {
-        self.yield_ownership(&lease.0)
+    pub(super) fn is_owned_manually(&self) -> bool {
+        self.manual.as_ref().is_some_and(|m| m.owned)
+    }
+    /// The manual state last written.
+    pub(super) fn written(&self) -> manual::PadState {
+        (self.manual.as_ref()).map_or_else(Default::default, |m| m.written)
+    }
+    /// Input is taken from the desk from now on. False while anybody has control.
+    pub(super) fn acquire_manual(&mut self) -> bool {
+        let free = self.state == State::Ready && self.owner.is_none();
+        match &mut self.manual {
+            Some(manual) if free && !manual.owned => {
+                manual.owned = true;
+                manual.open_gate();
+                true
+            }
+            _ => false,
+        }
+    }
+    /// Release everything twice and listen whether the board objects.
+    /// `Settled` follows. Ownership ends here unless it is to be `kept`.
+    pub(super) fn settle(&mut self, kept: bool) -> Result<(), ActionError> {
+        if self.state != State::Ready || self.owner.is_some() {
+            return Err(ActionError::Closed);
+        }
+        let manual = self.manual.as_mut().ok_or(ActionError::Closed)?;
+        manual.owned &= kept;
+        let running = std::mem::replace(&mut manual.settling, true);
+        manual.open_gate();
+        if running {
+            return Err(ActionError::Busy);
+        }
+        self.next = Some(Step::Release);
+        Ok(())
     }
     /// One action at a time and no queue. The hold is counted from acceptance.
     pub fn request(
@@ -318,17 +337,17 @@ impl Session {
         request: Request,
         now: Duration,
     ) -> Result<u64, Error> {
-        self.validate(&lease.0)?;
+        self.validate(lease)?;
         self.tick(now);
-        self.validate(&lease.0)?;
+        self.validate(lease)?;
+        let limits = self.limits.ok_or(Error::NotReady)?;
         if self.action.is_some() || self.next.is_some() || self.flight.is_some() {
             return Err(Error::Busy);
         }
         let gap = self
             .last_button_release_at
             .map(|t| self.now.saturating_sub(t));
-        let hold = self
-            .limits
+        let hold = limits
             .authorize(Route::Controller, request, REPORT_PERIOD, gap)
             .map_err(Error::Policy)?
             .ok_or(Error::Policy(PolicyError::WrongRoute))?;
@@ -351,52 +370,26 @@ impl Session {
                 generation: self.generation,
                 action_id: self.action_seq,
                 first_active_frame_written_at: None,
-                release_result: ReleaseResult::Unconfirmed,
+                release_result: StopResult::Unconfirmed,
             },
         });
         self.next = Some(Step::Press);
         Ok(self.action_seq)
     }
-    /// Replace the whole manual state. Repeat it within [`MANUAL_KEEPALIVE`] to
-    /// keep holding. After `Busy`, retry with the latest state.
-    pub fn drive(
-        &mut self,
-        lease: &ManualLease,
-        pad: PadState,
-        now: Duration,
-    ) -> Result<(), Error> {
-        self.validate(&lease.0)?;
-        self.tick(now);
-        self.validate(&lease.0)?;
-        if self.next.is_some() || self.flight.is_some() {
-            return Err(Error::Busy);
-        }
-        let until = self.now.saturating_add(MANUAL_KEEPALIVE);
-        let held = self.manual.map(|(pad, _)| pad);
-        if pad == PadState::NEUTRAL {
-            if held.is_some() {
-                self.begin_release();
-            }
-        } else {
-            self.next = (held != Some(pad)).then_some(Step::Manual);
-            self.manual = Some((pad, until));
-        }
-        Ok(())
-    }
     /// Repeated calls never enqueue a second stop. A stale handle cannot stop a new connection.
     /// `None` means unfinished. Treat it as unconfirmed if you cannot wait any longer.
-    pub fn stop(&mut self, generation: u64, now: Duration) -> Option<ReleaseResult> {
+    pub fn stop(&mut self, generation: u64, now: Duration) -> Option<StopResult> {
         if let Some((g, result)) = self.last_stop
             && g == generation
         {
             return Some(result);
         }
         if generation != self.generation {
-            return Some(ReleaseResult::Unconfirmed);
+            return Some(StopResult::Unconfirmed);
         }
         match self.state {
-            State::Disconnected | State::Invalid(_) => return Some(ReleaseResult::Unconfirmed),
-            State::Connecting | State::Ready | State::Releasing => self.begin_stop(None),
+            State::Disconnected | State::Invalid(_) => return Some(StopResult::Unconfirmed),
+            State::Connecting | State::Ready => self.begin_stop(None),
             State::Stopping | State::Stopped(_) => {}
         }
         self.tick(now);
@@ -413,7 +406,7 @@ impl Session {
         if self.state != State::Stopping {
             self.begin_stop(Some(Fault::Read))
         } else if self.waiting.is_some() {
-            self.stopped(ReleaseResult::Unconfirmed)
+            self.stopped(StopResult::Unconfirmed)
         }
         self.tick(now);
     }
@@ -430,7 +423,7 @@ impl Session {
         if self.state != State::Stopping {
             self.invalidating = Some(fault);
         }
-        self.stopped(ReleaseResult::Unconfirmed)
+        self.stopped(StopResult::Unconfirmed)
     }
     fn attempt_failed(&mut self, fault: Fault) {
         self.link_open = false;
@@ -441,11 +434,12 @@ impl Session {
             self.next = Some(Step::Open);
         } else {
             self.invalidating = Some(fault);
-            self.stopped(ReleaseResult::Unconfirmed)
+            self.stopped(StopResult::Unconfirmed)
         }
     }
     fn begin_stop(&mut self, fault: Option<Fault>) {
         self.owner = None;
+        self.end_manual();
         self.state = State::Stopping;
         self.invalidating = fault;
         self.waiting = None;
@@ -454,25 +448,31 @@ impl Session {
         // An operation in flight cannot be recalled; neutral follows its result.
         self.next = Some(Step::StopFlush);
         if !self.link_open && self.flight.is_none() {
-            self.stopped(ReleaseResult::Unconfirmed)
+            self.stopped(StopResult::Unconfirmed)
         }
     }
-    fn begin_release(&mut self) {
-        self.state = State::Releasing;
-        self.next = Some(Step::Release);
+    fn end_manual(&mut self) {
+        if let Some(manual) = &mut self.manual {
+            manual.owned = false;
+            manual.desk.set_gate(Gate::Closed);
+            if std::mem::take(&mut manual.settling) {
+                let closed = Err(ActionError::Closed);
+                self.events.push_back(Event::Settled(closed))
+            }
+        }
     }
-    fn stopped(&mut self, result: ReleaseResult) {
+    fn stopped(&mut self, result: StopResult) {
         let result = if self.verified && !self.refused {
             result
         } else {
-            ReleaseResult::Unconfirmed
+            StopResult::Unconfirmed
         };
         self.finish(result);
         self.owner = None;
+        self.end_manual();
         self.next = None;
         self.flight = None;
         self.waiting = None;
-        self.manual = None;
         self.link_open = false;
         self.last_stop = Some((self.generation, result));
         if let Some(fault) = self.invalidating.take() {
@@ -484,7 +484,7 @@ impl Session {
         }
         self.events.push_back(Event::Stopped(result));
     }
-    fn finish(&mut self, result: ReleaseResult) {
+    fn finish(&mut self, result: StopResult) {
         if let Some(mut action) = self.action.take() {
             action.receipt.release_result = result;
             self.events.push_back(Event::Finished(action.receipt));
@@ -505,22 +505,25 @@ impl Session {
         self.waiting = None;
         match wait {
             Wait::Hello => self.attempt_failed(Fault::Handshake),
-            Wait::Settle => {
+            Wait::Settle if self.state == State::Connecting => {
                 self.state = State::Ready;
                 self.events.push_back(Event::Ready);
             }
-            Wait::Release => {
-                self.finish(ReleaseResult::HostWritten);
-                self.state = State::Ready;
+            Wait::Settle => {
+                if let Some(manual) = &mut self.manual {
+                    manual.settling = false;
+                    manual.open_gate();
+                }
+                self.events.push_back(Event::Settled(Ok(())));
             }
             Wait::Stop if self.spoiled && !self.refused => self.retry_stop(),
-            Wait::Stop => self.stopped(ReleaseResult::HostWritten),
+            Wait::Stop => self.stopped(StopResult::HostWritten),
         }
     }
     /// Without a watchdog a key would stay down, so neutral is worth repeating.
     fn retry_stop(&mut self) {
         if self.stop_retries == 0 {
-            return self.stopped(ReleaseResult::Unconfirmed);
+            return self.stopped(StopResult::Unconfirmed);
         }
         self.stop_retries -= 1;
         self.spoiled = false;
@@ -540,15 +543,39 @@ impl Session {
             }
             return;
         }
-        if self.state != State::Ready {
+        if self.state != State::Ready || self.next == Some(Step::ReleaseAgain) {
             return;
         }
-        if self.action.as_ref().is_some_and(|a| now >= a.deadline) {
-            self.begin_release();
-        } else if self.manual.is_some_and(|(_, until)| now >= until) {
-            self.begin_release();
-            self.events.push_back(Event::ManualExpired)
+        let left = |a: &Action| a.deadline.saturating_sub(now);
+        if self.next == Some(Step::Press) {
+            // Too late to press long enough to be seen. The board is as neutral
+            // as the last release or the handshake left it.
+            if let Some(mut action) = self.action.take_if(|a| left(a) < REPORT_PERIOD * 2) {
+                self.next = None;
+                action.receipt.release_result = StopResult::HostWritten;
+                self.events.push_back(Event::Skipped(action.receipt));
+            }
+        } else if self.action.as_ref().is_some_and(|a| left(a).is_zero()) {
+            self.next = Some(Step::Release)
         }
+    }
+    /// The next change to the manual state, or a repetition that is due.
+    fn manual_step(&self) -> Option<(Step, manual::PadState)> {
+        let manual = self.manual.as_ref()?;
+        // At 9600 baud a packet takes 8 ms. Writing ahead of the wire would only
+        // put old states between a stop and the board.
+        let free = self.state == State::Ready && self.now >= self.wire_free_at;
+        if !free || !manual.owned || manual.settling {
+            return None;
+        }
+        let state = pad::expressible(manual.desk.output(self.now).0);
+        let pad = PadState::from(&state);
+        let refresh = pad != PadState::NEUTRAL && self.now >= manual.refresh_at;
+        let step = match pad == PadState::NEUTRAL {
+            true => Step::Release,
+            false => Step::Manual,
+        };
+        (state != manual.written || refresh).then_some((step, state))
     }
     /// At most one operation is outstanding. Call again after reporting its result.
     pub fn next_io(&mut self, now: Duration) -> Option<Io> {
@@ -556,19 +583,23 @@ impl Session {
         if self.flight.is_some() {
             return None;
         }
-        let step = self.next.take()?;
         let mut deadline = self.now.saturating_add(IO_BUDGET);
-        if step == Step::Press
+        if self.next == Some(Step::Press)
             && let Some(action) = &self.action
         {
             deadline = deadline.min(action.deadline)
         }
+        let (step, state) = match self.next.take() {
+            Some(step) => (step, manual::PadState::default()),
+            None => self.manual_step()?,
+        };
         self.io_seq += 1;
         self.flight = Some(Flight {
             id: self.io_seq,
             step,
             deadline,
             overdue: false,
+            state,
         });
         let pad = match step {
             Step::Open => {
@@ -582,7 +613,7 @@ impl Session {
                 }));
             }
             Step::Press => self.action.as_ref().map(|a| a.pad),
-            Step::Manual => self.manual.map(|(pad, _)| pad),
+            Step::Manual => Some(PadState::from(&state)),
             _ => None,
         };
         let frame = if step == Step::Hello {
@@ -590,6 +621,12 @@ impl Session {
         } else {
             pad.unwrap_or(PadState::NEUTRAL).encode()
         };
+        // Counted per packet, start and stop bits included.
+        let bits = 10 * frame.0.len() as u32;
+        self.wire_free_at = self
+            .wire_free_at
+            .max(self.now)
+            .saturating_add(Duration::from_secs(bits.into()) / BAUD_RATES[self.baud]);
         Some(Io::Write(PendingWrite {
             write_id: self.io_seq,
             generation: self.generation,
@@ -599,7 +636,7 @@ impl Session {
         }))
     }
     /// Ends the outstanding operation if `id` names it. True means it was overdue.
-    fn land(&mut self, id: u64, open: bool, now: Duration) -> Option<(Step, bool)> {
+    fn land(&mut self, id: u64, open: bool, now: Duration) -> Option<Flight> {
         let matches = |f: &Flight| f.id == id && (f.step == Step::Open) == open;
         if !self.flight.as_ref().is_some_and(matches) {
             return None;
@@ -607,30 +644,41 @@ impl Session {
         // However late, a result means the owner is free to write neutral again.
         self.now = self.now.max(now);
         self.check_overdue();
-        self.flight.take().map(|f| (f.step, f.overdue))
+        self.flight.take()
     }
     pub fn on_open_result(&mut self, open_id: u64, opened: bool, now: Duration) {
-        let Some((_, overdue)) = self.land(open_id, true, now) else {
+        let Some(Flight { overdue, .. }) = self.land(open_id, true, now) else {
             return;
         };
         self.link_open = opened;
         match (self.state, opened) {
             (State::Stopping, true) => {}
-            (State::Stopping, false) => self.stopped(ReleaseResult::Unconfirmed),
+            (State::Stopping, false) => self.stopped(StopResult::Unconfirmed),
             (_, true) if !overdue => self.next = Some(Step::Preface),
             _ => self.attempt_failed(Fault::Open),
         }
     }
     pub fn on_write_result(&mut self, write_id: u64, result: WriteResult, now: Duration) {
-        let Some((step, overdue)) = self.land(write_id, false, now) else {
+        let Some(flight) = self.land(write_id, false, now) else {
             return;
         };
+        let Flight {
+            step,
+            overdue,
+            state,
+            ..
+        } = flight;
         let written = result == WriteResult::Written;
         if written
             && step == Step::Press
             && let Some(action) = &mut self.action
         {
             action.receipt.first_active_frame_written_at = Some(self.now);
+        }
+        if written && let Some(manual) = &mut self.manual {
+            manual.written = state;
+            manual.refresh_at = self.now.saturating_add(REFRESH);
+            manual.desk.note_written(state, self.now);
         }
         let fault = match result {
             WriteResult::Written => Fault::Timeout,
@@ -641,7 +689,7 @@ impl Session {
         match self.state {
             State::Stopping => match step {
                 Step::StopFlush if written => self.next = Some(Step::StopZero),
-                Step::StopZero if written && self.deaf => self.stopped(ReleaseResult::Unconfirmed),
+                Step::StopZero if written && self.deaf => self.stopped(StopResult::Unconfirmed),
                 Step::StopZero if written => {
                     self.waiting = Some((Wait::Stop, self.now.saturating_add(REPLY_WINDOW)))
                 }
@@ -667,10 +715,13 @@ impl Session {
             }
             Step::Release => self.next = Some(Step::ReleaseAgain),
             Step::ReleaseAgain => {
-                if self.manual.take().is_some() || self.action.as_ref().is_some_and(|a| a.button) {
+                if self.action.as_ref().is_none_or(|a| a.button) {
                     self.last_button_release_at = Some(self.now)
                 }
-                self.waiting = Some((Wait::Release, self.now.saturating_add(REPLY_WINDOW)))
+                self.finish(StopResult::HostWritten);
+                if self.manual.as_ref().is_some_and(|m| m.settling) {
+                    self.waiting = Some((Wait::Settle, self.now.saturating_add(REPLY_WINDOW)))
+                }
             }
             _ => {}
         }
@@ -726,7 +777,6 @@ impl Session {
 
 /// The whole automation vocabulary: left stick, ZL + left stick, A.
 fn automation_pad(request: Request) -> Result<PadState, PolicyError> {
-    use super::manual::{Buttons, PadButton};
     let (buttons, stick) = match request {
         Request::Steer(s) => (Buttons::NONE, Some(s)),
         Request::Pan(s) => (Buttons::NONE.with(PadButton::Zl), Some(s)),

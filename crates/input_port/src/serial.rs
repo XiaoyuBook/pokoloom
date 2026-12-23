@@ -3,17 +3,10 @@ use std::{
     time::{Duration, Instant},
 };
 
-use crate::{Frame, ReceivedLine};
+use crate::Frame;
 
 /// 每次协议交换的最大读写预算，单位毫秒。
 pub const SERIAL_TIMEOUT: Duration = Duration::from_millis(200);
-
-/// Whether a frame crossed the transport's submission boundary.
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum WriteCommit {
-    Rejected,
-    Submitted,
-}
 
 /// 单个连接的字节传输。由同一个串口线程依次调用，一个实例按打开、读写、关闭的顺序使用。
 /// 各方法须遵守共享单调时钟 `Instant` 的绝对截止时间，发生超时应返回 `TimedOut`。
@@ -26,29 +19,10 @@ pub trait SerialTransport: Send + 'static {
     /// 在截止时间前提交完整字节序列。成功只证明串口写入，设备应答须另读。
     fn write_all(&mut self, frame: Frame, deadline: Instant) -> io::Result<()>;
 
-    /// Recheck an external commit gate immediately before submission. The
-    /// default keeps existing transports source-compatible; system transports
-    /// override it to check again after configuring the OS handle.
-    fn write_if(
-        &mut self,
-        frame: Frame,
-        deadline: Instant,
-        allow: &dyn Fn() -> bool,
-    ) -> io::Result<WriteCommit> {
-        if !allow() {
-            return Ok(WriteCommit::Rejected);
-        }
-        self.write_all(frame, deadline)
-            .map(|()| WriteCommit::Submitted)
-    }
-
     /// 读最多 `buffer.len()` 字节，在截止时间前返回已读数据，`0` 表示流结束。
     fn read(&mut self, buffer: &mut [u8], deadline: Instant) -> io::Result<usize>;
 
-    /// 超时保留半行。不得把旧行跨连接传递。
-    fn read_line_deadline(&mut self, deadline: Instant) -> io::Result<ReceivedLine>;
-
-    /// 仅在新连接握手前清空，不能吞掉在途回复。
+    /// 仅在刚打开端口后清空，不能吞掉在途回复。
     fn clear_input(&mut self, deadline: Instant) -> io::Result<()>;
 
     /// 空闲时快速查询当前句柄，不收发字节。返回 false 使连接失效；不支持探测时沿用读写判错。
@@ -64,7 +38,6 @@ pub trait SerialTransport: Send + 'static {
 #[derive(Default)]
 pub struct SystemSerialTransport {
     port: Option<Box<dyn serialport::SerialPort>>,
-    line: LineBuffer,
 }
 
 impl SystemSerialTransport {
@@ -108,69 +81,6 @@ impl SystemSerialTransport {
         })?;
         Ok(port)
     }
-
-    fn write_loop(
-        &mut self,
-        frame: Frame,
-        deadline: Instant,
-        allow: &dyn Fn() -> bool,
-    ) -> io::Result<WriteCommit> {
-        write_loop_with(
-            &frame.0,
-            allow,
-            |bytes| {
-                let port = self.port(deadline)?;
-                if !allow() {
-                    return Err(io::ErrorKind::Interrupted.into());
-                }
-                port.write(bytes)
-            },
-            cfg!(windows),
-        )
-    }
-}
-
-fn write_loop_with(
-    mut bytes: &[u8],
-    allow: &dyn Fn() -> bool,
-    mut write: impl FnMut(&[u8]) -> io::Result<usize>,
-    windows: bool,
-) -> io::Result<WriteCommit> {
-    if !allow() {
-        return Ok(WriteCommit::Rejected);
-    }
-    let mut submitted = false;
-    while !bytes.is_empty() {
-        if !allow() {
-            return if submitted {
-                Err(io::ErrorKind::WriteZero.into())
-            } else {
-                Ok(WriteCommit::Rejected)
-            };
-        }
-        match write(bytes) {
-            Ok(0) => {
-                return Err(if windows {
-                    io::ErrorKind::TimedOut
-                } else {
-                    io::ErrorKind::WriteZero
-                }
-                .into());
-            }
-            Ok(count) => {
-                submitted = true;
-                bytes = &bytes[count..];
-            }
-            Err(error)
-                if error.kind() == io::ErrorKind::Interrupted
-                    && error.raw_os_error() != Some(995) =>
-            {
-                continue;
-            }
-            Err(error) => return Err(error),
-        }
-    }
-    Ok(WriteCommit::Submitted)
 }
 
 impl SerialTransport for SystemSerialTransport {
@@ -194,19 +104,30 @@ impl SerialTransport for SystemSerialTransport {
     }
 
     fn write_all(&mut self, frame: Frame, deadline: Instant) -> io::Result<()> {
-        match self.write_loop(frame, deadline, &|| true)? {
-            WriteCommit::Submitted => Ok(()),
-            WriteCommit::Rejected => Err(io::ErrorKind::Interrupted.into()),
+        let mut bytes = frame.0.as_slice();
+        // 每次部分写入后以剩余预算重设超时，整帧共享同一截止时间。
+        while !bytes.is_empty() {
+            match self.port(deadline)?.write(bytes) {
+                // Windows WriteFile 可能在驱动写超时时成功返回零字节。
+                Ok(0) => {
+                    return Err(if cfg!(windows) {
+                        io::ErrorKind::TimedOut
+                    } else {
+                        io::ErrorKind::WriteZero
+                    }
+                    .into());
+                }
+                Ok(count) => bytes = &bytes[count..],
+                Err(error)
+                    if error.kind() == io::ErrorKind::Interrupted
+                        && error.raw_os_error() != Some(995) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
         }
-    }
-
-    fn write_if(
-        &mut self,
-        frame: Frame,
-        deadline: Instant,
-        allow: &dyn Fn() -> bool,
-    ) -> io::Result<WriteCommit> {
-        self.write_loop(frame, deadline, allow)
+        Ok(())
     }
 
     fn read(&mut self, buffer: &mut [u8], deadline: Instant) -> io::Result<usize> {
@@ -223,15 +144,7 @@ impl SerialTransport for SystemSerialTransport {
         }
     }
 
-    fn read_line_deadline(&mut self, deadline: Instant) -> io::Result<ReceivedLine> {
-        let mut line = std::mem::take(&mut self.line);
-        let result = line.read_with(|buf| self.read(buf, deadline));
-        self.line = line;
-        result
-    }
-
     fn clear_input(&mut self, deadline: Instant) -> io::Result<()> {
-        self.line.0.clear();
         self.port(deadline)?
             .clear(serialport::ClearBuffer::Input)
             .map_err(|_| io::Error::from(io::ErrorKind::NotConnected))
@@ -245,7 +158,6 @@ impl SerialTransport for SystemSerialTransport {
     }
 
     fn close(&mut self) {
-        self.line.0.clear();
         self.port = None;
     }
 }
@@ -268,129 +180,5 @@ fn serial_error(error: serialport::Error) -> io::Error {
         serialport::ErrorKind::InvalidInput => io::ErrorKind::InvalidInput.into(),
         serialport::ErrorKind::Io(kind) => kind.into(),
         _ => io::ErrorKind::Other.into(),
-    }
-}
-
-#[derive(Default)]
-pub(crate) struct LineBuffer(pub(crate) Vec<u8>);
-impl LineBuffer {
-    pub(crate) fn read_with(
-        &mut self,
-        mut read: impl FnMut(&mut [u8]) -> io::Result<usize>,
-    ) -> io::Result<ReceivedLine> {
-        let mut byte = [0];
-        loop {
-            if read(&mut byte)? == 0 {
-                return Err(io::ErrorKind::UnexpectedEof.into());
-            }
-            if byte[0] == b'\n' {
-                return Ok(ReceivedLine(std::mem::take(&mut self.0)));
-            }
-            if self.0.len() >= 4096 {
-                return Err(io::ErrorKind::InvalidData.into());
-            }
-            self.0.push(byte[0]);
-        }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use std::cell::Cell;
-    #[test]
-    fn timeout_preserves_every_split() {
-        let line = b"HID-K muted=1\n";
-        for split in 0..line.len() {
-            let mut buffer = LineBuffer::default();
-            let mut data = line.iter().enumerate().peekable();
-            let mut timeout = true;
-            let mut read = |out: &mut [u8]| {
-                if timeout && data.peek().unwrap().0 == split {
-                    timeout = false;
-                    return Err(io::ErrorKind::TimedOut.into());
-                }
-                out[0] = *data.next().unwrap().1;
-                Ok(1)
-            };
-            assert!(
-                matches!(buffer.read_with(&mut read),Err(e) if e.kind()==io::ErrorKind::TimedOut)
-            );
-            assert_eq!(buffer.read_with(read).unwrap().0, b"HID-K muted=1");
-        }
-    }
-    #[test]
-    fn gate_rejects_before_first_byte_and_reports_partial_after_latch() {
-        let allowed = Cell::new(true);
-        let calls = Cell::new(0);
-        let result = write_loop_with(
-            b"D 55\n",
-            &|| allowed.get(),
-            |bytes| {
-                calls.set(calls.get() + 1);
-                allowed.set(false);
-                Ok(bytes.len().min(2))
-            },
-            false,
-        );
-        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::WriteZero));
-        assert_eq!(calls.get(), 1);
-    }
-    #[test]
-    fn gate_rejection_before_submission_is_distinct() {
-        let result = write_loop_with(b"D 0\n", &|| false, |_| Ok(0), false);
-        assert_eq!(result.unwrap(), WriteCommit::Rejected);
-    }
-    #[test]
-    fn interrupted_write_retries_under_the_gate() {
-        let mut calls = 0;
-        let result = write_loop_with(
-            b"OK",
-            &|| true,
-            |bytes| {
-                calls += 1;
-                if calls == 1 {
-                    Err(io::Error::from(io::ErrorKind::Interrupted))
-                } else {
-                    Ok(bytes.len())
-                }
-            },
-            false,
-        );
-        assert_eq!(result.unwrap(), WriteCommit::Submitted);
-        assert_eq!(calls, 2);
-    }
-    #[test]
-    fn windows_zero_after_a_prefix_remains_a_timeout() {
-        let mut calls = 0;
-        let result = write_loop_with(
-            b"FRAME",
-            &|| true,
-            |bytes| {
-                calls += 1;
-                if calls == 1 {
-                    Ok(bytes.len().min(2))
-                } else {
-                    Ok(0)
-                }
-            },
-            true,
-        );
-        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::TimedOut));
-    }
-    #[test]
-    fn windows_abort_code_is_not_retried() {
-        let mut calls = 0;
-        let result = write_loop_with(
-            b"FRAME",
-            &|| true,
-            |_| {
-                calls += 1;
-                Err(io::Error::from_raw_os_error(995))
-            },
-            false,
-        );
-        assert!(result.is_err());
-        assert_eq!(calls, 1);
     }
 }

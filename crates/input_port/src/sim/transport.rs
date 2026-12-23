@@ -1,8 +1,9 @@
 use super::{Failure, Injection, SimDevice};
 use crate::{
-    Frame, ReceivedLine,
+    Frame,
+    easycon::sim::{self as easycon, ReadFailure, SimEasyCon},
     port::Clock,
-    serial::{LineBuffer, SerialTransport},
+    serial::SerialTransport,
 };
 use std::{
     collections::VecDeque,
@@ -14,8 +15,105 @@ use std::{
 
 const NAP: Duration = Duration::from_micros(100);
 
-struct State {
-    device: SimDevice,
+/// A board model behind the link. Not exported: tests use the models directly.
+pub trait Board: Send + 'static {
+    type Fault;
+    fn now(&self) -> Duration;
+    fn advance_to(&mut self, time: Duration);
+    fn plugged(&self) -> bool;
+    /// Opens the host end and drops unread replies.
+    fn open(&mut self, baud: u32) -> io::Result<()>;
+    /// How long the next write stalls. Asked once per write.
+    fn take_block(&mut self) -> Duration;
+    fn write(&mut self, frame: Frame, deadline: Duration) -> io::Result<()>;
+    /// Moves on to `until` unless a reply is due earlier.
+    fn read(&mut self, until: Duration) -> io::Result<Vec<u8>>;
+    fn next_reply(&self) -> Option<Duration>;
+    fn drop_replies(&mut self);
+    fn inject(&mut self, fault: Self::Fault);
+}
+impl Board for SimDevice {
+    type Fault = Injection;
+    fn now(&self) -> Duration {
+        self.now()
+    }
+    fn advance_to(&mut self, time: Duration) {
+        self.advance_to(time)
+    }
+    fn plugged(&self) -> bool {
+        self.connected()
+    }
+    fn open(&mut self, baud: u32) -> io::Result<()> {
+        if baud != 115200 {
+            return Err(io::ErrorKind::InvalidInput.into());
+        }
+        self.reopen();
+        Ok(())
+    }
+    fn take_block(&mut self) -> Duration {
+        std::mem::take(&mut self.block)
+    }
+    fn write(&mut self, frame: Frame, deadline: Duration) -> io::Result<()> {
+        self.write_at(frame, deadline).map_err(error)
+    }
+    fn read(&mut self, until: Duration) -> io::Result<Vec<u8>> {
+        let mut line = self.read_at(until).map_err(error)?.0;
+        line.push(b'\n');
+        Ok(line)
+    }
+    fn next_reply(&self) -> Option<Duration> {
+        self.tx.front().map(|(due, _)| *due)
+    }
+    fn drop_replies(&mut self) {
+        self.tx.clear()
+    }
+    fn inject(&mut self, fault: Injection) {
+        self.inject(fault)
+    }
+}
+impl Board for SimEasyCon {
+    type Fault = easycon::Injection;
+    fn now(&self) -> Duration {
+        self.now()
+    }
+    fn advance_to(&mut self, time: Duration) {
+        self.advance_to(time)
+    }
+    fn plugged(&self) -> bool {
+        self.connected()
+    }
+    fn open(&mut self, baud: u32) -> io::Result<()> {
+        self.open_at(baud, Duration::MAX).map_err(error)
+    }
+    fn take_block(&mut self) -> Duration {
+        self.take_block()
+    }
+    fn write(&mut self, frame: Frame, deadline: Duration) -> io::Result<()> {
+        self.write_at(frame, deadline).map_err(error)
+    }
+    fn read(&mut self, until: Duration) -> io::Result<Vec<u8>> {
+        self.read_at(until).map_err(|failure| {
+            match failure {
+                ReadFailure::Timeout => io::ErrorKind::TimedOut,
+                ReadFailure::Failed => io::ErrorKind::InvalidData,
+                ReadFailure::Disconnected => io::ErrorKind::NotConnected,
+            }
+            .into()
+        })
+    }
+    fn next_reply(&self) -> Option<Duration> {
+        self.next_reply()
+    }
+    fn drop_replies(&mut self) {
+        self.drop_replies()
+    }
+    fn inject(&mut self, fault: easycon::Injection) {
+        self.inject(fault)
+    }
+}
+
+struct State<B> {
+    device: B,
     /// `None` follows the system clock. Otherwise time never passes this point.
     limit: Option<Duration>,
     open: bool,
@@ -23,24 +121,41 @@ struct State {
     idle: u64,
 }
 /// Shared view of one simulated board, its clock and its serial link.
-#[derive(Clone)]
-pub struct SimLink {
-    state: Arc<Mutex<State>>,
+pub struct SimLink<B: Board = SimDevice> {
+    state: Arc<Mutex<State<B>>>,
     base: Instant,
+}
+impl<B: Board> Clone for SimLink<B> {
+    fn clone(&self) -> Self {
+        Self {
+            state: self.state.clone(),
+            base: self.base,
+        }
+    }
 }
 impl SimLink {
     /// Runs in real time, for the command line tool.
     pub fn realtime(period: Duration) -> Self {
-        Self::new(period, None)
+        Self::new(SimDevice::new(period), None)
     }
     /// Virtual time that only `advance` can move, for a real worker thread.
     pub fn manual(period: Duration) -> Self {
-        Self::new(period, Some(Duration::ZERO))
+        Self::new(SimDevice::new(period), Some(Duration::ZERO))
     }
-    fn new(period: Duration, limit: Option<Duration>) -> Self {
+}
+impl<B: Board> SimLink<B> {
+    /// Like [`SimLink::realtime`], for any board.
+    pub fn realtime_with(device: B) -> Self {
+        Self::new(device, None)
+    }
+    /// Like [`SimLink::manual`], for any board.
+    pub fn manual_with(device: B) -> Self {
+        Self::new(device, Some(Duration::ZERO))
+    }
+    fn new(device: B, limit: Option<Duration>) -> Self {
         Self {
             state: Arc::new(Mutex::new(State {
-                device: SimDevice::new(period),
+                device,
                 limit,
                 open: false,
                 idle: 0,
@@ -48,20 +163,19 @@ impl SimLink {
             base: Instant::now(),
         }
     }
-    fn lock(&self) -> MutexGuard<'_, State> {
+    fn lock(&self) -> MutexGuard<'_, State<B>> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
-    pub fn transport(&self) -> SimSerialTransport {
+    pub fn transport(&self) -> SimSerialTransport<B> {
         SimSerialTransport {
             link: self.clone(),
             pending: VecDeque::new(),
-            line: LineBuffer::default(),
         }
     }
-    pub fn inject(&self, fault: Injection) {
+    pub fn inject(&self, fault: B::Fault) {
         self.lock().device.inject(fault)
     }
-    pub fn with_device<R>(&self, f: impl FnOnce(&SimDevice) -> R) -> R {
+    pub fn with_device<R>(&self, f: impl FnOnce(&B) -> R) -> R {
         f(&self.lock().device)
     }
     pub fn is_open(&self) -> bool {
@@ -98,7 +212,7 @@ impl SimLink {
         }
     }
     /// How far the device may run now, without passing `end`.
-    fn horizon(&self, state: &State, end: Duration) -> Duration {
+    fn horizon(&self, state: &State<B>, end: Duration) -> Duration {
         state
             .limit
             .unwrap_or_else(|| self.base.elapsed())
@@ -106,7 +220,7 @@ impl SimLink {
             .max(state.device.now())
     }
     /// Waits outside the lock, so tests can observe and inject meanwhile.
-    fn nap(&self, mut state: MutexGuard<'_, State>, until: Duration) {
+    fn nap(&self, mut state: MutexGuard<'_, State<B>>, until: Duration) {
         let left = if state.limit.is_some() {
             state.idle += 1;
             NAP
@@ -117,7 +231,7 @@ impl SimLink {
         thread::sleep(left);
     }
 }
-impl Clock for SimLink {
+impl<B: Board> Clock for SimLink<B> {
     fn now(&self) -> Instant {
         let state = self.lock();
         self.base
@@ -127,37 +241,33 @@ impl Clock for SimLink {
     }
 }
 
-pub struct SimSerialTransport {
-    link: SimLink,
+pub struct SimSerialTransport<B: Board = SimDevice> {
+    link: SimLink<B>,
     pending: VecDeque<u8>,
-    line: LineBuffer,
 }
-impl SimSerialTransport {
+impl<B: Board> SimSerialTransport<B> {
     fn end(&self, deadline: Instant) -> Duration {
         deadline.saturating_duration_since(self.link.base)
     }
     fn read_bytes(&mut self, buf: &mut [u8], end: Duration) -> io::Result<usize> {
         while self.pending.is_empty() {
             let mut state = self.link.lock();
-            if !(state.open && state.device.connected()) {
+            if !(state.open && state.device.plugged()) {
                 return Err(io::ErrorKind::NotConnected.into());
             }
             let horizon = self.link.horizon(&state, end);
-            match state.device.read_at(horizon) {
-                Ok(line) => {
-                    self.pending.extend(line.0);
-                    self.pending.push_back(b'\n');
-                }
-                Err(Failure::Timeout) if horizon < end => {
+            match state.device.read(horizon) {
+                Ok(bytes) => self.pending.extend(bytes),
+                Err(error) if error.kind() == io::ErrorKind::TimedOut && horizon < end => {
                     let manual = state.limit.is_some();
-                    let due = state.device.tx.front().map_or(end, |(due, _)| *due);
+                    let due = state.device.next_reply().unwrap_or(end);
                     self.link.nap(state, due.min(end));
                     if manual {
                         // Hand control back so the worker can serve stops and commands.
                         return Err(io::ErrorKind::TimedOut.into());
                     }
                 }
-                Err(failure) => return Err(error(failure)),
+                Err(error) => return Err(error),
             }
         }
         let n = buf.len().min(self.pending.len());
@@ -175,15 +285,12 @@ fn error(f: Failure) -> io::Error {
     }
     .into()
 }
-impl SerialTransport for SimSerialTransport {
+impl<B: Board> SerialTransport for SimSerialTransport<B> {
     fn open(&mut self, _port: &str, baud_rate: u32, _deadline: Instant) -> io::Result<()> {
         self.close();
-        if baud_rate != 115200 {
-            return Err(io::ErrorKind::InvalidInput.into());
-        }
         let mut state = self.link.lock();
+        state.device.open(baud_rate)?;
         state.open = true;
-        state.device.reopen();
         Ok(())
     }
     fn write_all(&mut self, frame: Frame, deadline: Instant) -> io::Result<()> {
@@ -191,7 +298,7 @@ impl SerialTransport for SimSerialTransport {
         let mut finish = None;
         loop {
             let mut state = self.link.lock();
-            if !(state.open && state.device.connected()) {
+            if !(state.open && state.device.plugged()) {
                 return Err(io::ErrorKind::NotConnected.into());
             }
             if state.limit.is_none() {
@@ -200,13 +307,13 @@ impl SerialTransport for SimSerialTransport {
             }
             // A blocked write really holds the calling thread until it ends.
             let finish = *finish.get_or_insert_with(|| {
-                let block = std::mem::take(&mut state.device.block);
+                let block = state.device.take_block();
                 state.device.now().saturating_add(block).min(end)
             });
             let now = self.link.horizon(&state, finish);
             state.device.advance_to(now);
             if now >= finish {
-                return state.device.write_at(frame, end).map_err(error);
+                return state.device.write(frame, end);
             }
             self.link.nap(state, finish);
         }
@@ -215,26 +322,17 @@ impl SerialTransport for SimSerialTransport {
         let end = self.end(deadline);
         self.read_bytes(buffer, end)
     }
-    fn read_line_deadline(&mut self, deadline: Instant) -> io::Result<ReceivedLine> {
-        let end = self.end(deadline);
-        let mut line = std::mem::take(&mut self.line);
-        let result = line.read_with(|buf| self.read_bytes(buf, end));
-        self.line = line;
-        result
-    }
     fn clear_input(&mut self, _deadline: Instant) -> io::Result<()> {
         self.pending.clear();
-        self.line.0.clear();
-        self.link.lock().device.tx.clear();
+        self.link.lock().device.drop_replies();
         Ok(())
     }
     fn is_connected(&self) -> bool {
         let state = self.link.lock();
-        state.open && state.device.connected()
+        state.open && state.device.plugged()
     }
     fn close(&mut self) {
         self.pending.clear();
-        self.line.0.clear();
         self.link.lock().open = false;
     }
 }
@@ -252,9 +350,11 @@ mod tests {
         let end = link.now() + ms(2000);
         p.open("sim", 115200, end).unwrap();
         p.write_all(Frame(b"HID\n".to_vec()), end).unwrap();
-        assert_eq!(p.read_line_deadline(end).unwrap().0, b"HID-K muted=0");
+        let mut buffer = [0; 14];
+        assert_eq!(p.read(&mut buffer, end).unwrap(), 14);
+        assert_eq!(&buffer, b"HID-K muted=0\n");
         p.clear_input(end).unwrap();
-        assert!(matches!(p.read_line_deadline(end),Err(e) if e.kind()==io::ErrorKind::TimedOut));
+        assert!(matches!(p.read(&mut buffer, end),Err(e) if e.kind()==io::ErrorKind::TimedOut));
         assert_eq!(link.now(), end);
         link.inject(Injection::Block(ms(300)));
         assert_eq!(

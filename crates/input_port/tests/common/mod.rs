@@ -1,6 +1,6 @@
 //! A simulated board behind a transport that fails on demand.
 #![allow(dead_code)] // Not every test binary needs every trap.
-use input_port::{Frame, ReceivedLine, port::Clock, serial::SerialTransport, sim::*};
+use input_port::{Frame, port::Clock, serial::SerialTransport, sim::*};
 use std::{
     io,
     sync::{
@@ -78,9 +78,6 @@ impl SerialTransport for Trapped {
         result
     }
     fn read(&mut self, buffer: &mut [u8], deadline: Instant) -> io::Result<usize> {
-        self.0.read(buffer, deadline)
-    }
-    fn read_line_deadline(&mut self, deadline: Instant) -> io::Result<ReceivedLine> {
         let budget = deadline.saturating_duration_since(self.2.now());
         let mut longest = self.1.longest_read.lock().unwrap();
         *longest = budget.max(*longest);
@@ -89,7 +86,7 @@ impl SerialTransport for Trapped {
         if self.1.hit(Trap::BrokenRead) {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        self.0.read_line_deadline(deadline)
+        self.0.read(buffer, deadline)
     }
     fn clear_input(&mut self, deadline: Instant) -> io::Result<()> {
         self.note("clear");

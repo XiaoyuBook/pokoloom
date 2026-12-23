@@ -1,6 +1,7 @@
 //! Device-neutral types for a person at the controls, and the pure rules that
 //! turn their snapshots into output. Automation has no path to any of this:
 //! manual control needs a [`crate::port::ManualGrant`].
+use crate::link::StopResult;
 use core::time::Duration;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -139,6 +140,8 @@ pub enum SubmitError {
     Stale,
     /// The device lacks a button used here. All input has been released.
     UnsupportedButton(PadButton),
+    /// The device cannot hold opposite directions. All input has been released.
+    OppositeDirections,
     /// The current mode has no pointer. All input has been released.
     UnsupportedPointer,
     /// Malformed snapshot. All input has been released.
@@ -227,9 +230,16 @@ pub enum LinkLoss {
 pub struct Capabilities {
     pub device: &'static str,
     pub buttons: Buttons,
+    /// False if up and down, or left and right, cannot be held together.
+    pub opposite_directions: bool,
     pub modes: &'static [ControlMode],
     pub host_actions: &'static [HostAction],
+    /// Whether the device reports the console side. If not, [`HostLink`] stays
+    /// empty, which says nothing about the console.
+    pub host_status: bool,
     pub link_loss: LinkLoss,
+    /// The most any release or stop can be known to have achieved.
+    pub best_release: StopResult,
 }
 impl Capabilities {
     /// False for a device whose modes are all without relative displacement.
@@ -366,7 +376,16 @@ impl Input {
             add(self.pending.0, snapshot.pointer.0, seen.pointer.0)?,
             add(self.pending.1, snapshot.pointer.1, seen.pointer.1)?,
         );
-        Ok((self.merge_locks(snapshot, seen.lock_id, now)?, pending))
+        let locks = self.merge_locks(snapshot, seen.lock_id, now)?;
+        let locked = locks.iter().map(|lock| lock.button);
+        let held: Buttons = snapshot.buttons.iter().chain(locked).collect();
+        let both = |a, b| held.contains(a) && held.contains(b);
+        if !capabilities.opposite_directions
+            && (both(PadButton::Up, PadButton::Down) || both(PadButton::Left, PadButton::Right))
+        {
+            return Err(SubmitError::OppositeDirections);
+        }
+        Ok((locks, pending))
     }
     fn merge_locks(
         &self,

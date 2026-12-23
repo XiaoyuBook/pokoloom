@@ -139,6 +139,18 @@ impl SimEasyCon {
     pub fn spliced(&self, index: usize) -> bool {
         self.spliced[index]
     }
+    pub fn connected(&self) -> bool {
+        self.plugged
+    }
+    pub(crate) fn take_block(&mut self) -> Duration {
+        std::mem::take(&mut self.block)
+    }
+    pub(crate) fn next_reply(&self) -> Option<Duration> {
+        self.replies.front().map(|(due, _)| *due)
+    }
+    pub(crate) fn drop_replies(&mut self) {
+        self.replies.clear()
+    }
     pub fn opens(&self) -> &[u32] {
         &self.opens
     }

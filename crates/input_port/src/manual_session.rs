@@ -4,12 +4,13 @@
 //! or a pairing sequence is something to show rather than a reason to give up.
 use crate::{
     ReceivedLine,
+    device::{Event, Operation},
+    link::{Fault, PendingWrite, StopResult, WriteResult},
     manual::{
         ActionError, Buttons, Capabilities, ControlMode, Desk, Gate, Grip, HostAction, HostLink,
         LinkLoss, PadState, Refusal,
     },
     policy::Pointer,
-    session::{Fault, PendingWrite, StopResult, WriteResult},
     twinjoy::{self, BoardReply, Command, Motion},
 };
 use core::time::Duration;
@@ -31,6 +32,7 @@ const POINTER_WAKE_UNITS: u32 = 64;
 pub(crate) const CAPABILITIES: Capabilities = Capabilities {
     device: "TwinJoy",
     buttons: Buttons::ALL,
+    opposite_directions: true,
     modes: &[
         ControlMode::Gamepad,
         ControlMode::Pointer,
@@ -45,23 +47,10 @@ pub(crate) const CAPABILITIES: Capabilities = Capabilities {
         HostAction::Grip(Grip::Right),
         HostAction::Regroup,
     ],
+    host_status: true,
     link_loss: LinkLoss::ReleasesUnverified(Duration::from_millis(150)),
+    best_release: StopResult::FirmwareProcessed,
 };
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Operation {
-    /// Release and confirm, nothing else.
-    Neutralize,
-    Mode(ControlMode),
-    Host(HostAction),
-}
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Event {
-    Ready,
-    OperationDone(Result<(), ActionError>),
-    Invalid(Fault),
-    Stopped(StopResult),
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum State {
