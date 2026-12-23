@@ -1,7 +1,7 @@
 //! One set of rules for every device, checked on what each simulated board
-//! does. Real worker thread, virtual time. Replay a property failure with
-//! INPUT_SEED=<decimal>; thread timing may still shift a few milliseconds.
-//! INPUT_SEEDS=<decimal> runs more of them.
+//! does. Real worker thread, virtual time, and the two threads take turns, so
+//! a run depends on nothing but its seed. Replay a property failure with
+//! INPUT_SEED=<decimal>; INPUT_SEEDS=<decimal> runs more of them.
 mod common;
 use common::{PERIOD, Random, Trap, Trapped, Traps, ms};
 use input_port::{
@@ -15,16 +15,16 @@ use input_port::{
     status::*,
 };
 use std::{
-    collections::HashMap,
-    io, thread,
-    time::{Duration, Instant},
+    collections::BTreeMap,
+    io,
+    thread::{self, ScopedJoinHandle, ThreadId},
+    time::Duration,
 };
 
-/// Two reports of minimum hold, one of sampling, and the polling granularity.
-const LAG: Duration = Duration::from_millis(50);
-/// A second tap waits for the first and the gap between them, so it may start
-/// two minimum holds later. A stop drops it.
-const QUEUE: Duration = Duration::from_millis(60);
+/// Shortest hold and shortest gap, which start with the first write.
+const SHORTEST: Duration = Duration::from_millis(32);
+/// One report, plus the polling and the wire.
+const LAG: Duration = Duration::from_millis(24);
 const KEYS: [PadButton; 3] = [PadButton::A, PadButton::B, PadButton::Up];
 
 /// What the console sees, in terms both boards share.
@@ -53,8 +53,15 @@ trait Board: Clock + Clone {
     /// How long after the last write something may still be pressed, if ever.
     const RESIDUE: Duration;
     fn new() -> Self;
+    /// The slowest link this device may have.
+    fn slow() -> Self {
+        Self::new()
+    }
     fn transport(&self) -> impl SerialTransport;
     fn advance(&self, by: Duration);
+    /// Lets the worker run once, and time move by up to `by` if it is idle.
+    fn turn(&self, by: Duration);
+    fn is_waiting(&self, thread: ThreadId) -> bool;
     fn is_open(&self) -> bool;
     fn time(&self) -> Duration;
     fn trouble(&self, trouble: Trouble);
@@ -68,13 +75,19 @@ impl Board for SimLink {
     const BEST: StopResult = StopResult::FirmwareProcessed;
     const RESIDUE: Duration = Duration::from_millis(165);
     fn new() -> Self {
-        SimLink::manual(PERIOD)
+        SimLink::manual(PERIOD).in_step()
     }
     fn transport(&self) -> impl SerialTransport {
         self.transport()
     }
     fn advance(&self, by: Duration) {
         self.advance(by)
+    }
+    fn turn(&self, by: Duration) {
+        self.turn(by)
+    }
+    fn is_waiting(&self, thread: ThreadId) -> bool {
+        self.is_waiting(thread)
     }
     fn is_open(&self) -> bool {
         self.is_open()
@@ -114,18 +127,30 @@ impl Board for SimLink {
     fn replug(&self) {}
 }
 type EasyLink = SimLink<SimEasyCon>;
+fn easycon_at(baud: u32) -> EasyLink {
+    SimLink::manual_with(SimEasyCon::new(baud, PERIOD)).in_step()
+}
 impl Board for EasyLink {
     const KIND: DeviceKind = DeviceKind::EasyCon;
     const BEST: StopResult = StopResult::HostWritten;
     const RESIDUE: Duration = Duration::ZERO;
     fn new() -> Self {
-        SimLink::manual_with(SimEasyCon::new(115_200, PERIOD))
+        easycon_at(115_200)
+    }
+    fn slow() -> Self {
+        easycon_at(9_600)
     }
     fn transport(&self) -> impl SerialTransport {
         self.transport()
     }
     fn advance(&self, by: Duration) {
         self.advance(by)
+    }
+    fn turn(&self, by: Duration) {
+        self.turn(by)
+    }
+    fn is_waiting(&self, thread: ThreadId) -> bool {
+        self.is_waiting(thread)
     }
     fn is_open(&self) -> bool {
         self.is_open()
@@ -168,21 +193,27 @@ impl Board for EasyLink {
     }
 }
 
+/// Returns once `call` can do nothing more before the worker's next turn. True
+/// if that is because it has finished.
+fn settled<T>(link: &impl Board, call: &ScopedJoinHandle<T>) -> bool {
+    loop {
+        if link.is_waiting(call.thread().id()) {
+            return false;
+        }
+        if call.is_finished() {
+            return true;
+        }
+        thread::yield_now()
+    }
+}
 /// Runs a blocking call while virtual time moves on, if it needs that.
 fn during<T: Send>(link: &impl Board, call: impl FnOnce() -> T + Send) -> T {
     thread::scope(|scope| {
         let call = scope.spawn(call);
-        loop {
-            // Releasing an EasyCon takes a window of listening, so be quick here.
-            let patience = Instant::now() + ms(2);
-            while !call.is_finished() && Instant::now() < patience {
-                thread::sleep(Duration::from_micros(200))
-            }
-            if call.is_finished() {
-                return call.join().unwrap();
-            }
-            link.advance(ms(20));
+        while !settled(link, &call) {
+            link.turn(ms(1))
         }
+        call.join().unwrap()
     })
 }
 fn limits() -> Limits {
@@ -222,7 +253,7 @@ impl<B: Board> Drop for Rig<B> {
     fn drop(&mut self) {
         if !thread::panicking() {
             self.port.stop_handle().request();
-            self.link.advance(ms(100));
+            self.link.advance(ms(1700));
         }
     }
 }
@@ -324,9 +355,13 @@ macro_rules! on_each_device {
 }
 on_each_device! {
     a_tap_is_seen_twice_at_any_phase
+    hammering_leaves_one_press_waiting
+    unchanged_input_is_only_refreshed
+    a_handle_that_ends_quietly_is_a_disconnect
     quick_taps_stay_apart
     a_release_cut_by_a_stop_is_still_a_release
     a_release_overtaken_by_automation_succeeds
+    control_taken_back_at_once_works_at_once
     a_failed_connection_takes_no_input
     input_lapses_and_locks_end_on_time
     long_locks_survive_a_silent_interface
@@ -351,6 +386,78 @@ fn a_tap_is_seen_twice_at_any_phase<B: Board>() {
         let pressed = r.since(start).iter().filter(|s| !s.keys.is_empty()).count();
         assert!((2..=3).contains(&pressed), "{phase}: {pressed}");
         assert!(r.last().is_neutral());
+    }
+}
+
+/// However many taps come at once, only one waits: the rest would show up long
+/// after the last finger was lifted.
+fn hammering_leaves_one_press_waiting<B: Board>() {
+    for (taps, begun) in (1..6).flat_map(|n| [(n, false), (n, true)]) {
+        let (r, lease) = Rig::<B>::new();
+        let start = r.link.time();
+        for seq in 0..taps {
+            lease.submit(&hold(2 * seq + 1, &[PadButton::A])).unwrap();
+            if begun && seq == 0 {
+                r.advance(1)
+            }
+            lease.submit(&hold(2 * seq + 2, &[])).unwrap();
+        }
+        r.advance(400);
+        let seen = r.since(start);
+        let presses = seen.chunk_by(|a, b| a.keys == b.keys);
+        let presses = presses.filter(|run| !run[0].is_neutral()).count();
+        let expected = if begun { taps.min(2) } else { 1 };
+        assert_eq!(presses, expected as usize, "{taps}, {begun}");
+    }
+}
+
+/// Whatever is held, repeating it is bounded, and so is letting go. That holds
+/// for positions the device cannot tell from the centre or from each other.
+fn unchanged_input_is_only_refreshed<B: Board>() {
+    for link in [B::new(), B::slow()] {
+        let r = Rig::on(link);
+        let lease = r.take().unwrap();
+        let mut seq = 0;
+        let mut packets = |x, y, buttons: &[PadButton]| {
+            let before = r.link.packets();
+            for _ in 0..5 {
+                seq += 1;
+                let mut snapshot = hold(seq, buttons);
+                snapshot.left = StickPosition { x, y };
+                snapshot.right = StickPosition { x: y, y: x };
+                lease.submit(&snapshot).unwrap();
+                r.advance(100);
+            }
+            r.link.packets() - before
+        };
+        let idle = packets(0, 0, &[]);
+        for x in (-12..=12).chain([-1000, -999, -501, 499, 500, 997, 1000]) {
+            for (y, buttons) in [(0, &[][..]), (-x, &[]), (1, &[PadButton::A])] {
+                // Every 50 ms, plus one change and the status checks.
+                let held = packets(x, y, buttons);
+                assert!(held <= idle + 12, "{held} packets for {x}, {y}");
+                // Both packets of a release, and nothing after them.
+                let released = packets(0, 0, &[]);
+                assert!(released <= idle + 2, "{released} after {x}, {y}");
+            }
+        }
+    }
+}
+
+/// Some drivers report a pulled cable as an empty read, not as an error.
+fn a_handle_that_ends_quietly_is_a_disconnect<B: Board>() {
+    for held in [false, true] {
+        let (r, lease) = Rig::<B>::new();
+        if held {
+            lease.submit(&locked(1, 1, PadButton::A, 60_000)).unwrap();
+        }
+        r.advance(40);
+        r.traps.arm(Trap::QuietEnd);
+        r.link.trouble(Trouble::Unplug);
+        r.advance(1700);
+        let closed = r.finish();
+        assert_eq!(closed.reason, CloseReason::Fault(Fault::Disconnected));
+        assert_eq!(closed.release, StopResult::Unconfirmed);
     }
 }
 
@@ -391,13 +498,31 @@ fn a_release_cut_by_a_stop_is_still_a_release<B: Board>() {
     let released = thread::scope(|scope| {
         let call = scope.spawn(|| lease.release());
         // On EasyCon this leaves it waiting for a complaint of the board.
-        thread::sleep(ms(20));
+        settled(&r.link, &call);
+        r.advance(0);
         r.port.stop_handle().request();
         r.advance(100);
         call.join().unwrap()
     });
     assert_eq!(released, Ok(()));
     assert_eq!(r.finish().release, B::BEST);
+}
+
+/// Whoever gets control can use it: input refused as `Busy` would be used up.
+fn control_taken_back_at_once_works_at_once<B: Board>() {
+    for explicit in [false, true] {
+        let (r, lease) = Rig::<B>::new();
+        lease.submit(&hold(1, &[PadButton::A])).unwrap();
+        r.advance(40);
+        match explicit {
+            true => during(&r.link, || lease.release()).unwrap(),
+            false => drop(lease),
+        }
+        let lease = r.take().unwrap();
+        assert_eq!(lease.submit(&hold(2, &[PadButton::B])), Ok(()));
+        r.advance(60);
+        assert_eq!(r.last().keys, [PadButton::B]);
+    }
 }
 
 /// How far a release got decides, not who asked for the device meanwhile.
@@ -407,14 +532,16 @@ fn a_release_overtaken_by_automation_succeeds<B: Board>() {
     r.advance(40);
     let automation = thread::scope(|scope| {
         let release = scope.spawn(|| lease.release());
-        thread::sleep(ms(10));
-        let automation = scope.spawn(|| r.automate());
-        while !(release.is_finished() && automation.is_finished()) {
-            r.advance(5)
+        settled(&r.link, &release);
+        r.link.turn(ms(0));
+        let automation = scope.spawn(|| r.port.acquire());
+        while !(settled(&r.link, &release) & settled(&r.link, &automation)) {
+            r.link.turn(ms(1))
         }
         assert_eq!(release.join().unwrap(), Ok(()));
         automation.join().unwrap().unwrap()
     });
+    r.advance(20);
     assert!(r.last().is_neutral());
     assert_eq!(r.state().owner, Owner::Automation);
     drop(automation);
@@ -481,7 +608,7 @@ fn long_locks_survive_a_silent_interface<B: Board>() {
 
 fn the_sides_exclude_each_other_and_change_only_through_neutral<B: Board>() {
     let (r, manual) = Rig::<B>::new();
-    assert_eq!(r.port.acquire().unwrap_err(), Error::Busy);
+    assert_eq!(r.automate().unwrap_err(), Error::Busy);
     // Every handover works, although not every device can confirm a release.
     let mut manual = Some(manual);
     for round in 0..3 {
@@ -502,12 +629,12 @@ fn the_sides_exclude_each_other_and_change_only_through_neutral<B: Board>() {
         r.advance(60);
         assert!(r.since(from).iter().all(Seen::is_neutral), "{round}");
         assert_eq!(r.take().unwrap_err(), Error::Busy);
-        let action = lease.steer(stick(100)).unwrap();
+        let action = during(&r.link, || lease.steer(stick(100))).unwrap();
         r.advance(60);
         assert!(r.last().tilted);
         r.advance(60);
         assert_eq!(action.wait().outcome, Outcome::Completed);
-        lease.release().unwrap();
+        during(&r.link, || lease.release()).unwrap();
         let lease = r.take().unwrap();
         assert_eq!(r.state().owner, Owner::Manual);
         let from = r.link.time();
@@ -516,7 +643,7 @@ fn the_sides_exclude_each_other_and_change_only_through_neutral<B: Board>() {
             r.since(from).iter().all(Seen::is_neutral),
             "a lock came back"
         );
-        assert_eq!(r.port.acquire().unwrap_err(), Error::Busy);
+        assert_eq!(r.automate().unwrap_err(), Error::Busy);
         manual = Some(lease);
     }
     let opened = r.traps.calls.lock().unwrap().clone();
@@ -526,16 +653,20 @@ fn the_sides_exclude_each_other_and_change_only_through_neutral<B: Board>() {
 fn manual_control_needs_no_limits<B: Board>() {
     let link = B::new();
     let (port, grant) = connect(&link, &Traps::default(), None).unwrap();
-    assert_eq!(port.acquire().unwrap_err(), Error::NotConfigured);
+    let refused = during(&link, || port.acquire());
+    assert_eq!(refused.unwrap_err(), Error::NotConfigured);
     let lease = during(&link, || port.acquire_manual(&grant)).unwrap();
     lease.submit(&hold(1, &[PadButton::B])).unwrap();
     link.advance(ms(30));
     assert_eq!(link.samples().pop().unwrap().keys, [PadButton::B]);
-    let other = connect(&B::new(), &Traps::default(), None).unwrap();
+    let elsewhere = B::new();
+    let other = connect(&elsewhere, &Traps::default(), None).unwrap();
     assert_eq!(
         port.acquire_manual(&other.1).unwrap_err(),
         Error::WrongGrant
     );
+    during(&elsewhere, || drop(other));
+    during(&link, || drop(port));
 }
 
 fn what_the_device_lacks_is_refused<B: Board>() {
@@ -591,7 +722,8 @@ fn a_stop_releases_and_claims_no_more_than_the_device_can_know<B: Board>() {
         if automated {
             drop(lease);
             let lease = r.automate().unwrap();
-            held = Some((lease.steer(stick(400)).unwrap(), lease));
+            let action = during(&r.link, || lease.steer(stick(400))).unwrap();
+            held = Some((action, lease));
         } else {
             lease.submit(&locked(1, 1, PadButton::A, 60_000)).unwrap();
         }
@@ -653,7 +785,8 @@ fn a_panic_anywhere_releases_or_says_so<B: Board>() {
     assert!(!link.is_open() && link.packets() == 0);
     assert_eq!(*traps.calls.lock().unwrap(), ["open"]);
     // The board can be used again at once.
-    assert!(connect(&link, &traps, None).is_ok());
+    let (port, _) = connect(&link, &traps, None).unwrap();
+    during(&link, || drop(port));
 }
 
 fn a_denied_port_is_named_and_the_connection_ends<B: Board>() {
@@ -665,11 +798,16 @@ fn a_denied_port_is_named_and_the_connection_ends<B: Board>() {
     assert_eq!(link.packets(), 0);
 }
 
+/// Everything with a time in it, to compare two runs of one seed.
+type Record = (Vec<Seen>, Vec<Closed>);
+
 /// Random people, scripts and faults. A press needs a reason at any time the
 /// link still works, and every end is a real release or an honest doubt.
 fn property_nothing_is_held_beyond_its_reason<B: Board>() {
     let run = |seed| {
-        let run = std::panic::catch_unwind(|| scenario::<B>(seed));
+        let run = std::panic::catch_unwind(|| {
+            assert_eq!(scenario::<B>(seed), scenario::<B>(seed), "not replayable")
+        });
         if let Err(error) = run {
             eprintln!("INPUT_SEED={seed} on {:?}", B::KIND);
             std::panic::resume_unwind(error)
@@ -688,14 +826,15 @@ fn property_nothing_is_held_beyond_its_reason<B: Board>() {
         }
     });
 }
-fn scenario<B: Board>(seed: u64) {
+fn scenario<B: Board>(seed: u64) -> Record {
     let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
     let mut r = Rig::on(B::new());
     let faulty = seed.is_multiple_of(2);
+    let mut ends = vec![];
     for _ in 0..2 {
         // A new connection starts neutral, whatever the last one left behind.
         assert!(r.link.samples().last().is_none_or(Seen::is_neutral) || !faulty);
-        connection(&r, &mut random, faulty);
+        ends.push(connection(&r, &mut random, faulty));
         let link = r.link.clone();
         drop(r);
         link.replug();
@@ -704,68 +843,151 @@ fn scenario<B: Board>(seed: u64) {
         r.advance(40);
         assert!(r.since(ready).iter().all(Seen::is_neutral), "left pressed");
     }
+    (r.link.samples(), ends)
 }
-fn connection<B: Board>(r: &Rig<B>, random: &mut Random, faulty: bool) {
+
+/// Why one button or stick was held, in the order in which people and scripts
+/// asked for it, and until when that can show at the latest.
+struct Reasons {
+    /// Buttons need a gap between two presses; a stick may turn at once.
+    gap: bool,
+    /// Since when, until when, and whether it is cut short there.
+    current: Option<(Duration, Duration, bool)>,
+    /// When the last press lets go. `None` if it was cut short: the gap then
+    /// starts whenever somebody takes over.
+    free: Option<Duration>,
+    shown: Vec<(Duration, Duration)>,
+}
+impl Reasons {
+    fn new(gap: bool) -> Self {
+        Self {
+            gap,
+            current: None,
+            free: Some(ms(0)),
+            shown: vec![],
+        }
+    }
+    /// From `now` on this is the only reason: until a time, and whether that
+    /// drops everything or lets go in good order.
+    fn want(&mut self, now: Duration, until: Option<(Duration, bool)>) {
+        self.end(now);
+        let (at, cut) = until.unwrap_or((now, false));
+        self.current = match self.current {
+            Some((from, ..)) => Some((from, at, cut)),
+            None => until.map(|_| (now, at, cut)),
+        };
+        self.end(now)
+    }
+    /// Closes what ended by `now`.
+    fn end(&mut self, now: Duration) {
+        let Some((from, until, cut)) = self.current.take_if(|(_, until, _)| *until <= now) else {
+            return;
+        };
+        // A second press waits for the first and the gap. No third one waits.
+        let start = match self.free {
+            _ if !self.gap => from,
+            Some(free) => from.max((free + SHORTEST).min(from + SHORTEST * 2)),
+            None => from + SHORTEST,
+        };
+        self.shown.push((from, until.max(start + SHORTEST)));
+        self.free = Some(until.max(start + SHORTEST));
+        if cut {
+            self.cut(until)
+        }
+    }
+    /// Released, handed over or stopped: nothing outlives this, nothing waits.
+    fn cut(&mut self, now: Duration) {
+        self.end(now);
+        if let Some((from, ..)) = self.current.take() {
+            self.shown.push((from, now))
+        }
+        for (_, end) in &mut self.shown {
+            *end = (*end).min(now)
+        }
+        self.free = None;
+    }
+    fn explain(&self, at: Duration, lag: Duration) -> bool {
+        let shown = &self.shown;
+        shown
+            .iter()
+            .any(|(from, end)| *from <= at && at <= *end + lag)
+    }
+}
+fn connection<B: Board>(r: &Rig<B>, random: &mut Random, faulty: bool) -> Closed {
     let start = r.link.time();
-    // From when to when each thing had a reason to be held.
-    let mut reasons: Vec<(Option<PadButton>, Duration, Duration)> = vec![];
+    let mut buttons = KEYS.map(|key| (key, Reasons::new(true)));
+    let mut tilt = Reasons::new(false);
     let mut manual: Option<ManualLease> = None;
     let mut lease: Option<Lease> = None;
-    let mut locks: HashMap<u64, (PadButton, Duration)> = HashMap::new();
+    let mut locks: BTreeMap<u64, (PadButton, Duration)> = BTreeMap::new();
     let mut attempt = 0;
     let mut fault_at: Option<Duration> = None;
     for _ in 0..40 {
+        // Leaves the worker at any point between two transport calls.
+        for _ in 0..random.pick(4) {
+            r.link.turn(ms(0))
+        }
         let now = r.link.time();
         assert!(manual.is_none() || lease.is_none());
         match random.pick(12) {
             0..=4 if manual.is_some() => {
                 let held = manual.as_ref().unwrap();
-                let resume = held.resume_point();
-                let mut snapshot = hold(resume.seq + 1, &[]);
-                for key in KEYS {
-                    if random.pick(3) == 0 {
-                        snapshot.buttons = snapshot.buttons.with(key);
-                        reasons.push((Some(key), now, now + INPUT_TTL));
-                    }
-                }
-                if random.pick(3) == 0 {
-                    snapshot.left.x = 1000;
-                    reasons.push((None, now, now + INPUT_TTL));
-                }
-                locks.retain(|_, (_, until)| *until > now);
-                if random.pick(3) == 0 {
-                    locks.clear()
-                }
-                if random.pick(3) == 0 {
-                    let key = KEYS[random.pick(3) as usize];
-                    let until = now + ms(random.pick(1500));
-                    locks.insert(resume.lock_id + 1, (key, until));
-                }
-                for (id, (button, until)) in &locks {
-                    reasons.push((Some(*button), now, *until));
-                    snapshot.locks.push(LockRequest {
-                        id: *id,
-                        button: *button,
-                        remaining: *until - now,
-                    });
-                }
-                // What is replaced here loses its reason.
-                for (key, from, until) in &mut reasons {
-                    let again = match key {
-                        Some(key) => {
-                            snapshot.buttons.contains(*key)
-                                || snapshot.locks.iter().any(|lock| lock.button == *key)
+                // Sometimes one button hammered faster than anyone can see.
+                let hammered = KEYS[random.pick(3) as usize];
+                let steps = match random.pick(4) {
+                    0 => 2 + random.pick(6),
+                    _ => 1,
+                };
+                for step in 0..steps {
+                    let resume = held.resume_point();
+                    let mut snapshot = hold(resume.seq + 1, &[]);
+                    for key in KEYS {
+                        let down = match steps {
+                            1 => random.pick(3) == 0,
+                            _ => key == hammered && step % 2 == 0,
+                        };
+                        if down {
+                            snapshot.buttons = snapshot.buttons.with(key);
                         }
-                        None => snapshot.left.x != 0,
-                    };
-                    if *from < now && !again {
-                        *until = (*until).min(now)
                     }
+                    if random.pick(3) == 0 {
+                        snapshot.left.x = 1000;
+                    }
+                    locks.retain(|_, (_, until)| *until > now);
+                    if random.pick(3) == 0 {
+                        locks.clear()
+                    }
+                    if random.pick(3) == 0 {
+                        let key = KEYS[random.pick(3) as usize];
+                        let until = now + ms(1 + random.pick(1500));
+                        locks.insert(resume.lock_id + 1, (key, until));
+                    }
+                    for (id, (button, until)) in &locks {
+                        snapshot.locks.push(LockRequest {
+                            id: *id,
+                            button: *button,
+                            remaining: *until - now,
+                        });
+                    }
+                    let result = held.submit(&snapshot);
+                    assert!(result.is_ok() || fault_at.is_some(), "{result:?}");
+                    let live = Some((now + INPUT_TTL, true));
+                    for (key, reasons) in &mut buttons {
+                        let locked = locks.values().filter(|(button, _)| button == key);
+                        let locked = locked.map(|(_, until)| (*until, false));
+                        let live = live.filter(|_| snapshot.buttons.contains(*key));
+                        reasons.want(now, locked.chain(live).max())
+                    }
+                    tilt.want(now, live.filter(|_| snapshot.left.x != 0));
                 }
-                let result = held.submit(&snapshot);
-                assert!(result.is_ok() || fault_at.is_some(), "{result:?}");
             }
             5 => {
+                if manual.is_some() {
+                    for reasons in buttons.iter_mut().map(|(_, r)| r).chain([&mut tilt]) {
+                        reasons.cut(now)
+                    }
+                    locks.clear();
+                }
                 if let Some(held) = manual.take() {
                     match random.pick(2) {
                         0 => drop(held),
@@ -773,10 +995,6 @@ fn connection<B: Board>(r: &Rig<B>, random: &mut Random, faulty: bool) {
                             let released = during(&r.link, || held.release());
                             assert!(released.is_ok() || fault_at.is_some())
                         }
-                    }
-                    locks.clear();
-                    for (.., until) in &mut reasons {
-                        *until = (*until).min(now)
                     }
                 }
                 if let Some(held) = lease.take() {
@@ -799,17 +1017,24 @@ fn connection<B: Board>(r: &Rig<B>, random: &mut Random, faulty: bool) {
             7 | 8 if lease.is_some() => {
                 let lease = lease.as_ref().unwrap();
                 attempt += 1;
-                let (reason, action) = match random.pick(2) {
-                    0 => ((None, now, now + ms(100)), lease.steer(stick(100))),
+                let tap = PlaceTap {
+                    attempt_id: attempt,
+                };
+                let (reasons, hold, action) = match random.pick(2) {
+                    0 => {
+                        let action = during(&r.link, || lease.steer(stick(100)));
+                        (&mut tilt, ms(100), action)
+                    }
                     _ => {
-                        let tap = PlaceTap {
-                            attempt_id: attempt,
-                        };
-                        ((Some(PadButton::A), now, now + ms(45)), lease.place(tap))
+                        let action = during(&r.link, || lease.place(tap));
+                        (&mut buttons[0].1, ms(45), action)
                     }
                 };
                 if action.is_ok() {
-                    reasons.push(reason)
+                    // Accepted, so the one before is over and this one counts.
+                    let accepted = r.link.time();
+                    reasons.cut(accepted);
+                    reasons.current = Some((now, accepted + hold, true))
                 }
             }
             9 if faulty => {
@@ -827,7 +1052,6 @@ fn connection<B: Board>(r: &Rig<B>, random: &mut Random, faulty: bool) {
             _ => r.advance(random.pick(200)),
         }
     }
-    r.advance(0);
     let stopped = r.link.time();
     let closed = r.stop();
     if fault_at.is_none() {
@@ -835,6 +1059,9 @@ fn connection<B: Board>(r: &Rig<B>, random: &mut Random, faulty: bool) {
             closed.reason == CloseReason::Stopped,
             closed.release == B::BEST
         );
+    }
+    for reasons in buttons.iter_mut().map(|(_, r)| r).chain([&mut tilt]) {
+        reasons.cut(stopped)
     }
     // A write may block for 200 ms, and as often as a stop retries.
     let lag = |at| match fault_at {
@@ -847,18 +1074,21 @@ fn connection<B: Board>(r: &Rig<B>, random: &mut Random, faulty: bool) {
             // Nothing can be promised any more, and nothing was.
             break;
         }
-        let because = |key: Option<PadButton>| {
-            let late = seen.at.saturating_sub(lag(seen.at));
-            let queue = if key.is_some() { QUEUE } else { ms(0) };
-            reasons.iter().any(|(k, from, until)| {
-                *k == key && *from <= seen.at && late <= (*until + queue).min(stopped)
-            })
-        };
-        for key in &seen.keys {
-            assert!(because(Some(*key)), "{key:?} at {:?}", seen.at)
+        for (key, reasons) in &buttons {
+            let shown = seen.keys.contains(key);
+            assert!(
+                !shown || reasons.explain(seen.at, lag(seen.at)),
+                "{key:?} at {:?}",
+                seen.at
+            )
         }
-        assert!(!seen.tilted || because(None), "stick at {:?}", seen.at);
+        assert!(
+            !seen.tilted || tilt.explain(seen.at, lag(seen.at)),
+            "stick at {:?}",
+            seen.at
+        );
     }
+    closed
 }
 
 // From here on: what only EasyCon can get wrong.
@@ -877,7 +1107,7 @@ impl Rig<EasyLink> {
 
 #[test]
 fn easycon_finds_the_slower_speed_and_drops_old_input_each_time() {
-    let link = SimLink::manual_with(SimEasyCon::new(9_600, PERIOD));
+    let link = easycon_at(9_600);
     let r = Rig::on(link);
     assert_eq!(r.opens(), [115_200, 9_600]);
     let calls = r.traps.calls.lock().unwrap().clone();
@@ -904,13 +1134,13 @@ fn easycon_connection_failures_say_what_happened() {
             release: StopResult::Unconfirmed,
         })
     };
-    let silent = SimLink::manual_with(SimEasyCon::new(57_600, PERIOD));
+    let silent = easycon_at(57_600);
     assert_eq!(fail(silent, Traps::default()), closed(Fault::Handshake));
     let scripted = EasyLink::new();
     scripted.inject(EasyFault::Script(true));
     assert_eq!(fail(scripted, Traps::default()), closed(Fault::Refused));
     // Denied after something was already sent is not "never opened".
-    let link: EasyLink = SimLink::manual_with(SimEasyCon::new(9_600, PERIOD));
+    let link: EasyLink = easycon_at(9_600);
     let options = SharedOptions {
         device: DeviceKind::EasyCon,
         port: "sim".into(),
@@ -921,13 +1151,11 @@ fn easycon_connection_failures_say_what_happened() {
     let error = thread::scope(|scope| {
         let clock = link.clone();
         let call = scope.spawn(|| InputPort::connect_shared_with(options, transport, clock));
-        while link.packets() == 0 && !traps.calls.lock().unwrap().contains(&"write") {
-            thread::sleep(ms(1))
-        }
+        assert!(!settled(&link, &call));
+        assert!(traps.calls.lock().unwrap().contains(&"write"));
         traps.arm(Trap::Open);
-        while !call.is_finished() {
-            link.advance(ms(5));
-            thread::sleep(ms(1));
+        while !settled(&link, &call) {
+            link.turn(ms(5))
         }
         call.join().unwrap().map(|_| ()).unwrap_err()
     });
@@ -947,6 +1175,34 @@ fn easycon_rejects_the_mouse_route_before_touching_the_port() {
         ConnectError::Policy(PolicyError::WrongRoute)
     );
     assert!(traps.calls.lock().unwrap().is_empty());
+}
+
+/// Whatever is accepted as a limit is long enough to be acted on.
+#[test]
+fn easycon_acts_within_its_smallest_limits() {
+    let mut chosen = limits();
+    let connect_with = |link: &EasyLink, limits| {
+        connect(link, &Traps::default(), Some((Route::Controller, limits)))
+    };
+    chosen.place_hold = ms(1);
+    let Err(ConnectError::Policy(PolicyError::LimitTooShort { minimum })) =
+        connect_with(&EasyLink::new(), chosen)
+    else {
+        panic!("no minimum given")
+    };
+    (chosen.place_hold, chosen.max_move) = (minimum, minimum);
+    for link in [EasyLink::new(), EasyLink::slow()] {
+        let (port, _) = connect_with(&link, chosen).unwrap();
+        let lease = during(&link, || port.acquire()).unwrap();
+        for attempt_id in 0..20 {
+            let tap = PlaceTap { attempt_id };
+            let action = during(&link, || lease.place(tap)).unwrap();
+            let receipt = during(&link, || action.wait());
+            assert_eq!(receipt.outcome, Outcome::Completed);
+            link.advance(ms(31 + attempt_id));
+        }
+        during(&link, || drop(port));
+    }
 }
 
 #[test]
@@ -1022,7 +1278,8 @@ fn easycon_stops_at_once_while_a_change_is_under_way() {
     r.advance(40);
     let mode = thread::scope(|scope| {
         let mode = scope.spawn(|| lease.set_mode(ControlMode::Gamepad));
-        thread::sleep(ms(20));
+        settled(&r.link, &mode);
+        r.advance(0);
         r.port.stop_handle().request();
         r.advance(100);
         mode.join().unwrap()
@@ -1035,7 +1292,8 @@ fn easycon_stops_at_once_while_a_change_is_under_way() {
     r.advance(0);
     thread::scope(|scope| {
         let automation = scope.spawn(|| r.port.acquire());
-        thread::sleep(ms(20));
+        settled(&r.link, &automation);
+        r.advance(0);
         let packets = r.link.packets();
         r.port.stop_handle().request();
         r.advance(0);
@@ -1077,7 +1335,7 @@ fn easycon_never_hands_over_after_a_refused_release() {
 /// not wait behind a queue of old states in the driver.
 #[test]
 fn easycon_never_writes_ahead_of_the_wire() {
-    let r = Rig::on(SimLink::manual_with(SimEasyCon::new(9_600, PERIOD)));
+    let r = Rig::on(easycon_at(9_600));
     let lease = r.take().unwrap();
     let (from, packets) = (r.link.time(), r.link.packets());
     for seq in 1..=400 {

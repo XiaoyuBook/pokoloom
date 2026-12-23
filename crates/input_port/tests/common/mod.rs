@@ -25,6 +25,8 @@ pub enum Trap {
     Read,
     /// Reads fail while the port stays open.
     BrokenRead,
+    /// The read that finds the cable pulled returns nothing instead of failing.
+    QuietEnd,
     Open,
     /// The port opens, then the thread panics.
     AfterOpen,
@@ -90,7 +92,10 @@ impl<T: SerialTransport, C: Clock> SerialTransport for Trapped<T, C> {
         if self.1.hit(Trap::BrokenRead) {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        self.0.read(buffer, deadline)
+        match self.0.read(buffer, deadline) {
+            Err(_) if !self.0.is_connected() && self.1.hit(Trap::QuietEnd) => Ok(0),
+            result => result,
+        }
     }
     fn clear_input(&mut self, deadline: Instant) -> io::Result<()> {
         self.note("clear");

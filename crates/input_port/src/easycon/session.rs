@@ -57,6 +57,9 @@ const REPLY_WINDOW: Duration = Duration::from_millis(50);
 /// Gaps count from the finished host write, not from the wire. At 9600 baud,
 /// three packets (two releases and the next movement) take about 25 ms.
 const REPORT_PERIOD: Duration = Duration::from_millis(15);
+/// Two reports of holding plus one for getting there. A limit of just two would
+/// be used up by the first turn of the owner, so that nothing is ever pressed.
+const SHORTEST_LIMIT: Duration = Duration::from_millis(45);
 /// How often a manual state is repeated. A packet that lost its last byte
 /// becomes effective, or is complained about, with the next one only.
 const REFRESH: Duration = Duration::from_millis(50);
@@ -186,7 +189,12 @@ impl Session {
         desk: Option<Arc<Desk>>,
     ) -> Result<Self, PolicyError> {
         if let Some(limits) = limits {
-            limits.validate(Route::Controller, REPORT_PERIOD)?
+            limits.check(Route::Controller)?;
+            if limits.place_hold.min(limits.max_move) < SHORTEST_LIMIT {
+                return Err(PolicyError::LimitTooShort {
+                    minimum: SHORTEST_LIMIT,
+                });
+            }
         }
         Ok(Self {
             limits,
@@ -803,7 +811,7 @@ mod tests {
         Duration::from_millis(n)
     }
     fn ready() -> (Session, Arc<Desk>) {
-        let desk = Arc::new(Desk::new(pad::CAPABILITIES));
+        let desk = Arc::new(Desk::new(pad::CAPABILITIES, pad::nearest));
         let mut s = Session::build(None, Some(desk.clone())).unwrap();
         s.connect(ms(0)).unwrap();
         let Some(Io::Open(open)) = s.next_io(ms(0)) else {

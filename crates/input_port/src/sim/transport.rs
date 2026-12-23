@@ -8,12 +8,14 @@ use crate::{
 use std::{
     collections::VecDeque,
     io,
-    sync::{Arc, Mutex, MutexGuard, PoisonError},
-    thread,
+    sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError},
+    thread::{self, ThreadId},
     time::{Duration, Instant},
 };
 
 const NAP: Duration = Duration::from_micros(100);
+/// Real time after which a simulation counts as stuck.
+const STUCK: Duration = Duration::from_secs(20);
 
 /// A board model behind the link. Not exported: tests use the models directly.
 pub trait Board: Send + 'static {
@@ -112,6 +114,14 @@ impl Board for SimEasyCon {
     }
 }
 
+/// The worker's place in a simulation that alternates with the test.
+enum Turn {
+    Running,
+    /// Waits inside a transport call until the test grants a turn.
+    Parked,
+    /// Dropped the transport, so nothing follows.
+    Over,
+}
 struct State<B> {
     device: B,
     /// `None` follows the system clock. Otherwise time never passes this point.
@@ -119,16 +129,22 @@ struct State<B> {
     open: bool,
     /// Transport calls that found nothing to do at `limit`.
     idle: u64,
+    /// `None` lets the worker poll at `limit` in real time.
+    turn: Option<Turn>,
+    /// Threads blocked until the worker answers.
+    waiting: Vec<ThreadId>,
 }
 /// Shared view of one simulated board, its clock and its serial link.
 pub struct SimLink<B: Board = SimDevice> {
     state: Arc<Mutex<State<B>>>,
+    changed: Arc<Condvar>,
     base: Instant,
 }
 impl<B: Board> Clone for SimLink<B> {
     fn clone(&self) -> Self {
         Self {
             state: self.state.clone(),
+            changed: self.changed.clone(),
             base: self.base,
         }
     }
@@ -159,14 +175,27 @@ impl<B: Board> SimLink<B> {
                 limit,
                 open: false,
                 idle: 0,
+                turn: None,
+                waiting: Vec::new(),
             })),
+            changed: Arc::default(),
             base: Instant::now(),
         }
+    }
+    /// The worker runs only while the test waits for it: between two calls of
+    /// [`SimLink::advance`] or [`SimLink::turn`] it stands still. The outcome
+    /// then no longer depends on how fast either thread is.
+    pub fn in_step(self) -> Self {
+        self.lock().turn = Some(Turn::Over);
+        self
     }
     fn lock(&self) -> MutexGuard<'_, State<B>> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
     pub fn transport(&self) -> SimSerialTransport<B> {
+        if let Some(turn) = &mut self.lock().turn {
+            *turn = Turn::Running
+        }
         SimSerialTransport {
             link: self.clone(),
             pending: VecDeque::new(),
@@ -197,8 +226,9 @@ impl<B: Board> SimLink<B> {
         let started = Instant::now();
         let mut settled = None;
         loop {
-            let mut state = self.lock();
-            if !state.open {
+            let mut state = self.quiet();
+            // In step, a closed port still has its result to be published.
+            if !state.open && !matches!(state.turn, Some(Turn::Parked)) {
                 let now = state.device.now();
                 state.device.advance_to(target.max(now));
                 return;
@@ -210,9 +240,47 @@ impl<B: Board> SimLink<B> {
                     return;
                 }
             }
-            drop(state);
-            assert!(started.elapsed() < Duration::from_secs(20), "stuck worker");
-            thread::sleep(NAP);
+            assert!(started.elapsed() < STUCK, "stuck worker");
+            if state.turn.is_some() {
+                self.grant(state);
+            } else {
+                drop(state);
+                thread::sleep(NAP);
+            }
+        }
+    }
+    /// In step only: lets the worker run up to its next pause. Once it has
+    /// nothing left to do at the current time, moves time by up to `by`.
+    pub fn turn(&self, by: Duration) {
+        let mut state = self.quiet();
+        assert!(state.turn.is_some(), "not in step");
+        let now = state.device.now();
+        let limit = state.limit.as_mut().expect("manual time");
+        if now >= *limit {
+            *limit += by
+        }
+        self.grant(state);
+        drop(self.quiet());
+    }
+    /// In step only: true if `thread` can do nothing before the next turn,
+    /// because it waits for an answer the worker has not given.
+    pub fn is_waiting(&self, thread: ThreadId) -> bool {
+        self.quiet().waiting.contains(&thread)
+    }
+    /// In step, the state once the worker stands still.
+    fn quiet(&self) -> MutexGuard<'_, State<B>> {
+        let running = |state: &mut State<B>| matches!(state.turn, Some(Turn::Running));
+        let (state, timeout) = self
+            .changed
+            .wait_timeout_while(self.lock(), STUCK, running)
+            .unwrap_or_else(PoisonError::into_inner);
+        assert!(!timeout.timed_out(), "stuck worker");
+        state
+    }
+    fn grant(&self, mut state: MutexGuard<'_, State<B>>) {
+        if let Some(turn @ Turn::Parked) = &mut state.turn {
+            *turn = Turn::Running;
+            self.changed.notify_all();
         }
     }
     /// How far the device may run now, without passing `end`.
@@ -225,6 +293,14 @@ impl<B: Board> SimLink<B> {
     }
     /// Waits outside the lock, so tests can observe and inject meanwhile.
     fn nap(&self, mut state: MutexGuard<'_, State<B>>, until: Duration) {
+        if let Some(turn) = &mut state.turn {
+            *turn = Turn::Parked;
+            state.idle += 1;
+            self.changed.notify_all();
+            let parked = |state: &mut State<B>| matches!(state.turn, Some(Turn::Parked));
+            drop(self.changed.wait_while(state, parked));
+            return;
+        }
         let left = if state.limit.is_some() {
             state.idle += 1;
             NAP
@@ -242,6 +318,13 @@ impl<B: Board> Clock for SimLink<B> {
             + state
                 .limit
                 .map_or_else(|| self.base.elapsed(), |_| state.device.now())
+    }
+    fn waiting(&self, blocked: bool) {
+        let waiting = &mut self.lock().waiting;
+        match blocked {
+            true => waiting.push(thread::current().id()),
+            false => waiting.clear(),
+        }
     }
 }
 
@@ -279,6 +362,14 @@ impl<B: Board> SimSerialTransport<B> {
             *dst = byte
         }
         Ok(n)
+    }
+}
+impl<B: Board> Drop for SimSerialTransport<B> {
+    fn drop(&mut self) {
+        if let Some(turn) = &mut self.link.lock().turn {
+            *turn = Turn::Over
+        }
+        self.link.changed.notify_all();
     }
 }
 fn error(f: Failure) -> io::Error {

@@ -409,6 +409,7 @@ impl Input {
         snapshot: &Snapshot,
         gate: Gate,
         capabilities: &Capabilities,
+        stick: fn(StickPosition) -> StickPosition,
         now: Duration,
     ) -> Result<(), SubmitError> {
         self.tick(now);
@@ -433,8 +434,10 @@ impl Input {
         self.pending = pending;
         self.expires = Some(now.saturating_add(INPUT_TTL));
         self.live = snapshot.buttons;
-        self.sticks[0].want(snapshot.left);
-        self.sticks[1].want(snapshot.right);
+        // From here on only what the device can hold: anything finer would never
+        // compare equal to what was written, and be written forever.
+        self.sticks[0].want(stick(snapshot.left));
+        self.sticks[1].want(stick(snapshot.right));
         self.follow();
         Ok(())
     }
@@ -529,10 +532,13 @@ pub(crate) enum Gate {
 #[derive(Debug)]
 pub(crate) struct Desk {
     capabilities: Capabilities,
+    /// The position the device makes of another one.
+    stick: fn(StickPosition) -> StickPosition,
     inner: Mutex<(Gate, Input)>,
 }
 impl Desk {
-    pub fn new(capabilities: Capabilities) -> Self {
+    /// `stick` must map its own results to themselves.
+    pub fn new(capabilities: Capabilities, stick: fn(StickPosition) -> StickPosition) -> Self {
         let input = Input {
             resume: ResumePoint::default(),
             live: Buttons::NONE,
@@ -545,6 +551,7 @@ impl Desk {
         };
         Self {
             capabilities,
+            stick,
             inner: Mutex::new((Gate::Closed, input)),
         }
     }
@@ -562,7 +569,7 @@ impl Desk {
         if *gate == Gate::Closed {
             return Err(SubmitError::Closed);
         }
-        input.submit(snapshot, *gate, &self.capabilities, now)
+        input.submit(snapshot, *gate, &self.capabilities, self.stick, now)
     }
     /// Anything but `Open` also releases all input.
     pub fn set_gate(&self, gate: Gate) {

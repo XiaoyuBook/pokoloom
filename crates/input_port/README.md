@@ -127,7 +127,8 @@ let status = port.status();                // 可克隆，get() 或 wait_newer()
 - 先试 115200，再试 9600，换速率时重新打开串口。握手前后各写一次归中，清掉上次断线留下的按键。连接建立后不会自行重连。
 - 每次松键写两遍，松开其中一部分按键时也一样，因为丢失末字节的报文会连累下一帧。第二遍写完才算已松开，连按的间隔从那时算起。手动按住期间每 50 毫秒重发一次当前状态。
 - **手动与自动化交接**：协议没有可对应到某一帧的确认。交接时写两遍归中，再等 50 毫秒确认开发板没有报错，然后才交出租约；报错则停机并关闭连接，不会交接。这不等于固件确认，结果仍按 `HostWritten` 报告。
-- 动作从接受时开始计时。写按下之前若剩余不足 30 毫秒（两个报告周期），就不按下，回执为 `Skipped`。上限不要刚好填 30 毫秒。
+- 动作从接受时开始计时。写按下之前若剩余不足 30 毫秒（两个报告周期），就不按下，回执为 `Skipped`。因此 `place_hold` 与 `max_move` 最小为 45 毫秒，更小的值在连接时就拒绝（`LimitTooShort`，内含最小值）。单次移动的时长也不要贴着 30 毫秒填。
+- 摇杆每轴只有 256 级。手动输入先换算到最近的一级再处理，偏移不足半级（千分之 3 以内）按归中处理，不发送。
 - 板载脚本运行时开发板拒绝一切输入，包括松键。连接会以 `DeviceBusy` 结束，松键结果为 `Unconfirmed`。
 
 不提供：清除配对、绑定、扫描、保存设置、终端和 amiibo 命令。GL、GR 键不在 TwinJoy 的按键表中。
@@ -155,4 +156,4 @@ let status = port.status();                // 可克隆，get() 或 wait_newer()
 cargo test -p input_port
 ```
 
-`tests/properties.rs` 用虚拟时间测试状态机，`tests/worker.rs` 用真实线程加虚拟时间测试故障，`tests/manual.rs` 以同样方式测试手动控制，`tests/devices.rs` 用同一套规则检查两种开发板，`tests/easycon.rs` 用虚拟时间测试伊机控状态机，`tests/cli.rs` 运行真实可执行文件连接模拟器。属性测试失败时会打印种子，设置环境变量 `INPUT_SEED` 可重放（`tests/easycon.rs` 用 `EASYCON_SEED`），`INPUT_SEEDS` 可加大 `tests/devices.rs` 的次数。测试不打开任何串口。
+`tests/properties.rs` 用虚拟时间测试状态机，`tests/worker.rs` 用真实线程加虚拟时间测试故障，`tests/manual.rs` 以同样方式测试手动控制，`tests/devices.rs` 用同一套规则检查两种开发板（测试与串口线程严格交替运行，同一种子的结果完全相同），`tests/easycon.rs` 用虚拟时间测试伊机控状态机，`tests/cli.rs` 运行真实可执行文件连接模拟器。属性测试失败时会打印种子，设置环境变量 `INPUT_SEED` 可重放（`tests/easycon.rs` 用 `EASYCON_SEED`），`INPUT_SEEDS` 可加大 `tests/devices.rs` 的次数。测试不打开任何串口。

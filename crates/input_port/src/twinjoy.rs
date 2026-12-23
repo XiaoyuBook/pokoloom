@@ -403,6 +403,8 @@ mod tests {
         all.right = StickPosition { x: 1, y: -500 };
         let frame = Command::Pad(all).encode().0;
         assert_eq!(frame, b"D C1FF -1500 1500 D1FF 1 -750\n");
+        // No position is taken for its neighbour, or for the centre.
+        assert!((-999..=1000).all(|v| stick_units(v - 1) < stick_units(v)));
         for (command, line) in [
             (Host(HostAction::Wake), "HOST WAKE"),
             (Host(HostAction::Pause), "HOST PAUSE"),

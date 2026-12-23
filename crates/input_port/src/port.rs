@@ -1,13 +1,17 @@
 //! Public entry point: one connection, one exclusive lease, any number of stop handles.
 //! Nothing here touches the serial port; only the worker thread does.
 use crate::{
-    manual::{ActionError, ControlMode, Desk, HostAction, ResumePoint, Snapshot, SubmitError},
-    manual_session::{self, ManualSession, Operation},
+    device::{Device, Operation, TwinJoy},
+    easycon::EasyCon,
+    manual::{
+        ActionError, Capabilities, ControlMode, Desk, HostAction, ResumePoint, Snapshot,
+        SubmitError,
+    },
     policy::{Limits, Pointer, PolicyError, Request, Route, Stick},
     serial::{SerialTransport, SystemSerialTransport},
-    session::{self, DisconnectCapability, Fault, Session, StopResult},
+    session::{self, DisconnectCapability, Fault, StopResult},
     status::{Cause, LinkState, LockStatus, Owner, Status},
-    worker::{Command, Sessions, Worker},
+    worker::{Command, Worker},
 };
 use std::{
     io,
@@ -20,7 +24,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// A stop needs at most five bounded exchanges of 200 ms. Past this the worker
+/// A stop needs at most five bounded exchanges of 200 ms on TwinJoy, and at most
+/// 1.6 s on EasyCon: one call in flight, then three times two writes of 200 ms
+/// that must first fail, or 50 ms of listening. Past this the worker
 /// is stuck inside the operating system and nothing can be confirmed any more.
 const GUARD: Duration = Duration::from_secs(2);
 const CONNECT_GUARD: Duration = Duration::from_secs(10);
@@ -29,6 +35,10 @@ static CONNECTIONS: AtomicU64 = AtomicU64::new(0);
 /// Monotonic time used for transport deadlines and receipts.
 pub trait Clock: Send + Sync + 'static {
     fn now(&self) -> Instant;
+    /// The calling thread is about to block until the worker has news (`true`),
+    /// or there is news for everyone who does (`false`). Only a simulated clock
+    /// needs to know: its time must not pass while the two still talk.
+    fn waiting(&self, _blocked: bool) {}
 }
 pub struct SystemClock;
 impl Clock for SystemClock {
@@ -72,14 +82,25 @@ impl std::fmt::Debug for Timebase {
     }
 }
 
+/// The board at the other end. Everything else is the same for all of them;
+/// what differs is described by [`Capabilities`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DeviceKind {
+    /// Official TwinJoy v1.7.
+    TwinJoy,
+    /// EasyCon (伊机控) firmware. Automation takes the controller route only.
+    EasyCon,
+}
 #[derive(Clone, Debug)]
 pub struct SharedOptions {
+    pub device: DeviceKind,
     pub port: String,
     /// `None` allows manual control only.
     pub automation: Option<(Route, Limits)>,
 }
 #[derive(Clone, Debug)]
 pub struct ConnectOptions {
+    pub device: DeviceKind,
     pub port: String,
     pub route: Route,
     pub limits: Limits,
@@ -129,9 +150,11 @@ pub struct Closed {
 pub struct Info {
     /// Unique within this process; never reused by a later connection.
     pub connection: u64,
+    pub capabilities: Capabilities,
     /// The automation route, if configured.
     pub route: Option<Route>,
-    /// Known once automation has been verified while connecting.
+    /// Known once automation has been verified while connecting, if the device
+    /// tells at all.
     pub report_period: Option<Duration>,
     pub capability: DisconnectCapability,
 }
@@ -141,6 +164,9 @@ pub enum Outcome {
     Completed,
     /// The firmware counted the displacement. The screen must still be checked.
     MoveAccepted,
+    /// Too little of the hold was left for the game to notice a press, so none
+    /// was written. The input is as neutral as before.
+    Skipped,
     /// Cut short by a stop or a fault. It may have had an effect; never resent.
     Interrupted,
 }
@@ -176,9 +202,10 @@ pub(crate) struct Shared {
     pointer_asleep: AtomicBool,
     progress: Mutex<Progress>,
     changed: Condvar,
+    time: Timebase,
 }
 impl Shared {
-    fn new() -> Self {
+    fn new(time: Timebase) -> Self {
         let status = Status {
             version: 0,
             connection: CONNECTIONS.fetch_add(1, Ordering::Relaxed) + 1,
@@ -195,10 +222,16 @@ impl Shared {
                 stopped_at: None,
             }),
             changed: Condvar::new(),
+            time,
         }
     }
     fn progress(&self) -> MutexGuard<'_, Progress> {
         self.progress.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// Wakes everyone who waits; what they wait for is behind the lock.
+    fn notify(&self, _progress: &MutexGuard<'_, Progress>) {
+        self.time.clock.waiting(false);
+        self.changed.notify_all();
     }
     pub fn connection(&self) -> u64 {
         self.progress().status.connection
@@ -211,8 +244,9 @@ impl Shared {
     }
     fn request_stop(&self) {
         self.stop.store(true, Ordering::SeqCst);
-        self.progress().stopped_at.get_or_insert_with(Instant::now);
-        self.changed.notify_all();
+        let mut progress = self.progress();
+        progress.stopped_at.get_or_insert_with(Instant::now);
+        self.notify(&progress);
     }
     pub fn pointer_may_be_asleep(&self) {
         self.pointer_asleep.store(true, Ordering::SeqCst)
@@ -221,7 +255,7 @@ impl Shared {
         let mut progress = self.progress();
         if matches!(progress.phase, Phase::Connecting) {
             progress.phase = Phase::Ready(info);
-            self.changed.notify_all();
+            self.notify(&progress);
         }
     }
     /// Publish if anything but the version differs. Nothing follows the end.
@@ -233,7 +267,7 @@ impl Shared {
         }
         status.version += 1;
         progress.status = status;
-        self.changed.notify_all();
+        self.notify(&progress);
     }
     /// The first report wins, so repeated stops always see the same result.
     pub fn close(&self, closed: Closed) -> Closed {
@@ -249,7 +283,7 @@ impl Shared {
             owner: Owner::None,
             manual: None,
         };
-        self.changed.notify_all();
+        self.notify(&progress);
         closed
     }
     /// Wait until `poll` answers. Returns `None` after `timeout`. Once a stop
@@ -277,6 +311,7 @@ impl Shared {
             if started.elapsed() >= timeout {
                 return None;
             }
+            self.time.clock.waiting(true);
             progress = self
                 .changed
                 .wait_timeout(progress, left)
@@ -327,9 +362,9 @@ impl<T> Reply<T> {
     }
     pub fn send(self, answer: T) {
         // Under the same lock as the waiters, so none can miss it.
-        let _progress = self.shared.progress();
+        let progress = self.shared.progress();
         *self.slot() = Some(answer);
-        self.shared.changed.notify_all();
+        self.shared.notify(&progress);
     }
     /// `Err(true)` after a timeout, `Err(false)` if the connection ended first.
     fn wait(self, timeout: Duration) -> Result<T, bool> {
@@ -379,7 +414,14 @@ impl InputPort {
         clock: impl Clock,
     ) -> Result<Self, ConnectError> {
         let automation = Some((options.route, options.limits));
-        Self::launch(options.port, automation, false, transport, clock)
+        Self::launch(
+            options.device,
+            options.port,
+            automation,
+            false,
+            transport,
+            clock,
+        )
     }
     /// One connection for both a person and automation, never at the same time.
     /// Starts on the manual side, so the console need not be connected yet.
@@ -393,11 +435,17 @@ impl InputPort {
         transport: impl SerialTransport,
         clock: impl Clock,
     ) -> Result<(Self, ManualGrant), ConnectError> {
-        let port = Self::launch(options.port, options.automation, true, transport, clock)?;
+        let SharedOptions {
+            device,
+            port,
+            automation,
+        } = options;
+        let port = Self::launch(device, port, automation, true, transport, clock)?;
         let grant = ManualGrant(port.shared.clone());
         Ok((port, grant))
     }
     fn launch(
+        device: DeviceKind,
         name: String,
         automation: Option<(Route, Limits)>,
         manual: bool,
@@ -405,21 +453,25 @@ impl InputPort {
         clock: impl Clock,
     ) -> Result<Self, ConnectError> {
         let route = automation.map(|(route, _)| route);
-        let session = automation
-            .map(|(route, limits)| Session::new(route, limits))
-            .transpose()
-            .map_err(ConnectError::Policy)?;
-        let desk = Arc::new(Desk::new(manual_session::CAPABILITIES));
-        let manual = manual.then(|| ManualSession::new(desk.clone()));
-        let shared = Arc::new(Shared::new());
+        let desk = Arc::new(match device {
+            DeviceKind::TwinJoy => Desk::new(TwinJoy::CAPABILITIES, TwinJoy::stick),
+            DeviceKind::EasyCon => Desk::new(EasyCon::CAPABILITIES, EasyCon::stick),
+        });
+        let manual = manual.then(|| desk.clone());
+        let device: Box<dyn Device> = match device {
+            DeviceKind::TwinJoy => {
+                Box::new(TwinJoy::new(automation, manual).map_err(ConnectError::Policy)?)
+            }
+            DeviceKind::EasyCon => {
+                Box::new(EasyCon::new(automation, manual).map_err(ConnectError::Policy)?)
+            }
+        };
         let time = Timebase::new(clock);
+        let shared = Arc::new(Shared::new(time.clone()));
         let (commands, receiver) = mpsc::channel();
         let worker = Worker::new(
-            Sessions {
-                automation: session,
-                manual,
-                route,
-            },
+            device,
+            route,
             transport,
             time.clone(),
             shared.clone(),
@@ -428,7 +480,7 @@ impl InputPort {
         );
         thread::Builder::new()
             .name("input-port".into())
-            .spawn(move || worker.run(&name))
+            .spawn(move || worker.run(name))
             .map_err(|_| ConnectError::Thread)?;
         let settled = shared.wait(CONNECT_GUARD, |progress| match progress.phase {
             Phase::Connecting => None,
@@ -662,7 +714,8 @@ impl ManualLease {
     pub fn poll(&self) {
         let _ = self.commands.send(Command::Poll);
     }
-    /// Release all input. Success means the firmware has confirmed it.
+    /// Release all input. Success means it got as far as the device can tell,
+    /// see [`Capabilities::best_release`].
     pub fn release(mut self) -> Result<(), ActionError> {
         self.held = false;
         call(&self.shared, &self.commands, CONNECT_GUARD, |reply| {

@@ -8,7 +8,7 @@ use super::{
 use crate::{
     device::{Device, Event, ManualView, Operation, Side},
     link::{Error, Io, WriteResult},
-    manual::{ActionError, Capabilities, ControlMode, Desk, HostLink},
+    manual::{ActionError, Capabilities, ControlMode, Desk, HostLink, StickPosition},
     policy::{Limits, PolicyError, Request, Route},
     port::Outcome,
 };
@@ -27,6 +27,9 @@ pub(crate) struct EasyCon {
 }
 impl EasyCon {
     pub const CAPABILITIES: Capabilities = pad::CAPABILITIES;
+    pub fn stick(position: StickPosition) -> StickPosition {
+        pad::nearest(position)
+    }
 
     pub fn new(
         automation: Option<(Route, Limits)>,

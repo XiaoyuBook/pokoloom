@@ -3,7 +3,9 @@
 use crate::{
     ReceivedLine,
     link::{Error, Fault, Io, PendingOpen, PendingWrite, Receipt, StopResult, WriteResult},
-    manual::{ActionError, Capabilities, ControlMode, Desk, HostAction, HostLink, PadState},
+    manual::{
+        ActionError, Capabilities, ControlMode, Desk, HostAction, HostLink, PadState, StickPosition,
+    },
     manual_session::{self, ManualSession},
     policy::{Limits, PolicyError, Request, Route},
     port::Outcome,
@@ -120,6 +122,10 @@ pub(crate) struct TwinJoy {
 }
 impl TwinJoy {
     pub const CAPABILITIES: Capabilities = manual_session::CAPABILITIES;
+    /// Every position has a value of its own on the wire.
+    pub fn stick(position: StickPosition) -> StickPosition {
+        position
+    }
 
     pub fn new(
         automation: Option<(Route, Limits)>,
@@ -373,8 +379,11 @@ mod tests {
         let reply = b"HID-K muted=0\nHID-M muted=0\n";
         let ms = Duration::from_millis;
         for split in 0..=reply.len() {
-            let mut device =
-                TwinJoy::new(None, Some(Arc::new(Desk::new(TwinJoy::CAPABILITIES)))).unwrap();
+            let mut device = TwinJoy::new(
+                None,
+                Some(Arc::new(Desk::new(TwinJoy::CAPABILITIES, TwinJoy::stick))),
+            )
+            .unwrap();
             device.start(Side::Manual, ms(0)).unwrap();
             assert!(matches!(device.next_io(ms(0)), Some(Io::Open(_))));
             device.on_open_result(OPEN_ID, true, ms(0));
@@ -391,7 +400,7 @@ mod tests {
     }
     #[test]
     fn an_endless_line_is_a_failed_read() {
-        let desk = Arc::new(Desk::new(TwinJoy::CAPABILITIES));
+        let desk = Arc::new(Desk::new(TwinJoy::CAPABILITIES, TwinJoy::stick));
         let mut device = TwinJoy::new(None, Some(desk)).unwrap();
         device.start(Side::Manual, Duration::ZERO).unwrap();
         device.next_io(Duration::ZERO);

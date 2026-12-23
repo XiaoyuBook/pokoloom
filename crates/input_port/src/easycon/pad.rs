@@ -124,17 +124,20 @@ impl PadState {
     };
 }
 
-/// The hat has no value for opposite directions. They cancel out, and the
-/// result says so: what is missing in it was not pressed.
-pub(super) fn expressible(mut state: manual::PadState) -> manual::PadState {
+/// The hat has no value for opposite directions, which only meet while one is
+/// still owed its shortest hold. The one already `written` stays, the other
+/// waits; what is missing in the result was not pressed.
+pub(super) fn expressible(
+    mut state: manual::PadState,
+    written: manual::PadState,
+) -> manual::PadState {
     use manual::PadButton::*;
-    let mut buttons = state.buttons;
     for (a, b) in [(Up, Down), (Left, Right)] {
-        if buttons.contains(a) && buttons.contains(b) {
-            buttons = buttons.iter().filter(|x| ![a, b].contains(x)).collect()
+        if state.buttons.contains(a) && state.buttons.contains(b) {
+            let waits = if written.buttons.contains(b) { a } else { b };
+            state.buttons = state.buttons.iter().filter(|x| *x != waits).collect()
         }
     }
-    state.buttons = buttons;
     state
 }
 impl From<&manual::PadState> for PadState {
@@ -184,13 +187,44 @@ impl From<&manual::PadState> for PadState {
     }
 }
 
+/// The position that is meant by whatever the report makes of `position`.
+/// Close to the centre that is the centre itself.
+pub(crate) fn nearest(position: manual::StickPosition) -> manual::StickPosition {
+    let full = i32::from(manual::StickPosition::FULL);
+    let on_wire = StickPos::scaled(position.x.into(), position.y.into(), full);
+    let per_mille = |wire: u8| {
+        let steps = i32::from(wire) - 128;
+        let span = if steps < 0 { 128 } else { 127 };
+        (steps * full / span) as i16
+    };
+    manual::StickPosition {
+        x: per_mille(on_wire.x),
+        y: -per_mille(on_wire.y),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use manual::PadButton as Key;
 
     #[test]
-    fn every_supported_button_has_its_own_place_and_opposites_cancel() {
+    fn a_position_and_its_nearest_are_the_same_to_the_board() {
+        let on_wire = |p: manual::StickPosition| StickPos::scaled(p.x.into(), p.y.into(), 1000);
+        for v in -1000..=1000 {
+            for (x, y) in [(v, 0), (0, v), (v, -v), (1000, v)] {
+                let position = manual::StickPosition { x, y };
+                let near = nearest(position);
+                assert_eq!(on_wire(near), on_wire(position), "{position:?}");
+                assert_eq!(nearest(near), near);
+                let centred = on_wire(position) == StickPos::CENTER;
+                assert_eq!(near == Default::default(), centred, "{position:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn every_supported_button_has_its_own_place_and_opposites_take_turns() {
         let one = |key| {
             PadState::from(&manual::PadState {
                 buttons: manual::Buttons::NONE.with(key),
@@ -208,21 +242,27 @@ mod tests {
             let supported = CAPABILITIES.buttons.contains(key);
             assert_eq!(one(key) == PadState::NEUTRAL, !supported, "{key:?}");
         }
-        for (keys, left, hat) in [
-            (vec![Key::Up, Key::Left], 2, Hat::UpLeft),
-            (vec![Key::Up, Key::Right], 2, Hat::UpRight),
-            (vec![Key::Down, Key::Left], 2, Hat::DownLeft),
-            (vec![Key::Down, Key::Right], 2, Hat::DownRight),
-            (vec![Key::Up, Key::Down], 0, Hat::Center),
-            (vec![Key::Up, Key::Down, Key::Right], 1, Hat::Right),
-            (vec![Key::Left, Key::Right, Key::Down], 1, Hat::Down),
+        for (keys, before, hat) in [
+            (vec![Key::Up, Key::Left], None, Hat::UpLeft),
+            (vec![Key::Up, Key::Right], None, Hat::UpRight),
+            (vec![Key::Down, Key::Left], None, Hat::DownLeft),
+            (vec![Key::Down, Key::Right], None, Hat::DownRight),
+            (vec![Key::Up, Key::Down], None, Hat::Up),
+            (vec![Key::Up, Key::Down], Some(Key::Up), Hat::Up),
+            (vec![Key::Up, Key::Down], Some(Key::Down), Hat::Down),
+            (vec![Key::Left, Key::Right], Some(Key::Right), Hat::Right),
+            (vec![Key::Left, Key::Right, Key::Down], None, Hat::DownLeft),
         ] {
-            let state = expressible(manual::PadState {
+            let state = |keys: Vec<Key>| manual::PadState {
                 buttons: keys.into_iter().collect(),
                 ..Default::default()
-            });
-            assert_eq!(state.buttons.iter().count(), left);
-            assert_eq!(PadState::from(&state).hat, hat);
+            };
+            let shown = expressible(state(keys), state(before.into_iter().collect()));
+            assert_eq!(PadState::from(&shown).hat, hat);
+            // The result admits what is missing.
+            let shown = shown.buttons;
+            assert!(!(shown.contains(Key::Up) && shown.contains(Key::Down)));
+            assert!(!(shown.contains(Key::Left) && shown.contains(Key::Right)));
         }
     }
 }

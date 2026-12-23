@@ -4,7 +4,7 @@
 use input_port::{
     easycon::sim::SimEasyCon,
     manual::LinkLoss,
-    policy::{Button, Limits, PlaceTap, Pointer, Route, Stick},
+    policy::{Button, Limits, PlaceTap, Pointer, PolicyError, Route, Stick},
     port::{
         Action, Clock, CloseReason, Closed, ConnectError, ConnectOptions, DeviceKind, Error,
         InputPort, Lease, Outcome, StopHandle,
@@ -51,8 +51,8 @@ const HELP: &str = "\
 六项上限（全部必填，没有默认值）：
   --route <controller|mouse>    路线
   --place-button <A|R|L>        放置键：controller 用 A，mouse 用 R 或 L
-  --place-hold-ms <毫秒>        放置按住时长，最长 150
-  --max-move-ms <毫秒>          单次移动最长时间
+  --place-hold-ms <毫秒>        放置按住时长，最长 150，easycon 最短 45
+  --max-move-ms <毫秒>          单次移动最长时间，easycon 不能小于 45
   --max-axis <1..1500>          摇杆最大幅度
   --max-nudge <单位>            单次最大位移
   --mouse-gain <10..1000>       鼠标增益
@@ -477,6 +477,11 @@ fn run() -> u8 {
         Err(ConnectError::Open(kind)) => {
             say!("无法打开串口（{kind}）");
             return FAILED;
+        }
+        Err(ConnectError::Policy(PolicyError::LimitTooShort { minimum })) => {
+            let minimum = minimum.as_millis();
+            say!("上限过小，未连接：--place-hold-ms 与 --max-move-ms 都不能小于 {minimum}");
+            return USAGE;
         }
         Err(ConnectError::Policy(policy)) => {
             say!("上限无效，未连接（{policy:?}）");

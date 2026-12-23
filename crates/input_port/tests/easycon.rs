@@ -548,10 +548,6 @@ fn policy_boundaries() {
             ..limits()
         },
         Limits {
-            place_hold: ms(29),
-            ..limits()
-        },
-        Limits {
             place_hold: ms(151),
             ..limits()
         },
@@ -561,6 +557,25 @@ fn policy_boundaries() {
         },
     ] {
         assert!(Session::new(bad).is_err());
+    }
+    // Two reports exactly would be over before anything could be pressed.
+    let minimum = ms(45);
+    for n in 1..=60 {
+        let short = [
+            Limits {
+                place_hold: ms(n),
+                ..limits()
+            },
+            Limits {
+                max_move: ms(n),
+                ..limits()
+            },
+        ];
+        for limits in short {
+            let refused = Session::new(limits).err();
+            let expected = PolicyError::LimitTooShort { minimum };
+            assert_eq!(refused, (ms(n) < minimum).then_some(expected), "{n}");
+        }
     }
     let (mut r, lease) = Rig::ready();
     let tiny = |x| {
