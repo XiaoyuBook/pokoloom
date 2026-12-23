@@ -320,6 +320,8 @@ macro_rules! on_each_device {
 }
 on_each_device! {
     a_tap_is_seen_twice_at_any_phase
+    quick_taps_stay_apart
+    a_release_cut_by_a_stop_is_still_a_release
     input_lapses_and_locks_end_on_time
     long_locks_survive_a_silent_interface
     the_sides_exclude_each_other_and_change_only_through_neutral
@@ -344,6 +346,52 @@ fn a_tap_is_seen_twice_at_any_phase<B: Board>() {
         assert!((2..=3).contains(&pressed), "{phase}: {pressed}");
         assert!(r.last().is_neutral());
     }
+}
+
+fn quick_taps_stay_apart<B: Board>() {
+    for phase in 0..15 {
+        // With and without something else that stays down throughout.
+        for other in [&[][..], &[PadButton::B]] {
+            let (r, lease) = Rig::<B>::new();
+            let both: Vec<_> = other.iter().copied().chain([PadButton::A]).collect();
+            lease.submit(&hold(1, other)).unwrap();
+            r.advance(60 + phase);
+            let start = r.link.time();
+            for (seq, keys) in [(2, &both[..]), (3, other), (4, &both), (5, other)] {
+                lease.submit(&hold(seq, keys)).unwrap();
+                r.advance(1);
+            }
+            r.advance(250);
+            let seen = r.since(start);
+            let runs: Vec<_> = seen
+                .chunk_by(|a, b| a.keys.contains(&PadButton::A) == b.keys.contains(&PadButton::A))
+                .map(|run| (run[0].keys.contains(&PadButton::A), run.len()))
+                .collect();
+            let presses = runs.iter().filter(|(down, _)| *down).count();
+            assert_eq!(presses, 2, "{phase}: {runs:?}");
+            assert!(runs[1..].iter().all(|(_, n)| *n >= 2), "{runs:?}");
+            assert!(
+                seen.iter()
+                    .all(|s| other.iter().all(|k| s.keys.contains(k)))
+            );
+        }
+    }
+}
+
+fn a_release_cut_by_a_stop_is_still_a_release<B: Board>() {
+    let (r, lease) = Rig::<B>::new();
+    lease.submit(&hold(1, &[PadButton::A])).unwrap();
+    r.advance(40);
+    let released = thread::scope(|scope| {
+        let call = scope.spawn(|| lease.release());
+        // On EasyCon this leaves it waiting for a complaint of the board.
+        thread::sleep(ms(20));
+        r.port.stop_handle().request();
+        r.advance(100);
+        call.join().unwrap()
+    });
+    assert_eq!(released, Ok(()));
+    assert_eq!(r.finish().release, B::BEST);
 }
 
 fn input_lapses_and_locks_end_on_time<B: Board>() {
@@ -879,19 +927,26 @@ fn easycon_refuses_opposite_directions_but_a_quick_change_still_works() {
     let refused = lease.submit(&half_locked);
     assert_eq!(refused, Err(SubmitError::OppositeDirections));
     // Both taps are owed their minimum hold, and the hat can show only one.
-    let start = r.link.time();
-    lease.submit(&hold(6, &[Up])).unwrap();
-    r.advance(1);
-    lease.submit(&hold(7, &[Down])).unwrap();
-    lease.submit(&hold(8, &[])).unwrap();
-    r.advance(200);
-    let hats: Vec<_> = r.link.with_device(|d| {
-        let after = d.samples().iter().filter(|s| s.at > start);
-        after.map(|s| s.report.hat).collect()
-    });
-    let down = hats.iter().filter(|hat| **hat == 4).count();
-    assert!((2..=3).contains(&down), "{hats:?}");
-    assert_eq!(*hats.last().unwrap(), 8);
+    // The second may even come before anything of the first was written.
+    for (seq, delay) in [(6, 1), (9, 0)] {
+        let start = r.link.time();
+        lease.submit(&hold(seq, &[Up])).unwrap();
+        if delay > 0 {
+            r.advance(delay)
+        }
+        lease.submit(&hold(seq + 1, &[Down])).unwrap();
+        lease.submit(&hold(seq + 2, &[])).unwrap();
+        r.advance(200);
+        let hats: Vec<_> = r.link.with_device(|d| {
+            let after = d.samples().iter().filter(|s| s.at > start);
+            after.map(|s| s.report.hat).collect()
+        });
+        for direction in [0, 4] {
+            let seen = hats.iter().filter(|hat| **hat == direction).count();
+            assert!((2..=3).contains(&seen), "{hats:?}");
+        }
+        assert_eq!(*hats.last().unwrap(), 8);
+    }
 }
 
 /// A changed state that loses its last byte takes effect, or is complained
@@ -906,7 +961,8 @@ fn easycon_partial_release_survives_a_lost_byte() {
         assert_eq!(r.report().buttons, 6);
         r.link.inject(EasyFault::LoseByte(lost));
         lease.submit(&locked(2, 1, PadButton::B, 60_000)).unwrap();
-        r.advance(400);
+        // Not left to the next repetition, 50 ms later.
+        r.advance(1);
         assert_eq!(r.report().buttons & 4, 0, "byte {lost}");
         // And the full release, which nothing would follow.
         let (r, lease) = easycon();
@@ -922,25 +978,29 @@ fn easycon_partial_release_survives_a_lost_byte() {
 /// The board objects to the release that precedes a handover.
 #[test]
 fn easycon_never_hands_over_after_a_refused_release() {
-    let (r, lease) = easycon();
-    lease.submit(&hold(1, &[PadButton::A])).unwrap();
-    r.advance(40);
-    r.link.inject(EasyFault::Script(true));
-    drop(lease);
-    assert_eq!(r.automate().unwrap_err(), Error::Closed);
-    r.advance(1700);
-    let closed = r.finish();
-    assert_eq!(closed.reason, CloseReason::Fault(Fault::Refused));
-    assert_eq!(closed.release, StopResult::Unconfirmed);
-    assert_eq!(r.report().buttons, 4, "still held, and said so");
-    assert!(matches!(
-        r.port.status().get().link,
-        LinkState::Ended {
-            cause: Cause::DeviceBusy,
-            ..
-        }
-    ));
-    assert_eq!(r.opens().len(), 1);
+    // At once, or as late as an adapter at 9600 baud may deliver it.
+    for delay in [0, 40] {
+        let (r, lease) = easycon();
+        lease.submit(&hold(1, &[PadButton::A])).unwrap();
+        r.advance(40);
+        r.link.inject(EasyFault::Script(true));
+        r.link.inject(EasyFault::DelayReply(ms(delay)));
+        drop(lease);
+        assert_eq!(r.automate().unwrap_err(), Error::Closed);
+        r.advance(1700);
+        let closed = r.finish();
+        assert_eq!(closed.reason, CloseReason::Fault(Fault::Refused));
+        assert_eq!(closed.release, StopResult::Unconfirmed);
+        assert_eq!(r.report().buttons, 4, "still held, and said so");
+        assert!(matches!(
+            r.port.status().get().link,
+            LinkState::Ended {
+                cause: Cause::DeviceBusy,
+                ..
+            }
+        ));
+        assert_eq!(r.opens().len(), 1);
+    }
 }
 
 /// At 9600 baud a packet takes 8 ms. Whatever the interface does, a stop must
