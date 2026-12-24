@@ -6,6 +6,10 @@ local-assets/
 assets/local/
 captures/
 recordings/
+calibrations/
+calibration-local/
+eval-outputs/
+*.pklrec
 
 # Local caches, logs, and temporary outputs
 .cache/

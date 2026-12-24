@@ -1,0 +1,61 @@
+# 岛屿编辑器
+
+在三维网格里规划建筑的 React 组件，读写 [Blueprint JSON 1.0.0](../../docs/blueprint-schema.md)。它只修改计划，不发送任何设备输入；“从规划中删除”与实机拆除无关。
+
+```bash
+npm ci
+npm run dev        # 演示页
+npm run typecheck && npm test && npm run build
+```
+
+## 使用
+
+```tsx
+import { EditorSession, IslandEditor, readCatalog, vec } from "@pokoloom/island-editor";
+import "@pokoloom/island-editor/style.css";
+
+// 会话放在组件外，切换页面后计划和撤销记录仍在。
+const session = EditorSession.empty(readCatalog(catalogJson), vec(24, 8, 24));
+<IslandEditor session={session} host={host} assetPack={source} />;
+```
+
+- `host` 提供打开、保存和选择素材包文件夹，默认使用浏览器文件框。桌面软件可换成系统对话框。
+- `session.setSite({ confirmed, empty })` 传入现场核对结果。没有列出的格子一律按未知显示，不会当成空地或已完成。
+- 只需要规则、不需要画面时，从 `@pokoloom/island-editor/core` 导入，它不依赖 React 和 Three.js。
+- 本组件的检查用于即时提示。施工前仍须用 `loom_core` 校验蓝图和目录。
+
+## 坐标
+
+x 向右，y 向上，z 朝向复位视角的近侧。物件的 `at` 是旋转后占地的最小角。角度按俯视顺时针计算，Three.js 绕 y 的正角是逆时针，所以换算时取负，只在 `src/render/orientation.ts` 处理一次。
+
+默认模型 0° 时正面朝 +z。目录没有定义正面，这是显示上的约定，尚未与游戏画面核对。
+
+## 素材包（实验，格式 0.1）
+
+素材包是一个本地文件夹，根目录放 `pack.json`。[`demo/sample-pack`](demo/sample-pack) 是完全原创的最小示例。
+
+```json
+{
+  "format": "pokoloom-asset-pack",
+  "format_version": "0.1",
+  "name": "我的素材",
+  "assets": {
+    "pokopia:sample/blk_brick": { "texture": "textures/brick.png" },
+    "pokopia:sample/wall_lamp_01": { "model": "models/lamp.gltf" },
+    "pokopia:sample/blk_paint_tile": { "color": "#7fa3a0" }
+  }
+}
+```
+
+键是素材目录里的 `asset_key`，每项至少写一个字段：
+
+| 字段 | 内容 |
+| --- | --- |
+| `color` | `#RRGGBB` 主色，与贴图或模型同时使用时相乘 |
+| `texture` | png、jpg 或 webp，边长不超过 4096 像素。每格铺一次，与 `model` 同时出现时忽略 |
+| `model` | glTF 2.0（`.gltf` 或 `.glb`），不超过 5 万个三角形，不支持动画、Draco 和 KTX2 |
+
+- 素材包只影响外观。模型等比缩放到目录尺寸内，底面居中，正面应朝 +z；出现尺寸、旋转等其他字段时，该项无效。
+- 路径只能是包内相对路径。网址、绝对路径、盘符、反斜杠和 `..` 都会被拒绝，glTF 内部引用同样检查。glTF 可以内嵌 base64 数据，`.glb` 必须自包含。单个文件不超过 32 MiB。
+- 某一项缺失或损坏时，对应物件退回默认外观，并在界面列出原因。
+- 自己导入的素材请放在仓库已忽略的 `resourcepacks/`，不要提交。

@@ -1,0 +1,36 @@
+{
+  "catalog_id": "test",
+  "catalog_version": "1",
+  "coordinate_system": {
+    "axes": [
+      "width_x",
+      "height_y",
+      "depth_z"
+    ],
+    "rotation_axis": "y_cw",
+    "rotations_deg": [
+      0,
+      90,
+      180,
+      270
+    ],
+    "units": "grid_cell"
+  },
+  "geometry_authority": "catalog",
+  "items": [],
+  "placeables": [],
+  "recipes": [],
+  "schema_version": "1.0.0",
+  "sources": [
+    {
+      "source_id": "s",
+      "name": "Fixture",
+      "kind": "original_sample",
+      "license": "GPL-3.0-or-later",
+      "upstream_repo": null,
+      "upstream_commit": null,
+      "notes": "image_url icon.pngx test.svg_2",
+      "attribution": null
+    }
+  ]
+}

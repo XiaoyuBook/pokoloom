@@ -1,0 +1,12 @@
+{
+  "catalog_id": "pokopia-original-sample",
+  "catalog_version": "1.0.0-sample",
+  "source_id": "pokoloom_original_sample",
+  "name": "PokoLoom Original Legal Sample Set",
+  "license": "GPL-3.0-or-later",
+  "kind": "original_sample",
+  "upstream_repo": null,
+  "upstream_commit": null,
+  "attribution": "PokoLoom Contributors",
+  "notes": "Original synthetic sample covering geometry, rotation, batch BOM, cycles, wildcard ingredients, and warning boundaries."
+}

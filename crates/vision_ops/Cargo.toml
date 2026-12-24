@@ -1,0 +1,26 @@
+[package]
+name = "vision_ops"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+specta = [
+    "dep:specta",
+]
+
+[dependencies]
+fast_image_resize = "6.2.0"
+image = { version = "0.25.10", default-features = false, features = ["bmp", "jpeg", "png"] }
+rustfft = "6.4.1"
+yuv = "0.8.21"
+zune-jpeg = "0.5.15"
+
+[dependencies.serde]
+workspace = true
+
+[dependencies.specta]
+workspace = true
+optional = true

@@ -1,0 +1,43 @@
+/* 演示页外壳。组件样式不依赖这里；浅色数值与桌面软件一致，用于检查组件。 */
+:root[data-theme="light"] {
+  --pl-bg: #e8edeb;
+  --pl-surface: #f6f9f8;
+  --pl-surface-2: #dae2df;
+  --pl-text: #16211f;
+  --pl-muted: #4a5b58;
+  --pl-border: #b3c0bc;
+  --pl-accent: #0b6451;
+  --pl-plan: #7a4f00;
+  --pl-danger: #b3202a;
+  color-scheme: light;
+}
+:root {
+  color-scheme: dark;
+}
+body {
+  margin: 0;
+  font-family:
+    "HarmonyOS Sans SC", "Noto Sans SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
+}
+#root {
+  display: flex;
+  flex-direction: column;
+  height: 100dvh;
+}
+.demo-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 14px;
+  padding: 4px 12px;
+  background: var(--pl-bg, #12181b);
+  color: var(--pl-muted, #8fa09c);
+  font-size: 12px;
+}
+.demo-bar select {
+  font: inherit;
+}
+.demo-editor {
+  flex: 1;
+  min-height: 0;
+}
