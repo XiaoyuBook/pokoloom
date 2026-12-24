@@ -526,12 +526,63 @@ fn release_window_requires_real_late_read_and_preserves_lease_contract() {
 fn reply_batches_fault_a_pending_release_without_reentering_ready() {
     for reply in [[0xFF, 15], [15, 0xFF], [0xFE, 0xFF]] {
         let (mut r, _lease) = pending_automatic_release();
-        r.s.on_bytes(r.link, &reply, r.d.now());
+        let release_at = r.d.now();
+        assert_eq!(r.events(), []);
+        r.s.tick(release_at + ms(80));
+        assert_eq!(r.s.state(), State::Releasing, "reply batch {reply:?}");
+        r.s.on_bytes(r.link, &reply, release_at + ms(50));
         assert_eq!(r.s.state(), State::Stopping, "reply batch {reply:?}");
+        assert_eq!(r.events(), []);
         r.run(ms(200));
         assert!(!matches!(r.s.state(), State::Ready | State::Releasing));
         assert_eq!(r.d.report(), Report::NEUTRAL, "reply batch {reply:?}");
     }
+}
+
+#[test]
+fn late_refusal_after_release_window_never_claims_host_written() {
+    let (mut r, lease) = Rig::ready();
+    r.request(&lease, place(1)).unwrap();
+    let start = r.d.now();
+    r.run(ms(44));
+    r.d.inject(Injection::Script(true));
+    r.d.advance_to(start + ms(45));
+    assert!(r.step());
+    assert!(r.step());
+    let release_at = r.d.now();
+    assert_eq!(r.s.state(), State::Releasing);
+    assert_eq!(r.events(), []);
+
+    r.d.advance_to(release_at + ms(60));
+    let bytes = r.d.read_at(release_at + ms(60)).unwrap();
+    assert_eq!(bytes, [0xFE, 0xFE]);
+    r.s.on_bytes(r.link, &bytes, release_at + ms(60));
+    assert_eq!(r.s.state(), State::Stopping);
+    assert_eq!(r.events(), []);
+
+    r.run(ms(200));
+    assert_eq!(r.s.state(), State::Invalid(Fault::Refused));
+    let events = r.events();
+    assert!(events.iter().any(|event| {
+        matches!(
+            event,
+            Event::Finished(Receipt {
+                release_result: ReleaseResult::Unconfirmed,
+                ..
+            })
+        )
+    }));
+    assert!(!events.iter().any(|event| {
+        matches!(
+            event,
+            Event::Finished(Receipt {
+                release_result: ReleaseResult::HostWritten,
+                ..
+            })
+        )
+    }));
+    assert!(events.contains(&Event::Stopped(ReleaseResult::Unconfirmed)));
+    assert_eq!(r.d.report().buttons, A);
 }
 
 #[test]
