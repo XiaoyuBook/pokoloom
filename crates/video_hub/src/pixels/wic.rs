@@ -147,17 +147,13 @@ pub(super) fn transcode_jpeg_scaled(
     // 安全性：`wic_stream` 仅在本函数调用栈内借用 `jpeg` 内存，返回前释放全部 COM 对象。
     unsafe {
         let wic_stream = factory.CreateStream().map_err(backend)?;
-        wic_stream
-            .InitializeFromMemory(jpeg)
-            .map_err(backend)?;
+        wic_stream.InitializeFromMemory(jpeg).map_err(backend)?;
         let decoder = factory
             .CreateDecoderFromStream(&wic_stream, ptr::null(), WICDecodeMetadataCacheOnDemand)
             .map_err(backend)?;
         let frame = decoder.GetFrame(0).map_err(backend)?;
         let (mut src_w, mut src_h) = (0_u32, 0_u32);
-        frame
-            .GetSize(&mut src_w, &mut src_h)
-            .map_err(backend)?;
+        frame.GetSize(&mut src_w, &mut src_h).map_err(backend)?;
         if src_w == 0 || src_h == 0 {
             return Err(VideoError::InvalidFrame);
         }
