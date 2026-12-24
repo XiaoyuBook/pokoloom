@@ -77,6 +77,12 @@ pub(crate) fn within(items: &[Item], limit: usize) -> Pairs {
     debug_assert!(items.windows(2).all(|w| w[0].id < w[1].id));
     if let Some(total) = all_overlap_total(items) {
         work(items.len());
+        if limit == 0 {
+            return Pairs {
+                listed: Vec::new(),
+                total,
+            };
+        }
         let mut listed = Vec::with_capacity(limit.min(items.len()));
         'outer: for i in 0..items.len() {
             for j in i + 1..items.len() {
@@ -129,6 +135,12 @@ pub(crate) fn between(primary: &[Item], secondary: &[Item], limit: usize) -> Pai
     debug_assert!(secondary.windows(2).all(|w| w[0].id < w[1].id));
     if all_overlap_between(primary, secondary) {
         work(primary.len() + secondary.len());
+        if limit == 0 {
+            return Pairs {
+                listed: Vec::new(),
+                total: (primary.len() as u64) * (secondary.len() as u64),
+            };
+        }
         let mut listed =
             Vec::with_capacity(limit.min(primary.len().saturating_mul(secondary.len())));
         'outer: for a in primary {
@@ -182,6 +194,12 @@ pub(crate) fn opposing(a: &[Item], b: &[Item], limit: usize) -> Pairs {
         .map_or(0, |id| id + 1);
     if all_overlap_between(a, b) {
         work(a.len() + b.len());
+        if limit == 0 {
+            return Pairs {
+                listed: Vec::new(),
+                total: (a.len() as u64) * (b.len() as u64),
+            };
+        }
         let mut all: Vec<_> = a.iter().chain(b).collect();
         all.sort_unstable_by_key(|item| item.id);
         let mut listed = Vec::new();
@@ -198,6 +216,12 @@ pub(crate) fn opposing(a: &[Item], b: &[Item], limit: usize) -> Pairs {
             }
         }
         let total = (a.len() as u64) * (b.len() as u64);
+        if limit == 0 {
+            return Pairs {
+                listed: Vec::new(),
+                total,
+            };
+        }
         listed.truncate(limit);
         return Pairs { listed, total };
     }
