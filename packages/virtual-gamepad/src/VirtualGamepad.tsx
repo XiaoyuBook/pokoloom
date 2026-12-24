@@ -262,6 +262,7 @@ function StopBanner({ view }: { view: SessionView }) {
 
 const NOTICE_TEXT: Record<SessionNotice, string> = {
   submitFailed: "刚才的输入没有得到确认，已清除本地输入和锁定。",
+  oppositeDirections: "这个设备不能同时按住相反的方向，已清除本地输入和锁定。",
   busy: "刚才设备由自动施工占用，手动按键没有生效。",
   detached: "控制权已转到重新载入的界面，这里的按键不再生效。",
   lockLost: "锁定没有在设备上生效，或未继续生效，请看准后重新锁定。",
@@ -282,7 +283,9 @@ function Notice({ view }: { view: SessionView }) {
     waiting ??
     (releasePending && notice === "submitFailed"
       ? "刚才的输入没有得到确认。"
-      : notice && NOTICE_TEXT[notice]);
+      : releasePending && notice === "oppositeDirections"
+        ? "这个设备不能同时按住相反的方向。"
+        : notice && NOTICE_TEXT[notice]);
   const pending = !controller.error && !occupied && !waiting && releasePending;
   return (
     <div role="status">
@@ -344,7 +347,7 @@ function Console({ session, view, settings, onEdit, hasPad }: ConsoleProps) {
       </div>
       {missing && <p className="pl-hint">画成虚线的按键不可用：{missing}。</p>}
       {device?.capabilities.holdsOnLinkLoss && (
-        <p className="pl-hint">这个设备断线后不会自己松键。拔线前先按急停或断开。</p>
+        <p className="pl-hint">这个设备断线后会一直按着最后的键。拔线前先按急停或断开；意外断线时，拔掉开发板的电。</p>
       )}
       {!ready && controller.connection === "disconnected" && device && (
         <p className="pl-hint">连接后可用鼠标、触屏或键盘操作。</p>

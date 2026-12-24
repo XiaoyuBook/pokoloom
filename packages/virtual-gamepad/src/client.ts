@@ -127,6 +127,7 @@ export interface InputSnapshot {
  *   - `detached`：凭据已作废，不改变输出或续接点，由持有新凭据的界面负责输入。
  *   - `stale`：同代 seq <= 已消费上界，优先于 `busy` 判定，不归中、不续期、不改变基准，可附带最新上界。
  *   - `busy`：自动施工占用设备，须同步消费序号和位移基准，清空手动输入和锁定。
+ *   - `oppositeDirections`：同时按住了相反的方向，而设备表示不了，须清空全部手动输入和锁定。
  *   - `invalid`：内容不合法或设备不支持，须清空全部手动输入和锁定。
  */
 export type SubmitResult =
@@ -134,7 +135,7 @@ export type SubmitResult =
   | { readonly status: "rejected"; readonly reason: "stale"; readonly lastSeq?: number }
   | {
       readonly status: "rejected";
-      readonly reason: "notConnected" | "busy" | "operating" | "detached" | "invalid";
+      readonly reason: "notConnected" | "busy" | "operating" | "detached" | "oppositeDirections" | "invalid";
     };
 
 export interface ControllerClient {

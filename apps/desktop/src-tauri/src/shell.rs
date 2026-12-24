@@ -34,12 +34,50 @@ pub trait Closing: Send + Sync + 'static {
     fn emit_close_check(&self, token: u64);
     /// 有没保存的改动或状态不明时询问，返回选中按钮的文字，直接关掉提示时为空。
     fn ask_discard(&self, description: &str) -> Option<String>;
-    /// 没能确认松键，提醒断电。
-    fn warn_not_released(&self);
+    /// 不能确定按键已松开，提醒用户看画面或断电。
+    fn warn_not_released(&self, warning: &Warning);
     /// 真正关掉窗口，没关成时返回 false。
     fn destroy(&self) -> bool;
 }
 
+/// 关窗时的提醒。窗口一关就再也没有别的提示了，所以要说清楚怎么办。
+#[derive(Debug, PartialEq, Eq)]
+pub struct Warning {
+    pub title: &'static str,
+    pub text: &'static str,
+    pub button: &'static str,
+}
+const TIMED_WRITTEN: Warning = Warning {
+    title: "不能确定按键已松开",
+    text: "松键指令已写出，但固件没有回应。请看游戏画面，如果还在动，断开设备电源，再关闭这个提示。",
+    button: "看过了，退出",
+};
+const TIMED_UNCONFIRMED: Warning = Warning {
+    title: "无法确认是否松键",
+    text: "设备可能仍按着键。请立即断开设备电源，再关闭这个提示。",
+    button: "已断电，退出",
+};
+const HOLDING_WRITTEN: Warning = Warning {
+    title: "请看一眼游戏画面",
+    text: "松键指令已写出，但这种开发板不会回报有没有执行，断开后也不会自己松键。如果画面还在动，\
+           请拔掉开发板的电，再关闭这个提示。",
+    button: "看过了，退出",
+};
+const HOLDING_UNCONFIRMED: Warning = Warning {
+    title: "按键很可能还按着",
+    text: "这种开发板断开后不会自己松键，会一直按下去。请立即拔掉开发板的电，再关闭这个提示。",
+    button: "已拔电，退出",
+};
+/// 固件回报过松键时不提醒，其余一律提醒，断线后不会自己松键的设备说得更重。
+pub fn close_warning(report: &ReleaseReport) -> Option<&'static Warning> {
+    match (report.result, report.holds_on_link_loss) {
+        (Release::FirmwareProcessed, _) => None,
+        (Release::HostWritten, false) => Some(&TIMED_WRITTEN),
+        (Release::Unconfirmed, false) => Some(&TIMED_UNCONFIRMED),
+        (Release::HostWritten, true) => Some(&HOLDING_WRITTEN),
+        (Release::Unconfirmed, true) => Some(&HOLDING_UNCONFIRMED),
+    }
+}
 /// 当前素材包。每次选择都换一个编号，界面拿旧编号读不到新文件夹。
 #[derive(Default)]
 struct PackSlot {
@@ -386,7 +424,13 @@ impl Shell {
         if let Some(release) = self.gamepad.stop_automation_if_occupied()
             && release != Release::FirmwareProcessed
         {
-            window.warn_not_released();
+            let warning = self
+                .gamepad
+                .last_release()
+                .as_ref()
+                .and_then(close_warning)
+                .unwrap_or(&TIMED_UNCONFIRMED);
+            window.warn_not_released(warning);
             let mut state = lock(&self.close);
             state.guard.reopen();
             state.pending_window = None;
@@ -415,10 +459,9 @@ impl Shell {
         drop(hold);
     }
     fn finish_closing(&self, window: Arc<dyn Closing>) {
-        let release = self.gamepad.shut_down();
-        if !matches!(release, None | Some(Release::FirmwareProcessed)) {
-            let report = self.gamepad.last_release();
-            window.warn_not_released();
+        let report = self.gamepad.shut_down();
+        if let Some(warning) = report.as_ref().and_then(close_warning) {
+            window.warn_not_released(warning);
             if let Some(report) = report {
                 lock(&self.close).warned_release = Some(report);
             }
@@ -433,28 +476,25 @@ impl Shell {
         }
     }
     /// 不经过窗口关闭的退出也要先松键，且不丢弃未确认松键的结果。
-    pub fn exit(&self) -> Option<Release> {
+    pub fn exit(&self) -> Option<ReleaseReport> {
         self.exit_with(|_| {})
     }
     /// 退出并在存在未曾提醒过的未确认松键结果时调用 `warn`。
-    pub fn exit_with(&self, warn: impl FnOnce(Release)) -> Option<Release> {
-        let release = self.gamepad.shut_down();
-        if let Some(result) = release
-            && result != Release::FirmwareProcessed
-        {
-            let report = self.gamepad.last_release();
+    pub fn exit_with(&self, warn: impl FnOnce(&Warning)) -> Option<ReleaseReport> {
+        let report = self.gamepad.shut_down();
+        if let Some(warning) = report.as_ref().and_then(close_warning) {
             let already_warned = {
                 let state = lock(&self.close);
                 report.is_some() && state.warned_release == report
             };
             if !already_warned {
-                warn(result);
+                warn(warning);
                 if let Some(report) = report {
                     lock(&self.close).warned_release = Some(report);
                 }
             }
         }
         self.capture.shut_down();
-        release
+        report
     }
 }

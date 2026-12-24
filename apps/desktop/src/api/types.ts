@@ -10,6 +10,7 @@ import type {
   ControllerState,
   InputAttachment,
   ReleaseReport,
+  StopResult,
 } from "@pokoloom/virtual-gamepad";
 import type { BlueprintJson, CatalogJson } from "@pokoloom/island-editor/core";
 
@@ -124,7 +125,17 @@ export type SaveOutcome =
 
 export type FileKind = "catalog" | "blueprint";
 
-export type DeviceKind = "twinjoy" | "simulated";
+export type DeviceKind = "twinjoy" | "easycon" | "simulatedTwinjoy" | "simulatedEasycon";
+
+export interface Capabilities {
+  buttons: ControllerButton[];
+  modes: ControlMode[];
+  hostActions: string[];
+  holdsOnLinkLoss: boolean;
+  /** 松键最多能确认到哪一步。 */
+  bestRelease: StopResult;
+  unsupportedReason: string | null;
+}
 
 /** 输入设备的状态，由 Rust 端推送。不含端口名。 */
 export interface GamepadView {
@@ -139,18 +150,13 @@ export interface GamepadView {
   mode: ControlMode;
   device: DeviceKind | null;
   /** 只在已连接时有。 */
-  capabilities: {
-    buttons: ControllerButton[];
-    modes: ControlMode[];
-    hostActions: string[];
-    holdsOnLinkLoss: boolean;
-    unsupportedReason: string | null;
-  } | null;
+  capabilities: Capabilities | null;
+  /** 设备不报告时为空，不代表主机没有连接。 */
   host: HostLink | null;
   locks: number[];
   operating: boolean;
   occupied: boolean;
-  release: ReleaseReport | null;
+  release: (ReleaseReport & { device: DeviceKind }) | null;
   error: string | null;
 }
 

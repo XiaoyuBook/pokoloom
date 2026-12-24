@@ -4,10 +4,12 @@ mod rig;
 
 use input_port::policy::PlaceTap;
 use input_port::port::Error as PortError;
-use input_port::sim::{Injection, Observed};
+use input_port::sim::{Injection, SimLink};
 use pokoloom_desktop::capture::{self, Capture};
-use pokoloom_desktop::gamepad::{DeviceKind, EndCause, Mode, Phase, Rejection, Release};
-use pokoloom_desktop::shell::{Closing, Dialogs, Shell};
+use pokoloom_desktop::gamepad::{
+    DeviceKind, EndCause, Mode, Phase, Rejection, Release, ReleaseReport,
+};
+use pokoloom_desktop::shell::{Closing, Dialogs, Shell, Warning, close_warning};
 use pokoloom_desktop::workspace::Workspace;
 use rig::*;
 use serde_json::Value;
@@ -18,6 +20,16 @@ use std::time::{Duration, Instant};
 use std::{fs, io, thread};
 use video_hub::synthetic::{Fault, SyntheticSource};
 use video_hub::{CaptureCancellation, CaptureSource, RawFrame, VideoError};
+
+on_each_board! {
+    every_dialog_waits_for_a_confirmed_release
+    closing_warns_exactly_when_the_last_release_is_unconfirmed
+    closing_while_connecting_asks_at_once
+    a_page_load_releases_everything
+    closing_releases_the_capture_device_after_the_buttons
+    leaving_without_a_window_releases_first
+    the_stop_and_disconnect_buttons_are_not_swapped
+}
 
 fn repo(path: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -43,10 +55,10 @@ impl capture::Backend for Bars {
 fn bars() -> Capture {
     Capture::new(Bars, |_| {})
 }
-fn shell_with(rig: &Rig, capture: &Capture) -> Shell {
+fn shell_with<B: Board>(rig: &Rig<B>, capture: &Capture) -> Shell {
     Shell::new(rig.gamepad.clone(), capture.clone())
 }
-fn shell_with_timeout(rig: &Rig, capture: &Capture, timeout: Duration) -> Shell {
+fn shell_with_timeout<B: Board>(rig: &Rig<B>, capture: &Capture, timeout: Duration) -> Shell {
     Shell::with_close_check_timeout(rig.gamepad.clone(), capture.clone(), timeout)
 }
 /// 可阻塞释放的模拟采集后端，用来在「手柄已停止、采集尚未释放」窗口内注入并发操作。
@@ -108,15 +120,15 @@ fn watching() -> Capture {
 }
 
 /// 连上设备，按住一个键并锁定另一个。
-fn holding(rig: &Rig) {
+fn holding<B: Board>(rig: &Rig<B>) {
     let mut page = rig.connect(Mode::Gamepad);
     let id = page.lock();
     let held = page.snapshot(&["a"], &[(id, "zl", 600_000)]);
     rig.gamepad.submit(held);
     rig.advance(LAG);
-    assert_eq!(rig.pad().keys, [0x20, 2]);
+    assert_eq!(rig.keys(), ["a", "zl"]);
 }
-fn wait(rig: &Rig, what: &str, holds: impl Fn() -> bool) {
+fn wait<B: Board>(rig: &Rig<B>, what: &str, holds: impl Fn() -> bool) {
     let start = Instant::now();
     while !holds() {
         assert!(start.elapsed() < PATIENCE, "没有等到：{what}");
@@ -125,13 +137,13 @@ fn wait(rig: &Rig, what: &str, holds: impl Fn() -> bool) {
 }
 
 /// 弹出时核对输入已经松开，然后替用户选好。
-struct FakeDialogs<'a> {
-    rig: &'a Rig,
+struct FakeDialogs<'a, B> {
+    rig: &'a Rig<B>,
     picked: Option<PathBuf>,
     shown: AtomicBool,
 }
-impl<'a> FakeDialogs<'a> {
-    fn new(rig: &'a Rig, picked: Option<PathBuf>) -> Self {
+impl<'a, B: Board> FakeDialogs<'a, B> {
+    fn new(rig: &'a Rig<B>, picked: Option<PathBuf>) -> Self {
         Self {
             rig,
             picked,
@@ -143,14 +155,12 @@ impl<'a> FakeDialogs<'a> {
         let view = self.rig.gamepad.state();
         assert!(view.operating, "弹出期间不接受输入");
         if view.connection == Phase::Connected {
-            let link = self.rig.link();
-            let centered = link.with_device(|d| matches!(d.trace().last(), Some(Observed::Center)));
-            assert!(centered, "弹出之前固件已归中");
+            assert!(self.rig.link().is_centered(), "弹出之前开发板已归中");
         }
         Ok(self.picked.clone())
     }
 }
-impl Dialogs for FakeDialogs<'_> {
+impl<B: Board> Dialogs for FakeDialogs<'_, B> {
     fn pick_json(&self, _: &str) -> Result<Option<PathBuf>, String> {
         self.show()
     }
@@ -163,12 +173,11 @@ impl Dialogs for FakeDialogs<'_> {
 }
 
 /// 每一种对话框都先松键再弹出，没能确认松键就不弹出。
-#[test]
-fn every_dialog_waits_for_a_confirmed_release() {
-    type Show = fn(&Shell, &FakeDialogs) -> Result<Value, String>;
+fn every_dialog_waits_for_a_confirmed_release<B: Board>() {
+    type Show<B> = fn(&Shell, &FakeDialogs<B>) -> Result<Value, String>;
     let text = fs::read_to_string(repo(BLUEPRINT)).unwrap();
     let folder = tempfile::tempdir().unwrap();
-    let cases: [(Show, PathBuf, &str); 4] = [
+    let cases: [(Show<B>, PathBuf, &str); 4] = [
         (
             |shell, d| shell.open(d, "", Workspace::open_catalog).map(json),
             repo(CATALOG),
@@ -193,8 +202,8 @@ fn every_dialog_waits_for_a_confirmed_release() {
             "",
         ),
     ];
-    let check = |(show, path, done): (Show, PathBuf, &str)| {
-        let rig = Rig::new();
+    let check = |(show, path, done): (Show<B>, PathBuf, &str)| {
+        let rig = Rig::<B>::new();
         let shell = shell_with(&rig, &bars());
         let cancelled = FakeDialogs::new(&rig, None);
         let opened = FakeDialogs::new(&rig, Some(path));
@@ -244,7 +253,7 @@ fn json(outcome: impl serde::Serialize) -> Value {
 /// P0/A1：自动施工占用端口期间，任何系统文件框都必须以 `device_occupied` 拒绝弹出。
 #[test]
 fn automation_occupation_blocks_all_system_dialogs() {
-    let rig = Rig::with_automation();
+    let rig = Rig::<SimLink>::with_automation();
     let shell = shell_with(&rig, &bars());
     shell.workspace().open_catalog(&repo(CATALOG)).unwrap();
     shell.workspace().open_blueprint(&repo(BLUEPRINT)).unwrap();
@@ -274,7 +283,7 @@ fn automation_occupation_blocks_all_system_dialogs() {
 /// 换了素材包之后，旧编号读不到新文件夹。
 #[test]
 fn an_old_pack_id_never_reaches_the_new_folder() {
-    let rig = Rig::new();
+    let rig = Rig::<SimLink>::new();
     let shell = shell_with(&rig, &bars());
     let folder = tempfile::tempdir().unwrap();
     let dialogs = FakeDialogs::new(&rig, Some(folder.path().to_owned()));
@@ -298,6 +307,7 @@ struct FakeWindow {
     answer: Option<&'static str>,
     /// 询问提示停在屏幕上，供测试在 `Asking` 期间注入并发操作。
     hold_ask: Arc<AtomicBool>,
+    warned: Arc<Mutex<Option<&'static str>>>,
     /// 断电提醒停在屏幕上，等用户回答。
     unanswered: Arc<AtomicBool>,
     closes: Arc<AtomicBool>,
@@ -314,6 +324,7 @@ impl FakeWindow {
             tokens: Arc::default(),
             answer,
             hold_ask: Arc::default(),
+            warned: Arc::default(),
             unanswered: Arc::default(),
             closes: Arc::new(AtomicBool::new(true)),
             on_ask: None,
@@ -359,7 +370,8 @@ impl Closing for FakeWindow {
         }
         self.answer.map(str::to_owned)
     }
-    fn warn_not_released(&self) {
+    fn warn_not_released(&self, warning: &Warning) {
+        *self.warned.lock().unwrap() = Some(warning.title);
         self.push("warn");
         while self.unanswered.load(Ordering::SeqCst) {
             thread::sleep(ms(1));
@@ -371,24 +383,53 @@ impl Closing for FakeWindow {
     }
 }
 
-/// 最近一次松键没有得到确认、之后也没有重新连上过，关窗前必定提醒断电；
-/// 不论有没有未保存的改动、先前是否点过「返回」、重复点了几次关闭。其他情况不提醒。
+/// 按键可能还按着时，文案必须让人断电，断线后不会自己松键的设备说得更重。
+/// 只有固件回报过松键才不提醒，任何说法都不能是「已确认松开」。
 #[test]
-fn closing_warns_exactly_when_the_last_release_is_unconfirmed() {
-    type Scene = (&'static str, fn(&Rig), bool);
-    fn unplug(rig: &Rig) {
+fn close_warnings_never_claim_a_release() {
+    let texts = [Release::HostWritten, Release::Unconfirmed].map(|result| {
+        [false, true].map(|holds_on_link_loss| {
+            let mut report = ReleaseReport {
+                generation: 1,
+                device: DeviceKind::Easycon,
+                cause: EndCause::Disconnect,
+                result: Release::FirmwareProcessed,
+                holds_on_link_loss,
+            };
+            assert_eq!(close_warning(&report), None);
+            report.result = result;
+            let Warning {
+                title,
+                text,
+                button,
+            } = close_warning(&report).unwrap();
+            let all = format!("{title}{text}{button}");
+            assert!(!all.contains("已确认"), "{all}");
+            assert!(all.contains("电"), "{all}");
+            assert_eq!(all.contains("不会自己松键"), holds_on_link_loss, "{all}");
+            all
+        })
+    });
+    assert!(texts[1][1].contains("很可能还按着") && texts[1][1].contains("立即拔掉"));
+}
+
+/// 最近一次松键没有得到固件确认、之后也没有重新连上过，关窗前必定提醒；
+/// 不论有没有未保存的改动、先前是否点过「返回」、重复点了几次关闭。其他情况不提醒。
+fn closing_warns_exactly_when_the_last_release_is_unconfirmed<B: Board>() {
+    type Scene<B> = (&'static str, fn(&Rig<B>), bool);
+    fn unplug<B: Board>(rig: &Rig<B>) {
         holding(rig);
-        rig.link().inject(Injection::Unplug);
+        rig.link().unplug();
         rig.until("断线", |view| view.connection == Phase::Disconnected);
     }
-    let scenes: [Scene; 9] = [
+    let scenes: [Scene<B>; 9] = [
         ("从没连接过", |_| {}, false),
         ("正按着键", holding, false),
         (
             "写入卡住",
             |rig| {
                 holding(rig);
-                rig.link().inject(Injection::Block(ms(60_000)));
+                rig.link().block(ms(60_000));
             },
             true,
         ),
@@ -397,8 +438,7 @@ fn closing_warns_exactly_when_the_last_release_is_unconfirmed() {
             "急停没有确认",
             |rig| {
                 holding(rig);
-                rig.link().inject(Injection::Block(ms(60_000)));
-                assert_eq!(rig.end(EndCause::EmergencyStop), Release::Unconfirmed);
+                rig.stop_unanswered();
                 rig.until("停用", |view| view.connection == Phase::Stopped);
             },
             true,
@@ -408,7 +448,7 @@ fn closing_warns_exactly_when_the_last_release_is_unconfirmed() {
             |rig| {
                 holding(rig);
                 let result = rig.end(EndCause::EmergencyStop);
-                assert_eq!(result, Release::FirmwareProcessed);
+                assert_eq!(result, B::BEST);
             },
             false,
         ),
@@ -418,7 +458,7 @@ fn closing_warns_exactly_when_the_last_release_is_unconfirmed() {
                 unplug(rig);
                 *rig.bench.refuse.lock().unwrap() = Some(io::ErrorKind::NotConnected);
                 rig.gamepad
-                    .connect(DeviceKind::Twinjoy, "COM3".into(), Mode::Gamepad)
+                    .connect(B::KIND, "COM3".into(), Mode::Gamepad)
                     .unwrap();
                 rig.until("失败", |view| view.connection == Phase::Disconnected);
             },
@@ -438,15 +478,25 @@ fn closing_warns_exactly_when_the_last_release_is_unconfirmed() {
                 unplug(rig);
                 rig.bench.hold.store(true, Ordering::SeqCst);
                 rig.gamepad
-                    .connect(DeviceKind::Twinjoy, "COM3".into(), Mode::Gamepad)
+                    .connect(B::KIND, "COM3".into(), Mode::Gamepad)
                     .unwrap();
             },
             true,
         ),
     ];
-    for (name, arrange, warns) in scenes {
+    for (name, arrange, unconfirmed) in scenes {
+        // 伊机控的固件从不回报，连接过就都要提醒，只是轻重不同。
+        let title = match (name, unconfirmed, B::HOLDS) {
+            ("从没连接过", ..) | (_, false, false) => None,
+            // 伊机控会接着写归中，这次写得出去。
+            ("写入卡住", _, true) => Some("请看一眼游戏画面"),
+            (_, true, false) => Some("无法确认是否松键"),
+            (_, false, true) => Some("请看一眼游戏画面"),
+            (_, true, true) => Some("按键很可能还按着"),
+        };
+        let warns = title.is_some();
         for (unsaved, go_back) in [(false, false), (true, false), (true, true)] {
-            let rig = Rig::new();
+            let rig = Rig::<B>::new();
             let shell = Arc::new(shell_with(&rig, &bars()));
             arrange(&rig);
             let epoch = shell.begin_close_session();
@@ -482,6 +532,7 @@ fn closing_warns_exactly_when_the_last_release_is_unconfirmed() {
                 .filter_map(|(shown, what)| shown.then_some(what))
                 .collect();
             assert_eq!(*window.log.lock().unwrap(), expected, "{name}");
+            assert_eq!(*window.warned.lock().unwrap(), title, "{name}");
             rig.bench.hold.store(false, Ordering::SeqCst);
         }
     }
@@ -490,7 +541,7 @@ fn closing_warns_exactly_when_the_last_release_is_unconfirmed() {
 /// 评论 4 反例 1 & 2：刷新后编辑再关窗仍提示未保存；旧会话迟到的「已保存」不覆盖新会话。
 #[test]
 fn refresh_and_stale_epoch_preserve_unsaved_close_protection() {
-    let rig = Rig::new();
+    let rig = Rig::<SimLink>::new();
     let shell = Arc::new(shell_with(&rig, &bars()));
     let old = shell.begin_close_session();
     shell.set_unsaved(old, 10, true);
@@ -523,7 +574,7 @@ fn refresh_and_stale_epoch_preserve_unsaved_close_protection() {
 /// 评论 4 反例 3：前端不回应时超时转保守提示，等待期间不持有设备锁、急停立即可用。
 #[test]
 fn unresponsive_frontend_times_out_to_conservative_prompt_without_blocking_estop() {
-    let rig = Rig::new();
+    let rig = Rig::<SimLink>::new();
     let shell = Arc::new(shell_with_timeout(&rig, &bars(), Duration::from_millis(80)));
     holding(&rig);
     let epoch = shell.begin_close_session();
@@ -553,7 +604,7 @@ fn unresponsive_frontend_times_out_to_conservative_prompt_without_blocking_estop
 /// 评论 4 反例 4：有未保存改动且设备松键未确认时，先选「返回」保留改动与连接，再退出两种提醒都出现。
 #[test]
 fn unsaved_and_unconfirmed_release_shows_both_prompts_and_return_keeps_connection() {
-    let rig = Rig::new();
+    let rig = Rig::<SimLink>::new();
     let shell = Arc::new(shell_with(&rig, &bars()));
     holding(&rig);
     rig.link().inject(Injection::Block(ms(60_000)));
@@ -584,7 +635,7 @@ fn unsaved_and_unconfirmed_release_shows_both_prompts_and_return_keeps_connectio
 /// Issue #48 A1 & PR #43 P1：Asking / Closing 期间硬拒绝新连接、接管、非中立提交、弹框、自动施工与启动采集，仅保留急停。
 #[test]
 fn asking_and_closing_gate_device_lifecycle_while_allowing_estop() {
-    let rig = Rig::with_automation();
+    let rig = Rig::<SimLink>::with_automation();
     let capture = bars();
     let source = capture.sources()[0].items[0].id;
     let shell = Arc::new(shell_with(&rig, &capture));
@@ -638,15 +689,14 @@ fn asking_and_closing_gate_device_lifecycle_while_allowing_estop() {
 }
 
 /// 正在连接时关窗并选返回，立即弹出提示且不强行断开连接。
-#[test]
-fn closing_while_connecting_asks_at_once() {
-    let rig = Rig::new();
+fn closing_while_connecting_asks_at_once<B: Board>() {
+    let rig = Rig::<B>::new();
     let shell = Arc::new(shell_with(&rig, &bars()));
     let epoch = shell.begin_close_session();
     shell.set_unsaved(epoch, 1, true);
     rig.bench.hold.store(true, Ordering::SeqCst);
     rig.gamepad
-        .connect(DeviceKind::Twinjoy, "COM3".into(), Mode::Gamepad)
+        .connect(B::KIND, "COM3".into(), Mode::Gamepad)
         .unwrap();
     let window = FakeWindow::responding(&shell, epoch, 2, true, Some("返回"));
     shell.close_requested(window.clone());
@@ -662,7 +712,7 @@ fn closing_while_connecting_asks_at_once() {
 /// 窗口没能关掉时可以再试。
 #[test]
 fn a_failed_close_can_be_retried() {
-    let rig = Rig::new();
+    let rig = Rig::<SimLink>::new();
     let shell = Arc::new(shell_with(&rig, &bars()));
     let epoch = shell.begin_close_session();
     shell.set_unsaved(epoch, 1, false);
@@ -677,9 +727,8 @@ fn a_failed_close_can_be_retried() {
 }
 
 /// 重新载入时旧界面来不及松键，新界面也可能一直载入不完。
-#[test]
-fn a_page_load_releases_everything() {
-    let rig = Rig::new();
+fn a_page_load_releases_everything<B: Board>() {
+    let rig = Rig::<B>::new();
     let shell = shell_with(&rig, &bars());
     holding(&rig);
     shell.page_started();
@@ -689,15 +738,14 @@ fn a_page_load_releases_everything() {
 }
 
 /// 松键优先于释放采集设备：等用户断电期间，画面还在。窗口消失之前两者都已放开。
-#[test]
-fn closing_releases_the_capture_device_after_the_buttons() {
-    let rig = Rig::new();
+fn closing_releases_the_capture_device_after_the_buttons<B: Board>() {
+    let rig = Rig::<B>::new();
     let capture = watching();
     let shell = Arc::new(shell_with(&rig, &capture));
     let epoch = shell.begin_close_session();
     shell.set_unsaved(epoch, 1, false);
     holding(&rig);
-    rig.link().inject(Injection::Block(ms(60_000)));
+    rig.link().block(ms(60_000));
     let window = FakeWindow::responding(&shell, epoch, 2, false, None);
     window.unanswered.store(true, Ordering::SeqCst);
     shell.close_requested(window.clone());
@@ -708,37 +756,39 @@ fn closing_releases_the_capture_device_after_the_buttons() {
     assert_eq!(capture.state().phase, capture::Phase::Idle);
 }
 
-#[test]
-fn leaving_without_a_window_releases_and_surfaces_unconfirmed() {
-    let rig = Rig::new();
+fn leaving_without_a_window_releases_first<B: Board>() {
+    let rig = Rig::<B>::new();
     let capture = watching();
     let shell = shell_with(&rig, &capture);
     holding(&rig);
     let warned = AtomicUsize::new(0);
     let release = rig.during(|| shell.exit_with(|_| void_inc(&warned)));
-    assert_eq!(release, Some(Release::FirmwareProcessed));
-    assert_eq!(warned.load(Ordering::SeqCst), 0);
+    assert_eq!(release.map(|r| r.result), Some(B::BEST));
+    assert_eq!(
+        warned.load(Ordering::SeqCst),
+        usize::from(B::BEST != Release::FirmwareProcessed)
+    );
     assert_eq!(capture.state().phase, capture::Phase::Idle);
     rig.advance(LAG);
     let view = rig.gamepad.state();
     assert_eq!(view.connection, Phase::Disconnected);
-    assert_eq!(view.release.unwrap().result, Release::FirmwareProcessed);
+    assert_eq!(view.release.unwrap().result, B::BEST);
     assert!(rig.is_neutral() && !rig.link().is_open());
 
     // 未确认松键时，`exit()` 与 `exit_with()` 不丢弃结果且提醒一次，不重复提醒。
-    let rig2 = Rig::new();
+    let rig2 = Rig::<B>::new();
     let shell2 = Arc::new(shell_with(&rig2, &bars()));
     holding(&rig2);
-    rig2.link().inject(Injection::Unplug);
+    rig2.link().unplug();
     rig2.until("断线", |v| v.connection == Phase::Disconnected);
     let warned2 = AtomicUsize::new(0);
     assert_eq!(
-        shell2.exit_with(|_| void_inc(&warned2)),
+        shell2.exit_with(|_| void_inc(&warned2)).map(|r| r.result),
         Some(Release::Unconfirmed)
     );
     assert_eq!(warned2.load(Ordering::SeqCst), 1);
     assert_eq!(
-        shell2.exit_with(|_| void_inc(&warned2)),
+        shell2.exit_with(|_| void_inc(&warned2)).map(|r| r.result),
         Some(Release::Unconfirmed)
     );
     assert_eq!(
@@ -754,7 +804,7 @@ fn void_inc(counter: &AtomicUsize) {
 /// 松键卡住时，采集设备要等它有了结果才释放，不能抢在前面。
 #[test]
 fn leaving_waits_for_the_buttons_before_touching_the_capture_device() {
-    let rig = Rig::new();
+    let rig = Rig::<SimLink>::new();
     let capture = watching();
     let shell = shell_with(&rig, &capture);
     holding(&rig);
@@ -771,13 +821,12 @@ fn leaving_waits_for_the_buttons_before_touching_the_capture_device() {
 }
 
 /// 按哪个就是哪个：急停之后须重新连接，断开只是断开。
-#[test]
-fn the_stop_and_disconnect_buttons_are_not_swapped() {
+fn the_stop_and_disconnect_buttons_are_not_swapped<B: Board>() {
     for (emergency, phase, cause) in [
         (true, Phase::Stopped, EndCause::EmergencyStop),
         (false, Phase::Disconnected, EndCause::Disconnect),
     ] {
-        let rig = Rig::new();
+        let rig = Rig::<B>::new();
         holding(&rig);
         rig.gamepad.end(emergency);
         rig.during(|| rig.gamepad.ended());
@@ -801,7 +850,7 @@ fn the_window_keeps_browser_shortcuts_off() {
 /// 急停仍立即可用，且 destroy 失败后门禁恢复并允许重试关闭。
 #[test]
 fn closing_while_capture_releases_blocks_reopen_and_recovers_on_failed_destroy() {
-    let rig = Rig::new();
+    let rig = Rig::<SimLink>::new();
     let backend = SlowReleaseBackend::default();
     let capture = Capture::new(backend.clone(), |_| {});
     let source = capture.sources()[0].items[0].id;
@@ -898,7 +947,7 @@ fn closing_while_capture_releases_blocks_reopen_and_recovers_on_failed_destroy()
 #[test]
 fn closing_while_automation_occupied_stops_automation_before_prompt() {
     for timeout_case in [false, true] {
-        let rig = Rig::with_automation();
+        let rig = Rig::<SimLink>::with_automation();
         let shell = Arc::new(shell_with_timeout(&rig, &bars(), ms(60)));
         let _page = rig.connect(Mode::Pointer);
         let auto = rig.during(|| rig.gamepad.acquire_automation()).unwrap();
@@ -948,7 +997,7 @@ fn closing_while_automation_occupied_stops_automation_before_prompt() {
     }
 
     // 选「不保存并退出」：自动化已确认松键停止，不误弹断电提醒，正常释放采集并关闭窗口。
-    let rig = Rig::with_automation();
+    let rig = Rig::<SimLink>::with_automation();
     let capture = watching();
     let shell = Arc::new(shell_with(&rig, &capture));
     let _page = rig.connect(Mode::Pointer);
@@ -962,7 +1011,7 @@ fn closing_while_automation_occupied_stops_automation_before_prompt() {
     assert_eq!(capture.state().phase, capture::Phase::Idle);
 
     // 边界：自动化占用且串口卡死导致松键无法确认时，绝不弹弃改提示，立即提醒断电并复位关闭流程。
-    let rig = Rig::with_automation();
+    let rig = Rig::<SimLink>::with_automation();
     let shell = Arc::new(shell_with(&rig, &bars()));
     let _page = rig.connect(Mode::Pointer);
     let _auto = rig.during(|| rig.gamepad.acquire_automation()).unwrap();
@@ -989,7 +1038,7 @@ fn closing_while_automation_occupied_stops_automation_before_prompt() {
 #[test]
 fn close_prompt_suspends_input_and_increments_epoch_on_return() {
     for timeout_case in [false, true] {
-        let rig = Rig::new();
+        let rig = Rig::<SimLink>::new();
         let shell = Arc::new(shell_with_timeout(&rig, &bars(), ms(60)));
         let mut page = rig.connect(Mode::Gamepad);
         let id = page.lock();

@@ -10,7 +10,7 @@ use pokoloom_desktop::error_codes::{self, DesktopIssueCode};
 use pokoloom_desktop::gamepad::{
     Attached, DeviceKind, Gamepad, Mode, Release, Submitted, SystemBackend, View,
 };
-use pokoloom_desktop::shell::{Closing, Dialogs, Shell};
+use pokoloom_desktop::shell::{Closing, Dialogs, Shell, Warning};
 use pokoloom_desktop::view::Snapshot;
 use pokoloom_desktop::workspace::{Failure, OpenOutcome, SaveOutcome, Workspace};
 use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
@@ -233,7 +233,7 @@ async fn gamepad_host(shell: State<'_, Shared>, action: String) -> Result<(), St
     let shell = Shared::clone(&shell);
     Ok(apart(move || shell.gamepad_host(&action)).await??)
 }
-/// 前端打开模态框前调用：确认固件松键并持有后端封锁，返回令牌；关闭模态框时调 `gamepad_end_modal`。
+/// 前端打开模态框前调用：松键（确认到设备能做到的程度）并持有后端封锁，返回令牌；关闭模态框时调 `gamepad_end_modal`。
 #[tauri::command]
 async fn gamepad_begin_modal(shell: State<'_, Shared>) -> Result<u64, String> {
     let shell = Shared::clone(&shell);
@@ -285,12 +285,12 @@ async fn capture_frame(
     Ok(Response::new(frame.unwrap_or_default()))
 }
 
-fn show_unreleased_warning(parent: Option<&Window>) {
+fn show_unreleased_warning(parent: Option<&Window>, warning: &Warning) {
     let mut dialog = MessageDialog::new()
         .set_level(MessageLevel::Warning)
-        .set_title("无法确认是否松键")
-        .set_description("设备可能仍按着键。请立即断开设备电源，再关闭这个提示。")
-        .set_buttons(MessageButtons::OkCustom("已断电，退出".into()));
+        .set_title(warning.title)
+        .set_description(warning.text)
+        .set_buttons(MessageButtons::OkCustom(warning.button.into()));
     if let Some(window) = parent {
         dialog = dialog.set_parent(window);
     }
@@ -323,8 +323,8 @@ impl Closing for ClosingWindow {
             _ => None,
         }
     }
-    fn warn_not_released(&self) {
-        show_unreleased_warning(Some(&self.0));
+    fn warn_not_released(&self, warning: &Warning) {
+        show_unreleased_warning(Some(&self.0), warning);
     }
     fn destroy(&self) -> bool {
         let closed = self.0.destroy();
@@ -401,9 +401,9 @@ fn main() {
     let _ = app.set(built.handle().clone());
     built.run(|app, event| {
         if let RunEvent::Exit = event {
-            app.state::<Shared>().exit_with(|release| {
-                eprintln!("退出时无法确认设备已松键：{release:?}");
-                show_unreleased_warning(None);
+            app.state::<Shared>().exit_with(|warning| {
+                eprintln!("退出时无法确认设备已松键：{}", warning.title);
+                show_unreleased_warning(None, warning);
             });
         }
     });

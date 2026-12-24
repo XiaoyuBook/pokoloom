@@ -10,13 +10,15 @@ import { CaptureController } from "./capture";
 import { DeviceController } from "./controller";
 // 由 Rust 测试生成，见 src-tauri/tests/gamepad.rs。
 import views from "./fixtures/gamepad.json";
-import type { GamepadView } from "./types";
+import type { DeviceKind, GamepadView } from "./types";
 
 type Submitted = { generation: number; attachment: number; seq: number; buttons: string[] };
 type Reply = (args: Record<string, unknown>) => unknown;
 
 const IDLE = views.idle as GamepadView;
 const READY = views.ready as GamepadView;
+const EASYCON_READY = views.easyconReady as GamepadView;
+const EASYCON_LOST = views.easyconLost as GamepadView;
 
 /** 按 Rust 端的约定回应。状态全部取自 Rust 生成的样例，只改要测的字段。 */
 class Backend {
@@ -168,8 +170,8 @@ describe("手柄通道", () => {
 
   it("急停后重连：gamepad_connect 立即返回、新代 connected 后到最终可用；失败或取消则保持禁用", async () => {
     await open();
-    devices.select({ kind: "simulated", port: null });
-    await backend.ready({ device: "simulated" });
+    devices.select({ kind: "simulatedTwinjoy", port: null });
+    await backend.ready({ device: "simulatedTwinjoy" });
     await waitFor(() => expect(session.getView().ready).toBe(true));
 
     // 急停后重连，先收到 connecting，稍后事件推送新代 connected。
@@ -209,14 +211,14 @@ describe("手柄通道", () => {
     // 第二次重连成功：等到新代 connected 且中立被接受后才解除急停。
     const recovered = session.connect("gamepad");
     await waitFor(() => expect(devices.getState().connection).toBe("connecting"));
-    await backend.ready({ device: "simulated", mode: "gamepad" });
+    await backend.ready({ device: "simulatedTwinjoy", mode: "gamepad" });
     await recovered;
     await waitFor(() => expect(session.getView()).toMatchObject({ ready: true, stop: null }));
   });
 
   it("连接成功事件早于 gamepad_connect IPC 返回时也能按 attempt 正常完成", async () => {
     await open();
-    devices.select({ kind: "simulated", port: null });
+    devices.select({ kind: "simulatedTwinjoy", port: null });
     let resolveConnect!: (view: GamepadView) => void;
     backend.replies.gamepad_connect = (args) => {
       const started = backend.set({
@@ -233,7 +235,7 @@ describe("手柄通道", () => {
     const connecting = session.connect("gamepad");
     await waitFor(() => expect(resolveConnect).toBeTruthy());
     // 事件先于 invoke 返回到达前端。
-    await backend.ready({ device: "simulated", mode: "gamepad" });
+    await backend.ready({ device: "simulatedTwinjoy", mode: "gamepad" });
     await act(async () => resolveConnect(backend.view));
     await connecting;
     await waitFor(() => expect(session.getView().ready).toBe(true));
@@ -241,7 +243,7 @@ describe("手柄通道", () => {
 
   it("急停未送达时，迟到的新代 connected 不能恢复输入或吞掉告警", async () => {
     await open();
-    devices.select({ kind: "simulated", port: null });
+    devices.select({ kind: "simulatedTwinjoy", port: null });
     const connecting = session.connect("gamepad");
     await waitFor(() => expect(devices.getState().connection).toBe("connecting"));
     backend.replies.gamepad_end = () => {
@@ -254,7 +256,7 @@ describe("手柄通道", () => {
       result: "unconfirmed",
     });
     // 后端未收到急停，连接迟到完成并推送新代 connected。
-    await backend.ready({ device: "simulated", mode: "gamepad" });
+    await backend.ready({ device: "simulatedTwinjoy", mode: "gamepad" });
     await connecting;
     await waitFor(() => expect(devices.getState().connection).toBe("connected"));
     session.press("key", "a");
@@ -473,13 +475,108 @@ describe("设备界面", () => {
     expect(await screen.findByText(/没能列出串口/)).toBeTruthy();
   });
 
+  const pick = (kind: DeviceKind) => userEvent.selectOptions(screen.getByLabelText("设备类型"), kind);
+  const lost = () => backend.push({ ...EASYCON_LOST, generation: backend.view.generation, release: { ...EASYCON_LOST.release!, generation: backend.view.generation } });
+
+  it("记住设备类型但不记端口，不自动连接；存的内容不认识时忽略", async () => {
+    await show();
+    await pick("easycon");
+    await userEvent.selectOptions(await screen.findByLabelText("串口"), await screen.findByRole("option", { name: "COM3" }));
+    cleanup();
+    session.dispose();
+    await show();
+    expect(devices.getDevices().choice).toEqual({ kind: "easycon", port: null });
+    expect(connect().disabled).toBe(true);
+    expect(backend.calls).not.toContain("gamepad_connect");
+    expect(JSON.stringify({ ...localStorage })).not.toContain("COM3");
+    for (const saved of ["simulated", "toString", ""]) {
+      localStorage.setItem("pokoloom.gamepad.device", saved);
+      expect(new DeviceController().getDevices().choice).toBeNull();
+    }
+  });
+
+  it("伊机控：连接前就提醒断线会按住，缺的功能置灰并说明", async () => {
+    await show();
+    const warning = () => screen.queryByText("断线后会一直按着最后的键。");
+    await pick("twinjoy");
+    expect(warning()).toBeNull();
+    await pick("simulatedEasycon");
+    expect(warning()?.parentElement?.textContent).toMatch(/立即拔掉开发板的电.*只能确认指令已写出/);
+    const check = () => {
+      expect(screen.getByRole<HTMLButtonElement>("button", { name: "鼠标" }).disabled).toBe(true);
+      expect(screen.getAllByRole("button", { name: /，不可用$/ })).toHaveLength(5);
+      expect(screen.getByText(/没有这些按键，没有鼠标模式，没有体感/)).toBeTruthy();
+    };
+    check();
+    await backend.push(EASYCON_READY);
+    check();
+    expect(screen.getByText(/不报告主机状态/)).toBeTruthy();
+    expect(screen.queryByText(/还没有连接，按键不会生效/)).toBeNull();
+    await userEvent.click(screen.getByText("设备操作"));
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "唤醒主机" }).disabled).toBe(true);
+    expect(screen.getByText(/灰色的操作这个设备不支持/)).toBeTruthy();
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: /急停/ }).disabled).toBe(false);
+  });
+
+  it("换设备类型后没有上一种的能力、提醒和错误；换回来还在", async () => {
+    await show();
+    await pick("simulatedEasycon");
+    await backend.push({ ...EASYCON_READY, device: "simulatedEasycon" });
+    await lost();
+    await backend.push({ device: "simulatedEasycon", release: { ...backend.view.release!, device: "simulatedEasycon" } });
+    const alert = () => screen.getByRole("alert").textContent;
+    expect(alert()).toMatch(/按键很可能还按着.*立即拔掉开发板的电/);
+    expect(screen.getByText(/与设备的连接中断/)).toBeTruthy();
+    await pick("simulatedTwinjoy");
+    expect(alert()).toBe("");
+    expect(document.body.textContent).not.toMatch(/一直按着|连接中断|没有这些按键|拔掉/);
+    expect(screen.queryAllByRole("button", { name: /，不可用$/ })).toEqual([]);
+    // 换过去的那种没有连上，也不会把上一种的提醒带出来。
+    await backend.push({ device: "simulatedTwinjoy", error: "device_no_answer" });
+    expect(alert()).toBe("");
+    expect(screen.getByText(/没有设备回应/)).toBeTruthy();
+    await pick("simulatedEasycon");
+    expect(alert()).toMatch(/按键很可能还按着/);
+    expect(document.body.textContent).not.toMatch(/没有设备回应/);
+  });
+
+  it("急停后换设备类型，不留下急停的结果和停用状态", async () => {
+    await show();
+    await pick("simulatedEasycon");
+    await backend.push({ ...EASYCON_READY, device: "simulatedEasycon" });
+    await waitFor(() => expect(session.getView().ready).toBe(true));
+    backend.replies.gamepad_ended = () => "hostWritten";
+    await userEvent.click(screen.getByRole("button", { name: /急停/ }));
+    const release = { generation: 1, device: "simulatedEasycon", cause: "emergencyStop", result: "hostWritten", holdsOnLinkLoss: true } as const;
+    await backend.push({ connection: "stopped", capabilities: null, release });
+    expect(screen.getByRole("alert").textContent).toMatch(/松键指令已写出.*不会自己松键/);
+    expect(document.body.textContent).not.toMatch(/已确认松/);
+    await pick("simulatedTwinjoy");
+    expect(screen.getByRole("alert").textContent).toBe("");
+    expect(screen.getByLabelText("设备状态").textContent).toMatch(/未连接（模拟设备）/);
+    expect(document.body.textContent).not.toMatch(/急停后已停用/);
+    expect(screen.getByRole("button", { name: "连接" })).toBeTruthy();
+  });
+
+  it("正在连接时可以取消和急停", async () => {
+    await show();
+    await pick("simulatedEasycon");
+    await userEvent.click(connect());
+    expect(within(screen.getByLabelText("设备状态")).getByText(/正在连接/)).toBeTruthy();
+    const ends: unknown[] = [];
+    backend.replies.gamepad_end = ({ emergency }) => void ends.push(emergency);
+    await click("取消");
+    await click(/急停/);
+    expect(ends).toEqual([false, true]);
+  });
+
   it("模拟设备始终标注", async () => {
     await show();
-    await userEvent.selectOptions(screen.getByLabelText("设备类型"), "simulated");
+    await userEvent.selectOptions(screen.getByLabelText("设备类型"), "simulatedTwinjoy");
     expect(screen.queryByLabelText("串口")).toBeNull();
     expect(screen.getByText("模拟设备", { selector: ".pl-tag" })).toBeTruthy();
     await userEvent.click(connect());
-    await backend.ready({ device: "simulated" });
+    await backend.ready({ device: "simulatedTwinjoy" });
     expect(within(screen.getByLabelText("设备状态")).getByText(/已连接.*模拟设备/)).toBeTruthy();
     expect(screen.getByText("模拟设备", { selector: ".pl-tag" })).toBeTruthy();
   });

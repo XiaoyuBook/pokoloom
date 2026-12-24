@@ -57,10 +57,17 @@ const STOP_TEXT: Record<StopResult, { title: string; next: string }> = {
     next: "设备可能仍按着键。请立即断开设备电源，再重新连接。",
   },
 };
-/** 断线后不会自己松键的设备，没确认松键就等于还按着。 */
-const HOLDING_TEXT = {
-  title: "按键很可能还按着",
-  next: "这个设备断线后不会自己松键。请立即断开设备电源，再重新连接。",
+/** 断线后不会自己松键的设备：没写出松键就等于还按着，写出了也没有回报可看。 */
+const HOLDING_TEXT: Record<StopResult, { title: string; next: string }> = {
+  firmwareProcessed: STOP_TEXT.firmwareProcessed,
+  hostWritten: {
+    title: "松键指令已写出，有没有执行要看游戏画面",
+    next: "这种设备不会回报，断开后也不会自己松键。如果画面还在动，立即拔掉开发板的电。",
+  },
+  unconfirmed: {
+    title: "按键很可能还按着",
+    next: "这种设备断线后不会自己松键，会一直按下去。请立即拔掉开发板的电，再重新连接。",
+  },
 };
 const CAUSE_TEXT = { emergencyStop: "急停", disconnect: "断开", linkLost: "连接中断" } as const;
 
@@ -78,6 +85,6 @@ export function describeStop({ stop }: SessionView): StopReport | null {
   }
   const { cause, result, holdsOnLinkLoss } = stop;
   if (cause === "disconnect" && result === "firmwareProcessed") return null;
-  const { title, next } = result === "unconfirmed" && holdsOnLinkLoss ? HOLDING_TEXT : STOP_TEXT[result];
+  const { title, next } = (holdsOnLinkLoss ? HOLDING_TEXT : STOP_TEXT)[result];
   return { result, title: `${CAUSE_TEXT[cause]}：${title}`, next };
 }

@@ -370,12 +370,18 @@ describe("状态显示", () => {
 
   it("断线后会一直按着键的设备，事先提醒，断线时给出更重的警告", async () => {
     await open(MOCK_EASYCON);
-    expect(screen.getByText(/断线后不会自己松键/)).toBeTruthy();
+    expect(screen.getByText(/断线后会一直按着最后的键/)).toBeTruthy();
     act(() => client.dropLink());
-    expect(screen.getByRole("alert").textContent).toContain("连接中断：按键很可能还按着");
+    expect(screen.getByRole("alert").textContent).toMatch(/连接中断：按键很可能还按着.*拔掉开发板的电/);
+    cleanup();
+    await open(MOCK_EASYCON);
+    client.faults.stop = "hostWritten";
+    await act(async () => void (await session.emergencyStop()));
+    expect(screen.getByRole("alert").textContent).toMatch(/松键指令已写出.*不会自己松键/);
+    expect(screen.getByRole("alert").textContent).not.toMatch(/已确认/);
     cleanup();
     await open(MOCK_TWINJOY);
-    expect(screen.queryByText(/断线后不会自己松键/)).toBeNull();
+    expect(screen.queryByText(/断线后会一直按着/)).toBeNull();
     act(() => client.dropLink());
     expect(screen.getByRole("alert").textContent).toContain("连接中断：无法确认是否松键");
   });
