@@ -1,6 +1,6 @@
 # 蓝图契约 1.0.0
 
-蓝图是待建计划，不是对现场的观测。用 `Blueprint::from_json_str` 读取，再用 `diagnose(&catalog)` 取得全部诊断。`validate` 和 `capability` 对硬错误返回 `Err`，不能从失败结果取得施工许可。
+蓝图是待建计划，不是对现场的观测。用 `Blueprint::from_json_str` 读取，再用 `diagnose(&catalog)` 取得诊断。每个错误码最多保留最早的 1,000 条；完整数量在 `Diagnostics.error_total`（u64）中，超过上限时 `validate` 和 `capability` 的错误列表末尾追加一个 `errors_truncated` 标记（该标记不计入 `error_total`）。这两个入口对硬错误返回 `Err`，不能从失败结果取得施工许可。
 
 硬错误用 `BlueprintError.code` 分类，`path` 定位字段，`message` 提供说明。调用方应比较错误码，不解析说明文字。例如 `keep_overlap` 表示计划占用了保留区。`rotation_unverified` 则是能力降级原因，不是硬错误。
 

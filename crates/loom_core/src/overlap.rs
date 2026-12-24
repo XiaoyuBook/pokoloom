@@ -6,7 +6,7 @@
 //! O(n log³ n) for any layout: unlike a single-axis sweep or spatial buckets, one
 //! plane, long strips or mixed sizes cannot degrade it to all pairs.
 
-use crate::blueprint::{GridBox, checked_end};
+use crate::blueprint::{checked_end, GridBox};
 use std::ops::Range;
 
 /// Below this size on either side, compare directly.
@@ -61,7 +61,7 @@ pub(crate) struct Pairs {
     /// The first pairs in lexicographic order, up to the requested limit.
     pub(crate) listed: Vec<(usize, usize)>,
     /// All pairs, including those not listed.
-    pub(crate) total: usize,
+    pub(crate) total: u64,
 }
 impl Pairs {
     /// Listed pairs of one primary id.
@@ -113,16 +113,15 @@ pub(crate) fn opposing(a: &[Item], b: &[Item], ids: usize, limit: usize) -> Pair
 
 struct Found {
     pairs: Vec<(usize, usize)>,
-    total: usize,
+    total: u64,
     /// Beyond this many, pairs are only counted.
     limit: usize,
     later_first: bool,
 }
 impl Found {
     fn add(&mut self, a: &[&Item], b: &[&Item]) {
-        self.total += a.len() * b.len();
-        // Once over the limit the pairs are searched again in order.
-        if self.total <= self.limit {
+        self.total += (a.len() as u64) * (b.len() as u64);
+        if self.total <= self.limit as u64 {
             for a in a {
                 work(b.len());
                 for b in b {
@@ -140,7 +139,7 @@ impl Found {
 
 /// `search` must report exactly the pairs whose primary position is in its range.
 fn first(n: usize, limit: usize, search: impl Fn(Range<usize>, &mut Found)) -> Pairs {
-    let run = |range, limit| {
+    let run = |range: Range<usize>, limit: usize| {
         let mut found = Found {
             pairs: Vec::new(),
             total: 0,
@@ -152,13 +151,12 @@ fn first(n: usize, limit: usize, search: impl Fn(Range<usize>, &mut Found)) -> P
         found
     };
     let all = run(0..n, limit);
-    if all.total <= limit {
+    if all.total <= limit as u64 {
         return Pairs {
             listed: all.pairs,
             total: all.total,
         };
     }
-    // Too many to keep: bisect for the primaries that fill the list, in order.
     let mut listed = Vec::new();
     let mut range = 0..n;
     while listed.len() < limit {
@@ -170,7 +168,7 @@ fn first(n: usize, limit: usize, search: impl Fn(Range<usize>, &mut Found)) -> P
         }
         let mid = range.start + range.len() / 2;
         let half = run(range.start..mid, left);
-        if half.total <= left {
+        if half.total <= left as u64 {
             listed.extend(half.pairs);
             range.start = mid;
         } else {
@@ -307,7 +305,7 @@ mod tests {
     type Layout = fn(u32, u32) -> GridBox;
     const SIDE: u32 = u32::MAX - 1;
     /// Every layout yields `n` boxes; the first three have no overlap at all.
-    const LAYOUTS: [(&str, Layout); 7] = [
+    const LAYOUTS: [(&str, Layout); 10] = [
         ("one plane", |i, _| cuboid([i % 300, 0, i / 300], [1, 1, 1])),
         ("long strips in three directions", |i, _| {
             let at = i / 3 * 6;
@@ -334,6 +332,31 @@ mod tests {
         ("zero size and overflowing", |i, _| match i % 2 {
             0 => cuboid([7, 7, 7], [0, 5, 5]),
             _ => cuboid([u32::MAX, i, 0], [1, 1, 1]),
+        }),
+        // Three interleaved axes defeat a single-axis sweep without endpoint pruning.
+        ("three-axis shifted overlap", |i, _| {
+            let g = i / 3 * 8;
+            match i % 3 {
+                0 => cuboid([g, 0, 0], [4, 2, 2]),
+                1 => cuboid([0, g, 0], [2, 4, 2]),
+                _ => cuboid([0, 0, g], [2, 2, 4]),
+            }
+        }),
+        ("three-axis fixed extent", |i, _| {
+            let g = i / 3 * 8;
+            match i % 3 {
+                0 => cuboid([g, 0, 0], [4, 3, 3]),
+                1 => cuboid([0, g, 0], [3, 4, 3]),
+                _ => cuboid([0, 0, g], [3, 3, 4]),
+            }
+        }),
+        ("three-axis disjoint slabs", |i, _| {
+            let g = i / 3 * 4;
+            match i % 3 {
+                0 => cuboid([g, 0, 0], [2, 2, 2]),
+                1 => cuboid([0, g, 0], [2, 2, 2]),
+                _ => cuboid([0, 0, g], [2, 2, 2]),
+            }
         }),
     ];
 

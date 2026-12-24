@@ -221,12 +221,12 @@ pub struct Diagnostics {
     /// At most `MAX_ERRORS_PER_CODE` errors of each code, the earliest ones first.
     pub errors: Vec<BlueprintError>,
     /// Number of errors found. More than `errors.len()` means some are not listed.
-    pub error_total: usize,
+    pub error_total: u64,
 }
 impl Diagnostics {
     fn into_errors(self) -> Vec<BlueprintError> {
         let mut errors = self.errors;
-        let omitted = self.error_total - errors.len();
+        let omitted = self.error_total - errors.len() as u64;
         if omitted > 0 {
             errors.push(BlueprintError::new(
                 "errors_truncated",
@@ -245,7 +245,7 @@ pub const MAX_ERRORS_PER_CODE: usize = 1000;
 struct Errors {
     listed: Vec<BlueprintError>,
     per_code: BTreeMap<&'static str, usize>,
-    total: usize,
+    total: u64,
 }
 impl Errors {
     fn push(&mut self, error: BlueprintError) {
@@ -440,7 +440,7 @@ impl Blueprint {
             .map(|(i, (_, b))| Item::new(zone_count + i, b))
             .collect();
         let conflicts = overlap::within(&occupied_items, MAX_ERRORS_PER_CODE);
-        errors.total += conflicts.total - conflicts.listed.len();
+        errors.total += conflicts.total - conflicts.listed.len() as u64;
         for (i, j) in conflicts.listed {
             let (name, a) = &occupied[i - zone_count];
             let (other, b) = &occupied[j - zone_count];
@@ -465,7 +465,7 @@ impl Blueprint {
         let keep = overlap::between(&keep, &occupied_items, MAX_ERRORS_PER_CODE);
         let empty = overlap::between(&empty, &occupied_items, MAX_ERRORS_PER_CODE);
         for pairs in [&opposing, &keep, &empty] {
-            errors.total += pairs.total - pairs.listed.len();
+            errors.total += pairs.total - pairs.listed.len() as u64;
         }
         for (idx, z) in self.zones.iter().enumerate() {
             let path = format!("zones[{idx}]");
