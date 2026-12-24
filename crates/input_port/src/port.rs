@@ -145,7 +145,10 @@ impl Shared {
         self.stop_latch.load(Ordering::SeqCst) != 0
     }
     fn request_stop(&self) {
-        self.stop_latch.store(stop_stamp(), Ordering::SeqCst);
+        let stamp = stop_stamp();
+        let _ = self
+            .stop_latch
+            .compare_exchange(0, stamp, Ordering::SeqCst, Ordering::SeqCst);
         self.changed.notify_all();
     }
     pub fn pointer_may_be_asleep(&self) {
@@ -185,6 +188,9 @@ impl Shared {
             }
             let mut left = timeout.saturating_sub(started.elapsed());
             let stopped_at = self.stop_latch.load(Ordering::SeqCst);
+            if !matches!(progress.phase, Phase::Closed(_)) {
+                left = left.min(GUARD);
+            }
             if stopped_at != 0 && !matches!(progress.phase, Phase::Closed(_)) {
                 let elapsed = Duration::from_nanos(stop_stamp().saturating_sub(stopped_at));
                 let patience = GUARD.saturating_sub(elapsed);
@@ -381,12 +387,7 @@ impl Lease {
 impl Drop for Lease {
     fn drop(&mut self) {
         if self.held {
-            let (reply, answer) = mpsc::channel();
-            if self.commands.send(Command::Release(reply)).is_ok()
-                && answer.recv_timeout(GUARD).is_err()
-            {
-                self.shared.give_up();
-            }
+            let _ = call(&self.shared, &self.commands, Command::Release);
         }
     }
 }
@@ -457,5 +458,26 @@ impl From<session::Error> for Error {
             session::Error::Policy(policy) => Self::Policy(policy),
             session::Error::NotReady | session::Error::StaleLease => Self::Closed,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{sync::Arc, thread, time::Duration};
+
+    #[test]
+    fn stop_request_is_lock_free_and_first_timestamp_wins() {
+        let shared = Arc::new(Shared::new());
+        let held = shared.progress();
+        let clone = shared.clone();
+        let started = Instant::now();
+        let join = thread::spawn(move || clone.request_stop());
+        join.join().unwrap();
+        assert!(started.elapsed() < Duration::from_millis(100));
+        let first = shared.stop_latch.load(Ordering::SeqCst);
+        drop(held);
+        shared.request_stop();
+        assert_eq!(shared.stop_latch.load(Ordering::SeqCst), first);
     }
 }

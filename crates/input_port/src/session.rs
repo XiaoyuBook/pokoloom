@@ -106,6 +106,12 @@ enum Step {
     StopCenter,
     HandoffCenter,
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Recovery {
+    None,
+    ShortWrite,
+    WriteTimeout { deadline: Duration },
+}
 impl Step {
     fn motion(self) -> bool {
         matches!(
@@ -201,7 +207,7 @@ pub struct Session {
     sleep_at: Option<Duration>,
     pointer_settled_at: Duration,
     last_button_release_at: Option<Duration>,
-    timeout_recovery_until: Option<Duration>,
+    recovery: Recovery,
     releasing: bool,
     action: Option<Action>,
     accepted_attempt_ids: HashSet<u64>,
@@ -234,7 +240,7 @@ impl Session {
             sleep_at: None,
             pointer_settled_at: Duration::ZERO,
             last_button_release_at: None,
-            timeout_recovery_until: None,
+            recovery: Recovery::None,
             releasing: false,
             action: None,
             accepted_attempt_ids: HashSet::new(),
@@ -273,7 +279,7 @@ impl Session {
         self.stream_ambiguous = false;
         self.sleep_at = None;
         self.pointer_settled_at = Duration::ZERO;
-        self.timeout_recovery_until = None;
+        self.recovery = Recovery::None;
         self.releasing = false;
         Ok(self.generation)
     }
@@ -389,6 +395,9 @@ impl Session {
             return Ok(true);
         }
         self.releasing = true;
+        if self.waiting.is_some_and(|(step, _)| step == Step::Audit) {
+            return Ok(false);
+        }
         if self.flight.is_none() && self.waiting.is_none() {
             self.next = Some(Step::HandoffCenter);
         }
@@ -497,7 +506,7 @@ impl Session {
         self.flight = None;
         self.waiting = None;
         self.outstanding_motion_replies.clear();
-        self.timeout_recovery_until = None;
+        self.recovery = Recovery::None;
         self.releasing = false;
     }
     fn begin_stop(&mut self, fault: Option<Fault>) {
@@ -516,7 +525,9 @@ impl Session {
             self.invalidating = Some(Fault::Timeout);
         }
         self.stream_ambiguous = true;
-        self.timeout_recovery_until = Some(self.now.saturating_add(IO_BUDGET));
+        self.recovery = Recovery::WriteTimeout {
+            deadline: self.now.saturating_add(IO_BUDGET),
+        };
         self.next = Some(Step::StopSync);
         self.waiting = None;
         self.outstanding_motion_replies.clear();
@@ -544,7 +555,7 @@ impl Session {
     }
     fn ambiguous(&mut self, fault: Fault) {
         self.stream_ambiguous = true;
-        if self.timeout_recovery_until.is_some() {
+        if matches!(self.recovery, Recovery::WriteTimeout { .. }) {
             return;
         }
         if self.state != State::Stopping {
@@ -556,7 +567,7 @@ impl Session {
     pub fn tick(&mut self, now: Duration) {
         self.now = self.now.max(now);
         let now = self.now;
-        if let Some(until) = self.timeout_recovery_until
+        if let Recovery::WriteTimeout { deadline: until } = self.recovery
             && now >= until
             && self.state == State::Stopping
         {
@@ -582,6 +593,9 @@ impl Session {
         if self.sleep_at.is_some_and(|t| now >= t) {
             self.sleep_at = None;
             self.events.push_back(Event::PointerMayBeAsleep)
+        }
+        if self.releasing {
+            return;
         }
         if self.flight.is_some() || self.waiting.is_some_and(|(step, _)| step != Step::Audit) {
             return;
@@ -664,7 +678,7 @@ impl Session {
         }
         let step = self.next.take()?;
         let mut deadline = self.now.saturating_add(IO_BUDGET);
-        if let Some(until) = self.timeout_recovery_until {
+        if let Recovery::WriteTimeout { deadline: until } = self.recovery {
             deadline = deadline.min(until);
         }
         if step == Step::Active
@@ -731,17 +745,32 @@ impl Session {
         // turn a returned write result into a stale timeout or mask disconnect.
         self.now = self.now.max(now);
         self.flight = None;
+        let late = self.now >= w.deadline;
+        if w.step == Active
+            && let Some(action) = self.action.as_mut()
+        {
+            action
+                .receipt
+                .first_active_frame_written_at
+                .get_or_insert(self.now);
+            action.refresh = self.now.saturating_add(REFRESH);
+        }
+        if matches!(w.step, Release | StopZero) && self.action.as_ref().is_some_and(Action::button)
+        {
+            self.last_button_release_at = Some(self.now);
+        }
         match result {
             WriteResult::Failed if !matches!(w.step, StopSync | StopZero | StopCenter) => {
                 // A failed write can leave a prefix in the device parser. Do
                 // not let it swallow the neutral frame or retry the action.
+                self.recovery = Recovery::ShortWrite;
                 self.ambiguous(Fault::Write);
                 self.next = Some(StopSync);
                 return;
             }
             WriteResult::Failed => return self.abort_link(Fault::Write),
             WriteResult::TimedOut => {
-                if self.stream_ambiguous {
+                if !matches!(self.recovery, Recovery::None) {
                     self.stopped(StopResult::Unconfirmed);
                 } else {
                     self.begin_timeout_recovery();
@@ -749,8 +778,12 @@ impl Session {
                 return;
             }
             WriteResult::Disconnected => return self.abort_link(Fault::Disconnected),
-            WriteResult::Written if self.now > w.deadline => {
-                self.begin_timeout_recovery();
+            WriteResult::Written if late => {
+                if !matches!(self.recovery, Recovery::None) {
+                    self.stopped(StopResult::Unconfirmed);
+                } else {
+                    self.begin_timeout_recovery();
+                }
                 return;
             }
             WriteResult::Written => {}
@@ -758,17 +791,6 @@ impl Session {
         let deadline = self.now.saturating_add(IO_BUDGET);
         if w.step.motion() {
             self.register(w.step, deadline)
-        }
-        if w.step == Active {
-            let a = self.action.as_mut().unwrap();
-            a.receipt
-                .first_active_frame_written_at
-                .get_or_insert(self.now);
-            a.refresh = self.now.saturating_add(REFRESH);
-        }
-        if matches!(w.step, Release | StopZero) && self.action.as_ref().is_some_and(Action::button)
-        {
-            self.last_button_release_at = Some(self.now)
         }
         if self.state == State::Stopping && !matches!(w.step, StopSync | StopZero | StopCenter) {
             return;
@@ -780,7 +802,7 @@ impl Session {
             Neutral => Some(Center),
             StopSync => Some(StopZero),
             StopZero => Some(StopCenter),
-            StopCenter if self.timeout_recovery_until.is_some() => {
+            StopCenter if matches!(self.recovery, Recovery::WriteTimeout { .. }) => {
                 self.stopped(StopResult::Unconfirmed);
                 return;
             }
@@ -800,6 +822,7 @@ impl Session {
                 None
             }
         };
+        self.tick(self.now);
     }
     fn check_motion(&mut self, m: Motion) -> Result<Step, Fault> {
         let slot = self
@@ -910,7 +933,17 @@ impl Session {
                         self.events.push_back(Event::PointerMayBeAsleep)
                     }
                 }
-                self.releasing.then_some(HandoffCenter)
+                if self.releasing {
+                    if self.now < self.pointer_settled_at {
+                        Some(HandoffCenter)
+                    } else {
+                        self.releasing = false;
+                        self.owner = None;
+                        None
+                    }
+                } else {
+                    None
+                }
             }
             ConfirmMove => {
                 self.sleep_at = Some(self.now.saturating_add(SLEEP_AFTER));
@@ -927,6 +960,7 @@ impl Session {
             HandoffCenter => {
                 self.releasing = false;
                 self.owner = None;
+                self.sleep_at = None;
                 self.pointer_settled_at = self.now;
                 self.events.push_back(Event::PointerMayBeAsleep);
                 None

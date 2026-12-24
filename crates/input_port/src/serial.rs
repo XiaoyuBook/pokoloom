@@ -118,7 +118,13 @@ impl SystemSerialTransport {
         write_loop_with(
             &frame.0,
             allow,
-            |bytes| self.port(deadline)?.write(bytes),
+            |bytes| {
+                let port = self.port(deadline)?;
+                if !allow() {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                port.write(bytes)
+            },
             cfg!(windows),
         )
     }
@@ -144,7 +150,7 @@ fn write_loop_with(
         }
         match write(bytes) {
             Ok(0) => {
-                return Err(if windows && !submitted {
+                return Err(if windows {
                     io::ErrorKind::TimedOut
                 } else {
                     io::ErrorKind::WriteZero
@@ -353,5 +359,38 @@ mod tests {
         );
         assert_eq!(result.unwrap(), WriteCommit::Submitted);
         assert_eq!(calls, 2);
+    }
+    #[test]
+    fn windows_zero_after_a_prefix_remains_a_timeout() {
+        let mut calls = 0;
+        let result = write_loop_with(
+            b"FRAME",
+            &|| true,
+            |bytes| {
+                calls += 1;
+                if calls == 1 {
+                    Ok(bytes.len().min(2))
+                } else {
+                    Ok(0)
+                }
+            },
+            true,
+        );
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::TimedOut));
+    }
+    #[test]
+    fn windows_abort_code_is_not_retried() {
+        let mut calls = 0;
+        let result = write_loop_with(
+            b"FRAME",
+            &|| true,
+            |_| {
+                calls += 1;
+                Err(io::Error::from_raw_os_error(995))
+            },
+            false,
+        );
+        assert!(result.is_err());
+        assert_eq!(calls, 1);
     }
 }

@@ -433,6 +433,7 @@ fn write_timeout_is_unconfirmed() {
         let (r, lease) = Rig::new(Route::Controller);
         let action = lease.steer(stick(3000)).unwrap();
         r.advance(40);
+        let before = r.trace().len();
         if early {
             r.traps.arm(Trap::EarlyTimeout)
         } else {
@@ -443,6 +444,11 @@ fn write_timeout_is_unconfirmed() {
         let closed = r.closed();
         assert_eq!(closed.reason, CloseReason::Fault(Fault::Timeout));
         assert_eq!(closed.release, StopResult::Unconfirmed);
+        let tail = r.trace()[before..].to_vec();
+        assert!(
+            tail.ends_with(&[Observed::Sync, ZERO, Observed::Center]),
+            "{tail:?}"
+        );
         r.assert_silent();
     }
 }
@@ -690,6 +696,21 @@ fn stop_races_with_commands_from_many_threads() {
         );
         r.assert_silent();
     }
+}
+#[test]
+fn stop_latch_rejects_new_attempt_without_consuming_or_writing() {
+    let (r, lease) = Rig::new(Route::Controller);
+    let before = r.trace().len();
+    r.port.stop_handle().request();
+    assert_eq!(lease.place(tap(999)).unwrap_err(), Error::Closed);
+    r.advance(100);
+    let tail = r.trace()[before..].to_vec();
+    assert!(
+        !tail
+            .iter()
+            .any(|op| matches!(op, Observed::Dual(c) if c.key.is_some()))
+    );
+    assert_eq!(r.presses(), 0);
 }
 
 struct Random(u64);

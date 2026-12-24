@@ -147,7 +147,11 @@ impl<T: SerialTransport, C: Clock> Worker<T, C> {
             if self.shared.stop_requested() {
                 self.stop()
             }
-            let write = self.session.next_write(self.now());
+            let now = self.now();
+            if self.shared.stop_requested() {
+                self.stop();
+            }
+            let write = self.session.next_write(now);
             self.drain_events();
             if let Some(write) = write {
                 self.write(write)
@@ -177,6 +181,13 @@ impl<T: SerialTransport, C: Clock> Worker<T, C> {
             }
             return;
         };
+        if self.session.state() != State::Ready {
+            self.lease = None;
+            if let Some(reply) = self.release_reply.take() {
+                let _ = reply.send(Err(Error::Closed));
+            }
+            return;
+        }
         let done =
             !self.session.has_owner() || self.session.begin_release(lease).is_ok_and(|done| done);
         if done {
@@ -217,6 +228,10 @@ impl<T: SerialTransport, C: Clock> Worker<T, C> {
             Ok(Command::Release(reply)) => {
                 if self.shared.stop_requested() {
                     let _ = reply.send(Err(Error::Closed));
+                    return;
+                }
+                if self.pending.is_some() || self.release_reply.is_some() {
+                    let _ = reply.send(Err(Error::Busy));
                     return;
                 }
                 self.session.tick(self.now());
@@ -268,9 +283,14 @@ impl<T: SerialTransport, C: Clock> Worker<T, C> {
         let Some(pending) = self.pending.take() else {
             return;
         };
+        let now = self.now();
+        if self.shared.stop_requested() {
+            let _ = pending.reply.send(Err(Error::Closed));
+            return;
+        }
         let result = match &self.lease {
             Some(lease) if !self.shared.stop_requested() => {
-                self.session.request(lease, pending.request, self.now())
+                self.session.request(lease, pending.request, now)
             }
             None => Err(session::Error::StaleLease),
             Some(_) => Err(session::Error::NotReady),

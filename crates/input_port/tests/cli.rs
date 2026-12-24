@@ -54,6 +54,44 @@ fn invalid_script_diagnostic_does_not_echo_input() {
     assert!(!stderr.contains(secret));
 }
 #[test]
+fn setup_diagnostics_do_not_echo_option_values() {
+    for args in [
+        vec!["--sim", "--route", "SECRET_ROUTE"],
+        vec![
+            "--sim",
+            "--route",
+            "mouse",
+            "--place-button",
+            "SECRET_BUTTON",
+        ],
+        vec![
+            "--sim",
+            "--route",
+            "mouse",
+            "--place-button",
+            "R",
+            "--place-hold-ms",
+            "SECRET_MS",
+        ],
+        vec![
+            "--port",
+            "SECRET_PORT",
+            "--confirm-real-device",
+            "--route",
+            "mouse",
+        ],
+    ] {
+        let output = Command::new(env!("CARGO_BIN_EXE_pokoloom-input"))
+            .args(args)
+            .output()
+            .unwrap();
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!stdout.contains("SECRET_"), "{stdout}");
+        assert!(!stderr.contains("SECRET_"), "{stderr}");
+    }
+}
+#[test]
 fn stop_interrupts_the_running_command() {
     let mut child = start();
     let mut stdin = child.stdin.take().unwrap();
