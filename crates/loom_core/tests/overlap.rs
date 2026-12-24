@@ -143,6 +143,10 @@ fn check(b: &Blueprint, c: &Catalog, context: &str) -> BTreeSet<&'static str> {
             let marker = errors.last().unwrap().code == "errors_truncated";
             assert_eq!(marker, all.len() > listed.len(), "{context}");
             assert_eq!(errors.len(), listed.len() + usize::from(marker));
+            assert_eq!(&errors[..listed.len()], &report.errors[..]);
+            if marker {
+                assert_eq!(errors.last().unwrap().path, "$");
+            }
         }
     }
     let over = |code: &&str| counts[code] > MAX_ERRORS_PER_CODE;
@@ -315,6 +319,8 @@ fn identical_boxes_list_a_bounded_prefix_and_the_real_total() {
     let errors = exact.validate(&c).unwrap_err();
     assert_eq!(errors.len(), 1000);
     assert_ne!(errors.last().unwrap().code, "errors_truncated");
+    let capability = exact.capability(&c).unwrap_err();
+    assert_eq!(capability, errors);
 }
 
 #[test]
@@ -327,6 +333,11 @@ fn pair_totals_cross_u32_without_overflow() {
     let report = b.diagnose(&c);
     assert_eq!(report.error_total, 4_295_022_903u64);
     assert_eq!(report.errors.len(), MAX_ERRORS_PER_CODE);
+    let errors = b.validate(&c).unwrap_err();
+    assert_eq!(errors.last().unwrap().code, "errors_truncated");
+    assert_eq!(errors.last().unwrap().path, "$");
+    let capability = b.capability(&c).unwrap_err();
+    assert_eq!(capability, errors);
 }
 
 /// A flood of one code must not hide the others, whichever comes first.
