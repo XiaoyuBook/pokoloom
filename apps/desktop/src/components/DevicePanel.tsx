@@ -1,3 +1,5 @@
+import { describeConnection } from "@pokoloom/virtual-gamepad";
+import type { ControlMode, GamepadSession, SessionView } from "@pokoloom/virtual-gamepad";
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import { DEVICES } from "../api";
 import type { DeviceController, DeviceKind, HostLink } from "../api";
@@ -16,25 +18,75 @@ const HOST_ACTIONS: Record<string, { label: string; effect: string }> = {
   regroup: { label: "重做配对按键", effect: "开发板会自己按配对键，期间不要按其他键。" },
 };
 
-/** 选择设备和端口；连接后显示主机连接，并提供不常用的设备操作。 */
-export function DevicePanel({ devices }: { devices: DeviceController }) {
-  const { available, view } = useSyncExternalStore(devices.subscribe, devices.getDevices);
-  if (!available) return null;
-  const live = view?.connection === "connecting" || view?.connection === "connected";
+interface Props {
+  session: GamepadSession;
+  /** 测试里只给会话时没有。 */
+  devices: DeviceController | undefined;
+  /** 连接后用哪种控制方式。 */
+  mode: ControlMode;
+}
+
+/** 选择、连接和断开设备。连接后显示主机的情况，并提供不常用的设备操作。 */
+export function DevicePanel({ session, devices, mode }: Props) {
+  const view = useSyncExternalStore(session.subscribe, session.getView);
+  const { connection, device } = view.controller;
+  const chosen = useSyncExternalStore(
+    devices?.subscribe ?? session.subscribe,
+    () => devices?.getDevices().chosen ?? device !== null,
+  );
+  const linked = connection === "connecting" || connection === "connected";
+  // 急停之后连接可能还在，但要重新连接才能继续。
+  const halted = describeConnection(view).state === "stopped";
+  const problem = describeProblem(view);
   return (
-    <section className="pl-app-device" aria-label="设备选择">
-      {!live && <DevicePicker devices={devices} />}
-      {view?.connection === "connected" && (
-        <p>主机：{view.host ? describeHost(view.host) : "这个设备不报告主机状态，按键有没有生效要看游戏画面"}</p>
+    <section className="pl-app-device" aria-label="输入设备">
+      {!linked && devices && <DevicePicker devices={devices} />}
+      {linked && device && (
+        <p className="pl-app-device-name">
+          <strong>{device.name}</strong>
+          {device.simulated && <span className="pl-app-tag">模拟设备</span>}
+          <span className="pl-app-hint">{device.detail}</span>
+        </p>
       )}
-      {view?.connection === "connected" && view.capabilities && (
-        <HostActions
-          devices={devices}
-          actions={view.capabilities.hostActions}
-          disabled={view.operating || view.occupied}
-        />
+      {connection === "connected" && devices && <HostStatus devices={devices} />}
+      {linked && !halted ? (
+        <button type="button" className="pl-app-button pl-app-secondary" onClick={() => void session.disconnect()}>
+          {connection === "connecting" ? "取消" : "断开"}
+        </button>
+      ) : (
+        <button
+          type="button"
+          className="pl-app-button"
+          disabled={!chosen || view.stop?.phase === "pending"}
+          onClick={() => void session.connect(mode)}
+        >
+          {halted ? "重新连接" : "连接"}
+        </button>
       )}
+      <p role="status">{problem}</p>
     </section>
+  );
+}
+
+function describeProblem({ controller: { error, occupied, operating }, failed }: SessionView): string | null {
+  if (error) return error;
+  if (occupied) return "自动施工正在使用设备，手动按键不会生效。急停仍可使用。";
+  if (operating) return "设备正在处理上一项操作，全部按键已松开，完成后可继续。";
+  return failed ? "操作没有完成，请再试一次。" : null;
+}
+
+function HostStatus({ devices }: { devices: DeviceController }) {
+  const { view } = useSyncExternalStore(devices.subscribe, devices.getDevices);
+  if (!view?.capabilities) return null;
+  return (
+    <>
+      <p>主机：{view.host ? describeHost(view.host) : "这个设备不报告主机状态，按键有没有生效要看游戏画面"}</p>
+      <HostActions
+        devices={devices}
+        actions={view.capabilities.hostActions}
+        disabled={view.operating || view.occupied}
+      />
+    </>
   );
 }
 
@@ -53,7 +105,7 @@ function describeHost(host: HostLink): string {
 type Ports = { state: "loading" } | { state: "failed"; code: string } | { state: "listed"; names: string[] };
 
 function DevicePicker({ devices }: { devices: DeviceController }) {
-  const { choice } = useSyncExternalStore(devices.subscribe, devices.getDevices);
+  const { available, choice } = useSyncExternalStore(devices.subscribe, devices.getDevices);
   const [ports, setPorts] = useState<Ports>({ state: "loading" });
   const needsPort = choice !== null && DEVICES[choice.kind].needsPort;
 
@@ -73,6 +125,8 @@ function DevicePicker({ devices }: { devices: DeviceController }) {
     if (needsPort) void refresh();
   }, [needsPort, refresh]);
 
+  // 浏览器里没有设备可选。
+  if (!available) return null;
   const names = ports.state === "listed" ? ports.names : [];
   const problem = ports.state === "failed" ? issueMessage(ports.code) : null;
   return (
@@ -182,7 +236,7 @@ function HostActions({ devices, actions, disabled }: HostActionsProps) {
       {missing && <p>灰色的操作这个设备不支持，请在主机或开发板上完成。</p>}
       {asking && (
         <div className="pl-app-device-ask" role="group" aria-label={`确认${HOST_ACTIONS[asking]!.label}`}>
-          <p>{HOST_ACTIONS[asking]!.effect}执行前会先尝试松开全部按键和锁定，并等待固件确认。</p>
+          <p>{HOST_ACTIONS[asking]!.effect}执行前会先尝试松开全部按键，并等待固件确认。</p>
           <div className="pl-app-answers">
             <button type="button" className="pl-app-button" disabled={disabled} onClick={() => void run(asking)}>
               {HOST_ACTIONS[asking]!.label}

@@ -78,6 +78,15 @@ const ISSUES: Record<string, Message> = {
   },
   closing: { title: "窗口正在关闭", fix: "完成或取消关闭提示后再操作。" },
   page_reloaded: { title: "页面已重新载入", fix: "刚才的操作已取消，请在新页面重新发起。" },
+  // 悬浮手柄
+  pad_input_failed: {
+    title: "不能接管键盘和鼠标",
+    fix: "再打开一次。仍不行时，看看是不是安全软件拦住了 PokoLoom。",
+  },
+  pad_window_failed: { title: "悬浮窗没有打开", fix: "再打开一次。仍不行时，重启 PokoLoom。" },
+  pad_config_invalid: { title: "键位设置里有不能用的内容", fix: "恢复默认键位，再打开一次。" },
+  pad_paused: { title: "悬浮手柄已暂停", fix: "原因写在悬浮窗上，处理后单击它继续。" },
+  pad_closed: { title: "悬浮手柄已关闭", fix: "重新打开后再操作。" },
   // 自动施工一次动作的结果
   action_completed: { title: "动作已做完，松键指令已写出", fix: "看画面确认结果。" },
   move_accepted: { title: "设备已接受指针位移", fix: "看画面确认指针的位置。" },

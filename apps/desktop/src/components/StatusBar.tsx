@@ -2,7 +2,7 @@ import { describeConnection, describeRelease, describeStop, describeStopButton }
 import type { GamepadSession, SessionView } from "@pokoloom/virtual-gamepad";
 import { useSyncExternalStore } from "react";
 import { DEVICES } from "../api";
-import type { CaptureController, DeviceController, DeviceState, GamepadView } from "../api";
+import type { CaptureController, DeviceController, DeviceState, DeviceView, GamepadView } from "../api";
 import { describeCapture } from "./CapturePicker";
 
 interface Props {
@@ -63,7 +63,7 @@ interface BannerProps {
 }
 
 const NOOP_SUBSCRIBE = () => () => {};
-const EMPTY_DEVICES: DeviceState = { available: false, choice: null, view: null };
+const EMPTY_DEVICES: DeviceState = { available: false, choice: null, chosen: false, view: null };
 const getEmptyDevices = () => EMPTY_DEVICES;
 type UnreleasedBoard = GamepadView["unreleased"][number];
 
@@ -71,7 +71,7 @@ type UnreleasedBoard = GamepadView["unreleased"][number];
 function matchPrimaryUnreleased(
   view: SessionView,
   report: ReturnType<typeof describeStop>,
-  raw: GamepadView | null,
+  raw: DeviceView | null,
 ): UnreleasedBoard | null {
   if (report === null || report.result === "pending") return null;
   if (view.stop?.phase !== "done" || view.controller.connection === "connecting") return null;

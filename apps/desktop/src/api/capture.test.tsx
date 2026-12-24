@@ -2,11 +2,13 @@ import { GamepadSession } from "@pokoloom/virtual-gamepad";
 import { MockControllerClient } from "@pokoloom/virtual-gamepad/mock";
 import { emit } from "@tauri-apps/api/event";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { App } from "../App";
 import { CaptureController } from "./capture";
+import padViews from "./fixtures/pad.json";
+import { PadController } from "./pad";
 import type { CaptureView, SourceGroup } from "./types";
 
 const GROUPS: SourceGroup[] = [
@@ -41,6 +43,8 @@ class Backend {
         return { workspace: { catalog: null, blueprint: null }, editor: { catalog: null, blueprint: null } };
       case "begin_close_session":
         return ++this.#closeEpoch;
+      case "pad_state":
+        return padViews.closed;
       case "capture_state":
         return this.view;
       case "capture_sources":
@@ -79,7 +83,7 @@ const cover = () => screen.getByLabelText("主机画面").closest(".pl-app-captu
 const show = async (route = "gamepad", client = new MockControllerClient()) => {
   location.hash = `#/${route}`;
   session = new GamepadSession(client);
-  render(<App gamepad={session} capture={new CaptureController()} />);
+  render(<App gamepad={session} pad={new PadController()} capture={new CaptureController()} />);
   await screen.findByText(/^画面来源$/, { exact: false });
 };
 
@@ -299,22 +303,6 @@ it("查不到投影窗口属于哪个程序时，说明要用相同权限运行"
   await waitFor(() => expect(hint.textContent).toMatch(/以相同权限运行.*没能列出采集卡（Media Foundation）/));
 });
 
-it("没有画面时鼠标模式仍有位移区，采集开始后改在画面上拖", async () => {
-  const client = new MockControllerClient();
-  await show("gamepad", client);
-  await act(() => session.connect("pointer"));
-  const pad = () => screen.queryByRole("img", { name: /位移区/ });
-  const hint = () => screen.queryByText(/在画面上拖动/);
-  await waitFor(() => expect(pad()).toBeTruthy());
-  expect(hint()).toBeNull();
-  await backend.live();
-  expect(pad()).toBeNull();
-  expect(hint()).toBeTruthy();
-  await backend.push({ phase: "failed", error: "window_closed" });
-  expect(pad()).toBeTruthy();
-  expect(hint()).toBeNull();
-});
-
 it("页面不可见或切走时不再请求，回来后继续", async () => {
   await show();
   await backend.live();
@@ -386,44 +374,13 @@ it("取画面一直失败或没有答复时，手柄和急停照常可用", asyn
   await act(async () => backend.asked[0]!.fail("broken"));
   await act(() => session.connect("gamepad"));
   await waitFor(() => expect(session.getView().ready).toBe(true));
-  fireEvent.keyDown(document.body, { code: "KeyO" });
-  await waitFor(() => expect(client.output().buttons).toHaveLength(1));
   await userEvent.click(screen.getByRole("button", { name: /急停/ }));
-  await waitFor(() => expect(session.getView().stop).toMatchObject({ phase: "done" }));
-  expect(client.output().buttons).toEqual([]);
+  await waitFor(() => expect(session.getView().stop).toMatchObject({ phase: "done", result: "firmwareProcessed" }));
+  expect(client.getState().connection).toBe("stopped");
 });
 
-it("鼠标模式下在画面上拖动产生相对位移，按钮照常可点", async () => {
-  const client = new MockControllerClient();
-  await show("gamepad", client);
-  await backend.live();
-  await act(() => session.connect("pointer"));
-  await waitFor(() => expect(session.getView().ready).toBe(true));
-  const picture = screen.getByLabelText("主机画面");
-  const at = (x: number, y: number) => ({ pointerId: 1, button: 0, clientX: x, clientY: y });
-  fireEvent.pointerDown(picture, at(400, 300));
-  fireEvent.pointerMove(picture, at(430, 290));
-  fireEvent.pointerUp(picture, at(430, 290));
-  await waitFor(() => expect(client.output().pointer.x).toBeGreaterThan(0));
-  const { pointer } = session.getView().input;
-  expect(pointer.y).toBeLessThan(0);
-  const button = screen.getByRole("button", { name: "停止采集" });
-  fireEvent.pointerDown(button, at(10, 10));
-  fireEvent.pointerMove(button, at(90, 90));
-  expect(session.getView().input.pointer).toEqual(pointer);
-  await userEvent.click(button);
-  expect(backend.stops).toBe(1);
-});
-
-it("布局选择会记住；设置页也能选来源", async () => {
-  await show();
-  await backend.live();
-  await userEvent.click(screen.getByRole("button", { name: "画面优先" }));
-  expect(document.querySelector(".pl-sheet")!.getAttribute("data-screen")).toBe("screen");
-  expect(localStorage.getItem("pokoloom.gamepad.emphasis")).toBe("screen");
-  await backend.push({ phase: "idle" });
-  location.hash = "#/settings";
-  await screen.findByRole("heading", { level: 1, name: "设备与设置" });
+it("设置页也能选来源", async () => {
+  await show("settings");
   expect(await screen.findByLabelText("画面来源")).toBeTruthy();
 });
 

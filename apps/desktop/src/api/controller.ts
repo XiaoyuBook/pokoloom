@@ -3,17 +3,16 @@ import type {
   ControllerClient,
   ControllerDevice,
   ControllerState,
-  InputAttachment,
-  InputSnapshot,
+  HeldInput,
+  StickPosition,
   StopResult,
-  SubmitResult,
 } from "@pokoloom/virtual-gamepad";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { issueMessage } from "../messages";
 // 由 Rust 测试从真实连接里取出，见 src-tauri/tests/gamepad.rs。
 import reported from "./capabilities.json";
-import type { Attached, Capabilities, DeviceKind, GamepadView } from "./types";
+import type { Capabilities, DeviceKind, GamepadView } from "./types";
 
 const KNOWN = reported as Record<"twinjoy" | "easycon", Capabilities>;
 
@@ -87,6 +86,11 @@ function describeDevice(kind: DeviceKind, capabilities: Capabilities): Controlle
   };
 }
 
+function describeHeld({ buttons, left, right, pointerAsleep }: NonNullable<GamepadView["held"]>): HeldInput {
+  const scale = ({ x, y }: StickPosition) => ({ x: x / 1000, y: y / 1000 });
+  return { buttons, sticks: { left: scale(left), right: scale(right) }, pointerAsleep };
+}
+
 export interface DeviceChoice {
   readonly kind: DeviceKind;
   readonly port: string | null;
@@ -95,16 +99,12 @@ export interface DeviceChoice {
 export interface DeviceState {
   readonly available: boolean;
   readonly choice: DeviceChoice | null;
-  readonly view: GamepadView | null;
+  /** 设备和串口都选好了，可以连接。 */
+  readonly chosen: boolean;
+  readonly view: DeviceView | null;
 }
-
-interface PendingConnect {
-  readonly attempt: number;
-  readonly baseGen: number;
-  readonly mode: ControlMode;
-  readonly resolve: () => void;
-  readonly reject: (error: Error) => void;
-}
+/** 不含此刻按着什么，所以变化不频繁。 */
+export type DeviceView = Omit<GamepadView, "version" | "held">;
 
 const IDLE = { connection: "disconnected", generation: 0, mode: "gamepad" } as const;
 const describe = (code: string): string => {
@@ -113,37 +113,41 @@ const describe = (code: string): string => {
 };
 
 /**
- * 手动控制通道的桌面实现。连接由 Rust 端持有，这里只转发命令、整理状态。
+ * 输入设备的桌面实现。连接和按键都由 Rust 端负责，这里只转发命令、整理状态。
  * 从不自动连接：选好设备后由用户点「连接」。
  */
 export class DeviceController implements ControllerClient {
   readonly #available = isTauri();
   readonly #listeners = new Set<() => void>();
-  #view: GamepadView | null = null;
-  #attachment: (InputAttachment & { epoch: number }) | null = null;
-  /** 已经接管过的 `epoch`。被别的界面接走后不抢回来，等下一次变化。 */
-  #attachedEpoch: number | null = null;
-  /** 见过的最大凭据编号。回复可能乱序，只有编号最大的还有效。 */
-  #newest = 0;
-  /** 已为哪一代连接重新取过状态。 */
-  #refetched = 0;
-  #pendingConnect: PendingConnect | null = null;
-  #choice = loadChoice();
+  readonly #heldListeners = new Set<() => void>();
+  #version = -1;
+  #view: DeviceView | null = null;
+  #held: HeldInput | null = null;
+  #choice: DeviceChoice | null;
   #broken = false;
   #state: ControllerState;
   #devices: DeviceState;
+  /** 取到了第一份状态，或确定取不到。 */
+  readonly started: Promise<void>;
 
-  constructor() {
+  /** `follow`：自己不选设备，只显示主窗口连上的那个，断开后也不变。悬浮窗用。 */
+  constructor({ follow = false } = {}) {
+    this.#choice = follow ? null : loadChoice();
     this.#state = this.#buildState();
     this.#devices = this.#buildDevices();
-    if (this.#available) void this.#start();
+    this.started = this.#available ? this.#start() : Promise.resolve();
   }
 
   readonly getState = (): ControllerState => this.#state;
+  readonly getHeld = (): HeldInput | null => this.#held;
   readonly getDevices = (): DeviceState => this.#devices;
   readonly subscribe = (listener: () => void): (() => void) => {
     this.#listeners.add(listener);
     return () => this.#listeners.delete(listener);
+  };
+  readonly subscribeHeld = (listener: () => void): (() => void) => {
+    this.#heldListeners.add(listener);
+    return () => this.#heldListeners.delete(listener);
   };
 
   /** 只能在没有连接时更换。 */
@@ -165,28 +169,10 @@ export class DeviceController implements ControllerClient {
     await invoke("gamepad_host", { action });
   }
 
-  /** 仅本次调用成功建立并发布新代 `connected` 后才 resolve；失败、取消或被覆盖必须 reject。 */
   async connect(mode: ControlMode): Promise<void> {
     if (!this.#choice || !this.#isChosen()) throw new Error("没有选择设备");
-    this.#rejectPending("连接已被新的尝试覆盖");
     const { kind, port } = this.#choice;
-    const baseGen = this.#view?.generation ?? 0;
-    const started = await invoke<GamepadView>("gamepad_connect", {
-      device: kind,
-      port: port ?? "",
-      mode,
-    });
-    this.#receive(started);
-    return new Promise<void>((resolve, reject) => {
-      this.#pendingConnect = {
-        attempt: started.attempt,
-        baseGen,
-        mode,
-        resolve,
-        reject,
-      };
-      this.#settleConnect();
-    });
+    this.#receive(await invoke<GamepadView>("gamepad_connect", { device: kind, port: port ?? "", mode }));
   }
 
   async setMode(mode: ControlMode): Promise<void> {
@@ -201,24 +187,6 @@ export class DeviceController implements ControllerClient {
     return this.#end(true);
   }
 
-  async reattach(): Promise<void> {
-    await this.#attach();
-  }
-
-  async submit(snapshot: InputSnapshot): Promise<SubmitResult> {
-    const result = await invoke<SubmitResult>("gamepad_submit", { snapshot });
-    if (result.status === "rejected" && result.reason === "notConnected") this.#refetch(snapshot.generation);
-    return result;
-  }
-
-  /** 后端说没有连接，这里却还显示已连接：断线的推送丢了或还没到。每次连接只补取一次。 */
-  #refetch(generation: number): void {
-    const { connection, generation: current } = this.#state;
-    if (connection !== "connected" || generation !== current || this.#refetched === current) return;
-    this.#refetched = current;
-    this.#takeOver();
-  }
-
   /** 先发出、再取结果：发出这一步不等待设备，也不会排在后面的命令之后。 */
   async #end(emergency: boolean): Promise<StopResult | null> {
     await invoke("gamepad_end", { emergency });
@@ -229,80 +197,24 @@ export class DeviceController implements ControllerClient {
     try {
       // 先订阅再取状态，中间的变化不会漏掉。
       await listen<GamepadView>("gamepad", (event) => this.#receive(event.payload));
-      await this.#attach();
+      this.#receive(await invoke<GamepadView>("gamepad_state"));
     } catch (error) {
       console.error("手柄通道没有响应", error);
       this.#broken = true;
-      this.#rejectPending("桌面后端没有响应");
       this.#emit();
     }
   }
 
-  async #attach(): Promise<void> {
-    const { state, attachment } = await invoke<Attached>("gamepad_attach");
-    this.#attachedEpoch = Math.max(this.#attachedEpoch ?? 0, state.epoch);
-    if (attachment && attachment.id > this.#newest) {
-      this.#newest = attachment.id;
-      this.#attachment = attachment;
-    }
-    if (!this.#receive(state)) this.#sync();
-  }
-
-  /** 迟到的旧状态直接丢弃，返回 false。 */
-  #receive(view: GamepadView): boolean {
-    if (this.#view && view.version <= this.#view.version) return false;
-    this.#view = view;
-    this.#sync();
-    this.#settleConnect();
-    return true;
-  }
-
-  #settleConnect(): void {
-    const pending = this.#pendingConnect;
-    const view = this.#view;
-    if (!pending || !view) return;
-    if (view.attempt > pending.attempt) {
-      this.#pendingConnect = null;
-      pending.reject(new Error("连接已被新的尝试覆盖"));
-      return;
-    }
-    if (view.attempt < pending.attempt) return;
-    if (view.connection === "connected") {
-      this.#pendingConnect = null;
-      if (view.generation > pending.baseGen && view.mode === pending.mode) pending.resolve();
-      else pending.reject(new Error("连接状态与请求不符"));
-    } else if (view.connection === "disconnected" || view.connection === "stopped") {
-      this.#pendingConnect = null;
-      pending.reject(new Error(view.error ?? "连接未完成"));
-    }
-  }
-
-  #rejectPending(reason: string): void {
-    const pending = this.#pendingConnect;
-    if (!pending) return;
-    this.#pendingConnect = null;
-    pending.reject(new Error(reason));
-  }
-
-  #sync(): void {
-    const view = this.#view;
-    if (!view) return;
-    const usable = view.connection === "connected" && !view.operating && !view.occupied;
-    if (!usable || this.#attachment?.epoch !== view.epoch) this.#attachment = null;
-    if (usable && !this.#attachment && this.#attachedEpoch !== view.epoch) {
-      this.#attachedEpoch = view.epoch;
-      this.#takeOver();
-    }
-    this.#emit();
-  }
-
-  #takeOver(): void {
-    this.#attach().catch((error: unknown) => {
-      console.error("接管手柄失败", error);
-      this.#broken = true;
-      this.#rejectPending("接管手柄失败");
+  /** 迟到的旧状态直接丢弃。只是按着的键变了时，不惊动整个界面。 */
+  #receive({ version, held, ...view }: GamepadView): void {
+    if (version <= this.#version) return;
+    this.#version = version;
+    this.#held = held && describeHeld(held);
+    if (JSON.stringify(view) !== JSON.stringify(this.#view)) {
+      this.#view = view;
       this.#emit();
-    });
+    }
+    for (const listener of this.#heldListeners) listener();
   }
 
   #isLive(): boolean {
@@ -323,8 +235,7 @@ export class DeviceController implements ControllerClient {
   #buildState(): ControllerState {
     const view = this.#view;
     const kind = this.#kind();
-    const live = this.#isLive();
-    const usable = kind !== null && (live || this.#isChosen());
+    const capabilities = (this.#isLive() && view?.capabilities) || (kind && DEVICES[kind].capabilities);
     // 换了设备类型，上一种的状态、结果和错误都不再显示。关窗时的提醒由 Rust 端负责，不受影响。
     const same = view?.device === kind;
     const release = view?.release?.device === kind ? view.release : null;
@@ -332,11 +243,9 @@ export class DeviceController implements ControllerClient {
     return {
       ...(view ? { connection: view.connection, generation: view.generation, mode: view.mode } : IDLE),
       ...(!same && { connection: "disconnected" }),
-      attachment: this.#attachment,
       operating: view?.operating ?? false,
       occupied: view?.occupied ?? false,
-      locks: view?.locks ?? [],
-      device: usable ? describeDevice(kind, (live && view?.capabilities) || DEVICES[kind].capabilities) : null,
+      device: kind && capabilities && describeDevice(kind, capabilities),
       release,
       error: !this.#available
         ? "浏览器里只能看界面，连接设备需要桌面软件。"
@@ -347,7 +256,7 @@ export class DeviceController implements ControllerClient {
   }
 
   #buildDevices(): DeviceState {
-    return { available: this.#available, choice: this.#choice, view: this.#view };
+    return { available: this.#available, choice: this.#choice, chosen: this.#isChosen(), view: this.#view };
   }
 
   #emit(): void {
