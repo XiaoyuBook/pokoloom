@@ -1,20 +1,19 @@
-//! Find overlapping boxes without comparing every pair or expanding cells.
+//! Count box intersections and keep only the first diagnostic pairs.
 //!
-//! Two intervals intersect exactly when one starts inside the other. On each axis,
-//! intervals are assigned to the balanced-tree nodes whose start points they fully
-//! cover, and only those candidates descend to the next axis. The cost is
-//! O(n log³ n) for any layout: unlike a single-axis sweep or spatial buckets, one
-//! plane, long strips or mixed sizes cannot degrade it to all pairs.
+//! Each node partitions a triangle (one group) or a rectangle (two groups) of
+//! candidate pairs. Endpoint extrema prove whole blocks empty or full. Splits
+//! preserve id order, so a full sample heap can skip listing, never counting.
 
-use crate::blueprint::{checked_end, GridBox};
-use std::ops::Range;
+use crate::blueprint::{GridBox, checked_end};
+use std::cmp::Ordering;
+use std::collections::BinaryHeap;
 
-/// Below this size on either side, compare directly.
+/// Compare directly when either side has at most this many items.
 const SMALL: usize = 8;
 
 /// A box on doubled coordinates with inclusive ends, so touching faces stay apart.
 pub(crate) struct Item {
-    /// Unique among all items of a query; also breaks ties between equal starts.
+    /// Unique among all items of a query.
     id: usize,
     lo: [i64; 3],
     hi: [i64; 3],
@@ -45,15 +44,6 @@ impl Item {
         }
         Self { id, lo, hi, flat }
     }
-    fn start(&self, axis: usize) -> (i64, usize) {
-        (self.lo[axis], self.id)
-    }
-    fn holds_start_of(&self, other: &Item, axis: usize) -> bool {
-        self.start(axis) < other.start(axis) && other.lo[axis] <= self.hi[axis]
-    }
-    fn meets(&self, other: &Item, axis: usize) -> bool {
-        self.lo[axis] <= other.hi[axis] && other.lo[axis] <= self.hi[axis]
-    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -72,368 +62,381 @@ impl Pairs {
     }
 }
 
-/// Pairs inside one set as `(earlier id, later id)`. `items` must be in id order.
+/// Pairs inside one set as (earlier id, later id).
 pub(crate) fn within(items: &[Item], limit: usize) -> Pairs {
-    debug_assert!(items.windows(2).all(|w| w[0].id < w[1].id));
-    if let Some(total) = all_overlap_total(items) {
-        work(items.len());
-        if limit == 0 {
-            return Pairs {
-                listed: Vec::new(),
-                total,
-            };
-        }
-        let mut listed = Vec::with_capacity(limit.min(items.len()));
-        'outer: for i in 0..items.len() {
-            for j in i + 1..items.len() {
-                listed.push((items[i].id, items[j].id));
-                if listed.len() == limit {
-                    break 'outer;
-                }
+    let groups = by_flat(items);
+    let mut query = Query::new(limit, false);
+    query.solve(Block::triangle(&groups[0]), limit == 0);
+    for (i, a) in groups.iter().enumerate() {
+        for (j, b) in groups.iter().enumerate().skip(i + 1) {
+            if i & j == 0 {
+                query.solve(Block::rectangle(a, b), limit == 0);
             }
         }
-        return Pairs { listed, total };
     }
-    first(items.len(), limit, |range, found| {
-        let own = by_flat(&items[range.clone()]);
-        // Starts against intervals of the same set already visits each pair once.
-        stab(&sorted(&own[0], 0), &own[0], 0, &[1, 2], found);
-        for a in 0..own.len() {
-            for b in a + 1..own.len() {
-                if a & b == 0 {
-                    cross(&own[a], &own[b], &[0, 1, 2], found);
-                }
-            }
-        }
-        cross_all(&own, &by_flat(&items[range.end..]), found);
-    })
+    query.finish()
 }
 
-fn all_overlap_total(items: &[Item]) -> Option<u64> {
-    if items.is_empty() || items.iter().any(|item| item.flat != 0) {
-        return None;
-    }
-    let mut lo = [i64::MIN; 3];
-    let mut hi = [i64::MAX; 3];
-    for item in items {
-        for axis in 0..3 {
-            lo[axis] = lo[axis].max(item.lo[axis]);
-            hi[axis] = hi[axis].min(item.hi[axis]);
-        }
-    }
-    if (0..3).any(|axis| lo[axis] > hi[axis]) {
-        return None;
-    }
-    let n = items.len() as u64;
-    Some(n.saturating_mul(n.saturating_sub(1)) / 2)
-}
-
-/// Pairs between two sets as `(primary id, secondary id)`.
-/// Both must be in id order, with every primary id below every secondary id.
+/// Pairs between two sets as (primary id, secondary id).
 pub(crate) fn between(primary: &[Item], secondary: &[Item], limit: usize) -> Pairs {
-    debug_assert!(primary.windows(2).all(|w| w[0].id < w[1].id));
-    debug_assert!(secondary.windows(2).all(|w| w[0].id < w[1].id));
-    if all_overlap_between(primary, secondary) {
-        work(primary.len() + secondary.len());
-        if limit == 0 {
-            return Pairs {
-                listed: Vec::new(),
-                total: (primary.len() as u64) * (secondary.len() as u64),
-            };
-        }
-        let mut listed =
-            Vec::with_capacity(limit.min(primary.len().saturating_mul(secondary.len())));
-        'outer: for a in primary {
-            for b in secondary {
-                listed.push((a.id, b.id));
-                if listed.len() == limit {
-                    break 'outer;
-                }
-            }
-        }
-        return Pairs {
-            listed,
-            total: (primary.len() as u64) * (secondary.len() as u64),
-        };
-    }
-    let secondary = by_flat(secondary);
-    first(primary.len(), limit, |range, found| {
-        cross_all(&by_flat(&primary[range]), &secondary, found);
-    })
+    debug_assert!(
+        primary
+            .last()
+            .zip(secondary.first())
+            .is_none_or(|(p, s)| p.id < s.id)
+    );
+    Query::new(limit, false).between_groups(primary, secondary)
 }
 
-fn all_overlap_between(a: &[Item], b: &[Item]) -> bool {
-    if a.is_empty() || b.is_empty() || a.iter().chain(b).any(|item| item.flat != 0) {
-        return false;
-    }
-    let all = a.iter().chain(b);
-    let mut lo = [i64::MIN; 3];
-    let mut hi = [i64::MAX; 3];
-    for item in all {
-        for axis in 0..3 {
-            lo[axis] = lo[axis].max(item.lo[axis]);
-            hi[axis] = hi[axis].min(item.hi[axis]);
-        }
-    }
-    (0..3).all(|axis| lo[axis] <= hi[axis])
-}
-
-/// Pairs between two sets sharing the id space `0..ids`, as `(later id, earlier id)`.
-/// Both must be in id order.
+/// Pairs between two sets with disjoint, possibly interleaved ids, later id first.
 pub(crate) fn opposing(a: &[Item], b: &[Item], limit: usize) -> Pairs {
-    debug_assert!(a.windows(2).all(|w| w[0].id < w[1].id));
-    debug_assert!(b.windows(2).all(|w| w[0].id < w[1].id));
-    debug_assert!(a
-        .iter()
-        .all(|item| !b.iter().any(|other| other.id == item.id)));
-    let ids = a
-        .iter()
-        .chain(b)
-        .map(|item| item.id)
-        .max()
-        .map_or(0, |id| id + 1);
-    if all_overlap_between(a, b) {
-        work(a.len() + b.len());
-        if limit == 0 {
-            return Pairs {
-                listed: Vec::new(),
-                total: (a.len() as u64) * (b.len() as u64),
-            };
-        }
-        let mut all: Vec<_> = a.iter().chain(b).collect();
-        all.sort_unstable_by_key(|item| item.id);
-        let mut listed = Vec::new();
-        'outer: for (i, later) in all.iter().enumerate() {
-            for earlier in &all[..i] {
-                let later_a = a.binary_search_by_key(&later.id, |item| item.id).is_ok();
-                let earlier_a = a.binary_search_by_key(&earlier.id, |item| item.id).is_ok();
-                if later_a != earlier_a {
-                    listed.push((later.id, earlier.id));
-                    if listed.len() == limit {
-                        break 'outer;
-                    }
-                }
-            }
-        }
-        let total = (a.len() as u64) * (b.len() as u64);
-        if limit == 0 {
-            return Pairs {
-                listed: Vec::new(),
-                total,
-            };
-        }
-        listed.truncate(limit);
-        return Pairs { listed, total };
-    }
-    let upto = |items: &[Item], id| items.partition_point(|item| item.id < id);
-    first(ids, limit, |range, found| {
-        found.later_first = true;
-        let (a_start, a_end) = (upto(a, range.start), upto(a, range.end));
-        let (b_start, b_end) = (upto(b, range.start), upto(b, range.end));
-        cross_all(&by_flat(&a[a_start..a_end]), &by_flat(&b[..b_end]), found);
-        cross_all(&by_flat(&b[b_start..b_end]), &by_flat(&a[..a_start]), found);
-    })
+    debug_assert!(disjoint_ids(a, b));
+    Query::new(limit, true).between_groups(a, b)
 }
 
-struct Found {
-    pairs: Vec<(usize, usize)>,
-    total: u64,
-    /// Beyond this many, pairs are only counted.
-    limit: usize,
-    later_first: bool,
-}
-impl Found {
-    fn add(&mut self, a: &[&Item], b: &[&Item]) {
-        self.total += (a.len() as u64) * (b.len() as u64);
-        if self.total <= self.limit as u64 {
-            for a in a {
-                work(b.len());
-                for b in b {
-                    let (early, late) = (a.id.min(b.id), a.id.max(b.id));
-                    self.pairs.push(if self.later_first {
-                        (late, early)
-                    } else {
-                        (early, late)
-                    });
-                }
-            }
+fn disjoint_ids(mut a: &[Item], mut b: &[Item]) -> bool {
+    while let (Some(x), Some(y)) = (a.first(), b.first()) {
+        work(1);
+        match x.id.cmp(&y.id) {
+            Ordering::Less => a = &a[1..],
+            Ordering::Greater => b = &b[1..],
+            Ordering::Equal => return false,
         }
     }
+    true
 }
 
-/// `search` must report exactly the pairs whose primary position is in its range.
-fn first(n: usize, limit: usize, search: impl Fn(Range<usize>, &mut Found)) -> Pairs {
-    let run = |range: Range<usize>, limit: usize| {
-        let mut found = Found {
-            pairs: Vec::new(),
-            total: 0,
-            limit,
-            later_first: false,
-        };
-        search(range, &mut found);
-        found.pairs.sort_unstable();
-        found
-    };
-    let all = run(0..n, limit);
-    if all.total <= limit as u64 {
-        return Pairs {
-            listed: all.pairs,
-            total: all.total,
-        };
-    }
-    // Dense prefixes contain the complete lexicographic answer. Materialize a
-    // bounded prefix once instead of repeatedly rescanning the untouched tail.
-    let prefix_len = n.min(64);
-    let prefix = run(0..prefix_len, usize::MAX);
-    if prefix.pairs.len() >= limit {
-        return Pairs {
-            listed: prefix.pairs.into_iter().take(limit).collect(),
-            total: all.total,
-        };
-    }
-    let mut listed = Vec::new();
-    let mut range = 0..n;
-    while listed.len() < limit {
-        let left = limit - listed.len();
-        if range.len() == 1 {
-            let last = run(range, usize::MAX);
-            listed.extend(last.pairs.into_iter().take(left));
-            break;
-        }
-        let mid = range.start + range.len() / 2;
-        let half = run(range.start..mid, left);
-        if half.total <= left as u64 {
-            listed.extend(half.pairs);
-            range.start = mid;
-        } else {
-            range.end = mid;
-        }
-    }
-    Pairs {
-        listed,
-        total: all.total,
-    }
-}
-
-type ByFlat<'a> = [Vec<&'a Item>; 8];
-
-fn by_flat(items: &[Item]) -> ByFlat<'_> {
+fn by_flat(items: &[Item]) -> [Group<'_>; 8] {
+    debug_assert!(items.windows(2).all(|w| {
+        work(1);
+        w[0].id < w[1].id
+    }));
+    let mut groups = std::array::from_fn(|_| Group::new());
     work(items.len());
-    let mut groups = ByFlat::default();
     for item in items {
         groups[item.flat].push(item);
     }
     groups
 }
 
-fn cross_all(a: &ByFlat, b: &ByFlat, found: &mut Found) {
-    for (i, a) in a.iter().enumerate() {
-        for (j, b) in b.iter().enumerate() {
-            if i & j == 0 {
-                cross(a, b, &[0, 1, 2], found);
+struct Group<'a> {
+    items: Vec<&'a Item>,
+    min_lo: [i64; 3],
+    max_lo: [i64; 3],
+    min_hi: [i64; 3],
+    max_hi: [i64; 3],
+}
+
+impl<'a> Group<'a> {
+    fn new() -> Self {
+        Self {
+            items: Vec::new(),
+            min_lo: [i64::MAX; 3],
+            max_lo: [i64::MIN; 3],
+            min_hi: [i64::MAX; 3],
+            max_hi: [i64::MIN; 3],
+        }
+    }
+
+    fn push(&mut self, item: &'a Item) {
+        self.items.push(item);
+        for k in 0..3 {
+            self.min_lo[k] = self.min_lo[k].min(item.lo[k]);
+            self.max_lo[k] = self.max_lo[k].max(item.lo[k]);
+            self.min_hi[k] = self.min_hi[k].min(item.hi[k]);
+            self.max_hi[k] = self.max_hi[k].max(item.hi[k]);
+        }
+    }
+
+    fn split(&self, other: &Self, axis: usize, mid: i64, by_hi: bool) -> (Self, Self) {
+        let (mut left, mut right) = (Self::new(), Self::new());
+        work(self.items.len());
+        for &item in &self.items {
+            if (0..3).any(|k| item.hi[k] < other.min_lo[k] || item.lo[k] > other.max_hi[k]) {
+                continue;
+            }
+            let endpoint = if by_hi { item.hi[axis] } else { item.lo[axis] };
+            if endpoint <= mid {
+                left.push(item);
+            } else {
+                right.push(item);
+            }
+        }
+        (left, right)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Block<'a> {
+    a: &'a Group<'a>,
+    b: &'a Group<'a>,
+    same: bool,
+}
+
+struct Split {
+    axis: usize,
+    reverse: bool,
+    two_way: bool,
+}
+
+impl<'a> Block<'a> {
+    fn triangle(a: &'a Group<'a>) -> Self {
+        Self {
+            a,
+            b: a,
+            same: true,
+        }
+    }
+
+    fn rectangle(a: &'a Group<'a>, b: &'a Group<'a>) -> Self {
+        Self { a, b, same: false }
+    }
+
+    fn empty(self) -> bool {
+        self.a.items.is_empty() || self.b.items.is_empty() || (self.same && self.a.items.len() < 2)
+    }
+
+    /// A nonpositive gap proves one of the two intersection inequalities
+    /// for every pair. Split at the largest positive gap relative to its span.
+    fn split_axis(self) -> Option<Split> {
+        let (a, b) = (self.a, self.b);
+        let mut best = None;
+        let (mut best_gap, mut best_span) = (0, 1);
+        for k in 0..3 {
+            let ab = b.max_lo[k] - a.min_hi[k];
+            let ba = a.max_lo[k] - b.min_hi[k];
+            let gap = i128::from(ab.max(ba));
+            let span = i128::from(a.max_hi[k].max(b.max_hi[k]) - a.min_lo[k].min(b.min_lo[k]) + 1);
+            if gap * best_span > best_gap * span {
+                best = Some(Split {
+                    axis: k,
+                    reverse: ba > ab,
+                    two_way: ab.min(ba) > 0,
+                });
+                (best_gap, best_span) = (gap, span);
+            }
+        }
+        best
+    }
+}
+
+/// Charge the actual comparisons, including BinaryHeap sifts and final sorting.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Key((usize, usize));
+
+impl Ord for Key {
+    fn cmp(&self, other: &Self) -> Ordering {
+        work(1);
+        self.0.cmp(&other.0)
+    }
+}
+
+impl PartialOrd for Key {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+struct Query {
+    total: u64,
+    heap: BinaryHeap<Key>,
+    limit: usize,
+    later_first: bool,
+}
+
+impl Query {
+    fn new(limit: usize, later_first: bool) -> Self {
+        Self {
+            total: 0,
+            heap: BinaryHeap::new(),
+            limit,
+            later_first,
+        }
+    }
+
+    fn between_groups(mut self, a: &[Item], b: &[Item]) -> Pairs {
+        let (left, right) = (by_flat(a), by_flat(b));
+        for (i, a) in left.iter().enumerate() {
+            for (j, b) in right.iter().enumerate() {
+                if i & j == 0 {
+                    self.solve(Block::rectangle(a, b), self.limit == 0);
+                }
+            }
+        }
+        self.finish()
+    }
+
+    fn finish(self) -> Pairs {
+        work(self.heap.len());
+        let listed = self
+            .heap
+            .into_sorted_vec()
+            .into_iter()
+            .map(|key| key.0)
+            .collect();
+        Pairs {
+            listed,
+            total: self.total,
+        }
+    }
+
+    fn key(&self, x: usize, y: usize) -> Key {
+        if self.later_first {
+            Key((x.max(y), x.min(y)))
+        } else {
+            Key((x.min(y), x.max(y)))
+        }
+    }
+
+    fn lower_bound(&self, block: Block<'_>) -> Key {
+        self.key(
+            block.a.items[0].id,
+            block.b.items[usize::from(block.same)].id,
+        )
+    }
+
+    fn add(&mut self, count: u64) {
+        self.total = self.total.checked_add(count).expect("pair count overflow");
+    }
+
+    /// False means this key and every larger one can be skipped.
+    fn offer(&mut self, key: Key) -> bool {
+        if self.heap.len() < self.limit {
+            self.heap.push(key);
+        } else {
+            let mut top = self.heap.peek_mut().unwrap();
+            if key >= *top {
+                return false;
+            }
+            *top = key;
+        }
+        true
+    }
+
+    fn all_pairs(&mut self, block: Block<'_>, count_only: bool) {
+        let (a, b) = (&block.a.items, &block.b.items);
+        let n = a.len() as u64;
+        let count = if block.same {
+            u64::try_from(u128::from(n) * u128::from(n - 1) / 2).ok()
+        } else {
+            n.checked_mul(b.len() as u64)
+        };
+        self.add(count.expect("pair count overflow"));
+        if count_only {
+            return;
+        }
+        // Both key orders increase along a row and down the row heads,
+        // even if ids from the two sides interleave.
+        for (i, x) in a.iter().enumerate() {
+            let start = if block.same { i + 1 } else { 0 };
+            for (j, y) in b[start..].iter().enumerate() {
+                work(1);
+                if !self.offer(self.key(x.id, y.id)) {
+                    if j == 0 {
+                        return;
+                    }
+                    break;
+                }
             }
         }
     }
-}
 
-/// Pairs of `a` × `b` that meet on `axis` and all later axes.
-fn cross(a: &[&Item], b: &[&Item], axes: &[usize], found: &mut Found) {
-    if a.is_empty() || b.is_empty() {
-        return;
-    }
-    let Some(&default_axis) = axes.first() else {
-        return found.add(a, b);
-    };
-    let axis = if axes.len() == 3 {
-        choose_axis(a, b, axes).unwrap_or(default_axis)
-    } else {
-        default_axis
-    };
-    let rest = axes
-        .iter()
-        .copied()
-        .filter(|&candidate| candidate != axis)
-        .collect::<Vec<_>>();
-    if a.len().min(b.len()) <= SMALL {
-        return compare(a, b, found, |a, b| {
-            a.meets(b, axis) && rest.iter().all(|&k| a.meets(b, k))
-        });
-    }
-    stab(&sorted(b, axis), a, axis, &rest, found);
-    stab(&sorted(a, axis), b, axis, &rest, found);
-}
-
-/// Pairs where the interval holds the point's start on `axis`, and both meet on all
-/// later axes. `points` must be sorted by start.
-fn stab(points: &[&Item], intervals: &[&Item], axis: usize, rest: &[usize], found: &mut Found) {
-    let (Some(min), Some(max)) = (points.first(), points.last()) else {
-        return;
-    };
-    if intervals.is_empty() {
-        return;
-    }
-    if points.len().min(intervals.len()) <= SMALL {
-        return compare(points, intervals, found, |point, interval| {
-            interval.holds_start_of(point, axis) && rest.iter().all(|&k| interval.meets(point, k))
-        });
-    }
-    work(intervals.len());
-    let mut cover = Vec::new();
-    let mut partial = Vec::new();
-    for &interval in intervals {
-        if interval.holds_start_of(min, axis) && interval.holds_start_of(max, axis) {
-            cover.push(interval);
-        } else if interval.start(axis) < max.start(axis) && min.lo[axis] <= interval.hi[axis] {
-            partial.push(interval);
-        }
-    }
-    cross(&cover, points, rest, found);
-    drop(cover);
-    let (left, right) = points.split_at(points.len() / 2);
-    stab(left, &partial, axis, rest, found);
-    stab(right, &partial, axis, rest, found);
-}
-
-fn choose_axis(a: &[&Item], b: &[&Item], axes: &[usize]) -> Option<usize> {
-    let score = |axis: usize| {
-        let (a0, a1) = a.iter().fold((i64::MAX, i64::MIN), |(lo, hi), item| {
-            (lo.min(item.lo[axis]), hi.max(item.hi[axis]))
-        });
-        let (b0, b1) = b.iter().fold((i64::MAX, i64::MIN), |(lo, hi), item| {
-            (lo.min(item.lo[axis]), hi.max(item.hi[axis]))
-        });
-        let gap = i128::from(a0.max(b0)) - i128::from(a1.min(b1));
-        let span = i128::from(a1.max(b1)) - i128::from(a0.min(b0)) + 1;
-        gap.unsigned_abs() * 1_000_000 / span.max(1) as u128
-    };
-    let first = *axes.first()?;
-    let best = axes.iter().copied().max_by_key(|&axis| score(axis))?;
-    if score(best) >= score(first).saturating_mul(2) {
-        Some(best)
-    } else {
-        Some(first)
-    }
-}
-
-fn compare(a: &[&Item], b: &[&Item], found: &mut Found, hit: impl Fn(&Item, &Item) -> bool) {
-    for a in a {
-        work(b.len());
-        for b in b {
-            if hit(a, b) {
-                found.add(&[*a], &[*b]);
+    fn compare(&mut self, block: Block<'_>, count_only: bool) {
+        for (i, x) in block.a.items.iter().enumerate() {
+            let start = if block.same { i + 1 } else { 0 };
+            let row = &block.b.items[start..];
+            work(row.len());
+            for y in row {
+                if (0..3).all(|k| x.lo[k] <= y.hi[k] && y.lo[k] <= x.hi[k]) {
+                    self.add(1);
+                    if !count_only {
+                        self.offer(self.key(x.id, y.id));
+                    }
+                }
             }
         }
     }
+
+    fn solve(&mut self, block: Block<'_>, count_only: bool) {
+        work(1);
+        let (mut a, mut b) = (block.a, block.b);
+        if block.empty() || (0..3).any(|k| a.max_hi[k] < b.min_lo[k] || b.max_hi[k] < a.min_lo[k]) {
+            return;
+        }
+        let count_only = count_only
+            || (self.heap.len() == self.limit
+                && self.lower_bound(block) >= *self.heap.peek().unwrap());
+        let Some(split) = block.split_axis() else {
+            return self.all_pairs(block, count_only);
+        };
+        if a.items.len().min(b.items.len()) <= SMALL {
+            return self.compare(block, count_only);
+        }
+        if split.reverse {
+            std::mem::swap(&mut a, &mut b);
+        }
+        let k = split.axis;
+        if split.two_way {
+            let mid = (a.min_lo[k].min(b.min_lo[k]) + a.max_lo[k].max(b.max_lo[k])) / 2;
+            let (al, ar) = a.split(b, k, mid, false);
+            if block.same {
+                self.children(
+                    [
+                        Block::triangle(&al),
+                        Block::triangle(&ar),
+                        Block::rectangle(&al, &ar),
+                    ],
+                    count_only,
+                );
+            } else {
+                let (bl, br) = b.split(a, k, mid, false);
+                self.children(
+                    [
+                        Block::rectangle(&al, &bl),
+                        Block::rectangle(&ar, &br),
+                        Block::rectangle(&al, &br),
+                        Block::rectangle(&ar, &bl),
+                    ],
+                    count_only,
+                );
+            }
+        } else {
+            // Only B.lo <= A.hi is unresolved. AL × BR cannot intersect;
+            // AR × BL is now settled on this axis.
+            let mid = (a.min_hi[k] + b.max_lo[k]) / 2;
+            let (al, ar) = a.split(b, k, mid, true);
+            let (bl, br) = b.split(a, k, mid, false);
+            self.children(
+                [
+                    Block::rectangle(&ar, &bl),
+                    Block::rectangle(&al, &bl),
+                    Block::rectangle(&ar, &br),
+                ],
+                count_only,
+            );
+        }
+    }
+
+    fn children<const N: usize>(&mut self, mut blocks: [Block<'_>; N], count_only: bool) {
+        let mut len = 0;
+        work(N);
+        for i in 0..N {
+            if !blocks[i].empty() {
+                blocks.swap(i, len);
+                len += 1;
+            }
+        }
+        let children = &mut blocks[..len];
+        if !count_only {
+            children.sort_unstable_by_key(|&block| self.lower_bound(block));
+        }
+        for &child in children.iter() {
+            self.solve(child, count_only);
+        }
+    }
 }
 
-fn sorted<'a>(items: &[&'a Item], axis: usize) -> Vec<&'a Item> {
-    work(items.len());
-    let mut items = items.to_vec();
-    items.sort_unstable_by_key(|item| item.start(axis));
-    items
-}
-
-// Items visited and pairs compared, so tests can bound the cost without a clock.
+// Count scans, node visits, candidate pairs and key comparisons without a clock.
 #[cfg(test)]
 thread_local!(static WORK: std::cell::Cell<usize> = const { std::cell::Cell::new(0) });
 #[inline]
@@ -448,10 +451,10 @@ mod tests {
     use crate::blueprint::{Dimensions, Fill, Zone, ZoneKind};
     use crate::{Blueprint, Catalog, Point};
 
-    fn work_of(b: &Blueprint, c: &Catalog) -> usize {
+    fn work_of(b: &Blueprint, c: &Catalog) -> (usize, u64) {
         WORK.set(0);
-        b.diagnose(c);
-        WORK.get()
+        let total = b.diagnose(c).error_total;
+        (WORK.get(), total)
     }
 
     fn cuboid(min: [u32; 3], size: [u32; 3]) -> GridBox {
@@ -466,6 +469,145 @@ mod tests {
                 height_y: size[1],
                 depth_z: size[2],
             },
+        }
+    }
+
+    #[test]
+    fn one_way_gap_keeps_seventeen_pairs_in_both_directions() {
+        // Nine per side forces a split. Only a[0] or b[0] can participate.
+        let a: Vec<_> = (0..9)
+            .map(|i| {
+                let x = if i == 0 { 9 } else { 10 };
+                Item::new(i, &cuboid([x, 0, 0], [1; 3]))
+            })
+            .collect();
+        let b: Vec<_> = (9..18)
+            .map(|i| {
+                let width = if i == 9 { 11 } else { 10 };
+                Item::new(i, &cuboid([0; 3], [width, 1, 1]))
+            })
+            .collect();
+        let expected: Vec<_> = (0..9)
+            .map(|i| (9, i))
+            .chain((10..18).map(|i| (i, 0)))
+            .collect();
+        for limit in [0, 1, 5, 17] {
+            for pairs in [opposing(&a, &b, limit), opposing(&b, &a, limit)] {
+                assert_eq!(pairs.total, 17);
+                assert_eq!(pairs.listed, expected[..limit]);
+            }
+        }
+    }
+
+    // The original predicate on the unscaled boxes, independent of flat buckets.
+    fn overlaps(a: &GridBox, b: &GridBox) -> bool {
+        let (Ok(a_end), Ok(b_end)) = (checked_end(&a.min, &a.size), checked_end(&b.min, &b.size))
+        else {
+            return true;
+        };
+        let before = |p: &Point, end: &Point| {
+            p.width_x < end.width_x && p.height_y < end.height_y && p.depth_z < end.depth_z
+        };
+        before(&a.min, &b_end) && before(&b.min, &a_end)
+    }
+
+    fn check_queries(name: &str, boxes: &[GridBox]) {
+        // Ids are ordered but neither dense nor safe to increment.
+        let item = |i: usize| {
+            let id = if i + 1 == boxes.len() {
+                usize::MAX
+            } else {
+                i * 17 + 3
+            };
+            Item::new(id, &boxes[i])
+        };
+        let all: Vec<_> = (0..boxes.len()).map(item).collect();
+        let even: Vec<_> = (0..boxes.len()).step_by(2).map(item).collect();
+        let odd: Vec<_> = (1..boxes.len()).step_by(2).map(item).collect();
+        let mid = all.len() / 2;
+        let mut inside = Vec::new();
+        let mut halves = Vec::new();
+        let mut interleaved = Vec::new();
+        for i in 0..all.len() {
+            for j in i + 1..all.len() {
+                if overlaps(&boxes[i], &boxes[j]) {
+                    let (x, y) = (all[i].id, all[j].id);
+                    inside.push((x, y));
+                    if i < mid && j >= mid {
+                        halves.push((x, y));
+                    }
+                    if i % 2 != j % 2 {
+                        interleaved.push((y, x));
+                    }
+                }
+            }
+        }
+        interleaved.sort_unstable();
+        for limit in [0, 1, 5, inside.len()] {
+            let check = |pairs: Pairs, expected: &[(usize, usize)]| {
+                assert_eq!(pairs.total, expected.len() as u64, "{name}, limit {limit}");
+                assert_eq!(
+                    pairs.listed,
+                    expected[..limit.min(expected.len())],
+                    "{name}, limit {limit}"
+                );
+            };
+            check(within(&all, limit), &inside);
+            check(between(&all[..mid], &all[mid..], limit), &halves);
+            check(opposing(&even, &odd, limit), &interleaved);
+            check(opposing(&odd, &even, limit), &interleaved);
+        }
+    }
+
+    #[test]
+    fn sparse_interleaved_ids_match_pairwise_prefixes_on_every_layout() {
+        for (name, layout) in LAYOUTS {
+            let boxes: Vec<_> = (0..127).map(|i| layout(i, 127)).collect();
+            check_queries(name, &boxes);
+        }
+    }
+
+    #[test]
+    fn flat_axes_match_strict_bounds_even_at_zero_max_and_overflow() {
+        let mut boxes = Vec::new();
+        for mask in 0..8 {
+            let flat = [1, 2, 4].map(|bit| mask & bit != 0);
+            for p in [0, 1, u32::MAX] {
+                boxes.push(cuboid(
+                    flat.map(|f| if f { p } else { 0 }),
+                    flat.map(|f| if f { 0 } else { u32::MAX }),
+                ));
+            }
+        }
+        // A single overflowing axis makes the whole box universal, even
+        // when the other two axes have zero size.
+        for k in 0..3 {
+            let mut size = [0; 3];
+            size[k] = 1;
+            boxes.push(cuboid([u32::MAX; 3], size));
+        }
+        check_queries("boundary", &boxes);
+    }
+
+    #[test]
+    fn dense_totals_exceed_u32_without_materializing_all_pairs() {
+        let bounds = cuboid([0; 3], [1; 3]);
+        let all: Vec<_> = (0..131_072).map(|i| Item::new(i, &bounds)).collect();
+        let (a, b) = all.split_at(65_536);
+        for limit in [0, 1, 5] {
+            let ab = between(a, b, limit);
+            let ba = opposing(a, b, limit);
+            let same = within(&all, limit);
+            assert_eq!(ab.total, 1_u64 << 32);
+            assert_eq!(ba.total, 1_u64 << 32);
+            assert_eq!(same.total, 131_072_u64 * 131_071 / 2);
+            assert!(
+                ab.listed
+                    .into_iter()
+                    .eq((0..limit).map(|i| (0, 65_536 + i)))
+            );
+            assert!(ba.listed.into_iter().eq((0..limit).map(|i| (65_536, i))));
+            assert!(same.listed.into_iter().eq((0..limit).map(|i| (0, i + 1))));
         }
     }
 
@@ -515,6 +657,44 @@ mod tests {
         }),
     ];
 
+    /// Expected error_total in [occupied, zones, both] order, before truncation.
+    fn expected_totals(name: &str, n: u32) -> [u64; 3] {
+        let n = u64::from(n);
+        let choose_two = |k: u64| k * (k - 1) / 2;
+        // In the mixed case, n/4 zones of each kind oppose each other,
+        // and all n/2 zones are checked against n/2 occupied boxes.
+        let mixed_zone_pairs = n * n / 16 + n * n / 4;
+        match name {
+            "one plane"
+            | "long strips in three directions"
+            | "stacked slabs"
+            | "three-axis disjoint slabs" => [0; 3],
+            "few huge, many tiny" => {
+                // Each huge box after the first hits its predecessor. Only
+                // the one at n/2 crosses the boundary between zone kinds.
+                let hits = (n - 1) / 1_000;
+                [hits, 1, hits]
+            }
+            "all identical" | "nested, largest last" | "three-axis shifted overlap" => [
+                choose_two(n),
+                n * n / 4,
+                choose_two(n / 2) + mixed_zone_pairs,
+            ],
+            // Only pairs of two flat boxes miss. Each flat box contributes
+            // one validation error, each overflowing box contributes two.
+            "zero size and overflowing" => [
+                choose_two(n) - choose_two(n / 2),
+                3 * n * n / 16,
+                mixed_zone_pairs,
+            ]
+            .map(|pairs| pairs + 3 * n / 2),
+            // Independent pairwise enumeration: starts differ by < 64 on all axes.
+            "three-axis fixed extent" if n == 2_000 => [164_095, 80_277, 143_617],
+            "three-axis fixed extent" if n == 16_000 => [10_624_752, 5_299_791, 9_296_250],
+            _ => panic!("missing expected totals for {name}, n={n}"),
+        }
+    }
+
     /// Issue #38: all three pairwise checks took n²/2 comparisons.
     #[test]
     fn work_grows_almost_linearly_for_every_layout() {
@@ -527,6 +707,7 @@ mod tests {
         ))
         .unwrap();
         let unit = sample.fills[0].clone();
+        let mut cases = 0;
         for (name, layout) in LAYOUTS {
             for (use_name, zones) in [("occupied", 0), ("zones", 1), ("both", 2)] {
                 let build = |n: u32| {
@@ -549,7 +730,14 @@ mod tests {
                             b.zones.push(Zone { kind, bounds });
                         }
                     }
-                    work_of(&b, &c)
+                    assert_eq!(b.fills.len() + b.zones.len(), n as usize);
+                    let (work, total) = work_of(&b, &c);
+                    assert_eq!(
+                        total,
+                        expected_totals(name, n)[zones],
+                        "{name} / {use_name}, n={n}"
+                    );
+                    work
                 };
                 let (small, large) = (build(2_000), build(16_000));
                 println!("{name} / {use_name}: {small} {large}");
@@ -558,7 +746,9 @@ mod tests {
                     large < small * 8 * 3,
                     "{name} / {use_name}: {small} -> {large}"
                 );
+                cases += 1;
             }
         }
+        assert_eq!(cases, 30);
     }
 }

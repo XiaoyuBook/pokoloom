@@ -1,5 +1,5 @@
 //! Overlap checks compared with the plain pairwise definition they replaced (#38).
-use loom_core::blueprint::{Dimensions, Entity, Fill, Zone, ZoneKind, MAX_ERRORS_PER_CODE};
+use loom_core::blueprint::{Dimensions, Entity, Fill, MAX_ERRORS_PER_CODE, Zone, ZoneKind};
 use loom_core::{Blueprint, BlueprintError, CapabilityLevel, Catalog, GridBox, Point, RotationDeg};
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -303,6 +303,30 @@ fn identical_boxes_list_a_bounded_prefix_and_the_real_total() {
     let listed = edge.validate(&c).unwrap_err();
     assert_eq!(listed.len(), 1001);
     assert_eq!(listed.last().unwrap().code, "errors_truncated");
+    let capability = edge.capability(&c).unwrap_err();
+    assert_eq!(&capability[..1000], report.errors.as_slice());
+    assert_eq!(capability.last().unwrap().code, "errors_truncated");
+
+    let mut exact = edge.clone();
+    exact.fills.last_mut().unwrap().bounds.size.width_x = 10;
+    let report = exact.diagnose(&c);
+    assert_eq!(report.error_total, 1000);
+    assert_eq!(report.errors.len(), 1000);
+    let errors = exact.validate(&c).unwrap_err();
+    assert_eq!(errors.len(), 1000);
+    assert_ne!(errors.last().unwrap().code, "errors_truncated");
+}
+
+#[test]
+fn pair_totals_cross_u32_without_overflow() {
+    let c = Catalog::from_json_str(SAMPLE).unwrap();
+    let mut b = Blueprint::from_json_str(GROUND).unwrap();
+    b.bounds.size.width_x = u32::MAX;
+    let fill = b.fills[0].clone();
+    b.fills = vec![fill; 92_683];
+    let report = b.diagnose(&c);
+    assert_eq!(report.error_total, 4_295_022_903u64);
+    assert_eq!(report.errors.len(), MAX_ERRORS_PER_CODE);
 }
 
 /// A flood of one code must not hide the others, whichever comes first.
@@ -333,7 +357,8 @@ fn every_kind_of_error_survives_truncation() {
     assert_eq!(report.error_total, 1200 + 1200 * 1199 / 2 + 2400 + 1);
     let last = b.validate(&c).unwrap_err().pop().unwrap();
     assert_eq!(last.code, "errors_truncated");
-    assert!(last
-        .message
-        .contains(&(report.error_total - 4001).to_string()));
+    assert!(
+        last.message
+            .contains(&(report.error_total - 4001).to_string())
+    );
 }
