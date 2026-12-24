@@ -280,38 +280,24 @@ impl<T: SerialTransport, C: Clock> Worker<T, C> {
         }
     }
     fn start_pending(&mut self) {
-        if self.shared.stop_requested() {
-            if let Some(pending) = self.pending.take() {
-                let _ = pending.reply.send(Err(Error::Closed));
-            }
-            return;
-        }
         let Some(pending) = self.pending.take() else {
             return;
         };
         let now = self.now();
         if self.shared.stop_requested() {
             let _ = pending.reply.send(Err(Error::Closed));
+            self.stop();
             return;
         }
         let result = match &self.lease {
-            Some(lease) if !self.shared.stop_requested() => {
-                self.session.request(lease, pending.request, now)
-            }
+            Some(lease) => self.session.request(lease, pending.request, now),
             None => Err(session::Error::StaleLease),
-            Some(_) => Err(session::Error::NotReady),
         };
         match result {
             // No action is running, so this is only the periodic status check.
             // Its reply timeout bounds the wait; the caller is blocked meanwhile.
             Err(session::Error::Busy) => self.pending = Some(pending),
             Ok(id) => {
-                if self.shared.stop_requested() {
-                    self.session.cancel_unsubmitted_action(id);
-                    let _ = pending.reply.send(Err(Error::Closed));
-                    self.stop();
-                    return;
-                }
                 self.active = Some(pending.done);
                 let _ = pending.reply.send(Ok((self.connection, id)));
             }
@@ -335,7 +321,7 @@ impl<T: SerialTransport, C: Clock> Worker<T, C> {
                 Ok(WriteCommit::Rejected) => {
                     self.writing = None;
                     self.session
-                        .cancel_unsubmitted_write_for_generation(write.write_id, write.generation);
+                        .cancel_unsubmitted_write(write.generation, write.write_id);
                     self.stop();
                     return;
                 }
@@ -415,5 +401,94 @@ impl<T: SerialTransport, C: Clock> Worker<T, C> {
             };
             self.shared.deliver(&done, receipt);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        policy::{Button, Limits, PlaceTap},
+        sim::SimLink,
+    };
+    use std::sync::{
+        atomic::{AtomicBool, Ordering},
+        mpsc,
+    };
+
+    #[derive(Clone)]
+    struct StopOnClock {
+        link: SimLink,
+        shared: Arc<Shared>,
+        armed: Arc<AtomicBool>,
+    }
+    impl Clock for StopOnClock {
+        fn now(&self) -> Instant {
+            if self.armed.swap(false, Ordering::SeqCst) {
+                self.shared.request_stop();
+            }
+            self.link.now()
+        }
+    }
+
+    #[test]
+    fn start_pending_stop_during_clock_read_rejects_without_accepting() {
+        let link = SimLink::manual(Duration::from_millis(15));
+        let shared = Arc::new(Shared::new());
+        let armed = Arc::new(AtomicBool::new(false));
+        let clock = StopOnClock {
+            link: link.clone(),
+            shared: shared.clone(),
+            armed: armed.clone(),
+        };
+        let session = Session::new(
+            Route::Controller,
+            Limits {
+                place_button: Button::A,
+                place_hold: Duration::from_millis(45),
+                max_move: Duration::from_secs(1),
+                max_axis: 900,
+                max_nudge: 12000,
+                mouse_gain: 240,
+            },
+        )
+        .unwrap();
+        let (_tx, rx) = mpsc::channel();
+        let mut worker = Worker::new(
+            session,
+            link.transport(),
+            clock,
+            shared.clone(),
+            rx,
+            1,
+            Route::Controller,
+        );
+        worker.open("sim").unwrap();
+        while worker.session.state() == State::Connecting {
+            if let Some(write) = worker.session.next_write(worker.now()) {
+                worker.write(write);
+            } else {
+                worker.read();
+            }
+        }
+        assert_eq!(worker.session.state(), State::Ready);
+        worker.lease = Some(worker.session.acquire().unwrap());
+
+        let (reply, answer) = mpsc::channel();
+        worker.pending = Some(Pending {
+            request: Request::Place(PlaceTap { attempt_id: 77 }),
+            reply,
+            done: ReceiptSlot::default(),
+        });
+
+        // Trigger emergency stop right when `start_pending` reads `self.now()`.
+        armed.store(true, Ordering::SeqCst);
+        worker.start_pending();
+
+        assert_eq!(answer.try_recv().unwrap(), Err(Error::Closed));
+        assert!(worker.active.is_none());
+        assert_eq!(worker.session.state(), State::Stopping);
+        let next = worker.session.next_write(worker.now()).unwrap();
+        assert_eq!(next.frame.0, b"D 0 0 0 0 0 0\n");
     }
 }

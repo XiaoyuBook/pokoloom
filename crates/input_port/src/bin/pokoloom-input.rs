@@ -57,6 +57,16 @@ fn valid_port_name(name: &str) -> bool {
 fn port_short_name(name: &str) -> &str {
     name.strip_prefix("/dev/").unwrap_or(name)
 }
+fn port_device_path_for(name: &str, windows: bool) -> String {
+    if windows || name.starts_with("/dev/") {
+        name.to_owned()
+    } else {
+        format!("/dev/{name}")
+    }
+}
+fn port_device_path(name: &str) -> String {
+    port_device_path_for(name, cfg!(windows))
+}
 const HELP: &str = "\
 用法：
   pokoloom-input ports
@@ -465,7 +475,7 @@ fn run() -> u8 {
         Some(port) => {
             say!("正在连接真实设备 {}", port_short_name(&port));
             InputPort::connect(ConnectOptions {
-                port,
+                port: port_device_path(&port),
                 route,
                 limits,
             })
@@ -593,6 +603,9 @@ mod tests {
             assert!(!valid_port_name("ttyS0"));
             assert!(!valid_port_name("/tmp/ttyUSB42"));
         }
+        assert_eq!(port_device_path_for("ttyUSB0", false), "/dev/ttyUSB0");
+        assert_eq!(port_device_path_for("/dev/ttyACM7", false), "/dev/ttyACM7");
+        assert_eq!(port_device_path_for("COM42", true), "COM42");
     }
     #[test]
     fn unconfirmed_release_always_has_its_own_exit_code() {

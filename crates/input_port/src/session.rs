@@ -313,54 +313,27 @@ impl Session {
     }
     pub fn release(&mut self, lease: &Lease) -> Result<(), Error> {
         self.validate(lease)?;
-        if self.action.is_some()
-            || self.next.is_some()
-            || self.flight.is_some()
-            || self.waiting.is_some()
-        {
-            return Err(Error::Busy);
-        }
         // A MOVE reply only proves that the firmware counted the displacement.
         // Keep the lease until the bounded settle window has elapsed so a handoff
         // cannot expose a still-moving pointer to the next owner.
-        if self.now < self.pointer_settled_at {
+        if self.action.is_some() || self.releasing || self.now < self.pointer_settled_at {
             return Err(Error::Busy);
         }
         self.owner = None;
         Ok(())
     }
 
-    /// Cancel an accepted action before its first frame is handed to the transport.
-    /// This is the emergency-stop commit barrier: no receipt is returned and a
-    /// rejected Place attempt does not consume its id.
-    pub(crate) fn cancel_unsubmitted_action(&mut self, action_id: u64) -> bool {
-        if self.flight.is_some() {
-            return false;
-        }
-        let Some(action) = self.action.as_ref() else {
-            return false;
-        };
-        if action.receipt.action_id != action_id {
-            return false;
-        }
-        if let Request::Place(place) = action.request {
-            self.accepted_attempt_ids.remove(&place.attempt_id);
-        }
-        self.action = None;
-        self.next = None;
-        self.waiting = None;
-        true
-    }
-
     /// Remove a pulled frame that has not entered the OS write call.
-    pub(crate) fn cancel_unsubmitted_write(&mut self, write_id: u64) -> bool {
-        if self.flight.is_some_and(|flight| {
-            flight.id == write_id
-                && !matches!(
-                    flight.step,
-                    Step::StopSync | Step::StopZero | Step::StopCenter
-                )
-        }) {
+    pub(crate) fn cancel_unsubmitted_write(&mut self, generation: u64, write_id: u64) -> bool {
+        if generation == self.generation
+            && self.flight.is_some_and(|flight| {
+                flight.id == write_id
+                    && !matches!(
+                        flight.step,
+                        Step::StopSync | Step::StopZero | Step::StopCenter
+                    )
+            })
+        {
             self.flight = None;
             self.next = None;
             true
@@ -368,17 +341,13 @@ impl Session {
             false
         }
     }
-    pub(crate) fn cancel_unsubmitted_write_for_generation(
-        &mut self,
-        write_id: u64,
-        generation: u64,
-    ) -> bool {
-        generation == self.generation && self.cancel_unsubmitted_write(write_id)
-    }
     pub(crate) fn has_owner(&self) -> bool {
         self.owner.is_some()
     }
     pub(crate) fn begin_release(&mut self, lease: &Lease) -> Result<bool, Error> {
+        if self.release(lease).is_ok() {
+            return Ok(true);
+        }
         self.validate(lease)?;
         if self.action.is_some() {
             return Err(Error::Busy);
@@ -386,26 +355,7 @@ impl Session {
         if self.releasing {
             return Ok(false);
         }
-        if self.now >= self.pointer_settled_at
-            && (self.next == Some(Step::Audit)
-                || self.waiting.is_some_and(|(step, _)| step == Step::Audit)
-                || self.flight.is_some_and(|flight| flight.step == Step::Audit))
-        {
-            self.owner = None;
-            return Ok(true);
-        }
-        if self.next.is_none()
-            && self.flight.is_none()
-            && self.waiting.is_none()
-            && self.now >= self.pointer_settled_at
-        {
-            self.owner = None;
-            return Ok(true);
-        }
         self.releasing = true;
-        if self.waiting.is_some_and(|(step, _)| step == Step::Audit) {
-            return Ok(false);
-        }
         if self.flight.is_none() && self.waiting.is_none() {
             self.next = Some(Step::HandoffCenter);
         }
@@ -1018,30 +968,118 @@ mod tests {
         assert_eq!(s.state(), State::Invalid(Fault::Timeout));
     }
     #[test]
-    fn cancel_barrier_drops_unsubmitted_flight_and_place_attempt() {
+    fn cancel_unsubmitted_write_drops_only_current_non_stop_flight() {
         let mut s = verified();
         let lease = s.acquire().unwrap();
-        let id = s
-            .request(
-                &lease,
-                Request::Place(crate::policy::PlaceTap { attempt_id: 77 }),
-                s.now,
-            )
-            .unwrap();
-        assert!(s.cancel_unsubmitted_action(id));
-        s.release(&lease).unwrap();
-        let lease = s.acquire().unwrap();
-        assert!(
-            s.request(
-                &lease,
-                Request::Place(crate::policy::PlaceTap { attempt_id: 77 }),
-                s.now,
-            )
-            .is_ok()
-        );
+        s.request(
+            &lease,
+            Request::Place(crate::policy::PlaceTap { attempt_id: 77 }),
+            s.now,
+        )
+        .unwrap();
         let write = s.next_write(s.now).unwrap();
-        assert!(s.cancel_unsubmitted_write(write.write_id));
+        assert!(!s.cancel_unsubmitted_write(write.generation + 1, write.write_id));
+        assert!(s.cancel_unsubmitted_write(write.generation, write.write_id));
         assert!(s.next_write(s.now).is_none());
+        s.stop(write.generation, s.now);
+        let stop_zero = s.next_write(s.now).unwrap();
+        assert!(!s.cancel_unsubmitted_write(stop_zero.generation, stop_zero.write_id));
+    }
+    #[test]
+    fn begin_release_during_audit_with_draining_move_hands_off_with_center() {
+        let mut s = Session::new(
+            Route::Mouse,
+            Limits {
+                place_button: Button::R,
+                place_hold: Duration::from_millis(45),
+                max_move: Duration::from_secs(1),
+                max_axis: 1500,
+                max_nudge: 12000,
+                mouse_gain: 240,
+            },
+        )
+        .unwrap();
+        s.connect(Duration::ZERO).unwrap();
+        for _ in 0..3 {
+            write(&mut s);
+        }
+        status(&mut s);
+        write(&mut s);
+        write(&mut s);
+        input(&mut s, "HID-K muted=1");
+        input(&mut s, "HID-M muted=1");
+        write(&mut s);
+        const MOUSE_MODE: &str =
+            "MOTION mode=1 mouse=100 gyro=40 accel=0 ix=0 iy=0 swap=1 moves=5 pointer=7 rotation=3";
+        const MOUSE_TUNED: &str =
+            "MOTION mode=1 mouse=240 gyro=40 accel=0 ix=0 iy=0 swap=1 moves=5 pointer=7 rotation=3";
+        const MOUSE_MOVED: &str =
+            "MOTION mode=1 mouse=240 gyro=40 accel=0 ix=0 iy=0 swap=1 moves=6 pointer=7 rotation=3";
+        input(&mut s, MOUSE_MODE);
+        write(&mut s);
+        input(&mut s, MOUSE_TUNED);
+        write(&mut s);
+        write(&mut s);
+        input(&mut s, MOUSE_TUNED);
+        write(&mut s);
+        for line in [
+            LEFT,
+            RIGHT,
+            "GRIP BOTH state=idle",
+            MOUSE_TUNED,
+            "HID-K muted=1",
+            "HID-M muted=1",
+        ] {
+            input(&mut s, line);
+        }
+        while s.next_event().is_some() {}
+
+        let lease = s.acquire().unwrap();
+        s.request(
+            &lease,
+            Request::Nudge(crate::policy::Pointer { dx: 10000, dy: 5 }),
+            Duration::from_millis(990),
+        )
+        .unwrap();
+        write(&mut s);
+        write(&mut s);
+        input(&mut s, MOUSE_MOVED);
+        assert_eq!(s.release(&lease), Err(Error::Busy));
+
+        // Periodic audit starts at 1000 ms while pointer_settled_at is 1190 ms.
+        s.tick(AUDIT);
+        let audit = s.next_write(AUDIT).unwrap();
+        assert_eq!(audit.frame.0, b"?\n");
+        s.on_write_result(audit.write_id, WriteResult::Written, AUDIT);
+
+        // Request lease handoff while waiting for the audit reply.
+        assert_eq!(s.begin_release(&lease), Ok(false));
+        assert!(s.has_owner());
+
+        // Audit reply finishes at 1050 ms (< 1190 ms): must transition to HandoffCenter.
+        s.tick(Duration::from_millis(1050));
+        for line in [
+            LEFT,
+            RIGHT,
+            "GRIP BOTH state=idle",
+            MOUSE_MOVED,
+            "HID-K muted=1",
+            "HID-M muted=1",
+        ] {
+            input(&mut s, line);
+        }
+        let handoff = s
+            .next_write(s.now)
+            .expect("audit completion must schedule HandoffCenter");
+        assert_eq!(handoff.frame.0, b"CENTER\n");
+        s.on_write_result(handoff.write_id, WriteResult::Written, s.now);
+        input(&mut s, MOUSE_MOVED);
+        assert!(!s.has_owner());
+        assert!(
+            std::iter::from_fn(|| s.next_event())
+                .any(|event| matches!(event, Event::PointerMayBeAsleep))
+        );
+        assert!(s.acquire().is_ok());
     }
     #[test]
     fn late_written_result_enters_unconfirmed_timeout_recovery() {

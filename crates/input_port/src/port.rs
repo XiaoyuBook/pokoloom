@@ -128,7 +128,7 @@ pub(crate) struct Shared {
     changed: Condvar,
 }
 impl Shared {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self {
             stop_latch: AtomicU64::new(0),
             pointer_asleep: AtomicBool::new(false),
@@ -144,7 +144,7 @@ impl Shared {
     pub fn stop_requested(&self) -> bool {
         self.stop_latch.load(Ordering::SeqCst) != 0
     }
-    fn request_stop(&self) {
+    pub(crate) fn request_stop(&self) {
         let stamp = stop_stamp();
         let _ = self
             .stop_latch
