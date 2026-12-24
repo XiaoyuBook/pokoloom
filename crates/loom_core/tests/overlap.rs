@@ -273,6 +273,36 @@ fn identical_boxes_list_a_bounded_prefix_and_the_real_total() {
         assert_eq!(report.error_total, (n * (n - 1) / 2) as u64);
         check(&b, &c, &format!("{n} identical"));
     }
+
+    // Exactly 1,001 overlaps: 45 mutually overlapping boxes plus one that
+    // intersects only the first 11. This exercises both sides of the cutoff.
+    let mut edge = Blueprint::from_json_str(GROUND).unwrap();
+    edge.bounds.size.width_x = 1000;
+    let mut base = edge.fills[0].clone();
+    base.bounds.size.width_x = 100;
+    edge.fills = (0..45)
+        .map(|i| {
+            let mut fill = base.clone();
+            fill.bounds.min.width_x = i;
+            fill
+        })
+        .collect();
+    let mut tail = base;
+    tail.bounds.size.width_x = 11;
+    edge.fills.push(tail);
+    let report = edge.diagnose(&c);
+    assert_eq!(
+        report
+            .errors
+            .iter()
+            .filter(|e| e.code == "geometry_conflict")
+            .count(),
+        1000
+    );
+    assert_eq!(report.error_total, 1001);
+    let listed = edge.validate(&c).unwrap_err();
+    assert_eq!(listed.len(), 1001);
+    assert_eq!(listed.last().unwrap().code, "errors_truncated");
 }
 
 /// A flood of one code must not hide the others, whichever comes first.

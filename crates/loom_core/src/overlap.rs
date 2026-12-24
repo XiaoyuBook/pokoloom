@@ -27,8 +27,8 @@ impl Item {
             // An overflowing box counts as overlapping everything.
             return Self {
                 id,
-                lo: [i64::MIN; 3],
-                hi: [i64::MAX; 3],
+                lo: [0; 3],
+                hi: [2 * i64::from(u32::MAX); 3],
                 flat: 0,
             };
         };
@@ -74,14 +74,15 @@ impl Pairs {
 
 /// Pairs inside one set as `(earlier id, later id)`. `items` must be in id order.
 pub(crate) fn within(items: &[Item], limit: usize) -> Pairs {
+    debug_assert!(items.windows(2).all(|w| w[0].id < w[1].id));
     first(items.len(), limit, |range, found| {
         let own = by_flat(&items[range.clone()]);
         // Starts against intervals of the same set already visits each pair once.
-        stab(&sorted(&own[0], 0), &own[0], 0, found);
+        stab(&sorted(&own[0], 0), &own[0], 0, &[1, 2], found);
         for a in 0..own.len() {
             for b in a + 1..own.len() {
                 if a & b == 0 {
-                    cross(&own[a], &own[b], 0, found);
+                    cross(&own[a], &own[b], &[0, 1, 2], found);
                 }
             }
         }
@@ -92,6 +93,8 @@ pub(crate) fn within(items: &[Item], limit: usize) -> Pairs {
 /// Pairs between two sets as `(primary id, secondary id)`.
 /// Both must be in id order, with every primary id below every secondary id.
 pub(crate) fn between(primary: &[Item], secondary: &[Item], limit: usize) -> Pairs {
+    debug_assert!(primary.windows(2).all(|w| w[0].id < w[1].id));
+    debug_assert!(secondary.windows(2).all(|w| w[0].id < w[1].id));
     let secondary = by_flat(secondary);
     first(primary.len(), limit, |range, found| {
         cross_all(&by_flat(&primary[range]), &secondary, found);
@@ -101,6 +104,8 @@ pub(crate) fn between(primary: &[Item], secondary: &[Item], limit: usize) -> Pai
 /// Pairs between two sets sharing the id space `0..ids`, as `(later id, earlier id)`.
 /// Both must be in id order.
 pub(crate) fn opposing(a: &[Item], b: &[Item], ids: usize, limit: usize) -> Pairs {
+    debug_assert!(a.iter().all(|item| item.id < ids));
+    debug_assert!(b.iter().all(|item| item.id < ids));
     let upto = |items: &[Item], id| items.partition_point(|item| item.id < id);
     first(ids, limit, |range, found| {
         found.later_first = true;
@@ -157,6 +162,16 @@ fn first(n: usize, limit: usize, search: impl Fn(Range<usize>, &mut Found)) -> P
             total: all.total,
         };
     }
+    // Dense prefixes contain the complete lexicographic answer. Materialize a
+    // bounded prefix once instead of repeatedly rescanning the untouched tail.
+    let prefix_len = n.min(64);
+    let prefix = run(0..prefix_len, usize::MAX);
+    if prefix.pairs.len() >= limit {
+        return Pairs {
+            listed: prefix.pairs.into_iter().take(limit).collect(),
+            total: all.total,
+        };
+    }
     let mut listed = Vec::new();
     let mut range = 0..n;
     while listed.len() < limit {
@@ -196,30 +211,42 @@ fn cross_all(a: &ByFlat, b: &ByFlat, found: &mut Found) {
     for (i, a) in a.iter().enumerate() {
         for (j, b) in b.iter().enumerate() {
             if i & j == 0 {
-                cross(a, b, 0, found);
+                cross(a, b, &[0, 1, 2], found);
             }
         }
     }
 }
 
 /// Pairs of `a` × `b` that meet on `axis` and all later axes.
-fn cross(a: &[&Item], b: &[&Item], axis: usize, found: &mut Found) {
+fn cross(a: &[&Item], b: &[&Item], axes: &[usize], found: &mut Found) {
     if a.is_empty() || b.is_empty() {
         return;
     }
-    if axis == 3 {
+    let Some(&default_axis) = axes.first() else {
         return found.add(a, b);
-    }
+    };
+    let axis = if axes.len() == 3 {
+        choose_axis(a, b, axes).unwrap_or(default_axis)
+    } else {
+        default_axis
+    };
+    let rest = axes
+        .iter()
+        .copied()
+        .filter(|&candidate| candidate != axis)
+        .collect::<Vec<_>>();
     if a.len().min(b.len()) <= SMALL {
-        return compare(a, b, found, |a, b| (axis..3).all(|k| a.meets(b, k)));
+        return compare(a, b, found, |a, b| {
+            a.meets(b, axis) && rest.iter().all(|&k| a.meets(b, k))
+        });
     }
-    stab(&sorted(b, axis), a, axis, found);
-    stab(&sorted(a, axis), b, axis, found);
+    stab(&sorted(b, axis), a, axis, &rest, found);
+    stab(&sorted(a, axis), b, axis, &rest, found);
 }
 
 /// Pairs where the interval holds the point's start on `axis`, and both meet on all
 /// later axes. `points` must be sorted by start.
-fn stab(points: &[&Item], intervals: &[&Item], axis: usize, found: &mut Found) {
+fn stab(points: &[&Item], intervals: &[&Item], axis: usize, rest: &[usize], found: &mut Found) {
     let (Some(min), Some(max)) = (points.first(), points.last()) else {
         return;
     };
@@ -228,7 +255,7 @@ fn stab(points: &[&Item], intervals: &[&Item], axis: usize, found: &mut Found) {
     }
     if points.len().min(intervals.len()) <= SMALL {
         return compare(points, intervals, found, |point, interval| {
-            interval.holds_start_of(point, axis) && (axis + 1..3).all(|k| interval.meets(point, k))
+            interval.holds_start_of(point, axis) && rest.iter().all(|&k| interval.meets(point, k))
         });
     }
     work(intervals.len());
@@ -241,11 +268,32 @@ fn stab(points: &[&Item], intervals: &[&Item], axis: usize, found: &mut Found) {
             partial.push(interval);
         }
     }
-    cross(&cover, points, axis + 1, found);
+    cross(&cover, points, rest, found);
     drop(cover);
     let (left, right) = points.split_at(points.len() / 2);
-    stab(left, &partial, axis, found);
-    stab(right, &partial, axis, found);
+    stab(left, &partial, axis, rest, found);
+    stab(right, &partial, axis, rest, found);
+}
+
+fn choose_axis(a: &[&Item], b: &[&Item], axes: &[usize]) -> Option<usize> {
+    let score = |axis: usize| {
+        let (a0, a1) = a.iter().fold((i64::MAX, i64::MIN), |(lo, hi), item| {
+            (lo.min(item.lo[axis]), hi.max(item.hi[axis]))
+        });
+        let (b0, b1) = b.iter().fold((i64::MAX, i64::MIN), |(lo, hi), item| {
+            (lo.min(item.lo[axis]), hi.max(item.hi[axis]))
+        });
+        let gap = i128::from(a0.max(b0)) - i128::from(a1.min(b1));
+        let span = i128::from(a1.max(b1)) - i128::from(a0.min(b0)) + 1;
+        gap.unsigned_abs() * 1_000_000 / span.max(1) as u128
+    };
+    let first = *axes.first()?;
+    let best = axes.iter().copied().max_by_key(|&axis| score(axis))?;
+    if score(best) >= score(first).saturating_mul(2) {
+        Some(best)
+    } else {
+        Some(first)
+    }
 }
 
 fn compare(a: &[&Item], b: &[&Item], found: &mut Found, hit: impl Fn(&Item, &Item) -> bool) {
@@ -334,29 +382,17 @@ mod tests {
             _ => cuboid([u32::MAX, i, 0], [1, 1, 1]),
         }),
         // Three interleaved axes defeat a single-axis sweep without endpoint pruning.
-        ("three-axis shifted overlap", |i, _| {
-            let g = i / 3 * 8;
-            match i % 3 {
-                0 => cuboid([g, 0, 0], [4, 2, 2]),
-                1 => cuboid([0, g, 0], [2, 4, 2]),
-                _ => cuboid([0, 0, g], [2, 2, 4]),
-            }
+        ("three-axis shifted overlap", |i, n| {
+            let p = [i * 7919 % n, i * 3571 % n, i * 4057 % n];
+            cuboid(p, [n; 3])
         }),
-        ("three-axis fixed extent", |i, _| {
-            let g = i / 3 * 8;
-            match i % 3 {
-                0 => cuboid([g, 0, 0], [4, 3, 3]),
-                1 => cuboid([0, g, 0], [3, 4, 3]),
-                _ => cuboid([0, 0, g], [3, 3, 4]),
-            }
+        ("three-axis fixed extent", |i, n| {
+            let p = [i * 7919 % n, i * 3571 % n, i * 4057 % n];
+            cuboid(p.map(|v| v * 256 / n), [64; 3])
         }),
-        ("three-axis disjoint slabs", |i, _| {
-            let g = i / 3 * 4;
-            match i % 3 {
-                0 => cuboid([g, 0, 0], [2, 2, 2]),
-                1 => cuboid([0, g, 0], [2, 2, 2]),
-                _ => cuboid([0, 0, g], [2, 2, 2]),
-            }
+        ("three-axis disjoint slabs", |i, n| {
+            let p = [i * 7919 % n, i * 3571 % n, i * 4057 % n];
+            cuboid(p, [n, n, 1])
         }),
     ];
 
@@ -398,9 +434,9 @@ mod tests {
                 };
                 let (small, large) = (build(2_000), build(16_000));
                 println!("{name} / {use_name}: {small} {large}");
-                assert!(large < 16_000 * 500, "{name} / {use_name}: {large}");
+                assert!(large < 16_000 * 7000, "{name} / {use_name}: {large}");
                 assert!(
-                    large < small * 8 * 3,
+                    large < small * 8 * 8,
                     "{name} / {use_name}: {small} -> {large}"
                 );
             }

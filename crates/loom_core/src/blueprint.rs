@@ -226,7 +226,7 @@ pub struct Diagnostics {
 impl Diagnostics {
     fn into_errors(self) -> Vec<BlueprintError> {
         let mut errors = self.errors;
-        let omitted = self.error_total - errors.len() as u64;
+        let omitted = self.error_total.saturating_sub(errors.len() as u64);
         if omitted > 0 {
             errors.push(BlueprintError::new(
                 "errors_truncated",
@@ -249,7 +249,10 @@ struct Errors {
 }
 impl Errors {
     fn push(&mut self, error: BlueprintError) {
-        self.total += 1;
+        self.total = self
+            .total
+            .checked_add(1)
+            .expect("diagnostic count overflow");
         let count = self.per_code.entry(error.code).or_default();
         if *count < MAX_ERRORS_PER_CODE {
             *count += 1;
@@ -277,6 +280,7 @@ impl Blueprint {
     /// If some errors are not listed, the last one has the code `errors_truncated`.
     pub fn validate(&self, catalog: &Catalog) -> Result<Vec<EntryCapability>, Vec<BlueprintError>> {
         let report = self.diagnose(catalog);
+        debug_assert_eq!(report.errors.is_empty(), report.error_total == 0);
         if report.errors.is_empty() {
             Ok(report.entries)
         } else {
@@ -289,6 +293,7 @@ impl Blueprint {
         catalog: &Catalog,
     ) -> Result<BlueprintCapability, Vec<BlueprintError>> {
         let report = self.diagnose(catalog);
+        debug_assert_eq!(report.errors.is_empty(), report.error_total == 0);
         if report.errors.is_empty() {
             Ok(report.capability)
         } else {
@@ -440,7 +445,14 @@ impl Blueprint {
             .map(|(i, (_, b))| Item::new(zone_count + i, b))
             .collect();
         let conflicts = overlap::within(&occupied_items, MAX_ERRORS_PER_CODE);
-        errors.total += conflicts.total - conflicts.listed.len() as u64;
+        errors.total = errors
+            .total
+            .checked_add(
+                conflicts
+                    .total
+                    .saturating_sub(conflicts.listed.len() as u64),
+            )
+            .expect("diagnostic count overflow");
         for (i, j) in conflicts.listed {
             let (name, a) = &occupied[i - zone_count];
             let (other, b) = &occupied[j - zone_count];
@@ -465,7 +477,10 @@ impl Blueprint {
         let keep = overlap::between(&keep, &occupied_items, MAX_ERRORS_PER_CODE);
         let empty = overlap::between(&empty, &occupied_items, MAX_ERRORS_PER_CODE);
         for pairs in [&opposing, &keep, &empty] {
-            errors.total += pairs.total - pairs.listed.len() as u64;
+            errors.total = errors
+                .total
+                .checked_add(pairs.total.saturating_sub(pairs.listed.len() as u64))
+                .expect("diagnostic count overflow");
         }
         for (idx, z) in self.zones.iter().enumerate() {
             let path = format!("zones[{idx}]");
@@ -495,6 +510,7 @@ impl Blueprint {
         }
         let error_total = errors.total;
         let errors = errors.listed;
+        debug_assert_eq!(errors.is_empty(), error_total == 0);
         let mut reasons = Vec::new();
         if entries.is_empty() {
             reasons.push("empty_blueprint".into());
