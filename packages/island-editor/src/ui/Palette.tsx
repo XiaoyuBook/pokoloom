@@ -1,14 +1,16 @@
 import { useMemo, useState } from "react";
-import type { EditorSession, Limits, Placeable } from "../core";
+import { ROTATIONS, type EditorSession, type Limits, type Placeable } from "../core";
 import { useSession } from "./useSession";
 
 const THUMBNAIL_SIZE = 22;
 
-export function exceedsEditorLimits(
-  size: Pick<Placeable["size"], "x" | "y" | "z">,
-  limits: Pick<Limits, "side" | "height">,
-): boolean {
-  return size.x > limits.side || size.z > limits.side || size.y > limits.height;
+export function fitsLimits(p: Placeable, limits: Limits): boolean {
+  const rotations = p.allowedRotations ?? ROTATIONS;
+  return rotations.some((rotation) => {
+    const size = p.boundsByRotation[rotation];
+    if (size.x > limits.side || size.z > limits.side || size.y > limits.height) return false;
+    return size.x * size.y * size.z <= limits.cells;
+  });
 }
 
 export function footprintThumbnail(size: Pick<Placeable["size"], "x" | "z">): {
@@ -74,7 +76,7 @@ export function Palette({ session, onChoose }: { session: EditorSession; onChoos
           <section key={category} aria-label={category}>
             <h3>{category}</h3>
             {items.map((p) => {
-              const blocked = exceedsEditorLimits(p.size, limits);
+              const blocked = !fitsLimits(p, limits);
               return (
                 <button
                   key={p.id}
@@ -82,8 +84,10 @@ export function Palette({ session, onChoose }: { session: EditorSession; onChoos
                   className="pl-item"
                   aria-pressed={p.id === chosen}
                   disabled={blocked}
+                  data-unplaceable={blocked ? "true" : undefined}
                   title={blocked ? "物件尺寸超过编辑器上限，不能放置" : undefined}
                   onClick={() => {
+                    if (!fitsLimits(p, limits)) return;
                     session.choose(p.id);
                     onChoose();
                   }}

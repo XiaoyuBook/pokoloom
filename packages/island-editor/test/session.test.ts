@@ -1,6 +1,8 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { EditorSession, SiteIndex, vec } from "../src/core";
 import { sampleCatalog } from "./helpers";
+import * as fc from "fast-check";
+import { markExportedIfCurrent } from "../src/ui/IslandEditor";
 
 let session: EditorSession;
 const pieces = () => [...session.state.plan.pieces.values()];
@@ -141,6 +143,60 @@ describe("编辑会话", () => {
     expect(session.exportBlueprint()).toBe(before);
     expect(session.state.dirty).toBe(true);
     expect(session.canUndo).toBe(true);
+  });
+
+  it("属性：保存完成只会清除仍对应当前 revision 的脏标记", async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.array(fc.constantFrom("edit", "undo", "redo", "save", "complete-true", "complete-false"), {
+          minLength: 1,
+          maxLength: 80,
+        }),
+        async (actions) => {
+          const current = EditorSession.empty(sampleCatalog, vec(100, 2, 100));
+          const pending: { revision: number; saved: boolean }[] = [];
+          let next = 0;
+          let expected = current.state.dirty;
+          const edit = () => {
+            const x = next % 10;
+            const z = Math.floor(next / 10);
+            next++;
+            current.choose("blk_brick");
+            current.hover(vec(x, 0, z));
+            current.apply();
+          };
+          for (const action of actions) {
+            if (action === "edit") edit();
+            else if (action === "undo") current.undo();
+            else if (action === "redo") current.redo();
+            else if (action === "save") pending.push({ revision: current.state.revision, saved: false });
+            else {
+              const request = pending.shift();
+              if (!request) continue;
+              request.saved = action === "complete-true";
+              if (request.saved && request.revision === current.state.revision) expected = false;
+              markExportedIfCurrent(current, request.revision, request.saved);
+            }
+            if (action === "edit" || action === "undo" || action === "redo") {
+              expected = current.state.dirty;
+            }
+            expect(current.state.dirty).toBe(expected);
+          }
+        },
+      ),
+    );
+  });
+
+  it("双保存乱序完成时，旧保存不能覆盖新 revision 的结论", () => {
+    const first = session.state.revision;
+    const firstSave = { revision: first, saved: true };
+    place("blk_brick", 1, 1);
+    const second = session.state.revision;
+    const secondSave = { revision: second, saved: true };
+    markExportedIfCurrent(session, secondSave.revision, secondSave.saved);
+    expect(session.state.dirty).toBe(false);
+    markExportedIfCurrent(session, firstSave.revision, firstSave.saved);
+    expect(session.state.dirty).toBe(false);
   });
 
   it("按层查看只影响显示和框选，不改计划", () => {

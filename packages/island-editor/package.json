@@ -27,7 +27,7 @@
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
     "test:exports": "node test/exports.mjs",
-    "build": "vite build && tsc -p tsconfig.build.json",
+    "build": "vite build && tsc -p tsconfig.build.json && npm run test:exports",
     "build:demo": "vite build --mode demo"
   },
   "peerDependencies": {

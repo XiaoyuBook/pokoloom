@@ -95,6 +95,7 @@ export class IslandView {
   #ground = new Group();
   #groundOwned: { dispose(): void }[] = [];
   #scaleSprites: Sprite[] = [];
+  #disposed = false;
   #grid: { mesh: Mesh; material: ShaderMaterial; cells: DataTexture } | null = null;
   #frameRequest = 0;
   #animation: (() => boolean) | null = null;
@@ -183,6 +184,8 @@ export class IslandView {
   }
 
   dispose(): void {
+    if (this.#disposed) return;
+    this.#disposed = true;
     cancelAnimationFrame(this.#frameRequest);
     for (const undo of this.#cleanup) undo();
     this.#controls.dispose();
@@ -792,7 +795,7 @@ export class IslandView {
   }
 }
 
-export function disposeScaleSprites(parent: Group, sprites: readonly Sprite[]): void {
+function disposeScaleSprites(parent: Group, sprites: readonly Sprite[]): void {
   for (const sprite of sprites) {
     parent.remove(sprite);
     sprite.material.map?.dispose();

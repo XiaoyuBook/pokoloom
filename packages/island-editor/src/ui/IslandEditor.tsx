@@ -28,6 +28,10 @@ const TOOLS: [Tool, "select" | "place" | "area", string, string][] = [
   ["area", "area", "区域", "G"],
 ];
 
+export function markExportedIfCurrent(session: EditorSession, revision: number, saved: boolean): void {
+  if (saved && session.state.revision === revision) session.markExported();
+}
+
 export function IslandEditor({ session, host = browserHost, assetPack = null }: IslandEditorProps) {
   const viewport = useRef<HTMLDivElement>(null);
   const view = useRef<IslandView | null>(null);
@@ -110,9 +114,7 @@ export function IslandEditor({ session, host = browserHost, assetPack = null }: 
     run("导出", async () => {
       const revision = session.state.revision;
       const source = session.exportBlueprint();
-      if ((await host.saveBlueprint(source)) && session.state.revision === revision) {
-        session.markExported();
-      }
+      markExportedIfCurrent(session, revision, await host.saveBlueprint(source));
     });
   const choosePack = () =>
     run("选择素材包", async () => {

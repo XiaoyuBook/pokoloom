@@ -44,6 +44,9 @@ const MAX_FILE_BYTES = 32 * 1024 * 1024;
 const MAX_TEXTURE_SIDE = 4096;
 const MAX_TRIANGLES = 50_000;
 const CONCURRENCY = 8;
+const DISPOSED_TEXTURES = new WeakSet<Texture>();
+const DISPOSED_MATERIALS = new WeakSet<Material>();
+const DISPOSED_GEOMETRIES = new WeakSet<BufferGeometry>();
 
 /** 把“选择文件夹”得到的文件列表作为素材包来源。 */
 export function filesSource(files: Iterable<File>): AssetPackSource {
@@ -174,22 +177,38 @@ async function parseGltf(data: ArrayBuffer | string): Promise<MeshPart[]> {
     throw new PackError("模型损坏，或使用了不支持的 glTF 扩展");
   }
   // GLTFLoader 遇到坏贴图只打印日志，这里按整项失败处理。
-  if (broken) throw new PackError("模型引用的数据损坏");
+  if (broken) {
+    disposeScene(scene);
+    throw new PackError("模型引用的数据损坏");
+  }
 
   const parts: MeshPart[] = [];
+  const originals = new Set<BufferGeometry>();
   let triangles = 0;
-  scene.updateMatrixWorld(true);
-  scene.traverse((node) => {
-    const mesh = node as Mesh;
-    if (!mesh.isMesh) return;
-    const geometry = mesh.geometry.clone().applyMatrix4(mesh.matrixWorld);
-    if (!geometry.getAttribute("normal")) geometry.computeVertexNormals();
-    triangles += (geometry.index ?? geometry.getAttribute("position")).count / 3;
-    parts.push({ geometry, material: mesh.material as Material });
-  });
-  if (parts.length === 0) throw new PackError("模型里没有可显示的网格");
-  if (triangles > MAX_TRIANGLES) throw new PackError(`模型超过 ${MAX_TRIANGLES} 个三角形`);
-  return parts;
+  try {
+    scene.updateMatrixWorld(true);
+    scene.traverse((node) => {
+      const mesh = node as Mesh;
+      if (!mesh.isMesh) return;
+      const original = mesh.geometry;
+      const geometry = original.clone().applyMatrix4(mesh.matrixWorld);
+      if (!originals.has(original)) {
+        originals.add(original);
+        disposeGeometry(original);
+      }
+      if (!geometry.getAttribute("normal")) geometry.computeVertexNormals();
+      triangles += (geometry.index ?? geometry.getAttribute("position")).count / 3;
+      parts.push({ geometry, material: mesh.material as Material });
+    });
+    if (parts.length === 0) throw new PackError("模型里没有可显示的网格");
+    if (triangles > MAX_TRIANGLES) throw new PackError(`模型超过 ${MAX_TRIANGLES} 个三角形`);
+    return parts;
+  } catch (error) {
+    disposeMeshParts(parts);
+    disposeScene(scene);
+    if (error instanceof PackError) throw error;
+    throw new PackError("模型损坏，或使用了不支持的 glTF 扩展");
+  }
 }
 
 /**
@@ -219,27 +238,72 @@ export function fitModel(parts: readonly MeshPart[], size: Vec3): MeshPart[] {
 }
 
 export function disposePack(pack: AssetPack): void {
+  const textures = new Set<Texture>();
+  const materials = new Set<Material>();
+  const geometries = new Set<BufferGeometry>();
   for (const { texture, model } of pack.assets.values()) {
-    if (texture) disposeTexture(texture);
-    if (model) disposeMeshParts(model);
+    if (texture) disposeTexture(texture, textures);
+    if (model) disposeMeshParts(model, textures, materials, geometries);
   }
 }
 
-function disposeTexture(texture: Texture): void {
+function disposeTexture(texture: Texture, seen = new Set<Texture>()): void {
+  if (seen.has(texture) || DISPOSED_TEXTURES.has(texture)) return;
+  seen.add(texture);
+  DISPOSED_TEXTURES.add(texture);
   const image = texture.image as Partial<ImageBitmap> | undefined;
   if (typeof image?.close === "function") image.close();
   texture.dispose();
 }
 
-function disposeMeshParts(parts: readonly MeshPart[]): void {
-  const textures = new Set<Texture>();
+function disposeMeshParts(
+  parts: readonly MeshPart[],
+  textures = new Set<Texture>(),
+  materials = new Set<Material>(),
+  geometries = new Set<BufferGeometry>(),
+): void {
   for (const { geometry, material } of parts) {
-    geometry.dispose();
-    for (const value of Object.values(material)) {
-      if (!(value instanceof Texture) || textures.has(value)) continue;
-      textures.add(value);
-      disposeTexture(value);
+    if (!geometries.has(geometry) && !DISPOSED_GEOMETRIES.has(geometry)) {
+      geometries.add(geometry);
+      disposeGeometry(geometry);
+    }
+    disposeMaterial(material, textures, materials);
+  }
+}
+
+function disposeMaterial(
+  value: Material | readonly Material[],
+  textures: Set<Texture>,
+  materials: Set<Material>,
+): void {
+  for (const material of Array.isArray(value) ? value : [value]) {
+    if (materials.has(material) || DISPOSED_MATERIALS.has(material)) continue;
+    materials.add(material);
+    DISPOSED_MATERIALS.add(material);
+    for (const property of Object.values(material)) {
+      if (property instanceof Texture) disposeTexture(property, textures);
     }
     material.dispose();
   }
+}
+
+function disposeGeometry(geometry: BufferGeometry): void {
+  if (DISPOSED_GEOMETRIES.has(geometry)) return;
+  DISPOSED_GEOMETRIES.add(geometry);
+  geometry.dispose();
+}
+
+function disposeScene(scene: { traverse(callback: (node: unknown) => void): void }): void {
+  const textures = new Set<Texture>();
+  const materials = new Set<Material>();
+  const geometries = new Set<BufferGeometry>();
+  scene.traverse((node) => {
+    const mesh = node as Mesh;
+    if (!mesh.isMesh) return;
+    if (!geometries.has(mesh.geometry)) {
+      geometries.add(mesh.geometry);
+      disposeGeometry(mesh.geometry);
+    }
+    disposeMaterial(mesh.material as Material, textures, materials);
+  });
 }

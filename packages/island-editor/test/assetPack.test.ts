@@ -1,6 +1,7 @@
 import * as fc from "fast-check";
 import { describe, expect, it } from "vitest";
 import { PackError, parseManifest, readGlbJson, rewriteGltfUris, safePath } from "../src/core";
+import { parseStrictJson } from "../src/core/strictJson";
 
 const manifest = (assets: unknown) =>
   JSON.stringify({ format: "pokoloom-asset-pack", format_version: "0.1", name: "测试", assets });
@@ -85,6 +86,24 @@ describe("素材包路径", () => {
 });
 
 describe("素材包清单", () => {
+  it("属性：随机嵌套对象中的重复键和空键始终拒绝，空字符串值合法", async () => {
+    const key = fc.constantFrom("a", "fills", "空间", "f.i-ls");
+    await fc.assert(
+      fc.asyncProperty(key, async (name) => {
+        const escaped = [...name]
+          .map((char) => "\\u" + char.charCodeAt(0).toString(16).padStart(4, "0"))
+          .join("");
+        const duplicate = `{"outer":[{"${name}":"","${escaped}":1}]}`;
+        expect(() => parseStrictJson(duplicate, (message) => new PackError(message))).toThrow(
+          /对象键重复/,
+        );
+        expect(parseStrictJson(`{"outer":[{"${name}":""}]}`, (message) => new PackError(message))).toEqual({
+          outer: [{ [name]: "" }],
+        });
+      }),
+    );
+  });
+
   it("拒绝重复键、Unicode 转义重复键和空键，不静默丢项", () => {
     const duplicate = String.raw`{"format":"pokoloom-asset-pack","format_version":"0.1","name":"测试","assets":{"a:b":{"color":"#112233"},"a\u003ab":{"color":"#445566"}}}`;
     expect(() => parseManifest(duplicate)).toThrow(/对象键重复/);

@@ -15,5 +15,6 @@
     "types": ["vite/client", "node"],
     "noEmit": true
   },
-  "include": ["src", "demo", "test", "vite.config.ts"]
+  "include": ["src", "demo", "test", "vite.config.ts"],
+  "exclude": ["test/exports-consumer.ts"]
 }

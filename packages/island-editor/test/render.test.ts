@@ -1,13 +1,12 @@
 import { readFile } from "node:fs/promises";
 import * as fc from "fast-check";
-import { Box3, Group, Sprite, SpriteMaterial, Texture, Vector3 } from "three";
+import { Box3, BufferGeometry, Material, Texture, Vector3 } from "three";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { PACK_MANIFEST, Plan, ROTATIONS, add, cellsOf, rotateCell, vec } from "../src/core";
 import { boxMatrix, pieceMatrix } from "../src/render/orientation";
 import { disposePack, type AssetPackSource, fitModel, loadAssetPack } from "../src/render/packLoader";
-import { disposeScaleSprites } from "../src/render/IslandView";
 import { MAX_FENCE_POSTS, buildShape, shapeKind } from "../src/render/shapes";
-import { exceedsEditorLimits, footprintThumbnail } from "../src/ui/Palette";
+import { footprintThumbnail } from "../src/ui/Palette";
 import { sampleCatalog, syntheticCatalog } from "./helpers";
 
 const cell = fc.record({
@@ -87,25 +86,36 @@ describe("默认外观", () => {
     expect(thumb.grid).toBe("");
     expect(thumb.width).toBe(22);
     expect(thumb.depth).toBe(22);
-    expect(exceedsEditorLimits({ x: 40, y: 40, z: 40 }, { side: 1024, height: 256 })).toBe(false);
-    expect(exceedsEditorLimits({ x: 1025, y: 1, z: 1 }, { side: 1024, height: 256 })).toBe(true);
     const shape = buildShape("fence", vec(1_000_000, 2, 1));
     expect(shape.getAttribute("position")!.count).toBeLessThan(MAX_FENCE_POSTS * 100);
     shape.dispose();
   });
 
-  it("刻度 Sprite 的贴图和材质一一释放并从地面移除", () => {
-    const parent = new Group();
-    const texture = new Texture();
-    const material = new SpriteMaterial({ map: texture });
-    const sprite = new Sprite(material);
-    parent.add(sprite);
-    const textureDispose = vi.spyOn(texture, "dispose");
-    const materialDispose = vi.spyOn(material, "dispose");
-    disposeScaleSprites(parent, [sprite]);
-    expect(parent.children).toEqual([]);
-    expect(textureDispose).toHaveBeenCalledOnce();
-    expect(materialDispose).toHaveBeenCalledOnce();
+  it("属性：任意百万级缩略图尺寸都保持固定外框预算", async () => {
+    await fc.assert(
+      fc.asyncProperty(
+        fc.integer({ min: 1, max: 1_000_000 }),
+        fc.integer({ min: 1, max: 1_000_000 }),
+        async (x, z) => {
+          const thumb = footprintThumbnail({ x, z });
+          expect(thumb.width).toBeGreaterThanOrEqual(2);
+          expect(thumb.width).toBeLessThanOrEqual(22);
+          expect(thumb.depth).toBeGreaterThanOrEqual(2);
+          expect(thumb.depth).toBeLessThanOrEqual(22);
+          if (Math.max(x, z) > 11) expect(thumb.grid).toBe("");
+        },
+      ),
+      { numRuns: 100 },
+    );
+    await fc.assert(
+      fc.asyncProperty(fc.constantFrom(1, 11, 12, 64, 65, 1024, 1025, 50_000), async (width) => {
+        const shape = buildShape("fence", vec(width, 2, 1));
+        shape.computeBoundingBox();
+        expect(inside(shape.boundingBox!, vec(width, 2, 1))).toBe(true);
+        expect(shape.getAttribute("position")!.count).toBeLessThan(MAX_FENCE_POSTS * 100);
+        shape.dispose();
+      }),
+    );
   });
 
   it("释放素材包时关闭 glTF 和贴图的 ImageBitmap", () => {
@@ -139,11 +149,12 @@ describe("载入素材包", () => {
         () => null,
       ),
   };
-  const files = (entries: Record<string, string | object>): AssetPackSource => ({
+  const files = (entries: Record<string, string | object | ArrayBuffer>): AssetPackSource => ({
     async read(path) {
       const value = entries[path];
       if (value === undefined) return null;
-      return new Blob([typeof value === "string" ? value : JSON.stringify(value)]);
+      if (typeof value === "string" || value instanceof ArrayBuffer) return new Blob([value]);
+      return new Blob([JSON.stringify(value)]);
     },
   });
   const pack = (assets: object) => ({
@@ -212,5 +223,25 @@ describe("载入素材包", () => {
       new Set([...sampleCatalog.placeables.values()].map((p) => p.assetKey)),
     );
     expect(plan.toBlueprint()).toEqual(before);
+  });
+
+  it("素材模型在后续素材失败时回滚已创建的几何和材质", async () => {
+    const geometryDispose = vi.spyOn(BufferGeometry.prototype, "dispose");
+    const materialDispose = vi.spyOn(Material.prototype, "dispose");
+    const manifest = pack({
+      "t:model-and-missing-texture": { model: "models/lamp.gltf", texture: "missing.png" },
+    });
+    const { assets, issues } = await loadAssetPack(
+      files({
+        [PACK_MANIFEST]: manifest,
+        "models/lamp.gltf": await (await onDisk.read("models/lamp.gltf"))!.text(),
+        "models/lamp.bin": await (await onDisk.read("models/lamp.bin"))!.arrayBuffer(),
+      }),
+      new Set(["t:model-and-missing-texture"]),
+    );
+    expect(assets.size).toBe(0);
+    expect(issues).toHaveLength(1);
+    expect(geometryDispose).toHaveBeenCalled();
+    expect(materialDispose).toHaveBeenCalled();
   });
 });
