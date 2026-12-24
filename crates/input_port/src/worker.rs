@@ -4,7 +4,7 @@ use crate::{
     ReceivedLine,
     policy::{Request, Route},
     port::{Clock, CloseReason, Closed, Error, Info, Outcome, Receipt, ReceiptSlot, Shared},
-    serial::{SERIAL_TIMEOUT, SerialTransport},
+    serial::{SERIAL_TIMEOUT, SerialTransport, WriteCommit},
     session::{self, Event, Fault, PendingWrite, Session, State, StopResult, WriteResult},
     twinjoy::BAUD_RATE,
 };
@@ -54,6 +54,7 @@ pub(crate) struct Worker<T, C> {
     writing: Option<u64>,
     fault: Option<Fault>,
     release: Option<StopResult>,
+    release_pending: bool,
 }
 impl<T: SerialTransport, C: Clock> Worker<T, C> {
     pub fn new(
@@ -81,6 +82,7 @@ impl<T: SerialTransport, C: Clock> Worker<T, C> {
             writing: None,
             fault: None,
             release: None,
+            release_pending: false,
         }
     }
     pub fn run(mut self, port: &str) {
@@ -130,8 +132,17 @@ impl<T: SerialTransport, C: Clock> Worker<T, C> {
     /// Runs until the session has finished its own release sequence, also after a fault.
     fn drive(&mut self) {
         while !self.finished() {
-            self.serve_command();
-            self.start_pending();
+            self.try_deferred_release();
+            if self.shared.stop_requested() {
+                self.stop();
+            } else {
+                self.serve_command();
+            }
+            if self.shared.stop_requested() {
+                self.stop();
+            } else {
+                self.start_pending();
+            }
             // Last thing before every write, so nothing accepted above can precede it.
             if self.shared.stop_requested() {
                 self.stop()
@@ -148,6 +159,21 @@ impl<T: SerialTransport, C: Clock> Worker<T, C> {
     fn stop(&mut self) {
         self.session.stop(self.generation, self.now());
         self.drain_events();
+    }
+    fn try_deferred_release(&mut self) {
+        if !self.release_pending || self.active.is_some() {
+            return;
+        }
+        self.session.tick(self.now());
+        let Some(lease) = self.lease.as_ref() else {
+            self.release_pending = false;
+            return;
+        };
+        let released = self.session.release(lease).is_ok();
+        if released {
+            self.lease = None;
+            self.release_pending = false;
+        }
     }
     fn stop_after_panic(&mut self) {
         // An unknown write may have left half a line in the device, which is
@@ -167,14 +193,23 @@ impl<T: SerialTransport, C: Clock> Worker<T, C> {
                 let _ = reply.send(answer.map_err(Error::from));
             }
             Ok(Command::Release(reply)) => {
-                let result = match self.lease.take() {
+                self.session.tick(self.now());
+                let result = match self.lease.as_ref() {
                     Some(_) if self.active.is_some() => {
                         self.stop();
                         Err(Error::Busy)
                     }
-                    Some(lease) => self.session.release(&lease).map_err(Error::from),
+                    Some(lease) => self.session.release(lease).map_err(Error::from),
                     None => Err(Error::Closed),
                 };
+                if result.is_ok() {
+                    self.lease = None;
+                } else if matches!(result, Err(Error::Busy)) && self.active.is_none() {
+                    // A completed nudge may still be draining in firmware.
+                    // Keep the owner until the bounded settle window elapses,
+                    // then release it without exposing a moving pointer.
+                    self.release_pending = true;
+                }
                 if let Some(reply) = reply {
                     let _ = reply.send(result);
                 }
@@ -198,18 +233,33 @@ impl<T: SerialTransport, C: Clock> Worker<T, C> {
         }
     }
     fn start_pending(&mut self) {
+        if self.shared.stop_requested() {
+            if let Some(pending) = self.pending.take() {
+                let _ = pending.reply.send(Err(Error::Closed));
+            }
+            return;
+        }
         let Some(pending) = self.pending.take() else {
             return;
         };
         let result = match &self.lease {
-            Some(lease) => self.session.request(lease, pending.request, self.now()),
+            Some(lease) if !self.shared.stop_requested() => {
+                self.session.request(lease, pending.request, self.now())
+            }
             None => Err(session::Error::StaleLease),
+            Some(_) => Err(session::Error::NotReady),
         };
         match result {
             // No action is running, so this is only the periodic status check.
             // Its reply timeout bounds the wait; the caller is blocked meanwhile.
             Err(session::Error::Busy) => self.pending = Some(pending),
             Ok(id) => {
+                if self.shared.stop_requested() {
+                    self.session.cancel_unsubmitted_action(id);
+                    let _ = pending.reply.send(Err(Error::Closed));
+                    self.stop();
+                    return;
+                }
                 self.active = Some(pending.done);
                 let _ = pending.reply.send(Ok((self.connection, id)));
             }
@@ -221,15 +271,32 @@ impl<T: SerialTransport, C: Clock> Worker<T, C> {
     }
     fn write(&mut self, write: PendingWrite) {
         self.writing = Some(write.write_id);
-        let result = match self
-            .transport
-            .write_all(write.frame, self.epoch + write.deadline)
-        {
-            Ok(()) => WriteResult::Written,
-            Err(error) if error.kind() == io::ErrorKind::TimedOut => WriteResult::TimedOut,
-            Err(_) if !self.transport.is_connected() => WriteResult::Disconnected,
-            Err(_) => WriteResult::Failed,
-        };
+        // The latch is checked after pulling the frame and immediately before
+        // handing it to the transport.  A stop raised in this window cancels
+        // the unsubmitted flight and emits no new non-neutral frame.
+        let result =
+            match self
+                .transport
+                .write_if(write.frame, self.epoch + write.deadline, &|| {
+                    !self.shared.stop_requested() || self.session.is_stop_write(write.write_id)
+                }) {
+                Ok(WriteCommit::Rejected) => {
+                    self.writing = None;
+                    self.session.cancel_unsubmitted_write(write.write_id);
+                    self.stop();
+                    return;
+                }
+                Ok(WriteCommit::Submitted) => WriteResult::Written,
+                Err(error)
+                    if error.kind() == io::ErrorKind::TimedOut
+                        && !self.transport.is_connected() =>
+                {
+                    WriteResult::Disconnected
+                }
+                Err(error) if error.kind() == io::ErrorKind::TimedOut => WriteResult::TimedOut,
+                Err(_) if !self.transport.is_connected() => WriteResult::Disconnected,
+                Err(_) => WriteResult::Failed,
+            };
         self.writing = None;
         self.session
             .on_write_result(write.write_id, result, self.now());

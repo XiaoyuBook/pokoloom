@@ -8,6 +8,13 @@ use crate::{Frame, ReceivedLine};
 /// 每次协议交换的最大读写预算，单位毫秒。
 pub const SERIAL_TIMEOUT: Duration = Duration::from_millis(200);
 
+/// Whether a frame crossed the transport's submission boundary.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WriteCommit {
+    Rejected,
+    Submitted,
+}
+
 /// 单个连接的字节传输。由同一个串口线程依次调用，一个实例按打开、读写、关闭的顺序使用。
 /// 各方法须遵守共享单调时钟 `Instant` 的绝对截止时间，发生超时应返回 `TimedOut`。
 /// 写失败可能已提交部分字节，不重发旧帧。通道仍可写时仅尝试换行、松键与归中。
@@ -18,6 +25,22 @@ pub trait SerialTransport: Send + 'static {
 
     /// 在截止时间前提交完整字节序列。成功只证明串口写入，设备应答须另读。
     fn write_all(&mut self, frame: Frame, deadline: Instant) -> io::Result<()>;
+
+    /// Recheck an external commit gate immediately before submission. The
+    /// default keeps existing transports source-compatible; system transports
+    /// override it to check again after configuring the OS handle.
+    fn write_if(
+        &mut self,
+        frame: Frame,
+        deadline: Instant,
+        allow: &dyn Fn() -> bool,
+    ) -> io::Result<WriteCommit> {
+        if !allow() {
+            return Ok(WriteCommit::Rejected);
+        }
+        self.write_all(frame, deadline)
+            .map(|()| WriteCommit::Submitted)
+    }
 
     /// 读最多 `buffer.len()` 字节，在截止时间前返回已读数据，`0` 表示流结束。
     fn read(&mut self, buffer: &mut [u8], deadline: Instant) -> io::Result<usize>;
@@ -132,6 +155,43 @@ impl SerialTransport for SystemSerialTransport {
             }
         }
         Ok(())
+    }
+
+    fn write_if(
+        &mut self,
+        frame: Frame,
+        deadline: Instant,
+        allow: &dyn Fn() -> bool,
+    ) -> io::Result<WriteCommit> {
+        if !allow() {
+            return Ok(WriteCommit::Rejected);
+        }
+        let mut bytes = frame.0.as_slice();
+        while !bytes.is_empty() {
+            let port = self.port(deadline)?;
+            if !allow() {
+                return Ok(WriteCommit::Rejected);
+            }
+            match port.write(bytes) {
+                Ok(0) => {
+                    return Err(if cfg!(windows) {
+                        io::ErrorKind::TimedOut
+                    } else {
+                        io::ErrorKind::WriteZero
+                    }
+                    .into());
+                }
+                Ok(count) => bytes = &bytes[count..],
+                Err(error)
+                    if error.kind() == io::ErrorKind::Interrupted
+                        && error.raw_os_error() != Some(995) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(WriteCommit::Submitted)
     }
 
     fn read(&mut self, buffer: &mut [u8], deadline: Instant) -> io::Result<usize> {

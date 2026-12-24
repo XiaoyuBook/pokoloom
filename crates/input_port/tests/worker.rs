@@ -241,6 +241,19 @@ fn one_connection_runs_many_actions() {
     assert!(!link.is_open());
 }
 #[test]
+fn nudge_release_defers_handoff_until_pointer_settles() {
+    let (r, lease) = Rig::new(Route::Mouse);
+    assert_eq!(
+        lease.nudge(NUDGE).unwrap().wait().outcome,
+        Outcome::MoveAccepted
+    );
+    assert_eq!(lease.release(), Err(Error::Busy));
+    r.advance(250);
+    let next = r.port.acquire().expect("deferred release completed");
+    next.release().unwrap();
+    let _ = r.port.close();
+}
+#[test]
 fn steering_ends_by_itself_when_the_caller_never_returns() {
     let (r, lease) = Rig::new(Route::Controller);
     let start = r.link.now();

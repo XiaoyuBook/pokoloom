@@ -682,9 +682,13 @@ fn scenario(property: Property, seed: u64, history: &mut Vec<String>) {
                 }
                 Observed::Motion | Observed::Query | Observed::Center => {}
                 // The simulator records the interrupted command when Sync
-                // terminates its prefix. Only that specific tail is allowed.
+                // terminates its prefix. Timeout recovery also starts with
+                // one bounded Sync before zero and CENTER.
                 Observed::Rejected if matches!(fault, Some(Injection::Partial(_))) => {
                     assert!(trace.ends_with(&[Observed::Rejected, zero(), Observed::Center]));
+                }
+                Observed::Sync if matches!(fault, Some(Injection::Block(_))) => {
+                    assert!(trace.ends_with(&[Observed::Sync, zero(), Observed::Center]));
                 }
                 _ => panic!("out-of-policy write {op:?}"),
             }
@@ -694,7 +698,10 @@ fn scenario(property: Property, seed: u64, history: &mut Vec<String>) {
             let stop_trace = stop_trace
                 .strip_prefix(&[Observed::Rejected])
                 .unwrap_or(stop_trace);
-            assert!([zero(), Observed::Center].starts_with(stop_trace));
+            assert!(
+                [zero(), Observed::Center].starts_with(stop_trace)
+                    || [Observed::Sync, zero(), Observed::Center].starts_with(stop_trace)
+            );
             let State::Stopped(outcome) = r.s.state() else {
                 panic!("stop did not settle: {:?}", r.s.state())
             };
@@ -1037,7 +1044,7 @@ fn partial_write_requires_sync_before_zero() {
     assert_eq!(r.stop(), Some(StopResult::HostWritten));
 }
 #[test]
-fn transport_loss_or_write_timeout_does_not_attempt_cleanup() {
+fn transport_loss_or_write_timeout_recovers_only_when_link_alive() {
     for fault in [Injection::Unplug, Injection::Block(ms(250))] {
         let (mut r, l) = Rig::ready(Route::Controller);
         r.request(&l, steer(300)).unwrap();
@@ -1047,7 +1054,11 @@ fn transport_loss_or_write_timeout_does_not_attempt_cleanup() {
         r.advance(ms(50));
         assert_eq!(r.stop(), Some(StopResult::Unconfirmed));
         assert!(r.s.next_write(r.d.now()).is_none());
-        assert_eq!(r.d.trace().len(), n);
+        if matches!(fault, Injection::Unplug) {
+            assert_eq!(r.d.trace().len(), n);
+        } else {
+            assert!(r.d.trace()[n..].starts_with(&[Observed::Sync, zero()]));
+        }
         assert!(r.events().iter().any(|e| matches!(
             e,
             Event::Finished(Receipt {
@@ -1091,6 +1102,21 @@ fn response_timeout_still_cleans_up() {
     assert_eq!(&r.d.trace()[mark..], &[zero(), Observed::Center]);
     assert_eq!(r.s.state(), State::Invalid(Fault::Timeout));
     assert_eq!(r.stop(), Some(StopResult::HostWritten));
+}
+#[test]
+fn write_timeout_recovers_with_one_bounded_sync_zero_center() {
+    let (mut r, l) = Rig::ready(Route::Controller);
+    r.request(&l, steer(300)).unwrap();
+    let mark = r.d.trace().len();
+    r.d.inject(Injection::Block(ms(250)));
+    r.pump();
+    r.advance(ms(200));
+    assert_eq!(
+        &r.d.trace()[mark..],
+        &[Observed::Sync, zero(), Observed::Center]
+    );
+    assert_eq!(r.s.state(), State::Invalid(Fault::Timeout));
+    assert_eq!(r.stop(), Some(StopResult::Unconfirmed));
 }
 #[test]
 fn refresh_near_deadline_keeps_session_ready() {

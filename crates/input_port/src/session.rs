@@ -199,6 +199,7 @@ pub struct Session {
     sleep_at: Option<Duration>,
     pointer_settled_at: Duration,
     last_button_release_at: Option<Duration>,
+    timeout_recovery_until: Option<Duration>,
     action: Option<Action>,
     accepted_attempt_ids: HashSet<u64>,
 }
@@ -230,6 +231,7 @@ impl Session {
             sleep_at: None,
             pointer_settled_at: Duration::ZERO,
             last_button_release_at: None,
+            timeout_recovery_until: None,
             action: None,
             accepted_attempt_ids: HashSet::new(),
         })
@@ -267,6 +269,7 @@ impl Session {
         self.stream_ambiguous = false;
         self.sleep_at = None;
         self.pointer_settled_at = Duration::ZERO;
+        self.timeout_recovery_until = None;
         Ok(self.generation)
     }
     pub fn acquire(&mut self) -> Result<Lease, Error> {
@@ -299,11 +302,63 @@ impl Session {
     }
     pub fn release(&mut self, lease: &Lease) -> Result<(), Error> {
         self.validate(lease)?;
-        if self.action.is_some() {
+        if self.action.is_some()
+            || self.next.is_some()
+            || self.flight.is_some()
+            || self.waiting.is_some()
+        {
+            return Err(Error::Busy);
+        }
+        // A MOVE reply only proves that the firmware counted the displacement.
+        // Keep the lease until the bounded settle window has elapsed so a handoff
+        // cannot expose a still-moving pointer to the next owner.
+        if self.now < self.pointer_settled_at {
             return Err(Error::Busy);
         }
         self.owner = None;
         Ok(())
+    }
+
+    /// Cancel an accepted action before its first frame is handed to the transport.
+    /// This is the emergency-stop commit barrier: no receipt is returned and a
+    /// rejected Place attempt does not consume its id.
+    pub(crate) fn cancel_unsubmitted_action(&mut self, action_id: u64) -> bool {
+        if self.flight.is_some() {
+            return false;
+        }
+        let Some(action) = self.action.as_ref() else {
+            return false;
+        };
+        if action.receipt.action_id != action_id {
+            return false;
+        }
+        if let Request::Place(place) = action.request {
+            self.accepted_attempt_ids.remove(&place.attempt_id);
+        }
+        self.action = None;
+        self.next = None;
+        self.waiting = None;
+        true
+    }
+
+    /// Remove a pulled frame that has not entered the OS write call.
+    pub(crate) fn cancel_unsubmitted_write(&mut self, write_id: u64) -> bool {
+        if self.flight.is_some_and(|flight| flight.id == write_id) {
+            self.flight = None;
+            self.next = Some(Step::StopZero);
+            true
+        } else {
+            false
+        }
+    }
+    pub(crate) fn is_stop_write(&self, write_id: u64) -> bool {
+        self.flight.is_some_and(|flight| {
+            flight.id == write_id
+                && matches!(
+                    flight.step,
+                    Step::StopSync | Step::StopZero | Step::StopCenter
+                )
+        })
     }
     pub fn request(
         &mut self,
@@ -399,6 +454,7 @@ impl Session {
         self.flight = None;
         self.waiting = None;
         self.outstanding_motion_replies.clear();
+        self.timeout_recovery_until = None;
     }
     fn begin_stop(&mut self, fault: Option<Fault>) {
         self.owner = None;
@@ -407,6 +463,15 @@ impl Session {
         self.next = Some(Step::StopZero);
         self.waiting = None;
         // Neither the flight nor earlier MOTION slots can be cancelled.
+    }
+    fn begin_timeout_recovery(&mut self) {
+        self.owner = None;
+        self.state = State::Stopping;
+        self.invalidating = Some(Fault::Timeout);
+        self.timeout_recovery_until = Some(self.now.saturating_add(IO_BUDGET));
+        self.next = Some(Step::StopSync);
+        self.waiting = None;
+        self.outstanding_motion_replies.clear();
     }
     fn stopped(&mut self, result: StopResult) {
         self.finish(result, false);
@@ -440,6 +505,13 @@ impl Session {
     pub fn tick(&mut self, now: Duration) {
         self.now = self.now.max(now);
         let now = self.now;
+        if let Some(until) = self.timeout_recovery_until
+            && now >= until
+            && self.state == State::Stopping
+        {
+            self.stopped(StopResult::Unconfirmed);
+            return;
+        }
         if self.flight.is_some_and(|w| now >= w.deadline) {
             self.abort_link(Fault::Timeout);
             return;
@@ -601,10 +673,10 @@ impl Session {
         let Some(w) = self.flight.filter(|w| w.id == id) else {
             return;
         };
-        self.tick(now);
-        if self.flight.take().is_none() {
-            return;
-        }
+        // Retire the matching flight before ticking.  An audit timeout must not
+        // turn a returned write result into a stale timeout or mask disconnect.
+        self.now = self.now.max(now);
+        self.flight = None;
         match result {
             WriteResult::Failed if !matches!(w.step, StopSync | StopZero | StopCenter) => {
                 // A failed write can leave a prefix in the device parser. Do
@@ -614,7 +686,14 @@ impl Session {
                 return;
             }
             WriteResult::Failed => return self.abort_link(Fault::Write),
-            WriteResult::TimedOut => return self.abort_link(Fault::Timeout),
+            WriteResult::TimedOut => {
+                if self.state == State::Stopping || self.timeout_recovery_until.is_some() {
+                    self.stopped(StopResult::Unconfirmed);
+                } else {
+                    self.begin_timeout_recovery();
+                }
+                return;
+            }
             WriteResult::Disconnected => return self.abort_link(Fault::Disconnected),
             WriteResult::Written => {}
         }
@@ -645,6 +724,10 @@ impl Session {
             StopZero => Some(StopCenter),
             StopCenter if self.stream_ambiguous => {
                 self.stopped(StopResult::HostWritten);
+                return;
+            }
+            StopCenter if self.timeout_recovery_until.is_some() => {
+                self.stopped(StopResult::Unconfirmed);
                 return;
             }
             Active => matches!(self.action.as_ref().unwrap().request, Request::Nudge(_))
@@ -824,6 +907,32 @@ mod tests {
         );
         s.tick(IO_BUDGET);
         assert_eq!(s.state(), State::Invalid(Fault::Timeout));
+    }
+    #[test]
+    fn cancel_barrier_drops_unsubmitted_flight_and_place_attempt() {
+        let mut s = verified();
+        let lease = s.acquire().unwrap();
+        let id = s
+            .request(
+                &lease,
+                Request::Place(crate::policy::PlaceTap { attempt_id: 77 }),
+                s.now,
+            )
+            .unwrap();
+        assert!(s.cancel_unsubmitted_action(id));
+        s.release(&lease).unwrap();
+        let lease = s.acquire().unwrap();
+        assert!(
+            s.request(
+                &lease,
+                Request::Place(crate::policy::PlaceTap { attempt_id: 77 }),
+                s.now,
+            )
+            .is_ok()
+        );
+        let write = s.next_write(s.now).unwrap();
+        assert!(s.cancel_unsubmitted_write(write.write_id));
+        assert!(s.next_write(s.now).is_some());
     }
     #[test]
     fn stop_waits_for_write_and_unrelated_reply_never_upgrades() {

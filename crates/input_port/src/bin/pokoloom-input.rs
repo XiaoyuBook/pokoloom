@@ -36,6 +36,27 @@ macro_rules! complain {
 const FAILED: u8 = 1;
 const USAGE: u8 = 2;
 const UNCONFIRMED: u8 = 3;
+
+fn valid_port_name(name: &str) -> bool {
+    fn digits(s: &str) -> bool {
+        !s.is_empty() && s.bytes().all(|byte| byte.is_ascii_digit())
+    }
+    if cfg!(windows) {
+        let upper = name.to_ascii_uppercase();
+        upper.strip_prefix("COM").is_some_and(digits)
+    } else {
+        name.strip_prefix("/dev/ttyUSB")
+            .or_else(|| name.strip_prefix("/dev/ttyACM"))
+            .is_some_and(digits)
+            || name
+                .strip_prefix("ttyUSB")
+                .or_else(|| name.strip_prefix("ttyACM"))
+                .is_some_and(digits)
+    }
+}
+fn port_short_name(name: &str) -> &str {
+    name.strip_prefix("/dev/").unwrap_or(name)
+}
 const HELP: &str = "\
 用法：
   pokoloom-input ports
@@ -85,8 +106,7 @@ enum Line {
     Quit,
 }
 fn number<T: FromStr>(name: &str, text: &str) -> Result<T, String> {
-    text.parse()
-        .map_err(|_| format!("{name} 的数值无效：{text}"))
+    text.parse().map_err(|_| format!("{name} 的数值无效"))
 }
 fn parse_line(line: &str) -> Result<Line, String> {
     let words: Vec<_> = line.split_whitespace().collect();
@@ -110,7 +130,7 @@ fn parse_line(line: &str) -> Result<Line, String> {
         ["wait", time] => Line::Wait(Duration::from_millis(number("时长", time)?)),
         ["stop"] => Line::Stop,
         ["quit"] => Line::Quit,
-        _ => return Err(format!("无法识别的命令：{}", line.trim())),
+        _ => return Err("无法识别的命令".into()),
     })
 }
 fn parse_setup(args: &[String]) -> Result<Setup, String> {
@@ -137,10 +157,15 @@ fn parse_setup(args: &[String]) -> Result<Setup, String> {
                     return Err(format!("{name} 重复"));
                 }
             }
-            _ => return Err(format!("未知选项：{name}")),
+            _ => return Err("未知选项".into()),
         }
     }
     let real = values.get("--port").map(|port| port.to_string());
+    if let Some(port) = &real
+        && !valid_port_name(port)
+    {
+        return Err("--port 不是允许的串口短名".into());
+    }
     match (&real, sim, confirmed) {
         (Some(_), true, _) => return Err("--sim 与 --port 不能同时使用".into()),
         (Some(_), _, false) => {
@@ -158,14 +183,14 @@ fn parse_setup(args: &[String]) -> Result<Setup, String> {
     let route = match get("--route")? {
         "controller" => Route::Controller,
         "mouse" => Route::Mouse,
-        other => return Err(format!("--route 无效：{other}")),
+        _ => return Err("--route 无效".into()),
     };
     let limits = Limits {
         place_button: match get("--place-button")? {
             "A" => Button::A,
             "R" => Button::R,
             "L" => Button::L,
-            other => return Err(format!("--place-button 无效：{other}")),
+            _ => return Err("--place-button 无效".into()),
         },
         place_hold: Duration::from_millis(number("--place-hold-ms", get("--place-hold-ms")?)?),
         max_move: Duration::from_millis(number("--max-move-ms", get("--max-move-ms")?)?),
@@ -422,7 +447,7 @@ fn run() -> u8 {
     let (route, limits) = (setup.route, setup.limits);
     let connected = match setup.real {
         Some(port) => {
-            say!("正在连接真实设备 {port}");
+            say!("正在连接真实设备 {}", port_short_name(&port));
             InputPort::connect(ConnectOptions {
                 port,
                 route,
@@ -518,8 +543,9 @@ mod tests {
             assert!(setup(&format!("{refused} {LIMITS}")).is_err());
         }
         assert!(setup(&format!("--sim --port X --confirm-real-device {LIMITS}")).is_err());
-        let real = setup(&format!("--port X --confirm-real-device {LIMITS}")).unwrap();
-        assert_eq!(real.real.as_deref(), Some("X"));
+        let device = if cfg!(windows) { "COM42" } else { "ttyUSB42" };
+        let real = setup(&format!("--port {device} --confirm-real-device {LIMITS}")).unwrap();
+        assert_eq!(real.real.as_deref(), Some(device));
     }
     #[test]
     fn no_raw_commands() {
@@ -527,6 +553,17 @@ mod tests {
             assert!(parse_line(line).is_err(), "{line}");
         }
         assert_eq!(parse_line("  "), Ok(Line::Empty));
+    }
+    #[test]
+    fn diagnostics_never_echo_untrusted_values() {
+        let secret = "/dev/ttyUSB999-secret";
+        let error = match setup(&format!("--port {secret} --confirm-real-device {LIMITS}")) {
+            Ok(_) => panic!("secret port unexpectedly accepted"),
+            Err(error) => error,
+        };
+        assert!(!error.contains(secret));
+        let error = parse_line("steer SECRET_X SECRET_Y SECRET_HOLD").unwrap_err();
+        assert!(!error.contains("SECRET_"));
     }
     #[test]
     fn unconfirmed_release_always_has_its_own_exit_code() {
