@@ -230,7 +230,13 @@ impl<T: SerialTransport, C: Clock> Worker<T, C> {
                     let _ = reply.send(Err(Error::Closed));
                     return;
                 }
-                if self.pending.is_some() || self.release_reply.is_some() {
+                if self.pending.is_some() {
+                    self.lease = None;
+                    self.stop();
+                    let _ = reply.send(Err(Error::Busy));
+                    return;
+                }
+                if self.release_reply.is_some() {
                     let _ = reply.send(Err(Error::Busy));
                     return;
                 }

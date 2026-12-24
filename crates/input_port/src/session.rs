@@ -386,6 +386,14 @@ impl Session {
         if self.releasing {
             return Ok(false);
         }
+        if self.now >= self.pointer_settled_at
+            && (self.next == Some(Step::Audit)
+                || self.waiting.is_some_and(|(step, _)| step == Step::Audit)
+                || self.flight.is_some_and(|flight| flight.step == Step::Audit))
+        {
+            self.owner = None;
+            return Ok(true);
+        }
         if self.next.is_none()
             && self.flight.is_none()
             && self.waiting.is_none()
@@ -746,19 +754,6 @@ impl Session {
         self.now = self.now.max(now);
         self.flight = None;
         let late = self.now >= w.deadline;
-        if w.step == Active
-            && let Some(action) = self.action.as_mut()
-        {
-            action
-                .receipt
-                .first_active_frame_written_at
-                .get_or_insert(self.now);
-            action.refresh = self.now.saturating_add(REFRESH);
-        }
-        if matches!(w.step, Release | StopZero) && self.action.as_ref().is_some_and(Action::button)
-        {
-            self.last_button_release_at = Some(self.now);
-        }
         match result {
             WriteResult::Failed if !matches!(w.step, StopSync | StopZero | StopCenter) => {
                 // A failed write can leave a prefix in the device parser. Do
@@ -778,15 +773,30 @@ impl Session {
                 return;
             }
             WriteResult::Disconnected => return self.abort_link(Fault::Disconnected),
-            WriteResult::Written if late => {
-                if !matches!(self.recovery, Recovery::None) {
-                    self.stopped(StopResult::Unconfirmed);
-                } else {
-                    self.begin_timeout_recovery();
+            WriteResult::Written => {
+                if w.step == Active
+                    && let Some(action) = self.action.as_mut()
+                {
+                    action
+                        .receipt
+                        .first_active_frame_written_at
+                        .get_or_insert(self.now);
+                    action.refresh = self.now.saturating_add(REFRESH);
                 }
-                return;
+                if matches!(w.step, Release | StopZero)
+                    && self.action.as_ref().is_some_and(Action::button)
+                {
+                    self.last_button_release_at = Some(self.now);
+                }
+                if late {
+                    if !matches!(self.recovery, Recovery::None) {
+                        self.stopped(StopResult::Unconfirmed);
+                    } else {
+                        self.begin_timeout_recovery();
+                    }
+                    return;
+                }
             }
-            WriteResult::Written => {}
         }
         let deadline = self.now.saturating_add(IO_BUDGET);
         if w.step.motion() {
@@ -1054,7 +1064,60 @@ mod tests {
             write.deadline + Duration::from_nanos(1),
         );
         assert_eq!(s.state(), State::Stopping);
-        assert_eq!(s.next_write(s.now).unwrap().frame.0, b"\n");
+        let sync = s.next_write(s.now).unwrap();
+        assert_eq!(sync.frame.0, b"\n");
+        s.on_write_result(sync.write_id, WriteResult::Written, s.now);
+        let zero = s.next_write(s.now).unwrap();
+        s.on_write_result(zero.write_id, WriteResult::Written, s.now);
+        let center = s.next_write(s.now).unwrap();
+        s.on_write_result(center.write_id, WriteResult::Written, s.now);
+        let receipt = loop {
+            if let Some(Event::Finished(receipt)) = s.next_event() {
+                break receipt;
+            }
+        };
+        assert!(receipt.first_active_frame_written_at.is_some());
+    }
+    #[test]
+    fn failed_active_write_does_not_claim_host_written() {
+        for result in [
+            WriteResult::Disconnected,
+            WriteResult::Failed,
+            WriteResult::TimedOut,
+        ] {
+            let mut s = verified();
+            let lease = s.acquire().unwrap();
+            s.request(
+                &lease,
+                Request::Steer(crate::policy::Stick {
+                    x: 10,
+                    y: 0,
+                    hold: Duration::from_millis(300),
+                }),
+                s.now,
+            )
+            .unwrap();
+            let write = s.next_write(s.now).unwrap();
+            s.on_write_result(write.write_id, result, s.now);
+            let mut seen = None;
+            for _ in 0..4 {
+                while let Some(event) = s.next_event() {
+                    if let Event::Finished(receipt) = event {
+                        seen = Some(receipt);
+                    }
+                }
+                if seen.is_some() {
+                    break;
+                }
+                let Some(write) = s.next_write(s.now) else {
+                    s.tick(s.now + Duration::from_millis(1));
+                    continue;
+                };
+                s.on_write_result(write.write_id, WriteResult::Written, s.now);
+            }
+            let receipt = seen.expect("failure recovery must finish the action");
+            assert_eq!(receipt.first_active_frame_written_at, None, "{result:?}");
+        }
     }
     #[test]
     fn stop_waits_for_write_and_unrelated_reply_never_upgrades() {
