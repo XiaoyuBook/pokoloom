@@ -78,6 +78,7 @@ pub enum State {
     Disconnected,
     Connecting,
     Ready,
+    Releasing,
     Stopping,
     Stopped(ReleaseResult),
     Invalid(Fault),
@@ -144,6 +145,7 @@ struct Flight {
 enum Wait {
     Hello,
     Settle,
+    Release,
     Stop,
 }
 struct Action {
@@ -369,7 +371,9 @@ impl Session {
         let until = self.now.saturating_add(MANUAL_KEEPALIVE);
         let held = self.manual.map(|(pad, _)| pad);
         if pad == PadState::NEUTRAL {
-            self.next = held.map(|_| Step::Release);
+            if held.is_some() {
+                self.begin_release();
+            }
         } else {
             self.next = (held != Some(pad)).then_some(Step::Manual);
             self.manual = Some((pad, until));
@@ -389,7 +393,7 @@ impl Session {
         }
         match self.state {
             State::Disconnected | State::Invalid(_) => return Some(ReleaseResult::Unconfirmed),
-            State::Connecting | State::Ready => self.begin_stop(None),
+            State::Connecting | State::Ready | State::Releasing => self.begin_stop(None),
             State::Stopping | State::Stopped(_) => {}
         }
         self.tick(now);
@@ -450,6 +454,10 @@ impl Session {
             self.stopped(ReleaseResult::Unconfirmed)
         }
     }
+    fn begin_release(&mut self) {
+        self.state = State::Releasing;
+        self.next = Some(Step::Release);
+    }
     fn stopped(&mut self, result: ReleaseResult) {
         let result = if self.verified && !self.refused {
             result
@@ -498,6 +506,10 @@ impl Session {
                 self.state = State::Ready;
                 self.events.push_back(Event::Ready);
             }
+            Wait::Release => {
+                self.finish(ReleaseResult::HostWritten);
+                self.state = State::Ready;
+            }
             Wait::Stop if self.spoiled && !self.refused => self.retry_stop(),
             Wait::Stop => self.stopped(ReleaseResult::HostWritten),
         }
@@ -525,14 +537,13 @@ impl Session {
             }
             return;
         }
-        if self.state != State::Ready || self.next == Some(Step::ReleaseAgain) {
+        if self.state != State::Ready {
             return;
         }
         if self.action.as_ref().is_some_and(|a| now >= a.deadline) {
-            self.next = Some(Step::Release)
-        }
-        if self.manual.is_some_and(|(_, until)| now >= until) && self.next != Some(Step::Release) {
-            self.next = Some(Step::Release);
+            self.begin_release();
+        } else if self.manual.is_some_and(|(_, until)| now >= until) {
+            self.begin_release();
             self.events.push_back(Event::ManualExpired)
         }
     }
@@ -656,7 +667,7 @@ impl Session {
                 if self.manual.take().is_some() || self.action.as_ref().is_some_and(|a| a.button) {
                     self.last_button_release_at = Some(self.now)
                 }
-                self.finish(ReleaseResult::HostWritten)
+                self.waiting = Some((Wait::Release, self.now.saturating_add(REPLY_WINDOW)))
             }
             _ => {}
         }

@@ -49,6 +49,8 @@ struct Rig {
     read_first: bool,
     /// A read failed since the port was last opened.
     read_failed: bool,
+    /// Action identity for every physical A press observed on the board.
+    applied_actions: Vec<(u64, u64)>,
 }
 impl Rig {
     fn new(baud: u32) -> Self {
@@ -61,6 +63,7 @@ impl Rig {
             link: 0,
             read_first: false,
             read_failed: false,
+            applied_actions: Vec::new(),
         }
     }
     fn ready() -> (Self, Lease) {
@@ -97,6 +100,15 @@ impl Rig {
                     self.assert_neutral_since(first);
                 }
                 self.s.on_write_result(w.write_id, result, self.d.now());
+                if let Some(action_id) = w.action_id {
+                    for (_, observed) in self.d.trace().iter().skip(first) {
+                        if let Observed::Applied(p) = observed
+                            && p.buttons == A
+                        {
+                            self.applied_actions.push((w.generation, action_id));
+                        }
+                    }
+                }
             }
         }
         true
@@ -326,6 +338,75 @@ fn regression_release_survives_a_short_write() {
 }
 
 #[test]
+fn regression_lost_release_byte_keeps_control_unresolved_until_reply_read() {
+    let (mut r, lease) = Rig::ready();
+    r.request(&lease, steer(40)).unwrap();
+    let start = r.d.now();
+    r.run(ms(39));
+    r.d.inject(Injection::LoseByte(7));
+    r.d.advance_to(start + ms(40));
+    assert!(r.step(), "first neutral write");
+    assert!(r.step(), "second neutral write");
+
+    assert_eq!(r.s.state(), State::Releasing);
+    assert_eq!(r.request(&lease, steer(40)), Err(Error::NotReady));
+    r.s.tick(ms(100));
+    assert_eq!(r.s.state(), State::Releasing);
+    assert!(r.s.next_io(ms(100)).is_none());
+    r.s.on_bytes(r.link, &[], start + ms(100));
+    assert_eq!(r.s.state(), State::Ready);
+}
+
+#[test]
+fn property_lost_release_bytes_block_automation_and_manual_interleavings() {
+    for lost in 0..=8 {
+        let (mut r, lease) = Rig::ready();
+        let start = r.d.now();
+        r.request(&lease, steer(40)).unwrap();
+        r.run(ms(39));
+        r.d.inject(Injection::LoseByte(lost));
+        r.d.advance_to(start + ms(40));
+        assert!(r.step());
+        assert!(r.step());
+
+        assert_eq!(r.s.state(), State::Releasing, "lost byte {lost}");
+        assert_eq!(r.request(&lease, steer(40)), Err(Error::NotReady));
+        r.s.tick(start + ms(89));
+        assert_eq!(r.s.state(), State::Releasing, "lost byte {lost}");
+        assert!(r.s.next_io(start + ms(89)).is_none());
+        r.s.on_bytes(r.link, &[], start + ms(89));
+        assert_eq!(r.s.state(), State::Releasing, "lost byte {lost}");
+        r.s.on_bytes(r.link, &[], start + ms(90));
+        assert_eq!(r.s.state(), State::Ready, "lost byte {lost}");
+    }
+
+    for lost in 0..=8 {
+        let (mut r, automation) = Rig::ready();
+        r.s.release(&automation).unwrap();
+        let manual = r.s.acquire_manual(&r.grant).unwrap();
+        let start = r.d.now();
+        r.s.drive(&manual, pad(PadButton::Home), start).unwrap();
+        r.pump();
+        r.d.inject(Injection::LoseByte(lost));
+        r.s.drive(&manual, PadState::NEUTRAL, start).unwrap();
+        assert!(r.step());
+        assert!(r.step());
+
+        assert_eq!(r.s.state(), State::Releasing, "manual lost byte {lost}");
+        assert_eq!(
+            r.s.drive(&manual, pad(PadButton::Home), start),
+            Err(Error::NotReady)
+        );
+        assert_eq!(r.s.release_manual(&manual), Err(Error::NotReady));
+        assert_eq!(r.s.acquire().unwrap_err(), Error::NotReady);
+        r.s.on_bytes(r.link, &[], start + ms(50));
+        assert_eq!(r.s.state(), State::Ready, "manual lost byte {lost}");
+        r.s.release_manual(&manual).unwrap();
+        r.s.acquire().unwrap();
+    }
+}
+
+#[test]
 fn a_press_whose_completion_is_lost_is_still_released() {
     let (mut r, lease) = Rig::ready();
     r.request(&lease, place(1)).unwrap();
@@ -498,21 +579,27 @@ fn hold_is_exact_and_actions_do_not_queue() {
     r.run(ms(50));
     assert_eq!(r.request(&lease, steer(100)), Err(Error::Busy));
     assert_eq!(r.s.release(&lease), Err(Error::Busy));
-    r.run(ms(100));
+    r.run(ms(49));
+    r.d.advance_to(t + ms(100));
+    assert!(r.step());
+    assert!(r.step());
+    assert_eq!(r.s.state(), State::Releasing);
+    assert_eq!(r.request(&lease, place(1)), Err(Error::NotReady));
+    r.s.on_bytes(r.link, &[], t + ms(150));
+    assert_eq!(r.s.state(), State::Ready);
     let trace: Vec<_> = r.d.trace().iter().filter(|(at, _)| *at >= t).collect();
     // Pressed once, without refresh, and released twice. Policy "down" is a larger wire value.
     assert!(
         matches!(trace[..], [(p, Observed::Applied(r)), (q, ZERO), (_, ZERO)]
         if *p == t && *q == t + ms(100) && r.left == (204, 153) && r.buttons == 0)
     );
-    // Two button presses need a visible gap.
+    // Two button presses need a visible gap, and the unresolved release window
+    // must not consume the second attempt.
+    let (mut r, lease) = Rig::ready();
     r.request(&lease, place(1)).unwrap();
     r.run(ms(60));
-    assert_eq!(
-        r.request(&lease, place(2)),
-        Err(Error::Policy(PolicyError::TooSoon))
-    );
-    r.run(ms(15));
+    assert_eq!(r.request(&lease, place(2)), Err(Error::NotReady));
+    r.run(ms(40));
     r.request(&lease, place(2)).unwrap();
 }
 
@@ -583,14 +670,14 @@ fn manual_control_needs_its_own_grant_and_expires() {
     r.run(ms(499));
     assert_eq!(r.d.trace().len(), n);
     assert_eq!(r.s.release_manual(&manual), Err(Error::Busy));
-    r.run(ms(1));
+    r.run(ms(60));
     assert_eq!(r.d.report(), Report::NEUTRAL);
     assert_eq!(r.events(), [Event::ManualExpired]);
     // An explicit release, then a stop while a new key is down.
     r.s.drive(&manual, home, r.d.now()).unwrap();
     r.run(ms(30));
     r.s.drive(&manual, PadState::NEUTRAL, r.d.now()).unwrap();
-    r.run(ms(1));
+    r.run(ms(60));
     assert_eq!(r.d.report(), Report::NEUTRAL);
     r.s.drive(&manual, home, r.d.now()).unwrap();
     r.run(ms(30));
@@ -907,8 +994,8 @@ fn automation(rng: &mut SplitMix64, history: &mut Vec<String>) {
     let mut script_ran = false;
     let mut lease: Option<Lease> = None;
     let mut old: Vec<Lease> = vec![];
-    let mut presses = 0;
     let mut placed: HashMap<u64, u32> = HashMap::new();
+    let mut accepted_places: HashMap<(u64, u64), u64> = HashMap::new();
     // Set while a hold may be active: when it must be over on a working link.
     let mut due = Duration::ZERO;
     for _ in 0..60 {
@@ -932,15 +1019,17 @@ fn automation(rng: &mut SplitMix64, history: &mut Vec<String>) {
                     _ => place(id),
                 };
                 if let Some(l) = &lease
-                    && r.request(l, request).is_ok()
+                    && let Ok(action_id) = r.request(l, request)
                 {
                     due = r.d.now()
                         + match request {
                             Request::Steer(s) | Request::Pan(s) => s.hold,
-                            _ => {
+                            Request::Place(_) => {
                                 *placed.entry(id).or_default() += 1;
+                                accepted_places.insert((r.s.generation(), action_id), id);
                                 limits().place_hold
                             }
+                            Request::Nudge(_) => unreachable!(),
                         };
                 }
             }
@@ -1006,7 +1095,6 @@ fn automation(rng: &mut SplitMix64, history: &mut Vec<String>) {
             if let Observed::Applied(p) = o
                 && *p != Report::NEUTRAL
             {
-                presses += u32::from(p.buttons == A);
                 if lost_byte && r.d.spliced(i) && p.buttons == 0 {
                     // A neutral cut short can line up with leftovers and tilt a
                     // stick for one packet. That is the wire, not the driver.
@@ -1040,7 +1128,17 @@ fn automation(rng: &mut SplitMix64, history: &mut Vec<String>) {
         }
     }
     assert!(placed.values().all(|n| *n == 1), "attempt accepted twice");
-    assert!(presses as usize <= placed.len(), "press repeated");
+    let mut presses_by_attempt: HashMap<u64, u32> = HashMap::new();
+    for key in &r.applied_actions {
+        let attempt_id = accepted_places
+            .get(key)
+            .unwrap_or_else(|| panic!("unmatched physical A press for {key:?}"));
+        *presses_by_attempt.entry(*attempt_id).or_default() += 1;
+    }
+    assert!(
+        presses_by_attempt.values().all(|n| *n == 1),
+        "attempt physically pressed more than once: {presses_by_attempt:?}"
+    );
 }
 #[test]
 fn property_automation_under_faults() {
