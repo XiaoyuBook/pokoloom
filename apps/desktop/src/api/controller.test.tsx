@@ -551,7 +551,7 @@ describe("设备界面", () => {
     expect(alert().textContent).not.toMatch(/之前用的/);
     // 换类型、正在连、连上模拟设备，都还在。
     await pick("simulatedTwinjoy");
-    const other = /之前用的「伊机控」.*按键很可能还按着.*立即拔掉开发板的电/;
+    const other = /之前用的「伊机控」（COM3）.*按键很可能还按着.*立即拔掉开发板的电/;
     expect(alert().textContent).toMatch(other);
     const left = { ...backend.view.unreleased[0]!, latest: false };
     await backend.push({ connection: "connecting", device: "simulatedTwinjoy" });
@@ -561,6 +561,9 @@ describe("设备界面", () => {
     const release = { generation: 2, device: "simulatedTwinjoy", cause: "linkLost", result: "unconfirmed", holdsOnLinkLoss: false } as const;
     await backend.push({ connection: "disconnected", capabilities: null, release });
     expect(count()).toBe(2);
+    // 两块同样的开发板靠端口区分。
+    await backend.push({ unreleased: [left, { ...left, port: "COM12" }] });
+    expect(alert().textContent).toMatch(/「伊机控」（COM3）.*「伊机控」（COM12）/);
     // 自己重新连上才消去。
     await backend.push({ ...EASYCON_READY, generation: 3 });
     expect(count()).toBe(0);

@@ -106,6 +106,7 @@ on_each_board! {
     a_dialog_may_open_while_disconnecting
     each_board_is_remembered_until_it_returns
     a_page_that_died_while_hidden_is_noticed_when_shown
+    focus_alone_never_renews_locks
 }
 
 #[test]
@@ -1118,7 +1119,7 @@ fn a_stop_before_the_port_opens_reports_only_what_was_left() {
         assert_eq!(view.connection, Phase::Stopped);
         let left = lost.release.filter(|_| same);
         assert_eq!((ended, view.release), (left.map(|r| r.result), left));
-        let [one] = view.unreleased[..] else {
+        let [one] = &view.unreleased[..] else {
             panic!("{:?}", view.unreleased)
         };
         assert_eq!((one.result, one.latest), (Release::Unconfirmed, same));
@@ -1158,7 +1159,10 @@ fn a_stop_during_the_handshake_is_reported<B: Board>() {
         rig.gamepad.end(true);
         rig.bench.hold.store(false, Ordering::SeqCst);
         assert_eq!(rig.gamepad.ended(), Some(result.into()));
-        assert_eq!(rig.gamepad.shut_down().len(), 1);
+        let left = rig.gamepad.shut_down();
+        assert_eq!(left.len(), 1);
+        // 从没连上过，也要按这种设备断线后会不会松键来提醒。
+        assert_eq!(left[0].report.holds_on_link_loss, B::HOLDS);
     }
 }
 
@@ -1174,6 +1178,21 @@ fn a_dialog_may_open_while_disconnecting<B: Board>() {
         assert_eq!(rested, Ok(()));
         assert!(rig.is_neutral());
     }
+}
+
+/// 能回报的设备这次没有回报，只确认指令已写出，就不能放行。
+#[test]
+fn a_dialog_stays_closed_when_a_board_that_reports_did_not() {
+    let rig = Rig::<SimLink>::new();
+    let mut page = rig.connect(Mode::Gamepad);
+    rig.gamepad.submit(page.snapshot(&["a"], &[]));
+    rig.advance(LAG);
+    rig.link().lose_reply();
+    rig.gamepad.request_end(EndCause::Disconnect);
+    let rested = rig.during(|| rig.gamepad.rest().map(drop));
+    let view = rig.until("断开", |v| v.connection == Phase::Disconnected);
+    assert_eq!(view.release.unwrap().result, Release::HostWritten);
+    assert_eq!(rested, Err("input_not_released"));
 }
 
 /// 没确认松键的开发板各记各的：换别的设备、别的端口都不会消去，只有自己重新连上才会。
@@ -1228,6 +1247,24 @@ fn a_page_that_died_while_hidden_is_noticed_when_shown<B: Board>() {
     rig.gamepad.shown();
     rig.until("松开", |v| v.locks.is_empty());
     assert!(shown.elapsed() >= visible, "{:?}", shown.elapsed());
+}
+
+/// 反复获得焦点不能给锁定续期，界面崩溃后照样松开。
+fn focus_alone_never_renews_locks<B: Board>() {
+    let rig = Rig::<B>::with_silence(Silence {
+        visible: ms(1500),
+        hidden: Duration::from_secs(3600),
+    });
+    let mut page = rig.connect(Mode::Gamepad);
+    let id = page.lock();
+    let mut sent = page.snapshot(&[], &[(id, "zl", 600_000)]);
+    sent["hidden"] = json!(true);
+    assert_eq!(rig.gamepad.submit(sent), Submitted::Accepted);
+    rig.until("锁定", |v| !v.locks.is_empty());
+    rig.until("松开", |v| {
+        rig.gamepad.shown();
+        v.locks.is_empty()
+    });
 }
 
 /// 自动施工的结果和上限错误还没有界面，先保证每种都有各自的说法。
@@ -1538,6 +1575,11 @@ fn views_are_pushed_in_order_and_hide_the_port<B: Board>() {
     assert_eq!(versions.len(), views.len(), "每次推送的版本都不同");
     assert!(views.len() < 20, "按键变化不必逐次推送：{}", views.len());
     for view in views.iter() {
-        assert!(!serde_json::to_string(view).unwrap().contains("COM3"));
+        // 端口名只用来说明是哪一块开发板没松键。
+        let mut view = view.clone();
+        for one in std::mem::take(&mut view.unreleased) {
+            assert_eq!(one.port, "COM3");
+        }
+        assert!(!serde_json::to_string(&view).unwrap().contains("COM3"));
     }
 }

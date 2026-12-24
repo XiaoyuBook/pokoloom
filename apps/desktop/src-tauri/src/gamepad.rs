@@ -188,14 +188,16 @@ pub struct ReleaseReport {
 /// 一块固件没有回报过松键的开发板。只有同一块重新连上才能消去，换别的设备不算。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unreleased {
-    /// 只在本机的提醒里用来说明是哪一块，不推送给界面。
+    /// 只用来说明是哪一块。
     pub port: String,
     pub report: ReleaseReport,
 }
-/// 推送给界面的部分，不含端口名。
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+/// 推送给界面的部分。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UnreleasedView {
+    /// 同一种开发板可能不止一块，靠端口名区分。只用于显示。
+    pub port: String,
     pub device: DeviceKind,
     pub cause: EndCause,
     pub result: Release,
@@ -272,7 +274,7 @@ pub struct HostView {
     pub grip: Option<&'static str>,
     pub pairing: bool,
 }
-/// 推送给界面的状态。不含端口名和会话标识。
+/// 推送给界面的状态。不含会话标识，端口名只在 `unreleased` 里有。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct View {
@@ -636,6 +638,7 @@ impl Slot {
             release: self.release,
             unreleased: (self.unreleased.iter())
                 .map(|one| UnreleasedView {
+                    port: one.port.clone(),
                     device: one.report.device,
                     cause: one.report.cause,
                     result: one.report.result,
@@ -1068,7 +1071,7 @@ impl Gamepad {
                                 device: kind,
                                 cause: EndCause::EmergencyStop,
                                 result: result.into(),
-                                holds_on_link_loss: old.is_some_and(|old| old.holds_on_link_loss),
+                                holds_on_link_loss: holds(&kind.board().capabilities()),
                             };
                             slot.record(port, report);
                         }

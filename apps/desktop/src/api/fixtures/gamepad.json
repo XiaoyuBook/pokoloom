@@ -24,6 +24,7 @@
         "device": "easycon",
         "holdsOnLinkLoss": true,
         "latest": true,
+        "port": "COM3",
         "result": "unconfirmed"
       }
     ],
@@ -116,6 +117,7 @@
         "device": "twinjoy",
         "holdsOnLinkLoss": false,
         "latest": true,
+        "port": "COM3",
         "result": "unconfirmed"
       }
     ],

@@ -631,6 +631,7 @@ fn what_the_device_lacks_is_refused<B: Board>() {
     let info = r.port.info();
     let can = info.capabilities;
     assert_eq!(r.state().manual.unwrap().capabilities, can);
+    assert_eq!(B::KIND.capabilities(), can);
     assert_eq!(can.best_release, B::BEST);
     assert_eq!(
         can.link_loss == LinkLoss::HoldsLastState,

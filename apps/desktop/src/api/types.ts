@@ -137,7 +137,7 @@ export interface Capabilities {
   unsupportedReason: string | null;
 }
 
-/** 输入设备的状态，由 Rust 端推送。不含端口名。 */
+/** 输入设备的状态，由 Rust 端推送。端口名只在 `unreleased` 里有。 */
 export interface GamepadView {
   /** 随每次变化增大，用来丢弃迟到的旧状态。 */
   version: number;
@@ -158,7 +158,7 @@ export interface GamepadView {
   occupied: boolean;
   release: (ReleaseReport & { device: DeviceKind }) | null;
   /** 固件没有回报过松键的开发板，不论后来又连了什么。`latest` 就是上面这一次。 */
-  unreleased: (Omit<ReleaseReport, "generation"> & { device: DeviceKind; latest: boolean })[];
+  unreleased: (Omit<ReleaseReport, "generation"> & { port: string; device: DeviceKind; latest: boolean })[];
   error: string | null;
 }
 

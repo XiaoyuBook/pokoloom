@@ -7,7 +7,7 @@ use input_port::port::Error as PortError;
 use input_port::sim::{Injection, SimLink};
 use pokoloom_desktop::capture::{self, Capture};
 use pokoloom_desktop::gamepad::{
-    DeviceKind, EndCause, Mode, Phase, Rejection, Release, ReleaseReport, Unreleased,
+    DeviceKind, EndCause, Mode, Phase, Rejection, Release, ReleaseReport, Silence, Unreleased,
 };
 use pokoloom_desktop::shell::{Closing, Dialogs, Shell, Warning, close_warnings};
 use pokoloom_desktop::workspace::Workspace;
@@ -817,6 +817,24 @@ fn a_crashed_dialog_does_not_lock_the_window() {
         assert!(window.seen("warn"));
         assert!(!rig.gamepad.state().operating, "不再挡着输入");
     }
+}
+
+/// 窗口重新获得焦点后，隐藏期间崩溃的界面留下的锁定很快松开。
+#[test]
+fn focusing_the_window_ends_the_long_wait() {
+    let rig = Rig::<SimLink>::with_silence(Silence {
+        visible: ms(500),
+        hidden: ms(3_600_000),
+    });
+    let shell = shell_with(&rig, &bars());
+    let mut page = rig.connect(Mode::Gamepad);
+    let id = page.lock();
+    let mut sent = page.snapshot(&[], &[(id, "zl", 600_000)]);
+    sent["hidden"] = Value::Bool(true);
+    rig.gamepad.submit(sent);
+    rig.until("锁定", |view| !view.locks.is_empty());
+    shell.focused();
+    rig.until("松开", |view| view.locks.is_empty());
 }
 
 /// 窗口没能关掉时可以再试。

@@ -89,7 +89,7 @@ function Unreleased({ devices, said }: { devices: DeviceController; said: boolea
       return (
         <p key={index} data-result={release.result}>
           <strong>
-            之前用的「{DEVICES[release.device].name}」，{title}
+            之前用的「{DEVICES[release.device].name}」（{release.port}），{title}
           </strong>
           {next}这块开发板重新连上后不再提醒。
         </p>
