@@ -789,6 +789,25 @@ describe("急停跨代屏障", () => {
     if (reason === "失败") expect(session.getView().notice).toBe("commandFailed");
   });
 
+  it.each(["同代", "模式错误"])("重连返回%s的已连接状态不能解除急停", async (reason) => {
+    const { client, session } = await connected();
+    client.faults.stop = "error";
+    await session.emergencyStop();
+    if (reason === "同代") {
+      // 适配器只受理请求，旧连接仍然在线且之前已接受过中立。
+      vi.spyOn(client, "disconnect").mockResolvedValueOnce(undefined);
+      vi.spyOn(client, "connect").mockResolvedValueOnce(undefined);
+    } else {
+      const connect = client.connect.bind(client);
+      vi.spyOn(client, "connect").mockImplementationOnce(() => connect("pointer"));
+    }
+    await session.connect("gamepad");
+    await wait(0);
+    expect(client.getState().connection).toBe("connected");
+    expect(client.neutralAccepted.has(client.getState().generation)).toBe(true);
+    expect(session.getView()).toMatchObject({ ready: false, stop: { result: "unconfirmed" } });
+  });
+
   it("重连被覆盖时，即使同模式的新代已接受中立，也不借用别人的成功", async () => {
     const { session, client } = await connected();
     await session.emergencyStop();

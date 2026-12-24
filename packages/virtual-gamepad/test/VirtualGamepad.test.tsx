@@ -116,6 +116,22 @@ describe("指针", () => {
     expect(output().buttons).toEqual(["b"]);
   });
 
+  it.each(["pointerCancel", "lostPointerCapture"] as const)("位移区 %s 后终止拖动", async (end) => {
+    await open();
+    fireEvent.click(key("鼠标"));
+    await settle();
+    const pad = screen.getByRole("img", { name: /^位移区/ });
+    fireEvent.pointerDown(pad, { pointerId: 3, button: 0, clientX: 10, clientY: 20 });
+    fireEvent.pointerMove(pad, { pointerId: 3, clientX: 15, clientY: 17 });
+    await settle(16);
+    const before = output().pointer;
+    expect(before).toEqual({ x: 10, y: -6 });
+    fireEvent[end](pad, { pointerId: 3 });
+    fireEvent.pointerMove(pad, { pointerId: 3, clientX: 50, clientY: 80 });
+    await settle(16);
+    expect(output().pointer).toEqual(before);
+  });
+
   it("鼠标右键不触发按键", async () => {
     await open();
     fireEvent.pointerDown(key("A"), { pointerId: 1, button: 2 });
