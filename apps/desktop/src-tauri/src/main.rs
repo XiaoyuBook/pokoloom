@@ -7,22 +7,29 @@
 use pokoloom_desktop::capture::{self, Capture, SourceGroup, Wanted};
 use pokoloom_desktop::close::BUTTONS;
 use pokoloom_desktop::error_codes::{self, DesktopIssueCode};
-use pokoloom_desktop::gamepad::{
-    Attached, DeviceKind, Gamepad, Mode, Release, Submitted, SystemBackend, View,
-};
+use pokoloom_desktop::gamepad::{DeviceKind, Gamepad, Mode, Release, SystemBackend, View};
+use pokoloom_desktop::pad::{self, Grab, Notice, Pad, PadView, SystemSource};
+use pokoloom_desktop::placement::{Screen, place};
 use pokoloom_desktop::shell::{Closing, Dialogs, Restored, Shell, Warning};
 use pokoloom_desktop::view::Snapshot;
 use pokoloom_desktop::workspace::{OpenOutcome, SaveOutcome};
 use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
 use serde::Serialize;
 use std::path::PathBuf;
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use tauri::ipc::Response;
 use tauri::webview::PageLoadEvent;
-use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WebviewWindow, Window, WindowEvent};
+use tauri::{
+    AppHandle, Emitter, LogicalSize, Manager, Monitor, PhysicalPosition, RunEvent, State,
+    WebviewUrl, WebviewWindow, WebviewWindowBuilder, Window, WindowEvent,
+};
 use tauri_plugin_dialog::{DialogExt, FileDialogBuilder, FilePath};
 
 type Shared = Arc<Shell>;
+
+/// 窗口标签，主窗口的写在 `tauri.conf.json` 里。
+const MAIN: &str = "main";
+const PAD: &str = "pad";
 
 /// 选文件、读写和校验都放在阻塞线程池，不卡住窗口。
 async fn blocking<T: Send + 'static>(
@@ -206,16 +213,12 @@ fn confirm_close_state(
     Ok(())
 }
 
-// 虚拟手柄。不等待设备的命令同步执行，在主线程上按到达顺序处理：
+// 输入设备。不等待设备的命令同步执行，在主线程上按到达顺序处理：
 // 急停不需要排队等工作线程，也不会被之后的连接请求覆盖。
 
 #[tauri::command]
-fn gamepad_attach(shell: State<'_, Shared>) -> Attached {
-    shell.gamepad_attach()
-}
-#[tauri::command]
-fn gamepad_submit(shell: State<'_, Shared>, snapshot: serde_json::Value) -> Submitted {
-    shell.gamepad_submit(snapshot)
+fn gamepad_state(shell: State<'_, Shared>) -> View {
+    shell.gamepad_state()
 }
 #[tauri::command]
 fn gamepad_connect(
@@ -261,6 +264,164 @@ async fn gamepad_begin_modal(shell: State<'_, Shared>) -> Result<u64, String> {
 #[tauri::command]
 fn gamepad_end_modal(shell: State<'_, Shared>, id: u64) {
     shell.gamepad_end_modal(id);
+}
+
+// 悬浮手柄。键鼠输入全部在 Rust 端处理，界面只显示状态和发出用户的选择。
+
+#[tauri::command]
+fn pad_state(pad: State<'_, Pad>) -> PadView {
+    pad.state()
+}
+/// 打开悬浮窗，已经打开时只换键位。`size` 是缩放前的大小，`place` 是上次的位置。
+#[tauri::command]
+async fn pad_open(
+    app: AppHandle,
+    pad: State<'_, Pad>,
+    config: serde_json::Value,
+    size: (f64, f64),
+    place: Option<(i32, i32)>,
+) -> Result<(), String> {
+    pad.open(pad::config(config).ok_or("pad_config_invalid")?)?;
+    if app.get_webview_window(PAD).is_some() {
+        return Ok(());
+    }
+    open_pad_window(&app, size, place).map_err(|error| {
+        eprintln!("打不开悬浮窗：{error}");
+        close_pad(&app);
+        "pad_window_failed".into()
+    })
+}
+/// 悬浮窗已经显示出来，由它自己调用。
+#[tauri::command]
+fn pad_ready(window: WebviewWindow, pad: State<'_, Pad>) -> PadView {
+    pad.set_center(center(&window));
+    pad.ready()
+}
+/// 悬浮窗对 `PadView::beat` 的回应。
+#[tauri::command]
+fn pad_alive(pad: State<'_, Pad>) {
+    pad.alive();
+}
+#[tauri::command]
+fn pad_close(app: AppHandle) {
+    close_pad(&app);
+}
+#[tauri::command]
+fn pad_enter(pad: State<'_, Pad>, grab: Grab) -> Result<(), &'static str> {
+    pad.enter(grab)
+}
+#[tauri::command]
+fn pad_pause(pad: State<'_, Pad>, notice: Option<Notice>) {
+    pad.pause(notice);
+}
+#[tauri::command]
+fn pad_configure(pad: State<'_, Pad>, config: serde_json::Value) -> Result<(), &'static str> {
+    pad.configure(pad::config(config).ok_or("pad_config_invalid")?);
+    Ok(())
+}
+/// 换大小，或回到初始位置。
+#[tauri::command]
+fn pad_place(app: AppHandle, size: (f64, f64), reset: bool) -> Result<(), String> {
+    let Some(window) = app.get_webview_window(PAD) else {
+        return Ok(());
+    };
+    let moved = || {
+        let at = window.outer_position()?;
+        window.set_size(LogicalSize::new(size.0, size.1))?;
+        put(&window, size, (!reset).then_some((at.x, at.y)))
+    };
+    moved().map_err(|e| e.to_string())
+}
+/// 拖动悬浮窗：`start` 为真时记下起点，之后每次移到光标现在的位置。
+/// 不用系统的拖动，那个只认左键。
+#[tauri::command]
+fn pad_drag(window: WebviewWindow, from: State<'_, DragStart>, start: bool) -> Result<(), String> {
+    let mut from = from.0.lock().unwrap_or_else(PoisonError::into_inner);
+    let mut drag = || {
+        let cursor = window.cursor_position()?;
+        if start {
+            *from = Some((cursor, window.outer_position()?));
+        } else if let Some((grabbed, at)) = *from {
+            window.set_position(PhysicalPosition::new(
+                at.x + (cursor.x - grabbed.x).round() as i32,
+                at.y + (cursor.y - grabbed.y).round() as i32,
+            ))?;
+        }
+        tauri::Result::Ok(())
+    };
+    drag().map_err(|e| e.to_string())
+}
+/// 光标和窗口在拖动开始时的位置。
+#[derive(Default)]
+struct DragStart(Mutex<Option<(PhysicalPosition<f64>, PhysicalPosition<i32>)>>);
+/// 回到主窗口，最小化时先还原。
+#[tauri::command]
+fn show_main(app: AppHandle) -> Result<(), String> {
+    let Some(window) = app.get_webview_window(MAIN) else {
+        return Ok(());
+    };
+    let shown = window.unminimize().and_then(|()| window.set_focus());
+    shown.map_err(|e| e.to_string())
+}
+
+/// 不抢焦点，也不进任务栏：用户正看着游戏画面，键盘焦点要留在原处。
+fn open_pad_window(
+    app: &AppHandle,
+    size: (f64, f64),
+    place: Option<(i32, i32)>,
+) -> tauri::Result<()> {
+    let window = WebviewWindowBuilder::new(app, PAD, WebviewUrl::App("pad.html".into()))
+        .title("PokoLoom 虚拟手柄")
+        .inner_size(size.0, size.1)
+        .decorations(false)
+        .transparent(true)
+        .shadow(false)
+        .resizable(false)
+        .always_on_top(true)
+        .skip_taskbar(true)
+        .focusable(false)
+        .focused(false)
+        .browser_accelerator_keys(false)
+        .visible(false)
+        .build()?;
+    put(&window, size, place)?;
+    window.show()
+}
+fn close_pad(app: &AppHandle) {
+    app.state::<Pad>().close();
+    if let Some(window) = app.get_webview_window(PAD)
+        && let Err(error) = window.destroy()
+    {
+        eprintln!("关闭悬浮窗失败：{error}");
+    }
+}
+fn put(window: &WebviewWindow, size: (f64, f64), at: Option<(i32, i32)>) -> tauri::Result<()> {
+    let mut screens: Vec<_> = window.available_monitors()?.iter().map(screen).collect();
+    // 默认放在主窗口所在的屏幕上。
+    let main = window.app_handle().get_webview_window(MAIN);
+    let home = main.map(|main| main.current_monitor()).transpose()?;
+    if let Some(home) = home.flatten().map(|home| screen(&home)) {
+        screens.sort_by_key(|screen| *screen != home);
+    }
+    match place(at, size, &screens) {
+        Some((x, y)) => window.set_position(PhysicalPosition::new(x, y)),
+        None => Ok(()),
+    }
+}
+fn screen(monitor: &Monitor) -> Screen {
+    let area = monitor.work_area();
+    Screen {
+        x: area.position.x,
+        y: area.position.y,
+        width: area.size.width,
+        height: area.size.height,
+        scale: monitor.scale_factor(),
+    }
+}
+/// 窗口中心在屏幕上的位置。
+fn center(window: &WebviewWindow) -> Option<(i32, i32)> {
+    let (at, size) = (window.outer_position().ok()?, window.outer_size().ok()?);
+    Some((at.x + size.width as i32 / 2, at.y + size.height as i32 / 2))
 }
 
 // 采集画面。都不等待设备，也不经过手柄的锁、线程和状态。
@@ -346,6 +507,8 @@ impl Closing for ClosingWindow {
         show_unreleased_warning(Some(&self.0), warning);
     }
     fn destroy(&self) -> bool {
+        // 还有窗口开着，软件就不会退出。
+        close_pad(self.0.app_handle());
         let closed = self.0.destroy();
         if let Err(error) = &closed {
             eprintln!("关闭窗口失败：{error}");
@@ -366,34 +529,45 @@ fn main() {
     // 先于窗口建好，页面第一次载入时就能用。
     let app: Arc<OnceLock<AppHandle>> = Arc::default();
     let emitter = app.clone();
-    let gamepad = Gamepad::new(SystemBackend, move |view| push(&emitter, "gamepad", view));
+    let pad_emitter = app.clone();
+    let (gamepad, pad) = Pad::wire(
+        SystemBackend,
+        SystemSource,
+        move |view| push(&emitter, "gamepad", view),
+        move |view| push(&pad_emitter, "pad", view),
+    );
     let emitter = app.clone();
     let capture = Capture::new(capture::SystemBackend, move |view| {
         push(&emitter, "capture", view)
     });
     let built = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .manage(Shared::new(Shell::new(gamepad, capture)))
+        .manage(pad.clone())
+        .manage(DragStart::default())
+        .manage(Shared::new(Shell::new(gamepad, pad, capture)))
         .setup(|app| {
             let folder = app.path().app_local_data_dir().ok();
             app.state::<Shared>().remember_in(folder);
             Ok(())
         })
         .on_page_load(|webview, page| {
-            if page.event() == PageLoadEvent::Started {
+            if webview.label() == MAIN && page.event() == PageLoadEvent::Started {
                 webview.state::<Shared>().page_started();
             }
         })
-        .on_window_event(|window, event| {
-            let shell = window.state::<Shared>();
-            match event {
-                WindowEvent::CloseRequested { api, .. } => {
-                    api.prevent_close();
-                    shell.close_requested(ClosingWindow(window.clone()));
-                }
-                WindowEvent::Focused(true) => shell.focused(),
-                _ => {}
+        .on_window_event(|window, event| match (window.label(), event) {
+            (MAIN, WindowEvent::CloseRequested { api, .. }) => {
+                api.prevent_close();
+                let shell = window.state::<Shared>();
+                shell.close_requested(ClosingWindow(window.clone()));
             }
+            (PAD, WindowEvent::Moved(_) | WindowEvent::Resized(_)) => {
+                let shown = window.get_webview_window(PAD);
+                let center = shown.and_then(|shown| center(&shown));
+                window.state::<Pad>().set_center(center);
+            }
+            (PAD, WindowEvent::Destroyed) => window.state::<Pad>().close(),
+            _ => {}
         })
         .invoke_handler(tauri::generate_handler![
             restore_recent,
@@ -411,8 +585,7 @@ fn main() {
             set_unsaved,
             mark_unsaved_sync_unknown,
             confirm_close_state,
-            gamepad_attach,
-            gamepad_submit,
+            gamepad_state,
             gamepad_connect,
             gamepad_end,
             gamepad_ended,
@@ -421,6 +594,17 @@ fn main() {
             gamepad_host,
             gamepad_begin_modal,
             gamepad_end_modal,
+            pad_state,
+            pad_open,
+            pad_ready,
+            pad_alive,
+            pad_close,
+            pad_enter,
+            pad_pause,
+            pad_configure,
+            pad_place,
+            pad_drag,
+            show_main,
             capture_state,
             capture_sources,
             capture_start,

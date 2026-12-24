@@ -2170,6 +2170,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "pc_input"
+version = "0.1.0"
+dependencies = [
+ "input_port",
+ "windows",
+]
+
+[[package]]
 name = "percent-encoding"
 version = "2.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2272,6 +2280,7 @@ version = "0.1.0"
 dependencies = [
  "input_port",
  "loom_core",
+ "pc_input",
  "rfd",
  "serde",
  "serde_json",

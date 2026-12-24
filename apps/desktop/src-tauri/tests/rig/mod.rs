@@ -1,21 +1,26 @@
-//! 从界面提交的 JSON 到模拟开发板收到的报文，走完整条真实链路：接线层、串口线程和协议都是真的，
-//! 只有开发板是模拟的，时间由测试推进。不打开、也不依赖本机的任何串口。
+//! 从键鼠事件到模拟开发板收到的报文，走完整条真实链路：接线层、串口线程和协议都是真的，
+//! 只有键鼠和开发板是模拟的，时间由测试推进。不监听本机的键鼠，不打开、也不依赖任何串口。
 
 #![allow(dead_code)] // 每个测试文件只用到其中一部分
 
 use input_port::easycon::sim::{
     Injection as EasyFault, Observed as EasyObserved, Report, SimEasyCon,
 };
+use input_port::manual::PadState;
 use input_port::policy::{Button, Limits, Route};
 use input_port::port::{Clock, Closed, ConnectError, InputPort, ManualGrant, SharedOptions};
 use input_port::serial::SerialTransport;
 use input_port::sim::{Injection, Observed, PadReport, SimLink};
+use pc_input::{Input, Key, Listener, Loss, MouseInput, Wants};
 use pokoloom_desktop::gamepad::{
-    Attachment, Backend, DeviceKind, EndCause, Gamepad, Mode, Phase, Rejection, Release, Silence,
-    Submitted, View,
+    Backend, DeviceKind, EndCause, Gamepad, Mode, Phase, Refused, Release, View, button,
 };
+use pokoloom_desktop::pad::{Grab, Pad, PadView, Running, Source, config};
 use serde_json::{Value, json};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::cell::RefCell;
+use std::collections::BTreeSet;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 use std::{io, thread};
@@ -54,6 +59,18 @@ pub fn automation_limits(kind: DeviceKind) -> (Route, Limits) {
 
 type Hook = Box<dyn Fn() + Send + Sync>;
 
+type Act = Box<dyn FnOnce()>;
+thread_local!(static BEFORE_CLOCK: RefCell<Option<Act>> = RefCell::default());
+/// 悬浮手柄在本线程下一次看时间之前，先做 `act`。用来固定两件事的先后，不靠碰运气。
+pub fn before_next_clock(act: impl FnOnce() + 'static) {
+    BEFORE_CLOCK.set(Some(Box::new(act)));
+}
+/// 仓库里的文件。
+pub fn repo(path: &str) -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../..")
+        .join(path)
+}
 /// 主机采样到的一次输入，两种开发板共用的说法。
 #[derive(Clone, Debug, PartialEq)]
 pub struct Seen {
@@ -236,13 +253,160 @@ impl<B: Board> Backend for Bench<B> {
         }
     }
 }
+
+/// 测试用的键位，两种模式里 L 和 E 都是 A 键。
+pub fn bindings() -> Value {
+    let keyboard = json!([
+        ["KeyW", "leftStickUp"],
+        ["KeyS", "leftStickDown"],
+        ["KeyD", "leftStickRight"],
+        ["ArrowUp", "rightStickUp"],
+        ["KeyL", "a"],
+        ["KeyF", "zl"],
+        ["KeyH", "home"],
+        ["Digit3", "up"],
+        ["Digit4", "down"],
+        ["KeyV", "leftSl"],
+    ]);
+    json!({
+        "keyboard": keyboard,
+        "withMouse": keyboard,
+        "mouse": [["left", "r"], ["right", "zr"], ["middle", "rs"], ["wheelUp", "left"]],
+        "middleDrag": true,
+        "gain": 1.0,
+    })
+}
+/// 悬浮窗的中心。
+pub const CENTER: (i32, i32) = (1700, 900);
+
+/// 一双手，代替系统的键鼠钩子。和钩子一样：没有要求监听时事件都归电脑，
+/// 每个事件之后重新问一次要求，其他时候要等 `wake`。
+#[derive(Clone, Default)]
+pub struct Hands {
+    listener: Arc<Mutex<Option<Arc<dyn Listener>>>>,
+    told: Arc<Mutex<Wants>>,
+    /// 电脑认为按着的键：收到过按下，还没收到松开。
+    on_pc: Arc<Mutex<BTreeSet<String>>>,
+    /// 为真时不能开始监听。
+    pub broken: Arc<AtomicBool>,
+    /// 下一次开始监听时先做这件事。
+    pub starting: Arc<Mutex<Option<First>>>,
+}
+type First = Box<dyn FnOnce() + Send>;
+impl Source for Hands {
+    fn start(&self, listener: Arc<dyn Listener>) -> io::Result<Box<dyn Running>> {
+        if self.broken.load(Ordering::SeqCst) {
+            return Err(io::ErrorKind::PermissionDenied.into());
+        }
+        let first = self.starting.lock().unwrap().take();
+        if let Some(first) = first {
+            first();
+        }
+        *self.listener.lock().unwrap() = Some(listener);
+        Ok(Box::new(Listening(self.clone())))
+    }
+}
+struct Listening(Hands);
+impl Running for Listening {
+    fn wake(&self) {
+        self.0.ask();
+    }
+}
+impl Drop for Listening {
+    fn drop(&mut self) {
+        *self.0.listener.lock().unwrap() = None;
+        self.0.ask();
+    }
+}
+impl Hands {
+    fn listener(&self) -> Option<Arc<dyn Listener>> {
+        self.listener.lock().unwrap().clone()
+    }
+    fn ask(&self) {
+        let wants = self.listener().map(|listener| listener.wants());
+        *self.told.lock().unwrap() = wants.unwrap_or_default();
+    }
+    pub fn listening(&self) -> bool {
+        self.listener().is_some()
+    }
+    /// 现在装着哪些钩子，光标停在哪里。
+    pub fn wants(&self) -> Wants {
+        *self.told.lock().unwrap()
+    }
+    /// 返回 true 表示被拦下，电脑收不到。
+    pub fn send(&self, input: Input) -> bool {
+        let told = self.wants();
+        let heard = match input {
+            Input::Key { .. } => told.keyboard,
+            _ => told.mouse,
+        };
+        let Some(listener) = self.listener().filter(|_| heard) else {
+            return false;
+        };
+        let taken = listener.input(input);
+        self.ask();
+        taken
+    }
+    /// 按下或松开。按着不放时，系统会不断重复按下。
+    pub fn key(&self, name: &str, down: bool) -> bool {
+        let key = match name {
+            "Escape" => Key::ESCAPE,
+            "Tab" => Key::TAB,
+            name => Key::named(name).unwrap(),
+        };
+        let taken = self.send(Input::Key {
+            key: Some(key),
+            down,
+            held_by_pc: down && self.on_pc().contains(name),
+            shortcut: false,
+        });
+        let mut on_pc = self.on_pc.lock().unwrap();
+        match (taken, down) {
+            (true, _) => {}
+            (false, true) => drop(on_pc.insert(name.to_owned())),
+            (false, false) => drop(on_pc.remove(name)),
+        }
+        taken
+    }
+    pub fn tap(&self, name: &str) {
+        self.key(name, true);
+        self.key(name, false);
+    }
+    pub fn on_pc(&self) -> BTreeSet<String> {
+        self.on_pc.lock().unwrap().clone()
+    }
+    pub fn click(&self, button: MouseInput, down: bool) -> bool {
+        self.send(Input::Button { button, down })
+    }
+    pub fn slide(&self, dx: i32, dy: i32) -> bool {
+        self.send(Input::Move { dx, dy })
+    }
+    pub fn lose(&self, reason: Loss) {
+        if let Some(listener) = self.listener() {
+            listener.lost(reason);
+            self.ask();
+        }
+    }
+}
+
 pub struct Rig<B> {
     pub bench: Bench<B>,
     pub gamepad: Gamepad,
+    pub pad: Pad,
+    pub hands: Hands,
     pub views: Arc<Mutex<Vec<View>>>,
+    pub pad_views: Arc<Mutex<Vec<PadView>>>,
+    /// 悬浮手柄的时钟，微秒。换开发板也不会倒退。
+    time: Arc<AtomicU64>,
+    /// 悬浮手柄处理过多少轮。
+    pub rounds: AtomicU64,
+    /// 悬浮窗的页面回应过的 `PadView::beat`。
+    answered: AtomicU64,
+    /// 为真时页面卡住，不再回应。
+    pub frozen: AtomicBool,
 }
 impl Rig<SimLink> {
-    pub fn pad(&self) -> PadReport {
+    pub fn report(&self) -> PadReport {
         self.link().with_device(|d| d.samples().last().unwrap().pad)
     }
     pub fn travelled(&self) -> (i64, i64) {
@@ -254,31 +418,18 @@ impl Rig<SimLink> {
         })
     }
 }
+fn log<T: Clone + Send + 'static>(to: &Arc<Mutex<Vec<T>>>) -> impl Fn(&T) + Send + Sync + 'static {
+    let to = to.clone();
+    move |view| to.lock().unwrap().push(view.clone())
+}
 impl<B: Board> Rig<B> {
     pub fn new() -> Self {
-        let never = Duration::from_secs(3600);
-        Self::build(
-            Silence {
-                visible: never,
-                hidden: never,
-            },
-            None,
-        )
+        Self::build(None)
     }
     pub fn with_automation() -> Self {
-        let never = Duration::from_secs(3600);
-        Self::build(
-            Silence {
-                visible: never,
-                hidden: never,
-            },
-            Some(automation_limits(B::KIND)),
-        )
+        Self::build(Some(automation_limits(B::KIND)))
     }
-    pub fn with_silence(silence: Silence) -> Self {
-        Self::build(silence, None)
-    }
-    fn build(silence: Silence, automation: Option<(Route, Limits)>) -> Self {
+    fn build(automation: Option<(Route, Limits)>) -> Self {
         let bench = Bench {
             link: Arc::new(Mutex::new(B::fresh())),
             refuse: Arc::default(),
@@ -287,23 +438,42 @@ impl<B: Board> Rig<B> {
             automation,
             before_connected_hook: Arc::default(),
         };
-        let views: Arc<Mutex<Vec<View>>> = Arc::default();
-        let log = views.clone();
-        let notify = move |view: &View| log.lock().unwrap().push(view.clone());
+        let (views, pad_views) = (Arc::default(), Arc::default());
+        let (hands, time) = (Hands::default(), Arc::new(AtomicU64::new(0)));
+        let clock = time.clone();
+        let (gamepad, pad) = Pad::wire_stepped(
+            bench.clone(),
+            hands.clone(),
+            log(&views),
+            log(&pad_views),
+            move || {
+                if let Some(act) = BEFORE_CLOCK.take() {
+                    act();
+                }
+                Duration::from_micros(clock.load(Ordering::SeqCst))
+            },
+        );
         Self {
-            gamepad: Gamepad::with_ui_silence(bench.clone(), notify, silence),
             bench,
+            gamepad,
+            pad,
+            hands,
             views,
+            pad_views,
+            time,
+            rounds: AtomicU64::new(0),
+            answered: AtomicU64::new(0),
+            frozen: AtomicBool::new(false),
         }
     }
     pub fn link(&self) -> B {
         self.bench.link.lock().unwrap().clone()
     }
-    /// 每次连接都是一块新的开发板，时间从头开始。
-    pub fn connect(&self, mode: Mode) -> Page {
+    /// 每次连接都是一块新的开发板，它的时间从头开始。返回这时的 `View::epoch`。
+    pub fn connect(&self, mode: Mode) -> u64 {
         self.connect_to(B::KIND, "COM3", mode)
     }
-    pub fn connect_to(&self, kind: DeviceKind, port: &str, mode: Mode) -> Page {
+    pub fn connect_to(&self, kind: DeviceKind, port: &str, mode: Mode) -> u64 {
         *self.bench.link.lock().unwrap() = B::fresh();
         self.gamepad.connect(kind, port.into(), mode).unwrap();
         self.during(|| {
@@ -312,11 +482,19 @@ impl<B: Board> Rig<B> {
             }
         });
         assert_eq!(self.gamepad.state().connection, Phase::Connected);
-        self.page()
+        self.epoch()
     }
-    pub fn page(&self) -> Page {
-        let attached = self.gamepad.attach();
-        Page::new(attached.state.generation, attached.attachment.unwrap())
+    pub fn epoch(&self) -> u64 {
+        self.gamepad.state().epoch
+    }
+    /// 绕过悬浮手柄，直接按住这些键，没列出的都松开。
+    pub fn press(&self, epoch: u64, keys: &[&str]) -> Result<(), Refused> {
+        let buttons = keys.iter().map(|name| button(name).unwrap()).collect();
+        let held = PadState {
+            buttons,
+            ..PadState::default()
+        };
+        self.gamepad.drive(epoch, held, (0, 0))
     }
     /// 在模拟时间不断前进的同时执行会等待设备的调用。机器忙时，调用开始之前时间可能已经前进。
     pub fn during<T: Send>(&self, call: impl FnOnce() -> T + Send) -> T {
@@ -351,8 +529,39 @@ impl<B: Board> Rig<B> {
         self.gamepad.request_end(cause);
         self.during(|| self.gamepad.ended())
     }
+    /// 打开悬浮手柄，像用户那样交出键盘或键盘和鼠标。
+    pub fn play(&self, grab: Grab) {
+        self.pad.open(config(bindings()).unwrap()).unwrap();
+        self.pad.set_center(Some(CENTER));
+        self.pad.ready();
+        self.pad.enter(grab).unwrap();
+        self.advance(Duration::ZERO);
+    }
+    fn answer(&self) {
+        let beat = self.pad_views.lock().unwrap().last().map(|view| view.beat);
+        let Some(beat) = beat.filter(|_| !self.frozen.load(Ordering::SeqCst)) else {
+            return;
+        };
+        if self.answered.swap(beat, Ordering::SeqCst) != beat {
+            self.pad.alive();
+        }
+    }
+    /// 推进时间。悬浮手柄只在它自己要求的时刻处理，要晚了就会在测试里表现出来。
     pub fn advance(&self, time: Duration) {
-        self.link().advance(time);
+        let mut left = time;
+        loop {
+            self.rounds.fetch_add(1, Ordering::SeqCst);
+            let rest = self.pad.step();
+            self.answer();
+            if left.is_zero() {
+                return;
+            }
+            let slice = rest.clamp(ms(1), left.max(ms(1))).min(left);
+            let micros = slice.as_micros() as u64;
+            self.time.fetch_add(micros, Ordering::SeqCst);
+            self.link().advance(slice);
+            left -= slice;
+        }
     }
     pub fn now(&self) -> Duration {
         self.link().elapsed()
@@ -377,49 +586,5 @@ impl<B: Board> Rig<B> {
             assert!(start.elapsed() < PATIENCE, "没有等到：{what}，{view:?}");
             self.step();
         }
-    }
-}
-
-/// 一个界面：只记自己的凭据和续号，与前端相同。
-#[derive(Clone)]
-pub struct Page {
-    pub generation: u64,
-    pub attachment: u64,
-    pub seq: u64,
-    pub next_lock: u64,
-    pub pointer: (i64, i64),
-}
-impl Page {
-    pub fn new(generation: u64, from: Attachment) -> Self {
-        Self {
-            generation,
-            attachment: from.id,
-            seq: from.seq,
-            next_lock: from.lock_id + 1,
-            pointer: (from.pointer.x, from.pointer.y),
-        }
-    }
-    pub fn snapshot(&mut self, buttons: &[&str], locks: &[(u64, &str, u64)]) -> Value {
-        self.seq += 1;
-        let locks: Vec<_> = locks
-            .iter()
-            .map(|(id, button, left)| json!({"id": id, "button": button, "remainingMs": left}))
-            .collect();
-        json!({
-            "generation": self.generation, "attachment": self.attachment, "seq": self.seq,
-            "buttons": buttons, "locks": locks,
-            "sticks": {"left": {"x": 0, "y": 0}, "right": {"x": 0, "y": 0}},
-            "pointer": {"x": self.pointer.0, "y": self.pointer.1}, "hidden": false,
-        })
-    }
-    pub fn lock(&mut self) -> u64 {
-        self.next_lock += 1;
-        self.next_lock - 1
-    }
-}
-pub fn refused(result: Submitted) -> Rejection {
-    match result {
-        Submitted::Rejected { reason, .. } => reason,
-        Submitted::Accepted => panic!("不应接受"),
     }
 }

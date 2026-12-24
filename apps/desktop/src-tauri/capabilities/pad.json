@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "pad",
+  "description": "悬浮窗只需要接收状态推送。",
+  "windows": ["pad"],
+  "permissions": ["core:event:default"]
+}

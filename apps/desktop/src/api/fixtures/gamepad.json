@@ -4,11 +4,10 @@
     "capabilities": null,
     "connection": "disconnected",
     "device": "easycon",
-    "epoch": 1,
     "error": "link_lost",
     "generation": 1,
+    "held": null,
     "host": null,
-    "locks": [],
     "mode": "gamepad",
     "occupied": false,
     "operating": false,
@@ -64,11 +63,21 @@
     },
     "connection": "connected",
     "device": "easycon",
-    "epoch": 1,
     "error": null,
     "generation": 1,
+    "held": {
+      "buttons": [],
+      "left": {
+        "x": 0,
+        "y": 0
+      },
+      "pointerAsleep": false,
+      "right": {
+        "x": 0,
+        "y": 0
+      }
+    },
     "host": null,
-    "locks": [],
     "mode": "gamepad",
     "occupied": false,
     "operating": false,
@@ -81,11 +90,10 @@
     "capabilities": null,
     "connection": "disconnected",
     "device": null,
-    "epoch": 0,
     "error": null,
     "generation": 0,
+    "held": null,
     "host": null,
-    "locks": [],
     "mode": "gamepad",
     "occupied": false,
     "operating": false,
@@ -98,11 +106,10 @@
     "capabilities": null,
     "connection": "disconnected",
     "device": "twinjoy",
-    "epoch": 1,
     "error": "link_lost",
     "generation": 1,
+    "held": null,
     "host": null,
-    "locks": [],
     "mode": "gamepad",
     "occupied": false,
     "operating": false,
@@ -172,9 +179,20 @@
     },
     "connection": "connected",
     "device": "twinjoy",
-    "epoch": 1,
     "error": null,
     "generation": 1,
+    "held": {
+      "buttons": [],
+      "left": {
+        "x": 0,
+        "y": 0
+      },
+      "pointerAsleep": true,
+      "right": {
+        "x": 0,
+        "y": 0
+      }
+    },
     "host": {
       "grip": "both",
       "leftReady": true,
@@ -183,7 +201,6 @@
       "rightReady": true,
       "waking": false
     },
-    "locks": [],
     "mode": "gamepad",
     "occupied": false,
     "operating": false,
@@ -196,11 +213,10 @@
     "capabilities": null,
     "connection": "stopped",
     "device": "twinjoy",
-    "epoch": 2,
     "error": null,
     "generation": 2,
+    "held": null,
     "host": null,
-    "locks": [],
     "mode": "pointer",
     "occupied": false,
     "operating": false,
