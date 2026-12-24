@@ -76,6 +76,12 @@ export function CapturePicker({ capture }: { capture: CaptureController }) {
   const issue = code && issueMessage(code);
   const known = groups?.some((group) => group.items.some((item) => String(item.id) === chosen)) ?? false;
   const failed = groups?.filter((group) => group.failed).map((group) => group.kind) ?? [];
+  const cards = failed.filter((kind) => kind !== "obsWindow");
+  const missing = [
+    failed.includes("obsWindow") &&
+      "查不到投影窗口属于哪个程序。让 OBS 和 PokoLoom 以相同权限运行（都用管理员身份，或都不用），再刷新来源。",
+    cards.length > 0 && `没能列出${cards.map((kind) => SOURCES[kind]).join("、")}，其他来源仍可使用。`,
+  ].filter(Boolean);
   const hasWindow = groups?.some((group) => group.kind === "obsWindow" && group.items.length > 0);
   return (
     <div className="pl-app-device-picker">
@@ -115,13 +121,11 @@ export function CapturePicker({ capture }: { capture: CaptureController }) {
       <p className="pl-app-hint" role="status">
         {issue
           ? `${issue.title}。${issue.fix}`
-          : failed.includes("obsWindow")
-            ? "查不到投影窗口属于哪个程序。让 OBS 和 PokoLoom 以相同权限运行（都用管理员身份，或都不用），再刷新来源。"
-            : failed.length > 0
-              ? `没能列出${failed.map((kind) => SOURCES[kind]).join("、")}，其他来源仍可使用。`
-              : hasWindow === false
-                ? "没有找到 OBS 投影窗口。在 OBS 里右键预览画面，选「窗口投影」，再刷新来源。"
-                : "OBS 正在使用采集卡时，请选 OBS 窗口。"}
+          : missing.length > 0
+            ? missing.join("")
+            : hasWindow === false
+              ? "没有找到 OBS 投影窗口。在 OBS 里右键预览画面，选「窗口投影」，再刷新来源。"
+              : "OBS 正在使用采集卡时，请选 OBS 窗口。"}
       </p>
       {view.unreleased && <CaptureUnreleasedNotice />}
     </div>

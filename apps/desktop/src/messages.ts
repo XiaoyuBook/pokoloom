@@ -95,8 +95,8 @@ const ISSUES: Record<string, Message> = {
   frames_stopped: { title: "超过 5 秒没有新画面，已停止采集", fix: "确认主机没有休眠、OBS 仍在运行，再重新开始。" },
   source_outdated: { title: "来源列表已经变化", fix: "刷新来源后重选。" },
   capture_not_released: {
-    title: "采集设备没有及时释放",
-    fix: "它可能仍被 PokoLoom 占用，再打开会失败，也会影响 OBS。遇到时请重启 PokoLoom。",
+    title: "没能确认采集设备是否已释放",
+    fix: "能正常打开就不用处理；PokoLoom 或 OBS 打不开它时，再重启 PokoLoom。",
   },
   capture_open_timeout: { title: "打开设备超过 5 秒没有回应", fix: "检查采集卡的连接线，或改用 OBS 窗口。" },
   capture_internal: { title: "采集画面出错", fix: "重新开始。反复出现时请反馈。" },

@@ -146,11 +146,19 @@ impl Rig {
         }
     }
     fn start(&self) -> u64 {
+        self.start_from(1, 0)
+    }
+    fn start_from(&self, group: usize, item: usize) -> u64 {
         let groups = self.capture.sources();
-        self.capture
-            .start(groups[1].items[0].id)
-            .unwrap()
-            .generation
+        let id = groups[group].items[item].id;
+        self.capture.start(id).unwrap().generation
+    }
+    fn until_unreleased(&self) {
+        let start = Instant::now();
+        while !self.capture.state().unreleased {
+            assert!(start.elapsed() < ms(3000), "没有提醒设备没释放");
+            thread::sleep(ms(2));
+        }
     }
     fn until(&self, phase: Phase) -> View {
         let start = Instant::now();
@@ -305,11 +313,7 @@ fn a_device_that_is_not_released_is_always_reported() {
             assert_eq!(rig.until(Phase::Failed).error, Some("frames_stopped"));
             Some("frames_stopped")
         };
-        let start = Instant::now();
-        while !rig.capture.state().unreleased {
-            assert!(start.elapsed() < ms(3000), "没有提醒设备没释放");
-            thread::sleep(ms(2));
-        }
+        rig.until_unreleased();
         let view = rig.capture.state();
         let phase = if stop_first {
             Phase::Idle
@@ -336,6 +340,45 @@ fn a_device_that_is_not_released_is_always_reported() {
         assert!(!rig.until(Phase::Live).unreleased);
         assert!(rig.capture.shut_down());
     }
+}
+
+/// 只有同一台设备重新出画面才算放开了：换别的设备、重新打开但没有画面都不算。
+#[test]
+fn only_a_picture_from_the_same_device_clears_the_reminder() {
+    let rig = Rig::new();
+    rig.bench.stubborn.store(true, SeqCst);
+    rig.start_from(1, 0);
+    rig.until(Phase::Live);
+    rig.capture.stop();
+    rig.until_unreleased();
+    rig.bench.stubborn.store(false, SeqCst);
+    // 另一台正常出画面。
+    rig.start_from(1, 1);
+    assert!(rig.until(Phase::Live).unreleased);
+    // 原来那台打开了，但一直没有画面。
+    *rig.bench.fault.lock().unwrap() = Fault::NoFramesAfter(0);
+    rig.start_from(1, 0);
+    assert!(rig.until(Phase::Waiting).unreleased);
+    assert!(rig.until(Phase::Stalled).unreleased);
+    *rig.bench.fault.lock().unwrap() = Fault::None;
+    rig.start_from(1, 0);
+    assert!(!rig.until(Phase::Live).unreleased);
+}
+
+/// 窗口可以同时被多个程序采集，测试画面不占设备，没释放都不必提醒。
+#[test]
+fn only_exclusive_devices_are_worth_a_reminder() {
+    use SourceKind::{DirectShow, MediaFoundation, ObsWindow, TestPattern};
+    let exclusive = [ObsWindow, MediaFoundation, DirectShow, TestPattern].map(|k| k.is_exclusive());
+    assert_eq!(exclusive, [false, true, true, false]);
+    let rig = Rig::new();
+    rig.bench.stubborn.store(true, SeqCst);
+    rig.start_from(2, 0);
+    rig.until(Phase::Live);
+    rig.capture.stop();
+    rig.until(Phase::Idle);
+    assert!(!rig.capture.state().unreleased);
+    rig.bench.stubborn.store(false, SeqCst);
 }
 
 /// 打开设备超时后，打开它的线程还在驱动里，设备同样可能被本软件占着。
