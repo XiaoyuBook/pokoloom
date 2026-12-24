@@ -527,6 +527,67 @@ describe("累计位移", () => {
 });
 
 describe("失败与恢复", () => {
+  it("中立等待期间销毁仍松开锁定", async () => {
+    const { client, session } = await connected();
+    session.setLockMode(true);
+    session.press("k", "zl");
+    session.setLockMode(false);
+    await wait(0);
+    client.faults.submit = "lost";
+    session.press("k", "a");
+    await wait(0);
+    client.faults.submit = "ok";
+    expect(session.getView()).toMatchObject({ releasePending: true, locks: [] });
+    expect(client.output().buttons).toEqual(["zl"]);
+    session.dispose();
+    await wait(0);
+    expect(client.output().buttons).toEqual([]);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("后端上界领先时，首次恢复就使用比上界更大的序号", async () => {
+    const { client, session } = await connected();
+    expect(await client.submit({ ...client.sent[0]!, seq: 40 })).toEqual({ status: "accepted" });
+    session.press("k", "a");
+    await wait(0);
+    expect(session.getView().releasePending).toBe(true);
+    const upperBound = client.getState().lastSeq;
+    await wait(100);
+    expect(client.sent.at(-1)!.seq).toBeGreaterThan(upperBound);
+    expect(session.getView().ready).toBe(true);
+    expect(outputIsNeutral(client)).toBe(true);
+  });
+
+  it("销毁使在途重连作废，迟到的连接完成不再刷新会话", async () => {
+    const { client, session } = await connected();
+    await session.emergencyStop();
+    client.connecting = gate();
+    const pending = session.connect("gamepad");
+    await client.connecting.entered;
+    session.dispose();
+    const disposed = session.getView();
+    client.connecting.open();
+    await pending;
+    expect(session.getView()).toBe(disposed);
+    expect(session.getView().ready).toBe(false);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
+  it("销毁时仍在等待断开，切模式流程不得续连", async () => {
+    const { client, session } = await connected();
+    client.disconnecting = gate();
+    const connect = vi.spyOn(client, "connect");
+    const pending = session.connect("pointer");
+    await client.disconnecting.entered;
+    session.dispose();
+    const disposed = session.getView();
+    client.disconnecting.open();
+    await pending;
+    expect(connect).not.toHaveBeenCalled();
+    expect(session.getView()).toBe(disposed);
+    expect(vi.getTimerCount()).toBe(0);
+  });
+
   it("回复丢失后清空输入，并重发中立快照直到被接受", async () => {
     const { client, session } = await connected();
     session.setLockMode(true);

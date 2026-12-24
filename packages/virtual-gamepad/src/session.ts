@@ -237,6 +237,8 @@ export class GamepadSession {
   dispose(): void {
     this.#newIntent();
     this.releaseAll();
+    // 等待中立确认时 releaseAll 不发包，停表前再尝试一次。
+    if (this.#neutralSeq !== null) this.#retryNeutral();
     this.#unsubscribe();
     this.#endConnection();
     this.#listeners.clear();
