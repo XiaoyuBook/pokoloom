@@ -7,7 +7,7 @@ use input_port::easycon::sim::{
     Injection as EasyFault, Observed as EasyObserved, Report, SimEasyCon,
 };
 use input_port::policy::{Button, Limits, Route};
-use input_port::port::{Clock, ConnectError, InputPort, ManualGrant, SharedOptions};
+use input_port::port::{Clock, Closed, ConnectError, InputPort, ManualGrant, SharedOptions};
 use input_port::serial::SerialTransport;
 use input_port::sim::{Injection, Observed, PadReport, SimLink};
 use pokoloom_desktop::gamepad::{
@@ -65,6 +65,7 @@ pub struct Seen {
 /// 模拟的开发板。两种开发板的差别只写在这里。
 pub trait Board: Clock + Clone {
     const KIND: DeviceKind;
+    const SIMULATED: DeviceKind;
     const BEST: Release;
     /// 断线后一直按着最后的键。
     const HOLDS: bool;
@@ -88,6 +89,7 @@ pub trait Board: Clock + Clone {
 }
 impl Board for SimLink {
     const KIND: DeviceKind = DeviceKind::Twinjoy;
+    const SIMULATED: DeviceKind = DeviceKind::SimulatedTwinjoy;
     const BEST: Release = Release::FirmwareProcessed;
     const HOLDS: bool = false;
     const OTHER_MODE: Mode = Mode::Pointer;
@@ -135,6 +137,7 @@ impl Board for SimLink {
 pub type EasyLink = SimLink<SimEasyCon>;
 impl Board for EasyLink {
     const KIND: DeviceKind = DeviceKind::Easycon;
+    const SIMULATED: DeviceKind = DeviceKind::SimulatedEasycon;
     const BEST: Release = Release::HostWritten;
     const HOLDS: bool = true;
     const OTHER_MODE: Mode = Mode::Gamepad;
@@ -197,6 +200,8 @@ macro_rules! on_each_board {
 pub struct Bench<B> {
     pub link: Arc<Mutex<B>>,
     pub refuse: Arc<Mutex<Option<io::ErrorKind>>>,
+    /// 端口打开了，但握手没有完成。
+    pub breaks: Arc<Mutex<Option<Closed>>>,
     /// 为真时卡在打开端口之前。
     pub hold: Arc<AtomicBool>,
     pub automation: Option<(Route, Limits)>,
@@ -212,6 +217,9 @@ impl<B: Board> Backend for Bench<B> {
         }
         if let Some(kind) = *self.refuse.lock().unwrap() {
             return Err(ConnectError::Open(kind));
+        }
+        if let Some(closed) = *self.breaks.lock().unwrap() {
+            return Err(ConnectError::Closed(closed));
         }
         let link = self.link.lock().unwrap().clone();
         let options = SharedOptions {
@@ -274,6 +282,7 @@ impl<B: Board> Rig<B> {
         let bench = Bench {
             link: Arc::new(Mutex::new(B::fresh())),
             refuse: Arc::default(),
+            breaks: Arc::default(),
             hold: Arc::default(),
             automation,
             before_connected_hook: Arc::default(),
@@ -292,8 +301,11 @@ impl<B: Board> Rig<B> {
     }
     /// 每次连接都是一块新的开发板，时间从头开始。
     pub fn connect(&self, mode: Mode) -> Page {
+        self.connect_to(B::KIND, "COM3", mode)
+    }
+    pub fn connect_to(&self, kind: DeviceKind, port: &str, mode: Mode) -> Page {
         *self.bench.link.lock().unwrap() = B::fresh();
-        self.gamepad.connect(B::KIND, "COM3".into(), mode).unwrap();
+        self.gamepad.connect(kind, port.into(), mode).unwrap();
         self.during(|| {
             while self.gamepad.state().connection == Phase::Connecting {
                 thread::sleep(ms(1));
@@ -333,9 +345,9 @@ impl<B: Board> Rig<B> {
             self.gamepad.request_end(EndCause::EmergencyStop);
             self.gamepad.ended()
         });
-        assert_eq!(result, Release::Unconfirmed);
+        assert_eq!(result, Some(Release::Unconfirmed));
     }
-    pub fn end(&self, cause: EndCause) -> Release {
+    pub fn end(&self, cause: EndCause) -> Option<Release> {
         self.gamepad.request_end(cause);
         self.during(|| self.gamepad.ended())
     }

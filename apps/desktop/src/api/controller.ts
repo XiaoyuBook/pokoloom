@@ -197,7 +197,7 @@ export class DeviceController implements ControllerClient {
     await this.#end(false);
   }
 
-  emergencyStop(): Promise<StopResult> {
+  emergencyStop(): Promise<StopResult | null> {
     return this.#end(true);
   }
 
@@ -220,9 +220,9 @@ export class DeviceController implements ControllerClient {
   }
 
   /** 先发出、再取结果：发出这一步不等待设备，也不会排在后面的命令之后。 */
-  async #end(emergency: boolean): Promise<StopResult> {
+  async #end(emergency: boolean): Promise<StopResult | null> {
     await invoke("gamepad_end", { emergency });
-    return invoke<StopResult>("gamepad_ended");
+    return invoke<StopResult | null>("gamepad_ended");
   }
 
   async #start(): Promise<void> {

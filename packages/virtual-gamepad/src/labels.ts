@@ -1,4 +1,4 @@
-import type { StopResult } from "./client.ts";
+import type { ReleaseReport, StopResult } from "./client.ts";
 import type { SessionView } from "./session.ts";
 
 /** 连接与急停的措辞。宿主的常驻状态栏也用它，两处说法才会一致。 */
@@ -72,7 +72,7 @@ const HOLDING_TEXT: Record<StopResult, { title: string; next: string }> = {
 const CAUSE_TEXT = { emergencyStop: "急停", disconnect: "断开", linkLost: "连接中断" } as const;
 
 export interface StopReport {
-  readonly result: StopResult | "pending";
+  readonly result: StopResult | "pending" | "none";
   readonly title: string;
   readonly next: string;
 }
@@ -85,6 +85,18 @@ export function describeStop({ stop }: SessionView): StopReport | null {
   }
   const { cause, result, holdsOnLinkLoss } = stop;
   if (cause === "disconnect" && result === "firmwareProcessed") return null;
+  if (result === null) {
+    return { result: "none", title: "急停：连接已取消", next: "设备还没有打开，没有发送过任何按键。" };
+  }
+  return { result, ...describeRelease({ cause, result, holdsOnLinkLoss }) };
+}
+
+/** 一次松键结果的说法，用于会话之外的记录，例如之前用过的设备。 */
+export function describeRelease({
+  cause,
+  result,
+  holdsOnLinkLoss,
+}: Omit<ReleaseReport, "generation">): { title: string; next: string } {
   const { title, next } = (holdsOnLinkLoss ? HOLDING_TEXT : STOP_TEXT)[result];
-  return { result, title: `${CAUSE_TEXT[cause]}：${title}`, next };
+  return { title: `${CAUSE_TEXT[cause]}：${title}`, next };
 }

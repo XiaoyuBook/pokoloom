@@ -523,7 +523,7 @@ describe("设备界面", () => {
     await pick("simulatedEasycon");
     await backend.push({ ...EASYCON_READY, device: "simulatedEasycon" });
     await lost();
-    await backend.push({ device: "simulatedEasycon", release: { ...backend.view.release!, device: "simulatedEasycon" } });
+    await backend.push({ device: "simulatedEasycon", release: { ...backend.view.release!, device: "simulatedEasycon" }, unreleased: [] });
     const alert = () => screen.getByRole("alert").textContent;
     expect(alert()).toMatch(/按键很可能还按着.*立即拔掉开发板的电/);
     expect(screen.getByText(/与设备的连接中断/)).toBeTruthy();
@@ -538,6 +538,43 @@ describe("设备界面", () => {
     await pick("simulatedEasycon");
     expect(alert()).toMatch(/按键很可能还按着/);
     expect(document.body.textContent).not.toMatch(/没有设备回应/);
+  });
+
+  it("没松键的开发板换了设备也一直提醒，说明是哪一种，同一次不说两遍", async () => {
+    await show();
+    await pick("easycon");
+    await backend.push(EASYCON_READY);
+    await lost();
+    const alert = () => screen.getByRole("alert");
+    const count = () => alert().querySelectorAll("p").length;
+    expect(count()).toBe(1);
+    expect(alert().textContent).not.toMatch(/之前用的/);
+    // 换类型、正在连、连上模拟设备，都还在。
+    await pick("simulatedTwinjoy");
+    const other = /之前用的「伊机控」.*按键很可能还按着.*立即拔掉开发板的电/;
+    expect(alert().textContent).toMatch(other);
+    const left = { ...backend.view.unreleased[0]!, latest: false };
+    await backend.push({ connection: "connecting", device: "simulatedTwinjoy" });
+    expect(alert().textContent).toMatch(other);
+    await backend.push({ ...READY, device: "simulatedTwinjoy", generation: 2, unreleased: [left] });
+    expect(alert().textContent).toMatch(other);
+    const release = { generation: 2, device: "simulatedTwinjoy", cause: "linkLost", result: "unconfirmed", holdsOnLinkLoss: false } as const;
+    await backend.push({ connection: "disconnected", capabilities: null, release });
+    expect(count()).toBe(2);
+    // 自己重新连上才消去。
+    await backend.push({ ...EASYCON_READY, generation: 3 });
+    expect(count()).toBe(0);
+  });
+
+  it("端口还没打开就急停，不叫人断电", async () => {
+    await show();
+    await pick("simulatedTwinjoy");
+    await backend.push({ connection: "connecting", device: "simulatedTwinjoy" });
+    backend.replies.gamepad_ended = () => null;
+    await userEvent.click(screen.getByRole("button", { name: /急停/ }));
+    await backend.push({ connection: "stopped" });
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toMatch(/没有发送过任何按键/));
+    expect(screen.getByRole("alert").textContent).not.toMatch(/电|无法确认/);
   });
 
   it("急停后换设备类型，不留下急停的结果和停用状态", async () => {

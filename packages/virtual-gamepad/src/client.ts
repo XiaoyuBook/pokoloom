@@ -153,7 +153,7 @@ export interface ControllerClient {
   /** 原子清空后端手动输入、作废旧凭据并换发新凭据，使旧在途包不能再改动位移基准。 */
   reattach(): Promise<void>;
   /** 不经过普通输入队列，任何时候都可调用，重复调用无副作用。 */
-  emergencyStop(): Promise<StopResult>;
+  emergencyStop(): Promise<StopResult | null>;
 }
 
 /** 前端在有输入时重发快照的间隔。 */

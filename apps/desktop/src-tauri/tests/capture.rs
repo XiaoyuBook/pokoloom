@@ -570,7 +570,7 @@ fn a_blocked_picture_never_delays_the_emergency_stop() {
             let result = pad.ended();
             let took = start.elapsed();
             done.store(true, SeqCst);
-            assert_eq!(result, Release::FirmwareProcessed);
+            assert_eq!(result, Some(Release::FirmwareProcessed));
             assert!(sent < ms(20) && took < ms(500), "{sent:?} {took:?}");
         });
         link.inject(Injection::Unplug);

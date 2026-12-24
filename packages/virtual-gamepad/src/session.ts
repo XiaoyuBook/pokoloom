@@ -27,9 +27,11 @@ export const DEFAULT_LOCK_MS = 2 * 60_000;
 /** 锁定发出后这么久还没在设备上生效，就不再当作锁定。 */
 export const LOCK_CONFIRM_MS = 1000;
 
-function moreSevere(a: StopResult | null, b: StopResult): StopResult {
+function moreSevere(a: StopResult | null, b: StopResult | null): StopResult | null {
+  if (a === null) return b;
+  if (b === null) return a;
   const severity = { firmwareProcessed: 1, hostWritten: 2, unconfirmed: 3 };
-  return a && severity[a] > severity[b] ? a : b;
+  return severity[a] > severity[b] ? a : b;
 }
 
 export type SessionNotice = "submitFailed" | "oppositeDirections" | "busy" | "detached" | "lockLost" | "commandFailed";
@@ -42,7 +44,8 @@ export type StopView =
   | {
       readonly phase: "done";
       readonly cause: "emergencyStop" | "disconnect" | "linkLost";
-      readonly result: StopResult;
+      /** 为 null 表示急停时设备还没有打开过，没有发送过任何按键。 */
+      readonly result: StopResult | null;
       readonly holdsOnLinkLoss?: boolean | undefined;
     };
 
@@ -95,8 +98,9 @@ export class GamepadSession {
   #reattaching: number | null = null;
   /** 急停跨代生效，只有显式重连成功且该代中立已接受才能解除。 */
   #stopRequested = false;
-  #stopping: Promise<StopResult> | null = null;
-  #localStop: StopResult | null = null;
+  #stopping: Promise<StopResult | null> | null = null;
+  /** 后端没有给出报告时，急停调用自己的结果。 */
+  #localStop: Extract<StopView, { phase: "done" }> | null = null;
   #lockMode = false;
   /** 每个锁定发出的时刻；后端确认生效后记为 null。 */
   #lockSentAt = new Map<number, number | null>();
@@ -236,9 +240,12 @@ export class GamepadSession {
   }
 
   /** 从不抛出异常。后端报错或超时一律算无法确认。 */
-  emergencyStop(): Promise<StopResult> {
+  emergencyStop(): Promise<StopResult | null> {
     this.#newIntent();
     if (this.#stopping) return this.#stopping;
+    const { device } = this.#controller;
+    // 现在就记下：等到时限时连接可能已经没了，而断线后会一直按着的设备要警告得更重。
+    const holdsOnLinkLoss = device?.capabilities.holdsOnLinkLoss;
     this.#stopRequested = true;
     this.#clearInput();
     // 急停只丢弃未发送的位移，不回退已发出的位移坐标。
@@ -253,7 +260,12 @@ export class GamepadSession {
       .then((result) => {
         clearTimeout(timer);
         this.#stopping = null;
-        this.#localStop = moreSevere(this.#localStop, result);
+        this.#localStop = {
+          phase: "done",
+          cause: "emergencyStop",
+          result: this.#localStop ? moreSevere(this.#localStop.result, result) : result,
+          holdsOnLinkLoss: holdsOnLinkLoss ?? this.#localStop?.holdsOnLinkLoss,
+        };
         this.#emit();
         return result;
       });
@@ -607,11 +619,20 @@ export class GamepadSession {
         connection === "stopped" &&
         release?.cause === "emergencyStop" &&
         release.generation === this.#controller.generation;
+      if (reported) {
+        return {
+          phase: "done",
+          cause: "emergencyStop",
+          result: moreSevere(this.#localStop?.result ?? null, release.result),
+          holdsOnLinkLoss: release.holdsOnLinkLoss,
+        };
+      }
+      if (this.#localStop !== null) return this.#localStop;
       return {
         phase: "done",
         cause: "emergencyStop",
-        result: reported ? moreSevere(this.#localStop, release.result) : this.#localStop ?? "unconfirmed",
-        holdsOnLinkLoss: reported ? release.holdsOnLinkLoss : device?.capabilities.holdsOnLinkLoss,
+        result: "unconfirmed",
+        holdsOnLinkLoss: device?.capabilities.holdsOnLinkLoss,
       };
     }
     if (connection === "connecting") return null;

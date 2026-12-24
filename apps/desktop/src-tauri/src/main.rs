@@ -213,7 +213,7 @@ fn gamepad_end(shell: State<'_, Shared>, emergency: bool) {
     shell.gamepad_end(emergency);
 }
 #[tauri::command]
-async fn gamepad_ended(shell: State<'_, Shared>) -> Result<Release, String> {
+async fn gamepad_ended(shell: State<'_, Shared>) -> Result<Option<Release>, String> {
     let shell = Shared::clone(&shell);
     apart(move || shell.gamepad_ended()).await
 }
@@ -289,7 +289,7 @@ fn show_unreleased_warning(parent: Option<&Window>, warning: &Warning) {
     let mut dialog = MessageDialog::new()
         .set_level(MessageLevel::Warning)
         .set_title(warning.title)
-        .set_description(warning.text)
+        .set_description(&warning.text)
         .set_buttons(MessageButtons::OkCustom(warning.button.into()));
     if let Some(window) = parent {
         dialog = dialog.set_parent(window);
@@ -361,10 +361,14 @@ fn main() {
             }
         })
         .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                api.prevent_close();
-                let shell = window.state::<Shared>();
-                shell.close_requested(ClosingWindow(window.clone()));
+            let shell = window.state::<Shared>();
+            match event {
+                WindowEvent::CloseRequested { api, .. } => {
+                    api.prevent_close();
+                    shell.close_requested(ClosingWindow(window.clone()));
+                }
+                WindowEvent::Focused(true) => shell.focused(),
+                _ => {}
             }
         })
         .invoke_handler(tauri::generate_handler![

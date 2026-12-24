@@ -9,6 +9,7 @@ import {
   type StopResult,
 } from "../src/client.ts";
 import { isNeutral } from "../src/input-hub.ts";
+import { describeStop } from "../src/labels.ts";
 import { MOCK_EASYCON, MOCK_TWINJOY, MockControllerClient, type MockFaults } from "../src/mock-client.ts";
 import {
   DEFAULT_LOCK_MS,
@@ -1014,6 +1015,20 @@ describe("急停", () => {
     await session.connect("gamepad");
     await wait(0);
     expect(session.getView()).toMatchObject({ ready: true, stop: null, locks: [] });
+  });
+
+  it.each([
+    [MOCK_EASYCON, true],
+    [MOCK_TWINJOY, false],
+  ])("超过时限没有结果时，按设备断线后会不会松键给出警告（%#）", async (device, holds) => {
+    const client = new RecordingClient(device);
+    const { session } = await connected(client);
+    client.faults.stop = "hang";
+    void session.emergencyStop();
+    await wait(STOP_TIMEOUT_MS);
+    const report = describeStop(session.getView())!;
+    expect(report.result).toBe("unconfirmed");
+    expect(/不会自己松键.*拔掉开发板的电/.test(report.next)).toBe(holds);
   });
 
   it("等待结果时重复按下不会再发一次", async () => {

@@ -7,9 +7,9 @@ use input_port::port::Error as PortError;
 use input_port::sim::{Injection, SimLink};
 use pokoloom_desktop::capture::{self, Capture};
 use pokoloom_desktop::gamepad::{
-    DeviceKind, EndCause, Mode, Phase, Rejection, Release, ReleaseReport,
+    DeviceKind, EndCause, Mode, Phase, Rejection, Release, ReleaseReport, Unreleased,
 };
-use pokoloom_desktop::shell::{Closing, Dialogs, Shell, Warning, close_warning};
+use pokoloom_desktop::shell::{Closing, Dialogs, Shell, Warning, close_warnings};
 use pokoloom_desktop::workspace::Workspace;
 use rig::*;
 use serde_json::Value;
@@ -23,7 +23,7 @@ use video_hub::{CaptureCancellation, CaptureSource, RawFrame, VideoError};
 
 on_each_board! {
     every_dialog_waits_for_a_confirmed_release
-    closing_warns_exactly_when_the_last_release_is_unconfirmed
+    closing_warns_exactly_when_a_release_is_unconfirmed
     closing_while_connecting_asks_at_once
     a_page_load_releases_everything
     closing_releases_the_capture_device_after_the_buttons
@@ -307,7 +307,8 @@ struct FakeWindow {
     answer: Option<&'static str>,
     /// 询问提示停在屏幕上，供测试在 `Asking` 期间注入并发操作。
     hold_ask: Arc<AtomicBool>,
-    warned: Arc<Mutex<Option<&'static str>>>,
+    /// 依次弹出的提醒的标题。
+    warned: Arc<Mutex<Vec<&'static str>>>,
     /// 断电提醒停在屏幕上，等用户回答。
     unanswered: Arc<AtomicBool>,
     closes: Arc<AtomicBool>,
@@ -371,7 +372,7 @@ impl Closing for FakeWindow {
         self.answer.map(str::to_owned)
     }
     fn warn_not_released(&self, warning: &Warning) {
-        *self.warned.lock().unwrap() = Some(warning.title);
+        self.warned.lock().unwrap().push(warning.title);
         self.push("warn");
         while self.unanswered.load(Ordering::SeqCst) {
             thread::sleep(ms(1));
@@ -383,47 +384,94 @@ impl Closing for FakeWindow {
     }
 }
 
-/// 按键可能还按着时，文案必须让人断电，断线后不会自己松键的设备说得更重。
-/// 只有固件回报过松键才不提醒，任何说法都不能是「已确认松开」。
+/// 按键可能还按着时，文案必须说明是哪一台、让人断电，断线后不会自己松键的设备说得更重。
+/// 只有固件回报过松键才不提醒，任何说法都不能是「已确认松开」。多台时最要紧的在前。
 #[test]
-fn close_warnings_never_claim_a_release() {
-    let texts = [Release::HostWritten, Release::Unconfirmed].map(|result| {
-        [false, true].map(|holds_on_link_loss| {
-            let mut report = ReleaseReport {
-                generation: 1,
-                device: DeviceKind::Easycon,
-                cause: EndCause::Disconnect,
-                result: Release::FirmwareProcessed,
-                holds_on_link_loss,
-            };
-            assert_eq!(close_warning(&report), None);
-            report.result = result;
-            let Warning {
-                title,
-                text,
-                button,
-            } = close_warning(&report).unwrap();
-            let all = format!("{title}{text}{button}");
-            assert!(!all.contains("已确认"), "{all}");
-            assert!(all.contains("电"), "{all}");
-            assert_eq!(all.contains("不会自己松键"), holds_on_link_loss, "{all}");
-            all
-        })
-    });
-    assert!(texts[1][1].contains("很可能还按着") && texts[1][1].contains("立即拔掉"));
+fn close_warnings_name_the_device_and_never_claim_a_release() {
+    let left = |port: &str, device, result, holds_on_link_loss| Unreleased {
+        port: port.into(),
+        report: ReleaseReport {
+            generation: 1,
+            device,
+            cause: EndCause::Disconnect,
+            result,
+            holds_on_link_loss,
+        },
+    };
+    use DeviceKind::{Easycon, Twinjoy};
+    let warnings = close_warnings(vec![
+        left("COM1", Twinjoy, Release::FirmwareProcessed, false),
+        left("COM2", Twinjoy, Release::HostWritten, false),
+        left("COM3", Easycon, Release::HostWritten, true),
+        left("COM4", Twinjoy, Release::Unconfirmed, false),
+        left("COM5", Easycon, Release::Unconfirmed, true),
+    ]);
+    let named: Vec<_> = warnings
+        .iter()
+        .map(|warning| warning.text.split_once('：').unwrap().0)
+        .collect();
+    assert_eq!(
+        named,
+        [
+            "COM5 上的伊机控开发板",
+            "COM4 上的 TwinJoy",
+            "COM3 上的伊机控开发板",
+            "COM2 上的 TwinJoy"
+        ]
+    );
+    for (warning, holds) in warnings.iter().zip([true, false, true, false]) {
+        let Warning {
+            title,
+            text,
+            button,
+        } = warning;
+        let all = format!("{title}{text}{button}");
+        assert!(!all.contains("已确认"), "{all}");
+        assert!(all.contains("电"), "{all}");
+        assert_eq!(all.contains("不会自己松键"), holds, "{all}");
+    }
+    assert_eq!(warnings[0].title, "按键很可能还按着");
+    assert!(warnings[0].text.contains("立即拔掉"));
 }
 
-/// 最近一次松键没有得到固件确认、之后也没有重新连上过，关窗前必定提醒；
+/// 有开发板没有回报过松键、之后也没有重新连上过，关窗前必定提醒；
 /// 不论有没有未保存的改动、先前是否点过「返回」、重复点了几次关闭。其他情况不提醒。
-fn closing_warns_exactly_when_the_last_release_is_unconfirmed<B: Board>() {
+fn closing_warns_exactly_when_a_release_is_unconfirmed<B: Board>() {
     type Scene<B> = (&'static str, fn(&Rig<B>), bool);
     fn unplug<B: Board>(rig: &Rig<B>) {
         holding(rig);
         rig.link().unplug();
         rig.until("断线", |view| view.connection == Phase::Disconnected);
     }
-    let scenes: [Scene<B>; 9] = [
+    let scenes: [Scene<B>; 12] = [
         ("从没连接过", |_| {}, false),
+        (
+            "从没打开过端口就急停",
+            |rig| {
+                *rig.bench.refuse.lock().unwrap() = Some(io::ErrorKind::NotConnected);
+                rig.gamepad
+                    .connect(B::KIND, "COM3".into(), Mode::Gamepad)
+                    .unwrap();
+                rig.end(EndCause::EmergencyStop);
+            },
+            false,
+        ),
+        (
+            "断线后改连模拟设备",
+            |rig| {
+                unplug(rig);
+                rig.connect_to(B::SIMULATED, "", Mode::Gamepad);
+            },
+            true,
+        ),
+        (
+            "断线后改连别的端口",
+            |rig| {
+                unplug(rig);
+                rig.connect_to(B::KIND, "COM12", Mode::Gamepad);
+            },
+            true,
+        ),
         ("正按着键", holding, false),
         (
             "写入卡住",
@@ -448,7 +496,7 @@ fn closing_warns_exactly_when_the_last_release_is_unconfirmed<B: Board>() {
             |rig| {
                 holding(rig);
                 let result = rig.end(EndCause::EmergencyStop);
-                assert_eq!(result, B::BEST);
+                assert_eq!(result, Some(B::BEST));
             },
             false,
         ),
@@ -487,7 +535,7 @@ fn closing_warns_exactly_when_the_last_release_is_unconfirmed<B: Board>() {
     for (name, arrange, unconfirmed) in scenes {
         // 伊机控的固件从不回报，连接过就都要提醒，只是轻重不同。
         let title = match (name, unconfirmed, B::HOLDS) {
-            ("从没连接过", ..) | (_, false, false) => None,
+            ("从没连接过" | "从没打开过端口就急停", ..) | (_, false, false) => None,
             // 伊机控会接着写归中，这次写得出去。
             ("写入卡住", _, true) => Some("请看一眼游戏画面"),
             (_, true, false) => Some("无法确认是否松键"),
@@ -527,12 +575,20 @@ fn closing_warns_exactly_when_the_last_release_is_unconfirmed<B: Board>() {
             }
             window.unanswered.store(false, Ordering::SeqCst);
             wait(&rig, "关闭", || window.seen("destroy"));
-            let expected: Vec<_> = [(unsaved, "ask"), (warns, "warn"), (true, "destroy")]
-                .into_iter()
-                .filter_map(|(shown, what)| shown.then_some(what))
-                .collect();
+            // 伊机控换过端口，正常断开的那一台也要看一眼。
+            let twice = name == "断线后改连别的端口" && B::HOLDS;
+            let expected: Vec<_> = [
+                (unsaved, "ask"),
+                (warns, "warn"),
+                (twice, "warn"),
+                (true, "destroy"),
+            ]
+            .into_iter()
+            .filter_map(|(shown, what)| shown.then_some(what))
+            .collect();
             assert_eq!(*window.log.lock().unwrap(), expected, "{name}");
-            assert_eq!(*window.warned.lock().unwrap(), title, "{name}");
+            let warned = window.warned.lock().unwrap();
+            assert_eq!(warned.first().copied(), title, "{name}");
             rig.bench.hold.store(false, Ordering::SeqCst);
         }
     }
@@ -592,7 +648,7 @@ fn unresponsive_frontend_times_out_to_conservative_prompt_without_blocking_estop
     assert!(start.elapsed() < ms(50));
     assert_eq!(
         rig.during(|| shell.gamepad_ended()),
-        Release::FirmwareProcessed
+        Some(Release::FirmwareProcessed)
     );
     assert_eq!(rig.gamepad.state().connection, Phase::Stopped);
 
@@ -709,6 +765,60 @@ fn closing_while_connecting_asks_at_once<B: Board>() {
     rig.end(EndCause::Disconnect);
 }
 
+/// 对话框线程崩溃后窗口仍能关掉，断电提醒也不会因此丢掉。
+#[test]
+fn a_crashed_dialog_does_not_lock_the_window() {
+    struct Broken {
+        shell: Arc<Shell>,
+        epoch: u64,
+        ask: bool,
+        reached: Arc<AtomicBool>,
+    }
+    impl Closing for Broken {
+        fn emit_close_check(&self, token: u64) {
+            self.shell
+                .confirm_close_state(token, self.epoch, 2, self.ask);
+        }
+        fn ask_discard(&self, _: &str) -> Option<String> {
+            self.reached.store(true, Ordering::SeqCst);
+            assert!(!self.ask, "测试：询问时崩溃");
+            Some("不保存并退出".into())
+        }
+        fn warn_not_released(&self, _: &Warning) {
+            self.reached.store(true, Ordering::SeqCst);
+            panic!("测试：提醒时崩溃");
+        }
+        fn destroy(&self) -> bool {
+            unreachable!()
+        }
+    }
+    for ask in [true, false] {
+        let rig = Rig::<SimLink>::new();
+        let shell = Arc::new(shell_with(&rig, &bars()));
+        holding(&rig);
+        rig.link().unplug();
+        rig.until("断线", |view| view.connection == Phase::Disconnected);
+        let epoch = shell.begin_close_session();
+        shell.set_unsaved(epoch, 1, ask);
+        let reached = Arc::<AtomicBool>::default();
+        let broken = Broken {
+            shell: shell.clone(),
+            epoch,
+            ask,
+            reached: reached.clone(),
+        };
+        shell.close_requested(broken);
+        wait(&rig, "对话框", || reached.load(Ordering::SeqCst));
+        let window = FakeWindow::responding(&shell, epoch, 3, ask, Some("不保存并退出"));
+        wait(&rig, "再次关闭", || {
+            shell.close_requested(window.clone());
+            window.seen("destroy")
+        });
+        assert!(window.seen("warn"));
+        assert!(!rig.gamepad.state().operating, "不再挡着输入");
+    }
+}
+
 /// 窗口没能关掉时可以再试。
 #[test]
 fn a_failed_close_can_be_retried() {
@@ -762,8 +872,15 @@ fn leaving_without_a_window_releases_first<B: Board>() {
     let shell = shell_with(&rig, &capture);
     holding(&rig);
     let warned = AtomicUsize::new(0);
-    let release = rig.during(|| shell.exit_with(|_| void_inc(&warned)));
-    assert_eq!(release.map(|r| r.result), Some(B::BEST));
+    let unreleased = rig.during(|| shell.exit_with(|_| void_inc(&warned)));
+    assert_eq!(
+        unreleased.iter().map(|u| u.report.result).collect::<Vec<_>>(),
+        if B::BEST == Release::FirmwareProcessed {
+            vec![]
+        } else {
+            vec![B::BEST]
+        }
+    );
     assert_eq!(
         warned.load(Ordering::SeqCst),
         usize::from(B::BEST != Release::FirmwareProcessed)
@@ -783,13 +900,21 @@ fn leaving_without_a_window_releases_first<B: Board>() {
     rig2.until("断线", |v| v.connection == Phase::Disconnected);
     let warned2 = AtomicUsize::new(0);
     assert_eq!(
-        shell2.exit_with(|_| void_inc(&warned2)).map(|r| r.result),
-        Some(Release::Unconfirmed)
+        shell2
+            .exit_with(|_| void_inc(&warned2))
+            .iter()
+            .map(|u| u.report.result)
+            .collect::<Vec<_>>(),
+        vec![Release::Unconfirmed]
     );
     assert_eq!(warned2.load(Ordering::SeqCst), 1);
     assert_eq!(
-        shell2.exit_with(|_| void_inc(&warned2)).map(|r| r.result),
-        Some(Release::Unconfirmed)
+        shell2
+            .exit_with(|_| void_inc(&warned2))
+            .iter()
+            .map(|u| u.report.result)
+            .collect::<Vec<_>>(),
+        vec![Release::Unconfirmed]
     );
     assert_eq!(
         warned2.load(Ordering::SeqCst),
@@ -808,7 +933,7 @@ fn leaving_waits_for_the_buttons_before_touching_the_capture_device() {
     let capture = watching();
     let shell = shell_with(&rig, &capture);
     holding(&rig);
-    rig.link().inject(Injection::Block(ms(60_000)));
+    rig.link().block(ms(60_000));
     thread::scope(|scope| {
         let leaving = scope.spawn(|| shell.exit());
         while rig.gamepad.state().connection == Phase::Connected {

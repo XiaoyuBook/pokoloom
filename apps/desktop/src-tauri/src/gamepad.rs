@@ -69,6 +69,13 @@ impl DeviceKind {
             Self::Easycon | Self::SimulatedEasycon => Board::EasyCon,
         }
     }
+    /// 没有硬件，也就没有电可断。
+    pub fn is_simulated(self) -> bool {
+        match self {
+            Self::Twinjoy | Self::Easycon => false,
+            Self::SimulatedTwinjoy | Self::SimulatedEasycon => true,
+        }
+    }
 }
 
 /// 枚举端口和打开设备。测试换成受控的模拟设备。
@@ -178,6 +185,29 @@ pub struct ReleaseReport {
     /// 见 `CapabilityView`。连接结束后能力就没有了，警告的轻重仍取决于它。
     pub holds_on_link_loss: bool,
 }
+/// 一块固件没有回报过松键的开发板。只有同一块重新连上才能消去，换别的设备不算。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unreleased {
+    /// 只在本机的提醒里用来说明是哪一块，不推送给界面。
+    pub port: String,
+    pub report: ReleaseReport,
+}
+/// 推送给界面的部分，不含端口名。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct UnreleasedView {
+    pub device: DeviceKind,
+    pub cause: EndCause,
+    pub result: Release,
+    pub holds_on_link_loss: bool,
+    /// 就是 `View::release` 说的那一次，界面不用说两遍。
+    pub latest: bool,
+}
+impl Unreleased {
+    fn is(&self, kind: DeviceKind, port: &str) -> bool {
+        self.report.device == kind && self.port == port
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CapabilityView {
@@ -267,7 +297,10 @@ pub struct View {
     pub operating: bool,
     /// 自动施工正在使用设备。
     pub occupied: bool,
+    /// 最近一次松键的结果。急停时端口还没有打开过，就没有结果。
     pub release: Option<ReleaseReport>,
+    /// 固件没有回报过松键的开发板，包括上面这一次，不论后来又连了什么。
+    pub unreleased: Vec<UnreleasedView>,
     pub error: Option<&'static str>,
 }
 
@@ -485,7 +518,19 @@ struct Live {
     grant: ManualGrant,
     watch: StatusWatch,
     kind: DeviceKind,
+    port_name: String,
     capabilities: Capabilities,
+}
+impl Live {
+    fn report(&self, generation: u64, cause: EndCause, result: Release) -> ReleaseReport {
+        ReleaseReport {
+            generation,
+            device: self.kind,
+            cause,
+            result,
+            holds_on_link_loss: holds(&self.capabilities),
+        }
+    }
 }
 struct Slot {
     phase: Phase,
@@ -511,10 +556,25 @@ struct Slot {
     modal_holds: BTreeSet<u64>,
     next_modal_hold: u64,
     release: Option<ReleaseReport>,
+    /// `release` 说的是哪个端口上的设备。
+    released: String,
+    unreleased: Vec<Unreleased>,
     error: Option<&'static str>,
     last: Option<View>,
 }
 impl Slot {
+    /// 记下一次松键的结果。
+    fn record(&mut self, port: &str, report: ReleaseReport) {
+        self.release = Some(report);
+        port.clone_into(&mut self.released);
+        self.unreleased.retain(|old| !old.is(report.device, port));
+        if report.result != Release::FirmwareProcessed && !report.device.is_simulated() {
+            self.unreleased.push(Unreleased {
+                port: port.to_owned(),
+                report,
+            });
+        }
+    }
     fn block(&mut self) {
         self.blocked += 1;
         // 设备不支持而直接拒绝的操作不会经过驱动，也要先松开。
@@ -574,6 +634,16 @@ impl Slot {
             operating: self.blocked > 0,
             occupied: owner == Some(Owner::Automation),
             release: self.release,
+            unreleased: (self.unreleased.iter())
+                .map(|one| UnreleasedView {
+                    device: one.report.device,
+                    cause: one.report.cause,
+                    result: one.report.result,
+                    holds_on_link_loss: one.report.holds_on_link_loss,
+                    latest: (self.release)
+                        .is_some_and(|latest| one.is(latest.device, &self.released)),
+                })
+                .collect(),
             error: self.error,
         }
     }
@@ -644,6 +714,8 @@ impl Gamepad {
                 modal_holds: BTreeSet::new(),
                 next_modal_hold: 0,
                 release: None,
+                released: String::new(),
+                unreleased: Vec::new(),
                 error: None,
                 last: None,
             }),
@@ -679,6 +751,13 @@ impl Gamepad {
     }
     pub fn last_release(&self) -> Option<ReleaseReport> {
         self.slot().release
+    }
+    pub(crate) fn last_unreleased(&self) -> Option<Unreleased> {
+        let slot = self.slot();
+        slot.release.map(|report| Unreleased {
+            port: slot.released.clone(),
+            report,
+        })
     }
     fn publish(&self, (view, changed): (View, bool)) -> View {
         if changed {
@@ -743,6 +822,14 @@ impl Gamepad {
             Self::refresh(&mut slot)
         };
         self.publish(latest);
+    }
+    /// 窗口重新回到前台。隐藏期间界面可能已经崩溃，不能再按隐藏时的长时限等；
+    /// 还活着的界面会在短时限内继续提交。
+    pub fn shown(&self) {
+        let mut slot = self.slot();
+        if std::mem::take(&mut slot.hidden) {
+            slot.seen = Instant::now();
+        }
     }
     /// 提交一份完整输入。不等设备，核对会话标识与提交在同一把锁内。
     /// 保留 `serde_json::Value` 入口：反序列化失败（含 NaN/多余字段）时立即 `slot.clear()`。
@@ -828,17 +915,18 @@ impl Gamepad {
             slot.attempt
         };
         let this = self.clone();
+        let name = port.clone();
         let spawned = thread::Builder::new()
             .name("gamepad-connect".into())
             .spawn(move || this.run_connect(attempt_id, kind, &port, mode));
         if spawned.is_err() {
-            self.fail(attempt_id, kind, "device_internal", None);
+            self.fail(attempt_id, kind, &name, "device_internal", None);
         }
         Ok(self.state())
     }
-    fn run_connect(&self, attempt_id: u64, kind: DeviceKind, port: &str, mode: Mode) {
+    fn run_connect(&self, attempt_id: u64, kind: DeviceKind, name: &str, mode: Mode) {
         let _op = lock(&self.0.ops);
-        let (port, grant) = match self.0.backend.open(kind, port) {
+        let (port, grant) = match self.0.backend.open(kind, name) {
             Ok(opened) => opened,
             Err(error) => {
                 let (code, release) = match error {
@@ -849,7 +937,7 @@ impl Gamepad {
                     ConnectError::Policy(error) => (policy_code(error), None),
                     ConnectError::Thread => ("device_internal", None),
                 };
-                return self.fail(attempt_id, kind, code, release);
+                return self.fail(attempt_id, kind, name, code, release);
             }
         };
         let aborted_early = {
@@ -866,7 +954,7 @@ impl Gamepad {
         };
         if aborted_early {
             let closed = port.close();
-            return self.fail(attempt_id, kind, "device_stopped", Some(closed.release));
+            return self.fail(attempt_id, kind, name, "device_stopped", Some(closed.release));
         }
         let watch = port.status();
         let ready = port
@@ -886,7 +974,7 @@ impl Gamepad {
                 let ended = port.wait_closed(Duration::ZERO);
                 let release = port.close().release;
                 let code = ended.map_or(code, |closed| close_code(closed.reason));
-                return self.fail(attempt_id, kind, code, Some(release));
+                return self.fail(attempt_id, kind, name, code, Some(release));
             }
         };
         self.0.backend.before_connected();
@@ -909,6 +997,7 @@ impl Gamepad {
                 slot.ui += 1;
                 slot.seen = Instant::now();
                 slot.release = None;
+                slot.unreleased.retain(|old| !old.is(kind, name));
                 slot.sides = [host.left_ready, host.right_ready];
                 slot.lease = Some(Arc::new(lease));
                 slot.live = Some(Arc::new(Live {
@@ -916,6 +1005,7 @@ impl Gamepad {
                     grant,
                     watch: watch.clone(),
                     kind,
+                    port_name: name.to_owned(),
                     capabilities,
                 }));
                 self.0.settled.notify_all();
@@ -928,7 +1018,7 @@ impl Gamepad {
                 // 连接完成瞬间恰逢急停、取消或窗口关闭：安全归中并关闭端口，绝不发布 Connected。
                 drop(lease);
                 let closed = port.close();
-                return self.fail(attempt_id, kind, "device_stopped", Some(closed.release));
+                return self.fail(attempt_id, kind, name, "device_stopped", Some(closed.release));
             }
         };
         self.state();
@@ -942,7 +1032,15 @@ impl Gamepad {
         }
     }
     /// 没有连上。此前只发送过松键，所以只在用户主动急停时报告松键结果。
-    fn fail(&self, attempt_id: u64, kind: DeviceKind, code: &'static str, release: Option<StopResult>) {
+    /// `release` 为空表示端口没有打开过，这次什么也没有发送。
+    fn fail(
+        &self,
+        attempt_id: u64,
+        kind: DeviceKind,
+        port: &str,
+        code: &'static str,
+        release: Option<StopResult>,
+    ) {
         {
             let mut slot = self.slot();
             if slot.attempt != attempt_id || slot.phase != Phase::Connecting {
@@ -959,15 +1057,26 @@ impl Gamepad {
                 Some(EndCause::Disconnect) => {}
                 Some(EndCause::EmergencyStop) => {
                     slot.phase = Phase::Stopped;
+                    let generation = slot.generation;
                     // 这次没有发送过按键，但同一块开发板可能还留着上次断线时的。
-                    let held = |last: ReleaseReport| last.device == kind && last.holds_on_link_loss;
-                    slot.release = Some(ReleaseReport {
-                        generation: slot.generation,
-                        device: kind,
-                        cause: EndCause::EmergencyStop,
-                        result: release.unwrap_or(StopResult::Unconfirmed).into(),
-                        holds_on_link_loss: slot.release.is_some_and(held),
-                    });
+                    let mut old = slot.unreleased.iter().filter(|old| old.is(kind, port));
+                    let old = old.next().map(|old| old.report);
+                    match release {
+                        Some(result) => {
+                            let report = ReleaseReport {
+                                generation,
+                                device: kind,
+                                cause: EndCause::EmergencyStop,
+                                result: result.into(),
+                                holds_on_link_loss: old.is_some_and(|old| old.holds_on_link_loss),
+                            };
+                            slot.record(port, report);
+                        }
+                        None => {
+                            slot.release = old.map(|old| ReleaseReport { generation, ..old });
+                            port.clone_into(&mut slot.released);
+                        }
+                    }
                 }
             }
             self.0.settled.notify_all();
@@ -1014,13 +1123,12 @@ impl Gamepad {
             if ending.is_none() {
                 slot.error = Some(close_code(closed.reason));
             }
-            slot.release = Some(ReleaseReport {
+            let report = live.report(
                 generation,
-                device: live.kind,
-                cause: ending.unwrap_or(EndCause::LinkLost),
-                result: closed.release.into(),
-                holds_on_link_loss: holds(&live.capabilities),
-            });
+                ending.unwrap_or(EndCause::LinkLost),
+                closed.release.into(),
+            );
+            slot.record(&live.port_name, report);
             self.0.settled.notify_all();
             (slot.lease.take(), slot.live.take(), live)
         };
@@ -1046,8 +1154,9 @@ impl Gamepad {
             stop.request();
         }
     }
-    /// 等 `request_end` 的结果，最多约 2.5 秒。没有结果时如实返回无法确认。
-    pub fn ended(&self) -> Release {
+    /// 等 `request_end` 的结果，最多约 2.5 秒。没有结果时如实返回无法确认；
+    /// 端口没有打开过、也没有要提醒的旧结果时返回空。
+    pub fn ended(&self) -> Option<Release> {
         let generation = {
             let slot = self.slot();
             slot.live.is_some().then_some(slot.generation)
@@ -1067,30 +1176,31 @@ impl Gamepad {
             .unwrap_or_else(PoisonError::into_inner)
             .0;
         match (slot.phase, slot.release) {
-            (Phase::Disconnected | Phase::Stopped, Some(report)) => report.result,
-            _ => Release::Unconfirmed,
+            (Phase::Disconnected | Phase::Stopped, report) => report.map(|report| report.result),
+            (Phase::Connecting | Phase::Connected, _) => Some(Release::Unconfirmed),
         }
     }
-    /// 退出前调用：断开设备，返回最近一次松键的报告，从没连接过时返回空。总时限同 `ended`。
-    ///
-    /// 此前已经断线或急停时，返回的就是那一次的结果，直到重新连上才作废。
-    pub fn shut_down(&self) -> Option<ReleaseReport> {
+    /// 退出前调用：断开设备，返回固件没有回报过松键的开发板，包括之前断线或急停的。
+    /// 总时限同 `ended`。
+    pub fn shut_down(&self) -> Vec<Unreleased> {
         // 先请求再看状态，正好在此时连上的也会断开。
         self.request_end(EndCause::Disconnect);
+        // 还在握手时没有发送过按键，退出时由系统关闭端口，不必等。
+        let live = self.slot().live.is_some();
+        if live {
+            self.ended();
+        }
         let slot = self.slot();
-        if let Some(live) = slot.live.clone() {
-            let generation = slot.generation;
-            drop(slot);
-            return Some(ReleaseReport {
-                generation,
-                device: live.kind,
-                cause: EndCause::Disconnect,
-                result: self.ended(),
-                holds_on_link_loss: holds(&live.capabilities),
+        let mut unreleased = slot.unreleased.clone();
+        // 等到时限也没有断开。
+        if let Some(live) = slot.live.as_ref().filter(|live| !live.kind.is_simulated()) {
+            let result = Release::Unconfirmed;
+            unreleased.push(Unreleased {
+                port: live.port_name.clone(),
+                report: live.report(slot.generation, EndCause::Disconnect, result),
             });
         }
-        // 还在握手时没有发送过按键，退出时由系统关闭端口，不必等。
-        slot.release
+        unreleased
     }
 
     // ---- 自动施工交接缝（供 M1 与占用拒绝测试使用） ----
@@ -1167,7 +1277,7 @@ impl Gamepad {
             return None;
         }
         self.request_end(EndCause::EmergencyStop);
-        Some(self.ended())
+        Some(self.ended().unwrap_or(Release::Unconfirmed))
     }
 
     // ---- 设备操作 ----

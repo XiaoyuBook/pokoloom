@@ -52,7 +52,7 @@ export function App({ gamepad, devices, capture }: Props) {
   return (
     <div className="pl-app" data-page={route}>
       <StatusBar gamepad={gamepad} syncUncertain={files.syncUncertain} capture={capture} />
-      <StopResultBanner gamepad={gamepad} />
+      <StopResultBanner gamepad={gamepad} devices={devices} />
       <nav className="pl-app-nav" aria-label="页面" inert={files.question !== null}>
         {ROUTES.map((r) => (
           <a key={r.id} href={href(r.id)} aria-current={r.id === route ? "page" : undefined}>

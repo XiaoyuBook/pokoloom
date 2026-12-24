@@ -157,6 +157,8 @@ export interface GamepadView {
   operating: boolean;
   occupied: boolean;
   release: (ReleaseReport & { device: DeviceKind }) | null;
+  /** 固件没有回报过松键的开发板，不论后来又连了什么。`latest` 就是上面这一次。 */
+  unreleased: (Omit<ReleaseReport, "generation"> & { device: DeviceKind; latest: boolean })[];
   error: string | null;
 }
 

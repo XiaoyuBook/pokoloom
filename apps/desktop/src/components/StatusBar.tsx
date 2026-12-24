@@ -1,7 +1,8 @@
-import { describeConnection, describeStop, describeStopButton } from "@pokoloom/virtual-gamepad";
+import { describeConnection, describeRelease, describeStop, describeStopButton } from "@pokoloom/virtual-gamepad";
 import type { GamepadSession } from "@pokoloom/virtual-gamepad";
 import { useSyncExternalStore } from "react";
-import type { CaptureController } from "../api";
+import { DEVICES } from "../api";
+import type { CaptureController, DeviceController } from "../api";
 import { describeCapture } from "./CapturePicker";
 
 interface Props {
@@ -56,9 +57,15 @@ export function StatusBar({ gamepad, capture, syncUncertain = false }: Props) {
   );
 }
 
+interface BannerProps {
+  gamepad: GamepadSession;
+  devices?: DeviceController | undefined;
+}
+
 /** 急停、断线之后的结果，在任何页面都能看到。 */
-export function StopResultBanner({ gamepad }: { gamepad: GamepadSession }) {
-  const report = describeStop(useSyncExternalStore(gamepad.subscribe, gamepad.getView));
+export function StopResultBanner({ gamepad, devices }: BannerProps) {
+  const view = useSyncExternalStore(gamepad.subscribe, gamepad.getView);
+  const report = describeStop(view);
   return (
     <div className="pl-app-stop-result" role="alert">
       {report && (
@@ -67,6 +74,25 @@ export function StopResultBanner({ gamepad }: { gamepad: GamepadSession }) {
           {report.next}
         </p>
       )}
+      {devices && <Unreleased devices={devices} said={report !== null && view.controller.release !== null} />}
     </div>
   );
+}
+
+/** 之前用过、没有回报过松键的开发板。换了设备也留着。`said`：最近一次已经在上面说过。 */
+function Unreleased({ devices, said }: { devices: DeviceController; said: boolean }) {
+  const { view } = useSyncExternalStore(devices.subscribe, devices.getDevices);
+  return view?.unreleased
+    .filter(({ latest }) => !(latest && said))
+    .map((release, index) => {
+      const { title, next } = describeRelease(release);
+      return (
+        <p key={index} data-result={release.result}>
+          <strong>
+            之前用的「{DEVICES[release.device].name}」，{title}
+          </strong>
+          {next}这块开发板重新连上后不再提醒。
+        </p>
+      );
+    });
 }

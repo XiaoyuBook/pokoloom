@@ -18,6 +18,15 @@
       "holdsOnLinkLoss": true,
       "result": "unconfirmed"
     },
+    "unreleased": [
+      {
+        "cause": "linkLost",
+        "device": "easycon",
+        "holdsOnLinkLoss": true,
+        "latest": true,
+        "result": "unconfirmed"
+      }
+    ],
     "version": 0
   },
   "easyconReady": {
@@ -61,6 +70,7 @@
     "occupied": false,
     "operating": false,
     "release": null,
+    "unreleased": [],
     "version": 0
   },
   "idle": {
@@ -77,6 +87,7 @@
     "occupied": false,
     "operating": false,
     "release": null,
+    "unreleased": [],
     "version": 0
   },
   "lost": {
@@ -99,6 +110,15 @@
       "holdsOnLinkLoss": false,
       "result": "unconfirmed"
     },
+    "unreleased": [
+      {
+        "cause": "linkLost",
+        "device": "twinjoy",
+        "holdsOnLinkLoss": false,
+        "latest": true,
+        "result": "unconfirmed"
+      }
+    ],
     "version": 0
   },
   "ready": {
@@ -164,6 +184,7 @@
     "occupied": false,
     "operating": false,
     "release": null,
+    "unreleased": [],
     "version": 0
   },
   "stopped": {
@@ -186,6 +207,7 @@
       "holdsOnLinkLoss": false,
       "result": "firmwareProcessed"
     },
+    "unreleased": [],
     "version": 0
   }
 }
