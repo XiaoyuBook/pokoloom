@@ -33,6 +33,13 @@ fn steer(hold: u64) -> Request {
         hold: ms(hold),
     })
 }
+fn pan(hold: u64) -> Request {
+    Request::Pan(Stick {
+        x: -700,
+        y: 250,
+        hold: ms(hold),
+    })
+}
 fn pad(button: PadButton) -> PadState {
     PadState {
         buttons: Buttons::NONE.with(button),
@@ -49,8 +56,8 @@ struct Rig {
     read_first: bool,
     /// A read failed since the port was last opened.
     read_failed: bool,
-    /// Action identity for every physical A press observed on the board.
-    applied_actions: Vec<(u64, u64)>,
+    /// Write identity for every physical A press observed on the board.
+    applied_writes: Vec<(u64, Option<u64>)>,
 }
 impl Rig {
     fn new(baud: u32) -> Self {
@@ -63,7 +70,7 @@ impl Rig {
             link: 0,
             read_first: false,
             read_failed: false,
-            applied_actions: Vec::new(),
+            applied_writes: Vec::new(),
         }
     }
     fn ready() -> (Self, Lease) {
@@ -100,13 +107,11 @@ impl Rig {
                     self.assert_neutral_since(first);
                 }
                 self.s.on_write_result(w.write_id, result, self.d.now());
-                if let Some(action_id) = w.action_id {
-                    for (_, observed) in self.d.trace().iter().skip(first) {
-                        if let Observed::Applied(p) = observed
-                            && p.buttons == A
-                        {
-                            self.applied_actions.push((w.generation, action_id));
-                        }
+                for (_, observed) in self.d.trace().iter().skip(first) {
+                    if let Observed::Applied(p) = observed
+                        && p.buttons == A
+                    {
+                        self.applied_writes.push((w.generation, w.action_id));
                     }
                 }
             }
@@ -188,6 +193,20 @@ impl Rig {
         self.d.trace().iter().map(|t| t.1).collect()
     }
 }
+
+fn pending_automatic_release() -> (Rig, Lease) {
+    let (mut r, lease) = Rig::ready();
+    r.request(&lease, steer(40)).unwrap();
+    let start = r.d.now();
+    r.run(ms(39));
+    r.d.advance_to(start + ms(40));
+    assert!(r.step());
+    r.d.advance_to(r.d.now() + ms(20));
+    assert!(r.step());
+    assert_eq!(r.s.state(), State::Releasing);
+    (r, lease)
+}
+
 const ZERO: Observed = Observed::Applied(Report::NEUTRAL);
 /// If the wire eats the last byte of the first neutral, the hello's first byte
 /// takes its place: no button, but a tilted right stick until the next neutral.
@@ -340,47 +359,67 @@ fn regression_release_survives_a_short_write() {
 #[test]
 fn regression_lost_release_byte_keeps_control_unresolved_until_reply_read() {
     let (mut r, lease) = Rig::ready();
-    r.request(&lease, steer(40)).unwrap();
+    r.request(&lease, place(1)).unwrap();
     let start = r.d.now();
-    r.run(ms(39));
+    r.run(ms(44));
     r.d.inject(Injection::LoseByte(7));
-    r.d.advance_to(start + ms(40));
+    r.d.advance_to(start + ms(45));
     assert!(r.step(), "first neutral write");
+    assert_eq!(r.s.state(), State::Releasing);
+    assert_eq!(r.request(&lease, steer(40)), Err(Error::Busy));
     assert!(r.step(), "second neutral write");
 
     assert_eq!(r.s.state(), State::Releasing);
-    assert_eq!(r.request(&lease, steer(40)), Err(Error::NotReady));
-    r.s.tick(ms(100));
-    assert_eq!(r.s.state(), State::Releasing);
-    assert!(r.s.next_io(ms(100)).is_none());
-    r.s.on_bytes(r.link, &[], start + ms(100));
-    assert_eq!(r.s.state(), State::Ready);
+    assert_eq!(r.events(), []);
+    assert_eq!(r.request(&lease, steer(40)), Err(Error::Busy));
+    assert!(r.s.next_io(start + ms(100)).is_none());
+    let read_from = r.d.now();
+    let bytes = r.d.read_at(read_from).unwrap();
+    assert_eq!(bytes, [15]);
+    r.s.on_bytes(r.link, &bytes, read_from);
+    assert_eq!(r.s.state(), State::Stopping);
+    r.run(ms(200));
+    assert_eq!(r.s.state(), State::Invalid(Fault::UnexpectedReply));
+    assert_eq!(r.d.report(), Report::NEUTRAL);
 }
 
 #[test]
 fn property_lost_release_bytes_block_automation_and_manual_interleavings() {
-    for lost in 0..=8 {
-        let (mut r, lease) = Rig::ready();
-        let start = r.d.now();
-        r.request(&lease, steer(40)).unwrap();
-        r.run(ms(39));
-        r.d.inject(Injection::LoseByte(lost));
-        r.d.advance_to(start + ms(40));
-        assert!(r.step());
-        assert!(r.step());
+    for (request, hold) in [(steer(40), 40), (pan(40), 40), (place(1), 45)] {
+        for lost in 0..8 {
+            let (mut r, lease) = Rig::ready();
+            r.request(&lease, request).unwrap();
+            let start = r.d.now();
+            r.run(ms(hold - 1));
+            r.d.inject(Injection::LoseByte(lost));
+            r.d.advance_to(start + ms(hold));
+            assert!(r.step(), "first neutral write, byte {lost}");
+            assert_eq!(r.s.state(), State::Releasing, "byte {lost}");
+            assert_eq!(
+                r.request(&lease, steer(40)),
+                Err(Error::Busy),
+                "byte {lost}"
+            );
+            assert!(r.step(), "second neutral write, byte {lost}");
+            assert_eq!(r.s.state(), State::Releasing, "byte {lost}");
+            assert!(r.s.next_io(start + ms(hold + 80)).is_none());
 
-        assert_eq!(r.s.state(), State::Releasing, "lost byte {lost}");
-        assert_eq!(r.request(&lease, steer(40)), Err(Error::NotReady));
-        r.s.tick(start + ms(89));
-        assert_eq!(r.s.state(), State::Releasing, "lost byte {lost}");
-        assert!(r.s.next_io(start + ms(89)).is_none());
-        r.s.on_bytes(r.link, &[], start + ms(89));
-        assert_eq!(r.s.state(), State::Releasing, "lost byte {lost}");
-        r.s.on_bytes(r.link, &[], start + ms(90));
-        assert_eq!(r.s.state(), State::Ready, "lost byte {lost}");
+            let read_from = r.d.now();
+            let bytes = r.d.read_at(read_from).unwrap();
+            assert_ne!(bytes.first(), Some(&0xFF), "byte {lost}: {bytes:?}");
+            r.s.on_bytes(r.link, &bytes, read_from);
+            assert_eq!(r.s.state(), State::Stopping, "byte {lost}");
+            r.run(ms(200));
+            assert_eq!(
+                r.s.state(),
+                State::Invalid(Fault::UnexpectedReply),
+                "byte {lost}"
+            );
+            assert_eq!(r.d.report(), Report::NEUTRAL, "byte {lost}");
+        }
     }
 
-    for lost in 0..=8 {
+    for lost in 0..8 {
         let (mut r, automation) = Rig::ready();
         r.s.release(&automation).unwrap();
         let manual = r.s.acquire_manual(&r.grant).unwrap();
@@ -395,15 +434,181 @@ fn property_lost_release_bytes_block_automation_and_manual_interleavings() {
         assert_eq!(r.s.state(), State::Releasing, "manual lost byte {lost}");
         assert_eq!(
             r.s.drive(&manual, pad(PadButton::Home), start),
-            Err(Error::NotReady)
+            Err(Error::Busy)
         );
-        assert_eq!(r.s.release_manual(&manual), Err(Error::NotReady));
+        assert_eq!(r.s.release_manual(&manual), Err(Error::Busy));
         assert_eq!(r.s.acquire().unwrap_err(), Error::NotReady);
-        r.s.on_bytes(r.link, &[], start + ms(50));
-        assert_eq!(r.s.state(), State::Ready, "manual lost byte {lost}");
-        r.s.release_manual(&manual).unwrap();
-        r.s.acquire().unwrap();
+        let read_from = r.d.now();
+        let bytes = r.d.read_at(read_from).unwrap();
+        assert_ne!(bytes.first(), Some(&0xFF), "manual byte {lost}: {bytes:?}");
+        r.s.on_bytes(r.link, &bytes, read_from);
+        assert_eq!(r.s.state(), State::Stopping, "manual byte {lost}");
+        r.run(ms(200));
+        assert_eq!(
+            r.s.state(),
+            State::Invalid(Fault::UnexpectedReply),
+            "manual byte {lost}"
+        );
+        assert_eq!(r.d.report(), Report::NEUTRAL, "manual byte {lost}");
     }
+
+    for lost in 0..8 {
+        let (mut r, automation) = Rig::ready();
+        r.s.release(&automation).unwrap();
+        let manual = r.s.acquire_manual(&r.grant).unwrap();
+        let start = r.d.now();
+        r.s.drive(&manual, pad(PadButton::Home), start).unwrap();
+        r.pump();
+        r.d.advance_to(start + MANUAL_KEEPALIVE);
+        r.s.tick(r.d.now());
+        assert_eq!(r.events(), [Event::ManualExpired], "expiry byte {lost}");
+        r.d.inject(Injection::LoseByte(lost));
+        assert!(r.step(), "expiry first neutral write, byte {lost}");
+        assert_eq!(r.s.state(), State::Releasing, "expiry byte {lost}");
+        assert_eq!(
+            r.s.drive(&manual, pad(PadButton::Home), r.d.now()),
+            Err(Error::Busy)
+        );
+        assert!(r.step(), "expiry second neutral write, byte {lost}");
+        let read_from = r.d.now();
+        let bytes = r.d.read_at(read_from).unwrap();
+        assert_ne!(bytes.first(), Some(&0xFF), "expiry byte {lost}: {bytes:?}");
+        r.s.on_bytes(r.link, &bytes, read_from);
+        assert_eq!(r.s.state(), State::Stopping, "expiry byte {lost}");
+        r.run(ms(200));
+        assert_eq!(
+            r.s.state(),
+            State::Invalid(Fault::UnexpectedReply),
+            "expiry byte {lost}"
+        );
+        assert_eq!(r.d.report(), Report::NEUTRAL, "expiry byte {lost}");
+    }
+}
+
+#[test]
+fn release_window_requires_real_late_read_and_preserves_lease_contract() {
+    let (mut r, lease) = pending_automatic_release();
+    let release_at = r.d.now();
+    assert_eq!(r.request(&lease, steer(40)), Err(Error::Busy));
+    assert_eq!(r.s.release(&lease), Err(Error::Busy));
+    assert_eq!(r.s.acquire().unwrap_err(), Error::NotReady);
+    assert_eq!(r.s.acquire_manual(&r.grant).unwrap_err(), Error::NotReady);
+
+    let first_read = r.d.read_at(release_at).unwrap();
+    assert_eq!(first_read, [0xFF, 0xFF]);
+    r.s.on_bytes(r.link, &first_read, release_at);
+    assert_eq!(r.s.state(), State::Releasing);
+
+    r.d.advance_to(release_at + ms(49));
+    assert!(matches!(
+        r.d.read_at(release_at + ms(49)),
+        Err(ReadFailure::Timeout)
+    ));
+    r.s.on_bytes(r.link, &[], release_at + ms(49));
+    r.s.tick(release_at + ms(80));
+    assert_eq!(r.s.state(), State::Releasing);
+
+    r.d.advance_to(release_at + ms(50));
+    assert!(matches!(
+        r.d.read_at(release_at + ms(50)),
+        Err(ReadFailure::Timeout)
+    ));
+    r.s.on_bytes(r.link, &[], release_at + ms(50));
+    assert_eq!(r.s.state(), State::Ready);
+    r.s.release(&lease).unwrap();
+    let manual = r.s.acquire_manual(&r.grant).unwrap();
+    r.s.release_manual(&manual).unwrap();
+    let new_lease = r.s.acquire().unwrap();
+    assert!(r.request(&new_lease, place(1)).is_ok());
+}
+
+#[test]
+fn reply_batches_fault_a_pending_release_without_reentering_ready() {
+    for reply in [[0xFF, 15], [15, 0xFF], [0xFE, 0xFF]] {
+        let (mut r, _lease) = pending_automatic_release();
+        r.s.on_bytes(r.link, &reply, r.d.now());
+        assert_eq!(r.s.state(), State::Stopping, "reply batch {reply:?}");
+        r.run(ms(200));
+        assert!(!matches!(r.s.state(), State::Ready | State::Releasing));
+        assert_eq!(r.d.report(), Report::NEUTRAL, "reply batch {reply:?}");
+    }
+}
+
+#[test]
+fn stale_lease_remains_stale_during_a_release_window() {
+    let (mut r, old) = Rig::ready();
+    r.s.release(&old).unwrap();
+    let current = r.s.acquire().unwrap();
+    r.request(&current, steer(40)).unwrap();
+    let start = r.d.now();
+    r.run(ms(39));
+    r.d.advance_to(start + ms(40));
+    assert!(r.step());
+    assert!(r.step());
+    assert_eq!(r.s.state(), State::Releasing);
+    assert_eq!(r.request(&old, steer(40)), Err(Error::StaleLease));
+    assert_eq!(r.s.release(&old), Err(Error::StaleLease));
+    assert_eq!(r.request(&current, steer(40)), Err(Error::Busy));
+}
+
+#[test]
+fn manual_expiry_and_explicit_neutral_do_not_cross_or_duplicate_release_events() {
+    let (mut r, automation) = Rig::ready();
+    r.s.release(&automation).unwrap();
+    let manual = r.s.acquire_manual(&r.grant).unwrap();
+    let start = r.d.now();
+    r.s.drive(&manual, pad(PadButton::Home), start).unwrap();
+    r.pump();
+
+    r.d.advance_to(start + MANUAL_KEEPALIVE - ms(20));
+    r.s.tick(r.d.now());
+    assert_eq!(r.events(), []);
+    r.s.drive(&manual, PadState::NEUTRAL, r.d.now()).unwrap();
+    assert_eq!(r.s.state(), State::Releasing);
+    assert!(r.step());
+    assert!(r.step());
+    let release_at = r.d.now();
+    assert_eq!(r.events(), []);
+    let replies = r.d.read_at(release_at).unwrap();
+    assert_eq!(replies, [0xFF, 0xFF]);
+    r.s.on_bytes(r.link, &replies, release_at);
+    r.d.advance_to(release_at + ms(50));
+    assert!(matches!(
+        r.d.read_at(release_at + ms(50)),
+        Err(ReadFailure::Timeout)
+    ));
+    r.s.on_bytes(r.link, &[], release_at + ms(50));
+    assert_eq!(r.s.state(), State::Ready);
+    assert_eq!(r.events(), []);
+    r.s.release_manual(&manual).unwrap();
+    r.s.acquire().unwrap();
+}
+
+#[test]
+fn stop_read_failure_and_disconnect_handle_a_pending_release_without_ready() {
+    let (mut r, _lease) = pending_automatic_release();
+    assert_eq!(r.stop(), None);
+    assert_eq!(r.s.state(), State::Stopping);
+    r.run(ms(200));
+    assert_eq!(r.s.state(), State::Stopped(ReleaseResult::HostWritten));
+    assert_eq!(r.d.report(), Report::NEUTRAL);
+
+    let (mut r, _lease) = pending_automatic_release();
+    r.s.read_failed(r.link, r.d.now());
+    assert_eq!(r.s.state(), State::Stopping);
+    r.run(ms(200));
+    assert_eq!(r.s.state(), State::Invalid(Fault::Read));
+    assert_eq!(r.stop(), Some(ReleaseResult::Unconfirmed));
+
+    let (mut r, _lease) = pending_automatic_release();
+    r.s.disconnect(r.link);
+    assert_eq!(r.s.state(), State::Invalid(Fault::Disconnected));
+    assert_eq!(r.stop(), Some(ReleaseResult::Unconfirmed));
+    r.d.replug();
+    r.s.connect(r.d.now()).unwrap();
+    r.run(ms(100));
+    assert_eq!(r.s.state(), State::Ready);
+    assert_eq!(r.d.report(), Report::NEUTRAL);
 }
 
 #[test]
@@ -584,7 +789,7 @@ fn hold_is_exact_and_actions_do_not_queue() {
     assert!(r.step());
     assert!(r.step());
     assert_eq!(r.s.state(), State::Releasing);
-    assert_eq!(r.request(&lease, place(1)), Err(Error::NotReady));
+    assert_eq!(r.request(&lease, place(1)), Err(Error::Busy));
     r.s.on_bytes(r.link, &[], t + ms(150));
     assert_eq!(r.s.state(), State::Ready);
     let trace: Vec<_> = r.d.trace().iter().filter(|(at, _)| *at >= t).collect();
@@ -598,7 +803,7 @@ fn hold_is_exact_and_actions_do_not_queue() {
     let (mut r, lease) = Rig::ready();
     r.request(&lease, place(1)).unwrap();
     r.run(ms(60));
-    assert_eq!(r.request(&lease, place(2)), Err(Error::NotReady));
+    assert_eq!(r.request(&lease, place(2)), Err(Error::Busy));
     r.run(ms(40));
     r.request(&lease, place(2)).unwrap();
 }
@@ -938,6 +1143,33 @@ impl SplitMix64 {
     }
 }
 
+fn physical_a_counts_by_attempt(
+    applied_writes: &[(u64, Option<u64>)],
+    accepted_places: &HashMap<(u64, u64), u64>,
+) -> HashMap<u64, u32> {
+    let mut counts = HashMap::new();
+    for (generation, action_id) in applied_writes {
+        let action_id = action_id.expect("physical A press must have an action identity");
+        let attempt_id = accepted_places
+            .get(&(*generation, action_id))
+            .unwrap_or_else(|| panic!("unmatched physical A press for {generation}:{action_id}"));
+        *counts.entry(*attempt_id).or_default() += 1;
+    }
+    counts
+}
+
+#[test]
+fn attempt_id_physical_press_accounting_keeps_zero_and_duplicate_cases_distinct() {
+    let accepted = HashMap::from([((1, 10), 1), ((1, 11), 2)]);
+    let healthy = physical_a_counts_by_attempt(&[(1, Some(10)), (1, Some(11))], &accepted);
+    assert_eq!(healthy.get(&1), Some(&1));
+    assert_eq!(healthy.get(&2), Some(&1));
+
+    let duplicate = physical_a_counts_by_attempt(&[(1, Some(11)), (1, Some(11))], &accepted);
+    assert_eq!(duplicate.get(&1).copied().unwrap_or(0), 0);
+    assert_eq!(duplicate.get(&2), Some(&2));
+}
+
 fn check(first: u64, scenario: fn(&mut SplitMix64, &mut Vec<String>)) {
     let replay = std::env::var("EASYCON_SEED")
         .ok()
@@ -1114,27 +1346,29 @@ fn automation(rng: &mut SplitMix64, history: &mut Vec<String>) {
         let complaint_lost = (late_reply && (lost_byte || script_ran)) || (lost_reply && lost_byte);
         // While the link works, no hold outlives its deadline. After it is
         // lost nothing can be promised, except that we never claim otherwise.
-        if r.s.state() == State::Ready && r.d.now() > due {
+        if matches!(r.s.state(), State::Ready | State::Releasing) && r.d.now() > due {
             r.pump();
-            if r.s.state() == State::Ready && !complaint_lost {
+            if matches!(r.s.state(), State::Ready | State::Releasing) && !complaint_lost {
                 assert_eq!(r.d.report(), Report::NEUTRAL, "held past its deadline");
             }
         }
         for event in r.events() {
             assert!(!(r.read_failed && event == Event::Stopped(ReleaseResult::HostWritten)));
-            if event == Event::Stopped(ReleaseResult::HostWritten) && !complaint_lost {
+            if !complaint_lost
+                && matches!(
+                    event,
+                    Event::Finished(Receipt {
+                        release_result: ReleaseResult::HostWritten,
+                        ..
+                    }) | Event::Stopped(ReleaseResult::HostWritten)
+                )
+            {
                 assert_eq!(r.d.report(), Report::NEUTRAL, "false release claim");
             }
         }
     }
     assert!(placed.values().all(|n| *n == 1), "attempt accepted twice");
-    let mut presses_by_attempt: HashMap<u64, u32> = HashMap::new();
-    for key in &r.applied_actions {
-        let attempt_id = accepted_places
-            .get(key)
-            .unwrap_or_else(|| panic!("unmatched physical A press for {key:?}"));
-        *presses_by_attempt.entry(*attempt_id).or_default() += 1;
-    }
+    let presses_by_attempt = physical_a_counts_by_attempt(&r.applied_writes, &accepted_places);
     assert!(
         presses_by_attempt.values().all(|n| *n == 1),
         "attempt physically pressed more than once: {presses_by_attempt:?}"

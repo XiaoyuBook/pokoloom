@@ -11,7 +11,9 @@
 //!
 //! - Report the result of an [`Io`] before calling anything else, however late
 //!   it is. `tick`, `stop` or `request` in between would see a stuck driver and
-//!   may give up without writing neutral.
+//!   may give up without writing neutral. A normal release remains unresolved
+//!   until its reply window is read through: it neither becomes ready nor
+//!   finishes releasing or stopping early.
 //! - Keep reading, and report every read through [`Session::on_bytes`], also
 //!   one that found nothing. The session never concludes "no complaint from the
 //!   board" from the clock alone, so without reads it neither becomes ready nor
@@ -289,10 +291,11 @@ impl Session {
         {
             return Err(Error::StaleLease);
         }
-        if self.state != State::Ready {
-            return Err(Error::NotReady);
+        match self.state {
+            State::Ready => Ok(()),
+            State::Releasing => Err(Error::Busy),
+            _ => Err(Error::NotReady),
         }
-        Ok(())
     }
     fn yield_ownership(&mut self, token: &Token) -> Result<(), Error> {
         self.validate(token)?;
