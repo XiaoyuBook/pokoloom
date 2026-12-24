@@ -1,6 +1,6 @@
 use crate::catalog::{Catalog, Placeable};
 use crate::json;
-use crate::overlap::{self, Item};
+use crate::overlap::{self, Item, Pairs};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -251,11 +251,24 @@ struct Errors {
     total: u64,
 }
 impl Errors {
-    fn push(&mut self, error: BlueprintError) {
+    fn add(&mut self, count: u64) {
         self.total = self
             .total
-            .checked_add(1)
+            .checked_add(count)
             .expect("diagnostic count overflow");
+    }
+    /// Count the pairs left out of `listed`; the listed ones are pushed one by one.
+    fn count_unlisted(&mut self, pairs: &Pairs) {
+        let listed = pairs.listed.len() as u64;
+        self.add(
+            pairs
+                .total
+                .checked_sub(listed)
+                .expect("listed exceeds total"),
+        );
+    }
+    fn push(&mut self, error: BlueprintError) {
+        self.add(1);
         let count = self.per_code.entry(error.code).or_default();
         if *count < MAX_ERRORS_PER_CODE {
             *count += 1;
@@ -448,15 +461,7 @@ impl Blueprint {
             .map(|(i, (_, b))| Item::new(zone_count + i, b))
             .collect();
         let conflicts = overlap::within(&occupied_items, MAX_ERRORS_PER_CODE);
-        errors.total = errors
-            .total
-            .checked_add(
-                conflicts
-                    .total
-                    .checked_sub(conflicts.listed.len() as u64)
-                    .expect("listed exceeds total"),
-            )
-            .expect("diagnostic count overflow");
+        errors.count_unlisted(&conflicts);
         for (i, j) in conflicts.listed {
             let (name, a) = &occupied[i - zone_count];
             let (other, b) = &occupied[j - zone_count];
@@ -481,15 +486,7 @@ impl Blueprint {
         let keep = overlap::between(&keep, &occupied_items, MAX_ERRORS_PER_CODE);
         let empty = overlap::between(&empty, &occupied_items, MAX_ERRORS_PER_CODE);
         for pairs in [&opposing, &keep, &empty] {
-            errors.total = errors
-                .total
-                .checked_add(
-                    pairs
-                        .total
-                        .checked_sub(pairs.listed.len() as u64)
-                        .expect("listed exceeds total"),
-                )
-                .expect("diagnostic count overflow");
+            errors.count_unlisted(pairs);
         }
         for (idx, z) in self.zones.iter().enumerate() {
             let path = format!("zones[{idx}]");
