@@ -104,6 +104,13 @@ enum Step {
     StopSync,
     StopZero,
     StopCenter,
+    HandoffCenter,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Recovery {
+    None,
+    ShortWrite,
+    WriteTimeout { deadline: Duration },
 }
 impl Step {
     fn motion(self) -> bool {
@@ -116,6 +123,7 @@ impl Step {
                 | Self::Tune
                 | Self::Center
                 | Self::StopCenter
+                | Self::HandoffCenter
                 | Self::ConfirmMove
         )
     }
@@ -199,6 +207,8 @@ pub struct Session {
     sleep_at: Option<Duration>,
     pointer_settled_at: Duration,
     last_button_release_at: Option<Duration>,
+    recovery: Recovery,
+    releasing: bool,
     action: Option<Action>,
     accepted_attempt_ids: HashSet<u64>,
 }
@@ -230,6 +240,8 @@ impl Session {
             sleep_at: None,
             pointer_settled_at: Duration::ZERO,
             last_button_release_at: None,
+            recovery: Recovery::None,
+            releasing: false,
             action: None,
             accepted_attempt_ids: HashSet::new(),
         })
@@ -267,6 +279,8 @@ impl Session {
         self.stream_ambiguous = false;
         self.sleep_at = None;
         self.pointer_settled_at = Duration::ZERO;
+        self.recovery = Recovery::None;
+        self.releasing = false;
         Ok(self.generation)
     }
     pub fn acquire(&mut self) -> Result<Lease, Error> {
@@ -299,11 +313,62 @@ impl Session {
     }
     pub fn release(&mut self, lease: &Lease) -> Result<(), Error> {
         self.validate(lease)?;
-        if self.action.is_some() {
+        // A MOVE reply only proves that the firmware counted the displacement.
+        // Keep the lease until the bounded settle window has elapsed so a handoff
+        // cannot expose a still-moving pointer to the next owner.
+        if self.action.is_some() || self.releasing || self.now < self.pointer_settled_at {
             return Err(Error::Busy);
         }
         self.owner = None;
         Ok(())
+    }
+
+    /// Remove a pulled frame that has not entered the OS write call.
+    pub(crate) fn cancel_unsubmitted_write(&mut self, generation: u64, write_id: u64) -> bool {
+        if generation == self.generation
+            && self.flight.is_some_and(|flight| {
+                flight.id == write_id
+                    && !matches!(
+                        flight.step,
+                        Step::StopSync | Step::StopZero | Step::StopCenter
+                    )
+            })
+        {
+            self.flight = None;
+            self.next = None;
+            true
+        } else {
+            false
+        }
+    }
+    pub(crate) fn has_owner(&self) -> bool {
+        self.owner.is_some()
+    }
+    pub(crate) fn begin_release(&mut self, lease: &Lease) -> Result<bool, Error> {
+        if self.release(lease).is_ok() {
+            return Ok(true);
+        }
+        self.validate(lease)?;
+        if self.action.is_some() {
+            return Err(Error::Busy);
+        }
+        if self.releasing {
+            return Ok(false);
+        }
+        self.releasing = true;
+        if self.flight.is_none() && self.waiting.is_none() {
+            self.next = Some(Step::HandoffCenter);
+        }
+        Ok(false)
+    }
+    pub(crate) fn is_stop_write(&self, write_id: u64) -> bool {
+        self.flight.is_some_and(|flight| {
+            flight.id == write_id
+                && matches!(
+                    flight.step,
+                    Step::StopSync | Step::StopZero | Step::StopCenter
+                )
+        })
     }
     pub fn request(
         &mut self,
@@ -399,6 +464,8 @@ impl Session {
         self.flight = None;
         self.waiting = None;
         self.outstanding_motion_replies.clear();
+        self.recovery = Recovery::None;
+        self.releasing = false;
     }
     fn begin_stop(&mut self, fault: Option<Fault>) {
         self.owner = None;
@@ -407,6 +474,21 @@ impl Session {
         self.next = Some(Step::StopZero);
         self.waiting = None;
         // Neither the flight nor earlier MOTION slots can be cancelled.
+    }
+    fn begin_timeout_recovery(&mut self) {
+        let was_stopping = self.state == State::Stopping;
+        self.owner = None;
+        self.state = State::Stopping;
+        if self.invalidating.is_none() && !was_stopping {
+            self.invalidating = Some(Fault::Timeout);
+        }
+        self.stream_ambiguous = true;
+        self.recovery = Recovery::WriteTimeout {
+            deadline: self.now.saturating_add(IO_BUDGET),
+        };
+        self.next = Some(Step::StopSync);
+        self.waiting = None;
+        self.outstanding_motion_replies.clear();
     }
     fn stopped(&mut self, result: StopResult) {
         self.finish(result, false);
@@ -431,6 +513,9 @@ impl Session {
     }
     fn ambiguous(&mut self, fault: Fault) {
         self.stream_ambiguous = true;
+        if matches!(self.recovery, Recovery::WriteTimeout { .. }) {
+            return;
+        }
         if self.state != State::Stopping {
             self.begin_stop(Some(fault));
         } else if matches!(self.waiting, Some((Step::StopCenter, _))) {
@@ -440,6 +525,13 @@ impl Session {
     pub fn tick(&mut self, now: Duration) {
         self.now = self.now.max(now);
         let now = self.now;
+        if let Recovery::WriteTimeout { deadline: until } = self.recovery
+            && now >= until
+            && self.state == State::Stopping
+        {
+            self.stopped(StopResult::Unconfirmed);
+            return;
+        }
         if self.flight.is_some_and(|w| now >= w.deadline) {
             self.abort_link(Fault::Timeout);
             return;
@@ -459,6 +551,9 @@ impl Session {
         if self.sleep_at.is_some_and(|t| now >= t) {
             self.sleep_at = None;
             self.events.push_back(Event::PointerMayBeAsleep)
+        }
+        if self.releasing {
+            return;
         }
         if self.flight.is_some() || self.waiting.is_some_and(|(step, _)| step != Step::Audit) {
             return;
@@ -510,7 +605,7 @@ impl Session {
                     swap: c.swap,
                 }
             }
-            Center | StopCenter => Command::Center,
+            Center | StopCenter | HandoffCenter => Command::Center,
             ConfirmMove => Command::Motion,
             Active => match self.action.as_ref().unwrap().request {
                 Request::Steer(s) => Command::Stick {
@@ -541,6 +636,9 @@ impl Session {
         }
         let step = self.next.take()?;
         let mut deadline = self.now.saturating_add(IO_BUDGET);
+        if let Recovery::WriteTimeout { deadline: until } = self.recovery {
+            deadline = deadline.min(until);
+        }
         if step == Step::Active
             && let Some(limit) = self.action.as_ref()?.deadline
         {
@@ -601,37 +699,58 @@ impl Session {
         let Some(w) = self.flight.filter(|w| w.id == id) else {
             return;
         };
-        self.tick(now);
-        if self.flight.take().is_none() {
-            return;
-        }
+        // Retire the matching flight before ticking.  An audit timeout must not
+        // turn a returned write result into a stale timeout or mask disconnect.
+        self.now = self.now.max(now);
+        self.flight = None;
+        let late = self.now >= w.deadline;
         match result {
             WriteResult::Failed if !matches!(w.step, StopSync | StopZero | StopCenter) => {
                 // A failed write can leave a prefix in the device parser. Do
                 // not let it swallow the neutral frame or retry the action.
+                self.recovery = Recovery::ShortWrite;
                 self.ambiguous(Fault::Write);
                 self.next = Some(StopSync);
                 return;
             }
             WriteResult::Failed => return self.abort_link(Fault::Write),
-            WriteResult::TimedOut => return self.abort_link(Fault::Timeout),
+            WriteResult::TimedOut => {
+                if !matches!(self.recovery, Recovery::None) {
+                    self.stopped(StopResult::Unconfirmed);
+                } else {
+                    self.begin_timeout_recovery();
+                }
+                return;
+            }
             WriteResult::Disconnected => return self.abort_link(Fault::Disconnected),
-            WriteResult::Written => {}
+            WriteResult::Written => {
+                if w.step == Active
+                    && let Some(action) = self.action.as_mut()
+                {
+                    action
+                        .receipt
+                        .first_active_frame_written_at
+                        .get_or_insert(self.now);
+                    action.refresh = self.now.saturating_add(REFRESH);
+                }
+                if matches!(w.step, Release | StopZero)
+                    && self.action.as_ref().is_some_and(Action::button)
+                {
+                    self.last_button_release_at = Some(self.now);
+                }
+                if late {
+                    if !matches!(self.recovery, Recovery::None) {
+                        self.stopped(StopResult::Unconfirmed);
+                    } else {
+                        self.begin_timeout_recovery();
+                    }
+                    return;
+                }
+            }
         }
         let deadline = self.now.saturating_add(IO_BUDGET);
         if w.step.motion() {
             self.register(w.step, deadline)
-        }
-        if w.step == Active {
-            let a = self.action.as_mut().unwrap();
-            a.receipt
-                .first_active_frame_written_at
-                .get_or_insert(self.now);
-            a.refresh = self.now.saturating_add(REFRESH);
-        }
-        if matches!(w.step, Release | StopZero) && self.action.as_ref().is_some_and(Action::button)
-        {
-            self.last_button_release_at = Some(self.now)
         }
         if self.state == State::Stopping && !matches!(w.step, StopSync | StopZero | StopCenter) {
             return;
@@ -643,6 +762,10 @@ impl Session {
             Neutral => Some(Center),
             StopSync => Some(StopZero),
             StopZero => Some(StopCenter),
+            StopCenter if matches!(self.recovery, Recovery::WriteTimeout { .. }) => {
+                self.stopped(StopResult::Unconfirmed);
+                return;
+            }
             StopCenter if self.stream_ambiguous => {
                 self.stopped(StopResult::HostWritten);
                 return;
@@ -659,6 +782,7 @@ impl Session {
                 None
             }
         };
+        self.tick(self.now);
     }
     fn check_motion(&mut self, m: Motion) -> Result<Step, Fault> {
         let slot = self
@@ -769,7 +893,17 @@ impl Session {
                         self.events.push_back(Event::PointerMayBeAsleep)
                     }
                 }
-                None
+                if self.releasing {
+                    if self.now < self.pointer_settled_at {
+                        Some(HandoffCenter)
+                    } else {
+                        self.releasing = false;
+                        self.owner = None;
+                        None
+                    }
+                } else {
+                    None
+                }
             }
             ConfirmMove => {
                 self.sleep_at = Some(self.now.saturating_add(SLEEP_AFTER));
@@ -781,6 +915,14 @@ impl Session {
             }
             StopCenter => {
                 self.stopped(StopResult::FirmwareProcessed);
+                None
+            }
+            HandoffCenter => {
+                self.releasing = false;
+                self.owner = None;
+                self.sleep_at = None;
+                self.pointer_settled_at = self.now;
+                self.events.push_back(Event::PointerMayBeAsleep);
                 None
             }
             _ => return Err(Fault::UnexpectedReply),
@@ -824,6 +966,196 @@ mod tests {
         );
         s.tick(IO_BUDGET);
         assert_eq!(s.state(), State::Invalid(Fault::Timeout));
+    }
+    #[test]
+    fn cancel_unsubmitted_write_drops_only_current_non_stop_flight() {
+        let mut s = verified();
+        let lease = s.acquire().unwrap();
+        s.request(
+            &lease,
+            Request::Place(crate::policy::PlaceTap { attempt_id: 77 }),
+            s.now,
+        )
+        .unwrap();
+        let write = s.next_write(s.now).unwrap();
+        assert!(!s.cancel_unsubmitted_write(write.generation + 1, write.write_id));
+        assert!(s.cancel_unsubmitted_write(write.generation, write.write_id));
+        assert!(s.next_write(s.now).is_none());
+        s.stop(write.generation, s.now);
+        let stop_zero = s.next_write(s.now).unwrap();
+        assert!(!s.cancel_unsubmitted_write(stop_zero.generation, stop_zero.write_id));
+    }
+    #[test]
+    fn begin_release_during_audit_with_draining_move_hands_off_with_center() {
+        let mut s = Session::new(
+            Route::Mouse,
+            Limits {
+                place_button: Button::R,
+                place_hold: Duration::from_millis(45),
+                max_move: Duration::from_secs(1),
+                max_axis: 1500,
+                max_nudge: 12000,
+                mouse_gain: 240,
+            },
+        )
+        .unwrap();
+        s.connect(Duration::ZERO).unwrap();
+        for _ in 0..3 {
+            write(&mut s);
+        }
+        status(&mut s);
+        write(&mut s);
+        write(&mut s);
+        input(&mut s, "HID-K muted=1");
+        input(&mut s, "HID-M muted=1");
+        write(&mut s);
+        const MOUSE_MODE: &str =
+            "MOTION mode=1 mouse=100 gyro=40 accel=0 ix=0 iy=0 swap=1 moves=5 pointer=7 rotation=3";
+        const MOUSE_TUNED: &str =
+            "MOTION mode=1 mouse=240 gyro=40 accel=0 ix=0 iy=0 swap=1 moves=5 pointer=7 rotation=3";
+        const MOUSE_MOVED: &str =
+            "MOTION mode=1 mouse=240 gyro=40 accel=0 ix=0 iy=0 swap=1 moves=6 pointer=7 rotation=3";
+        input(&mut s, MOUSE_MODE);
+        write(&mut s);
+        input(&mut s, MOUSE_TUNED);
+        write(&mut s);
+        write(&mut s);
+        input(&mut s, MOUSE_TUNED);
+        write(&mut s);
+        for line in [
+            LEFT,
+            RIGHT,
+            "GRIP BOTH state=idle",
+            MOUSE_TUNED,
+            "HID-K muted=1",
+            "HID-M muted=1",
+        ] {
+            input(&mut s, line);
+        }
+        while s.next_event().is_some() {}
+
+        let lease = s.acquire().unwrap();
+        s.request(
+            &lease,
+            Request::Nudge(crate::policy::Pointer { dx: 10000, dy: 5 }),
+            Duration::from_millis(990),
+        )
+        .unwrap();
+        write(&mut s);
+        write(&mut s);
+        input(&mut s, MOUSE_MOVED);
+        assert_eq!(s.release(&lease), Err(Error::Busy));
+
+        // Periodic audit starts at 1000 ms while pointer_settled_at is 1190 ms.
+        s.tick(AUDIT);
+        let audit = s.next_write(AUDIT).unwrap();
+        assert_eq!(audit.frame.0, b"?\n");
+        s.on_write_result(audit.write_id, WriteResult::Written, AUDIT);
+
+        // Request lease handoff while waiting for the audit reply.
+        assert_eq!(s.begin_release(&lease), Ok(false));
+        assert!(s.has_owner());
+
+        // Audit reply finishes at 1050 ms (< 1190 ms): must transition to HandoffCenter.
+        s.tick(Duration::from_millis(1050));
+        for line in [
+            LEFT,
+            RIGHT,
+            "GRIP BOTH state=idle",
+            MOUSE_MOVED,
+            "HID-K muted=1",
+            "HID-M muted=1",
+        ] {
+            input(&mut s, line);
+        }
+        let handoff = s
+            .next_write(s.now)
+            .expect("audit completion must schedule HandoffCenter");
+        assert_eq!(handoff.frame.0, b"CENTER\n");
+        s.on_write_result(handoff.write_id, WriteResult::Written, s.now);
+        input(&mut s, MOUSE_MOVED);
+        assert!(!s.has_owner());
+        assert!(
+            std::iter::from_fn(|| s.next_event())
+                .any(|event| matches!(event, Event::PointerMayBeAsleep))
+        );
+        assert!(s.acquire().is_ok());
+    }
+    #[test]
+    fn late_written_result_enters_unconfirmed_timeout_recovery() {
+        let mut s = verified();
+        let lease = s.acquire().unwrap();
+        s.request(
+            &lease,
+            Request::Steer(crate::policy::Stick {
+                x: 10,
+                y: 0,
+                hold: Duration::from_millis(300),
+            }),
+            s.now,
+        )
+        .unwrap();
+        let write = s.next_write(s.now).unwrap();
+        s.on_write_result(
+            write.write_id,
+            WriteResult::Written,
+            write.deadline + Duration::from_nanos(1),
+        );
+        assert_eq!(s.state(), State::Stopping);
+        let sync = s.next_write(s.now).unwrap();
+        assert_eq!(sync.frame.0, b"\n");
+        s.on_write_result(sync.write_id, WriteResult::Written, s.now);
+        let zero = s.next_write(s.now).unwrap();
+        s.on_write_result(zero.write_id, WriteResult::Written, s.now);
+        let center = s.next_write(s.now).unwrap();
+        s.on_write_result(center.write_id, WriteResult::Written, s.now);
+        let receipt = loop {
+            if let Some(Event::Finished(receipt)) = s.next_event() {
+                break receipt;
+            }
+        };
+        assert!(receipt.first_active_frame_written_at.is_some());
+    }
+    #[test]
+    fn failed_active_write_does_not_claim_host_written() {
+        for result in [
+            WriteResult::Disconnected,
+            WriteResult::Failed,
+            WriteResult::TimedOut,
+        ] {
+            let mut s = verified();
+            let lease = s.acquire().unwrap();
+            s.request(
+                &lease,
+                Request::Steer(crate::policy::Stick {
+                    x: 10,
+                    y: 0,
+                    hold: Duration::from_millis(300),
+                }),
+                s.now,
+            )
+            .unwrap();
+            let write = s.next_write(s.now).unwrap();
+            s.on_write_result(write.write_id, result, s.now);
+            let mut seen = None;
+            for _ in 0..4 {
+                while let Some(event) = s.next_event() {
+                    if let Event::Finished(receipt) = event {
+                        seen = Some(receipt);
+                    }
+                }
+                if seen.is_some() {
+                    break;
+                }
+                let Some(write) = s.next_write(s.now) else {
+                    s.tick(s.now + Duration::from_millis(1));
+                    continue;
+                };
+                s.on_write_result(write.write_id, WriteResult::Written, s.now);
+            }
+            let receipt = seen.expect("failure recovery must finish the action");
+            assert_eq!(receipt.first_active_frame_written_at, None, "{result:?}");
+        }
     }
     #[test]
     fn stop_waits_for_write_and_unrelated_reply_never_upgrades() {

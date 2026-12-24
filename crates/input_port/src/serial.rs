@@ -8,6 +8,13 @@ use crate::{Frame, ReceivedLine};
 /// 每次协议交换的最大读写预算，单位毫秒。
 pub const SERIAL_TIMEOUT: Duration = Duration::from_millis(200);
 
+/// Whether a frame crossed the transport's submission boundary.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WriteCommit {
+    Rejected,
+    Submitted,
+}
+
 /// 单个连接的字节传输。由同一个串口线程依次调用，一个实例按打开、读写、关闭的顺序使用。
 /// 各方法须遵守共享单调时钟 `Instant` 的绝对截止时间，发生超时应返回 `TimedOut`。
 /// 写失败可能已提交部分字节，不重发旧帧。通道仍可写时仅尝试换行、松键与归中。
@@ -18,6 +25,22 @@ pub trait SerialTransport: Send + 'static {
 
     /// 在截止时间前提交完整字节序列。成功只证明串口写入，设备应答须另读。
     fn write_all(&mut self, frame: Frame, deadline: Instant) -> io::Result<()>;
+
+    /// Recheck an external commit gate immediately before submission. The
+    /// default keeps existing transports source-compatible; system transports
+    /// override it to check again after configuring the OS handle.
+    fn write_if(
+        &mut self,
+        frame: Frame,
+        deadline: Instant,
+        allow: &dyn Fn() -> bool,
+    ) -> io::Result<WriteCommit> {
+        if !allow() {
+            return Ok(WriteCommit::Rejected);
+        }
+        self.write_all(frame, deadline)
+            .map(|()| WriteCommit::Submitted)
+    }
 
     /// 读最多 `buffer.len()` 字节，在截止时间前返回已读数据，`0` 表示流结束。
     fn read(&mut self, buffer: &mut [u8], deadline: Instant) -> io::Result<usize>;
@@ -85,49 +108,105 @@ impl SystemSerialTransport {
         })?;
         Ok(port)
     }
+
+    fn write_loop(
+        &mut self,
+        frame: Frame,
+        deadline: Instant,
+        allow: &dyn Fn() -> bool,
+    ) -> io::Result<WriteCommit> {
+        write_loop_with(
+            &frame.0,
+            allow,
+            |bytes| {
+                let port = self.port(deadline)?;
+                if !allow() {
+                    return Err(io::ErrorKind::Interrupted.into());
+                }
+                port.write(bytes)
+            },
+            cfg!(windows),
+        )
+    }
+}
+
+fn write_loop_with(
+    mut bytes: &[u8],
+    allow: &dyn Fn() -> bool,
+    mut write: impl FnMut(&[u8]) -> io::Result<usize>,
+    windows: bool,
+) -> io::Result<WriteCommit> {
+    if !allow() {
+        return Ok(WriteCommit::Rejected);
+    }
+    let mut submitted = false;
+    while !bytes.is_empty() {
+        if !allow() {
+            return if submitted {
+                Err(io::ErrorKind::WriteZero.into())
+            } else {
+                Ok(WriteCommit::Rejected)
+            };
+        }
+        match write(bytes) {
+            Ok(0) => {
+                return Err(if windows {
+                    io::ErrorKind::TimedOut
+                } else {
+                    io::ErrorKind::WriteZero
+                }
+                .into());
+            }
+            Ok(count) => {
+                submitted = true;
+                bytes = &bytes[count..];
+            }
+            Err(error)
+                if error.kind() == io::ErrorKind::Interrupted
+                    && error.raw_os_error() != Some(995) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(WriteCommit::Submitted)
 }
 
 impl SerialTransport for SystemSerialTransport {
     fn open(&mut self, port: &str, baud_rate: u32, deadline: Instant) -> io::Result<()> {
         self.close();
-        self.port = Some(
-            serialport::new(port, baud_rate)
-                .data_bits(serialport::DataBits::Eight)
-                .parity(serialport::Parity::None)
-                .stop_bits(serialport::StopBits::One)
-                .flow_control(serialport::FlowControl::None)
-                .timeout(remaining(deadline)?)
-                .open()
-                .map_err(serial_error)?,
-        );
+        let mut port = serialport::new(port, baud_rate)
+            .data_bits(serialport::DataBits::Eight)
+            .parity(serialport::Parity::None)
+            .stop_bits(serialport::StopBits::One)
+            .flow_control(serialport::FlowControl::None)
+            .timeout(remaining(deadline)?)
+            .open()
+            .map_err(serial_error)?;
+        // Windows 上 serialport 4.10.1 的 open() 已用一次 SetCommState 同时撤掉 RTS 和 DTR。
+        // 这里再明确写一次，不依赖该库的默认值。实际线路上的变化尚待实机核实。
+        port.write_request_to_send(false).map_err(serial_error)?;
+        port.write_data_terminal_ready(false)
+            .map_err(serial_error)?;
+        self.port = Some(port);
         Ok(())
     }
 
     fn write_all(&mut self, frame: Frame, deadline: Instant) -> io::Result<()> {
-        let mut bytes = frame.0.as_slice();
-        // 每次部分写入后以剩余预算重设超时，整帧共享同一截止时间。
-        while !bytes.is_empty() {
-            match self.port(deadline)?.write(bytes) {
-                // Windows WriteFile 可能在驱动写超时时成功返回零字节。
-                Ok(0) => {
-                    return Err(if cfg!(windows) {
-                        io::ErrorKind::TimedOut
-                    } else {
-                        io::ErrorKind::WriteZero
-                    }
-                    .into());
-                }
-                Ok(count) => bytes = &bytes[count..],
-                Err(error)
-                    if error.kind() == io::ErrorKind::Interrupted
-                        && error.raw_os_error() != Some(995) =>
-                {
-                    continue;
-                }
-                Err(error) => return Err(error),
-            }
+        match self.write_loop(frame, deadline, &|| true)? {
+            WriteCommit::Submitted => Ok(()),
+            WriteCommit::Rejected => Err(io::ErrorKind::Interrupted.into()),
         }
-        Ok(())
+    }
+
+    fn write_if(
+        &mut self,
+        frame: Frame,
+        deadline: Instant,
+        allow: &dyn Fn() -> bool,
+    ) -> io::Result<WriteCommit> {
+        self.write_loop(frame, deadline, allow)
     }
 
     fn read(&mut self, buffer: &mut [u8], deadline: Instant) -> io::Result<usize> {
@@ -218,6 +297,7 @@ impl LineBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
     #[test]
     fn timeout_preserves_every_split() {
         let line = b"HID-K muted=1\n";
@@ -238,5 +318,79 @@ mod tests {
             );
             assert_eq!(buffer.read_with(read).unwrap().0, b"HID-K muted=1");
         }
+    }
+    #[test]
+    fn gate_rejects_before_first_byte_and_reports_partial_after_latch() {
+        let allowed = Cell::new(true);
+        let calls = Cell::new(0);
+        let result = write_loop_with(
+            b"D 55\n",
+            &|| allowed.get(),
+            |bytes| {
+                calls.set(calls.get() + 1);
+                allowed.set(false);
+                Ok(bytes.len().min(2))
+            },
+            false,
+        );
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::WriteZero));
+        assert_eq!(calls.get(), 1);
+    }
+    #[test]
+    fn gate_rejection_before_submission_is_distinct() {
+        let result = write_loop_with(b"D 0\n", &|| false, |_| Ok(0), false);
+        assert_eq!(result.unwrap(), WriteCommit::Rejected);
+    }
+    #[test]
+    fn interrupted_write_retries_under_the_gate() {
+        let mut calls = 0;
+        let result = write_loop_with(
+            b"OK",
+            &|| true,
+            |bytes| {
+                calls += 1;
+                if calls == 1 {
+                    Err(io::Error::from(io::ErrorKind::Interrupted))
+                } else {
+                    Ok(bytes.len())
+                }
+            },
+            false,
+        );
+        assert_eq!(result.unwrap(), WriteCommit::Submitted);
+        assert_eq!(calls, 2);
+    }
+    #[test]
+    fn windows_zero_after_a_prefix_remains_a_timeout() {
+        let mut calls = 0;
+        let result = write_loop_with(
+            b"FRAME",
+            &|| true,
+            |bytes| {
+                calls += 1;
+                if calls == 1 {
+                    Ok(bytes.len().min(2))
+                } else {
+                    Ok(0)
+                }
+            },
+            true,
+        );
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::TimedOut));
+    }
+    #[test]
+    fn windows_abort_code_is_not_retried() {
+        let mut calls = 0;
+        let result = write_loop_with(
+            b"FRAME",
+            &|| true,
+            |_| {
+                calls += 1;
+                Err(io::Error::from_raw_os_error(995))
+            },
+            false,
+        );
+        assert!(result.is_err());
+        assert_eq!(calls, 1);
     }
 }
