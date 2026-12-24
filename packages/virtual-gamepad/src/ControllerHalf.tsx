@@ -139,6 +139,7 @@ function Key({ spec, session, view, hint, unsupported }: KeyProps) {
 
   const onKeyDown = (event: KeyboardEvent) => {
     if (event.key !== " " && event.key !== "Enter") return;
+    event.stopPropagation();
     event.preventDefault();
     if (!event.repeat && usable) session.press(focusSource, button);
   };

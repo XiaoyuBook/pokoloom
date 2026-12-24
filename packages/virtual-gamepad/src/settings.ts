@@ -135,4 +135,3 @@ const KEY_LABELS: Record<string, string> = {
 export function keyLabel(code: string): string {
   return KEY_LABELS[code] ?? code.replace(/^(Key|Digit)/, "").replace(/^Numpad/, "小键盘");
 }
-

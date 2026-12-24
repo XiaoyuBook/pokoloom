@@ -146,7 +146,7 @@ const CONNECTION_LABELS = {
   disconnected: "未连接",
   connecting: "正在连接",
   connected: "已连接",
-  stopped: "急停后已停用",
+  stopped: "急停后手动输入已停用",
 } as const;
 
 function Header({ session, view }: { session: GamepadSession; view: SessionView }) {
@@ -156,7 +156,10 @@ function Header({ session, view }: { session: GamepadSession; view: SessionView 
   const live = connection === "connected" || connection === "connecting";
   const stopping = view.stop?.phase === "pending";
   /** 急停之后连接可能仍在，但必须重新连接才能继续。 */
-  const halted = connection === "stopped" || (connection === "connected" && view.stop !== null);
+  const halted = connection === "stopped" || (
+    connection !== "connecting" && view.stop !== null &&
+    (view.stop.phase === "pending" || view.stop.cause === "emergencyStop")
+  );
   const selected = live ? mode : modes.includes(wantedMode) ? wantedMode : (modes[0] ?? "gamepad");
 
   return (
@@ -260,20 +263,22 @@ function StopBanner({ stop }: { stop: StopView | null }) {
 }
 
 const NOTICE_TEXT: Record<SessionNotice, string> = {
-  submitFailed: "刚才的输入没有得到确认，已松开全部按键和锁定。",
-  busy: "自动施工正在使用设备，手动按键没有生效。",
+  submitFailed: "刚才的输入没有得到确认，已清除本地输入和锁定。",
+  busy: "刚才设备由自动施工占用，手动按键没有生效。",
   commandFailed: "操作没有完成，请再试一次。",
 };
 
 function Notice({ view }: { view: SessionView }) {
   const { controller, notice, releasePending } = view;
-  const text = controller.error ?? (notice && NOTICE_TEXT[notice]);
+  const text = controller.error ?? (
+    releasePending && notice === "submitFailed" ? "刚才的输入没有得到确认。" : notice && NOTICE_TEXT[notice]
+  );
   return (
     <div role="status">
-      {text && (
+      {(text || releasePending) && (
         <p className="pl-notice">
           {text}
-          {notice === "submitFailed" && releasePending && " 正在重发松键，完成前不接受新按键。"}
+          {releasePending && " 已清除本地输入，正在等待设备确认（仅指控制端接收中立快照）。确认前不接受新按键。"}
         </p>
       )}
     </div>
@@ -298,8 +303,8 @@ function Console({ session, view, settings, onEdit }: ConsoleProps) {
       {controller.mode === "pointer" && controller.connection === "connected" && (
         <PointerPad session={session} view={view} gain={settings.pointerGain} />
       )}
-      <section className="pl-readout" aria-label="当前输入">
-        <h3>正在按下</h3>
+      <section className="pl-readout" aria-label="本地输入">
+        <h3>本地输入</h3>
         <p className="pl-active" data-empty={active.length === 0 || undefined}>
           {active.length > 0 ? active.map((name) => <span key={name}>{name}</span>) : "没有按下的键"}
         </p>
@@ -426,7 +431,7 @@ function PointerPad({ session, view, gain }: { session: GamepadSession; view: Se
       onContextMenu={(event) => event.preventDefault()}
     >
       <span>在这里拖动，移动游戏内指针</span>
-      <small>已移动 {x}, {y}</small>
+      <small>本地累计位移 {x}, {y}</small>
     </div>
   );
 }

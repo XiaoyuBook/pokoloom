@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MOCK_EASYCON, MockControllerClient } from "../src/mock-client.ts";
 import { GamepadSession } from "../src/session.ts";
+import { DEFAULT_SETTINGS } from "../src/settings.ts";
 import { VirtualGamepad } from "../src/VirtualGamepad.tsx";
 
 let client: MockControllerClient;
@@ -86,6 +87,24 @@ describe("离开界面时松开未锁定的按键，不断开设备", () => {
 });
 
 describe("指针", () => {
+  it.each(["pointerUp", "pointerCancel"] as const)("拖出后 %s 由捕获者接收", async (end) => {
+    await open();
+    const a = key("A");
+    const captures = new Map<number, Element>();
+    a.setPointerCapture = (id) => { captures.set(id, a); };
+    fireEvent.pointerDown(a, { pointerId: 7, button: 0 });
+    await settle();
+    expect(captures.get(7)).toBe(a);
+    expect(output().buttons).toEqual(["a"]);
+    // jsdom 不实现指针捕获，按实际登记的 pointerId 路由按钮外的事件。
+    const outside = { pointerId: 7, clientX: -20, clientY: -20 };
+    const target = captures.get(outside.pointerId) ?? document.body;
+    fireEvent.pointerMove(target, outside);
+    fireEvent[end](target, outside);
+    await settle();
+    expect(output().buttons).toEqual([]);
+  });
+
   it.each(["pointerUp", "pointerCancel", "lostPointerCapture"] as const)("%s 松开按键", async (end) => {
     await open();
     fireEvent.pointerDown(key("A"), { pointerId: 1, button: 0 });
@@ -106,6 +125,21 @@ describe("指针", () => {
 });
 
 describe("键盘", () => {
+  it.each([["Space", " "], ["Enter", "Enter"]])("焦点键独占自定义 %s", async (code, value) => {
+    const settings = { ...DEFAULT_SETTINGS, bindings: { ...DEFAULT_SETTINGS.bindings, a: code } };
+    render(<VirtualGamepad session={session} settings={settings} />);
+    fireEvent.click(key("连接"));
+    await settle();
+    const x = key("X");
+    act(() => x.focus());
+    down(code, { key: value }, x);
+    await settle();
+    expect(output().buttons).toEqual(["x"]);
+    fireEvent.keyUp(x, { code, key: value });
+    await settle();
+    expect(output().buttons).toEqual([]);
+  });
+
   it("支持多键同时按，斜推摇杆", async () => {
     await open();
     ["KeyW", "KeyD", "KeyE", "ArrowRight"].forEach((code) => down(code));
@@ -150,6 +184,20 @@ describe("键盘", () => {
 });
 
 describe("锁定", () => {
+  it("切页重挂载只清瞬时输入，原锁定不延期", async () => {
+    const ui = await open();
+    await holdEverything();
+    const lock = session.getView().locks[0]!;
+    ui.unmount();
+    await settle(500);
+    render(<VirtualGamepad session={session} />);
+    expect(client.getState()).toMatchObject({ connection: "connected", generation: 1 });
+    expect(output().buttons).toEqual(["zl"]);
+    expect(session.getView().locks).toEqual([lock]);
+    await settle(lock.expiresAt - performance.now());
+    expect(output().buttons).toEqual([]);
+  });
+
   it("标出锁定的键，再按一次松开，到时自动松开", async () => {
     await open();
     fireEvent.click(key("锁定按住"));
@@ -170,6 +218,23 @@ describe("锁定", () => {
 });
 
 describe("状态显示", () => {
+  it.each(["busy", "lost"] as const)("%s 只说明本地清空，接受中立后撤下等待句", async (fault) => {
+    await open();
+    client.faults.submit = fault;
+    down("KeyO");
+    await settle();
+    const text = document.body.textContent;
+    expect(text).toContain(fault === "busy" ? "自动施工占用" : "刚才的输入没有得到确认");
+    expect(text).toContain("已清除本地输入，正在等待设备确认（仅指控制端接收中立快照）");
+    expect(text).not.toContain("已松开");
+    expect(text?.match(/已清除本地输入/g)).toHaveLength(1);
+    client.faults.submit = "ok";
+    await settle(100);
+    expect(document.body.textContent).not.toContain("正在等待设备确认");
+    if (fault === "busy") expect(document.body.textContent).not.toContain("自动施工正在使用设备");
+    expect(screen.getByRole("region", { name: "本地输入" })).toBeDefined();
+  });
+
   it("未连接时急停禁用并写明原因", () => {
     render(<VirtualGamepad session={session} />);
     expect((key("急停未连接") as HTMLButtonElement).disabled).toBe(true);
