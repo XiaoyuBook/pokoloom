@@ -179,7 +179,10 @@ fn rgba_bilinear_bgr24_preserves_channels_and_matches_exact_at_same_size() {
     for (seed, (w, h)) in [(5, (1, 1)), (9, (7, 5)), (17, (32, 18)), (29, (64, 48))] {
         let frame = generated_frame(PixelFormat::Rgba8, w, h, seed);
         // 同尺寸时与逐像素 BGR 采样完全逐字节一致（同时验证 R/B 通道未颠倒）。
-        let exact_bgr = sampler.bgr_at_size(&frame, w as u32, h as u32).unwrap().to_vec();
+        let exact_bgr = sampler
+            .bgr_at_size(&frame, w as u32, h as u32)
+            .unwrap()
+            .to_vec();
         let lin_same = sampler
             .bgr_bilinear_at_size(&frame, w as u32, h as u32)
             .unwrap();

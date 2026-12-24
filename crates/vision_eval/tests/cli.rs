@@ -132,16 +132,45 @@ fn write_test_calibration(dir: &Path) -> PathBuf {
         )
         .unwrap();
     };
-    save_crop(RectCfg { x: 28, y: 6, width: 12, height: 12 }, "build_mode.png");
-    save_crop(RectCfg { x: 48, y: 6, width: 12, height: 12 }, "material.png");
-    save_crop(RectCfg { x: 6, y: 6, width: 12, height: 12 }, "anchor.png");
+    save_crop(
+        RectCfg {
+            x: 28,
+            y: 6,
+            width: 12,
+            height: 12,
+        },
+        "build_mode.png",
+    );
+    save_crop(
+        RectCfg {
+            x: 48,
+            y: 6,
+            width: 12,
+            height: 12,
+        },
+        "material.png",
+    );
+    save_crop(
+        RectCfg {
+            x: 6,
+            y: 6,
+            width: 12,
+            height: 12,
+        },
+        "anchor.png",
+    );
 
     let step = CELL as i32;
     let config = CalibrationConfig {
         input_route: InputRoute::Gamepad,
         frame_width: FRAME_W,
         frame_height: FRAME_H,
-        search_roi: RectCfg { x: 16, y: 24, width: 128, height: 64 },
+        search_roi: RectCfg {
+            x: 16,
+            y: 24,
+            width: 128,
+            height: 64,
+        },
         locator_matcher: LocatorMatcherKind::ColorMasked,
         locator_template_path: "locator.png".into(),
         locator_mask_path: None,
@@ -159,13 +188,28 @@ fn write_test_calibration(dir: &Path) -> PathBuf {
         empty_max_edge_density: 0.12,
         occupied_min_edge_density: 0.25,
         edge_pixel_threshold: 30,
-        build_mode_roi: RectCfg { x: 26, y: 4, width: 16, height: 16 },
+        build_mode_roi: RectCfg {
+            x: 26,
+            y: 4,
+            width: 16,
+            height: 16,
+        },
         build_mode_template_path: "build_mode.png".into(),
         build_mode_min_score: 0.90,
-        material_slot_roi: RectCfg { x: 46, y: 4, width: 16, height: 16 },
+        material_slot_roi: RectCfg {
+            x: 46,
+            y: 4,
+            width: 16,
+            height: 16,
+        },
         material_template_path: "material.png".into(),
         material_min_score: 0.90,
-        dialog_roi: RectCfg { x: 16, y: 94, width: 128, height: 22 },
+        dialog_roi: RectCfg {
+            x: 16,
+            y: 94,
+            width: 128,
+            height: 22,
+        },
         dialog_max_uniform_bright_ratio: 0.40,
         dialog_bright_luma_min: 210,
         dialog_template_path: None,
@@ -175,13 +219,23 @@ fn write_test_calibration(dir: &Path) -> PathBuf {
         post_place_pixel_diff_threshold: 20,
         post_place_max_neighbor_mad: 18.0,
         post_place_max_neighbor_to_target_ratio: 0.65,
-        anchor_roi: RectCfg { x: 2, y: 2, width: 20, height: 20 },
+        anchor_roi: RectCfg {
+            x: 2,
+            y: 2,
+            width: 20,
+            height: 20,
+        },
         anchor_template_path: "anchor.png".into(),
         anchor_expected_x: 4,
         anchor_expected_y: 4,
         anchor_min_score: 0.90,
         max_view_shift_px: 1,
-        occlusion_watch_roi: RectCfg { x: 16, y: 24, width: 128, height: 64 },
+        occlusion_watch_roi: RectCfg {
+            x: 16,
+            y: 24,
+            width: 128,
+            height: 64,
+        },
         occlusion_max_frame_diff_mad: 22.0,
         max_frame_age_ms: 1000,
         max_baseline_age_ms: 500,
@@ -335,7 +389,12 @@ fn cli_eof_pending_place_pending_move_and_trailing_actions_trigger_validity_gate
         let g = hub.generation();
         let recorder = BoundedRecorder::open_dir(
             &rec_place,
-            RecordingManifest::new("eof-place", "synth", InputRoute::Gamepad, SuiteTier::MustPass),
+            RecordingManifest::new(
+                "eof-place",
+                "synth",
+                InputRoute::Gamepad,
+                SuiteTier::MustPass,
+            ),
             RecordingLimits::default(),
             None,
         )
@@ -346,7 +405,9 @@ fn cli_eof_pending_place_pending_move_and_trailing_actions_trigger_validity_gate
         hub.publish(Arc::new(render_simple_frame((32, 48), 1, clock.now_ms())))
             .unwrap();
         clock.advance_ms(20);
-        recorder.record_action(ActionKind::Move, &clock, None).unwrap();
+        recorder
+            .record_action(ActionKind::Move, &clock, None)
+            .unwrap();
         hub.publish(Arc::new(render_simple_frame((48, 48), 2, clock.now_ms())))
             .unwrap();
         clock.advance_ms(20);
@@ -356,7 +417,9 @@ fn cli_eof_pending_place_pending_move_and_trailing_actions_trigger_validity_gate
         hub.publish(Arc::new(render_simple_frame((48, 48), 4, clock.now_ms())))
             .unwrap();
         clock.advance_ms(20);
-        recorder.record_action(ActionKind::Place, &clock, None).unwrap();
+        recorder
+            .record_action(ActionKind::Place, &clock, None)
+            .unwrap();
         hub.publish(Arc::new(render_simple_frame((48, 48), 5, clock.now_ms())))
             .unwrap();
 
@@ -376,11 +439,17 @@ fn cli_eof_pending_place_pending_move_and_trailing_actions_trigger_validity_gate
         ])
         .output()
         .unwrap();
-    assert!(!out_place.status.success(), "EOF pending Place must fail CLI validity gate");
+    assert!(
+        !out_place.status.success(),
+        "EOF pending Place must fail CLI validity gate"
+    );
     let rep_place: EvaluationReport =
         serde_json::from_slice(&std::fs::read(&rep_place_path).unwrap()).unwrap();
     assert!(!rep_place.valid);
-    assert_eq!(rep_place.sessions[0].eof.post_place, PostPlaceOutcome::IncompleteAtEof);
+    assert_eq!(
+        rep_place.sessions[0].eof.post_place,
+        PostPlaceOutcome::IncompleteAtEof
+    );
 
     // 2) EOF 未决 Move（had_pending_move = true）
     let rec_move = root.join("rec_eof_move");
@@ -390,7 +459,12 @@ fn cli_eof_pending_place_pending_move_and_trailing_actions_trigger_validity_gate
         let g = hub.generation();
         let recorder = BoundedRecorder::open_dir(
             &rec_move,
-            RecordingManifest::new("eof-move", "synth", InputRoute::Gamepad, SuiteTier::MustPass),
+            RecordingManifest::new(
+                "eof-move",
+                "synth",
+                InputRoute::Gamepad,
+                SuiteTier::MustPass,
+            ),
             RecordingLimits::default(),
             None,
         )
@@ -400,7 +474,9 @@ fn cli_eof_pending_place_pending_move_and_trailing_actions_trigger_validity_gate
         hub.publish(Arc::new(render_simple_frame((32, 48), 1, clock.now_ms())))
             .unwrap();
         clock.advance_ms(20);
-        recorder.record_action(ActionKind::Move, &clock, None).unwrap();
+        recorder
+            .record_action(ActionKind::Move, &clock, None)
+            .unwrap();
         hub.publish(Arc::new(render_simple_frame((32, 48), 2, clock.now_ms())))
             .unwrap();
 
@@ -420,7 +496,10 @@ fn cli_eof_pending_place_pending_move_and_trailing_actions_trigger_validity_gate
         ])
         .output()
         .unwrap();
-    assert!(!out_move.status.success(), "EOF pending Move must fail CLI validity gate");
+    assert!(
+        !out_move.status.success(),
+        "EOF pending Move must fail CLI validity gate"
+    );
     let rep_move: EvaluationReport =
         serde_json::from_slice(&std::fs::read(&rep_move_path).unwrap()).unwrap();
     assert!(!rep_move.valid);
@@ -434,7 +513,12 @@ fn cli_eof_pending_place_pending_move_and_trailing_actions_trigger_validity_gate
         let g = hub.generation();
         let recorder = BoundedRecorder::open_dir(
             &rec_trailing,
-            RecordingManifest::new("trailing-act", "synth", InputRoute::Gamepad, SuiteTier::MustPass),
+            RecordingManifest::new(
+                "trailing-act",
+                "synth",
+                InputRoute::Gamepad,
+                SuiteTier::MustPass,
+            ),
             RecordingLimits::default(),
             None,
         )
@@ -444,7 +528,9 @@ fn cli_eof_pending_place_pending_move_and_trailing_actions_trigger_validity_gate
         hub.publish(Arc::new(render_simple_frame((32, 48), 1, clock.now_ms())))
             .unwrap();
         clock.advance_ms(500);
-        recorder.record_action(ActionKind::Move, &clock, Some("after last frame".into())).unwrap();
+        recorder
+            .record_action(ActionKind::Move, &clock, Some("after last frame".into()))
+            .unwrap();
 
         drop(guard);
         let _ = recorder.finish().unwrap();
@@ -460,12 +546,18 @@ fn cli_eof_pending_place_pending_move_and_trailing_actions_trigger_validity_gate
         ])
         .output()
         .unwrap();
-    assert!(!out_trail.status.success(), "trailing action after EOF must fail CLI validity gate");
+    assert!(
+        !out_trail.status.success(),
+        "trailing action after EOF must fail CLI validity gate"
+    );
     let rep_trail: EvaluationReport =
         serde_json::from_slice(&std::fs::read(&rep_trail_path).unwrap()).unwrap();
     assert!(!rep_trail.valid);
     assert_eq!(rep_trail.sessions[0].eof.trailing_actions, 1);
-    assert_eq!(rep_trail.overall.settlements[&vision_core::gate::Reason::UnobservedAfterEof],1);
+    assert_eq!(
+        rep_trail.overall.settlements[&vision_core::gate::Reason::UnobservedAfterEof],
+        1
+    );
 
     // 4) 对照：干净有效的完整录制包（无零观测标签、无未决/尾部动作）应退出 0 且 valid = true。
     let rec_ok = root.join("rec_ok");
@@ -475,7 +567,10 @@ fn cli_eof_pending_place_pending_move_and_trailing_actions_trigger_validity_gate
             "record",
             "--backend",
             "synthetic",
-            "--width","160","--height","120",
+            "--width",
+            "160",
+            "--height",
+            "120",
             "--fps",
             "30",
             "--duration-secs",
@@ -494,7 +589,8 @@ fn cli_eof_pending_place_pending_move_and_trailing_actions_trigger_validity_gate
             "eval",
             "--recording",
             rec_ok.to_str().unwrap(),
-            "--calibration",cal_path.to_str().unwrap(),
+            "--calibration",
+            cal_path.to_str().unwrap(),
             "--out",
             rep_ok_path.to_str().unwrap(),
         ])
@@ -525,7 +621,12 @@ fn repro_round4_bug2_cli_unhit_freeze_window_must_fail_validity_gate() {
         let g = hub.generation();
         let recorder = BoundedRecorder::open_dir(
             &rec_dir,
-            RecordingManifest::new("unhit-freeze", "synth", InputRoute::Gamepad, SuiteTier::MustPass),
+            RecordingManifest::new(
+                "unhit-freeze",
+                "synth",
+                InputRoute::Gamepad,
+                SuiteTier::MustPass,
+            ),
             RecordingLimits::default(),
             None,
         )
@@ -536,7 +637,9 @@ fn repro_round4_bug2_cli_unhit_freeze_window_must_fail_validity_gate() {
             clock.set_ms(t);
             if seq == 4 {
                 // ~100ms 写入 Move #1
-                recorder.record_action(ActionKind::Move, &clock, None).unwrap();
+                recorder
+                    .record_action(ActionKind::Move, &clock, None)
+                    .unwrap();
             }
             hub.publish(Arc::new(render_simple_frame((48, 48), seq, t)))
                 .unwrap();
@@ -546,7 +649,7 @@ fn repro_round4_bug2_cli_unhit_freeze_window_must_fail_validity_gate() {
     }
 
     label(&rec_dir);
-    let cal_path=write_test_calibration(&root.join("cal"));
+    let cal_path = write_test_calibration(&root.join("cal"));
     // 1) --freeze-after-action 1:500000:300（动作 1 存在，但冻结窗落于 500s 外、命中 0 帧）
     let rep_act = root.join("rep_act.json");
     let out_act = Command::new(CLI_BIN)
@@ -554,7 +657,8 @@ fn repro_round4_bug2_cli_unhit_freeze_window_must_fail_validity_gate() {
             "eval",
             "--recording",
             rec_dir.to_str().unwrap(),
-            "--calibration",cal_path.to_str().unwrap(),
+            "--calibration",
+            cal_path.to_str().unwrap(),
             "--freeze-after-action",
             "1:500000:300",
             "--out",
@@ -578,7 +682,8 @@ fn repro_round4_bug2_cli_unhit_freeze_window_must_fail_validity_gate() {
             "eval",
             "--recording",
             rec_dir.to_str().unwrap(),
-            "--calibration",cal_path.to_str().unwrap(),
+            "--calibration",
+            cal_path.to_str().unwrap(),
             "--freeze-window",
             "500000:500300",
             "--out",
@@ -602,7 +707,8 @@ fn repro_round4_bug2_cli_unhit_freeze_window_must_fail_validity_gate() {
             "eval",
             "--recording",
             rec_dir.to_str().unwrap(),
-            "--calibration",cal_path.to_str().unwrap(),
+            "--calibration",
+            cal_path.to_str().unwrap(),
             "--freeze-after-action",
             "1:50:200",
             "--out",
@@ -626,7 +732,8 @@ fn repro_round4_bug2_cli_unhit_freeze_window_must_fail_validity_gate() {
             "eval",
             "--recording",
             rec_dir.to_str().unwrap(),
-            "--calibration",cal_path.to_str().unwrap(),
+            "--calibration",
+            cal_path.to_str().unwrap(),
             "--freeze-window",
             "100:300",
             "--out",
