@@ -1,0 +1,162 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+# bash stops a multi-line step at the first failing command; the Windows default shell does not.
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  rust:
+    name: Rust workspace
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install toolchain from rust-toolchain.toml
+        run: |
+          rustup toolchain install
+          rustup component add clippy rustfmt
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-workspace-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-workspace-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-
+      - run: cargo fmt --all --check
+      # Report clippy and test results even when an earlier check fails; the job still fails.
+      - if: ${{ !cancelled() }}
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - if: ${{ !cancelled() }}
+        run: cargo test --workspace --locked
+
+  catalog:
+    name: Catalog tools (Python)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # 3.10 is the minimum version stated in docs/catalog-schema.md.
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.10"
+      # Optional for the tool itself; without it the JSON Schema comparison test is skipped.
+      - run: python -m pip install "jsonschema==4.26.0"
+      - run: python -m unittest discover -v -s tools/catalog/tests -t tools/catalog
+
+  frontend:
+    name: Frontend (${{ matrix.dir }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        dir:
+          - apps/desktop
+          - packages/island-editor
+          - packages/virtual-gamepad
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Detect package
+        id: detect
+        env:
+          DIR: ${{ matrix.dir }}
+        run: |
+          if [ -d "$DIR" ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::$DIR does not exist; skipping its checks"
+          fi
+      - if: steps.detect.outputs.exists == 'true'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: ${{ matrix.dir }}/package-lock.json
+      - if: steps.detect.outputs.exists == 'true'
+        working-directory: ${{ matrix.dir }}
+        run: npm ci
+      - name: Run typecheck, test and build when defined
+        if: steps.detect.outputs.exists == 'true'
+        working-directory: ${{ matrix.dir }}
+        run: |
+          for script in typecheck test build; do
+            if node -e 'process.exit(require("./package.json").scripts?.[process.argv[1]] ? 0 : 1)' "$script"; then
+              npm run "$script"
+            else
+              echo "::notice::package.json has no '$script' script; skipping"
+            fi
+          done
+
+  tauri:
+    name: Tauri (apps/desktop/src-tauri)
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Detect Tauri project
+        id: detect
+        run: |
+          if [ -d apps/desktop/src-tauri ]; then
+            echo "exists=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "exists=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::apps/desktop/src-tauri does not exist; skipping Tauri checks"
+          fi
+      - if: steps.detect.outputs.exists == 'true'
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: apps/desktop/package-lock.json
+      # The Tauri macros read the built frontend at compile time.
+      - name: Build frontend
+        if: steps.detect.outputs.exists == 'true'
+        working-directory: apps/desktop
+        run: |
+          npm ci
+          npm run build
+      - name: Install toolchain from rust-toolchain.toml
+        if: steps.detect.outputs.exists == 'true'
+        run: |
+          rustup toolchain install
+          rustup component add clippy
+      - if: steps.detect.outputs.exists == 'true'
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            apps/desktop/src-tauri/target
+          key: cargo-tauri-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('apps/desktop/src-tauri/Cargo.lock') }}
+          restore-keys: cargo-tauri-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-
+      - if: steps.detect.outputs.exists == 'true'
+        working-directory: apps/desktop/src-tauri
+        run: cargo clippy --all-targets --locked -- -D warnings
+      - if: steps.detect.outputs.exists == 'true'
+        working-directory: apps/desktop/src-tauri
+        run: cargo test --locked

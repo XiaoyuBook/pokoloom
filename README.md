@@ -31,6 +31,8 @@ PokoLoom 是面向《Pokémon Pokopia》玩家的 3D 岛建规划与自动施工
 - **M0 · 前置底座与可行性验证（进行中）**：已确定开源协议与内容边界，接下来将建立素材库 Schema、验证画面感知与双输入路线的实机可行性，并完成核心安全架构定案。
 - **M1 · 实机施工最小闭环（近期目标）**：在输入路线通过实机验证后，于受控环境下稳定完成连续单材料平地搭建，并通过障碍拦截、异常停机与断点复核恢复验收。
 
+PR 与 `main` 推送由 GitHub Actions 运行格式、静态检查与测试，见 [ci.yml](.github/workflows/ci.yml)；通过不代表实机验收。
+
 ## 致谢
 
 - **[easyworld/TwinJoy](https://github.com/easyworld/TwinJoy)**（GPL-3.0）：感谢 [@easyworld](https://github.com/easyworld) 开源基于单块 ESP32 的 Joy-Con 2 与原生鼠标模式模拟方案，为 PokoLoom 探索 Nintendo Switch 2 原生鼠标输入路线提供了重要参考。
