@@ -75,6 +75,19 @@ impl Pairs {
 /// Pairs inside one set as `(earlier id, later id)`. `items` must be in id order.
 pub(crate) fn within(items: &[Item], limit: usize) -> Pairs {
     debug_assert!(items.windows(2).all(|w| w[0].id < w[1].id));
+    if let Some(total) = all_overlap_total(items) {
+        work(items.len());
+        let mut listed = Vec::with_capacity(limit.min(items.len()));
+        'outer: for i in 0..items.len() {
+            for j in i + 1..items.len() {
+                listed.push((items[i].id, items[j].id));
+                if listed.len() == limit {
+                    break 'outer;
+                }
+            }
+        }
+        return Pairs { listed, total };
+    }
     first(items.len(), limit, |range, found| {
         let own = by_flat(&items[range.clone()]);
         // Starts against intervals of the same set already visits each pair once.
@@ -90,22 +103,104 @@ pub(crate) fn within(items: &[Item], limit: usize) -> Pairs {
     })
 }
 
+fn all_overlap_total(items: &[Item]) -> Option<u64> {
+    if items.is_empty() || items.iter().any(|item| item.flat != 0) {
+        return None;
+    }
+    let mut lo = [i64::MIN; 3];
+    let mut hi = [i64::MAX; 3];
+    for item in items {
+        for axis in 0..3 {
+            lo[axis] = lo[axis].max(item.lo[axis]);
+            hi[axis] = hi[axis].min(item.hi[axis]);
+        }
+    }
+    if (0..3).any(|axis| lo[axis] > hi[axis]) {
+        return None;
+    }
+    let n = items.len() as u64;
+    Some(n.saturating_mul(n.saturating_sub(1)) / 2)
+}
+
 /// Pairs between two sets as `(primary id, secondary id)`.
 /// Both must be in id order, with every primary id below every secondary id.
 pub(crate) fn between(primary: &[Item], secondary: &[Item], limit: usize) -> Pairs {
     debug_assert!(primary.windows(2).all(|w| w[0].id < w[1].id));
     debug_assert!(secondary.windows(2).all(|w| w[0].id < w[1].id));
+    if all_overlap_between(primary, secondary) {
+        work(primary.len() + secondary.len());
+        let mut listed =
+            Vec::with_capacity(limit.min(primary.len().saturating_mul(secondary.len())));
+        'outer: for a in primary {
+            for b in secondary {
+                listed.push((a.id, b.id));
+                if listed.len() == limit {
+                    break 'outer;
+                }
+            }
+        }
+        return Pairs {
+            listed,
+            total: (primary.len() as u64) * (secondary.len() as u64),
+        };
+    }
     let secondary = by_flat(secondary);
     first(primary.len(), limit, |range, found| {
         cross_all(&by_flat(&primary[range]), &secondary, found);
     })
 }
 
+fn all_overlap_between(a: &[Item], b: &[Item]) -> bool {
+    if a.is_empty() || b.is_empty() || a.iter().chain(b).any(|item| item.flat != 0) {
+        return false;
+    }
+    let all = a.iter().chain(b);
+    let mut lo = [i64::MIN; 3];
+    let mut hi = [i64::MAX; 3];
+    for item in all {
+        for axis in 0..3 {
+            lo[axis] = lo[axis].max(item.lo[axis]);
+            hi[axis] = hi[axis].min(item.hi[axis]);
+        }
+    }
+    (0..3).all(|axis| lo[axis] <= hi[axis])
+}
+
 /// Pairs between two sets sharing the id space `0..ids`, as `(later id, earlier id)`.
 /// Both must be in id order.
-pub(crate) fn opposing(a: &[Item], b: &[Item], ids: usize, limit: usize) -> Pairs {
-    debug_assert!(a.iter().all(|item| item.id < ids));
-    debug_assert!(b.iter().all(|item| item.id < ids));
+pub(crate) fn opposing(a: &[Item], b: &[Item], limit: usize) -> Pairs {
+    debug_assert!(a.windows(2).all(|w| w[0].id < w[1].id));
+    debug_assert!(b.windows(2).all(|w| w[0].id < w[1].id));
+    debug_assert!(a
+        .iter()
+        .all(|item| !b.iter().any(|other| other.id == item.id)));
+    let ids = a
+        .iter()
+        .chain(b)
+        .map(|item| item.id)
+        .max()
+        .map_or(0, |id| id + 1);
+    if all_overlap_between(a, b) {
+        work(a.len() + b.len());
+        let mut all: Vec<_> = a.iter().chain(b).collect();
+        all.sort_unstable_by_key(|item| item.id);
+        let mut listed = Vec::new();
+        'outer: for (i, later) in all.iter().enumerate() {
+            for earlier in &all[..i] {
+                let later_a = a.binary_search_by_key(&later.id, |item| item.id).is_ok();
+                let earlier_a = a.binary_search_by_key(&earlier.id, |item| item.id).is_ok();
+                if later_a != earlier_a {
+                    listed.push((later.id, earlier.id));
+                    if listed.len() == limit {
+                        break 'outer;
+                    }
+                }
+            }
+        }
+        let total = (a.len() as u64) * (b.len() as u64);
+        listed.truncate(limit);
+        return Pairs { listed, total };
+    }
     let upto = |items: &[Item], id| items.partition_point(|item| item.id < id);
     first(ids, limit, |range, found| {
         found.later_first = true;
@@ -434,9 +529,9 @@ mod tests {
                 };
                 let (small, large) = (build(2_000), build(16_000));
                 println!("{name} / {use_name}: {small} {large}");
-                assert!(large < 16_000 * 7000, "{name} / {use_name}: {large}");
+                assert!(large < 16_000 * 500, "{name} / {use_name}: {large}");
                 assert!(
-                    large < small * 8 * 8,
+                    large < small * 8 * 3,
                     "{name} / {use_name}: {small} -> {large}"
                 );
             }

@@ -226,7 +226,10 @@ pub struct Diagnostics {
 impl Diagnostics {
     fn into_errors(self) -> Vec<BlueprintError> {
         let mut errors = self.errors;
-        let omitted = self.error_total.saturating_sub(errors.len() as u64);
+        let omitted = self
+            .error_total
+            .checked_sub(errors.len() as u64)
+            .expect("listed exceeds total");
         if omitted > 0 {
             errors.push(BlueprintError::new(
                 "errors_truncated",
@@ -450,7 +453,8 @@ impl Blueprint {
             .checked_add(
                 conflicts
                     .total
-                    .saturating_sub(conflicts.listed.len() as u64),
+                    .checked_sub(conflicts.listed.len() as u64)
+                    .expect("listed exceeds total"),
             )
             .expect("diagnostic count overflow");
         for (i, j) in conflicts.listed {
@@ -473,13 +477,18 @@ impl Blueprint {
             zone_items(ZoneKind::Keep),
             zone_items(ZoneKind::MustBeEmpty),
         );
-        let opposing = overlap::opposing(&keep, &empty, zone_count, MAX_ERRORS_PER_CODE);
+        let opposing = overlap::opposing(&keep, &empty, MAX_ERRORS_PER_CODE);
         let keep = overlap::between(&keep, &occupied_items, MAX_ERRORS_PER_CODE);
         let empty = overlap::between(&empty, &occupied_items, MAX_ERRORS_PER_CODE);
         for pairs in [&opposing, &keep, &empty] {
             errors.total = errors
                 .total
-                .checked_add(pairs.total.saturating_sub(pairs.listed.len() as u64))
+                .checked_add(
+                    pairs
+                        .total
+                        .checked_sub(pairs.listed.len() as u64)
+                        .expect("listed exceeds total"),
+                )
                 .expect("diagnostic count overflow");
         }
         for (idx, z) in self.zones.iter().enumerate() {
