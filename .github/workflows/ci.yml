@@ -45,6 +45,10 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - if: ${{ !cancelled() }}
         run: cargo test --workspace --locked
+      # Keep the latency contract on an optimized build; debug scheduling is
+      # too noisy on shared runners for this measurement to be meaningful.
+      - if: ${{ !cancelled() }}
+        run: cargo test --release -p vision_eval --test perception --locked
 
   catalog:
     name: Catalog tools (Python)
@@ -143,7 +147,7 @@ jobs:
         if: steps.detect.outputs.exists == 'true'
         run: |
           rustup toolchain install
-          rustup component add clippy
+          rustup component add clippy rustfmt
       - if: steps.detect.outputs.exists == 'true'
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -154,6 +158,9 @@ jobs:
             apps/desktop/src-tauri/target
           key: cargo-tauri-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('apps/desktop/src-tauri/Cargo.lock') }}
           restore-keys: cargo-tauri-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-
+      - if: steps.detect.outputs.exists == 'true'
+        working-directory: apps/desktop/src-tauri
+        run: cargo fmt --check
       - if: steps.detect.outputs.exists == 'true'
         working-directory: apps/desktop/src-tauri
         run: cargo clippy --all-targets --locked -- -D warnings

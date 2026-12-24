@@ -1,25 +1,71 @@
-import { readFileSync, readdirSync } from "node:fs";
 import { describe, expect, it } from "vitest";
+import type { OpenOutcome, Workspace } from "./api";
+import broken from "./api/fixtures/broken-blueprint.json";
+import furniture from "./api/fixtures/furniture.json";
+import ground from "./api/fixtures/ground.json";
+import mismatched from "./api/fixtures/mismatched-blueprint.json";
+import unchecked from "./api/fixtures/unchecked.json";
 import { issueMessage, limitMessage, pathLabel } from "./messages";
 
-const read = (path: string) => readFileSync(path, "utf8");
+// Keep this list explicit: source scanning silently misses match-only codes.
+const ISSUE_CODES = [
+  "file_not_found", "file_permission_denied", "file_read_failed", "file_too_large",
+  "invalid_json", "invalid_unicode", "json_depth", "duplicate_json_key",
+  "schema_key_mismatch", "redline_url_media", "coordinate_system_mismatch",
+  "source_identity_mismatch", "license_mismatch", "unknown_field_forbidden",
+  "asset_key_invalid", "footprint_mismatch", "rotation_mode_mismatch",
+  "rotation_bounds_mismatch", "permission_matrix", "cross_table_duplicate_id",
+  "recipe_index_mismatch", "acquisition_recipe_mismatch", "invalid_header",
+  "bounds_invalid", "bounds_overflow", "anchor_out_of_bounds", "out_of_bounds",
+  "geometry_conflict", "placeable_missing", "fill_requires_unit_placeable",
+  "rotation_not_allowed", "invalid_uid", "support_reference_invalid",
+  "paint_part_invalid", "paint_empty", "paint_color_invalid", "paint_pattern_invalid",
+  "paint_slot_invalid", "zone_conflict", "keep_overlap", "must_be_empty_overlap",
+] as const;
+
+const LIMIT_CODES = [
+  "empty_blueprint", "catalog_ref_mismatch", "invalid_blueprint",
+  "unverified_extension", "rotation_unverified", "auto_build_disabled",
+  "multi_part_set", "install_type_unsupported", "verification_insufficient",
+] as const;
+
+// Runtime drift guard for every workspace fixture consumed by the UI. JSON
+// imports intentionally widen tuples to number[], so the assertions below
+// complement (rather than bypass) the API types used by the app tests.
+const IPC_FIXTURES = { furniture, ground, unchecked };
+const BLUEPRINT_FIXTURES = { broken, mismatched };
+const IPC_OUTCOMES = [
+  { status: "cancelled" },
+  { status: "failed", failure: { fileName: "bad.json", code: "invalid_json", detail: "invalid blueprint JSON" } },
+  { status: "opened", workspace: ground as unknown as Workspace },
+] satisfies OpenOutcome[];
+
+const workspaceFixture = (value: unknown): Workspace => value as Workspace;
+const blueprintFixture = (value: unknown): NonNullable<Workspace["blueprint"]> =>
+  value as NonNullable<Workspace["blueprint"]>;
 
 describe("错误说明", () => {
   it("覆盖 loom_core 和桌面后端的全部错误码与限制", () => {
-    const core = "../../crates/loom_core/src";
-    const files = readdirSync(core).map((name) => read(`${core}/${name}`));
-    const source = [...files, read("src-tauri/src/workspace.rs")].join("\n");
-    // 错误码后面总跟着位置或说明，据此从源码里取出全部错误码。
-    const errors = [...source.matchAll(/"([a-z]+(?:_[a-z0-9]+)+)",\s*(?:["&]|format!|id\b|e\.|path|name)/g)]
-      .map((m) => m[1]!);
-    expect(errors).toEqual(expect.arrayContaining(["geometry_conflict", "footprint_mismatch", "file_too_large"]));
-    const known = (code: string) =>
-      !issueMessage(code).title.includes("未收录") || !limitMessage(code).includes("未收录");
-    // 同样写法的字段名和取值，以及只在导出时出现的 serialization_failed。
-    const notCodes = new Set(
-      "serialization_failed support_entity_uid original_sample upstream_pinned width_x height_y y_cw".split(" "),
-    );
-    expect([...new Set(errors)].filter((code) => !known(code) && !notCodes.has(code))).toEqual([]);
+    for (const code of ISSUE_CODES) expect(issueMessage(code).title).not.toContain("未收录");
+    for (const code of LIMIT_CODES) expect(limitMessage(code)).not.toContain("未收录");
+  });
+
+  it("IPC 夹具覆盖 Workspace 和 OpenOutcome 的结构变体", () => {
+    expect(Object.keys(IPC_FIXTURES)).toHaveLength(3);
+    for (const fixture of Object.values(IPC_FIXTURES)) {
+      expect(Object.hasOwn(fixture, "catalog")).toBe(true);
+      expect(Object.hasOwn(fixture, "blueprint")).toBe(true);
+      const workspace = workspaceFixture(fixture);
+      expect(workspace.blueprint).toEqual(
+        expect.objectContaining({ bounds: expect.anything(), materials: expect.any(Array), parts: expect.any(Array), check: expect.anything() }),
+      );
+    }
+    for (const fixture of Object.values(BLUEPRINT_FIXTURES)) {
+      expect(blueprintFixture(fixture)).toEqual(
+        expect.objectContaining({ bounds: expect.anything(), materials: expect.any(Array), parts: expect.any(Array), check: expect.anything() }),
+      );
+    }
+    expect(IPC_OUTCOMES.map((outcome) => outcome.status)).toEqual(["cancelled", "failed", "opened"]);
   });
 
   it("不认识的错误码也有说明", () => {

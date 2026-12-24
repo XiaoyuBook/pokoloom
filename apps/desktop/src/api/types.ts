@@ -71,6 +71,7 @@ export type Check =
       catalogMatches: boolean;
       level: "hardware_auto_build" | "offline_sample" | "view_only";
       reasons: string[];
+      /** Exact loom_core diagnostic total; bounded below Number.MAX_SAFE_INTEGER by the 32 MiB input limit. */
       errorCount: number;
       /** 错误多时只含前一部分，总数以 errorCount 为准。 */
       errors: Issue[];

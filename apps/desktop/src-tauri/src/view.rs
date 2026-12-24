@@ -101,7 +101,9 @@ pub enum CheckView {
         level: &'static str,
         /// 去重后的能力限制原因。
         reasons: Vec<String>,
-        error_count: usize,
+        /// Exact number reported by loom_core, including errors omitted from the bounded list.
+        /// This stays within JavaScript's safe integer range for the 32 MiB input limit.
+        error_count: u64,
         /// 最多 `MAX_ROWS` 条。
         errors: Vec<Issue>,
     },
@@ -261,7 +263,7 @@ fn check(plan: &Blueprint, catalog: &Catalog, catalog_matches: bool) -> CheckVie
             _ => "view_only",
         },
         reasons: limits(&report.entries, report.capability.reasons, &report.errors),
-        error_count: report.errors.len(),
+        error_count: report.error_total,
         errors: report
             .errors
             .into_iter()

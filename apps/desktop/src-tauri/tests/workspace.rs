@@ -35,6 +35,26 @@ fn sample_workspace(blueprint: &str) -> Workspace {
     workspace
 }
 
+/// Build the 1,000/1,001 geometry-conflict boundary used by loom_core's
+/// truncation contract, then project it through the desktop view.
+fn overlap_edge(tail_width: u32) -> Blueprint {
+    let mut plan = Blueprint::from_json_str(&text(GROUND)).unwrap();
+    plan.bounds.size.width_x = 1000;
+    let mut base = plan.fills[0].clone();
+    base.bounds.size.width_x = 100;
+    plan.fills = (0..45)
+        .map(|i| {
+            let mut fill = base.clone();
+            fill.bounds.min.width_x = i;
+            fill
+        })
+        .collect();
+    let mut tail = base;
+    tail.bounds.size.width_x = tail_width;
+    plan.fills.push(tail);
+    plan
+}
+
 /// 前后端共用的样例。改动接口后用 `UPDATE_FIXTURES=1` 重新生成。
 fn assert_fixture(name: &str, actual: impl serde::Serialize) {
     let path = repo("apps/desktop/src/api/fixtures").join(name);
@@ -153,6 +173,7 @@ fn failures_keep_opened_content() {
 #[test]
 fn malformed_bytes_are_reported() {
     let dir = Path::new(env!("CARGO_TARGET_TMPDIR"));
+    fs::create_dir_all(dir).unwrap();
     let mut workspace = Workspace::default();
     for (name, bytes, code) in [
         ("empty.json", &b""[..], "invalid_json"),
@@ -245,6 +266,46 @@ fn long_lists_are_capped_but_counted() {
     else {
         panic!("应已校验");
     };
-    assert_eq!(error_count, (MAX_ROWS + 1) * MAX_ROWS / 2, "两两重叠");
+    assert_eq!(
+        error_count,
+        ((MAX_ROWS + 1) * MAX_ROWS / 2) as u64,
+        "两两重叠"
+    );
     assert_eq!(errors.len(), MAX_ROWS);
+}
+
+#[test]
+fn view_error_total_matches_diagnostics_at_truncation_boundaries() {
+    let catalog = sample_catalog();
+    for (tail_width, expected_total) in [(10, 1_000u64), (11, 1_001u64)] {
+        let plan = overlap_edge(tail_width);
+        let report = plan.diagnose(&catalog);
+        assert_eq!(report.error_total, expected_total);
+        let shown = view::blueprint("edge.json", &plan, Some(&catalog));
+        let CheckView::Checked {
+            error_count,
+            errors,
+            ..
+        } = shown.check
+        else {
+            panic!("应已校验");
+        };
+        assert_eq!(error_count, report.error_total);
+        assert_eq!(errors.len(), MAX_ROWS);
+    }
+}
+
+#[test]
+fn view_error_total_aggregates_multiple_error_codes() {
+    let catalog = sample_catalog();
+    let mut plan = overlap_edge(11);
+    plan.fills[0].placeable_id = "missing_placeable".into();
+    let report = plan.diagnose(&catalog);
+    assert_eq!(report.error_total, 1_002);
+
+    let shown = view::blueprint("multi-code.json", &plan, Some(&catalog));
+    let CheckView::Checked { error_count, .. } = shown.check else {
+        panic!("应已校验");
+    };
+    assert_eq!(error_count, report.error_total);
 }
