@@ -444,6 +444,8 @@ mod tests {
         seen: Mutex<Vec<Input>>,
         lost: AtomicU32,
         elevated: AtomicBool,
+        /// 光标要停在哪里。
+        cursor: Mutex<Option<(i32, i32)>>,
         /// 闲着，不需要自检。
         idle: bool,
     }
@@ -457,7 +459,7 @@ mod tests {
             Wants {
                 keyboard: on,
                 mouse: on,
-                cursor: None,
+                cursor: *self.cursor.lock().unwrap(),
                 check: on && !self.idle,
             }
         }
@@ -615,6 +617,74 @@ mod tests {
         drop(hooks);
         send(&[key(UNASSIGNED.0, 0, up)]);
         assert!(recorder.seen.lock().unwrap().is_empty(), "钩子已经卸掉");
+    }
+
+    /// 停放期间移动照常算出位移，光标不动；挪动光标本身不能变成一次很大的位移。
+    #[test]
+    #[ignore = "会把光标移开不到一秒，期间不要动鼠标"]
+    fn the_cursor_is_parked_and_put_back() {
+        static JUMPS: AtomicU32 = AtomicU32::new(0);
+        const AT: (i32, i32) = (333, 222);
+        /// 数一数停到 `AT` 有没有产生不带标记的移动事件。
+        unsafe extern "system" fn watch(code: i32, message: WPARAM, data: LPARAM) -> LRESULT {
+            // SAFETY: 同 `on_mouse`。
+            let event = unsafe { &*(data.0 as *const MSLLHOOKSTRUCT) };
+            if code == HC_ACTION as i32 && (event.pt.x, event.pt.y) == AT && event.dwExtraInfo == 0
+            {
+                JUMPS.fetch_add(1, Ordering::SeqCst);
+            }
+            // SAFETY: 原样交给下一个钩子。
+            unsafe { CallNextHookEx(None, code, message, data) }
+        }
+        fn cursor() -> (i32, i32) {
+            let mut at = POINT::default();
+            // SAFETY: `at` 在调用期间有效。
+            unsafe {
+                use_physical_pixels();
+                GetCursorPos(&mut at).unwrap();
+            }
+            (at.x, at.y)
+        }
+        let (recorder, hooks) = start();
+        let before = cursor();
+        let watcher = thread::spawn(|| {
+            let _watch = Hook::install(WH_MOUSE_LL, watch).unwrap();
+            // SAFETY: 定时器属于本线程，到时后结束取消息的循环。
+            unsafe { SetTimer(None, 0, 900, None) };
+            let mut message = MSG::default();
+            // SAFETY: `message` 在调用期间有效。
+            while unsafe { GetMessageW(&mut message, None, 0, 0) }.0 > 0 {
+                if message.message == WM_TIMER {
+                    break;
+                }
+            }
+        });
+        thread::sleep(Duration::from_millis(100));
+        *recorder.cursor.lock().unwrap() = Some(AT);
+        hooks.wake();
+        thread::sleep(Duration::from_millis(60));
+        assert_eq!(cursor(), AT);
+        for _ in 0..5 {
+            send(&[mouse(12, 0, MOUSEEVENTF_MOVE)]);
+            assert_eq!(cursor(), AT, "停放期间不跟着走");
+        }
+        *recorder.cursor.lock().unwrap() = None;
+        hooks.wake();
+        thread::sleep(Duration::from_millis(60));
+        assert_eq!(cursor(), before, "放回原处");
+        let seen = std::mem::take(&mut *recorder.seen.lock().unwrap());
+        assert_eq!(seen.len(), 5, "{seen:?}");
+        let small = |step: &Input| matches!(step, Input::Move { dx: 1..60, .. });
+        assert!(seen.iter().all(small), "{seen:?}");
+        watcher.join().unwrap();
+        assert_eq!(JUMPS.load(Ordering::SeqCst), 0, "挪动光标不产生事件");
+        // 卸掉钩子时如果还停着，也要放回去。
+        *recorder.cursor.lock().unwrap() = Some(AT);
+        hooks.wake();
+        thread::sleep(Duration::from_millis(60));
+        assert_eq!(cursor(), AT);
+        drop(hooks);
+        assert_eq!(cursor(), before);
     }
 
     /// 不注入任何事件。结果取决于此刻的前台窗口，两种情况都要各跑一次：
