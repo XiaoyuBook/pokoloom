@@ -123,7 +123,10 @@ fn hundred_pending_mjpg_frames_persist_in_short_window_with_zero_decodes() {
         assert_eq!(frame.encoding, FrameEncoding::Mjpg);
         assert_eq!(frame.width, 64);
         assert_eq!(frame.height, 48);
-        assert_eq!(frame.payload.as_slice(), expected_jpegs[(count - 1) as usize].as_ref());
+        assert_eq!(
+            frame.payload.as_slice(),
+            expected_jpegs[(count - 1) as usize].as_ref()
+        );
         let decoded = frame.decode_raw("replay").unwrap();
         assert_eq!(decoded.width, 64);
         assert_eq!(decoded.height, 48);
@@ -302,10 +305,13 @@ fn bounded_backpressure_drops_overflow_alerts_and_never_blocks_capture() {
         30,
         "every published frame is accounted for"
     );
-    assert!(warnings.lock().unwrap().iter().any(|w| matches!(
-        w,
-        RecordingWarning::BackpressureDrop { .. }
-    )));
+    assert!(
+        warnings
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|w| matches!(w, RecordingWarning::BackpressureDrop { .. }))
+    );
 }
 
 #[test]
@@ -358,10 +364,13 @@ fn disk_io_error_drops_safely_and_emits_explicit_warning() {
             .as_deref()
             .is_some_and(|m| m.contains("simulated disk full"))
     );
-    assert!(warnings.lock().unwrap().iter().any(|w| matches!(
-        w,
-        RecordingWarning::DiskIoError { .. }
-    )));
+    assert!(
+        warnings
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|w| matches!(w, RecordingWarning::DiskIoError { .. }))
+    );
 }
 
 #[test]
@@ -468,13 +477,8 @@ fn action_annotations_and_freeze_injection_replay_preserve_advancing_seq_with_fr
         InputRoute::Mouse,
         SuiteTier::MustPass,
     );
-    let recorder = BoundedRecorder::open_dir(
-        &dir,
-        manifest,
-        RecordingLimits::default(),
-        None,
-    )
-    .unwrap();
+    let recorder =
+        BoundedRecorder::open_dir(&dir, manifest, RecordingLimits::default(), None).unwrap();
     let guard = hub.attach_recorder(generation, &recorder).unwrap();
 
     // 录制 10 帧（每 20ms 一帧，像素随 seq 递增变化），并在 t=1040ms 标注 Move 动作。
@@ -500,7 +504,13 @@ fn action_annotations_and_freeze_injection_replay_preserve_advancing_seq_with_fr
 
     // 在 Move 动作时刻后注入 80ms 冻结窗 [1040, 1120)：覆盖 seq=3,4,5,6 (t=1040,1060,1080,1100)。
     let window = FreezeWindow::after_action(&actions, actions[0].event_id, 0, 80).unwrap();
-    assert_eq!(window, FreezeWindow { start_at_ms: 1040, end_at_ms: 1120 });
+    assert_eq!(
+        window,
+        FreezeWindow {
+            start_at_ms: 1040,
+            end_at_ms: 1120
+        }
+    );
 
     let reader = RecordingReader::open_dir(&dir).unwrap();
     let mut injector = FreezeInjectingReader::new(reader, vec![window]);
@@ -612,7 +622,10 @@ fn eof_completeness_checks_reject_incomplete_and_boundary_truncated_sessions() {
 
     let mut reader = RecordingReader::open_dir(&dir).unwrap();
     for expected_seq in 1..=4u64 {
-        assert_eq!(reader.next_frame().unwrap().unwrap().frame_seq, expected_seq);
+        assert_eq!(
+            reader.next_frame().unwrap().unwrap().frame_seq,
+            expected_seq
+        );
     }
     assert!(matches!(
         reader.next_frame(),
@@ -641,8 +654,13 @@ fn repro_bug3_open_dir_must_refuse_overwrite_and_preserve_existing_bundle_files(
         BoundedRecorder::open_dir(&dir, manifest, RecordingLimits::default(), None).unwrap();
     let guard = hub.attach_recorder(generation, &recorder).unwrap();
     for seq in 1..=3u64 {
-        hub.publish(raw_rgba_frame(generation, seq, clock.now_ms(), seq as u8 * 10))
-            .unwrap();
+        hub.publish(raw_rgba_frame(
+            generation,
+            seq,
+            clock.now_ms(),
+            seq as u8 * 10,
+        ))
+        .unwrap();
         if seq == 2 {
             recorder
                 .record_action(ActionKind::Move, &clock, Some("orig".into()))
@@ -666,15 +684,22 @@ fn repro_bug3_open_dir_must_refuse_overwrite_and_preserve_existing_bundle_files(
         SuiteTier::Exploratory,
     );
     let reopen = BoundedRecorder::open_dir(&dir, second_manifest, RecordingLimits::default(), None);
-    assert!(reopen.is_err(), "reopening an existing recording dir must fail");
-    assert_eq!(std::fs::read(dir.join("manifest.json")).unwrap(), orig_manifest);
+    assert!(
+        reopen.is_err(),
+        "reopening an existing recording dir must fail"
+    );
+    assert_eq!(
+        std::fs::read(dir.join("manifest.json")).unwrap(),
+        orig_manifest
+    );
     assert_eq!(std::fs::read(dir.join("frames.bin")).unwrap(), orig_frames);
-    assert_eq!(std::fs::read(dir.join("actions.jsonl")).unwrap(), orig_actions);
+    assert_eq!(
+        std::fs::read(dir.join("actions.jsonl")).unwrap(),
+        orig_actions
+    );
 
     let _ = std::fs::remove_dir_all(&dir);
 }
-
-
 
 #[test]
 fn zero_frames_cannot_complete() {
