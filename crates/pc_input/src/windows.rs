@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::io;
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
-use windows::Win32::Foundation::{HANDLE, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
     TOKEN_QUERY, TokenIntegrityLevel,
@@ -112,6 +112,8 @@ struct State {
     parked: Option<POINT>,
     /// 键盘、鼠标的自检事件已发出，还没有回来。
     missing: [bool; 2],
+    /// 上次看到的前台窗口。装上钩子时清空，好重新看一次。
+    front: HWND,
 }
 thread_local!(static STATE: RefCell<Option<State>> = const { RefCell::new(None) });
 
@@ -132,6 +134,7 @@ fn run(listener: Arc<dyn Listener>, only: Option<usize>, ready: &mpsc::Sender<u3
         mouse: None,
         parked: None,
         missing: [false; 2],
+        front: HWND::default(),
     }));
     // SAFETY: 没有参数，返回当前线程的编号。
     let _ = ready.send(unsafe { GetCurrentThreadId() });
@@ -176,7 +179,7 @@ fn sync() {
 fn check() {
     let probes = with(|state| {
         let wanted = state.listener.wants();
-        if state.applied.check && state.missing.contains(&true) {
+        if state.is_shut_out() || state.applied.check && state.missing.contains(&true) {
             state.fail();
             return Vec::new();
         }
@@ -241,6 +244,7 @@ impl State {
             }
             // 还在路上的自检事件不会再回来，不能算作失联。
             *missing = false;
+            self.front = HWND::default();
             *hook = wanted.then(|| Hook::install(kind, handler).ok()).flatten();
             installed &= wanted == hook.is_some();
         }
@@ -255,6 +259,14 @@ impl State {
         }
         self.applied = wants;
         installed
+    }
+    /// 前台换成了权限更高的窗口，以后的键鼠都收不到。闲着的时候不发自检事件，也要能发现，
+    /// 否则用户切过去再按键，两边都没有反应。
+    fn is_shut_out(&mut self) -> bool {
+        // SAFETY: 没有参数。
+        let front = unsafe { GetForegroundWindow() };
+        let hooked = self.keyboard.is_some() || self.mouse.is_some();
+        hooked && std::mem::replace(&mut self.front, front) != front && front_is_elevated()
     }
     fn unpark(&mut self) {
         if let Some(POINT { x, y }) = self.parked.take() {
@@ -417,7 +429,7 @@ mod tests {
 
     use super::*;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::time::Duration;
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_SCANCODE, MOUSE_EVENT_FLAGS,
@@ -431,6 +443,9 @@ mod tests {
     struct Recorder {
         seen: Mutex<Vec<Input>>,
         lost: AtomicU32,
+        elevated: AtomicBool,
+        /// 闲着，不需要自检。
+        idle: bool,
     }
     impl Listener for Recorder {
         fn input(&self, input: Input) -> bool {
@@ -443,10 +458,12 @@ mod tests {
                 keyboard: on,
                 mouse: on,
                 cursor: None,
-                check: on,
+                check: on && !self.idle,
             }
         }
-        fn lost(&self, _: Loss) {
+        fn lost(&self, reason: Loss) {
+            self.elevated
+                .store(reason == Loss::Elevated, Ordering::SeqCst);
             self.lost.fetch_add(1, Ordering::SeqCst);
         }
     }
@@ -598,6 +615,25 @@ mod tests {
         drop(hooks);
         send(&[key(UNASSIGNED.0, 0, up)]);
         assert!(recorder.seen.lock().unwrap().is_empty(), "钩子已经卸掉");
+    }
+
+    /// 不注入任何事件。结果取决于此刻的前台窗口，两种情况都要各跑一次：
+    /// 普通窗口在前台时没有误报；以管理员身份运行的窗口在前台时，闲着也要发现。
+    #[test]
+    #[ignore = "要分别在普通窗口和管理员权限的窗口位于前台时运行"]
+    fn an_elevated_window_in_front_is_noticed_even_when_idle() {
+        let elevated = front_is_elevated();
+        let recorder = Arc::new(Recorder {
+            idle: true,
+            ..Recorder::default()
+        });
+        let hooks = Hooks::start_for(recorder.clone(), Some(TAG)).unwrap();
+        hooks.wake();
+        thread::sleep(Duration::from_millis(700));
+        assert_eq!(front_is_elevated(), elevated, "测试期间换了窗口，要重跑");
+        println!("前台窗口权限更高：{elevated}");
+        assert_eq!(recorder.elevated.load(Ordering::SeqCst), elevated);
+        assert_eq!(recorder.lost.load(Ordering::SeqCst), u32::from(elevated));
     }
 
     /// 后装的钩子先收到事件。让它吞掉自检事件，等于系统不再把事件交给我们。
