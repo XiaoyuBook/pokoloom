@@ -211,7 +211,8 @@ export class GamepadSession {
     if (this.#stopping) return this.#stopping;
     this.#stopRequested = true;
     this.#clearInput();
-    this.#hub.setPointer(this.#client.getState().lastPointer ?? this.#lastSentPointer);
+    // 在途帧可能尚未计入 lastPointer，急停只丢弃未发送的位移。
+    this.#hub.setPointer(this.#lastSentPointer);
     let timer: ReturnType<typeof setTimeout> | undefined;
     const request = (async () => this.#client.emergencyStop())();
     const timeout = new Promise<StopResult>((resolve) => {
@@ -354,12 +355,22 @@ export class GamepadSession {
     }
     const heartbeatDue = now - this.#lastSentAt >= HEARTBEAT_MS;
     if (this.#neutralSeq !== null) {
-      if (heartbeatDue && this.#inFlight.size === 0) this.#send(true);
+      if (heartbeatDue && this.#inFlight.size === 0) this.#retryNeutral(now);
       return;
     }
     const locksBefore = this.#view.locks.length;
     this.#send(heartbeatDue && !isNeutral(this.#hub.snapshot(now)));
     if (this.#hub.locks(now).length !== locksBefore) this.#emit();
+  }
+
+  #retryNeutral(tickAt?: number): void {
+    // 等待期间在途包可能推进了基准；按实际消费值重发，不补发丢失的位移。
+    const pointer = this.#client.getState().lastPointer ?? this.#lastSentPointer;
+    const unsettled = pointer.x !== this.#lastSentPointer.x || pointer.y !== this.#lastSentPointer.y;
+    // 往返 200 ms 时，在途帧可能与 100 ms 心跳同刻到达。仅在这个边界多等一轮，销毁时不等。
+    if (unsettled && tickAt !== undefined && tickAt - this.#lastSentAt <= HEARTBEAT_MS) return;
+    this.#hub.setPointer(pointer);
+    this.#send(true);
   }
 
   #send(force: boolean): void {

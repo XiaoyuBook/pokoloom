@@ -398,15 +398,94 @@ describe("busy 序号屏障", () => {
 });
 
 describe("累计位移", () => {
-  async function pointerSession() {
+  async function pointerSession(dx = 12, dy = -3) {
     const client = new RecordingClient();
     const session = new GamepadSession(client);
     await session.connect("pointer");
     await wait(0);
     session.startPointer("p");
-    session.movePointer("p", 12, -3);
+    session.movePointer("p", dx, dy);
     return { client, session };
   }
+
+  async function checkDragRecovery(latencyMs: number, fault: "replyLost" | "lost" | "busy", dragMs = 128) {
+    const { client, session } = await pointerSession(10, 0);
+    client.faults.latencyMs = latencyMs;
+    client.faults.submit = fault;
+    await wait(16);
+    client.faults.submit = "ok";
+    // 保持单向拖动，让故障发生时仍有更新的位移包在途。
+    let sawPending = session.getView().releasePending;
+    let last = client.output().pointer.x;
+    for (let t = 0; t < 1500; t += 4) {
+      if (t < dragMs && t % 16 === 0) session.movePointer("p", 10, 0);
+      await wait(4);
+      sawPending ||= session.getView().releasePending;
+      const { x } = client.output().pointer;
+      expect(x).toBeGreaterThanOrEqual(last);
+      last = x;
+    }
+    expect(sawPending).toBe(true);
+    if (fault === "replyLost") expect(last).toBeGreaterThan(0);
+    expect(session.getView().ready).toBe(true);
+    session.dispose();
+  }
+
+  it.each([20, 40, 100, 200])("单次回复丢失后不反向移动（%i ms）", async (latencyMs) => {
+    await checkDragRecovery(latencyMs, "replyLost");
+  });
+
+  it("在途帧与重发心跳同刻到达，心跳先执行也不能回跳", async () => {
+    const { client, session } = await pointerSession(10, 0);
+    client.request = gate();
+    session.press("k", "a"); // 立即送出含位移的第 2 包，扣到第 100 ms。
+    await client.request.entered;
+    client.faults.submit = "lost";
+    session.release("k");
+    await wait(0);
+    expect(session.getView().releasePending).toBe(true);
+    client.faults.submit = "ok";
+    client.faults.latencyMs = 200;
+    await wait(100); // 先执行心跳，重发包若已发出，仍需 100 ms 才到后端。
+    client.faults.latencyMs = 0;
+    client.request.open();
+    await wait(0);
+    expect(client.output().pointer.x).toBe(10);
+    await wait(200);
+    expect(client.output().pointer.x).toBe(10);
+    expect(client.output().buttons).toEqual([]);
+    expect(session.getView().ready).toBe(true);
+  });
+
+  it("属性：往返 0–200 ms 时单向拖动遇到故障，恢复不反向移动", async () => {
+    await fc.assert(fc.asyncProperty(
+      fc.integer({ min: 0, max: 200 }),
+      fc.constantFrom("lost", "replyLost", "busy"),
+      fc.integer({ min: 0, max: 512 }),
+      checkDragRecovery,
+    ));
+  }, 60_000);
+
+  it.each(["error", "hang"] as const)("急停未送达（%s）后不反向移动", async (stop) => {
+    const { client, session } = await pointerSession(10, 0);
+    client.faults.latencyMs = 40;
+    await wait(16);
+    for (let i = 1; i < 6; i++) {
+      session.movePointer("p", 10, 0);
+      await wait(16);
+    }
+    client.faults.stop = stop;
+    void session.emergencyStop();
+    let last = client.output().pointer.x;
+    for (let t = 0; t < 600; t += 4) {
+      await wait(4);
+      const { x } = client.output().pointer;
+      expect(x).toBeGreaterThanOrEqual(last);
+      last = x;
+    }
+    expect(last).toBe(60);
+    expect(session.getView().ready).toBe(false);
+  });
 
   it("同代重载不反向移动", async () => {
     const { client, session } = await pointerSession();
