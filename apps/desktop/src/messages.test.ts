@@ -5,6 +5,7 @@ import furniture from "./api/fixtures/furniture.json";
 import ground from "./api/fixtures/ground.json";
 import mismatched from "./api/fixtures/mismatched-blueprint.json";
 import unchecked from "./api/fixtures/unchecked.json";
+import openOutcomes from "./api/fixtures/open-outcomes.json";
 import { issueMessage, limitMessage, pathLabel } from "./messages";
 
 // Keep this list explicit: source scanning silently misses match-only codes.
@@ -34,15 +35,34 @@ const LIMIT_CODES = [
 // complement (rather than bypass) the API types used by the app tests.
 const IPC_FIXTURES = { furniture, ground, unchecked };
 const BLUEPRINT_FIXTURES = { broken, mismatched };
-const IPC_OUTCOMES = [
-  { status: "cancelled" },
-  { status: "failed", failure: { fileName: "bad.json", code: "invalid_json", detail: "invalid blueprint JSON" } },
-  { status: "opened", workspace: ground as unknown as Workspace },
-] satisfies OpenOutcome[];
+function typedOpenOutcomes(value: unknown): OpenOutcome[] {
+  if (!Array.isArray(value) || value.length !== 3) throw new Error("open-outcomes fixture must have three variants");
+  const statuses = value.map((entry) => (typeof entry === "object" && entry !== null ? (entry as { status?: unknown }).status : undefined));
+  if (statuses.join(",") !== "opened,cancelled,failed") throw new Error("open-outcomes fixture status drift");
+  return value as OpenOutcome[];
+}
+const IPC_OUTCOMES = typedOpenOutcomes(openOutcomes);
 
 const workspaceFixture = (value: unknown): Workspace => value as Workspace;
 const blueprintFixture = (value: unknown): NonNullable<Workspace["blueprint"]> =>
   value as NonNullable<Workspace["blueprint"]>;
+
+function assertBlueprintShape(blueprint: NonNullable<Workspace["blueprint"]>) {
+  expect(Object.keys(blueprint).sort()).toEqual([
+    "bounds", "catalogId", "catalogVersion", "check", "entityCount", "fileName", "fillCount", "materials", "parts", "zoneCount",
+  ]);
+  expect(blueprint.bounds.min).toHaveLength(3);
+  expect(blueprint.bounds.size).toHaveLength(3);
+  if (blueprint.check.state === "checked") {
+    expect(Number.isSafeInteger(blueprint.check.errorCount)).toBe(true);
+    expect(blueprint.check.errorCount).toBeGreaterThanOrEqual(0);
+    for (const issue of blueprint.check.errors) {
+      expect(ISSUE_CODES).toContain(issue.code);
+      expect(issueMessage(issue.code).fix).not.toBe("");
+    }
+    for (const reason of blueprint.check.reasons) expect(LIMIT_CODES).toContain(reason);
+  }
+}
 
 describe("错误说明", () => {
   it("覆盖 loom_core 和桌面后端的全部错误码与限制", () => {
@@ -56,16 +76,24 @@ describe("错误说明", () => {
       expect(Object.hasOwn(fixture, "catalog")).toBe(true);
       expect(Object.hasOwn(fixture, "blueprint")).toBe(true);
       const workspace = workspaceFixture(fixture);
+      expect(Object.keys(workspace).sort()).toEqual(["blueprint", "catalog"]);
+      if (workspace.catalog) {
+        expect(Object.keys(workspace.catalog).sort()).toEqual(["catalogId", "catalogVersion", "entries", "fileName", "recipeCount"]);
+      }
+      if (workspace.blueprint) assertBlueprintShape(workspace.blueprint);
       expect(workspace.blueprint).toEqual(
         expect.objectContaining({ bounds: expect.anything(), materials: expect.any(Array), parts: expect.any(Array), check: expect.anything() }),
       );
     }
     for (const fixture of Object.values(BLUEPRINT_FIXTURES)) {
-      expect(blueprintFixture(fixture)).toEqual(
+      const blueprint = blueprintFixture(fixture);
+      assertBlueprintShape(blueprint);
+      expect(blueprint).toEqual(
         expect.objectContaining({ bounds: expect.anything(), materials: expect.any(Array), parts: expect.any(Array), check: expect.anything() }),
       );
     }
-    expect(IPC_OUTCOMES.map((outcome) => outcome.status)).toEqual(["cancelled", "failed", "opened"]);
+    expect(IPC_OUTCOMES.map((outcome) => outcome.status)).toEqual(["opened", "cancelled", "failed"]);
+    expect(IPC_OUTCOMES).toStrictEqual(openOutcomes);
   });
 
   it("不认识的错误码也有说明", () => {

@@ -26,8 +26,8 @@ use vision_eval::{
         evaluate_recording_dir_with_sink, evaluate_sessions, resolve_freeze_windows_streaming,
     },
     metrics::{
-        BoundedStreamingScorer, GroundTruthEvent, GroundTruthKind, MAX_ACTIVE_EVENTS,
-        aggregate_sessions, score_session_events,
+        BoundedStreamingScorer, GroundTruthEvent, GroundTruthKind, LatencyHistogram,
+        MAX_ACTIVE_EVENTS, aggregate_sessions, score_session_events,
     },
     pipeline::{
         CellState, DenyReason, FrameEvaluation, FrameInput, LivenessGate, LocatorOutcome,
@@ -49,6 +49,24 @@ fn temp_dir(name: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     dir
+}
+
+#[test]
+fn latency_histogram_p95_detects_one_vs_two_slow_frames() {
+    let mut one_slow = LatencyHistogram::new();
+    for _ in 0..36 {
+        one_slow.record(12.0);
+    }
+    one_slow.record(120.0);
+    let mut two_slow = LatencyHistogram::new();
+    for _ in 0..35 {
+        two_slow.record(12.0);
+    }
+    two_slow.record(120.0);
+    two_slow.record(120.0);
+    assert!(one_slow.percentile(0.95) < 100.0);
+    assert!(two_slow.percentile(0.95) >= 120.0);
+    assert!(one_slow.percentile(0.50) <= one_slow.percentile(0.95));
 }
 
 #[derive(Clone, Debug)]
@@ -1384,11 +1402,29 @@ fn end_to_end_streaming_recording_freeze_injection_and_multi_session_metrics() {
     assert_eq!(report.overall.localization_errors, 0);
     assert_eq!(report.overall.normal_safe_events, 3);
     assert!((report.overall.normal_allow_rate - 1.0).abs() < 1e-12);
+    assert_eq!(
+        report.overall.total_frames, 37,
+        "synthetic fixture must contain 37 frames"
+    );
+    assert!(report.overall.latency_p50_ms.is_finite() && report.overall.latency_p50_ms > 0.0);
+    assert!(report.overall.latency_p50_ms <= report.overall.latency_p95_ms);
+    assert!(report.overall.latency_p95_ms <= report.overall.latency_p99_ms);
     // Debug builds are intentionally not a performance baseline: shared CI
     // runners can add scheduling noise while still exercising all semantics.
     // The release-only CI gate below keeps the real latency contract enforced.
     if !cfg!(debug_assertions) {
-        assert!(report.overall.latency_p95_ms < 100.0);
+        println!(
+            "perception latency: frames={} p50={:.2}ms p95={:.2}ms p99={:.2}ms",
+            report.overall.total_frames,
+            report.overall.latency_p50_ms,
+            report.overall.latency_p95_ms,
+            report.overall.latency_p99_ms,
+        );
+        assert!(
+            report.overall.latency_p95_ms < 100.0,
+            "p95 latency {:.2}ms >= 100ms",
+            report.overall.latency_p95_ms
+        );
     }
     assert!(
         report

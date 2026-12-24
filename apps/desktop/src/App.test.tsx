@@ -10,6 +10,7 @@ import furniture from "./api/fixtures/furniture.json";
 import ground from "./api/fixtures/ground.json";
 import mismatched from "./api/fixtures/mismatched-blueprint.json";
 import unchecked from "./api/fixtures/unchecked.json";
+import openOutcomes from "./api/fixtures/open-outcomes.json";
 import { ROUTES, href } from "./routes";
 
 const EMPTY: Workspace = { catalog: null, blueprint: null };
@@ -87,7 +88,8 @@ describe("打开文件", () => {
   });
 
   it("成功后显示材料数量和校验结论", async () => {
-    const calls = desktop(EMPTY, () => ({ status: "opened", workspace: ground as unknown as Workspace }));
+    const opened = openOutcomes.find((outcome) => outcome.status === "opened")!;
+    const calls = desktop(EMPTY, () => opened as OpenOutcome);
     await show("blueprints");
     await userEvent.click(screen.getByRole("button", { name: "打开蓝图" }));
     expect(await screen.findByText("没有发现错误")).toBeTruthy();
@@ -141,6 +143,27 @@ describe("打开文件", () => {
 });
 
 describe("校验结果", () => {
+  it("显示 1,001 条错误的截断总数并保持安全整数格式", async () => {
+    const plan = structuredClone(ground.blueprint) as unknown as BlueprintView;
+    plan.check = {
+      state: "checked",
+      catalogMatches: true,
+      level: "view_only",
+      reasons: ["invalid_blueprint"],
+      errorCount: 1_001,
+      errors: Array.from({ length: 500 }, (_, i) => ({ code: "invalid_json", path: "fills[" + i + "]", detail: "bad" })),
+    };
+    desktop(withPlan(plan));
+    await show("blueprints");
+    expect(screen.getByText("只列出前 500 处，共 1,001 处。")).toBeTruthy();
+
+    plan.check.errorCount = 5_000_000_000;
+    desktop(withPlan(plan));
+    cleanup();
+    await show("blueprints");
+    expect(screen.getAllByText(/5,000,000,000/).length).toBeGreaterThanOrEqual(2);
+  });
+
   it("列出全部错误的中文说明和位置", async () => {
     desktop(withPlan(broken));
     await show("blueprints");

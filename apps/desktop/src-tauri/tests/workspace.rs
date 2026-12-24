@@ -1,8 +1,8 @@
 //! 用仓库自带的样本走完整的打开流程，并把结果固定成前端测试使用的样例。
 
 use loom_core::{Blueprint, Catalog};
-use pokoloom_desktop::view::{self, CheckView, MAX_ROWS};
-use pokoloom_desktop::workspace::Workspace;
+use pokoloom_desktop::view::{self, CheckView, Issue, MAX_ROWS};
+use pokoloom_desktop::workspace::{OpenOutcome, Workspace};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
@@ -55,15 +55,10 @@ fn overlap_edge(tail_width: u32) -> Blueprint {
     plan
 }
 
-/// 前后端共用的样例。改动接口后用 `UPDATE_FIXTURES=1` 重新生成。
+/// 前后端共用的样例，变更后由维护者显式更新并提交。
 fn assert_fixture(name: &str, actual: impl serde::Serialize) {
     let path = repo("apps/desktop/src/api/fixtures").join(name);
     let actual = serde_json::to_value(actual).unwrap();
-    if std::env::var_os("UPDATE_FIXTURES").is_some() {
-        let text = serde_json::to_string_pretty(&actual).unwrap() + "\n";
-        fs::create_dir_all(path.parent().unwrap()).unwrap();
-        fs::write(&path, text).unwrap();
-    }
     let expected: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(actual, expected, "{name} 与前端样例不一致");
 }
@@ -93,6 +88,23 @@ fn views_match_frontend_fixtures() {
     let mut unchecked = Workspace::default();
     unchecked.open_blueprint(&repo(GROUND)).unwrap();
     assert_fixture("unchecked.json", unchecked.view());
+
+    let bad = Path::new(env!("CARGO_TARGET_TMPDIR")).join("bad.json");
+    fs::create_dir_all(bad.parent().unwrap()).unwrap();
+    fs::write(&bad, b"").unwrap();
+    let failure = unchecked.open_blueprint(&bad).unwrap_err();
+    assert_eq!(
+        (failure.code.as_str(), failure.detail.as_str()),
+        ("invalid_json", "invalid blueprint JSON")
+    );
+    let outcomes = vec![
+        OpenOutcome::Opened {
+            workspace: Box::new(sample_workspace(GROUND).view()),
+        },
+        OpenOutcome::Cancelled,
+        OpenOutcome::Failed { failure },
+    ];
+    assert_fixture("open-outcomes.json", outcomes);
 }
 
 #[test]
@@ -277,12 +289,20 @@ fn long_lists_are_capped_but_counted() {
 #[test]
 fn view_error_total_matches_diagnostics_at_truncation_boundaries() {
     let catalog = sample_catalog();
-    for (tail_width, expected_total) in [(10, 1_000u64), (11, 1_001u64)] {
+    for (tail_width, expected_total) in [(9, 999u64), (10, 1_000u64), (11, 1_001u64)] {
         let plan = overlap_edge(tail_width);
         let report = plan.diagnose(&catalog);
         assert_eq!(report.error_total, expected_total);
+        assert_eq!(report.errors.len(), expected_total.min(1_000) as usize);
+        assert!(
+            report
+                .errors
+                .iter()
+                .all(|error| error.code != "errors_truncated")
+        );
         let shown = view::blueprint("edge.json", &plan, Some(&catalog));
         let CheckView::Checked {
+            level,
             error_count,
             errors,
             ..
@@ -290,8 +310,16 @@ fn view_error_total_matches_diagnostics_at_truncation_boundaries() {
         else {
             panic!("应已校验");
         };
+        assert_eq!(level, "view_only");
         assert_eq!(error_count, report.error_total);
         assert_eq!(errors.len(), MAX_ROWS);
+        assert_eq!(
+            errors,
+            report.errors[..MAX_ROWS]
+                .iter()
+                .map(|error| Issue::from(error.clone()))
+                .collect::<Vec<_>>()
+        );
     }
 }
 

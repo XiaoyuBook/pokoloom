@@ -30,6 +30,14 @@ pub struct Failure {
     pub detail: String,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum OpenOutcome {
+    Opened { workspace: Box<WorkspaceView> },
+    Cancelled,
+    Failed { failure: Failure },
+}
+
 impl Workspace {
     pub fn open_catalog(&mut self, path: &Path) -> Result<(), Failure> {
         self.catalog = Some(open(path, |bytes| {
@@ -41,7 +49,13 @@ impl Workspace {
     pub fn open_blueprint(&mut self, path: &Path) -> Result<(), Failure> {
         self.blueprint = Some(open(path, |bytes| {
             let text = std::str::from_utf8(bytes).map_err(|e| ("invalid_json", e.to_string()))?;
-            Blueprint::from_json_str(text).map_err(|e| (e.code, e.message))
+            Blueprint::from_json_str(text).map_err(|e| {
+                if e.code == "invalid_json" {
+                    ("invalid_json", "invalid blueprint JSON".to_owned())
+                } else {
+                    (e.code, e.message)
+                }
+            })
         })?);
         Ok(())
     }
@@ -80,11 +94,7 @@ fn open<T>(
 
 fn read(path: &Path, limit: u64) -> Result<Vec<u8>, (&'static str, String)> {
     let failed = |e: io::Error| {
-        let code = match e.kind() {
-            io::ErrorKind::NotFound => "file_not_found",
-            io::ErrorKind::PermissionDenied => "file_permission_denied",
-            _ => "file_read_failed",
-        };
+        let code = io_error_code(e.kind());
         (code, e.to_string())
     };
     // 按实际读到的字节判断大小，文件在读取期间变大也不会越过上限。
@@ -98,9 +108,18 @@ fn read(path: &Path, limit: u64) -> Result<Vec<u8>, (&'static str, String)> {
     Ok(bytes)
 }
 
+fn io_error_code(kind: io::ErrorKind) -> &'static str {
+    match kind {
+        io::ErrorKind::NotFound => "file_not_found",
+        io::ErrorKind::PermissionDenied => "file_permission_denied",
+        _ => "file_read_failed",
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::read;
+    use super::{io_error_code, read};
+    use std::io;
 
     #[test]
     fn size_limit_is_inclusive() {
@@ -111,5 +130,15 @@ mod tests {
             read(path.as_ref(), len - 1).unwrap_err().0,
             "file_too_large"
         );
+    }
+
+    #[test]
+    fn io_error_kinds_have_stable_codes() {
+        assert_eq!(io_error_code(io::ErrorKind::NotFound), "file_not_found");
+        assert_eq!(
+            io_error_code(io::ErrorKind::PermissionDenied),
+            "file_permission_denied"
+        );
+        assert_eq!(io_error_code(io::ErrorKind::Other), "file_read_failed");
     }
 }

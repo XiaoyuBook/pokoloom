@@ -48,7 +48,7 @@ jobs:
       # Keep the latency contract on an optimized build; debug scheduling is
       # too noisy on shared runners for this measurement to be meaningful.
       - if: ${{ !cancelled() }}
-        run: cargo test --release -p vision_eval --test perception --locked
+        run: cargo test --locked --release -p vision_eval --test perception -- --test-threads=1 --show-output
 
   catalog:
     name: Catalog tools (Python)

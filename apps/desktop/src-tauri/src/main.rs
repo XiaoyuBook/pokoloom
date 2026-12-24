@@ -5,22 +5,13 @@
 //! 前端不传路径：文件只能由用户在系统对话框里选。
 
 use pokoloom_desktop::view::WorkspaceView;
-use pokoloom_desktop::workspace::{Failure, Workspace};
-use serde::Serialize;
+use pokoloom_desktop::workspace::{Failure, OpenOutcome, Workspace};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tauri::{State, WebviewWindow};
 use tauri_plugin_dialog::DialogExt;
 
 type Shared = Arc<Mutex<Workspace>>;
-
-#[derive(Serialize)]
-#[serde(tag = "status", rename_all = "snake_case")]
-enum OpenOutcome {
-    Opened { workspace: Box<WorkspaceView> },
-    Cancelled,
-    Failed { failure: Failure },
-}
 
 /// 打开是整体替换，持锁期间崩溃也不会留下半份内容，可以继续使用。
 fn lock(workspace: &Shared) -> MutexGuard<'_, Workspace> {
