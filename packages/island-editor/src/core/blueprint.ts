@@ -1,5 +1,6 @@
 import type { Box, Rotation, Vec3 } from "./geometry";
 import { ROTATIONS, vec } from "./geometry";
+import { parseStrictJson } from "./strictJson";
 
 // Blueprint JSON 1.0.0 的磁盘格式，字段与顺序对应 crates/loom_core/src/blueprint.rs。
 
@@ -81,7 +82,7 @@ function object(value: unknown, path: string, required: string[], optional: stri
   const missing = required.find((k) => !Object.hasOwn(value, k));
   if (missing) throw new BlueprintError(path, `缺少字段 ${missing}`);
   const extra = keys.find((k) => !required.includes(k) && !optional.includes(k));
-  if (extra) throw new BlueprintError(path, `不认识的字段 ${extra}`);
+  if (extra !== undefined) throw new BlueprintError(path, `不认识的字段 ${extra}`);
   return value as Fields;
 }
 
@@ -154,12 +155,7 @@ function paint(value: unknown, path: string): Paint[] {
 
 /** 检查文件结构。占格、越界和目录匹配由 `Plan.fromBlueprint` 检查。 */
 export function parseBlueprint(source: string): BlueprintJson {
-  let raw: unknown;
-  try {
-    raw = JSON.parse(source.replace(/^\uFEFF/, ""));
-  } catch {
-    throw new BlueprintError("$", "不是有效的 JSON 文件");
-  }
+  const raw = parseStrictJson(source, (message) => new BlueprintError("$", message));
   const root = object(
     raw,
     "$",

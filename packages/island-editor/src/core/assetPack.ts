@@ -1,3 +1,5 @@
+import { parseStrictJson } from "./strictJson";
+
 /** 素材包清单与路径规则。只处理文字和字节，不访问文件系统或网络。 */
 
 export const PACK_FORMAT = "pokoloom-asset-pack";
@@ -55,12 +57,7 @@ const shown = (raw: string) => (raw.length > 60 ? `${raw.slice(0, 60)}…` : raw
 
 /** 读取清单。整体格式不对时抛错，单项不对时记入 issues 并跳过该项。 */
 export function parseManifest(source: string): { manifest: PackManifest; issues: PackIssue[] } {
-  let raw: unknown;
-  try {
-    raw = JSON.parse(source.replace(/^\uFEFF/, ""));
-  } catch {
-    throw new PackError(`${PACK_MANIFEST} 不是有效的 JSON`);
-  }
+  const raw = parseStrictJson(source, (message) => new PackError(`${PACK_MANIFEST} ${message}`));
   if (!isObject(raw) || raw.format !== PACK_FORMAT || raw.format_version !== PACK_VERSION) {
     throw new PackError(
       `${PACK_MANIFEST} 的格式或版本不受支持（需要 ${PACK_FORMAT} ${PACK_VERSION}）`,

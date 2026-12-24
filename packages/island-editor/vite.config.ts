@@ -10,7 +10,7 @@ export default defineConfig(({ mode }) => ({
       ? { outDir: "dist-demo" }
       : {
           lib: {
-            entry: { index: "src/index.ts", core: "src/core/index.ts" },
+            entry: { index: "src/index.ts", "core/index": "src/core/index.ts" },
             formats: ["es"],
             cssFileName: "style",
           },

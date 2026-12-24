@@ -77,6 +77,23 @@ describe("编辑器界面", () => {
     expect(container.querySelector(".pl-status")?.textContent).not.toContain("未导出");
   });
 
+  it("旧导出完成后不清掉新编辑的脏标记", async () => {
+    let finish!: (saved: boolean) => void;
+    host.saveBlueprint.mockImplementationOnce(
+      () => new Promise<boolean>((resolve) => (finish = resolve)),
+    );
+    await act(async () => {
+      button("导出").click();
+      await Promise.resolve();
+    });
+    await act(async () => {
+      session.hover(vec(1, 0, 1));
+      session.apply();
+    });
+    await act(async () => finish(true));
+    expect(session.state.dirty).toBe(true);
+  });
+
   it("快捷键撤销重做，输入框里打字不触发快捷键", async () => {
     await act(async () => {
       session.hover(vec(1, 0, 1));

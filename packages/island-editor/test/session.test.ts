@@ -133,6 +133,16 @@ describe("编辑会话", () => {
     expect(session.exportBlueprint()).toBe(other);
   });
 
+  it("重复键导入失败且计划、历史和脏标记均不变", () => {
+    place("blk_brick", 1, 1);
+    const before = session.exportBlueprint();
+    const duplicate = before.replace('"zones": []', '"zones": [],"f\\u0069lls": []');
+    expect(() => session.importBlueprint(duplicate)).toThrow("对象键重复");
+    expect(session.exportBlueprint()).toBe(before);
+    expect(session.state.dirty).toBe(true);
+    expect(session.canUndo).toBe(true);
+  });
+
   it("按层查看只影响显示和框选，不改计划", () => {
     place("decor_stone_dup", 1, 1);
     session.setLayer(2);

@@ -19,6 +19,12 @@ const text = (cells: Iterable<{ x: number; y: number; z: number }>) =>
   [...cells].map((c) => `${c.x},${c.y},${c.z}`).sort();
 
 describe("与 loom_core 对照", () => {
+  it("拒绝重复键、Unicode 转义重复键和空键", () => {
+    const prefix = String.raw`{"schema_version":"1.0.0","catalog_ref":{"catalog_id":"synthetic-sizes","catalog_version":"1"},"bounds":{"min":{"width_x":0,"height_y":0,"depth_z":0},"size":{"width_x":1,"height_y":1,"depth_z":1}},"fills":[],"entities":[]`;
+    expect(() => parseBlueprint(prefix + String.raw`,"zones":[],"f\u0069lls":[]}`)).toThrow(/对象键重复/);
+    expect(() => parseBlueprint(prefix + String.raw`,"zones":[],"":1}`)).toThrow(/对象键不能为空/);
+  });
+
   it.each(loomCore.occupancy)("$id 转到 $rotation° 时占格一致", ({ id, rotation, at, cells }) => {
     const placeable = catalog.placeables.get(id)!;
     const origin = vec(at[0]!, at[1]!, at[2]!);

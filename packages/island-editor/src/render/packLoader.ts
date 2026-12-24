@@ -81,14 +81,22 @@ export async function loadAssetPack(
 }
 
 async function loadEntry(source: AssetPackSource, entry: AssetEntry): Promise<LoadedAsset> {
-  const model = entry.model === undefined ? undefined : await loadModel(source, entry.model);
-  const texture =
-    entry.texture === undefined ? undefined : await loadTexture(await open(source, entry.texture));
-  return {
-    ...(entry.color !== undefined && { color: entry.color }),
-    ...(texture && { texture }),
-    ...(model && { model }),
-  };
+  let model: MeshPart[] | undefined;
+  let texture: Texture | undefined;
+  try {
+    model = entry.model === undefined ? undefined : await loadModel(source, entry.model);
+    texture =
+      entry.texture === undefined ? undefined : await loadTexture(await open(source, entry.texture));
+    return {
+      ...(entry.color !== undefined && { color: entry.color }),
+      ...(texture && { texture }),
+      ...(model && { model }),
+    };
+  } catch (error) {
+    if (texture) disposeTexture(texture);
+    if (model) disposeMeshParts(model);
+    throw error;
+  }
 }
 
 async function open(source: AssetPackSource, path: string): Promise<Blob> {
@@ -212,14 +220,26 @@ export function fitModel(parts: readonly MeshPart[], size: Vec3): MeshPart[] {
 
 export function disposePack(pack: AssetPack): void {
   for (const { texture, model } of pack.assets.values()) {
-    if (texture) {
-      (texture.image as ImageBitmap).close();
-      texture.dispose();
+    if (texture) disposeTexture(texture);
+    if (model) disposeMeshParts(model);
+  }
+}
+
+function disposeTexture(texture: Texture): void {
+  const image = texture.image as Partial<ImageBitmap> | undefined;
+  if (typeof image?.close === "function") image.close();
+  texture.dispose();
+}
+
+function disposeMeshParts(parts: readonly MeshPart[]): void {
+  const textures = new Set<Texture>();
+  for (const { geometry, material } of parts) {
+    geometry.dispose();
+    for (const value of Object.values(material)) {
+      if (!(value instanceof Texture) || textures.has(value)) continue;
+      textures.add(value);
+      disposeTexture(value);
     }
-    for (const { geometry, material } of model ?? []) {
-      geometry.dispose();
-      for (const value of Object.values(material)) if (value instanceof Texture) value.dispose();
-      material.dispose();
-    }
+    material.dispose();
   }
 }

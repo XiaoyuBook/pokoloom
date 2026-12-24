@@ -108,7 +108,11 @@ export function IslandEditor({ session, host = browserHost, assetPack = null }: 
     });
   const exportFile = () =>
     run("导出", async () => {
-      if (await host.saveBlueprint(session.exportBlueprint())) session.markExported();
+      const revision = session.state.revision;
+      const source = session.exportBlueprint();
+      if ((await host.saveBlueprint(source)) && session.state.revision === revision) {
+        session.markExported();
+      }
     });
   const choosePack = () =>
     run("选择素材包", async () => {

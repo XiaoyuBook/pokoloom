@@ -85,6 +85,13 @@ describe("素材包路径", () => {
 });
 
 describe("素材包清单", () => {
+  it("拒绝重复键、Unicode 转义重复键和空键，不静默丢项", () => {
+    const duplicate = String.raw`{"format":"pokoloom-asset-pack","format_version":"0.1","name":"测试","assets":{"a:b":{"color":"#112233"},"a\u003ab":{"color":"#445566"}}}`;
+    expect(() => parseManifest(duplicate)).toThrow(/对象键重复/);
+    const empty = String.raw`{"format":"pokoloom-asset-pack","format_version":"0.1","name":"测试","assets":{"":{"color":"#112233"}}}`;
+    expect(() => parseManifest(empty)).toThrow(/对象键不能为空/);
+  });
+
   it("不能声明尺寸、占格等规则", () => {
     for (const field of ["dimensions", "footprint_cells", "rotation", "scale"]) {
       const { manifest: pack, issues } = parseManifest(

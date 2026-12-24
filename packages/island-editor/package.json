@@ -18,7 +18,7 @@
     },
     "./core": {
       "types": "./dist/core/index.d.ts",
-      "import": "./dist/core.js"
+      "import": "./dist/core/index.js"
     },
     "./style.css": "./dist/style.css"
   },
@@ -26,6 +26,7 @@
     "dev": "vite",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "test:exports": "node test/exports.mjs",
     "build": "vite build && tsc -p tsconfig.build.json",
     "build:demo": "vite build --mode demo"
   },

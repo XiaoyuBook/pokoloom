@@ -92,6 +92,8 @@ function join(parts: BufferGeometry[]): BufferGeometry {
 export type ShapeKind =
   "block" | "furniture" | "fence" | "lamp" | "ornament" | "pavilion" | "crate";
 
+export const MAX_FENCE_POSTS = 64;
+
 const KIND_BY_CATEGORY: Record<string, ShapeKind> = {
   方块: "block",
   家具: "furniture",
@@ -131,7 +133,11 @@ export function buildShape(kind: ShapeKind, { x: w, y: h, z: d }: Vec3): BufferG
       ]);
     }
     case "fence": {
-      const posts = Array.from({ length: w + 1 }, (_, i) => i - w / 2);
+      const count = Math.min(Math.max(2, Math.floor(w) + 1), MAX_FENCE_POSTS);
+      const posts = Array.from(
+        { length: count },
+        (_, i) => (i / (count - 1)) * w - w / 2,
+      );
       return join([
         ...posts.map((x) => {
           const at = Math.min(w / 2 - 0.08, Math.max(-w / 2 + 0.08, x));

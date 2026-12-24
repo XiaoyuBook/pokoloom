@@ -94,6 +94,7 @@ export class IslandView {
   #ghostOwned: { dispose(): void }[] = [];
   #ground = new Group();
   #groundOwned: { dispose(): void }[] = [];
+  #scaleSprites: Sprite[] = [];
   #grid: { mesh: Mesh; material: ShaderMaterial; cells: DataTexture } | null = null;
   #frameRequest = 0;
   #animation: (() => boolean) | null = null;
@@ -187,6 +188,7 @@ export class IslandView {
     this.#controls.dispose();
     this.#clearPieces();
     this.#clearGhost();
+    this.#clearScale();
     for (const b of [this.#frames, this.#legal.batch, this.#illegal.batch, this.#cursor.batch]) {
       b.dispose();
     }
@@ -463,6 +465,7 @@ export class IslandView {
   // ---- 地面 ----
 
   #rebuildGround(): void {
+    this.#clearScale();
     for (const o of this.#groundOwned) o.dispose();
     this.#groundOwned = [];
     this.#ground.clear();
@@ -536,13 +539,7 @@ export class IslandView {
 
   /** 沿近侧和左侧标出坐标刻度。 */
   #rebuildScale(): void {
-    for (const child of [...this.#ground.children]) {
-      if (child instanceof Sprite) {
-        this.#ground.remove(child);
-        child.material.map?.dispose();
-        child.material.dispose();
-      }
-    }
+    this.#clearScale();
     const { min, size } = this.#seen.plan.bounds;
     // 岛越大，复位后离得越远，字号随之放大。
     const scale = Math.max(1, Math.max(size.x, size.z) / 24);
@@ -552,6 +549,7 @@ export class IslandView {
       sprite.scale.multiplyScalar(scale);
       sprite.position.set(x, 0.05, z);
       this.#ground.add(sprite);
+      this.#scaleSprites.push(sprite);
     };
     for (const [axis, length] of [
       ["x", size.x],
@@ -780,6 +778,10 @@ export class IslandView {
     this.#kept.push(o);
     return o;
   }
+  #clearScale(): void {
+    disposeScaleSprites(this.#ground, this.#scaleSprites);
+    this.#scaleSprites = [];
+  }
   #listen<K extends keyof HTMLElementEventMap>(
     el: HTMLElement,
     type: K,
@@ -787,6 +789,14 @@ export class IslandView {
   ): void {
     el.addEventListener(type, handler);
     this.#cleanup.push(() => el.removeEventListener(type, handler));
+  }
+}
+
+export function disposeScaleSprites(parent: Group, sprites: readonly Sprite[]): void {
+  for (const sprite of sprites) {
+    parent.remove(sprite);
+    sprite.material.map?.dispose();
+    sprite.material.dispose();
   }
 }
 

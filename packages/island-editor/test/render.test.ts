@@ -1,11 +1,13 @@
 import { readFile } from "node:fs/promises";
 import * as fc from "fast-check";
-import { Box3, Vector3 } from "three";
+import { Box3, Group, Sprite, SpriteMaterial, Texture, Vector3 } from "three";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { PACK_MANIFEST, Plan, ROTATIONS, add, cellsOf, rotateCell, vec } from "../src/core";
 import { boxMatrix, pieceMatrix } from "../src/render/orientation";
-import { type AssetPackSource, fitModel, loadAssetPack } from "../src/render/packLoader";
-import { buildShape, shapeKind } from "../src/render/shapes";
+import { disposePack, type AssetPackSource, fitModel, loadAssetPack } from "../src/render/packLoader";
+import { disposeScaleSprites } from "../src/render/IslandView";
+import { MAX_FENCE_POSTS, buildShape, shapeKind } from "../src/render/shapes";
+import { exceedsEditorLimits, footprintThumbnail } from "../src/ui/Palette";
 import { sampleCatalog, syntheticCatalog } from "./helpers";
 
 const cell = fc.record({
@@ -80,6 +82,40 @@ const inside = (box: Box3, size: { x: number; y: number; z: number }) => {
 };
 
 describe("默认外观", () => {
+  it("超大缩略图只画受限外框，栅栏立柱数量有上限", () => {
+    const thumb = footprintThumbnail({ x: Number.MAX_SAFE_INTEGER, z: Number.MAX_SAFE_INTEGER });
+    expect(thumb.grid).toBe("");
+    expect(thumb.width).toBe(22);
+    expect(thumb.depth).toBe(22);
+    expect(exceedsEditorLimits({ x: 40, y: 40, z: 40 }, { side: 1024, height: 256 })).toBe(false);
+    expect(exceedsEditorLimits({ x: 1025, y: 1, z: 1 }, { side: 1024, height: 256 })).toBe(true);
+    const shape = buildShape("fence", vec(1_000_000, 2, 1));
+    expect(shape.getAttribute("position")!.count).toBeLessThan(MAX_FENCE_POSTS * 100);
+    shape.dispose();
+  });
+
+  it("刻度 Sprite 的贴图和材质一一释放并从地面移除", () => {
+    const parent = new Group();
+    const texture = new Texture();
+    const material = new SpriteMaterial({ map: texture });
+    const sprite = new Sprite(material);
+    parent.add(sprite);
+    const textureDispose = vi.spyOn(texture, "dispose");
+    const materialDispose = vi.spyOn(material, "dispose");
+    disposeScaleSprites(parent, [sprite]);
+    expect(parent.children).toEqual([]);
+    expect(textureDispose).toHaveBeenCalledOnce();
+    expect(materialDispose).toHaveBeenCalledOnce();
+  });
+
+  it("释放素材包时关闭 glTF 和贴图的 ImageBitmap", () => {
+    const close = vi.fn();
+    const image = { close } as unknown as ImageBitmap;
+    const texture = new Texture(image);
+    disposePack({ name: "test", assets: new Map([["test:a", { texture }]]), issues: [] });
+    expect(close).toHaveBeenCalledOnce();
+  });
+
   it.each([...sampleCatalog.placeables.values()].map((p) => [p.name, p] as const))(
     "%s 不超出目录尺寸",
     (_name, p) => {
