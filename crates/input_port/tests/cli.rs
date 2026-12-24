@@ -31,7 +31,7 @@ fn a_script_shares_one_connection() {
     assert_eq!(output.status.code(), Some(0), "{text}");
     assert_eq!(text.matches("正在连接").count(), 1);
     assert!(text.contains("动作 1：固件已接受位移"), "{text}");
-    assert!(text.contains("动作 2：已完成"), "{text}");
+    assert!(text.contains("动作 2：主机写入完成，设备未确认"), "{text}");
     // Parsed fields only, never the firmware's own lines.
     assert!(!text.contains("MOTION") && !text.contains("muted"));
 }
@@ -45,13 +45,22 @@ fn a_refused_command_ends_the_script() {
     );
 }
 #[test]
+fn invalid_script_diagnostic_does_not_echo_input() {
+    let secret = "SECRET_DEVICE_PATH";
+    let (output, text) = run(format!("unknown {secret}\n"));
+    assert_eq!(output.status.code(), Some(1), "{text}");
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!text.contains(secret));
+    assert!(!stderr.contains(secret));
+}
+#[test]
 fn stop_interrupts_the_running_command() {
     let mut child = start();
     let mut stdin = child.stdin.take().unwrap();
     let mut output = BufReader::new(child.stdout.take().unwrap());
     stdin.write_all(b"steer 50 0 60000\n").unwrap();
     let mut text = String::new();
-    while !text.contains("动作 1：已开始") {
+    while !text.contains("动作 1：已受理，等待执行") {
         assert_ne!(output.read_line(&mut text).unwrap(), 0, "{text}");
     }
     let started = Instant::now();
@@ -60,7 +69,7 @@ fn stop_interrupts_the_running_command() {
     assert_eq!(child.wait().unwrap().code(), Some(0), "{text}");
     assert!(started.elapsed() < Duration::from_secs(10));
     assert!(text.contains("动作 1：被中断"), "{text}");
-    assert!(text.contains("已停止；固件已处理松键"), "{text}");
+    assert!(text.contains("线程已停止发令；固件已处理松键"), "{text}");
 }
 #[test]
 fn an_unreadable_line_stops_instead_of_ending_quietly() {

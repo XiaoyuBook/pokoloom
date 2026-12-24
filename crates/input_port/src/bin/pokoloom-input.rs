@@ -220,7 +220,7 @@ fn release_text(result: StopResult) -> &'static str {
 }
 fn report(closed: Closed) -> u8 {
     let reason = match closed.reason {
-        CloseReason::Stopped => "已停止".into(),
+        CloseReason::Stopped => "线程已停止发令".into(),
         CloseReason::Open(kind) => format!("无法打开串口（{kind}）"),
         CloseReason::Fault(fault) => format!("连接已失效（{fault:?}）"),
         CloseReason::Panicked => "串口线程异常退出".into(),
@@ -319,12 +319,12 @@ impl Console {
             }
         };
         if let Ok(action) = &action {
-            say!("动作 {}：已开始", action.id());
+            say!("动作 {}：已受理，等待执行", action.id());
         }
         match action.map(Action::wait) {
             Ok(receipt) => {
                 let outcome = match receipt.outcome {
-                    Outcome::Completed => "已完成",
+                    Outcome::Completed => "主机写入完成，设备未确认",
                     Outcome::MoveAccepted => "固件已接受位移",
                     Outcome::Interrupted => "被中断，可能已生效，不会重发",
                 };
@@ -407,7 +407,14 @@ fn read_lines(stop: StopHandle, unreadable: Arc<AtomicBool>) -> Receiver<String>
 }
 
 fn run() -> u8 {
-    let args: Vec<_> = std::env::args().skip(1).collect();
+    let args: Vec<_> = std::env::args_os()
+        .skip(1)
+        .map(|arg| {
+            arg.to_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| "<非 UTF-8 参数>".into())
+        })
+        .collect();
     match args.iter().map(String::as_str).collect::<Vec<_>>()[..] {
         [] | ["--help" | "-h" | "help"] => {
             say!("{HELP}");
@@ -420,7 +427,16 @@ fn run() -> u8 {
                     0
                 }
                 Ok(ports) => {
-                    say!("{}", ports.join("\n"));
+                    let ports: Vec<_> = ports
+                        .into_iter()
+                        .filter(|port| valid_port_name(port))
+                        .map(|port| port_short_name(&port).to_owned())
+                        .collect();
+                    if ports.is_empty() {
+                        say!("没有找到串口");
+                    } else {
+                        say!("{}", ports.join("\n"));
+                    }
                     0
                 }
                 Err(error) => {
@@ -564,6 +580,19 @@ mod tests {
         assert!(!error.contains(secret));
         let error = parse_line("steer SECRET_X SECRET_Y SECRET_HOLD").unwrap_err();
         assert!(!error.contains("SECRET_"));
+    }
+    #[test]
+    fn port_names_are_strict_short_names() {
+        if cfg!(windows) {
+            assert!(valid_port_name("COM42"));
+            assert!(!valid_port_name("COMX"));
+            assert!(!valid_port_name("/dev/ttyUSB0"));
+        } else {
+            assert!(valid_port_name("ttyUSB42"));
+            assert!(valid_port_name("/dev/ttyACM7"));
+            assert!(!valid_port_name("ttyS0"));
+            assert!(!valid_port_name("/tmp/ttyUSB42"));
+        }
     }
     #[test]
     fn unconfirmed_release_always_has_its_own_exit_code() {

@@ -108,6 +108,63 @@ impl SystemSerialTransport {
         })?;
         Ok(port)
     }
+
+    fn write_loop(
+        &mut self,
+        frame: Frame,
+        deadline: Instant,
+        allow: &dyn Fn() -> bool,
+    ) -> io::Result<WriteCommit> {
+        write_loop_with(
+            &frame.0,
+            allow,
+            |bytes| self.port(deadline)?.write(bytes),
+            cfg!(windows),
+        )
+    }
+}
+
+fn write_loop_with(
+    mut bytes: &[u8],
+    allow: &dyn Fn() -> bool,
+    mut write: impl FnMut(&[u8]) -> io::Result<usize>,
+    windows: bool,
+) -> io::Result<WriteCommit> {
+    if !allow() {
+        return Ok(WriteCommit::Rejected);
+    }
+    let mut submitted = false;
+    while !bytes.is_empty() {
+        if !allow() {
+            return if submitted {
+                Err(io::ErrorKind::WriteZero.into())
+            } else {
+                Ok(WriteCommit::Rejected)
+            };
+        }
+        match write(bytes) {
+            Ok(0) => {
+                return Err(if windows && !submitted {
+                    io::ErrorKind::TimedOut
+                } else {
+                    io::ErrorKind::WriteZero
+                }
+                .into());
+            }
+            Ok(count) => {
+                submitted = true;
+                bytes = &bytes[count..];
+            }
+            Err(error)
+                if error.kind() == io::ErrorKind::Interrupted
+                    && error.raw_os_error() != Some(995) =>
+            {
+                continue;
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(WriteCommit::Submitted)
 }
 
 impl SerialTransport for SystemSerialTransport {
@@ -131,30 +188,10 @@ impl SerialTransport for SystemSerialTransport {
     }
 
     fn write_all(&mut self, frame: Frame, deadline: Instant) -> io::Result<()> {
-        let mut bytes = frame.0.as_slice();
-        // 每次部分写入后以剩余预算重设超时，整帧共享同一截止时间。
-        while !bytes.is_empty() {
-            match self.port(deadline)?.write(bytes) {
-                // Windows WriteFile 可能在驱动写超时时成功返回零字节。
-                Ok(0) => {
-                    return Err(if cfg!(windows) {
-                        io::ErrorKind::TimedOut
-                    } else {
-                        io::ErrorKind::WriteZero
-                    }
-                    .into());
-                }
-                Ok(count) => bytes = &bytes[count..],
-                Err(error)
-                    if error.kind() == io::ErrorKind::Interrupted
-                        && error.raw_os_error() != Some(995) =>
-                {
-                    continue;
-                }
-                Err(error) => return Err(error),
-            }
+        match self.write_loop(frame, deadline, &|| true)? {
+            WriteCommit::Submitted => Ok(()),
+            WriteCommit::Rejected => Err(io::ErrorKind::Interrupted.into()),
         }
-        Ok(())
     }
 
     fn write_if(
@@ -163,35 +200,7 @@ impl SerialTransport for SystemSerialTransport {
         deadline: Instant,
         allow: &dyn Fn() -> bool,
     ) -> io::Result<WriteCommit> {
-        if !allow() {
-            return Ok(WriteCommit::Rejected);
-        }
-        let mut bytes = frame.0.as_slice();
-        while !bytes.is_empty() {
-            let port = self.port(deadline)?;
-            if !allow() {
-                return Ok(WriteCommit::Rejected);
-            }
-            match port.write(bytes) {
-                Ok(0) => {
-                    return Err(if cfg!(windows) {
-                        io::ErrorKind::TimedOut
-                    } else {
-                        io::ErrorKind::WriteZero
-                    }
-                    .into());
-                }
-                Ok(count) => bytes = &bytes[count..],
-                Err(error)
-                    if error.kind() == io::ErrorKind::Interrupted
-                        && error.raw_os_error() != Some(995) =>
-                {
-                    continue;
-                }
-                Err(error) => return Err(error),
-            }
-        }
-        Ok(WriteCommit::Submitted)
+        self.write_loop(frame, deadline, allow)
     }
 
     fn read(&mut self, buffer: &mut [u8], deadline: Instant) -> io::Result<usize> {
@@ -282,6 +291,7 @@ impl LineBuffer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::Cell;
     #[test]
     fn timeout_preserves_every_split() {
         let line = b"HID-K muted=1\n";
@@ -302,5 +312,46 @@ mod tests {
             );
             assert_eq!(buffer.read_with(read).unwrap().0, b"HID-K muted=1");
         }
+    }
+    #[test]
+    fn gate_rejects_before_first_byte_and_reports_partial_after_latch() {
+        let allowed = Cell::new(true);
+        let calls = Cell::new(0);
+        let result = write_loop_with(
+            b"D 55\n",
+            &|| allowed.get(),
+            |bytes| {
+                calls.set(calls.get() + 1);
+                allowed.set(false);
+                Ok(bytes.len().min(2))
+            },
+            false,
+        );
+        assert!(matches!(result, Err(error) if error.kind() == io::ErrorKind::WriteZero));
+        assert_eq!(calls.get(), 1);
+    }
+    #[test]
+    fn gate_rejection_before_submission_is_distinct() {
+        let result = write_loop_with(b"D 0\n", &|| false, |_| Ok(0), false);
+        assert_eq!(result.unwrap(), WriteCommit::Rejected);
+    }
+    #[test]
+    fn interrupted_write_retries_under_the_gate() {
+        let mut calls = 0;
+        let result = write_loop_with(
+            b"OK",
+            &|| true,
+            |bytes| {
+                calls += 1;
+                if calls == 1 {
+                    Err(io::Error::from(io::ErrorKind::Interrupted))
+                } else {
+                    Ok(bytes.len())
+                }
+            },
+            false,
+        );
+        assert_eq!(result.unwrap(), WriteCommit::Submitted);
+        assert_eq!(calls, 2);
     }
 }

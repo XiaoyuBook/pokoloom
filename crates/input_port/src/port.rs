@@ -22,6 +22,11 @@ use std::{
 const GUARD: Duration = Duration::from_secs(2);
 const CONNECT_GUARD: Duration = Duration::from_secs(10);
 static CONNECTIONS: AtomicU64 = AtomicU64::new(0);
+static STOP_CLOCK: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+fn stop_stamp() -> u64 {
+    let base = *STOP_CLOCK.get_or_init(Instant::now);
+    Instant::now().duration_since(base).as_nanos().max(1) as u64
+}
 
 /// Monotonic time used for transport deadlines and receipts.
 pub trait Clock: Send + 'static {
@@ -114,12 +119,10 @@ enum Phase {
 #[derive(Debug)]
 struct Progress {
     phase: Phase,
-    /// Every waiter gets an answer within `GUARD` of this.
-    stopped_at: Option<Instant>,
 }
 #[derive(Debug)]
 pub(crate) struct Shared {
-    stop: AtomicBool,
+    stop_latch: AtomicU64,
     pointer_asleep: AtomicBool,
     progress: Mutex<Progress>,
     changed: Condvar,
@@ -127,11 +130,10 @@ pub(crate) struct Shared {
 impl Shared {
     fn new() -> Self {
         Self {
-            stop: AtomicBool::new(false),
+            stop_latch: AtomicU64::new(0),
             pointer_asleep: AtomicBool::new(false),
             progress: Mutex::new(Progress {
                 phase: Phase::Connecting,
-                stopped_at: None,
             }),
             changed: Condvar::new(),
         }
@@ -140,11 +142,10 @@ impl Shared {
         self.progress.lock().unwrap_or_else(PoisonError::into_inner)
     }
     pub fn stop_requested(&self) -> bool {
-        self.stop.load(Ordering::SeqCst)
+        self.stop_latch.load(Ordering::SeqCst) != 0
     }
     fn request_stop(&self) {
-        self.stop.store(true, Ordering::SeqCst);
-        self.progress().stopped_at.get_or_insert_with(Instant::now);
+        self.stop_latch.store(stop_stamp(), Ordering::SeqCst);
         self.changed.notify_all();
     }
     pub fn pointer_may_be_asleep(&self) {
@@ -183,10 +184,10 @@ impl Shared {
                 return Some(answer);
             }
             let mut left = timeout.saturating_sub(started.elapsed());
-            if let Some(at) = progress.stopped_at
-                && !matches!(progress.phase, Phase::Closed(_))
-            {
-                let patience = GUARD.saturating_sub(at.elapsed());
+            let stopped_at = self.stop_latch.load(Ordering::SeqCst);
+            if stopped_at != 0 && !matches!(progress.phase, Phase::Closed(_)) {
+                let elapsed = Duration::from_nanos(stop_stamp().saturating_sub(stopped_at));
+                let patience = GUARD.saturating_sub(elapsed);
                 if patience.is_zero() {
                     drop(progress);
                     self.give_up();
@@ -374,15 +375,18 @@ impl Lease {
     /// has been stopped and the connection is closing, exactly as on drop.
     pub fn release(mut self) -> Result<(), Error> {
         self.held = false;
-        call(&self.shared, &self.commands, |reply| {
-            Command::Release(Some(reply))
-        })
+        call(&self.shared, &self.commands, Command::Release)
     }
 }
 impl Drop for Lease {
     fn drop(&mut self) {
         if self.held {
-            let _ = self.commands.send(Command::Release(None));
+            let (reply, answer) = mpsc::channel();
+            if self.commands.send(Command::Release(reply)).is_ok()
+                && answer.recv_timeout(GUARD).is_err()
+            {
+                self.shared.give_up();
+            }
         }
     }
 }

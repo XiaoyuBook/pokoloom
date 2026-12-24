@@ -23,7 +23,7 @@ const POLL: Duration = Duration::from_millis(2);
 
 pub(crate) enum Command {
     Acquire(Sender<Result<(), Error>>),
-    Release(Option<Sender<Result<(), Error>>>),
+    Release(Sender<Result<(), Error>>),
     Start {
         request: Request,
         reply: Sender<Result<(u64, u64), Error>>,
@@ -54,7 +54,7 @@ pub(crate) struct Worker<T, C> {
     writing: Option<u64>,
     fault: Option<Fault>,
     release: Option<StopResult>,
-    release_pending: bool,
+    release_reply: Option<Sender<Result<(), Error>>>,
 }
 impl<T: SerialTransport, C: Clock> Worker<T, C> {
     pub fn new(
@@ -82,7 +82,7 @@ impl<T: SerialTransport, C: Clock> Worker<T, C> {
             writing: None,
             fault: None,
             release: None,
-            release_pending: false,
+            release_reply: None,
         }
     }
     pub fn run(mut self, port: &str) {
@@ -157,22 +157,33 @@ impl<T: SerialTransport, C: Clock> Worker<T, C> {
         }
     }
     fn stop(&mut self) {
+        if let Some(pending) = self.pending.take() {
+            let _ = pending.reply.send(Err(Error::Closed));
+        }
+        if let Some(reply) = self.release_reply.take() {
+            let _ = reply.send(Err(Error::Closed));
+        }
         self.session.stop(self.generation, self.now());
         self.drain_events();
     }
     fn try_deferred_release(&mut self) {
-        if !self.release_pending || self.active.is_some() {
+        if self.release_reply.is_none() || self.active.is_some() {
             return;
         }
         self.session.tick(self.now());
         let Some(lease) = self.lease.as_ref() else {
-            self.release_pending = false;
+            if let Some(reply) = self.release_reply.take() {
+                let _ = reply.send(Err(Error::Closed));
+            }
             return;
         };
-        let released = self.session.release(lease).is_ok();
-        if released {
+        let done =
+            !self.session.has_owner() || self.session.begin_release(lease).is_ok_and(|done| done);
+        if done {
             self.lease = None;
-            self.release_pending = false;
+            if let Some(reply) = self.release_reply.take() {
+                let _ = reply.send(Ok(()));
+            }
         }
     }
     fn stop_after_panic(&mut self) {
@@ -188,31 +199,46 @@ impl<T: SerialTransport, C: Clock> Worker<T, C> {
         // One per turn: a flood of commands cannot hold back the serial work.
         match self.commands.try_recv() {
             Ok(Command::Acquire(reply)) => {
-                let result = self.session.acquire();
-                let answer = result.map(|lease| self.lease = Some(lease));
+                let result = if self.shared.stop_requested() {
+                    Err(session::Error::NotReady)
+                } else {
+                    self.session.acquire()
+                };
+                let answer = result.and_then(|lease| {
+                    if self.shared.stop_requested() {
+                        Err(session::Error::NotReady)
+                    } else {
+                        self.lease = Some(lease);
+                        Ok(())
+                    }
+                });
                 let _ = reply.send(answer.map_err(Error::from));
             }
             Ok(Command::Release(reply)) => {
+                if self.shared.stop_requested() {
+                    let _ = reply.send(Err(Error::Closed));
+                    return;
+                }
                 self.session.tick(self.now());
                 let result = match self.lease.as_ref() {
                     Some(_) if self.active.is_some() => {
                         self.stop();
                         Err(Error::Busy)
                     }
-                    Some(lease) => self.session.release(lease).map_err(Error::from),
+                    Some(lease) => match self.session.begin_release(lease) {
+                        Ok(true) => {
+                            self.lease = None;
+                            Ok(())
+                        }
+                        Ok(false) => {
+                            self.release_reply = Some(reply);
+                            return;
+                        }
+                        Err(error) => Err(error.into()),
+                    },
                     None => Err(Error::Closed),
                 };
-                if result.is_ok() {
-                    self.lease = None;
-                } else if matches!(result, Err(Error::Busy)) && self.active.is_none() {
-                    // A completed nudge may still be draining in firmware.
-                    // Keep the owner until the bounded settle window elapses,
-                    // then release it without exposing a moving pointer.
-                    self.release_pending = true;
-                }
-                if let Some(reply) = reply {
-                    let _ = reply.send(result);
-                }
+                let _ = reply.send(result);
             }
             Ok(Command::Start {
                 request,
@@ -282,7 +308,8 @@ impl<T: SerialTransport, C: Clock> Worker<T, C> {
                 }) {
                 Ok(WriteCommit::Rejected) => {
                     self.writing = None;
-                    self.session.cancel_unsubmitted_write(write.write_id);
+                    self.session
+                        .cancel_unsubmitted_write_for_generation(write.write_id, write.generation);
                     self.stop();
                     return;
                 }

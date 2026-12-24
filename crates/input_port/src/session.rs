@@ -104,6 +104,7 @@ enum Step {
     StopSync,
     StopZero,
     StopCenter,
+    HandoffCenter,
 }
 impl Step {
     fn motion(self) -> bool {
@@ -116,6 +117,7 @@ impl Step {
                 | Self::Tune
                 | Self::Center
                 | Self::StopCenter
+                | Self::HandoffCenter
                 | Self::ConfirmMove
         )
     }
@@ -200,6 +202,7 @@ pub struct Session {
     pointer_settled_at: Duration,
     last_button_release_at: Option<Duration>,
     timeout_recovery_until: Option<Duration>,
+    releasing: bool,
     action: Option<Action>,
     accepted_attempt_ids: HashSet<u64>,
 }
@@ -232,6 +235,7 @@ impl Session {
             pointer_settled_at: Duration::ZERO,
             last_button_release_at: None,
             timeout_recovery_until: None,
+            releasing: false,
             action: None,
             accepted_attempt_ids: HashSet::new(),
         })
@@ -270,6 +274,7 @@ impl Session {
         self.sleep_at = None;
         self.pointer_settled_at = Duration::ZERO;
         self.timeout_recovery_until = None;
+        self.releasing = false;
         Ok(self.generation)
     }
     pub fn acquire(&mut self) -> Result<Lease, Error> {
@@ -343,13 +348,51 @@ impl Session {
 
     /// Remove a pulled frame that has not entered the OS write call.
     pub(crate) fn cancel_unsubmitted_write(&mut self, write_id: u64) -> bool {
-        if self.flight.is_some_and(|flight| flight.id == write_id) {
+        if self.flight.is_some_and(|flight| {
+            flight.id == write_id
+                && !matches!(
+                    flight.step,
+                    Step::StopSync | Step::StopZero | Step::StopCenter
+                )
+        }) {
             self.flight = None;
-            self.next = Some(Step::StopZero);
+            self.next = None;
             true
         } else {
             false
         }
+    }
+    pub(crate) fn cancel_unsubmitted_write_for_generation(
+        &mut self,
+        write_id: u64,
+        generation: u64,
+    ) -> bool {
+        generation == self.generation && self.cancel_unsubmitted_write(write_id)
+    }
+    pub(crate) fn has_owner(&self) -> bool {
+        self.owner.is_some()
+    }
+    pub(crate) fn begin_release(&mut self, lease: &Lease) -> Result<bool, Error> {
+        self.validate(lease)?;
+        if self.action.is_some() {
+            return Err(Error::Busy);
+        }
+        if self.releasing {
+            return Ok(false);
+        }
+        if self.next.is_none()
+            && self.flight.is_none()
+            && self.waiting.is_none()
+            && self.now >= self.pointer_settled_at
+        {
+            self.owner = None;
+            return Ok(true);
+        }
+        self.releasing = true;
+        if self.flight.is_none() && self.waiting.is_none() {
+            self.next = Some(Step::HandoffCenter);
+        }
+        Ok(false)
     }
     pub(crate) fn is_stop_write(&self, write_id: u64) -> bool {
         self.flight.is_some_and(|flight| {
@@ -455,6 +498,7 @@ impl Session {
         self.waiting = None;
         self.outstanding_motion_replies.clear();
         self.timeout_recovery_until = None;
+        self.releasing = false;
     }
     fn begin_stop(&mut self, fault: Option<Fault>) {
         self.owner = None;
@@ -465,9 +509,13 @@ impl Session {
         // Neither the flight nor earlier MOTION slots can be cancelled.
     }
     fn begin_timeout_recovery(&mut self) {
+        let was_stopping = self.state == State::Stopping;
         self.owner = None;
         self.state = State::Stopping;
-        self.invalidating = Some(Fault::Timeout);
+        if self.invalidating.is_none() && !was_stopping {
+            self.invalidating = Some(Fault::Timeout);
+        }
+        self.stream_ambiguous = true;
         self.timeout_recovery_until = Some(self.now.saturating_add(IO_BUDGET));
         self.next = Some(Step::StopSync);
         self.waiting = None;
@@ -496,6 +544,9 @@ impl Session {
     }
     fn ambiguous(&mut self, fault: Fault) {
         self.stream_ambiguous = true;
+        if self.timeout_recovery_until.is_some() {
+            return;
+        }
         if self.state != State::Stopping {
             self.begin_stop(Some(fault));
         } else if matches!(self.waiting, Some((Step::StopCenter, _))) {
@@ -582,7 +633,7 @@ impl Session {
                     swap: c.swap,
                 }
             }
-            Center | StopCenter => Command::Center,
+            Center | StopCenter | HandoffCenter => Command::Center,
             ConfirmMove => Command::Motion,
             Active => match self.action.as_ref().unwrap().request {
                 Request::Steer(s) => Command::Stick {
@@ -613,6 +664,9 @@ impl Session {
         }
         let step = self.next.take()?;
         let mut deadline = self.now.saturating_add(IO_BUDGET);
+        if let Some(until) = self.timeout_recovery_until {
+            deadline = deadline.min(until);
+        }
         if step == Step::Active
             && let Some(limit) = self.action.as_ref()?.deadline
         {
@@ -687,7 +741,7 @@ impl Session {
             }
             WriteResult::Failed => return self.abort_link(Fault::Write),
             WriteResult::TimedOut => {
-                if self.state == State::Stopping || self.timeout_recovery_until.is_some() {
+                if self.stream_ambiguous {
                     self.stopped(StopResult::Unconfirmed);
                 } else {
                     self.begin_timeout_recovery();
@@ -695,6 +749,10 @@ impl Session {
                 return;
             }
             WriteResult::Disconnected => return self.abort_link(Fault::Disconnected),
+            WriteResult::Written if self.now > w.deadline => {
+                self.begin_timeout_recovery();
+                return;
+            }
             WriteResult::Written => {}
         }
         let deadline = self.now.saturating_add(IO_BUDGET);
@@ -722,12 +780,12 @@ impl Session {
             Neutral => Some(Center),
             StopSync => Some(StopZero),
             StopZero => Some(StopCenter),
-            StopCenter if self.stream_ambiguous => {
-                self.stopped(StopResult::HostWritten);
-                return;
-            }
             StopCenter if self.timeout_recovery_until.is_some() => {
                 self.stopped(StopResult::Unconfirmed);
+                return;
+            }
+            StopCenter if self.stream_ambiguous => {
+                self.stopped(StopResult::HostWritten);
                 return;
             }
             Active => matches!(self.action.as_ref().unwrap().request, Request::Nudge(_))
@@ -852,7 +910,7 @@ impl Session {
                         self.events.push_back(Event::PointerMayBeAsleep)
                     }
                 }
-                None
+                self.releasing.then_some(HandoffCenter)
             }
             ConfirmMove => {
                 self.sleep_at = Some(self.now.saturating_add(SLEEP_AFTER));
@@ -864,6 +922,13 @@ impl Session {
             }
             StopCenter => {
                 self.stopped(StopResult::FirmwareProcessed);
+                None
+            }
+            HandoffCenter => {
+                self.releasing = false;
+                self.owner = None;
+                self.pointer_settled_at = self.now;
+                self.events.push_back(Event::PointerMayBeAsleep);
                 None
             }
             _ => return Err(Fault::UnexpectedReply),
@@ -932,7 +997,30 @@ mod tests {
         );
         let write = s.next_write(s.now).unwrap();
         assert!(s.cancel_unsubmitted_write(write.write_id));
-        assert!(s.next_write(s.now).is_some());
+        assert!(s.next_write(s.now).is_none());
+    }
+    #[test]
+    fn late_written_result_enters_unconfirmed_timeout_recovery() {
+        let mut s = verified();
+        let lease = s.acquire().unwrap();
+        s.request(
+            &lease,
+            Request::Steer(crate::policy::Stick {
+                x: 10,
+                y: 0,
+                hold: Duration::from_millis(300),
+            }),
+            s.now,
+        )
+        .unwrap();
+        let write = s.next_write(s.now).unwrap();
+        s.on_write_result(
+            write.write_id,
+            WriteResult::Written,
+            write.deadline + Duration::from_nanos(1),
+        );
+        assert_eq!(s.state(), State::Stopping);
+        assert_eq!(s.next_write(s.now).unwrap().frame.0, b"\n");
     }
     #[test]
     fn stop_waits_for_write_and_unrelated_reply_never_upgrades() {

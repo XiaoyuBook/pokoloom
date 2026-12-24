@@ -247,9 +247,27 @@ fn nudge_release_defers_handoff_until_pointer_settles() {
         lease.nudge(NUDGE).unwrap().wait().outcome,
         Outcome::MoveAccepted
     );
-    assert_eq!(lease.release(), Err(Error::Busy));
+    lease.release().unwrap();
     r.advance(250);
     let next = r.port.acquire().expect("deferred release completed");
+    next.release().unwrap();
+    let _ = r.port.close();
+}
+#[test]
+fn dropping_nudge_lease_uses_the_same_handoff_barrier() {
+    let (r, lease) = Rig::new(Route::Mouse);
+    let mark = r.link.with_device(|device| device.samples().len());
+    lease.nudge(NUDGE).unwrap().wait();
+    drop(lease);
+    r.advance(250);
+    r.link.with_device(|device| {
+        assert!(
+            device.samples()[mark..]
+                .iter()
+                .all(|sample| sample.displacement == (0, 0))
+        );
+    });
+    let next = r.port.acquire().expect("drop handoff completed");
     next.release().unwrap();
     let _ = r.port.close();
 }
