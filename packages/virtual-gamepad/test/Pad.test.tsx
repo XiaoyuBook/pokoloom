@@ -1,0 +1,277 @@
+// @vitest-environment jsdom
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  CONTROLLER_BUTTONS,
+  type ControllerState,
+  type HeldInput,
+  type PadNotice,
+  type PadState,
+} from "../src/client.ts";
+import { MOCK_EASYCON, MOCK_TWINJOY, MockControllerClient, MockPadClient } from "../src/mock-client.ts";
+import { Pad } from "../src/Pad.tsx";
+import { GamepadSession } from "../src/session.ts";
+import { fc } from "./replay.ts";
+
+let client: MockControllerClient;
+let session: GamepadSession;
+let pad: MockPadClient;
+
+async function open(device = MOCK_TWINJOY, mode: ControllerState["mode"] = "gamepad") {
+  client = new MockControllerClient(device);
+  session = new GamepadSession(client);
+  pad = new MockPadClient();
+  await session.connect(mode);
+  return render(<Pad session={session} pad={pad} size="m" />);
+}
+const root = () => document.querySelector<HTMLElement>(".pl-pad")!;
+const stage = () => document.querySelector(".pl-pad-stage")!;
+const art = () => screen.getByRole("img");
+const status = () => screen.getByRole("status").textContent;
+const set = (patch: Partial<PadState>) => act(() => pad.set(patch));
+const hold = (held: Partial<HeldInput>) => act(() => client.hold(held));
+
+/** 在 `target` 上按下、移动、松开。 */
+function press(target: Element, button: number, ...path: [number, number][]) {
+  const at = (x: number, y: number) => ({ button, pointerId: 1, screenX: 500 + x, screenY: 500 + y });
+  fireEvent.pointerDown(target, at(0, 0));
+  for (const [x, y] of path) fireEvent.pointerMove(target, at(x, y));
+  fireEvent.pointerUp(target, at(...(path.at(-1) ?? [0, 0])));
+}
+
+beforeEach(() => {
+  // jsdom 没有实现。
+  HTMLElement.prototype.setPointerCapture ??= () => {};
+});
+afterEach(() => {
+  cleanup();
+  session.dispose();
+});
+
+describe("手势", () => {
+  it("左键单击在继续和暂停之间切换", async () => {
+    await open();
+    press(stage(), 0);
+    press(stage(), 0);
+    expect(pad.calls).toEqual([["drag", true], ["enter", "keys"], ["drag", true], ["enter", "paused"]]);
+  });
+
+  it.each([0, 2])("用 %i 号键拖动窗口，松手时不算单击", async (button) => {
+    await open();
+    press(stage(), button, [1, 2], [3, 4], [40, 0], [41, 0]);
+    expect(pad.calls).toEqual([["drag", true], ["drag", false], ["drag", false], ["drag", false]]);
+    // 之后的单击照常。
+    pad.calls.length = 0;
+    press(stage(), button, [1, 1]);
+    expect(pad.calls.at(-1)).toEqual(button === 0 ? ["enter", "keys"] : ["reset"]);
+  });
+
+  it("中键关闭，不会拖动", async () => {
+    await open();
+    press(stage(), 1, [30, 30]);
+    expect(pad.calls).toEqual([["close"]]);
+  });
+
+  it("被系统打断的拖动不再继续", async () => {
+    await open();
+    fireEvent.pointerDown(stage(), { button: 0, pointerId: 1 });
+    fireEvent.pointerCancel(stage(), { pointerId: 1 });
+    fireEvent.pointerMove(stage(), { pointerId: 1, screenX: 90, screenY: 0 });
+    fireEvent.pointerUp(stage(), { button: 0, pointerId: 1 });
+    expect(pad.calls).toEqual([["drag", true]]);
+  });
+
+  it("点按钮时只做按钮的事，右键仍能拖动", async () => {
+    await open();
+    fireEvent.pointerEnter(root());
+    const close = screen.getByRole("button", { name: "关闭虚拟手柄" });
+    press(close, 0);
+    fireEvent.click(close);
+    expect(pad.calls).toEqual([["close"]]);
+    press(close, 2, [20, 0]);
+    expect(pad.calls.slice(1)).toEqual([["drag", true], ["drag", false]]);
+  });
+});
+
+describe("指着悬浮窗时的工具", () => {
+  it("可以换控制方式、打开主窗口和急停，移开后收起", async () => {
+    await open();
+    expect(screen.queryByRole("button", { name: "键鼠" })).toBeNull();
+    fireEvent.pointerEnter(root());
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "键鼠" })));
+    expect(client.getState().mode).toBe("pointer");
+    fireEvent.click(screen.getByRole("button", { name: "打开主窗口" }));
+    expect(pad.calls).toEqual([["showMain"]]);
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "急停" })));
+    expect(client.getState().connection).toBe("stopped");
+    fireEvent.pointerLeave(root());
+    expect(screen.queryByRole("button", { name: "打开主窗口" })).toBeNull();
+    expect(screen.getByRole("button", { name: "急停" })).toBeTruthy();
+  });
+
+  it("设备没有鼠标模式时不能选，并说明原因", async () => {
+    await open(MOCK_EASYCON);
+    fireEvent.pointerEnter(root());
+    const pointer = screen.getByRole<HTMLButtonElement>("button", { name: "键鼠" });
+    expect(pointer.disabled).toBe(true);
+    expect(pointer.title).toMatch(/没有鼠标模式/);
+  });
+
+  it("鼠标归主机期间，光标停在窗口里也不算指着它", async () => {
+    await open(MOCK_TWINJOY, "pointer");
+    fireEvent.pointerEnter(root());
+    set({ grab: "all" });
+    expect(screen.queryByRole("button", { name: "关闭虚拟手柄" })).toBeNull();
+    expect(status()).toMatch(/Tab 取回鼠标/);
+    set({ grab: "keys" });
+    expect(screen.getByRole("button", { name: "关闭虚拟手柄" })).toBeTruthy();
+  });
+});
+
+describe("显示", () => {
+  const lit = () => [...document.querySelectorAll("[data-on]")].map((key) => key.getAttribute("data-button"));
+
+  it("每个键只点亮自己", async () => {
+    await open();
+    for (const button of CONTROLLER_BUTTONS) {
+      hold({ buttons: [button] });
+      expect(lit()).toEqual([button]);
+    }
+    hold({});
+    expect(lit()).toEqual([]);
+    expect(art().getAttribute("aria-label")).toBe("没有按下的键");
+  });
+
+  it("摇杆帽朝推的方向移动，上为正", async () => {
+    await open();
+    const cap = (side: number) => document.querySelectorAll(".pl-stick-cap")[side]!;
+    hold({ sticks: { left: { x: -1, y: 0.5 }, right: { x: 0, y: 0 } } });
+    expect([cap(0).getAttribute("cx"), cap(0).getAttribute("cy")]).toEqual(["-20", "-10"]);
+    expect(document.querySelectorAll("[data-tilted]")).toHaveLength(1);
+    expect(art().getAttribute("aria-label")).toBe("推着左摇杆");
+  });
+
+  it("一直标明是模拟设备，真设备没有这个标记", async () => {
+    await open({ ...MOCK_TWINJOY, simulated: true });
+    expect(screen.getByText("模拟设备")).toBeTruthy();
+    // 提示盖住手柄时也看得到。
+    set({ notice: "typing" });
+    expect(screen.getByRole("alert")).toBeTruthy();
+    expect(screen.getByText("模拟设备")).toBeTruthy();
+    cleanup();
+    await open({ ...MOCK_TWINJOY, simulated: false });
+    expect(screen.queryByText("模拟设备")).toBeNull();
+  });
+
+  it("设备没有的键画成虚线", async () => {
+    await open(MOCK_EASYCON);
+    const missing = [...document.querySelectorAll("[data-missing]")].map((key) => key.getAttribute("data-button"));
+    expect(missing.toSorted()).toEqual(["c", "leftSl", "leftSr", "rightSl", "rightSr"]);
+  });
+
+  it("鼠标移动时，手柄下面的图纸朝反方向走，走再远也不会跳出一格", async () => {
+    await open(MOCK_TWINJOY, "pointer");
+    const shift = () => {
+      const transform = document.querySelector("pattern")!.getAttribute("patternTransform")!;
+      return /translate\((\S+) (\S+)\)/.exec(transform)!.slice(1).map(Number) as [number, number];
+    };
+    set({ grab: "all", moved: { x: 40, y: -8 } });
+    expect(shift()).toEqual([-10, 2]);
+    await fc.assert(
+      fc.property(fc.maxSafeInteger(), fc.maxSafeInteger(), (x, y) => {
+        set({ moved: { x, y } });
+        return shift().every((distance) => Math.abs(distance) < 28);
+      }),
+    );
+  });
+});
+
+/** 用户只看得到悬浮窗，所以每种状态都要说清楚：现在归谁、为什么停下、接下来做什么。 */
+describe("属性：提示说的和实际做的一致", () => {
+  const NOTICES: (PadNotice | null)[] = [
+    null, "elevated", "lost", "notConnected", "operating", "occupied", "windowSilent", "typing", "mouseIdle",
+  ];
+  const states = fc.record({
+    device: fc.constantFrom(MOCK_TWINJOY, MOCK_EASYCON),
+    mode: fc.constantFrom("gamepad", "pointer"),
+    connection: fc.constantFrom("connected", "connected", "connected", "connecting", "disconnected", "stopped"),
+    operating: fc.boolean(),
+    occupied: fc.boolean(),
+    grab: fc.constantFrom("paused", "keys", "all"),
+    notice: fc.constantFrom(...NOTICES),
+    pointerAsleep: fc.boolean(),
+    result: fc.constantFrom(null, "firmwareProcessed", "hostWritten", "unconfirmed"),
+    cause: fc.constantFrom("emergencyStop", "disconnect", "linkLost"),
+    error: fc.constantFrom(null, "与设备的连接中断。请检查连接线。"),
+  } as const);
+
+  it("说单击能做什么，单击就做什么；没说的时候单击没有动作", async () => {
+    await open();
+    await fc.assert(
+      fc.property(states, (state) => {
+        const { device, mode, connection, operating, occupied, grab, notice, pointerAsleep, error, result, cause } = state;
+        // 不能操作时，后端已经暂停。
+        const usable = connection === "connected" && !operating && !occupied;
+        const actual = !usable ? "paused" : mode === "gamepad" && grab === "all" ? "keys" : grab;
+        act(() => {
+          const release = result && { generation: client.getState().generation, cause, result };
+          client.set({ device, mode, connection, operating, occupied, error, release });
+          client.hold({ pointerAsleep });
+          pad.set({ grab: actual, notice });
+        });
+        const text = status()!;
+        const report = screen.queryByRole("alert")?.textContent ?? "";
+        pad.calls.length = 0;
+        press(stage(), 0);
+        const [, action] = pad.calls;
+        if (/单击继续/.test(text)) expect(action).toEqual(["enter", "keys"]);
+        else if (/单击交出鼠标/.test(text)) expect(action).toEqual(["enter", "all"]);
+        else if (/单击打开主窗口/.test(text)) expect(action).toEqual(["showMain"]);
+        // 键盘归主机时，Esc 和 Tab 才起作用。
+        else if (actual === "keys") expect(text).toMatch(mode === "pointer" ? /Tab 交出鼠标/ : /Esc 暂停/);
+        else if (actual === "all") expect(text).toMatch(/Tab 取回鼠标|晃一下鼠标/);
+        else expect([text, action]).toEqual([expect.stringMatching(/^(正在连接|设备处理中请稍候|自动施工中)$/), undefined]);
+        // 不能操作、又不是在等一件马上会完成的事，就要说明原因。
+        const waiting = connection === "connecting" || (connection === "connected" && operating);
+        const ownPause = usable && (notice === null || notice === "mouseIdle");
+        expect(report === "").toBe(waiting || ownPause || actual !== "paused");
+        // 松键没有得到确认时，警告不能被别的说明代替；没有结果时说出断开的原因。
+        if (connection === "disconnected" || connection === "stopped") {
+          if (result === "unconfirmed") expect(report).toMatch(/断开设备电源|拔掉开发板的电/);
+          if (result === null && error) expect(report).toContain(error);
+        }
+      }),
+    );
+  });
+
+  it("设备可能还按着键时，用最重的警告盖过别的说明", async () => {
+    await open(MOCK_EASYCON);
+    act(() => {
+      pad.set({ notice: "notConnected" });
+      client.dropLink();
+    });
+    const alert = screen.getByRole("alert");
+    expect(alert.dataset.alarm).toBe("true");
+    expect(alert.textContent).toMatch(/按键很可能还按着.*拔掉开发板的电/);
+    expect(status()).toMatch(/单击打开主窗口/);
+  });
+
+  it("急停等待结果时不说已经松开", async () => {
+    await open();
+    client.faults.stop = "hang";
+    vi.useFakeTimers();
+    try {
+      fireEvent.click(screen.getByRole("button", { name: "急停" }));
+      expect(screen.getByRole("alert").textContent).toMatch(/还不能确定按键已松开/);
+      await act(() => vi.advanceTimersByTimeAsync(3000));
+      // 后端没有响应，连接看上去还在，也不能叫用户继续。
+      expect(client.getState().connection).toBe("connected");
+      expect(screen.getByRole("alert").dataset.alarm).toBe("true");
+      press(stage(), 0);
+      expect(status()).toMatch(/已急停.*单击打开主窗口/);
+      expect(pad.calls.at(-1)).toEqual(["showMain"]);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+});

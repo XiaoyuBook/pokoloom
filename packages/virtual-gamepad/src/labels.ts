@@ -1,7 +1,7 @@
-import type { ReleaseReport, StopResult } from "./client.ts";
+import type { Grab, PadNotice, PadState, ReleaseReport, StopResult } from "./client.ts";
 import type { SessionView } from "./session.ts";
 
-/** 连接与急停的措辞。宿主的常驻状态栏也用它，两处说法才会一致。 */
+/** 连接、急停和悬浮手柄的措辞。主窗口和悬浮窗都用它，说法才会一致。 */
 
 const CONNECTION_LABELS = {
   disconnected: "未连接",
@@ -16,17 +16,10 @@ export interface ConnectionSummary {
   readonly label: string;
 }
 
-export function describeConnection({ controller: { connection, occupied }, stop }: SessionView): ConnectionSummary {
+export function describeConnection({ controller, stop }: SessionView): ConnectionSummary {
   // 急停之后连接可能仍在，但必须重新连接才能继续。
-  const halted = stop !== null && (stop.phase === "pending" || stop.cause === "emergencyStop");
-  const state =
-    connection !== "connected"
-      ? connection
-      : halted
-        ? "stopped"
-        : occupied
-          ? "occupied"
-          : connection;
+  const { connection, occupied } = controller;
+  const state = connection !== "connected" ? connection : stop !== null ? "stopped" : occupied ? "occupied" : connection;
   return { state, label: CONNECTION_LABELS[state] };
 }
 
@@ -99,4 +92,67 @@ export function describeRelease({
 }: Omit<ReleaseReport, "generation">): { title: string; next: string } {
   const { title, next } = (holdsOnLinkLoss ? HOLDING_TEXT : STOP_TEXT)[result];
   return { title: `${CAUSE_TEXT[cause]}：${title}`, next };
+}
+
+export interface PadReport {
+  /** 键盘和鼠标此刻归谁，或设备正在忙什么。 */
+  readonly label: string;
+  /** 接下来能做什么，没有就为空。 */
+  readonly hint: string;
+  /** 左键单击悬浮窗时做什么。与 `hint` 在一处决定，说的和做的才会一致。 */
+  readonly click: Grab | "showMain" | null;
+  /** 不能操作时说明原因和办法。`alarm` 表示设备可能还按着键。 */
+  readonly card: { readonly title: string; readonly next: string; readonly alarm: boolean } | null;
+}
+
+const NOTICE_TEXT: Record<Exclude<PadNotice, "mouseIdle">, { title: string; next: string }> = {
+  elevated: {
+    title: "收不到键盘了",
+    next: "前台窗口有管理员权限，Windows 不让 PokoLoom 收到按键。换个窗口再单击继续，或以管理员身份重开 PokoLoom。",
+  },
+  lost: { title: "键鼠已还给电脑", next: "刚才锁屏、弹出了系统提示，或系统没有响应。单击继续。" },
+  notConnected: { title: "设备重新连上了", next: "按键都已松开。单击继续。" },
+  operating: { title: "按键已松开", next: "刚才在切换模式、操作主机，或打开了对话框。单击继续。" },
+  occupied: { title: "自动施工停下了", next: "现在可以手动操作。单击继续。" },
+  windowSilent: { title: "悬浮窗刚才没有响应", next: "按键已松开，键鼠已还给电脑。单击继续。" },
+  typing: { title: "正在主窗口里用键盘", next: "键盘已还给电脑。用完后单击继续。" },
+};
+
+/** 悬浮手柄该显示什么。`asleep` 表示主机的指针可能休眠了。 */
+export function describePad(
+  view: SessionView,
+  { grab, notice }: Pick<PadState, "grab" | "notice">,
+  asleep: boolean,
+): PadReport {
+  const { connection, operating, occupied, mode, error } = view.controller;
+  const say = (label: string, hint = "", click: PadReport["click"] = null, card: PadReport["card"] = null) => ({
+    label, hint, click, card,
+  });
+
+  const stop = describeStop(view);
+  if (view.stop?.phase === "pending") return say("正在急停", "", null, stop && { ...stop, alarm: false });
+  if (connection === "connecting") return say("正在连接");
+  // 急停之后连接可能仍在，但必须重新连接才能继续。
+  if (connection !== "connected" || view.stop !== null) {
+    const label = connection === "disconnected" ? "未连接" : "已急停";
+    const card = stop
+      ? { title: stop.title, next: stop.next, alarm: stop.result === "unconfirmed" }
+      : { title: label, next: error ?? "到主窗口重新连接。", alarm: false };
+    return say(label, "单击打开主窗口", "showMain", card);
+  }
+  if (operating) return say("设备处理中", "请稍候");
+  if (occupied) {
+    const next = "停下自动施工后才能手动操作。";
+    return say("自动施工中", "", null, { title: "自动施工正在使用设备", next, alarm: false });
+  }
+  const pointer = mode === "pointer";
+  if (grab === "all") {
+    return asleep ? say("晃一下鼠标", "唤醒主机指针") : say("键鼠归主机", "Tab 取回鼠标");
+  }
+  if (grab === "keys") {
+    if (!pointer) return say("键盘归主机", "Esc 暂停", "paused");
+    return say(notice === "mouseIdle" ? "鼠标已归还" : "键盘归主机", "Tab 交出鼠标", "all");
+  }
+  const card = notice && notice !== "mouseIdle" ? { ...NOTICE_TEXT[notice], alarm: false } : null;
+  return pointer ? say("已暂停", "单击交出鼠标", "all", card) : say("已暂停", "单击继续", "keys", card);
 }
