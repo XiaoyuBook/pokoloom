@@ -3,7 +3,7 @@ mod transport;
 use crate::{Frame, ReceivedLine};
 use core::time::Duration;
 use std::collections::VecDeque;
-pub use transport::SimSerialTransport;
+pub use transport::{SimLink, SimSerialTransport};
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Injection {
@@ -13,6 +13,8 @@ pub enum Injection {
     DropReply,
     Delay(Duration),
     Log,
+    /// Unrelated log lines, available at once and in order.
+    LogBurst(usize),
     LoseLeft,
     LoseRight,
     SilentLoseLeft,
@@ -345,6 +347,11 @@ impl SimDevice {
             DropReply => self.drop_reply = true,
             Delay(d) => self.delay = d,
             Log => self.log = true,
+            LogBurst(lines) => {
+                let due = self.tx.back().map_or(self.now, |p| p.0).max(self.now);
+                self.tx
+                    .extend((0..lines).map(|_| (due, ReceivedLine(b"LOG asynchronous".to_vec()))))
+            }
             LoseLeft | LoseRight | SilentLoseLeft | SilentLoseRight => {
                 let right = matches!(fault, LoseRight | SilentLoseRight);
                 self.board.linked[usize::from(right)] = false;

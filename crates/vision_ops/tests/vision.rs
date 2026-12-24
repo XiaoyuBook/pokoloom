@@ -209,8 +209,10 @@ fn property_score_map_best_matches_find_bit_for_bit_and_nms_enforces_separation(
         let sh = 16 + (seed % 5);
         let tw = 5 + (seed % 4);
         let th = 4 + (seed % 3);
-        let search = GrayImage::new(sw, sh, synthetic_bytes(seed * 31, (sw * sh) as usize)).unwrap();
-        let tpl = GrayImage::new(tw, th, synthetic_bytes(seed * 97 + 7, (tw * th) as usize)).unwrap();
+        let search =
+            GrayImage::new(sw, sh, synthetic_bytes(seed * 31, (sw * sh) as usize)).unwrap();
+        let tpl =
+            GrayImage::new(tw, th, synthetic_bytes(seed * 97 + 7, (tw * th) as usize)).unwrap();
         let template = NccTemplate::new(tpl).unwrap();
 
         let best_find = template.find(&search).unwrap();
@@ -298,8 +300,14 @@ fn repeated_grid_cells_expose_zero_uniqueness_margin_until_distinct() {
     assert!(unique_analysis.margin.unwrap() > 0.3);
 
     // 验证 MarginState 三态：NotRequested / NoRunnerUp / Computed。
-    assert_eq!(unique_map.top_k_with_margin(1, 8).margin, MarginState::NotRequested);
-    assert_eq!(unique_map.top_k_with_margin(2, 100).margin, MarginState::NoRunnerUp);
+    assert_eq!(
+        unique_map.top_k_with_margin(1, 8).margin,
+        MarginState::NotRequested
+    );
+    assert_eq!(
+        unique_map.top_k_with_margin(2, 100).margin,
+        MarginState::NoRunnerUp
+    );
     assert!(matches!(
         unique_map.top_k_with_margin(2, 8).margin,
         MarginState::Computed(m) if m > 0.3
@@ -337,11 +345,9 @@ fn property_masked_and_color_masked_templates_are_invariant_to_changing_3d_backg
         GrayImage::new(tw, th, gray_mask.clone()).unwrap(),
     )
     .unwrap();
-    let color = ColorMaskedTemplate::from_alpha(
-        RgbaImage::new(tw, th, rgba_tpl.clone()).unwrap(),
-        128,
-    )
-    .unwrap();
+    let color =
+        ColorMaskedTemplate::from_alpha(RgbaImage::new(tw, th, rgba_tpl.clone()).unwrap(), 128)
+            .unwrap();
 
     // 在 12 种完全不同的合成背景上叠加高亮框，目标位置得分必须恒为 1.0 且定位精准。
     let sw = 40u32;
@@ -400,11 +406,9 @@ fn property_masked_and_color_masked_templates_are_invariant_to_changing_3d_backg
         Err(TemplateError::LowTexture { .. })
     ));
     // 纯色高亮框使用 Similarity 仍可构造并精确匹配。
-    let solid_sim = MaskedTemplate::new_similarity(
-        solid_tpl,
-        GrayImage::new(tw, th, gray_mask).unwrap(),
-    )
-    .unwrap();
+    let solid_sim =
+        MaskedTemplate::new_similarity(solid_tpl, GrayImage::new(tw, th, gray_mask).unwrap())
+            .unwrap();
     assert!(solid_sim.active_pixels() > 0);
 }
 
@@ -439,4 +443,3 @@ fn edge_template_locates_highlight_frame_across_brightness_shifts() {
         assert!(peaks[0].score > 0.95, "bg={bg} fg={fg}: {:?}", peaks[0]);
     }
 }
-

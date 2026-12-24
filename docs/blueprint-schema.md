@@ -1,6 +1,6 @@
 # 蓝图契约 1.0.0
 
-蓝图是待建计划，不是对现场的观测。用 `Blueprint::from_json_str` 读取，再用 `diagnose(&catalog)` 取得全部诊断。`validate` 和 `capability` 对硬错误返回 `Err`，不能从失败结果取得施工许可。
+蓝图是待建计划，不是对现场的观测。用 `Blueprint::from_json_str` 读取，再用 `diagnose(&catalog)` 取得诊断。每个错误码最多保留最早的 1,000 条；完整数量在 `Diagnostics.error_total`（u64）中，超过上限时 `validate` 和 `capability` 的错误列表末尾追加一个 `errors_truncated` 标记（该标记不计入 `error_total`）。这两个入口对硬错误返回 `Err`，不能从失败结果取得施工许可。
 
 硬错误用 `BlueprintError.code` 分类，`path` 定位字段，`message` 提供说明。调用方应比较错误码，不解析说明文字。例如 `keep_overlap` 表示计划占用了保留区。`rotation_unverified` 则是能力降级原因，不是硬错误。
 
@@ -54,3 +54,9 @@ flowchart LR
 
 - [M1 地面](../examples/blueprint_m1_ground_10x10.json)：10×1×10 的填充展开为 100 格。只把填充的宽改为 11 就越界。
 - [四向长凳](../examples/blueprint_rotating_furniture.json)：2×1×1 的长凳转 90° 后为 1×1×2；把第二张的 z 改为 2 会与第四张重叠。若改为第 2 槽涂色，则因样本只开放第 1 槽而失败。
+
+## 诊断计数与截断
+
+`diagnose` 保持填充、实体、区域及各类几何冲突的相对发现顺序；它只返回保留的诊断，不自行追加 `errors_truncated`。每个错误码最多保留 `MAX_ERRORS_PER_CODE`（1,000）条，是否省略以 `error_total > errors.len() as u64()` 判断。`validate` 与 `capability` 在省略时才在返回的 `Err` 列表末尾追加唯一的 `errors_truncated`，其 `path` 固定为 `$`；调用方不得从 `message` 文本反推总数。
+
+`capability.reasons` 保留所有出现过的错误码种类；截断只减少重复诊断，不改变原因种类，也不将 `errors_truncated` 作为原因或真实错误计数。`Diagnostics.error_total` 是 `u64`，表示所有真实错误（包括未列出的错误），直接构造 `Diagnostics` 或绑定该字段的调用方应使用 `u64`。
