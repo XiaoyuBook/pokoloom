@@ -58,8 +58,10 @@ export interface ControllerState {
   readonly connection: ConnectionPhase;
   /** 连接代数。每次成功连接都必须递增。 */
   readonly generation: number;
-  /** 当前代已接受的最大快照序号，新连接为 0。界面重新载入后据此续号。 */
+  /** 本代已消费的序号上界（含 busy），新连接为 0。只用于判旧与续号，不是接受或松键确认。 */
   readonly lastSeq: number;
+  /** 与 lastSeq 同步的累计位移基准（含 busy），新连接从原点开始。 */
+  readonly lastPointer?: { readonly x: number; readonly y: number };
   readonly mode: ControlMode;
   /** 当前选定的设备；没有选定时为 null。 */
   readonly device: ControllerDevice | null;
@@ -86,15 +88,17 @@ export interface InputSnapshot {
   readonly locks: readonly LockedButton[];
   readonly sticks: Readonly<Record<StickSide, StickPosition>>;
   /**
-   * 鼠标模式下本代连接以来的累计位移，右、下为正。后端用它减去上次接受的值得到本次位移，
-   * 因此漏收或重收快照都不会多移或少移。
+   * 鼠标模式下本代连接以来的累计位移，右、下为正。减去上次消费的基准得到本次位移。
+   * busy 只推进基准，不执行位移。
    */
   readonly pointer: { readonly x: number; readonly y: number };
 }
 
 /**
  * - `accepted`：快照已成为后端的当前输入。不代表设备或游戏已收到。
- * - `rejected`：快照未生效。除 `stale` 外，后端须保证手动输入已处于中立。
+ * - notConnected：非当前连接，不改变输出。
+ * - stale：同代 seq <= lastSeq，优先于 busy 判定，不归中、不续期、不改变基准。
+ * - busy：同代新序号被拒绝，须同步消费序号和位移基准，清空手动输入和锁定。
  */
 export type SubmitResult =
   | { readonly status: "accepted" }
@@ -104,7 +108,7 @@ export interface ControllerClient {
   /** 返回最近一次收到的状态。状态不变时返回同一个对象。 */
   getState(): ControllerState;
   subscribe(listener: () => void): () => void;
-  /** 连接当前选定的设备。成功后代数递增，且设备处于中立状态。 */
+  /** 仅本次调用成功建立并发布中立的新代 connected 后才 resolve；失败、取消或被覆盖必须 reject。 */
   connect(mode: ControlMode): Promise<void>;
   /** 松键归中后断开。 */
   disconnect(): Promise<void>;

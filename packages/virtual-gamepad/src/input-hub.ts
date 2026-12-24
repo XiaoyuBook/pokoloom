@@ -55,10 +55,14 @@ export class InputHub {
   #nextLockId = 1;
 
   /** 新连接：清空一切，并按设备能力限定可用按键。 */
-  reset(supported: Iterable<ControllerButton> = this.#supported): void {
+  reset(supported: Iterable<ControllerButton> = this.#supported, pointer = { x: 0, y: 0 }): void {
     this.clear();
     this.#supported = new Set(supported);
-    this.#pointer = { x: 0, y: 0 };
+    this.setPointer(pointer);
+  }
+
+  setPointer(pointer: InputBody["pointer"]): void {
+    this.#pointer = { ...pointer };
   }
 
   /** 松开全部按键并清除锁定。 */

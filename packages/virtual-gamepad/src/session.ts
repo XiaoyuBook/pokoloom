@@ -24,6 +24,11 @@ export const SUBMIT_TIMEOUT_MS = 1000;
 export const STOP_TIMEOUT_MS = 3000;
 export const DEFAULT_LOCK_MS = 2 * 60_000;
 
+function moreSevere(a: StopResult | null, b: StopResult): StopResult {
+  const severity = { firmwareProcessed: 1, hostWritten: 2, unconfirmed: 3 };
+  return a && severity[a] > severity[b] ? a : b;
+}
+
 export type SessionNotice = "submitFailed" | "busy" | "commandFailed";
 
 export type StopView =
@@ -36,13 +41,13 @@ export type StopView =
 
 export interface SessionView {
   readonly controller: ControllerState;
-  /** 此刻提交给后端的输入。 */
+  /** 本地输入，不表示设备或游戏已收到。 */
   readonly input: InputBody;
   readonly locks: readonly Lock[];
   readonly lockMode: boolean;
   /** 能否接受新的输入。 */
   readonly ready: boolean;
-  /** 前端已松开，但后端还没确认收到。 */
+  /** 已清除本地输入，正在等待控制端接收中立快照。 */
   readonly releasePending: boolean;
   readonly stop: StopView | null;
   readonly notice: SessionNotice | null;
@@ -61,14 +66,18 @@ export class GamepadSession {
   #controller: ControllerState;
   /** 正在使用的连接代数；没有可用连接时为 null。 */
   #generation: number | null = null;
+  #lastGeneration = 0;
+  #intent = 0;
+  #pendingRecovery: { intent: number; generation: number } | null = null;
   #seq = 0;
   #acceptedSeq = 0;
-  #inFlight = new Map<number, number>();
+  #inFlight = new Map<number, { at: number; neutral: boolean }>();
+  #lastSentPointer = { x: 0, y: 0 };
   #lastBody = "";
   #lastSentAt = 0;
   /** 须被后端接受的中立快照序号。未确认前不接受新输入。 */
   #neutralSeq: number | null = null;
-  /** 本代已请求急停。之后只允许提交中立状态。 */
+  /** 急停跨代生效，只有显式重连成功且该代中立已接受才能解除。 */
   #stopRequested = false;
   #stopping: Promise<StopResult> | null = null;
   #localStop: StopResult | null = null;
@@ -113,6 +122,7 @@ export class GamepadSession {
   }
 
   moveStick(source: SourceId, x: number, y: number): void {
+    if (!this.#ready()) return;
     this.#hub.moveStick(source, x, y);
     this.#changedContinuously();
   }
@@ -128,6 +138,7 @@ export class GamepadSession {
   }
 
   movePointer(source: SourceId, dx: number, dy: number): void {
+    if (!this.#ready()) return;
     this.#hub.movePointer(source, dx, dy);
     this.#changedContinuously();
   }
@@ -150,8 +161,7 @@ export class GamepadSession {
 
   /** 松开全部按键，包括锁定的。 */
   releaseAll(): void {
-    this.#hub.clear();
-    this.#lockMode = false;
+    this.#clearInput();
     this.#changed();
   }
 
@@ -170,25 +180,38 @@ export class GamepadSession {
   /** 连接，或以新模式重新连接。从不抛出异常，失败记入 `notice`。 */
   connect(mode: ControlMode): Promise<void> {
     if (this.#controller.connection === "connecting" || this.#stopping) return Promise.resolve();
+    const intent = this.#newIntent();
+    const wasStopped = this.#stopRequested;
     this.releaseAll();
-    return this.#command(async () => {
-      if (this.#controller.connection === "connected") await this.#client.disconnect();
+    return this.#command(intent, async () => {
+      if (this.#controller.connection === "connected") {
+        await this.#client.disconnect();
+        if (intent !== this.#intent) return;
+      }
+      const baseGen = this.#controller.generation;
       await this.#client.connect(mode);
+      if (intent !== this.#intent || !wasStopped) return;
+      const state = this.#client.getState();
+      if (state.connection === "connected" && state.generation > baseGen && state.mode === mode) {
+        this.#pendingRecovery = { intent, generation: state.generation };
+        this.#tryFinishRecovery();
+      }
     });
   }
 
   disconnect(): Promise<void> {
+    const intent = this.#newIntent();
     this.releaseAll();
-    return this.#command(() => this.#client.disconnect());
+    return this.#command(intent, () => this.#client.disconnect());
   }
 
   /** 从不抛出异常。后端报错或超时一律算无法确认。 */
   emergencyStop(): Promise<StopResult> {
+    this.#newIntent();
     if (this.#stopping) return this.#stopping;
-    const { generation } = this.#controller;
-    this.#hub.clear();
-    this.#lockMode = false;
     this.#stopRequested = true;
+    this.#clearInput();
+    this.#hub.setPointer(this.#client.getState().lastPointer ?? this.#lastSentPointer);
     let timer: ReturnType<typeof setTimeout> | undefined;
     const request = (async () => this.#client.emergencyStop())();
     const timeout = new Promise<StopResult>((resolve) => {
@@ -199,34 +222,52 @@ export class GamepadSession {
       .then((result) => {
         clearTimeout(timer);
         this.#stopping = null;
-        if (this.#controller.generation === generation) this.#localStop = result;
+        this.#localStop = moreSevere(this.#localStop, result);
         this.#emit();
         return result;
       });
-    // 中立快照随后发出，即使急停没到达后端也能松键；失败时照常重发。
-    this.#changed();
+    // 独立急停之外再发中立快照；即使上次发送相同内容，也不能假定它已送达。
+    this.#send(true);
+    this.#emit();
     return this.#stopping;
   }
 
   /** 应用退出时调用。 */
   dispose(): void {
+    this.#newIntent();
     this.releaseAll();
     this.#unsubscribe();
-    this.#stopTimers();
-    this.#generation = null;
+    this.#endConnection();
     this.#listeners.clear();
   }
 
   // ---- 内部 ----
 
-  async #command(run: () => Promise<void>): Promise<void> {
+  #newIntent(): number {
+    this.#pendingRecovery = null;
+    return ++this.#intent;
+  }
+
+  async #command(intent: number, run: () => Promise<void>): Promise<void> {
+    if (intent !== this.#intent) return;
     this.#notice = null;
     try {
       await run();
     } catch {
+      if (intent !== this.#intent) return;
       this.#notice = "commandFailed";
     }
-    this.#emit();
+    if (intent === this.#intent) this.#emit();
+  }
+
+  // 连接完成和首份中立确认可能以任意顺序返回。
+  #tryFinishRecovery(): void {
+    const rec = this.#pendingRecovery;
+    if (!rec || rec.intent !== this.#intent || rec.generation !== this.#generation) return;
+    if (this.#neutralSeq !== null || this.#stopping !== null) return;
+    this.#stopRequested = false;
+    this.#localStop = null;
+    this.#pendingRecovery = null;
   }
 
   /** 准备接受一次新的按下。返回 false 时必须忽略这次输入。 */
@@ -237,22 +278,28 @@ export class GamepadSession {
   }
 
   #ready(): boolean {
-    return this.#generation !== null && !this.#stopRequested && this.#neutralSeq === null;
+    return (
+      this.#generation !== null &&
+      !this.#stopRequested &&
+      this.#stopping === null &&
+      this.#neutralSeq === null
+    );
   }
 
   #onState(): void {
     const state = this.#client.getState();
+    if (state.generation < this.#lastGeneration) return;
     this.#controller = state;
     if (state.connection !== "connected") {
       if (this.#generation !== null) this.#endConnection();
-    } else if (state.generation !== this.#generation) {
+    } else if (state.generation > this.#lastGeneration) {
       this.#endConnection();
-      this.#generation = state.generation;
-      this.#seq = this.#acceptedSeq = state.lastSeq;
-      this.#stopRequested = false;
-      this.#localStop = null;
+      this.#lastGeneration = this.#generation = state.generation;
+      this.#seq = state.lastSeq;
+      this.#acceptedSeq = 0;
       this.#notice = null;
-      this.#hub.reset(state.device?.capabilities.buttons ?? []);
+      this.#lastSentPointer = state.lastPointer ?? { x: 0, y: 0 };
+      this.#hub.reset(state.device?.capabilities.buttons ?? [], this.#lastSentPointer);
       this.#ticker = setInterval(() => this.#tick(), TICK_MS);
       // 界面重新载入时后端可能还留着旧输入，先用中立状态覆盖。
       this.#requireNeutral();
@@ -260,19 +307,20 @@ export class GamepadSession {
     this.#emit();
   }
 
-  #endConnection(): void {
+  #clearInput(): void {
+    clearTimeout(this.#frame);
+    this.#frame = undefined;
     this.#hub.clear();
     this.#lockMode = false;
+  }
+
+  #endConnection(): void {
+    this.#clearInput();
+    this.#pendingRecovery = null;
     this.#generation = null;
     this.#neutralSeq = null;
     this.#inFlight.clear();
-    this.#stopTimers();
-  }
-
-  #stopTimers(): void {
     clearInterval(this.#ticker);
-    clearTimeout(this.#frame);
-    this.#frame = undefined;
   }
 
   #requireNeutral(): void {
@@ -284,7 +332,7 @@ export class GamepadSession {
   }
 
   #changed(): void {
-    if (this.#generation !== null) this.#send(false);
+    if (this.#ready()) this.#send(false);
     this.#emit();
   }
 
@@ -300,9 +348,8 @@ export class GamepadSession {
   #tick(): void {
     const now = performance.now();
     const [oldest] = this.#inFlight.values();
-    if (oldest !== undefined && now - oldest >= SUBMIT_TIMEOUT_MS) {
-      this.#inFlight.clear();
-      this.#fail();
+    if (oldest && now - oldest.at >= SUBMIT_TIMEOUT_MS) {
+      this.#enterNeutralWait("submitFailed");
       return;
     }
     const heartbeatDue = now - this.#lastSentAt >= HEARTBEAT_MS;
@@ -325,7 +372,8 @@ export class GamepadSession {
     this.#lastBody = key;
     this.#lastSentAt = now;
     const seq = ++this.#seq;
-    this.#inFlight.set(seq, now);
+    this.#lastSentPointer = body.pointer;
+    this.#inFlight.set(seq, { at: now, neutral: isNeutral(body) });
     (async () => this.#client.submit({ generation, seq, ...body }))().then(
       (result) => this.#onResult(generation, seq, result),
       () => this.#onError(generation, seq),
@@ -333,43 +381,45 @@ export class GamepadSession {
   }
 
   #onResult(generation: number, seq: number, result: SubmitResult): void {
-    if (generation !== this.#generation || !this.#inFlight.delete(seq)) return;
+    const entry = this.#inFlight.get(seq);
+    if (generation !== this.#generation || !entry) return;
+    this.#inFlight.delete(seq);
     if (result.status === "accepted") {
       this.#acceptedSeq = Math.max(this.#acceptedSeq, seq);
-      if (this.#neutralSeq !== null && this.#acceptedSeq >= this.#neutralSeq) {
+      if (this.#neutralSeq !== null && entry.neutral && seq >= this.#neutralSeq) {
         this.#neutralSeq = null;
+        this.#tryFinishRecovery();
         this.#emit();
       }
       return;
     }
+    if (seq <= this.#acceptedSeq) return;
     if (result.reason === "stale") {
-      // 乱序到达时，更新的快照会覆盖它，不必处理。
-      if (!this.#superseded(seq)) this.#fail();
-      return;
+      const newerInFlight = [...this.#inFlight.keys()].some((other) => other > seq);
+      if (!newerInFlight) this.#enterNeutralWait("submitFailed");
+    } else if (result.reason === "busy") {
+      this.#enterNeutralWait("busy");
+    } else {
+      // notConnected 结束这一代；迟到的同代 connected 不能重启它。
+      this.#endConnection();
+      this.#emit();
     }
-    // 后端保证拒绝后手动输入为中立，不必重发。
-    this.#hub.clear();
-    this.#lockMode = false;
-    this.#neutralSeq = null;
-    if (result.reason === "busy") this.#notice = "busy";
-    this.#emit();
   }
 
   #onError(generation: number, seq: number): void {
     if (generation !== this.#generation || !this.#inFlight.delete(seq)) return;
-    if (seq > this.#acceptedSeq) this.#fail();
+    if (seq > this.#acceptedSeq) this.#enterNeutralWait("submitFailed");
   }
 
-  #superseded(seq: number): boolean {
-    return seq < this.#acceptedSeq || [...this.#inFlight.keys()].some((other) => other > seq);
-  }
-
-  /** 后端状态不明：清空输入，由 `#tick` 重发中立快照直到被接受。 */
-  #fail(): void {
-    this.#hub.clear();
-    this.#lockMode = false;
-    this.#notice = "submitFailed";
-    this.#seq = Math.max(this.#seq, this.#client.getState().lastSeq);
+  /** 作废旧回调，只按心跳重发更高序号的中立快照，避免持续占用时自旋。 */
+  #enterNeutralWait(notice: "submitFailed" | "busy"): void {
+    this.#clearInput();
+    this.#inFlight.clear();
+    this.#lastBody = "";
+    const state = this.#client.getState();
+    this.#seq = Math.max(this.#seq, state.lastSeq);
+    this.#hub.setPointer(state.lastPointer ?? this.#lastSentPointer);
+    this.#notice = notice;
     this.#neutralSeq = this.#seq + 1;
     this.#emit();
   }
@@ -391,13 +441,20 @@ export class GamepadSession {
   #stopView(): StopView | null {
     if (this.#stopping) return { phase: "pending" };
     const { connection, release } = this.#controller;
+    if (this.#stopRequested) {
+      const reported = connection === "stopped" && release?.cause === "emergencyStop" &&
+        release.generation === this.#controller.generation;
+      return {
+        phase: "done",
+        cause: "emergencyStop",
+        result: reported ? moreSevere(this.#localStop, release.result) : this.#localStop ?? "unconfirmed",
+      };
+    }
     if (connection === "connecting") return null;
     if (connection !== "connected" && release?.generation === this.#controller.generation) {
       return { phase: "done", cause: release.cause, result: release.result };
     }
-    return this.#localStop
-      ? { phase: "done", cause: "emergencyStop", result: this.#localStop }
-      : null;
+    return null;
   }
 
   #emit(): void {

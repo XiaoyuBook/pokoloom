@@ -3,6 +3,8 @@ import {
   INPUT_TTL_MS,
   MAX_LOCK_MS,
   type ControllerButton,
+  type ControlMode,
+  type SubmitResult,
   type InputSnapshot,
   type StopResult,
 } from "../src/client.ts";
@@ -18,12 +20,63 @@ import { fc } from "./replay.ts";
 
 const wait = (ms: number) => vi.advanceTimersByTimeAsync(ms);
 
-/** 记录前端发出的每一份快照，不论模拟设备是否收到。 */
+/** 等操作进入后再放行，不猜 Promise 的调度次数。 */
+function gate() {
+  let enter!: () => void;
+  let open!: () => void;
+  const entered = new Promise<void>((resolve) => { enter = resolve; });
+  const resume = new Promise<void>((resolve) => { open = resolve; });
+  return { entered, open, hold: () => { enter(); return resume; } };
+}
+
+/** 分别控制请求到达和回复交付。 */
 class RecordingClient extends MockControllerClient {
   readonly sent: InputSnapshot[] = [];
-  override submit(snapshot: InputSnapshot) {
+  readonly results = new Map<number, SubmitResult>();
+  readonly neutralAccepted = new Set<number>();
+  request?: ReturnType<typeof gate>;
+  reply?: ReturnType<typeof gate>;
+  connecting?: ReturnType<typeof gate>;
+  connected?: ReturnType<typeof gate>;
+  disconnecting?: ReturnType<typeof gate>;
+  stopping?: ReturnType<typeof gate>;
+  notify?: () => void;
+
+  override subscribe(listener: () => void) {
+    this.notify = listener;
+    return super.subscribe(listener);
+  }
+
+  override async connect(mode: ControlMode) {
+    if (this.connecting) {
+      // 模拟适配器已发布 connecting，但还没有完成连接。
+      vi.spyOn<MockControllerClient, "getState">(this, "getState")
+        .mockReturnValueOnce({ ...this.getState(), connection: "connecting", mode });
+      this.notify?.();
+      await this.connecting.hold();
+    }
+    await super.connect(mode);
+    if (this.connected) await this.connected.hold();
+  }
+
+  override async disconnect() {
+    if (this.disconnecting) await this.disconnecting.hold();
+    return super.disconnect();
+  }
+
+  override async emergencyStop() {
+    if (this.stopping) await this.stopping.hold();
+    return super.emergencyStop();
+  }
+
+  override async submit(snapshot: InputSnapshot) {
     this.sent.push(snapshot);
-    return super.submit(snapshot);
+    if (snapshot.seq === 2 && this.request) await this.request.hold();
+    const result = await super.submit(snapshot);
+    this.results.set(snapshot.seq, result);
+    if (snapshot.seq === 2 && this.reply) await this.reply.hold();
+    if (result.status === "accepted" && isNeutral(snapshot)) this.neutralAccepted.add(snapshot.generation);
+    return result;
   }
 }
 
@@ -161,7 +214,20 @@ describe("属性：不会卡键", () => {
     await fc.assert(
       fc.asyncProperty(hostileOps, async (ops) => {
         const { client, session } = await connected();
-        const stopped = new Set<number>();
+        // 独立追踪授权：以用户意图、客户端成功和中立接收为准，不读取会话的锁态。
+        let stopped = false;
+        let intent = 0;
+        let connectedByUser = -1;
+        const connect = client.connect.bind(client);
+        vi.spyOn(client, "connect").mockImplementation(async (mode) => {
+          const attempt = intent;
+          const before = client.getState().generation;
+          await connect(mode);
+          const state = client.getState();
+          if (attempt === intent && state.connection === "connected" && state.generation > before) {
+            connectedByUser = state.generation;
+          }
+        });
         /** 每一代里用户在可用状态下按过的键。 */
         const pressed = new Map<number, Set<string>>();
         const lastSeq = new Map<number, number>();
@@ -173,8 +239,14 @@ describe("属性：不会卡键", () => {
           if (op.op === "press" && before.ready) {
             pressed.set(generation, (pressed.get(generation) ?? new Set()).add(op.button));
           }
-          if (op.op === "stop") stopped.add(generation);
+          if (op.op === "stop" || op.op === "disconnect") {
+            intent++;
+            connectedByUser = -1;
+          }
+          if (op.op === "stop") stopped = true;
           await apply(session, client, op);
+          if (client.neutralAccepted.has(connectedByUser)) stopped = false;
+          if (stopped) expect(session.getView().ready).toBe(false);
 
           const { input, lockMode } = session.getView();
           if (op.op === "stop" || (op.op === "drop" && before.controller.connection === "connected")) {
@@ -185,8 +257,7 @@ describe("属性：不会卡键", () => {
             expect(isNeutral({ ...input, locks: [] })).toBe(true);
           }
           for (const snapshot of client.sent.slice(checked)) {
-            // 急停之后，本代不再发出任何非中立快照。
-            if (stopped.has(snapshot.generation)) expect(isNeutral(snapshot)).toBe(true);
+            if (stopped) expect(isNeutral(snapshot)).toBe(true);
             // 不跨代：旧按键和旧锁定不会出现在新连接里。
             const allowed = [...(pressed.get(snapshot.generation) ?? [])];
             for (const button of snapshot.buttons) expect(allowed).toContain(button);
@@ -215,6 +286,165 @@ describe("属性：不会卡键", () => {
       { numRuns: 200 },
     );
   }, 60_000);
+});
+
+describe("busy 序号屏障", () => {
+  it.each(["锁定", "普通键", "left", "right"] as const)("先拒 3，迟到的 2 不能恢复%s", async (kind) => {
+    const { client, session } = await connected();
+    client.request = gate();
+    if (kind === "left" || kind === "right") session.startStick("s", kind, 1, 0);
+    else {
+      session.setLockMode(kind === "锁定");
+      session.press("k", "a");
+    }
+    await client.request.entered;
+    expect(isNeutral(client.sent[1]!)).toBe(false);
+    client.faults.submit = "busy";
+    session.releaseAll();
+    await wait(0);
+    expect(client.results.get(3)).toEqual({ status: "rejected", reason: "busy" });
+    expect.soft(client.getState().lastSeq).toBe(3);
+    expect.soft(session.getView()).toMatchObject({ ready: false, releasePending: true, locks: [] });
+    client.faults.submit = "ok";
+    client.request.open();
+    await wait(0);
+    expect(client.received.map((s) => s.seq)).toEqual([1, 3, 2]);
+    expect.soft(client.results.get(2)).toEqual({ status: "rejected", reason: "stale" });
+    // 只投影时间，避免重发中立包掩盖旧锁复活。
+    for (const dt of [0, 500, 60_000]) {
+      const { buttons, sticks } = client.output(performance.now() + dt);
+      expect.soft({ buttons, sticks }, String(dt)).toEqual({
+        buttons: [],
+        sticks: { left: { x: 0, y: 0 }, right: { x: 0, y: 0 } },
+      });
+    }
+    await wait(99);
+    expect.soft(session.getView().ready).toBe(false);
+    await wait(1);
+    expect(client.results.get(4)).toEqual({ status: "accepted" });
+    expect(isNeutral(client.sent[3]!)).toBe(true);
+    expect(session.getView()).toMatchObject({ ready: true, releasePending: false });
+  });
+
+  it("更早或同序号的请求遇 busy 先判旧，不归中、不移动、不续期", async () => {
+    const { client, session } = await connected();
+    client.request = gate();
+    session.press("k", "a");
+    await client.request.entered;
+    session.press("k", "b");
+    await wait(0);
+    client.faults.submit = "busy";
+    await wait(10);
+    client.request.open();
+    await wait(0);
+    expect(client.results.get(2)).toMatchObject({ reason: "stale" });
+    const duplicate = { ...client.sent[2]!, pointer: { x: 100, y: 100 } };
+    expect(await client.submit(duplicate)).toMatchObject({ reason: "stale" });
+    expect(await client.submit({ ...duplicate, generation: 0, seq: 4 })).toMatchObject({ reason: "notConnected" });
+    expect(client.getState()).toMatchObject({ lastSeq: 3, lastPointer: { x: 0, y: 0 } });
+    expect(client.output().buttons).toEqual(["b"]);
+    expect(client.output(performance.now() + INPUT_TTL_MS - 10).buttons).toEqual([]);
+  });
+
+  it.each(["lost", "ok"] as const)("迟到的 busy 回复不覆盖更新的 %s", async (next) => {
+    const { client, session } = await connected();
+    client.reply = gate();
+    client.faults.submit = "busy";
+    session.press("k", "a");
+    await client.reply.entered;
+    client.faults.submit = next;
+    session.press("k", "b");
+    await wait(0);
+    client.reply.open();
+    await wait(0);
+    expect(session.getView()).toMatchObject(next === "lost"
+      ? { releasePending: true, ready: false, notice: "submitFailed" }
+      : { releasePending: false, ready: true, input: { buttons: ["b"] }, notice: null });
+  });
+
+  it("持续占用按心跳重试，急停后中立确认也不解锁", async () => {
+    const { client, session } = await connected();
+    client.faults.submit = "busy";
+    session.press("k", "a");
+    await wait(0);
+    session.release("k");
+    session.releaseMomentary();
+    await wait(500);
+    expect(client.sent).toHaveLength(7);
+    expect(client.sent.slice(2).every(isNeutral)).toBe(true);
+    client.faults.stop = "error";
+    await session.emergencyStop();
+    await wait(0);
+    expect(client.sent).toHaveLength(8);
+    client.faults.submit = "ok";
+    await wait(100);
+    expect(session.getView()).toMatchObject({ ready: false, releasePending: false, stop: { result: "unconfirmed" } });
+  });
+
+  it("notConnected 停表并拒绝同代重入", async () => {
+    const { client, session } = await connected();
+    const submit = vi.spyOn(client, "submit").mockResolvedValueOnce({ status: "rejected", reason: "notConnected" });
+    session.press("k", "a");
+    await wait(0);
+    client.notify?.();
+    await wait(500);
+    expect(session.getView().ready).toBe(false);
+    expect(submit).toHaveBeenCalledTimes(1);
+    expect(vi.getTimerCount()).toBe(0);
+    await session.connect("gamepad");
+    await wait(0);
+    expect(session.getView().ready).toBe(true);
+  });
+});
+
+describe("累计位移", () => {
+  async function pointerSession() {
+    const client = new RecordingClient();
+    const session = new GamepadSession(client);
+    await session.connect("pointer");
+    await wait(0);
+    session.startPointer("p");
+    session.movePointer("p", 12, -3);
+    return { client, session };
+  }
+
+  it("同代重载不反向移动", async () => {
+    const { client, session } = await pointerSession();
+    await wait(16);
+    session.dispose();
+    const next = new GamepadSession(client);
+    await wait(0);
+    expect(client.output().pointer).toEqual({ x: 12, y: -3 });
+    next.startPointer("p");
+    next.movePointer("p", 5, 2);
+    await wait(16);
+    expect(client.output().pointer).toEqual({ x: 17, y: -1 });
+  });
+
+  it("合帧前急停失败也要强发中立，且不能带出未发位移", async () => {
+    const { client, session } = await pointerSession();
+    client.faults.stop = "error";
+    await session.emergencyStop();
+    session.movePointer("p", 5, 2);
+    await wait(16);
+    expect(client.sent).toHaveLength(2);
+    expect(client.output().pointer).toEqual({ x: 0, y: 0 });
+  });
+
+  it.each(["lost", "replyLost", "busy"] as const)("%s 后恢复中立不补发位移", async (fault) => {
+    const { client, session } = await pointerSession();
+    client.faults.submit = fault;
+    await wait(16);
+    const before = fault === "replyLost" ? { x: 12, y: -3 } : { x: 0, y: 0 };
+    expect(client.output().pointer).toEqual(before);
+    client.faults.submit = "ok";
+    await wait(150);
+    expect(client.output().pointer).toEqual(before);
+    session.startPointer("p");
+    session.movePointer("p", 5, 2);
+    await wait(16);
+    expect(client.output().pointer).toEqual({ x: before.x + 5, y: before.y + 2 });
+  });
 });
 
 describe("失败与恢复", () => {
@@ -313,6 +543,145 @@ describe("失败与恢复", () => {
     session.movePointer("pointer:1", 12.4, -3);
     await wait(20);
     expect(client.output().pointer).toEqual({ x: 12, y: -3 });
+  });
+});
+
+describe("急停跨代屏障", () => {
+  it.each(["连接先完成", "急停先完成"])("%s：旧 Connected 不能恢复输入或吞掉告警", async (order) => {
+    const client = new RecordingClient();
+    const session = new GamepadSession(client);
+    client.connecting = gate();
+    client.stopping = gate();
+    client.faults.stop = "error";
+    const connecting = session.connect("pointer");
+    await client.connecting.entered;
+    const unsafe: string[] = [];
+    session.subscribe(() => {
+      const view = session.getView();
+      if (view.ready) unsafe.push(view.stop?.phase ?? "missing");
+    });
+    const stop = session.emergencyStop();
+    await client.stopping.entered;
+    const done = { phase: "done", cause: "emergencyStop", result: "unconfirmed" };
+    if (order === "急停先完成") {
+      client.stopping.open();
+      await stop;
+      expect(session.getView().controller.connection).toBe("connecting");
+      expect.soft(session.getView().stop).toEqual(done);
+    }
+    client.connecting.open();
+    await connecting;
+    await wait(0);
+    expect(session.getView().controller.connection).toBe("connected");
+    if (order === "连接先完成") expect(session.getView().stop?.phase).toBe("pending");
+    session.press("key", "a");
+    session.setLockMode(true);
+    session.press("lock", "b");
+    session.startStick("stick", "left", 1, 0);
+    session.moveStick("stick", 0, 1);
+    session.pressStick("arrow", "right", "up");
+    session.startPointer("p");
+    session.movePointer("p", 10, 5);
+    await wait(16);
+    expect.soft(client.sent.every(isNeutral)).toBe(true);
+    expect.soft(client.output()).toMatchObject({ buttons: [], pointer: { x: 0, y: 0 } });
+    client.stopping.open();
+    await stop;
+    expect.soft(unsafe).toEqual([]);
+    expect(session.getView()).toMatchObject({ ready: false, stop: done, lockMode: false });
+  });
+
+  it("切模式等待断开时急停，旧流程不续连", async () => {
+    const { session, client } = await connected();
+    client.disconnecting = gate();
+    const connect = vi.spyOn(client, "connect");
+    const switching = session.connect("pointer");
+    await client.disconnecting.entered;
+    expect(await session.emergencyStop()).toBe("firmwareProcessed");
+    client.disconnecting.open();
+    await switching;
+    expect(connect).not.toHaveBeenCalled();
+    expect(session.getView()).toMatchObject({
+      ready: false,
+      controller: { generation: 1 },
+      stop: { cause: "emergencyStop", result: "firmwareProcessed" },
+    });
+  });
+
+  it.each(["连接", "中立"])("显式重连：%s先返回仍须等待另一项", async (first) => {
+    const { session, client } = await connected();
+    await session.emergencyStop();
+    const hold = gate();
+    if (first === "中立") client.connected = hold;
+    else {
+      const submit = client.submit.bind(client);
+      vi.spyOn(client, "submit").mockImplementationOnce(async (snapshot) => {
+        const result = await submit(snapshot);
+        await hold.hold();
+        return result;
+      });
+    }
+    const recovery = session.connect("gamepad");
+    await hold.entered;
+    await wait(0);
+    expect(session.getView()).toMatchObject({ ready: false, stop: { cause: "emergencyStop" } });
+    hold.open();
+    await recovery;
+    await wait(0);
+    expect(session.getView()).toMatchObject({ ready: true, stop: null });
+  });
+
+  it.each(["失败", "取消", "再次急停"])("重连%s不解除急停", async (reason) => {
+    const { session, client } = await connected();
+    client.faults.stop = "error";
+    await session.emergencyStop();
+    await session.disconnect();
+    if (reason === "失败") client.faults.connect = "fail";
+    client.connecting = gate();
+    const recovery = session.connect("gamepad");
+    await client.connecting.entered;
+    if (reason === "取消") await session.disconnect();
+    if (reason === "再次急停") await session.emergencyStop();
+    client.connecting.open();
+    await recovery;
+    await wait(0);
+    expect(session.getView()).toMatchObject({ ready: false, stop: { cause: "emergencyStop", result: "unconfirmed" } });
+    if (reason === "失败") expect(session.getView().notice).toBe("commandFailed");
+  });
+
+  it("重连被覆盖时，即使同模式的新代已接受中立，也不借用别人的成功", async () => {
+    const { session, client } = await connected();
+    await session.emergencyStop();
+    const hold = gate();
+    vi.spyOn(client, "connect").mockImplementationOnce(async () => {
+      await hold.hold();
+      throw new Error("本次尝试已作废");
+    });
+    const recovery = session.connect("gamepad");
+    await hold.entered;
+    await client.connect("gamepad");
+    await wait(0);
+    expect(client.neutralAccepted.has(2)).toBe(true);
+    hold.open();
+    await recovery;
+    expect(session.getView()).toMatchObject({ ready: false, stop: { cause: "emergencyStop" } });
+  });
+
+  it("模拟端不把被覆盖的连接当作成功", async () => {
+    const client = new MockControllerClient();
+    const old = client.connect("gamepad");
+    await client.connect("pointer");
+    await expect(old).rejects.toThrow();
+  });
+
+  it("先前急停未确认时，后续急停和普通断开不能降级告警", async () => {
+    const { session, client } = await connected();
+    client.faults.stop = "error";
+    await session.emergencyStop();
+    client.faults.stop = "firmwareProcessed";
+    await session.emergencyStop();
+    await session.disconnect();
+    expect(session.getView().stop).toMatchObject({ cause: "emergencyStop", result: "unconfirmed" });
   });
 });
 

@@ -67,6 +67,8 @@ export class MockControllerClient implements ControllerClient {
   #state: ControllerState;
   #input: InputSnapshot | null = null;
   #inputAt = 0;
+  #pointerBase = { x: 0, y: 0 };
+  #travelled = { x: 0, y: 0 };
   #lockDeadlines = new Map<number, { button: ControllerButton; at: number }>();
   /** 用于让断开、急停之后才完成的连接作废。 */
   #attempt = 0;
@@ -96,16 +98,19 @@ export class MockControllerClient implements ControllerClient {
     const attempt = ++this.#attempt;
     this.#set({ connection: "connecting", mode, error: null });
     await this.#delay(2);
-    if (attempt !== this.#attempt) return;
+    if (attempt !== this.#attempt) throw new Error("模拟：连接已取消");
     if (this.faults.connect === "fail" || !this.#state.device) {
       this.#set({ connection: "disconnected", error: "设备没有响应，请检查连接线后重试" });
-      return;
+      throw new Error("模拟：连接失败");
     }
     this.#neutral();
+    this.#pointerBase = { x: 0, y: 0 };
+    this.#travelled = { x: 0, y: 0 };
     this.#set({
       connection: "connected",
       generation: this.#state.generation + 1,
       lastSeq: 0,
+      lastPointer: this.#pointerBase,
       release: null,
     });
   }
@@ -156,7 +161,7 @@ export class MockControllerClient implements ControllerClient {
 
   output(now = performance.now()): MockOutput {
     const input = this.#input;
-    if (!input) return { buttons: [], sticks: CENTERED, pointer: { x: 0, y: 0 } };
+    if (!input) return { buttons: [], sticks: CENTERED, pointer: { ...this.#travelled } };
     const fresh = now - this.#inputAt < INPUT_TTL_MS;
     const locked = [...this.#lockDeadlines.values()]
       .filter((lock) => now < lock.at)
@@ -164,7 +169,7 @@ export class MockControllerClient implements ControllerClient {
     return {
       buttons: [...new Set([...(fresh ? input.buttons : []), ...locked])].sort(),
       sticks: fresh ? input.sticks : CENTERED,
-      pointer: input.pointer,
+      pointer: { ...this.#travelled },
     };
   }
 
@@ -174,11 +179,18 @@ export class MockControllerClient implements ControllerClient {
     if (connection !== "connected" || snapshot.generation !== generation) {
       return { status: "rejected", reason: "notConnected" };
     }
+    if (snapshot.seq <= lastSeq) return { status: "rejected", reason: "stale" };
+
+    // 接受与占用都消费序号和累计值；占用时丢弃差值，不能留到下一份快照执行。
+    const previous = this.#pointerBase;
+    this.#pointerBase = snapshot.pointer;
+    this.#state = { ...this.#state, lastSeq: snapshot.seq, lastPointer: this.#pointerBase };
     if (busy) {
       this.#neutral();
       return { status: "rejected", reason: "busy" };
     }
-    if (snapshot.seq <= lastSeq) return { status: "rejected", reason: "stale" };
+    this.#travelled.x += snapshot.pointer.x - previous.x;
+    this.#travelled.y += snapshot.pointer.y - previous.y;
     const now = performance.now();
     const deadlines = new Map<number, { button: ControllerButton; at: number }>();
     for (const { id, button, remainingMs } of snapshot.locks) {
@@ -188,8 +200,6 @@ export class MockControllerClient implements ControllerClient {
     this.#lockDeadlines = deadlines;
     this.#input = snapshot;
     this.#inputAt = now;
-    // 序号变化不影响界面，不通知订阅者。
-    this.#state = { ...this.#state, lastSeq: snapshot.seq };
     return { status: "accepted" };
   }
 
