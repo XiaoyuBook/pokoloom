@@ -5,6 +5,7 @@
 pub mod blueprint;
 pub mod catalog;
 mod json;
+mod overlap;
 
 pub use blueprint::{
     Blueprint, BlueprintCapability, BlueprintError, CapabilityLevel, Diagnostics, EntryCapability,
