@@ -44,7 +44,8 @@ pub struct SessionConfig {
     pub out: PathBuf,
     pub route: Route,
     pub limits: Limits,
-    pub input_backend: &'static str,
+    pub device: DeviceKind,
+    pub real_device: bool,
     pub video_backend: &'static str,
     pub requested_video: Option<(u32, u32, u32)>,
     pub commit: String,
@@ -56,10 +57,12 @@ pub struct SessionConfig {
 }
 
 impl SessionConfig {
-    pub fn device_kind(&self) -> DeviceKind {
-        match self.input_backend {
-            "easycon" | "sim-easycon" => DeviceKind::EasyCon,
-            _ => DeviceKind::TwinJoy,
+    pub fn input_backend(&self) -> &'static str {
+        match (self.real_device, self.device) {
+            (true, DeviceKind::TwinJoy) => "twinjoy",
+            (true, DeviceKind::EasyCon) => "easycon",
+            (false, DeviceKind::TwinJoy) => "sim-twinjoy",
+            (false, DeviceKind::EasyCon) => "sim-easycon",
         }
     }
 
@@ -526,10 +529,7 @@ where
         RecordingLimits,
     ) -> Result<BoundedRecorder, RecordingError>,
 {
-    if let Err(policy) = config
-        .device_kind()
-        .check_automation(config.route, config.limits)
-    {
+    if let Err(policy) = config.device.check_automation(config.route, config.limits) {
         let _ = writeln!(io::stderr(), "{}", policy_error_text(policy));
         return USAGE;
     }
@@ -549,7 +549,7 @@ where
     manifest.conditions = Some(RecordingConditions {
         commit: config.commit.clone(),
         input_route: route_name(config.route).into(),
-        input_backend: config.input_backend.into(),
+        input_backend: config.input_backend().into(),
         video_backend: config.video_backend.into(),
         requested_width: config.requested_video.map(|(w, _, _)| w),
         requested_height: config.requested_video.map(|(_, h, _)| h),
@@ -585,7 +585,7 @@ where
         json!({
             "kind": "session_start",
             "input_route": route_name(config.route),
-            "input_backend": config.input_backend,
+            "input_backend": config.input_backend(),
             "video_backend": config.video_backend,
         }),
         session_started_at_ms,
@@ -939,7 +939,9 @@ where
         monotonic_ms(),
     );
     if closed.release == StopResult::Unconfirmed {
-        record_first_fault(&fault, "UNCONFIRMED_RELEASE", monotonic_ms());
+        // Overrides any earlier reason, which stays in its `emergency_stop` event.
+        *fault.lock().unwrap_or_else(PoisonError::into_inner) =
+            Some(("UNCONFIRMED_RELEASE", monotonic_ms()));
     } else if closed.reason != CloseReason::Stopped {
         record_first_fault(&fault, close_fault_code(closed.reason), monotonic_ms());
     } else if serve_outcome == ServeOutcome::Interrupted {
@@ -965,5 +967,46 @@ where
         FAILED
     } else {
         0
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn input_backend_names_every_device_and_link() {
+        let mut config = SessionConfig {
+            out: PathBuf::new(),
+            route: Route::Controller,
+            limits: Limits {
+                place_button: Button::A,
+                place_hold: Duration::from_millis(45),
+                max_move: Duration::from_millis(45),
+                max_axis: 100,
+                max_nudge: 10_000,
+                mouse_gain: 240,
+            },
+            device: DeviceKind::TwinJoy,
+            real_device: false,
+            video_backend: "synthetic",
+            requested_video: None,
+            commit: String::new(),
+            interactive: false,
+            first_frame_timeout: Duration::ZERO,
+            slow_disk_drop_threshold: 0,
+            finalize_timeout: Duration::ZERO,
+            recording_limits: RecordingLimits::default(),
+        };
+        for (real_device, device, name) in [
+            (true, DeviceKind::TwinJoy, "twinjoy"),
+            (true, DeviceKind::EasyCon, "easycon"),
+            (false, DeviceKind::TwinJoy, "sim-twinjoy"),
+            (false, DeviceKind::EasyCon, "sim-easycon"),
+        ] {
+            config.real_device = real_device;
+            config.device = device;
+            assert_eq!(config.input_backend(), name);
+        }
     }
 }

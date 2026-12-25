@@ -478,15 +478,6 @@ fn open_video_source(
     }
 }
 
-fn input_backend_name(real: bool, device: DeviceKind) -> &'static str {
-    match (real, device) {
-        (true, DeviceKind::TwinJoy) => "twinjoy",
-        (true, DeviceKind::EasyCon) => "easycon",
-        (false, DeviceKind::TwinJoy) => "sim-twinjoy",
-        (false, DeviceKind::EasyCon) => "sim-easycon",
-    }
-}
-
 fn cmd_record(args: RecordArgs) -> u8 {
     let interrupt = Interrupt::default();
     let handler = interrupt.clone();
@@ -506,13 +497,13 @@ fn cmd_record(args: RecordArgs) -> u8 {
         },
     };
 
-    let input_backend = input_backend_name(args.connection.real.is_some(), args.connection.device);
     let interactive = args.commands.is_empty() && io::stdin().is_terminal();
     let config = SessionConfig {
         out,
         route: args.connection.route,
         limits: args.connection.limits,
-        input_backend,
+        device: args.connection.device,
+        real_device: args.connection.real.is_some(),
         video_backend: args.video.as_str(),
         requested_video: args.requested_video,
         commit: option_env!("POKO_GIT_COMMIT").unwrap_or("unknown").into(),
@@ -670,16 +661,6 @@ mod tests {
     fn device_flag_shares_parser_and_validates_easycon_policy() {
         let tj = parse(&format!("--device twinjoy {LIMITS}")).unwrap();
         assert_eq!(tj.connection.device, DeviceKind::TwinJoy);
-        assert_eq!(
-            input_backend_name(false, tj.connection.device),
-            "sim-twinjoy"
-        );
-        assert_eq!(input_backend_name(true, tj.connection.device), "twinjoy");
-        assert_eq!(input_backend_name(true, DeviceKind::EasyCon), "easycon");
-        assert_eq!(
-            input_backend_name(false, DeviceKind::EasyCon),
-            "sim-easycon"
-        );
 
         let ec_sim = parse(&format!("--sim --device easycon {LIMITS}")).unwrap();
         assert_eq!(ec_sim.connection.device, DeviceKind::EasyCon);
@@ -699,10 +680,6 @@ mod tests {
         .unwrap();
         assert_eq!(ec_real.connection.device, DeviceKind::EasyCon);
         assert_eq!(ec_real.connection.real.as_deref(), Some(port));
-        assert_eq!(
-            input_backend_name(ec_real.connection.real.is_some(), ec_real.connection.device),
-            "easycon"
-        );
 
         for bad in [
             "--device easycon --route mouse --place-button R --place-hold-ms 45 --max-move-ms 2000 --max-axis 100 --max-nudge 10000 --mouse-gain 240",
