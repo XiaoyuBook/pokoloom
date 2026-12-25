@@ -690,7 +690,7 @@ describe("岛屿沙盘", () => {
     await save();
     await screen.findByText("新规划");
     expect(names().slice(-2)).toEqual(["save_blueprint", "close_blueprint"]);
-    expect(pieces()).toContain("24×8×24");
+    expect(pieces()).toContain("0 个物件，范围 160×64×160");
     await goto("blueprints", "蓝图仓库");
     expect(screen.getByText(/还没有打开蓝图/)).toBeTruthy();
   });
@@ -877,8 +877,8 @@ describe("岛屿沙盘", () => {
     await goto("blueprints", "蓝图仓库");
     expect(screen.getByText("材料数量")).toBeTruthy();
     await goto("island", "岛屿沙盘");
-    await click("新建空白规划");
-    await waitFor(() => expect(pieces()).toContain("24×8×24"));
+    await click("新建规划");
+    await waitFor(() => expect(pieces()).toContain("0 个物件，范围 160×64×160"));
     expect(names().at(-1)).toBe("close_blueprint");
   });
 

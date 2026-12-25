@@ -11,7 +11,7 @@ export default defineConfig({
     // 主窗口和悬浮窗各有一个页面。
     rolldownOptions: { input: ["index.html", "pad.html"] },
     // 三维编辑器单独成块，从本机磁盘按页载入，不必再拆。
-    chunkSizeWarningLimit: 800,
+    chunkSizeWarningLimit: 1000,
   },
   test: { environment: "jsdom", include: ["src/**/*.test.{ts,tsx}"], restoreMocks: true },
 });

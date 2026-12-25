@@ -32,6 +32,16 @@ describe.each([
   it("急停按钮上的文字达到 AA", () => expect(contrast(theme.bg!, theme.danger!)).toBeGreaterThanOrEqual(4.5));
 });
 
+// 浏览器里看不出来，桌面软件里这样的图片一张也不显示。
+it("样式里没有内容安全策略不允许的 data: 图片", () => {
+  const { csp } = JSON.parse(readFileSync("src-tauri/tauri.conf.json", "utf8")).app.security;
+  expect(csp["img-src"]).not.toContain("data:");
+  const packages = ["island-editor", "virtual-gamepad"].map((name) => `../../packages/${name}/src/style.css`);
+  for (const file of ["src/styles.css", ...packages]) {
+    expect(readFileSync(file, "utf8")).not.toMatch(/url\(\s*["']?data:/);
+  }
+});
+
 it("danger 不用作文字颜色", () => {
   expect(css).not.toMatch(/(?<![\w-])color:\s*var\(--pl-danger\)/);
 });

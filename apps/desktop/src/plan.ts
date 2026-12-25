@@ -1,7 +1,5 @@
-import { EditorSession, Plan, messageOf, readBlueprint, readCatalog, vec } from "@pokoloom/island-editor/core";
+import { EditorSession, Plan, messageOf, readBlueprint, readCatalog } from "@pokoloom/island-editor/core";
 import type { EditorSource } from "./api";
-
-export const NEW_PLAN_SIZE = vec(24, 8, 24);
 
 export interface EditorState {
   /** 没有素材目录，或蓝图不能编辑时为 null。 */
@@ -10,14 +8,14 @@ export interface EditorState {
   blocked: string | null;
 }
 
-/** 用当前打开的目录和蓝图建立编辑会话。没有蓝图时是一份空白规划。 */
+/** 用当前打开的目录和蓝图建立编辑会话。没有蓝图时在示意小岛上从头规划。 */
 export function startEditing({ catalog, blueprint }: EditorSource): EditorState {
   if (!catalog) return { session: null, blocked: null };
   try {
     const known = readCatalog(catalog);
     const session = blueprint
       ? new EditorSession(Plan.fromBlueprint(readBlueprint(blueprint), known))
-      : EditorSession.empty(known, NEW_PLAN_SIZE);
+      : EditorSession.island(known);
     return { session, blocked: null };
   } catch (cause) {
     return { session: null, blocked: messageOf(cause) };
