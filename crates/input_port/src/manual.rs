@@ -314,7 +314,10 @@ impl Key {
             self.waiting -= 1;
             self.down = !self.down;
             self.until = None;
-            self.active_seq = self.queued_seq;
+            if self.down && self.queued_seq != 0 {
+                self.active_seq = self.queued_seq;
+                self.queued_seq = 0;
+            }
             self.pending_lock_only = false;
         }
         self.down

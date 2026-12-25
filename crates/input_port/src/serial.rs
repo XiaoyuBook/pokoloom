@@ -147,6 +147,38 @@ impl SerialTransport for SystemSerialTransport {
         Ok(())
     }
 
+    fn write_if(
+        &mut self,
+        frame: Frame,
+        deadline: Instant,
+        allow: &dyn Fn() -> bool,
+    ) -> io::Result<WriteCommit> {
+        let mut bytes = frame.0.as_slice();
+        while !bytes.is_empty() {
+            if !allow() {
+                return Ok(WriteCommit::Rejected);
+            }
+            match self.port(deadline)?.write(bytes) {
+                Ok(0) => {
+                    return Err(io::Error::from(if cfg!(windows) {
+                        io::ErrorKind::TimedOut
+                    } else {
+                        io::ErrorKind::WriteZero
+                    }));
+                }
+                Ok(count) => bytes = &bytes[count..],
+                Err(error)
+                    if error.kind() == io::ErrorKind::Interrupted
+                        && error.raw_os_error() != Some(995) =>
+                {
+                    continue;
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(WriteCommit::Submitted)
+    }
+
     fn read(&mut self, buffer: &mut [u8], deadline: Instant) -> io::Result<usize> {
         loop {
             match self.port(deadline)?.read(buffer) {
