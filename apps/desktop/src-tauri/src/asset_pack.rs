@@ -10,6 +10,12 @@ use std::sync::{Arc, Mutex, PoisonError};
 /// 素材包里可能用到的文件类型。其他文件即使在文件夹内也不读取。
 const EXTENSIONS: &[&str] = &["json", "png", "jpg", "jpeg", "webp", "gltf", "glb", "bin"];
 
+pub(crate) fn allowed_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()))
+}
+
 /// 整个素材包的上限。读过的文件都留在界面的内存和显存里，单个文件不大也可能累计占满。
 #[derive(Debug, Clone, Copy)]
 pub struct Limits {
@@ -83,10 +89,7 @@ impl AssetPack {
             && relative
                 .components()
                 .all(|c| matches!(c, Component::Normal(_)));
-        let known = relative
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()));
+        let known = allowed_extension(relative);
         if !plain || !known {
             return Err("pack_path_forbidden");
         }
@@ -101,10 +104,7 @@ impl AssetPack {
         // A link may resolve to a file with a different extension.  Validate
         // the canonical target as well as the user supplied name so a
         // `foo.json -> secret.exe` link cannot cross the allow-list.
-        let real_known = real
-            .extension()
-            .and_then(|e| e.to_str())
-            .is_some_and(|e| EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()));
+        let real_known = allowed_extension(&real);
         if !real_known {
             return Err("pack_path_forbidden");
         }
@@ -117,5 +117,19 @@ impl AssetPack {
         })?;
         used().add(real, bytes.len() as u64, self.limits)?;
         Ok(bytes)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::allowed_extension;
+    use std::path::Path;
+
+    #[test]
+    fn canonical_target_extension_uses_the_same_allow_list_on_all_platforms() {
+        assert!(allowed_extension(Path::new("asset.JSON")));
+        assert!(allowed_extension(Path::new("model.glb")));
+        assert!(!allowed_extension(Path::new("secret.exe")));
+        assert!(!allowed_extension(Path::new("secret")));
     }
 }

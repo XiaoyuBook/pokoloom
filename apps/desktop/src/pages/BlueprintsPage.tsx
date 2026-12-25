@@ -5,6 +5,7 @@ import { PlanDrawing } from "../components/PlanDrawing";
 import { count, position, size } from "../format";
 import { href } from "../routes";
 import type { WorkspaceState } from "../useWorkspace";
+import { useState } from "react";
 
 const KINDS: Record<PartKind, string> = {
   fill: "填充",
@@ -59,6 +60,10 @@ export function BlueprintsPage({ files }: { files: WorkspaceState }) {
 }
 
 function Materials({ plan }: { plan: BlueprintView }) {
+  const [page, setPage] = useState(0);
+  const pageSize = 50;
+  const pages = Math.max(1, Math.ceil(plan.materials.length / pageSize));
+  const rows = plan.materials.slice(page * pageSize, (page + 1) * pageSize);
   const invalid = plan.check.state === "checked" && plan.check.errorCount > 0;
   return (
     <section>
@@ -77,7 +82,7 @@ function Materials({ plan }: { plan: BlueprintView }) {
               </tr>
             </thead>
             <tbody>
-              {plan.materials.map((m) => (
+              {rows.map((m) => (
                 <tr key={m.placeableId}>
                   <th scope="row">
                     {m.name ?? "名称未知"} <code>{m.placeableId}</code>
@@ -87,7 +92,15 @@ function Materials({ plan }: { plan: BlueprintView }) {
               ))}
             </tbody>
           </table>
+          {pages > 1 && (
+            <nav aria-label="材料分页">
+              <button type="button" disabled={page === 0} onClick={() => setPage((p) => p - 1)}>上一页</button>{" "}
+              第 {page + 1} / {pages} 页
+              <button type="button" disabled={page + 1 >= pages} onClick={() => setPage((p) => p + 1)}>下一页</button>
+            </nav>
+          )}
           <p className="pl-app-hint">
+            {plan.materialCount > plan.materials.length && `材料过多，仅显示前 ${plan.materials.length} 项。`}
             {invalid && "蓝图有错误，数量仅供参考。"}只统计直接摆放的物件，不含制作它们的原料。
           </p>
         </>

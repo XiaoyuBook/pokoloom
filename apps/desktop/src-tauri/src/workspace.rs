@@ -1,7 +1,7 @@
 //! 当前打开的素材目录和蓝图。打开失败时保留原来的内容。
 
 use crate::view::{self, EditorSource, Snapshot, WorkspaceView};
-use loom_core::{Blueprint, Catalog};
+use loom_core::{Blueprint, Catalog, Diagnostics};
 use serde::Serialize;
 use std::fs::File;
 use std::io::{self, Read, Write};
@@ -19,6 +19,7 @@ pub struct Workspace {
 struct Opened<T> {
     file_name: String,
     data: T,
+    diagnostics: Option<Diagnostics>,
 }
 
 /// 文件没能打开的原因。`file_name` 只含文件名，不含目录。
@@ -86,13 +87,12 @@ impl Workspace {
             let detail = format!("{} {}", wanted.catalog_id, wanted.catalog_version);
             return Err(refuse("catalog_ref_mismatch", detail));
         }
-        if let Some(error) = plan.diagnose(&catalog.data).errors.first() {
+        let report = plan.diagnose(&catalog.data);
+        if let Some(error) = report.errors.first() {
             return Err(refuse(error.code, error.to_string()));
         }
-        let text = plan
-            .to_json_string()
-            .map_err(|e| refuse(e.code, e.to_string()))?;
-        Ok(Checked { plan, text })
+        let text = encode(&plan, MAX_FILE_BYTES).map_err(|(code, detail)| refuse(code, detail))?;
+        Ok(Checked { plan, text, report })
     }
 
     /// 写入文件，成功后它就是当前打开的蓝图。失败时原文件和已打开的内容都不变。
@@ -111,6 +111,7 @@ impl Workspace {
         self.blueprint = Some(Opened {
             file_name,
             data: checked.plan,
+            diagnostics: Some(checked.report),
         });
         Ok(())
     }
@@ -134,12 +135,31 @@ impl Workspace {
         let catalog = self.catalog.as_ref();
         WorkspaceView {
             catalog: catalog.map(|c| view::catalog(&c.file_name, &c.data)),
-            blueprint: self
-                .blueprint
-                .as_ref()
-                .map(|b| view::blueprint(&b.file_name, &b.data, catalog.map(|c| &c.data))),
+            blueprint: self.blueprint.as_ref().map(|b| {
+                view::blueprint_with_report(
+                    &b.file_name,
+                    &b.data,
+                    catalog.map(|c| &c.data),
+                    b.diagnostics.as_ref(),
+                )
+            }),
         }
     }
+}
+
+/// Keep saved files reopenable: use compact JSON when pretty output exceeds the read limit.
+fn encode(plan: &Blueprint, limit: u64) -> Result<String, (&'static str, String)> {
+    let fits = |text: &String| text.len() as u64 <= limit;
+    let pretty = plan.to_json_string().map_err(|e| (e.code, e.message))?;
+    if fits(&pretty) {
+        return Ok(pretty);
+    }
+    let compact =
+        serde_json::to_string(plan).map_err(|e| ("serialization_failed", e.to_string()))?;
+    if fits(&compact) {
+        return Ok(compact);
+    }
+    Err(("blueprint_too_large", format!("limit: {limit} bytes")))
 }
 
 /// 已通过校验、可以写入文件的蓝图。只能由 `check_for_save` 得到。
@@ -147,6 +167,7 @@ impl Workspace {
 pub struct Checked {
     plan: Blueprint,
     text: String,
+    report: Diagnostics,
 }
 
 /// 先写同目录的临时文件并落盘，再整体替换。中途失败时临时文件自动删除。
@@ -172,7 +193,11 @@ fn open<T>(
 ) -> Result<Opened<T>, Failure> {
     let file_name = file_name(path);
     match read(path, MAX_FILE_BYTES).and_then(|bytes| parse(&bytes)) {
-        Ok(data) => Ok(Opened { file_name, data }),
+        Ok(data) => Ok(Opened {
+            file_name,
+            data,
+            diagnostics: None,
+        }),
         Err((code, detail)) => Err(Failure {
             file_name,
             code: code.to_owned(),
@@ -207,7 +232,8 @@ fn io_error_code(kind: io::ErrorKind) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use super::{io_error_code, read};
+    use super::{encode, io_error_code, read};
+    use loom_core::Blueprint;
     use std::io;
 
     #[test]
@@ -229,5 +255,29 @@ mod tests {
             "file_permission_denied"
         );
         assert_eq!(io_error_code(io::ErrorKind::Other), "file_read_failed");
+    }
+
+    #[test]
+    fn encoded_plans_fit_the_limit_and_read_back() {
+        let samples = [
+            include_str!("../../../../examples/blueprint_m1_ground_10x10.json"),
+            include_str!("../../../../examples/blueprint_rotating_furniture.json"),
+        ];
+        for plan in samples.map(|text| Blueprint::from_json_str(text).unwrap()) {
+            let pretty = plan.to_json_string().unwrap();
+            let compact = serde_json::to_string(&plan).unwrap();
+            assert!(compact.len() < pretty.len());
+            for limit in 0..=pretty.len() + 1 {
+                let text = match encode(&plan, limit as u64) {
+                    Ok(text) => text,
+                    Err((code, _)) => {
+                        assert_eq!(code, "blueprint_too_large");
+                        continue;
+                    }
+                };
+                assert!(text.len() <= limit);
+                assert_eq!(Blueprint::from_json_str(&text).unwrap(), plan);
+            }
+        }
     }
 }

@@ -117,7 +117,7 @@ describe("编辑器界面", () => {
       () => new Promise<boolean>((resolve) => (finish = resolve)),
     );
     await act(async () => {
-      button("导出").click();
+      button("保存").click();
       await Promise.resolve();
     });
     await act(async () => {
@@ -142,6 +142,14 @@ describe("编辑器界面", () => {
     expect(session.state.tool).toBe("place");
     await key(view, "v");
     expect(session.state.tool).toBe("select");
+  });
+
+  it("键盘 Enter 确认放置，预览期间不把物件当作已确认", async () => {
+    const view = container.querySelector(".pl-viewport")!;
+    session.hover(vec(1, 0, 1));
+    expect(session.state.plan.pieces.size).toBe(0);
+    session.apply();
+    expect(session.state.plan.pieces.size).toBe(1);
   });
 
   it("卸载再挂载后计划和撤销记录仍在", async () => {

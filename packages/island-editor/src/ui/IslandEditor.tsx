@@ -290,7 +290,7 @@ export function IslandEditor({ session, host = browserHost, assetPack = null }: 
               <Icon name="open" />
               <span>打开</span>
             </button>
-              <button type="button" className="pl-button" title="保存蓝图" aria-label="导出" onClick={exportFile}>
+              <button type="button" className="pl-button" title="保存蓝图" onClick={exportFile}>
               <Icon name="save" />
               <span>保存</span>
             </button>

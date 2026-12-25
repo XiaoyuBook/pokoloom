@@ -8,7 +8,7 @@ export { createController } from "./controller";
 /** 在普通浏览器中打开时为 false，此时不能调用下面的命令。 */
 export const hasBackend = (): boolean => isTauri();
 
-export const getSnapshot = (): Promise<Snapshot> => invoke("get_workspace");
+export const getSnapshot = (): Promise<Snapshot> => invoke("get_snapshot");
 
 /** 弹出系统对话框选文件，读取和校验都在 Rust 端完成。 */
 export const openFile = (kind: FileKind): Promise<OpenOutcome> =>
@@ -23,6 +23,9 @@ export const saveBlueprint = (text: string): Promise<SaveOutcome> => invoke("sav
 /** 告诉后端有没有未保存的改动，关闭窗口时据此提示。 */
 export const setUnsaved = (revision: number, unsaved: boolean): Promise<void> =>
   invoke("set_unsaved", { revision, unsaved });
+export const markUnsavedSyncUnknown = (): Promise<void> => invoke("mark_unsaved_sync_unknown");
+export const confirmCloseState = (token: number, revision: number, unsaved: boolean): Promise<void> =>
+  invoke("confirm_close_state", { token, revision, unsaved });
 
 /** 选择素材包文件夹。返回读取时要用的编号，取消时为 null。 */
 export const openAssetPack = (): Promise<number | null> => invoke("open_asset_pack");

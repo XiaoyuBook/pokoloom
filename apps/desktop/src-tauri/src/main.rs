@@ -13,7 +13,7 @@ use rfd::{AsyncMessageDialog, MessageButtons, MessageDialogResult, MessageLevel}
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use tauri::ipc::Response;
-use tauri::{Manager, State, WebviewWindow, Window, WindowEvent};
+use tauri::{Emitter, Manager, State, WebviewWindow, WindowEvent};
 use tauri_plugin_dialog::{DialogExt, FileDialogBuilder, FilePath};
 
 #[derive(Default)]
@@ -82,11 +82,6 @@ async fn open(
 async fn get_snapshot(state: State<'_, Shared>) -> Result<Snapshot, String> {
     let state = Shared::clone(&state);
     blocking(move || lock(&state.workspace).snapshot()).await
-}
-
-#[tauri::command]
-async fn get_workspace(state: State<'_, Shared>) -> Result<Snapshot, String> {
-    get_snapshot(state).await
 }
 
 #[tauri::command]
@@ -204,8 +199,45 @@ fn set_unsaved(state: State<'_, Shared>, revision: u64, unsaved: bool) {
     lock(&state.close).sync(revision, unsaved);
 }
 
+#[tauri::command]
+fn mark_unsaved_sync_unknown(state: State<'_, Shared>) {
+    lock(&state.close).mark_sync_unknown();
+}
+
+#[tauri::command]
+fn confirm_close_state(
+    window: WebviewWindow,
+    state: State<'_, Shared>,
+    token: u64,
+    revision: u64,
+    unsaved: bool,
+) -> Result<(), String> {
+    let request = {
+        let mut guard = lock(&state.close);
+        if !guard.finish_check(token, unsaved, revision) {
+            return Ok(());
+        }
+        guard.request()
+    };
+    match request {
+        CloseRequest::Close => {
+            lock(&state.close).begin_closing();
+            window.destroy().map_err(|e| e.to_string())
+        }
+        CloseRequest::Ask => {
+            let native = window
+                .app_handle()
+                .get_webview_window(window.label())
+                .ok_or_else(|| "window disappeared".to_owned())?;
+            confirm_close(&native);
+            Ok(())
+        }
+        CloseRequest::Wait => Ok(()),
+    }
+}
+
 /// 关闭提示放在 Rust 端：界面卡死时窗口仍能关掉，也不会悄悄丢掉改动。
-fn confirm_close(window: &Window) {
+fn confirm_close(window: &WebviewWindow) {
     let [first, second] = BUTTONS.map(String::from);
     let prompt = AsyncMessageDialog::new()
         .set_level(MessageLevel::Warning)
@@ -221,7 +253,13 @@ fn confirm_close(window: &Window) {
             MessageDialogResult::Custom(label) => Some(label),
             _ => None,
         };
-        let exit = lock(&window.state::<Shared>().close).answer(chosen.as_deref());
+        let state = window.state::<Shared>();
+        let mut guard = lock(&state.close);
+        let exit = guard.answer(chosen.as_deref());
+        if exit {
+            guard.begin_closing();
+        }
+        drop(guard);
         if exit && let Err(error) = window.destroy() {
             eprintln!("关闭窗口失败：{error}");
         }
@@ -234,18 +272,30 @@ fn main() {
         .manage(Shared::default())
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
-                let request = lock(&window.state::<Shared>().close).request();
-                if request != CloseRequest::Close {
-                    api.prevent_close();
-                }
-                if request == CloseRequest::Ask {
-                    confirm_close(window);
-                }
+                api.prevent_close();
+                let token = lock(&window.state::<Shared>().close).begin_check();
+                let _ = window.emit(
+                    "pokoloom://close-check",
+                    serde_json::json!({ "token": token }),
+                );
+                let delayed = window
+                    .get_webview_window(window.label())
+                    .expect("主窗口不存在");
+                tauri::async_runtime::spawn(async move {
+                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    let should_ask = {
+                        let state = delayed.state::<Shared>();
+                        let mut guard = lock(&state.close);
+                        guard.timeout_check(token)
+                    };
+                    if should_ask {
+                        confirm_close(&delayed);
+                    }
+                });
             }
         })
         .invoke_handler(tauri::generate_handler![
             get_snapshot,
-            get_workspace,
             get_error_codes,
             open_catalog,
             open_blueprint,
@@ -253,7 +303,9 @@ fn main() {
             save_blueprint,
             open_asset_pack,
             read_asset_pack_file,
-            set_unsaved
+            set_unsaved,
+            mark_unsaved_sync_unknown,
+            confirm_close_state
         ])
         .run(tauri::generate_context!())
         .expect("PokoLoom 启动失败");

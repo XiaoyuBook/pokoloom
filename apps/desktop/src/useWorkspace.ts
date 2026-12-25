@@ -2,6 +2,7 @@ import { EditorSession } from "@pokoloom/island-editor/core";
 import type { Plan } from "@pokoloom/island-editor/core";
 import type { AssetPackSource } from "@pokoloom/island-editor";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
+import { listen } from "@tauri-apps/api/event";
 import {
   closeBlueprint,
   getSnapshot,
@@ -10,6 +11,8 @@ import {
   openFile,
   readAssetPackFile,
   saveBlueprint,
+  markUnsavedSyncUnknown,
+  confirmCloseState,
   setUnsaved,
 } from "./api";
 import type { Failure, FileKind, Snapshot, Workspace } from "./api";
@@ -44,7 +47,7 @@ export interface WorkspaceState extends EditorState {
   assetPack: AssetPackSource | null;
   /** 没有成功时返回原因；用户在提示里选择返回时算取消。 */
   open: (kind: FileKind) => Promise<Notice | undefined>;
-  save: () => Promise<Notice | undefined>;
+  save: (text?: string) => Promise<Notice | undefined>;
   /** 放下当前蓝图，改为编辑这份新规划。不传时用当前目录新建空白规划。 */
   newPlan: (plan?: Plan) => Promise<Notice | undefined>;
   chooseAssetPack: () => Promise<Notice | undefined>;
@@ -54,7 +57,6 @@ const EMPTY: Workspace = { catalog: null, blueprint: null };
 const CANCELLED: Notice = { type: "cancelled" };
 const crashed = (error: unknown): Notice => ({ type: "crashed", detail: String(error) });
 const never = () => () => {};
-let syncSeq = 0;
 
 /**
  * 当前打开的素材目录、蓝图和编辑会话。所有页面共用这一份：
@@ -68,12 +70,14 @@ export function useWorkspace(): WorkspaceState {
   const [notices, setNotices] = useState<WorkspaceState["notices"]>({});
   const [question, setQuestion] = useState<UnsavedQuestion | null>(null);
   const [assetPack, setAssetPack] = useState<AssetPackSource | null>(null);
+  const [syncUncertain, setSyncUncertain] = useState(false);
 
   const { session } = editor;
   const unsaved = useSyncExternalStore(session?.subscribe ?? never, () => session?.state.dirty ?? false);
   // 异步操作完成时要用最新的会话，而不是发起时那次渲染的。
   const current = useRef(session);
   current.current = session;
+  const syncSeq = useRef(0);
 
   const actions = useMemo(() => {
     // 状态更新前的连续点击也只执行一次。
@@ -90,21 +94,17 @@ export function useWorkspace(): WorkspaceState {
         setBusy(null);
       }
     };
-    const show = (payload: Snapshot | Workspace, state?: EditorState) => {
-      const snapshot: Snapshot = "editor" in payload
-        ? payload
-        : { workspace: payload, editor: { catalog: null, blueprint: null } };
-      const { workspace, editor } = snapshot;
+    const show = ({ workspace, editor }: Snapshot, state?: EditorState) => {
       setWorkspace(workspace);
       setEditor(state ?? startEditing(editor));
     };
 
-    const write = async (): Promise<Notice | undefined> => {
+    const write = async (text?: string): Promise<Notice | undefined> => {
       const session = current.current;
       if (!session) return CANCELLED;
       setBusy("save");
       const { revision } = session.state;
-      const outcome = await saveBlueprint(session.exportBlueprint());
+      const outcome = await saveBlueprint(text ?? session.exportBlueprint());
       if (outcome.status === "failed") return { type: "failed", failure: outcome.failure };
       if (outcome.status === "cancelled") return CANCELLED;
       setWorkspace(outcome.workspace);
@@ -147,7 +147,7 @@ export function useWorkspace(): WorkspaceState {
     return {
       show,
       open,
-      save: () => exclusive(write),
+      save: (text?: string) => exclusive(() => write(text)),
       newPlan: (plan?: Plan) =>
         exclusive(async () => {
           if (!(await mayDiscard())) return CANCELLED;
@@ -189,15 +189,47 @@ export function useWorkspace(): WorkspaceState {
 
   useEffect(() => {
     if (available) {
-      const revision = ++syncSeq;
-      setUnsaved(revision, unsaved).catch((error: unknown) => console.error("同步未保存状态失败", error));
+      const revision = ++syncSeq.current;
+      void (async () => {
+        for (let attempt = 0; attempt < 3; attempt += 1) {
+          try { await setUnsaved(revision, unsaved); setSyncUncertain(false); return; }
+          catch (error) {
+            if (attempt === 2) {
+              setSyncUncertain(true);
+              await markUnsavedSyncUnknown().catch(() => undefined);
+              console.error("同步未保存状态失败", error);
+            } else await new Promise((resolve) => setTimeout(resolve, 25 * 2 ** attempt));
+          }
+        }
+      })();
     }
-    if (!unsaved) return;
+    if (!unsaved && !syncUncertain) return;
     // 关闭窗口由 Rust 端提示，这里拦住刷新。
     const keep = (event: BeforeUnloadEvent) => event.preventDefault();
     addEventListener("beforeunload", keep);
     return () => removeEventListener("beforeunload", keep);
-  }, [available, unsaved]);
+  }, [available, unsaved, syncUncertain]);
+
+  useEffect(() => {
+    if (!available) return;
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void listen<{ token: number }>("pokoloom://close-check", (event) => {
+      const session = current.current;
+      const revision = session?.state.revision ?? 0;
+      const dirty = session?.state.dirty ?? false;
+      void confirmCloseState(event.payload.token, revision, dirty).catch(() => {
+        void markUnsavedSyncUnknown();
+      });
+    }).then((cleanup) => {
+      if (disposed) cleanup();
+      else unlisten = cleanup;
+    });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
+  }, [available]);
 
   const { open, save, newPlan, chooseAssetPack } = actions;
   return {

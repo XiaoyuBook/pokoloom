@@ -22,8 +22,8 @@ export default function IslandEditorPane({ files, session }: { files: WorkspaceS
         check(await open("blueprint"));
         return null;
       },
-      async saveBlueprint() {
-        const notice = await save();
+      async saveBlueprint(json) {
+        const notice = await save(json);
         check(notice);
         return !notice;
       },

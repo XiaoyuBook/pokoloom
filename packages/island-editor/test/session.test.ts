@@ -134,6 +134,18 @@ describe("编辑会话", () => {
     expect(session.exportBlueprint()).toBe(before);
   });
 
+  it("成组旋转遇占格不同且目标角度不允许时拒绝并保持计划不变", () => {
+    place("furn_table_2x1x2", 1, 1);
+    place("furn_bench_2x1x1", 5, 1);
+    (session.state.plan.catalog.placeables.get("furn_bench_2x1x1") as unknown as { allowedRotations: number[] }).allowedRotations = [0];
+    expect(session.state.plan.catalog.placeables.get("furn_bench_2x1x1")!.allowedRotations).toEqual([0]);
+    session.selectVisible();
+    expect(session.state.selection.size).toBe(2);
+    const before = session.exportBlueprint();
+    session.rotate();
+    expect(session.exportBlueprint()).toBe(before);
+  });
+
   it("属性：混合单向与四向物件连续四次成组旋转恒等复原", async () => {
     await fc.assert(
       fc.property(fc.integer({ min: 0, max: 5 }), (offset) => {

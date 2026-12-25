@@ -35,3 +35,9 @@ describe.each([
 it("danger 不用作文字颜色", () => {
   expect(css).not.toMatch(/(?<![\w-])color:\s*var\(--pl-danger\)/);
 });
+
+it("急停结果横跨网格并位于遮罩之上", () => {
+  const block = css.split(".pl-app-stop-result {")[1]!.split("}")[0]!;
+  expect(block).toContain("grid-column: 1 / -1");
+  expect(Number(block.match(/z-index:\s*(\d+)/)![1])).toBeGreaterThan(20);
+});

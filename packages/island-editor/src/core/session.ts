@@ -299,6 +299,14 @@ export class EditorSession {
       drafts = drafts.map(({ piece, box }) => ({ piece, box: rotateBoxInside(box, size) }));
       size = vec(size.z, size.y, size.x);
     }
+    for (const { piece } of drafts) {
+      const placeable = plan.catalog.placeables.get(piece.placeableId)!;
+      const next = turn(piece.rotation, direction);
+      if (!rotationAllowed(placeable, next) && !same(placeable.boundsByRotation[piece.rotation], placeable.boundsByRotation[next])) {
+        this.#fail(`「${placeable.name}」不能转到该角度`);
+        return;
+      }
+    }
     this.#replaceSelection(
       drafts.map(({ piece, box }) => {
         const placeable = plan.catalog.placeables.get(piece.placeableId)!;

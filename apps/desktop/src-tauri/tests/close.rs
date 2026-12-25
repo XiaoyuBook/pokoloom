@@ -39,6 +39,38 @@ fn stale_sync_cannot_clear_newer_unsaved_state() {
     assert!(!guard.is_blocking());
 }
 
+#[test]
+fn delayed_sync_times_out_to_conservative_prompt() {
+    let mut guard = CloseGuard::default();
+    let token = guard.begin_check();
+    assert!(guard.is_blocking());
+    assert!(guard.timeout_check(token));
+    assert_eq!(guard.request(), CloseRequest::Ask);
+    assert!(guard.is_blocking());
+    assert!(!guard.answer(Some("返回")));
+    assert!(!guard.is_blocking());
+}
+
+#[test]
+fn late_close_check_response_cannot_clear_newer_state() {
+    let mut guard = CloseGuard::default();
+    guard.sync(2, true);
+    let token = guard.begin_check();
+    guard.sync(3, true);
+    assert!(guard.finish_check(token, false, 1));
+    assert!(guard.unsaved);
+    assert_eq!(guard.revision(), 3);
+}
+
+#[test]
+fn sync_during_check_keeps_handshake_open_until_confirmation() {
+    let mut guard = CloseGuard::default();
+    let token = guard.begin_check();
+    guard.sync(4, true);
+    assert!(guard.finish_check(token, true, 4));
+    assert_eq!(guard.request(), CloseRequest::Ask);
+}
+
 /// 穷举八步以内的全部操作顺序：最多只有一个提示，没有要保存的内容时总能关掉，
 /// 有改动时没有明确回答就不会退出。
 #[test]

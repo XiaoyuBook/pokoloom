@@ -85,6 +85,9 @@ const LIMITS: Record<string, string> = {
   verification_insufficient: "部分物件缺少实机核验",
 };
 
+export const ISSUE_CODES = Object.keys(ISSUES);
+export const LIMIT_CODES = Object.keys(LIMITS);
+
 const LEVELS: Record<string, string> = {
   hardware_auto_build: "数据达到自动施工的门槛，施工前仍需核对现场。",
   offline_sample: "只供离线测试，不能用于实机施工。",

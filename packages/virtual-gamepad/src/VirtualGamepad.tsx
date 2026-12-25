@@ -43,7 +43,7 @@ export function VirtualGamepad({ session, settings, onSettingsChange, hostStop =
   return (
     <div className="pl-gamepad">
       <Header session={session} view={view} hostStop={hostStop} />
-      <StopBanner stop={view.stop} />
+      {!hostStop && <StopBanner stop={view.stop} />}
       <Notice view={view} />
       {editing ? (
         <SettingsPanel settings={current} onChange={changeSettings} onClose={toggleEditing} />

@@ -5,14 +5,39 @@ const DISCARD: &str = "不保存并退出";
 /// 提示里的按钮，按显示顺序。系统把第一个当作默认按钮，直接按 Enter 会选中它。
 pub const BUTTONS: [&str; 2] = [STAY, DISCARD];
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SyncState {
+    Known { revision: u64 },
+    Unknown,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ClosePhase {
+    #[default]
+    Idle,
+    Checking {
+        token: u64,
+    },
+    Asking,
+    Closing,
+}
+
 #[derive(Debug, Default)]
 pub struct CloseGuard {
     /// 沙盘里有没保存的改动，由界面同步。
     pub unsaved: bool,
     revision: u64,
-    synced: bool,
+    sync_state: SyncState,
+    phase: ClosePhase,
+    token: u64,
     /// 提示已经弹出，还没有回答。
     asking: bool,
+}
+
+impl Default for SyncState {
+    fn default() -> Self {
+        Self::Known { revision: 0 }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -27,27 +52,60 @@ pub enum CloseRequest {
 
 impl CloseGuard {
     pub fn sync(&mut self, revision: u64, unsaved: bool) {
-        if !self.synced || revision >= self.revision {
+        if revision >= self.revision {
             self.revision = revision;
             self.unsaved = unsaved;
-            self.synced = true;
+            self.sync_state = SyncState::Known { revision };
         }
+    }
+
+    pub fn mark_sync_unknown(&mut self) {
+        self.sync_state = SyncState::Unknown;
+    }
+    pub fn begin_check(&mut self) -> u64 {
+        self.token = self.token.wrapping_add(1);
+        self.phase = ClosePhase::Checking { token: self.token };
+        self.token
+    }
+    pub fn finish_check(&mut self, token: u64, unsaved: bool, revision: u64) -> bool {
+        if self.phase != (ClosePhase::Checking { token }) {
+            return false;
+        }
+        self.sync(revision, unsaved);
+        true
+    }
+    pub fn timeout_check(&mut self, token: u64) -> bool {
+        if self.phase != (ClosePhase::Checking { token }) {
+            return false;
+        }
+        self.sync_state = SyncState::Unknown;
+        self.phase = ClosePhase::Asking;
+        self.asking = true;
+        true
+    }
+    pub fn begin_closing(&mut self) {
+        self.phase = ClosePhase::Closing;
     }
 
     pub fn revision(&self) -> u64 {
         self.revision
     }
     pub fn is_blocking(&self) -> bool {
-        self.asking
+        !matches!(self.phase, ClosePhase::Idle) || self.asking
     }
 
     pub fn request(&mut self) -> CloseRequest {
-        if !self.unsaved {
+        if matches!(self.sync_state, SyncState::Unknown) {
+            self.asking = true;
+            self.phase = ClosePhase::Asking;
+            CloseRequest::Ask
+        } else if !self.unsaved {
             CloseRequest::Close
         } else if self.asking {
             CloseRequest::Wait
         } else {
             self.asking = true;
+            self.phase = ClosePhase::Asking;
             CloseRequest::Ask
         }
     }
@@ -56,6 +114,7 @@ impl CloseGuard {
     /// 只有明确选了不保存才返回 true，此时应当退出。
     pub fn answer(&mut self, chosen: Option<&str>) -> bool {
         self.asking = false;
+        self.phase = ClosePhase::Idle;
         chosen == Some(DISCARD)
     }
 }
