@@ -20,12 +20,20 @@ export const closeBlueprint = (): Promise<Snapshot> => invoke("close_blueprint")
 /** 由 Rust 端校验、选位置并写入。成功后，写入的文件就是当前蓝图。 */
 export const saveBlueprint = (text: string): Promise<SaveOutcome> => invoke("save_blueprint", { text });
 
+/** 页面加载或刷新后向后端申请新的关闭保护会话编号。 */
+export const beginCloseSession = (): Promise<number> => invoke("begin_close_session");
+
 /** 告诉后端有没有未保存的改动，关闭窗口时据此提示。 */
-export const setUnsaved = (revision: number, unsaved: boolean): Promise<void> =>
-  invoke("set_unsaved", { revision, unsaved });
-export const markUnsavedSyncUnknown = (): Promise<void> => invoke("mark_unsaved_sync_unknown");
-export const confirmCloseState = (token: number, revision: number, unsaved: boolean): Promise<void> =>
-  invoke("confirm_close_state", { token, revision, unsaved });
+export const setUnsaved = (epoch: number, revision: number, unsaved: boolean): Promise<void> =>
+  invoke("set_unsaved", { epoch, revision, unsaved });
+export const markUnsavedSyncUnknown = (epoch: number): Promise<void> =>
+  invoke("mark_unsaved_sync_unknown", { epoch });
+export const confirmCloseState = (
+  token: number,
+  epoch: number,
+  revision: number,
+  unsaved: boolean,
+): Promise<void> => invoke("confirm_close_state", { token, epoch, revision, unsaved });
 
 /** 选择素材包文件夹。返回读取时要用的编号，取消时为 null。 */
 export const openAssetPack = (): Promise<number | null> => invoke("open_asset_pack");

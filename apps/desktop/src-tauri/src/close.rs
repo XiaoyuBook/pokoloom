@@ -2,6 +2,8 @@
 
 const STAY: &str = "返回";
 const DISCARD: &str = "不保存并退出";
+const UNSAVED_DESC: &str = "沙盘里有没保存的改动，退出后会丢失。";
+const UNCERTAIN_DESC: &str = "无法确认是否有未保存的改动，退出后可能会丢失。";
 /// 提示里的按钮，按显示顺序。系统把第一个当作默认按钮，直接按 Enter 会选中它。
 pub const BUTTONS: [&str; 2] = [STAY, DISCARD];
 
@@ -29,6 +31,7 @@ pub enum ClosePhase {
 pub struct CloseGuard {
     /// 沙盘里有没保存的改动，由界面同步。
     pub unsaved: bool,
+    epoch: u64,
     revision: u64,
     sync_state: SyncState,
     phase: ClosePhase,
@@ -48,7 +51,23 @@ pub enum CloseRequest {
 }
 
 impl CloseGuard {
-    pub fn sync(&mut self, revision: u64, unsaved: bool) {
+    /// 前端页面加载或刷新后申请新的会话代际，旧页面的迟到消息自动失效。
+    pub fn begin_session(&mut self) -> u64 {
+        self.epoch = self.epoch.wrapping_add(1);
+        self.revision = 0;
+        self.unsaved = false;
+        self.sync_state = SyncState::Unknown;
+        self.epoch
+    }
+
+    pub fn epoch(&self) -> u64 {
+        self.epoch
+    }
+
+    pub fn sync(&mut self, epoch: u64, revision: u64, unsaved: bool) {
+        if epoch != self.epoch {
+            return;
+        }
         if revision > self.revision || (revision == self.revision && (!self.unsaved || unsaved)) {
             self.revision = revision;
             self.unsaved = unsaved;
@@ -56,20 +75,30 @@ impl CloseGuard {
         }
     }
 
-    pub fn mark_sync_unknown(&mut self) {
-        self.sync_state = SyncState::Unknown;
+    pub fn mark_sync_unknown(&mut self, epoch: u64) {
+        if epoch == self.epoch {
+            self.sync_state = SyncState::Unknown;
+        }
     }
+
+    pub fn prompt_description(&self) -> &'static str {
+        match self.sync_state {
+            SyncState::Unknown => UNCERTAIN_DESC,
+            SyncState::Known { .. } => UNSAVED_DESC,
+        }
+    }
+
     pub fn begin_check(&mut self) -> u64 {
         debug_assert!(matches!(self.phase, ClosePhase::Idle));
         self.token = self.token.wrapping_add(1);
         self.phase = ClosePhase::Checking { token: self.token };
         self.token
     }
-    pub fn finish_check(&mut self, token: u64, unsaved: bool, revision: u64) -> bool {
-        if self.phase != (ClosePhase::Checking { token }) {
+    pub fn finish_check(&mut self, token: u64, epoch: u64, unsaved: bool, revision: u64) -> bool {
+        if self.phase != (ClosePhase::Checking { token }) || epoch != self.epoch {
             return false;
         }
-        self.sync(revision, unsaved);
+        self.sync(epoch, revision, unsaved);
         self.phase = ClosePhase::Idle;
         true
     }

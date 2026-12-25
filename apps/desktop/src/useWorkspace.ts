@@ -4,6 +4,7 @@ import type { AssetPackSource } from "@pokoloom/island-editor";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
+  beginCloseSession,
   closeBlueprint,
   getSnapshot,
   hasBackend,
@@ -72,12 +73,14 @@ export function useWorkspace(): WorkspaceState {
   const [question, setQuestion] = useState<UnsavedQuestion | null>(null);
   const [assetPack, setAssetPack] = useState<AssetPackSource | null>(null);
   const [syncUncertain, setSyncUncertain] = useState(false);
+  const [syncEpoch, setSyncEpoch] = useState<number | null>(null);
 
   const { session } = editor;
   const unsaved = useSyncExternalStore(session?.subscribe ?? never, () => session?.state.dirty ?? false);
   // 异步操作完成时要用最新的会话，而不是发起时那次渲染的。
   const current = useRef(session);
   current.current = session;
+  const syncEpochRef = useRef<number | null>(null);
   const syncSeq = useRef(0);
   const syncAttempt = useRef(0);
 
@@ -192,26 +195,46 @@ export function useWorkspace(): WorkspaceState {
 
   useEffect(() => {
     if (!available) return;
+    let stale = false;
+    beginCloseSession()
+      .then((epoch) => {
+        if (stale) return;
+        syncEpochRef.current = epoch;
+        syncSeq.current = 0;
+        setSyncEpoch(epoch);
+      })
+      .catch((error: unknown) => {
+        if (stale) return;
+        setSyncUncertain(true);
+        console.error("初始化关闭保护会话失败", error);
+      });
+    return () => {
+      stale = true;
+    };
+  }, [available]);
+
+  useEffect(() => {
+    if (!available || syncEpoch === null) return;
     const revision = ++syncSeq.current;
     const attemptId = ++syncAttempt.current;
     void (async () => {
       for (let attempt = 0; attempt < 3; attempt += 1) {
         if (attemptId !== syncAttempt.current) return;
         try {
-          await setUnsaved(revision, unsaved);
+          await setUnsaved(syncEpoch, revision, unsaved);
           if (attemptId === syncAttempt.current) setSyncUncertain(false);
           return;
         } catch (error) {
           if (attempt === 2) {
             if (attemptId !== syncAttempt.current) return;
             setSyncUncertain(true);
-            await markUnsavedSyncUnknown().catch(() => undefined);
+            await markUnsavedSyncUnknown(syncEpoch).catch(() => undefined);
             console.error("同步未保存状态失败", error);
           } else await new Promise((resolve) => setTimeout(resolve, 25 * 2 ** attempt));
         }
       }
     })();
-  }, [available, unsaved]);
+  }, [available, syncEpoch, unsaved]);
 
   useEffect(() => {
     if (!available || (!unsaved && !syncUncertain)) return;
@@ -226,10 +249,12 @@ export function useWorkspace(): WorkspaceState {
     let disposed = false;
     let unlisten: (() => void) | undefined;
     void listen<{ token: number }>("pokoloom://close-check", (event) => {
+      const epoch = syncEpochRef.current;
+      if (epoch === null) return;
       const revision = ++syncSeq.current;
       const dirty = current.current?.state.dirty ?? false;
-      void confirmCloseState(event.payload.token, revision, dirty).catch(() => {
-        void markUnsavedSyncUnknown();
+      void confirmCloseState(event.payload.token, epoch, revision, dirty).catch(() => {
+        void markUnsavedSyncUnknown(epoch);
       });
     }).then((cleanup) => {
       if (disposed) cleanup();

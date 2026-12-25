@@ -195,13 +195,18 @@ async fn read_asset_pack_file(
 }
 
 #[tauri::command]
-fn set_unsaved(state: State<'_, Shared>, revision: u64, unsaved: bool) {
-    lock(&state.close).sync(revision, unsaved);
+fn begin_close_session(state: State<'_, Shared>) -> u64 {
+    lock(&state.close).begin_session()
 }
 
 #[tauri::command]
-fn mark_unsaved_sync_unknown(state: State<'_, Shared>) {
-    lock(&state.close).mark_sync_unknown();
+fn set_unsaved(state: State<'_, Shared>, epoch: u64, revision: u64, unsaved: bool) {
+    lock(&state.close).sync(epoch, revision, unsaved);
+}
+
+#[tauri::command]
+fn mark_unsaved_sync_unknown(state: State<'_, Shared>, epoch: u64) {
+    lock(&state.close).mark_sync_unknown(epoch);
 }
 
 #[tauri::command]
@@ -209,15 +214,16 @@ fn confirm_close_state(
     window: WebviewWindow,
     state: State<'_, Shared>,
     token: u64,
+    epoch: u64,
     revision: u64,
     unsaved: bool,
 ) -> Result<(), String> {
-    let request = {
+    let (request, description) = {
         let mut guard = lock(&state.close);
-        if !guard.finish_check(token, unsaved, revision) {
+        if !guard.finish_check(token, epoch, unsaved, revision) {
             return Ok(());
         }
-        guard.request()
+        (guard.request(), guard.prompt_description())
     };
     match request {
         CloseRequest::Close => {
@@ -229,7 +235,7 @@ fn confirm_close_state(
                 .app_handle()
                 .get_webview_window(window.label())
                 .ok_or_else(|| "window disappeared".to_owned())?;
-            confirm_close(&native);
+            confirm_close(&native, description);
             Ok(())
         }
         CloseRequest::Wait => Ok(()),
@@ -237,12 +243,12 @@ fn confirm_close_state(
 }
 
 /// 关闭提示放在 Rust 端：界面卡死时窗口仍能关掉，也不会悄悄丢掉改动。
-fn confirm_close(window: &WebviewWindow) {
+fn confirm_close(window: &WebviewWindow, description: &str) {
     let [first, second] = BUTTONS.map(String::from);
     let prompt = AsyncMessageDialog::new()
         .set_level(MessageLevel::Warning)
         .set_title("退出 PokoLoom")
-        .set_description("沙盘里有没保存的改动，退出后会丢失。")
+        .set_description(description)
         .set_buttons(MessageButtons::OkCancelCustom(first, second))
         .set_parent(window)
         .show();
@@ -290,13 +296,15 @@ fn main() {
                     .expect("主窗口不存在");
                 tauri::async_runtime::spawn(async move {
                     tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                    let should_ask = {
+                    let description = {
                         let state = delayed.state::<Shared>();
                         let mut guard = lock(&state.close);
-                        guard.timeout_check(token)
+                        guard
+                            .timeout_check(token)
+                            .then(|| guard.prompt_description())
                     };
-                    if should_ask {
-                        confirm_close(&delayed);
+                    if let Some(description) = description {
+                        confirm_close(&delayed, description);
                     }
                 });
             }
@@ -310,6 +318,7 @@ fn main() {
             save_blueprint,
             open_asset_pack,
             read_asset_pack_file,
+            begin_close_session,
             set_unsaved,
             mark_unsaved_sync_unknown,
             confirm_close_state

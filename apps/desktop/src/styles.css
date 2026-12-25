@@ -54,6 +54,7 @@ h1:focus-visible { outline: none; }
 }
 .pl-app-bar {
   grid-column: 1 / -1;
+  grid-row: 1;
   position: sticky;
   top: 0;
   z-index: 10;
@@ -105,7 +106,7 @@ h1:focus-visible { outline: none; }
 }
 .pl-app-estop:disabled svg { stroke: var(--pl-danger); }
 /* 急停结果贴在顶栏下方，滚动时也看得到。 */
-.pl-app-stop-result { grid-column: 1 / -1; position: sticky; top: 60px; z-index: 30; }
+.pl-app-stop-result { grid-column: 1 / -1; grid-row: 2; position: sticky; top: 60px; z-index: 30; }
 .pl-app-stop-result:empty { display: none; }
 .pl-app-stop-result p {
   display: flex;
@@ -121,6 +122,7 @@ h1:focus-visible { outline: none; }
 .pl-app-stop-result [data-result="unconfirmed"] { border: 2px solid var(--pl-danger); border-left-width: 6px; }
 
 .pl-app-nav {
+  grid-row: 3;
   position: sticky;
   top: 60px;
   align-self: start;
@@ -142,6 +144,7 @@ h1:focus-visible { outline: none; }
 .pl-app-nav a:focus-visible { outline-offset: -2px; }
 
 .pl-app-main {
+  grid-row: 3;
   display: flex;
   flex-direction: column;
   gap: 20px;
@@ -371,6 +374,7 @@ input { accent-color: var(--pl-accent); }
   .pl-app-bar { gap: 12px; padding: 0 12px; }
   .pl-app-devices { display: grid; gap: 0; margin: 0 auto 0 0; font-size: 13px; line-height: 1.5; }
   .pl-app-nav {
+    grid-row: 3;
     position: static;
     grid-template-columns: repeat(4, 1fr);
     padding: 4px 6px;
@@ -383,7 +387,7 @@ input { accent-color: var(--pl-accent); }
     border-left: 0;
     border-bottom: 2px solid transparent;
   }
-  .pl-app-main { padding: 18px 14px 40px; border-left: 0; }
+  .pl-app-main { grid-row: 4; padding: 18px 14px 40px; border-left: 0; }
   .pl-app-steps { grid-template-columns: minmax(0, 1fr); }
   .pl-app-steps li + li { border-left: 0; border-top: 1px solid var(--pl-border); }
   .pl-app-table th, .pl-app-table td { padding: 8px 10px; }

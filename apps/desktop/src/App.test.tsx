@@ -36,10 +36,12 @@ type Reply = (args: Record<string, unknown>) => unknown;
 function desktop(start: Snapshot, replies: Record<string, Reply> = {}) {
   vi.stubGlobal("isTauri", true);
   const calls: [string, Record<string, unknown>][] = [];
+  let epoch = 0;
   mockIPC((command, args) => {
     const known = args as Record<string, unknown>;
     calls.push([command, known]);
     if (command === "get_snapshot") return start;
+    if (command === "begin_close_session") return replies[command]?.(known) ?? ++epoch;
     if (command === "set_unsaved") return replies[command]?.(known) ?? undefined;
     if (command === "plugin:event|listen") return 1;
     if (command === "plugin:event|unlisten") return undefined;
@@ -47,7 +49,13 @@ function desktop(start: Snapshot, replies: Record<string, Reply> = {}) {
     if (!reply) throw new Error(`没有预期的命令 ${command}`);
     return reply(known);
   });
-  return { calls, names: () => calls.map(([name]) => name).filter((n) => n !== "set_unsaved" && !n.startsWith("plugin:event")) };
+  return {
+    calls,
+    names: () =>
+      calls
+        .map(([name]) => name)
+        .filter((n) => n !== "set_unsaved" && n !== "begin_close_session" && !n.startsWith("plugin:event")),
+  };
 }
 
 let gamepad: GamepadSession;
@@ -267,7 +275,7 @@ describe("岛屿沙盘", () => {
     const { calls } = desktop(FURNITURE);
     await show("island");
     await edit();
-    expect(calls.at(-1)).toEqual(["set_unsaved", { revision: expect.any(Number), unsaved: true }]);
+    expect(calls.at(-1)).toEqual(["set_unsaved", { epoch: 1, revision: expect.any(Number), unsaved: true }]);
     await goto("blueprints", "蓝图仓库");
     expect(screen.getByText(/保存后会更新/)).toBeTruthy();
     await goto("island", "岛屿沙盘");
@@ -382,7 +390,7 @@ describe("岛屿沙盘", () => {
     const sent = calls.find(([name]) => name === "save_blueprint")![1].text as string;
     expect(JSON.parse(sent)).toMatchObject({ entities: [], catalog_ref: furnitureFile.catalog_ref });
     expect(exportSpy).toHaveBeenCalledTimes(1);
-    expect(calls.at(-1)).toEqual(["set_unsaved", { revision: expect.any(Number), unsaved: false }]);
+    expect(calls.at(-1)).toEqual(["set_unsaved", { epoch: 1, revision: expect.any(Number), unsaved: false }]);
     // 编辑会话没有更换，撤销记录还在。
     await click("撤销");
     expect(pieces()).toContain("4 个物件");

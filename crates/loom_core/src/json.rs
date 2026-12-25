@@ -1,13 +1,14 @@
 //! Shared JSON boundary. Check decoded keys before a map can overwrite them.
+use crate::codes::IssueCode;
 use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
 use serde_json::{Map, Value};
 use std::fmt;
 
 const MAX_DEPTH: usize = 64;
 
-pub(crate) fn parse(text: &str) -> Result<Value, &'static str> {
+pub(crate) fn parse(text: &str) -> Result<Value, IssueCode> {
     let mut de = serde_json::Deserializer::from_str(text.strip_prefix('\u{feff}').unwrap_or(text));
-    let mut code = "invalid_json";
+    let mut code = IssueCode::InvalidJson;
     let value = Strict {
         depth: 0,
         code: &mut code,
@@ -20,14 +21,14 @@ pub(crate) fn parse(text: &str) -> Result<Value, &'static str> {
             || message.contains("unicode code point")
             || message.contains("end of hex escape")
         {
-            "invalid_unicode"
+            IssueCode::InvalidUnicode
         } else {
             code
         }
     })?;
-    de.end().map_err(|_| "invalid_json")?;
+    de.end().map_err(|_| IssueCode::InvalidJson)?;
     if !value.is_object() || !valid_arrays(&value) {
-        return Err("schema_key_mismatch");
+        return Err(IssueCode::SchemaKeyMismatch);
     }
     Ok(value)
 }
@@ -70,7 +71,7 @@ fn valid_arrays(value: &Value) -> bool {
 
 struct Strict<'a> {
     depth: usize,
-    code: &'a mut &'static str,
+    code: &'a mut IssueCode,
 }
 impl Strict<'_> {
     fn child(&mut self) -> Strict<'_> {
@@ -84,8 +85,8 @@ impl<'de> DeserializeSeed<'de> for Strict<'_> {
     type Value = Value;
     fn deserialize<D: de::Deserializer<'de>>(self, de: D) -> Result<Value, D::Error> {
         if self.depth > MAX_DEPTH {
-            *self.code = "json_depth";
-            return Err(de::Error::custom(*self.code));
+            *self.code = IssueCode::JsonDepth;
+            return Err(de::Error::custom(self.code.as_str()));
         }
         de.deserialize_any(self)
     }
@@ -124,8 +125,8 @@ impl<'de> Visitor<'de> for Strict<'_> {
         let mut values = Map::new();
         while let Some(key) = map.next_key::<String>()? {
             if values.contains_key(&key) {
-                *self.code = "duplicate_json_key";
-                return Err(de::Error::custom(*self.code));
+                *self.code = IssueCode::DuplicateJsonKey;
+                return Err(de::Error::custom(self.code.as_str()));
             }
             values.insert(key, map.next_value_seed(self.child())?);
         }

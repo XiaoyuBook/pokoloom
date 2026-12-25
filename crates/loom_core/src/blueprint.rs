@@ -154,7 +154,15 @@ pub struct BlueprintError {
     pub message: String,
 }
 impl BlueprintError {
-    fn new(code: &'static str, path: impl Into<String>, message: impl Into<String>) -> Self {
+    fn new(code: IssueCode, path: impl Into<String>, message: impl Into<String>) -> Self {
+        Self {
+            code: code.as_str(),
+            path: path.into(),
+            message: message.into(),
+        }
+    }
+
+    fn internal(code: &'static str, path: impl Into<String>, message: impl Into<String>) -> Self {
         Self {
             code,
             path: path.into(),
@@ -164,7 +172,7 @@ impl BlueprintError {
 
     fn redline() -> Self {
         Self::new(
-            IssueCode::RedlineUrlMedia.as_str(),
+            IssueCode::RedlineUrlMedia,
             "$",
             "URLs and media references are forbidden",
         )
@@ -235,7 +243,7 @@ impl Diagnostics {
             .checked_sub(errors.len() as u64)
             .expect("listed exceeds total");
         if omitted > 0 {
-            errors.push(BlueprintError::new(
+            errors.push(BlueprintError::internal(
                 "errors_truncated",
                 "$",
                 format!("{omitted} more errors are not listed"),
@@ -288,13 +296,12 @@ impl Blueprint {
         if json::redline(&raw) {
             return Err(BlueprintError::redline());
         }
-        serde_json::from_value(raw).map_err(|e| {
-            BlueprintError::new(IssueCode::SchemaKeyMismatch.as_str(), "$", e.to_string())
-        })
+        serde_json::from_value(raw)
+            .map_err(|e| BlueprintError::new(IssueCode::SchemaKeyMismatch, "$", e.to_string()))
     }
     pub fn to_json_string(&self) -> Result<String, BlueprintError> {
         let mut out = serde_json::to_string_pretty(self)
-            .map_err(|e| BlueprintError::new("serialization_failed", "$", e.to_string()))?;
+            .map_err(|e| BlueprintError::internal("serialization_failed", "$", e.to_string()))?;
         out.push('\n');
         Ok(out)
     }
@@ -329,7 +336,7 @@ impl Blueprint {
             || self.catalog_ref.catalog_version.is_empty()
         {
             errors.push(BlueprintError::new(
-                IssueCode::InvalidHeader.as_str(),
+                IssueCode::InvalidHeader,
                 "$",
                 "invalid schema version or catalog reference",
             ));
@@ -346,7 +353,7 @@ impl Blueprint {
         let anchor = self.anchor.as_ref().unwrap_or(&self.bounds.min);
         if !contains_point(&self.bounds, anchor) {
             errors.push(BlueprintError::new(
-                IssueCode::AnchorOutOfBounds.as_str(),
+                IssueCode::AnchorOutOfBounds,
                 "anchor",
                 "must lie within bounds",
             ));
@@ -371,7 +378,7 @@ impl Blueprint {
                 (p.dimensions.width, p.dimensions.height, p.dimensions.depth) != (1, 1, 1)
             }) {
                 errors.push(BlueprintError::new(
-                    IssueCode::FillRequiresUnitPlaceable.as_str(),
+                    IssueCode::FillRequiresUnitPlaceable,
                     &path,
                     "fills require a 1×1×1 placeable",
                 ));
@@ -402,7 +409,7 @@ impl Blueprint {
                 || !seen.insert(&e.uid)
             {
                 errors.push(BlueprintError::new(
-                    IssueCode::InvalidUid.as_str(),
+                    IssueCode::InvalidUid,
                     format!("{path}.uid"),
                     "invalid or duplicate uid",
                 ));
@@ -416,7 +423,7 @@ impl Blueprint {
             ] {
                 if target.is_some_and(|s| s == &e.uid || !uids.contains(s.as_str())) {
                     errors.push(BlueprintError::new(
-                        IssueCode::SupportReferenceInvalid.as_str(),
+                        IssueCode::SupportReferenceInvalid,
                         format!("{path}.{field}"),
                         "must reference another entity in this blueprint",
                     ));
@@ -455,7 +462,7 @@ impl Blueprint {
                 occupied.push((path, b));
             } else if !contains_point(&self.bounds, &e.at) {
                 errors.push(BlueprintError::new(
-                    IssueCode::OutOfBounds.as_str(),
+                    IssueCode::OutOfBounds,
                     format!("{path}.at"),
                     "entity position lies outside bounds",
                 ));
@@ -474,7 +481,7 @@ impl Blueprint {
             let (name, a) = &occupied[i - zone_count];
             let (other, b) = &occupied[j - zone_count];
             errors.push(BlueprintError::new(
-                IssueCode::GeometryConflict.as_str(),
+                IssueCode::GeometryConflict,
                 name,
                 format!("{a:?} overlaps {other} {b:?}"),
             ));
@@ -506,14 +513,14 @@ impl Blueprint {
             };
             for _ in opposing.of(idx) {
                 errors.push(BlueprintError::new(
-                    IssueCode::ZoneConflict.as_str(),
+                    IssueCode::ZoneConflict,
                     &path,
                     "keep and must_be_empty zones intersect",
                 ));
             }
             for (code, pairs) in [
-                (IssueCode::KeepOverlap.as_str(), &keep),
-                (IssueCode::MustBeEmptyOverlap.as_str(), &empty),
+                (IssueCode::KeepOverlap, &keep),
+                (IssueCode::MustBeEmptyOverlap, &empty),
             ] {
                 for &(_, id) in pairs.of(idx) {
                     let (name, occupied_box) = &occupied[id - zone_count];
@@ -577,7 +584,7 @@ impl Fill {
         let min = self.bounds.min.clone();
         let end = checked_end(&min, &self.bounds.size).map_err(|_| {
             BlueprintError::new(
-                IssueCode::BoundsOverflow.as_str(),
+                IssueCode::BoundsOverflow,
                 "fill.bounds",
                 "coordinate overflow",
             )
@@ -602,7 +609,7 @@ fn lookup<'a>(
     let p = catalog.and_then(|c| c.placeable(id));
     if id.is_empty() || (catalog.is_some() && p.is_none()) {
         errors.push(BlueprintError::new(
-            IssueCode::PlaceableMissing.as_str(),
+            IssueCode::PlaceableMissing,
             format!("{path}.placeable_id"),
             "expected a non-empty ID of a catalog placeable",
         ));
@@ -641,7 +648,7 @@ fn entry_capability(
         Some(allowed) if !allowed.contains(&u16::from(rotation)) => {
             reasons.push(IssueCode::RotationNotAllowed.as_str().into());
             errors.push(BlueprintError::new(
-                IssueCode::RotationNotAllowed.as_str(),
+                IssueCode::RotationNotAllowed,
                 format!("{path}.rotation_deg"),
                 format!(
                     "{}° is not in the allowed rotation list {allowed:?}",
@@ -682,30 +689,21 @@ fn validate_paint(paint: &[Paint], p: Option<&Placeable>, path: &str, errors: &m
     for (i, x) in paint.iter().enumerate() {
         let reason = if x.part == 0 || !seen.insert(x.part) {
             Some((
-                IssueCode::PaintPartInvalid.as_str(),
+                IssueCode::PaintPartInvalid,
                 "invalid or duplicate paint part",
             ))
         } else if x.color.is_none() && x.pattern.is_none() {
-            Some((
-                IssueCode::PaintEmpty.as_str(),
-                "color or pattern is required",
-            ))
+            Some((IssueCode::PaintEmpty, "color or pattern is required"))
         } else if x.color.as_ref().is_some_and(|s| !is_hex_color(s)) {
-            Some((
-                IssueCode::PaintColorInvalid.as_str(),
-                "color must be #RRGGBB",
-            ))
+            Some((IssueCode::PaintColorInvalid, "color must be #RRGGBB"))
         } else if x.pattern.as_ref().is_some_and(String::is_empty) {
-            Some((
-                IssueCode::PaintPatternInvalid.as_str(),
-                "pattern must not be empty",
-            ))
+            Some((IssueCode::PaintPatternInvalid, "pattern must not be empty"))
         } else if p.is_some_and(|p| {
             (x.color.is_some() && !p.paint_parts.contains(&x.part))
                 || (x.pattern.is_some() && !p.pattern_parts.contains(&x.part))
         }) {
             Some((
-                IssueCode::PaintSlotInvalid.as_str(),
+                IssueCode::PaintSlotInvalid,
                 "part does not support the requested color or pattern",
             ))
         } else {
@@ -727,18 +725,13 @@ fn is_hex_color(value: &str) -> bool {
 fn validate_box(b: &GridBox, path: &str) -> Result<(), BlueprintError> {
     if b.size.width_x == 0 || b.size.height_y == 0 || b.size.depth_z == 0 {
         return Err(BlueprintError::new(
-            IssueCode::BoundsInvalid.as_str(),
+            IssueCode::BoundsInvalid,
             path,
             "size must be positive",
         ));
     }
-    checked_end(&b.min, &b.size).map_err(|_| {
-        BlueprintError::new(
-            IssueCode::BoundsOverflow.as_str(),
-            path,
-            "coordinate overflow",
-        )
-    })?;
+    checked_end(&b.min, &b.size)
+        .map_err(|_| BlueprintError::new(IssueCode::BoundsOverflow, path, "coordinate overflow"))?;
     Ok(())
 }
 pub(crate) fn checked_end(p: &Point, s: &Dimensions) -> Result<Point, ()> {
@@ -760,19 +753,10 @@ fn contains_point(b: &GridBox, p: &Point) -> bool {
 }
 fn check_inside(outer: &GridBox, inner: &GridBox, path: &str) -> Result<(), BlueprintError> {
     let oe = checked_end(&outer.min, &outer.size).map_err(|_| {
-        BlueprintError::new(
-            IssueCode::BoundsOverflow.as_str(),
-            "bounds",
-            "coordinate overflow",
-        )
+        BlueprintError::new(IssueCode::BoundsOverflow, "bounds", "coordinate overflow")
     })?;
-    let ie = checked_end(&inner.min, &inner.size).map_err(|_| {
-        BlueprintError::new(
-            IssueCode::BoundsOverflow.as_str(),
-            path,
-            "coordinate overflow",
-        )
-    })?;
+    let ie = checked_end(&inner.min, &inner.size)
+        .map_err(|_| BlueprintError::new(IssueCode::BoundsOverflow, path, "coordinate overflow"))?;
     if inner.min.width_x < outer.min.width_x
         || inner.min.height_y < outer.min.height_y
         || inner.min.depth_z < outer.min.depth_z
@@ -781,7 +765,7 @@ fn check_inside(outer: &GridBox, inner: &GridBox, path: &str) -> Result<(), Blue
         || ie.depth_z > oe.depth_z
     {
         Err(BlueprintError::new(
-            IssueCode::OutOfBounds.as_str(),
+            IssueCode::OutOfBounds,
             path,
             format!("box lies outside blueprint bounds: {inner:?}"),
         ))

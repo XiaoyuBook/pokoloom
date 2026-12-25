@@ -165,7 +165,7 @@ function Header({ session, view, hostStop }: { session: GamepadSession; view: Se
   const selected = live ? mode : modes.includes(wantedMode) ? wantedMode : (modes[0] ?? "gamepad");
 
   return (
-    <header className="pl-header">
+    <header className="pl-header" data-host-stop={hostStop ? "" : undefined}>
       <div className="pl-device">
         <strong>{device ? device.name : "没有选择设备"}</strong>
         <span className="pl-muted">{device ? device.detail : "请先在设备设置里选择"}</span>

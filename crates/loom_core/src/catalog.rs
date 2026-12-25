@@ -226,15 +226,6 @@ fn require(ok: bool, code: IssueCode, context: &str) -> Check {
 fn schema(ok: bool, context: &str) -> Check {
     require(ok, IssueCode::SchemaKeyMismatch, context)
 }
-fn issue_code(code: &'static str) -> IssueCode {
-    match code {
-        "schema_key_mismatch" => IssueCode::SchemaKeyMismatch,
-        "duplicate_json_key" => IssueCode::DuplicateJsonKey,
-        "invalid_unicode" => IssueCode::InvalidUnicode,
-        "json_depth" => IssueCode::JsonDepth,
-        _ => IssueCode::InvalidJson,
-    }
-}
 fn blank(s: &str) -> bool {
     s.trim().is_empty()
 }
@@ -416,8 +407,7 @@ impl Catalog {
         )
     }
     pub fn from_json_str(text: &str) -> Result<Self, CatalogError> {
-        let raw = json::parse(text)
-            .map_err(|code| CatalogError::format(issue_code(code), "catalog JSON"))?;
+        let raw = json::parse(text).map_err(|code| CatalogError::format(code, "catalog JSON"))?;
         if json::redline(&raw) {
             return Err(CatalogError::compliance(
                 IssueCode::RedlineUrlMedia,

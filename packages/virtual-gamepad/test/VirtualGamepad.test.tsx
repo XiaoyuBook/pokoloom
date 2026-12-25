@@ -252,9 +252,16 @@ describe("状态显示", () => {
   });
 
   it("未连接时急停禁用并写明原因", () => {
-    render(<VirtualGamepad session={session} />);
+    const { container } = render(<VirtualGamepad session={session} />);
     expect((key("急停未连接") as HTMLButtonElement).disabled).toBe(true);
     expect(screen.getByText("模拟设备")).toBeDefined();
+    expect(container.querySelector(".pl-header")?.hasAttribute("data-host-stop")).toBe(false);
+  });
+
+  it("宿主接管急停时隐藏内部急停并为顶栏标注 data-host-stop", () => {
+    const { container } = render(<VirtualGamepad session={session} hostStop />);
+    expect(container.querySelector(".pl-header")?.hasAttribute("data-host-stop")).toBe(true);
+    expect(screen.queryByRole("button", { name: /急停/ })).toBeNull();
   });
 
   it.each([

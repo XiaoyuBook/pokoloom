@@ -39,5 +39,14 @@ it("danger 不用作文字颜色", () => {
 it("急停结果横跨网格并位于遮罩之上", () => {
   const block = css.split(".pl-app-stop-result {")[1]!.split("}")[0]!;
   expect(block).toContain("grid-column: 1 / -1");
+  expect(block).toContain("grid-row: 2");
   expect(Number(block.match(/z-index:\s*(\d+)/)![1])).toBeGreaterThan(20);
+});
+
+it("急停横幅为空时，桌面端与窄屏主区仍固定落在 1fr 剩余行", () => {
+  const [desktopCss, mobileCss] = css.split("@media (max-width: 760px) {");
+  expect(desktopCss!.split(".pl-app-nav {")[1]!.split("}")[0]).toContain("grid-row: 3");
+  expect(desktopCss!.split(".pl-app-main {")[1]!.split("}")[0]).toContain("grid-row: 3");
+  expect(mobileCss!.split(".pl-app-nav {")[1]!.split("}")[0]).toContain("grid-row: 3");
+  expect(mobileCss!.split(".pl-app-main {")[1]!.split("}")[0]).toContain("grid-row: 4");
 });
