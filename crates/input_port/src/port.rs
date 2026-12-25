@@ -16,7 +16,7 @@ use crate::{
 use std::{
     io,
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Sender},
     },
@@ -31,6 +31,11 @@ use std::{
 const GUARD: Duration = Duration::from_secs(2);
 const CONNECT_GUARD: Duration = Duration::from_secs(10);
 static CONNECTIONS: AtomicU64 = AtomicU64::new(0);
+static STOP_EPOCH: OnceLock<Instant> = OnceLock::new();
+fn stop_stamp() -> u64 {
+    let epoch = STOP_EPOCH.get_or_init(Instant::now);
+    epoch.elapsed().as_nanos().min(u64::MAX as u128) as u64
+}
 
 /// Monotonic time used for transport deadlines and receipts.
 pub trait Clock: Send + Sync + 'static {
@@ -193,8 +198,6 @@ enum Phase {
 struct Progress {
     phase: Phase,
     status: Status,
-    /// Every waiter gets an answer within `GUARD` of this.
-    stopped_at: Option<Instant>,
 }
 #[derive(Debug)]
 pub(crate) struct Shared {
@@ -219,7 +222,6 @@ impl Shared {
             progress: Mutex::new(Progress {
                 phase: Phase::Connecting,
                 status,
-                stopped_at: None,
             }),
             changed: Condvar::new(),
             time,
@@ -243,13 +245,12 @@ impl Shared {
         self.stop_latch.load(Ordering::Acquire) != 0
     }
     fn request_stop(&self) {
-        let stamp = Instant::now().elapsed().as_nanos().saturating_add(1) as u64;
+        let stamp = stop_stamp().max(1);
         let _ = self
             .stop_latch
             .compare_exchange(0, stamp, Ordering::AcqRel, Ordering::Acquire);
-        let mut progress = self.progress();
-        progress.stopped_at.get_or_insert_with(Instant::now);
-        self.notify(&progress);
+        self.time.clock.waiting(false);
+        self.changed.notify_all();
     }
     pub fn pointer_may_be_asleep(&self) {
         self.pointer_asleep.store(true, Ordering::SeqCst)
@@ -299,10 +300,18 @@ impl Shared {
                 return Some(answer);
             }
             let mut left = timeout.saturating_sub(started.elapsed());
-            if let Some(at) = progress.stopped_at
+            if !matches!(progress.phase, Phase::Closed(_)) {
+                // A worker may be delayed in a blocking serial call.  Never
+                // let an ordinary waiter outlive the bounded stop guard.
+                left = left.min(GUARD);
+            }
+            if self.stop_latch.load(Ordering::Acquire) != 0
                 && !matches!(progress.phase, Phase::Closed(_))
             {
-                let patience = GUARD.saturating_sub(at.elapsed());
+                let elapsed = Duration::from_nanos(
+                    stop_stamp().saturating_sub(self.stop_latch.load(Ordering::Acquire)),
+                );
+                let patience = GUARD.saturating_sub(elapsed);
                 if patience.is_zero() {
                     drop(progress);
                     self.give_up();
@@ -683,6 +692,14 @@ impl ManualLease {
             return Err(SubmitError::Closed);
         }
         self.desk.submit(snapshot, self.time.now())
+    }
+    /// Clear all currently held buttons, locks and queued pointer motion while
+    /// preserving the monotonic resume point. The worker will emit neutral.
+    pub fn clear_input(&self) -> Result<(), SubmitError> {
+        if self.shared.stop_requested() {
+            return Err(SubmitError::Closed);
+        }
+        self.desk.clear_input()
     }
     /// The locks in effect right now. A lock that was submitted but is missing
     /// here has ended, or used an id that had already been seen.

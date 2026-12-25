@@ -307,7 +307,7 @@ fn regression_release_survives_a_short_write() {
             r.events()[..],
             [
                 Event::Finished(Receipt {
-                    release_result: StopResult::HostWritten,
+                    release_result: ReleaseResult::HostWritten,
                     ..
                 }),
                 Event::Invalid(Fault::Write),
@@ -457,7 +457,7 @@ fn acknowledgements_never_upgrade_and_damaged_replies_stop() {
     assert!(matches!(
         r.events()[..],
         [Event::Finished(Receipt {
-            release_result: StopResult::HostWritten,
+            release_result: ReleaseResult::HostWritten,
             ..
         })]
     ));
@@ -500,7 +500,7 @@ fn a_press_with_too_little_time_left_is_skipped_and_said_so() {
             }
             (false, [Event::Skipped(receipt)]) => {
                 assert_eq!(receipt.first_active_frame_written_at, None);
-                assert_eq!(receipt.release_result, StopResult::HostWritten);
+                assert_eq!(receipt.release_result, ReleaseResult::HostWritten);
                 assert_eq!(r.d.trace().len(), n, "nothing is written at all");
             }
             _ => panic!("{late}: {events:?}"),
@@ -741,7 +741,7 @@ fn regression_a_failed_read_still_releases() {
             r.events()[..],
             [
                 Event::Finished(Receipt {
-                    release_result: StopResult::Unconfirmed,
+                    release_result: ReleaseResult::Unconfirmed,
                     ..
                 }),
                 Event::Invalid(Fault::Read),

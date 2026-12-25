@@ -404,6 +404,14 @@ impl ManualSession {
             flight.id == id && matches!(flight.step, Step::Zero | Step::Center)
         })
     }
+    pub fn cancel_unsubmitted_write(&mut self, id: u64) -> bool {
+        if self.flight.as_ref().is_some_and(|flight| flight.id == id) {
+            self.flight = None;
+            true
+        } else {
+            false
+        }
+    }
     pub fn on_write_result(&mut self, id: u64, result: WriteResult, now: Duration) {
         if self.flight.is_none_or(|w| w.id != id) {
             return;

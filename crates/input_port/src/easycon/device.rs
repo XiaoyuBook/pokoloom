@@ -3,7 +3,7 @@
 //! the port might reset the board.
 use super::{
     pad,
-    session::{Event as SessionEvent, Lease, Session, State},
+    session::{Event as SessionEvent, Lease, ReleaseResult, Session, State},
 };
 use crate::{
     device::{Device, Event, ManualView, Operation, Side},
@@ -21,7 +21,7 @@ pub(crate) struct EasyCon {
     side: Side,
     lease: Option<Lease>,
     /// A person waits for the release that is running.
-    operating: bool,
+    operating: Option<Operation>,
     /// The other side waits for it.
     switching: bool,
 }
@@ -46,9 +46,20 @@ impl EasyCon {
             session: Session::build(limits, desk)?,
             side: Side::Automation,
             lease: None,
-            operating: false,
+            operating: None,
             switching: false,
         })
+    }
+    fn map_receipt(receipt: super::session::Receipt) -> crate::link::Receipt {
+        crate::link::Receipt {
+            generation: receipt.generation,
+            action_id: receipt.action_id,
+            first_active_frame_written_at: receipt.first_active_frame_written_at,
+            release_result: match receipt.release_result {
+                ReleaseResult::HostWritten => crate::link::StopResult::HostWritten,
+                ReleaseResult::Unconfirmed => crate::link::StopResult::Unconfirmed,
+            },
+        }
     }
 }
 impl Device for EasyCon {
@@ -115,14 +126,25 @@ impl Device for EasyCon {
             return Some(match event {
                 SessionEvent::Ready => Event::Ready,
                 SessionEvent::Finished(receipt) if self.session.state() == State::Ready => {
-                    Event::Finished(receipt, Outcome::Completed)
+                    Event::Finished(Self::map_receipt(receipt), Outcome::Completed)
                 }
-                SessionEvent::Finished(receipt) => Event::Finished(receipt, Outcome::Interrupted),
-                SessionEvent::Skipped(receipt) => Event::Finished(receipt, Outcome::Skipped),
-                SessionEvent::Settled(result) if std::mem::take(&mut self.operating) => {
-                    Event::OperationDone(result)
+                SessionEvent::Finished(receipt) => {
+                    Event::Finished(Self::map_receipt(receipt), Outcome::Interrupted)
                 }
-                SessionEvent::Settled(_) => continue,
+                SessionEvent::Skipped(receipt) => {
+                    Event::Finished(Self::map_receipt(receipt), Outcome::Skipped)
+                }
+                SessionEvent::Settled(released) => {
+                    let Some(operation) = self.operating.take() else {
+                        continue;
+                    };
+                    let up = self.session.state() == State::Ready;
+                    Event::OperationDone(
+                        (released && (up || operation == Operation::Neutralize))
+                            .then_some(())
+                            .ok_or(ActionError::Closed),
+                    )
+                }
                 SessionEvent::Invalid(fault) => Event::Invalid(fault),
                 SessionEvent::Stopped(result) => {
                     self.lease = None;
@@ -171,7 +193,7 @@ impl Device for EasyCon {
             Operation::Mode(_) | Operation::Host(_) => return Err(ActionError::Unsupported),
         };
         self.session.settle(kept)?;
-        self.operating = true;
+        self.operating = Some(operation);
         Ok(())
     }
 }

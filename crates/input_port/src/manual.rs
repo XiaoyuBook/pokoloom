@@ -384,14 +384,14 @@ impl Input {
     fn follow(&mut self) {
         let held = self.held();
         for (key, button) in self.keys.iter_mut().zip(PadButton::ALL) {
-            key.want(held.contains(button))
+            key.want(held.contains(button));
         }
     }
     fn output(&mut self, written: PadState, now: Duration) -> PadState {
         self.tick(now);
         let min_hold = self.min_hold;
         let down = self.keys.iter_mut().zip(PadButton::ALL);
-        let buttons = down
+        let buttons: Buttons = down
             .filter_map(|(key, button)| {
                 key.output(written.buttons.contains(button), now, min_hold)
                     .then_some(button)
@@ -581,6 +581,15 @@ impl Desk {
     }
     pub fn clear(&self) {
         self.lock().1.clear()
+    }
+    /// Clear current manual input while preserving the resume point.
+    pub fn clear_input(&self) -> Result<(), SubmitError> {
+        let (gate, input) = &mut *self.lock();
+        if *gate == Gate::Closed {
+            return Err(SubmitError::Closed);
+        }
+        input.clear();
+        Ok(())
     }
     pub fn set_min_hold(&self, min_hold: Duration) {
         self.lock().1.min_hold = min_hold

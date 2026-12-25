@@ -438,7 +438,11 @@ impl<T: SerialTransport> Worker<T> {
                     !self.shared.stop_requested() || self.device.is_stop_write(write.write_id)
                 }) {
                 Ok(WriteCommit::Submitted) => WriteResult::Written,
-                Ok(WriteCommit::Rejected) => WriteResult::Failed,
+                Ok(WriteCommit::Rejected) => {
+                    let _ = self.device.cancel_unsubmitted_write(write.write_id);
+                    self.outstanding = None;
+                    return;
+                }
                 Err(error)
                     if error.kind() == io::ErrorKind::TimedOut
                         && !self.transport.is_connected() =>

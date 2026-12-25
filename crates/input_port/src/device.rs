@@ -68,6 +68,10 @@ pub(crate) trait Device: Send {
         let _ = id;
         false
     }
+    fn cancel_unsubmitted_write(&mut self, id: u64) -> bool {
+        let _ = id;
+        false
+    }
     fn on_open_result(&mut self, id: u64, opened: bool, now: Duration);
     fn on_write_result(&mut self, id: u64, result: WriteResult, now: Duration);
     /// Everything one read returned, possibly nothing. `from` is when it began.
@@ -179,6 +183,18 @@ impl Device for TwinJoy {
                 .as_ref()
                 .is_some_and(|s| s.is_stop_write(id)),
             Side::Manual => self.manual.as_ref().is_some_and(|s| s.is_stop_write(id)),
+        }
+    }
+    fn cancel_unsubmitted_write(&mut self, id: u64) -> bool {
+        match self.side {
+            Side::Automation => self
+                .automation
+                .as_mut()
+                .is_some_and(|s| s.cancel_unsubmitted_write(s.generation(), id)),
+            Side::Manual => self
+                .manual
+                .as_mut()
+                .is_some_and(|s| s.cancel_unsubmitted_write(id)),
         }
     }
     fn start(&mut self, side: Side, now: Duration) -> Result<(), Error> {

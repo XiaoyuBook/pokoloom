@@ -34,8 +34,7 @@ use super::{
     protocol::{self, BAUD_RATES, REPLY_ACK, REPLY_BUSY, REPLY_HELLO},
 };
 pub use crate::link::{
-    DisconnectCapability, Error, Fault, Io, PendingOpen, PendingWrite, Receipt, StopResult,
-    WriteResult,
+    DisconnectCapability, Error, Fault, Io, PendingOpen, PendingWrite, StopResult, WriteResult,
 };
 use crate::{
     manual::{self, ActionError, ControlMode, Desk, Gate},
@@ -65,11 +64,27 @@ const SHORTEST_LIMIT: Duration = Duration::from_millis(45);
 const REFRESH: Duration = Duration::from_millis(50);
 const STOP_RETRIES: u8 = 2;
 
+/// EasyCon only distinguishes a host write from an unconfirmed release. The
+/// firmware-processed third state belongs to the outer link contract.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ReleaseResult {
+    HostWritten,
+    Unconfirmed,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Receipt {
+    pub generation: u64,
+    pub action_id: u64,
+    pub first_active_frame_written_at: Option<Duration>,
+    pub release_result: ReleaseResult,
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum State {
     Disconnected,
     Connecting,
     Ready,
+    Releasing,
     Stopping,
     Stopped(StopResult),
     Invalid(Fault),
@@ -80,8 +95,9 @@ pub enum Event {
     Finished(Receipt),
     /// Too little of the hold was left, so nothing was pressed.
     Skipped(Receipt),
-    /// The manual side has released everything, and the board did not object.
-    Settled(Result<(), ActionError>),
+    /// The manual side has released everything. `false` means a stop cut in
+    /// before the board could confirm the release.
+    Settled(bool),
     Invalid(Fault),
     Stopped(StopResult),
 }
@@ -117,6 +133,7 @@ struct Flight {
 enum Wait {
     Hello,
     Settle,
+    Release,
     Stop,
 }
 struct Action {
@@ -386,7 +403,7 @@ impl Session {
                 generation: self.generation,
                 action_id: self.action_seq,
                 first_active_frame_written_at: None,
-                release_result: StopResult::Unconfirmed,
+                release_result: ReleaseResult::Unconfirmed,
             },
         });
         self.next = Some(Step::Press);
@@ -405,7 +422,7 @@ impl Session {
         }
         match self.state {
             State::Disconnected | State::Invalid(_) => return Some(StopResult::Unconfirmed),
-            State::Connecting | State::Ready => self.begin_stop(None),
+            State::Connecting | State::Ready | State::Releasing => self.begin_stop(None),
             State::Stopping | State::Stopped(_) => {}
         }
         self.tick(now);
@@ -485,11 +502,8 @@ impl Session {
         if let Some(manual) = &mut self.manual
             && std::mem::take(&mut manual.settling)
         {
-            self.events.push_back(Event::Settled(
-                (result == StopResult::HostWritten)
-                    .then_some(())
-                    .ok_or(ActionError::Closed),
-            ));
+            self.events
+                .push_back(Event::Settled(result == StopResult::HostWritten));
         }
         self.next = None;
         self.flight = None;
@@ -507,7 +521,12 @@ impl Session {
     }
     fn finish(&mut self, result: StopResult) {
         if let Some(mut action) = self.action.take() {
-            action.receipt.release_result = result;
+            action.receipt.release_result = match result {
+                StopResult::HostWritten | StopResult::FirmwareProcessed => {
+                    ReleaseResult::HostWritten
+                }
+                StopResult::Unconfirmed => ReleaseResult::Unconfirmed,
+            };
             self.events.push_back(Event::Finished(action.receipt));
         }
     }
@@ -535,7 +554,11 @@ impl Session {
                     manual.settling = false;
                     manual.open_gate();
                 }
-                self.events.push_back(Event::Settled(Ok(())));
+                self.events.push_back(Event::Settled(true));
+            }
+            Wait::Release => {
+                self.finish(StopResult::HostWritten);
+                self.state = State::Ready;
             }
             Wait::Stop if self.spoiled && !self.refused => self.retry_stop(),
             Wait::Stop => self.stopped(StopResult::HostWritten),
@@ -564,7 +587,9 @@ impl Session {
             }
             return;
         }
-        if self.state != State::Ready || self.next == Some(Step::ReleaseAgain) {
+        if !matches!(self.state, State::Ready | State::Releasing)
+            || self.next == Some(Step::ReleaseAgain)
+        {
             return;
         }
         let left = |a: &Action| a.deadline.saturating_sub(now);
@@ -573,7 +598,7 @@ impl Session {
             // as the last release or the handshake left it.
             if let Some(mut action) = self.action.take_if(|a| left(a) < REPORT_PERIOD * 2) {
                 self.next = None;
-                action.receipt.release_result = StopResult::HostWritten;
+                action.receipt.release_result = ReleaseResult::HostWritten;
                 self.events.push_back(Event::Skipped(action.receipt));
             }
         } else if self.action.as_ref().is_some_and(|a| left(a).is_zero()) {
@@ -629,6 +654,8 @@ impl Session {
                 let manual = self.manual.as_mut()?;
                 if manual.repeat_pending && manual.desk.is_live() {
                     (Step::ManualAgain, manual.repeat)
+                } else if !manual.owned || manual.settling {
+                    (Step::Release, manual::PadState::default())
                 } else {
                     let current = pad::expressible(
                         manual.desk.output(manual.written, self.now).0,
@@ -697,6 +724,15 @@ impl Session {
                     Step::StopFlush | Step::StopZero | Step::Release | Step::ReleaseAgain
                 )
         })
+    }
+    pub fn cancel_unsubmitted_write(&mut self, id: u64) -> bool {
+        if self.flight.as_ref().is_some_and(|flight| flight.id == id) {
+            self.flight = None;
+            self.next = None;
+            true
+        } else {
+            false
+        }
     }
     /// Ends the outstanding operation if `id` names it. True means it was overdue.
     fn land(&mut self, id: u64, open: bool, now: Duration) -> Option<Flight> {
@@ -771,6 +807,9 @@ impl Session {
                 // The stop overtook this write and has already queued neutral.
                 _ => {}
             },
+            State::Releasing if step == Step::ReleaseAgain && written => {
+                self.waiting = Some((Wait::Release, self.now.saturating_add(REPLY_WINDOW)));
+            }
             State::Connecting if !self.verified && (!written || overdue) => {
                 self.attempt_failed(fault)
             }
@@ -792,8 +831,9 @@ impl Session {
                 if self.action.as_ref().is_none_or(|a| a.button) {
                     self.last_button_release_at = Some(self.now)
                 }
-                self.finish(StopResult::HostWritten);
-                if self.manual.as_ref().is_some_and(|m| m.settling) {
+                if self.action.is_some() {
+                    self.finish(StopResult::HostWritten);
+                } else if self.manual.as_ref().is_some_and(|m| m.settling) {
                     self.waiting = Some((Wait::Settle, self.now.saturating_add(REPLY_WINDOW)))
                 }
             }
