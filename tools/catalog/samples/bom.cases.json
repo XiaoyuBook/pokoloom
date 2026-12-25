@@ -48,6 +48,34 @@
         "surplus": {"blk_brick": 9},
         "selected_recipes": {"blk_brick": "craft:blk_brick:no_101"}
       }
+    },
+    {
+      "name": "omitted_method_tiebreak_and_unused_override",
+      "demands": {"blk_brick": 1, "item_unmapped_relic": 3},
+      "method_priority": ["cook"],
+      "recipe_overrides": {"dish_stew": "cook:dish_stew:no_203"},
+      "expected": {
+        "base_materials": {"mat_stone": 2},
+        "external_or_unmapped": {"item_unmapped_relic": 3},
+        "wildcard_materials": {},
+        "unresolved_items": [],
+        "cyclic_items": [],
+        "surplus": {"blk_brick": 9},
+        "selected_recipes": {"blk_brick": "craft:blk_brick:no_101"}
+      }
+    },
+    {
+      "name": "large_integer_batch_ceil_div",
+      "demands": {"blk_brick": 11258999068426241},
+      "expected": {
+        "base_materials": {"mat_stone": 2251799813685250},
+        "external_or_unmapped": {},
+        "wildcard_materials": {},
+        "unresolved_items": [],
+        "cyclic_items": [],
+        "surplus": {"blk_brick": 9},
+        "selected_recipes": {"blk_brick": "craft:blk_brick:no_101"}
+      }
     }
   ]
 }
