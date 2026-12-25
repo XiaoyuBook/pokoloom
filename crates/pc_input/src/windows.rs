@@ -207,15 +207,7 @@ fn run(listener: Arc<dyn Listener>, only: Option<usize>, ready: &mpsc::Sender<u3
         let _ = PeekMessageW(&mut message, None, 0, 0, PM_NOREMOVE);
         SetTimer(None, 0, CHECK_MS, None)
     };
-    STATE.set(Some(State {
-        listener,
-        only,
-        applied: Wants::default(),
-        keyboard: None,
-        mouse: None,
-        parked: None,
-        watch: Watch::default(),
-    }));
+    STATE.set(Some(State::new(listener, only)));
     let session = SessionWindow::open();
     if let Err(error) = &session {
         eprintln!("锁屏时不能自动暂停：{error}");
@@ -346,6 +338,17 @@ fn desktop_is_active() -> bool {
 }
 
 impl State {
+    fn new(listener: Arc<dyn Listener>, only: Option<usize>) -> Self {
+        Self {
+            listener,
+            only,
+            applied: Wants::default(),
+            keyboard: None,
+            mouse: None,
+            parked: None,
+            watch: Watch::default(),
+        }
+    }
     /// 没能装上钩子时返回 false。
     fn apply(&mut self, wants: Wants) -> bool {
         // 先放开光标，再卸钩子；先装钩子，再移动光标。
@@ -559,7 +562,7 @@ mod tests {
         MOUSEEVENTF_XUP,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        EnumThreadWindows, SendMessageW, WTS_CONSOLE_CONNECT, WTS_REMOTE_CONNECT,
+        EnumThreadWindows, PostMessageW, WTS_CONSOLE_CONNECT, WTS_REMOTE_CONNECT,
         WTS_SESSION_UNLOCK,
     };
 
@@ -676,34 +679,59 @@ mod tests {
     }
 
     /// 锁屏时先出现的画面还在原来的桌面上，钩子和自检都照常，所以要认系统的通知。
-    /// 这里直接把通知发给自己的窗口，不会真的锁屏。
+    /// 这里核对向系统登记过，再自己把通知投递给窗口，不会真的锁屏。
     #[test]
     fn leaving_the_session_counts_as_lost() {
-        unsafe extern "system" fn tell(window: HWND, what: LPARAM) -> BOOL {
-            let what = WPARAM(what.0 as usize);
-            // SAFETY: 窗口属于被测的线程，消息里只有数值。
-            let _ = unsafe { SendMessageW(window, WM_WTSSESSION_CHANGE, Some(what), None) };
-            true.into()
+        /// 线程的全部窗口，系统可能还附带建了别的。
+        fn windows(thread: u32) -> Vec<HWND> {
+            unsafe extern "system" fn add(window: HWND, list: LPARAM) -> BOOL {
+                // SAFETY: 就是下面的 `list`，枚举期间一直有效，也只有这里在用。
+                unsafe { &mut *(list.0 as *mut Vec<HWND>) }.push(window);
+                true.into()
+            }
+            let mut list = Vec::new();
+            // SAFETY: 回调和 `list` 只在调用期间使用。
+            let _ = unsafe { EnumThreadWindows(thread, Some(add), LPARAM(&raw mut list as isize)) };
+            list
         }
-        for (what, left) in [
-            (WTS_SESSION_LOCK, true),
-            (WTS_SESSION_UNLOCK, false),
-            (WTS_CONSOLE_DISCONNECT, true),
-            (WTS_CONSOLE_CONNECT, false),
-            (WTS_REMOTE_DISCONNECT, true),
-            (WTS_REMOTE_CONNECT, false),
+        for left in [
+            WTS_SESSION_LOCK,
+            WTS_CONSOLE_DISCONNECT,
+            WTS_REMOTE_DISCONNECT,
         ] {
             let recorder = Arc::new(Recorder {
                 off: true,
                 ..Recorder::default()
             });
+            let lost = || recorder.lost.load(Ordering::SeqCst);
             let hooks = Hooks::start_for(recorder.clone(), Some(TAG)).unwrap();
-            // SAFETY: 回调只在调用期间使用。
-            let _ = unsafe { EnumThreadWindows(hooks.thread, Some(tell), LPARAM(what as isize)) };
-            // 等线程处理完前面的消息才返回。
+            let windows = windows(hooks.thread);
+            // SAFETY: 只传窗口句柄。没有登记过的会返回错误。
+            let registered =
+                |window: &&HWND| unsafe { WTSUnRegisterSessionNotification(**window).is_ok() };
+            assert_eq!(windows.iter().filter(registered).count(), 1);
+            // 前三个是回来，不算离开。
+            for what in [
+                WTS_SESSION_UNLOCK,
+                WTS_CONSOLE_CONNECT,
+                WTS_REMOTE_CONNECT,
+                left,
+            ] {
+                let what = WPARAM(what as usize);
+                for window in &windows {
+                    // SAFETY: 窗口属于被测的线程，消息里只有数值。
+                    unsafe {
+                        PostMessageW(Some(*window), WM_WTSSESSION_CHANGE, what, LPARAM(0)).unwrap();
+                    }
+                }
+            }
+            let start = std::time::Instant::now();
+            while lost() == 0 && start.elapsed() < Duration::from_secs(5) {
+                thread::sleep(Duration::from_millis(1));
+            }
+            // 等线程处理完排在前面的消息才返回，多算的也会数进来。
             drop(hooks);
-            let lost = recorder.lost.load(Ordering::SeqCst);
-            assert_eq!(lost, u32::from(left), "{what}");
+            assert_eq!(lost(), 1, "{left}");
         }
     }
 
@@ -724,6 +752,7 @@ mod tests {
     }
 
     /// 权限提示和 Ctrl+Alt+Del 会换到另一个桌面。这里反过来，让线程待在一个从不显示的桌面上。
+    /// 看一次就要发现，不能等自检：闲着时不发自检事件。
     #[test]
     fn a_desktop_the_user_is_not_on_is_noticed() {
         let elsewhere = thread::spawn(|| {
@@ -735,12 +764,19 @@ mod tests {
                 SetThreadDesktop(desktop).unwrap();
                 desktop
             };
-            (desktop.0 as usize, desktop_is_active())
+            let recorder = Arc::new(Recorder::default());
+            STATE.set(Some(State::new(recorder.clone(), Some(TAG))));
+            let lost = [sync, check].map(|act| {
+                act();
+                recorder.lost.load(Ordering::SeqCst)
+            });
+            STATE.set(None);
+            (desktop.0 as usize, lost)
         });
-        let (desktop, active) = elsewhere.join().unwrap();
+        let (desktop, lost) = elsewhere.join().unwrap();
         // SAFETY: 用它的线程已经结束。
         unsafe { CloseDesktop(HDESK(desktop as _)).unwrap() };
-        assert!(!active);
+        assert_eq!(lost, [0, 1], "钩子装得上，但用户不在这里");
     }
 
     #[test]
