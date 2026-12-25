@@ -283,8 +283,14 @@ fn the_middle_button_clicks_or_drags_the_right_stick() {
     assert_eq!(hands.state().right, at(0, 500), "向上拖就是向上推");
     hands.send(Input::Move { dx: 0, dy: -400 });
     assert_eq!(hands.state().right, at(0, 1000));
-    hands.send(Input::Move { dx: 480, dy: 0 });
-    assert_eq!(hands.state().right, at(707, 707));
+    hands.send(Input::Move { dx: 0, dy: 80 });
+    assert_eq!(
+        hands.state().right,
+        at(0, 500),
+        "推过头再多，往回一动就减小"
+    );
+    hands.send(Input::Move { dx: 80, dy: 0 });
+    assert_eq!(hands.state().right, at(500, 500));
     assert_eq!(hands.mapper.travelled(), (0, 0), "拖动期间指针不动");
     hands.mouse(MouseInput::Middle, false);
     hands.wait(ms(60));
@@ -295,6 +301,36 @@ fn the_middle_button_clicks_or_drags_the_right_stick() {
     hands.mapper.configure(plain);
     hands.mouse(MouseInput::Middle, true);
     assert_eq!(hands.state(), holding(&[PadButton::RightStick]));
+}
+
+/// 像真的摇杆：推到边就停住。光标藏着，看不到拖过头多少，所以不论之前怎么拖，
+/// 摇杆都不超出圆形范围；从任何位置往反方向拖一个行程，一定已经离开原来那一侧。
+#[test]
+fn a_dragged_stick_never_winds_up() {
+    for seed in 1..=500_u64 {
+        let mut random = Random(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+        let mut hands = Hands::new(true, Phase::All);
+        hands.mouse(MouseInput::Middle, true);
+        let drag = |hands: &mut Hands, dx, dy| {
+            hands.send(Input::Move { dx, dy });
+            hands.state().right
+        };
+        for _ in 0..random.pick(20) {
+            let mut step = || random.pick(601) as i32 - 300;
+            let (dx, dy) = (step(), step());
+            let stick = drag(&mut hands, dx, dy);
+            let reach = f64::from(stick.x).hypot(stick.y.into());
+            assert!(reach < 1001.0, "种子 {seed}：{stick:?}");
+        }
+        let before = drag(&mut hands, 500, 0);
+        assert!(before.x > 0, "种子 {seed}：{before:?}");
+        let less = drag(&mut hands, -8, 0);
+        assert!(less.x < before.x, "种子 {seed}：{before:?} {less:?}");
+        let over = drag(&mut hands, -160, 0);
+        assert!(over.x <= 0, "种子 {seed}：{before:?} {over:?}");
+        hands.mouse(MouseInput::Middle, false);
+        assert_eq!(hands.state().right, at(0, 0), "松开中键就回中");
+    }
 }
 
 #[test]

@@ -124,6 +124,7 @@ struct Tap {
     action: Action,
     from: Duration,
 }
+/// 按住中键拖动。离起点越远，摇杆推得越多。
 #[derive(Clone, Copy, Debug, Default)]
 struct Drag {
     x: f64,
@@ -131,12 +132,19 @@ struct Drag {
     moved: bool,
 }
 impl Drag {
-    /// 离起点越远推得越多，像拖动摇杆一样。
+    /// 推到底就停在边上，多走的不算。光标藏着，看不出拖过头多少，往回一动就要见效。
+    fn pull(&mut self, dx: f64, dy: f64) {
+        let (x, y) = (self.x + dx, self.y + dy);
+        let reach = x.hypot(y);
+        let kept = DRAG_FULL / reach.max(DRAG_FULL);
+        (self.x, self.y) = (x * kept, y * kept);
+        self.moved |= reach >= DRAG_START;
+    }
     fn tilt(self) -> Option<StickPosition> {
-        let scale = f64::from(StickPosition::FULL) / self.x.hypot(self.y).max(DRAG_FULL);
+        let part = |way: f64| (way / DRAG_FULL * f64::from(StickPosition::FULL)).round() as i16;
         self.moved.then(|| StickPosition {
-            x: (self.x * scale).round() as i16,
-            y: (-self.y * scale).round() as i16,
+            x: part(self.x),
+            y: part(-self.y),
         })
     }
 }
@@ -322,9 +330,7 @@ impl Mapper {
         }
         self.mouse_used_at = self.now;
         if let Some(drag) = &mut self.drag {
-            drag.x += dx;
-            drag.y += dy;
-            drag.moved |= drag.x.hypot(drag.y) >= DRAG_START;
+            drag.pull(dx, dy);
             self.settle();
         } else {
             self.motion.0 += dx * self.config.gain;
