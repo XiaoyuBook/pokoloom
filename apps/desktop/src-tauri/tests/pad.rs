@@ -577,7 +577,9 @@ fn nothing_is_taken_over_after_another_interruption() {
                 rig.pad.open(config(bindings()).unwrap()).unwrap();
                 rig
             },
-            |rig| drop(rig.pad.ready()),
+            |rig| {
+                rig.pad.ready();
+            },
         ),
         (
             "换成键鼠模式",
