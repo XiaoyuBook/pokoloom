@@ -49,7 +49,7 @@ h1:focus-visible { outline: none; }
 /* 外壳 */
 .pl-app {
   display: grid;
-  grid-template: auto 1fr / 176px minmax(0, 1fr);
+  grid-template: auto auto 1fr / 176px minmax(0, 1fr);
   min-height: 100vh;
 }
 .pl-app-bar {
@@ -105,7 +105,7 @@ h1:focus-visible { outline: none; }
 }
 .pl-app-estop:disabled svg { stroke: var(--pl-danger); }
 /* 急停结果贴在顶栏下方，滚动时也看得到。 */
-.pl-app-stop-result { position: sticky; top: 60px; z-index: 9; }
+.pl-app-stop-result { grid-column: 1 / -1; position: sticky; top: 60px; z-index: 30; }
 .pl-app-stop-result:empty { display: none; }
 .pl-app-stop-result p {
   display: flex;
@@ -366,7 +366,7 @@ input { accent-color: var(--pl-accent); }
   .pl-app-review { grid-template-columns: minmax(0, 1fr); }
 }
 @media (max-width: 760px) {
-  .pl-app { grid-template: auto auto 1fr / minmax(0, 1fr); }
+  .pl-app { grid-template: auto auto auto 1fr / minmax(0, 1fr); }
   .pl-app-brand { display: none; }
   .pl-app-bar { gap: 12px; padding: 0 12px; }
   .pl-app-devices { display: grid; gap: 0; margin: 0 auto 0 0; font-size: 13px; line-height: 1.5; }

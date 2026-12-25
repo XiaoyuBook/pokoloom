@@ -195,7 +195,7 @@ describe("校验结果", () => {
     expect(screen.getByText(`发现 ${check.errorCount} 处错误`)).toBeTruthy();
     expect(screen.getByText("两处占用同一格")).toBeTruthy();
     expect(screen.getByText("素材目录里没有这个物件")).toBeTruthy();
-    expect(screen.getByText("物件 bench-0，涂装 1")).toBeTruthy();
+    expect(screen.getByText("物件 1，涂装 1")).toBeTruthy();
     expect(screen.queryByText(/未收录/)).toBeNull();
     expect(screen.getByText(/数量仅供参考/)).toBeTruthy();
     expect(screen.queryByText("没有发现错误")).toBeNull();

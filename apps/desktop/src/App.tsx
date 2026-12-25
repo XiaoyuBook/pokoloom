@@ -1,4 +1,4 @@
-import type { GamepadSession } from "@pokoloom/virtual-gamepad";
+import { GamepadSession } from "@pokoloom/virtual-gamepad";
 import { useEffect, useRef } from "react";
 import type { ReactNode } from "react";
 import { StatusBar, StopResultBanner } from "./components/StatusBar";
@@ -14,8 +14,11 @@ import { ROUTES, href, useRoute } from "./routes";
 import type { RouteId } from "./routes";
 import { useTheme } from "./theme";
 import { useWorkspace } from "./useWorkspace";
+import { createController } from "./api";
 
-export function App({ gamepad }: { gamepad: GamepadSession }) {
+const FALLBACK_GAMEPAD = new GamepadSession(createController());
+
+export function App({ gamepad = FALLBACK_GAMEPAD }: { gamepad?: GamepadSession }) {
   const route = useRoute();
   const files = useWorkspace();
   const [theme, setTheme] = useTheme();
@@ -51,8 +54,8 @@ export function App({ gamepad }: { gamepad: GamepadSession }) {
           </a>
         ))}
       </nav>
+      <StopResultBanner gamepad={gamepad} />
       <main className="pl-app-main" inert={files.question !== null}>
-        <StopResultBanner gamepad={gamepad} />
         <h1 ref={heading} tabIndex={-1}>
           {title}
         </h1>

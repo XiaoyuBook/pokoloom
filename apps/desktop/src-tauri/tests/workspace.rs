@@ -104,7 +104,7 @@ fn views_match_frontend_fixtures() {
     );
     let outcomes = vec![
         OpenOutcome::Opened {
-            workspace: Box::new(sample_workspace(GROUND).view()),
+            snapshot: Box::new(sample_workspace(GROUND).snapshot()),
         },
         OpenOutcome::Cancelled,
         OpenOutcome::Failed { failure },

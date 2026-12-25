@@ -29,6 +29,16 @@ fn only_an_explicit_discard_exits() {
     assert!(BUTTONS.contains(&"不保存并退出") && BUTTONS.contains(&"返回"));
 }
 
+#[test]
+fn stale_sync_cannot_clear_newer_unsaved_state() {
+    let mut guard = CloseGuard::default();
+    guard.sync(2, true);
+    guard.sync(1, false);
+    assert!(guard.unsaved);
+    assert_eq!(guard.revision(), 2);
+    assert!(!guard.is_blocking());
+}
+
 /// 穷举八步以内的全部操作顺序：最多只有一个提示，没有要保存的内容时总能关掉，
 /// 有改动时没有明确回答就不会退出。
 #[test]

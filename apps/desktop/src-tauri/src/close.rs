@@ -9,6 +9,8 @@ pub const BUTTONS: [&str; 2] = [STAY, DISCARD];
 pub struct CloseGuard {
     /// 沙盘里有没保存的改动，由界面同步。
     pub unsaved: bool,
+    revision: u64,
+    synced: bool,
     /// 提示已经弹出，还没有回答。
     asking: bool,
 }
@@ -24,6 +26,21 @@ pub enum CloseRequest {
 }
 
 impl CloseGuard {
+    pub fn sync(&mut self, revision: u64, unsaved: bool) {
+        if !self.synced || revision >= self.revision {
+            self.revision = revision;
+            self.unsaved = unsaved;
+            self.synced = true;
+        }
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+    pub fn is_blocking(&self) -> bool {
+        self.asking
+    }
+
     pub fn request(&mut self) -> CloseRequest {
         if !self.unsaved {
             CloseRequest::Close

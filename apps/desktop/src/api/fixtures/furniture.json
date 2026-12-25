@@ -25,6 +25,7 @@
     "entityCount": 4,
     "fileName": "blueprint_rotating_furniture.json",
     "fillCount": 0,
+    "materialCount": 1,
     "materials": [
       {
         "name": "旋转长椅",

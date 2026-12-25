@@ -25,6 +25,7 @@
     "entityCount": 0,
     "fileName": "blueprint_m1_ground_10x10.json",
     "fillCount": 1,
+    "materialCount": 1,
     "materials": [
       {
         "name": "红砖方块",

@@ -70,6 +70,7 @@ pub struct BlueprintView {
     pub fill_count: usize,
     pub entity_count: usize,
     pub zone_count: usize,
+    pub material_count: usize,
     pub materials: Vec<MaterialRow>,
     /// 按填充、实体、区域的顺序排列，最多 `MAX_ROWS` 条。
     pub parts: Vec<PartView>,
@@ -185,6 +186,7 @@ pub fn blueprint(file_name: &str, plan: &Blueprint, catalog: Option<&Catalog>) -
         fill_count: plan.fills.len(),
         entity_count: plan.entities.len(),
         zone_count: plan.zones.len(),
+        material_count: material_count(plan),
         materials: materials(plan, matched),
         parts: parts(plan, matched),
         check: catalog.map_or(CheckView::NotChecked, |c| check(plan, c, matched.is_some())),
@@ -214,7 +216,19 @@ fn materials(plan: &Blueprint, catalog: Option<&Catalog>) -> Vec<MaterialRow> {
             name: name(catalog.and_then(|c| c.placeable(id))),
             quantity: quantity.to_string(),
         })
+        .take(MAX_ROWS)
         .collect()
+}
+
+fn material_count(plan: &Blueprint) -> usize {
+    let mut ids = HashSet::new();
+    for fill in &plan.fills {
+        ids.insert(fill.placeable_id.as_str());
+    }
+    for entity in &plan.entities {
+        ids.insert(entity.placeable_id.as_str());
+    }
+    ids.len()
 }
 
 fn parts(plan: &Blueprint, catalog: Option<&Catalog>) -> Vec<PartView> {

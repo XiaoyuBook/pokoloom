@@ -106,12 +106,12 @@ export function IslandEditor({ session, host = browserHost, assetPack = null }: 
     }
   };
   const importFile = () =>
-    run("导入", async () => {
+    run("打开", async () => {
       const text = await host.openBlueprint();
       if (text !== null) session.importBlueprint(text);
     });
   const exportFile = () =>
-    run("导出", async () => {
+    run("保存", async () => {
       const revision = session.state.revision;
       const source = session.exportBlueprint();
       markExportedIfCurrent(session, revision, await host.saveBlueprint(source));
@@ -286,13 +286,13 @@ export function IslandEditor({ session, host = browserHost, assetPack = null }: 
               <Icon name="create" />
               <span>新建</span>
             </button>
-            <button type="button" className="pl-button" title="导入蓝图" onClick={importFile}>
+              <button type="button" className="pl-button" title="打开蓝图" onClick={importFile}>
               <Icon name="open" />
-              <span>导入</span>
+              <span>打开</span>
             </button>
-            <button type="button" className="pl-button" title="导出蓝图" onClick={exportFile}>
+              <button type="button" className="pl-button" title="保存蓝图" aria-label="导出" onClick={exportFile}>
               <Icon name="save" />
-              <span>导出</span>
+              <span>保存</span>
             </button>
             <button
               type="button"
@@ -323,7 +323,7 @@ export function IslandEditor({ session, host = browserHost, assetPack = null }: 
           {failure !== null && (
             <div className="pl-failure" role="alert">
               <h3>无法显示三维画面</h3>
-              <p>请检查是否启用了硬件加速。规划没有丢失，仍可导出。</p>
+              <p>请检查是否启用了硬件加速。规划没有丢失，仍可保存。</p>
               <p className="pl-muted">{failure}</p>
             </div>
           )}
@@ -360,7 +360,11 @@ export function IslandEditor({ session, host = browserHost, assetPack = null }: 
 
         <LayerStaff session={session} />
         <StatusBar session={session} />
-        <NewPlanDialog session={session} dialog={newPlan} />
+        <NewPlanDialog
+          session={session}
+          dialog={newPlan}
+          onCreate={host.newPlan && ((plan) => void run("新建", () => host.newPlan!(plan)))}
+        />
       </div>
     </div>
   );

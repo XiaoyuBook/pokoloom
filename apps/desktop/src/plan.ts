@@ -1,4 +1,4 @@
-import { EditorSession, Plan, messageOf, parseBlueprint, readCatalog, vec } from "@pokoloom/island-editor/core";
+import { EditorSession, Plan, messageOf, readBlueprint, readCatalog, vec } from "@pokoloom/island-editor/core";
 import type { EditorSource } from "./api";
 
 export const NEW_PLAN_SIZE = vec(24, 8, 24);
@@ -16,7 +16,7 @@ export function startEditing({ catalog, blueprint }: EditorSource): EditorState 
   try {
     const known = readCatalog(catalog);
     const session = blueprint
-      ? new EditorSession(Plan.fromBlueprint(parseBlueprint(JSON.stringify(blueprint)), known))
+      ? new EditorSession(Plan.fromBlueprint(readBlueprint(blueprint), known))
       : EditorSession.empty(known, NEW_PLAN_SIZE);
     return { session, blocked: null };
   } catch (cause) {

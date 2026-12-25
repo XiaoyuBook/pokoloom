@@ -82,6 +82,15 @@ fn links_to_the_outside_are_refused() {
     assert_eq!(chosen.read("pack.json").unwrap(), b"{}");
 }
 
+#[cfg(unix)]
+#[test]
+fn links_cannot_change_the_allowed_extension() {
+    let (base, pack) = fixture("pack-link-extension");
+    fs::write(base.join("pack/secret.exe"), b"not an asset").unwrap();
+    link_file(&base.join("pack/secret.exe"), &base.join("pack/alias.json"));
+    assert_eq!(pack.read("alias.json"), Err("pack_path_forbidden"));
+}
+
 /// Windows 上用目录联接，创建它不需要管理员权限。
 #[cfg(windows)]
 fn link_folder(target: &Path, link: &Path) {
@@ -92,6 +101,11 @@ fn link_folder(target: &Path, link: &Path) {
         .output()
         .unwrap();
     assert!(done.status.success(), "{done:?}");
+}
+
+#[cfg(unix)]
+fn link_file(target: &Path, link: &Path) {
+    std::os::unix::fs::symlink(target, link).unwrap();
 }
 #[cfg(unix)]
 fn link_folder(target: &Path, link: &Path) {

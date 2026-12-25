@@ -158,6 +158,12 @@ export function parseBlueprint(source: string): BlueprintJson {
   const raw = parseStrictJson(source, (message) => new BlueprintError("$", message), {
     strictIntegers: true,
   });
+  return readBlueprint(raw);
+}
+
+/** Validate an already decoded blueprint received over a trusted IPC boundary.
+ * Keeping this separate avoids serialising the same blueprint just to reopen it. */
+export function readBlueprint(raw: unknown): BlueprintJson {
   const root = object(
     raw,
     "$",

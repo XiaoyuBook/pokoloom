@@ -5,6 +5,9 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
+/// Bound identifier size before diagnostics are sent across IPC.
+pub const MAX_UID_BYTES: usize = 128;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct CatalogRef {
@@ -385,8 +388,11 @@ impl Blueprint {
         let uids: BTreeSet<_> = self.entities.iter().map(|e| e.uid.as_str()).collect();
         let mut seen = BTreeSet::new();
         for (i, e) in self.entities.iter().enumerate() {
-            let path = format!("entities[{i}]({})", e.uid);
+            // Never echo user-controlled identifiers in an error path: a huge
+            // uid must not amplify the diagnostic payload.
+            let path = format!("entities[{i}]");
             if e.uid.is_empty()
+                || e.uid.len() > MAX_UID_BYTES
                 || !e
                     .uid
                     .bytes()

@@ -33,7 +33,15 @@ pub struct Failure {
 #[derive(Debug, Clone, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum OpenOutcome {
-    Opened { workspace: Box<WorkspaceView> },
+    Opened { snapshot: Box<Snapshot> },
+    Cancelled,
+    Failed { failure: Failure },
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum SaveOutcome {
+    Saved { workspace: Box<WorkspaceView> },
     Cancelled,
     Failed { failure: Failure },
 }

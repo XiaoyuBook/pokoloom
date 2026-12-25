@@ -98,6 +98,16 @@ impl AssetPack {
         if !real.starts_with(&self.root) || !real.is_file() {
             return Err("pack_path_forbidden");
         }
+        // A link may resolve to a file with a different extension.  Validate
+        // the canonical target as well as the user supplied name so a
+        // `foo.json -> secret.exe` link cannot cross the allow-list.
+        let real_known = real
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| EXTENSIONS.contains(&e.to_ascii_lowercase().as_str()));
+        if !real_known {
+            return Err("pack_path_forbidden");
+        }
         let used = || self.used.lock().unwrap_or_else(PoisonError::into_inner);
         // 先按剩余额度限制读取量，读完再记账：同时读取的其他文件可能已经用掉了额度。
         let room = used().room(&real, self.limits)?;

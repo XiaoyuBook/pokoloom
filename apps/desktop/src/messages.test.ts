@@ -6,6 +6,7 @@ import furniture from "./api/fixtures/furniture.json";
 import ground from "./api/fixtures/ground.json";
 import mismatched from "./api/fixtures/mismatched-blueprint.json";
 import unchecked from "./api/fixtures/unchecked.json";
+import errorCodes from "./api/fixtures/error-codes.json";
 import openOutcomes from "./api/fixtures/open-outcomes.json";
 import { issueMessage, limitMessage, pathLabel } from "./messages";
 
@@ -45,7 +46,7 @@ function typedOpenOutcomes(value: unknown): OpenOutcome[] {
     const keys = Object.keys(outcome).sort();
     const status = (outcome as { status: string }).status;
     if (status === "cancelled" && keys.join(",") !== "status") throw new Error("cancelled shape drift");
-    if (status === "opened" && keys.join(",") !== "status,workspace") throw new Error("opened shape drift");
+    if (status === "opened" && keys.join(",") !== "snapshot,status") throw new Error("opened shape drift");
     if (status === "failed") {
       if (keys.join(",") !== "failure,status") throw new Error("failed shape drift");
       const failure = (outcome as { failure?: unknown }).failure;
@@ -64,7 +65,7 @@ const blueprintFixture = (value: unknown): NonNullable<Workspace["blueprint"]> =
 
 function assertBlueprintShape(blueprint: NonNullable<Workspace["blueprint"]>) {
   expect(Object.keys(blueprint).sort()).toEqual([
-    "bounds", "catalogId", "catalogVersion", "check", "entityCount", "fileName", "fillCount", "materials", "parts", "zoneCount",
+    "bounds", "catalogId", "catalogVersion", "check", "entityCount", "fileName", "fillCount", "materialCount", "materials", "parts", "zoneCount",
   ]);
   expect(blueprint.bounds.min).toHaveLength(3);
   expect(blueprint.bounds.size).toHaveLength(3);
@@ -80,6 +81,18 @@ function assertBlueprintShape(blueprint: NonNullable<Workspace["blueprint"]>) {
 }
 
 describe("错误说明", () => {
+  it("导出的 Rust 错误码清单与前端翻译严格相等", () => {
+    const exported = errorCodes as { issues: string[]; limits: string[] };
+    const translated = new Set(Object.keys({
+      ...Object.fromEntries(ISSUE_CODES.map((code) => [code, true])),
+      file_not_found: true, file_permission_denied: true, file_read_failed: true, file_too_large: true,
+      pack_path_forbidden: true, pack_not_readable: true, pack_too_large: true, pack_too_many_files: true,
+      blueprint_too_large: true, catalog_not_open: true, catalog_ref_mismatch: true, file_write_denied: true,
+      disk_full: true, file_write_failed: true,
+    }));
+    expect(new Set(exported.issues)).toEqual(translated);
+    expect(new Set(exported.limits)).toEqual(new Set(LIMIT_CODES));
+  });
   it("覆盖 loom_core 和桌面后端的全部错误码与限制", () => {
     for (const code of ISSUE_CODES) {
       expect(issueMessage(code).title).not.toContain("未收录");

@@ -42,7 +42,7 @@ fn occupied(b: &Blueprint, c: &Catalog) -> Vec<(String, GridBox)> {
             depth_z: d.depth,
         };
         let min = e.at.clone();
-        out.push((format!("entities[{i}]({})", e.uid), GridBox { min, size }));
+        out.push((format!("entities[{i}]"), GridBox { min, size }));
     }
     out
 }

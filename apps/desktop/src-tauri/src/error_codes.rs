@@ -1,0 +1,78 @@
+use serde::Serialize;
+
+pub const ISSUE_CODES: &[&str] = &[
+    "file_not_found",
+    "file_permission_denied",
+    "file_read_failed",
+    "file_too_large",
+    "pack_path_forbidden",
+    "pack_not_readable",
+    "pack_too_large",
+    "pack_too_many_files",
+    "blueprint_too_large",
+    "catalog_not_open",
+    "catalog_ref_mismatch",
+    "file_write_denied",
+    "disk_full",
+    "file_write_failed",
+    "invalid_json",
+    "invalid_unicode",
+    "json_depth",
+    "duplicate_json_key",
+    "schema_key_mismatch",
+    "redline_url_media",
+    "coordinate_system_mismatch",
+    "source_identity_mismatch",
+    "license_mismatch",
+    "unknown_field_forbidden",
+    "asset_key_invalid",
+    "footprint_mismatch",
+    "rotation_mode_mismatch",
+    "rotation_bounds_mismatch",
+    "permission_matrix",
+    "cross_table_duplicate_id",
+    "recipe_index_mismatch",
+    "acquisition_recipe_mismatch",
+    "invalid_header",
+    "bounds_invalid",
+    "bounds_overflow",
+    "anchor_out_of_bounds",
+    "out_of_bounds",
+    "geometry_conflict",
+    "placeable_missing",
+    "fill_requires_unit_placeable",
+    "rotation_not_allowed",
+    "invalid_uid",
+    "support_reference_invalid",
+    "paint_part_invalid",
+    "paint_empty",
+    "paint_color_invalid",
+    "paint_pattern_invalid",
+    "paint_slot_invalid",
+    "zone_conflict",
+    "keep_overlap",
+    "must_be_empty_overlap",
+];
+pub const LIMIT_CODES: &[&str] = &[
+    "empty_blueprint",
+    "catalog_ref_mismatch",
+    "invalid_blueprint",
+    "unverified_extension",
+    "rotation_unverified",
+    "auto_build_disabled",
+    "multi_part_set",
+    "install_type_unsupported",
+    "verification_insufficient",
+];
+
+#[derive(Serialize)]
+pub struct ErrorCodes<'a> {
+    pub issues: &'a [&'a str],
+    pub limits: &'a [&'a str],
+}
+pub fn all() -> ErrorCodes<'static> {
+    ErrorCodes {
+        issues: ISSUE_CODES,
+        limits: LIMIT_CODES,
+    }
+}

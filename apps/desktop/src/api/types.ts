@@ -52,6 +52,7 @@ export interface BlueprintView {
   fillCount: number;
   entityCount: number;
   zoneCount: number;
+  materialCount: number;
   materials: Material[];
   /** 数量多时只含前一部分，总数以三个 count 为准。 */
   parts: Part[];

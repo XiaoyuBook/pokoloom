@@ -95,8 +95,8 @@ export function Palette({ session, onChoose }: { session: EditorSession; onChoos
                   <Footprint placeable={p} />
                   <span className="pl-item-name">{p.name}</span>
                   {blocked && <span className="pl-muted">超过编辑器上限，不能放置</span>}
-                  <span className="pl-num" title="宽 × 深 × 高">
-                    {p.size.x}×{p.size.z}×{p.size.y}
+                  <span className="pl-num" title="宽 × 高 × 深">
+                    {p.size.x}×{p.size.y}×{p.size.z}
                   </span>
                 </button>
               );

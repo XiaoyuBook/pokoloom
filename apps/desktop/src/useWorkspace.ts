@@ -54,6 +54,7 @@ const EMPTY: Workspace = { catalog: null, blueprint: null };
 const CANCELLED: Notice = { type: "cancelled" };
 const crashed = (error: unknown): Notice => ({ type: "crashed", detail: String(error) });
 const never = () => () => {};
+let syncSeq = 0;
 
 /**
  * 当前打开的素材目录、蓝图和编辑会话。所有页面共用这一份：
@@ -89,9 +90,13 @@ export function useWorkspace(): WorkspaceState {
         setBusy(null);
       }
     };
-    const show = ({ workspace, editor }: Snapshot, state = startEditing(editor)) => {
+    const show = (payload: Snapshot | Workspace, state?: EditorState) => {
+      const snapshot: Snapshot = "editor" in payload
+        ? payload
+        : { workspace: payload, editor: { catalog: null, blueprint: null } };
+      const { workspace, editor } = snapshot;
       setWorkspace(workspace);
-      setEditor(state);
+      setEditor(state ?? startEditing(editor));
     };
 
     const write = async (): Promise<Notice | undefined> => {
@@ -183,7 +188,10 @@ export function useWorkspace(): WorkspaceState {
   }, [available, actions]);
 
   useEffect(() => {
-    if (available) setUnsaved(unsaved).catch((error: unknown) => console.error("同步未保存状态失败", error));
+    if (available) {
+      const revision = ++syncSeq;
+      setUnsaved(revision, unsaved).catch((error: unknown) => console.error("同步未保存状态失败", error));
+    }
     if (!unsaved) return;
     // 关闭窗口由 Rust 端提示，这里拦住刷新。
     const keep = (event: BeforeUnloadEvent) => event.preventDefault();
