@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import type { OpenOutcome, Workspace } from "./api";
+import type { OpenOutcome, SaveOutcome, Workspace } from "./api";
 import broken from "./api/fixtures/broken-blueprint.json";
 import furniture from "./api/fixtures/furniture.json";
 import ground from "./api/fixtures/ground.json";
@@ -7,6 +7,7 @@ import mismatched from "./api/fixtures/mismatched-blueprint.json";
 import unchecked from "./api/fixtures/unchecked.json";
 import errorCodes from "./api/fixtures/error-codes.json";
 import openOutcomes from "./api/fixtures/open-outcomes.json";
+import saveOutcomes from "./api/fixtures/save-outcomes.json";
 import { ISSUE_CODES, LIMIT_CODES, issueMessage, limitMessage, pathLabel } from "./messages";
 
 // Runtime drift guard for every workspace fixture consumed by the UI. JSON
@@ -35,6 +36,28 @@ function typedOpenOutcomes(value: unknown): OpenOutcome[] {
   return value as OpenOutcome[];
 }
 const IPC_OUTCOMES = typedOpenOutcomes(openOutcomes);
+
+function typedSaveOutcomes(value: unknown): SaveOutcome[] {
+  if (!Array.isArray(value) || value.length !== 3) throw new Error("save-outcomes fixture must have three variants");
+  const statuses = value.map((entry) => (typeof entry === "object" && entry !== null ? (entry as { status?: unknown }).status : undefined));
+  if (statuses.join(",") !== "saved,cancelled,failed") throw new Error("save-outcomes fixture status drift");
+  for (const outcome of value) {
+    if (typeof outcome !== "object" || outcome === null) throw new Error("invalid save outcome");
+    const keys = Object.keys(outcome).sort();
+    const status = (outcome as { status: string }).status;
+    if (status === "cancelled" && keys.join(",") !== "status") throw new Error("cancelled shape drift");
+    if (status === "saved" && keys.join(",") !== "status,workspace") throw new Error("saved shape drift");
+    if (status === "failed") {
+      if (keys.join(",") !== "failure,status") throw new Error("failed shape drift");
+      const failure = (outcome as { failure?: unknown }).failure;
+      if (typeof failure !== "object" || failure === null || Object.keys(failure).sort().join(",") !== "code,detail,fileName") throw new Error("failure shape drift");
+      const code = (failure as { code?: unknown }).code;
+      if (typeof code !== "string" || !ISSUE_CODES.includes(code as (typeof ISSUE_CODES)[number])) throw new Error("failure code drift");
+    }
+  }
+  return value as SaveOutcome[];
+}
+const IPC_SAVE_OUTCOMES = typedSaveOutcomes(saveOutcomes);
 
 const workspaceFixture = (value: unknown): Workspace => value as Workspace;
 const blueprintFixture = (value: unknown): NonNullable<Workspace["blueprint"]> =>
@@ -95,6 +118,11 @@ describe("错误说明", () => {
     }
     expect(IPC_OUTCOMES.map((outcome) => outcome.status)).toEqual(["opened", "cancelled", "failed"]);
     expect(IPC_OUTCOMES).toStrictEqual(openOutcomes);
+    expect(IPC_SAVE_OUTCOMES.map((outcome) => outcome.status)).toEqual(["saved", "cancelled", "failed"]);
+    expect(IPC_SAVE_OUTCOMES).toStrictEqual(saveOutcomes);
+    const saved = IPC_SAVE_OUTCOMES[0];
+    if (!saved || saved.status !== "saved" || !saved.workspace.blueprint) throw new Error("saved fixture missing blueprint");
+    assertBlueprintShape(saved.workspace.blueprint);
   });
 
   it("不认识的错误码也有说明", () => {

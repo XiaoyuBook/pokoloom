@@ -40,6 +40,18 @@ fn stale_sync_cannot_clear_newer_unsaved_state() {
 }
 
 #[test]
+fn same_revision_sync_cannot_clear_unsaved_state() {
+    let mut guard = CloseGuard::default();
+    guard.sync(2, true);
+    guard.sync(2, false);
+    assert!(guard.unsaved);
+    assert_eq!(guard.revision(), 2);
+    guard.sync(3, false);
+    assert!(!guard.unsaved);
+    assert_eq!(guard.revision(), 3);
+}
+
+#[test]
 fn delayed_sync_times_out_to_conservative_prompt() {
     let mut guard = CloseGuard::default();
     let token = guard.begin_check();

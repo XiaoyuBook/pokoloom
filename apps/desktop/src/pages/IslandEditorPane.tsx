@@ -35,7 +35,7 @@ export default function IslandEditorPane({ files, session }: { files: WorkspaceS
         check(await newPlan(plan));
       },
     }),
-    [open, save, newPlan, chooseAssetPack],
+    [open, save, newPlan, chooseAssetPack, session],
   );
   return <IslandEditor session={session} host={host} assetPack={files.assetPack} />;
 }

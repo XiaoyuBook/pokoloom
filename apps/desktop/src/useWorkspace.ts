@@ -226,7 +226,7 @@ export function useWorkspace(): WorkspaceState {
     let disposed = false;
     let unlisten: (() => void) | undefined;
     void listen<{ token: number }>("pokoloom://close-check", (event) => {
-      const revision = syncSeq.current;
+      const revision = ++syncSeq.current;
       const dirty = current.current?.state.dirty ?? false;
       void confirmCloseState(event.payload.token, revision, dirty).catch(() => {
         void markUnsavedSyncUnknown();

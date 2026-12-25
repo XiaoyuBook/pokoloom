@@ -49,7 +49,7 @@ pub enum CloseRequest {
 
 impl CloseGuard {
     pub fn sync(&mut self, revision: u64, unsaved: bool) {
-        if revision >= self.revision {
+        if revision > self.revision || (revision == self.revision && (!self.unsaved || unsaved)) {
             self.revision = revision;
             self.unsaved = unsaved;
             self.sync_state = SyncState::Known { revision };

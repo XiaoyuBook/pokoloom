@@ -1,5 +1,5 @@
 use crate::catalog::{Catalog, Placeable};
-use crate::codes::IssueCode;
+use crate::codes::{IssueCode, LimitCode};
 use crate::json;
 use crate::overlap::{self, Item, Pairs};
 use serde::{Deserialize, Serialize};
@@ -530,16 +530,18 @@ impl Blueprint {
         debug_assert_eq!(errors.is_empty(), error_total == 0);
         let mut reasons = Vec::new();
         if entries.is_empty() {
-            reasons.push("empty_blueprint".into());
+            reasons.push(LimitCode::EmptyBlueprint.as_str().into());
         }
         if !matched && entries.is_empty() {
-            reasons.push("catalog_ref_mismatch".into());
+            reasons.push(LimitCode::CatalogRefMismatch.as_str().into());
         }
         if !errors.is_empty() {
             // Never hand out a usable entry permit from an invalid plan.
             for entry in &mut entries {
                 entry.level = CapabilityLevel::ViewOnly;
-                entry.reasons.push("invalid_blueprint".into());
+                entry
+                    .reasons
+                    .push(LimitCode::InvalidBlueprint.as_str().into());
             }
             reasons.extend(errors.iter().map(|e| e.code.to_owned()));
         }
@@ -617,14 +619,14 @@ fn entry_capability(
 ) -> EntryCapability {
     let mut reasons = Vec::new();
     if extended {
-        reasons.push("unverified_extension".into());
+        reasons.push(LimitCode::UnverifiedExtension.as_str().into());
     }
     let Some(p) = p else {
         reasons.push(
             if matched {
-                "placeable_missing"
+                IssueCode::PlaceableMissing.as_str()
             } else {
-                "catalog_ref_mismatch"
+                LimitCode::CatalogRefMismatch.as_str()
             }
             .into(),
         );
@@ -635,9 +637,9 @@ fn entry_capability(
     };
     match &p.rotation.allowed_rotations {
         // Unknown permissions still have theoretical bounds for preview and validation.
-        None => reasons.push("rotation_unverified".into()),
+        None => reasons.push(LimitCode::RotationUnverified.as_str().into()),
         Some(allowed) if !allowed.contains(&u16::from(rotation)) => {
-            reasons.push("rotation_not_allowed".into());
+            reasons.push(IssueCode::RotationNotAllowed.as_str().into());
             errors.push(BlueprintError::new(
                 IssueCode::RotationNotAllowed.as_str(),
                 format!("{path}.rotation_deg"),
@@ -651,18 +653,18 @@ fn entry_capability(
     }
     let ps = &p.placement_support;
     if !ps.auto_build_supported {
-        reasons.push("auto_build_disabled".into());
+        reasons.push(LimitCode::AutoBuildDisabled.as_str().into());
     }
     match ps.install_type.as_str() {
         "ground_standard" => {}
-        "multi_part_set" => reasons.push("multi_part_set".into()),
-        _ => reasons.push("install_type_unsupported".into()),
+        "multi_part_set" => reasons.push(LimitCode::MultiPartSet.as_str().into()),
+        _ => reasons.push(LimitCode::InstallTypeUnsupported.as_str().into()),
     }
     let level = match p.verification.level.as_str() {
         "hardware_l4" => CapabilityLevel::HardwareAutoBuild,
         "sample_declared" => CapabilityLevel::OfflineSample,
         _ => {
-            reasons.push("verification_insufficient".into());
+            reasons.push(LimitCode::VerificationInsufficient.as_str().into());
             CapabilityLevel::ViewOnly
         }
     };

@@ -1,3 +1,4 @@
+use loom_core::codes::{IssueCode, LimitCode};
 use serde::Serialize;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -19,29 +20,32 @@ pub enum DesktopIssueCode {
     InvalidJson,
 }
 impl DesktopIssueCode {
-    pub const fn as_str(self) -> &'static str {
+    pub const fn to_issue_code(self) -> IssueCode {
         match self {
-            Self::FileNotFound => "file_not_found",
-            Self::PackNotReadable => "pack_not_readable",
-            Self::FileReadFailed => "file_read_failed",
-            Self::FileTooLarge => "file_too_large",
-            Self::PackPathForbidden => "pack_path_forbidden",
-            Self::PackTooLarge => "pack_too_large",
-            Self::PackTooManyFiles => "pack_too_many_files",
-            Self::BlueprintTooLarge => "blueprint_too_large",
-            Self::CatalogNotOpen => "catalog_not_open",
-            Self::CatalogRefMismatch => "catalog_ref_mismatch",
-            Self::FilePermissionDenied => "file_permission_denied",
-            Self::FileWriteDenied => "file_write_denied",
-            Self::DiskFull => "disk_full",
-            Self::FileWriteFailed => "file_write_failed",
-            Self::InvalidJson => "invalid_json",
+            Self::FileNotFound => IssueCode::FileNotFound,
+            Self::PackNotReadable => IssueCode::PackNotReadable,
+            Self::FileReadFailed => IssueCode::FileReadFailed,
+            Self::FileTooLarge => IssueCode::FileTooLarge,
+            Self::PackPathForbidden => IssueCode::PackPathForbidden,
+            Self::PackTooLarge => IssueCode::PackTooLarge,
+            Self::PackTooManyFiles => IssueCode::PackTooManyFiles,
+            Self::BlueprintTooLarge => IssueCode::BlueprintTooLarge,
+            Self::CatalogNotOpen => IssueCode::CatalogNotOpen,
+            Self::CatalogRefMismatch => IssueCode::CatalogRefMismatch,
+            Self::FilePermissionDenied => IssueCode::FilePermissionDenied,
+            Self::FileWriteDenied => IssueCode::FileWriteDenied,
+            Self::DiskFull => IssueCode::DiskFull,
+            Self::FileWriteFailed => IssueCode::FileWriteFailed,
+            Self::InvalidJson => IssueCode::InvalidJson,
         }
+    }
+    pub const fn as_str(self) -> &'static str {
+        self.to_issue_code().as_str()
     }
 }
 
-pub const ISSUE_CODES: &[&str] = loom_core::codes::IssueCode::strings();
-pub const LIMIT_CODES: &[&str] = loom_core::codes::LimitCode::strings();
+pub const ISSUE_CODES: &[&str] = IssueCode::strings();
+pub const LIMIT_CODES: &[&str] = LimitCode::strings();
 
 #[derive(Serialize)]
 pub struct ErrorCodes<'a> {
