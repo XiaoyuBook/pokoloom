@@ -1,0 +1,60 @@
+import { useEffect, useRef } from "react";
+import type { ReactNode } from "react";
+import { StatusBar } from "./components/StatusBar";
+import { BlueprintsPage } from "./pages/BlueprintsPage";
+import { BuildPage } from "./pages/BuildPage";
+import { GamepadPage } from "./pages/GamepadPage";
+import { HomePage } from "./pages/HomePage";
+import { IslandPage } from "./pages/IslandPage";
+import { MaterialsPage } from "./pages/MaterialsPage";
+import { SettingsPage } from "./pages/SettingsPage";
+import { ROUTES, href, useRoute } from "./routes";
+import type { RouteId } from "./routes";
+import { useTheme } from "./theme";
+import { useWorkspace } from "./useWorkspace";
+
+export function App() {
+  const route = useRoute();
+  const files = useWorkspace();
+  const [theme, setTheme] = useTheme();
+  const title = ROUTES.find((r) => r.id === route)!.title;
+
+  // 换页后把焦点移到标题，读屏和键盘用户从新页面开头继续。
+  const heading = useRef<HTMLHeadingElement>(null);
+  const shown = useRef<RouteId>(route);
+  useEffect(() => {
+    if (shown.current === route) return;
+    shown.current = route;
+    heading.current?.focus();
+    scrollTo(0, 0);
+  }, [route]);
+
+  const pages: Record<RouteId, ReactNode> = {
+    home: <HomePage files={files} />,
+    island: <IslandPage />,
+    blueprints: <BlueprintsPage files={files} />,
+    build: <BuildPage />,
+    materials: <MaterialsPage files={files} />,
+    gamepad: <GamepadPage />,
+    settings: <SettingsPage theme={theme} onTheme={setTheme} />,
+  };
+
+  return (
+    <div className="pl-app">
+      <StatusBar />
+      <nav className="pl-app-nav" aria-label="页面">
+        {ROUTES.map((r) => (
+          <a key={r.id} href={href(r.id)} aria-current={r.id === route ? "page" : undefined}>
+            {r.title}
+          </a>
+        ))}
+      </nav>
+      <main className="pl-app-main">
+        <h1 ref={heading} tabIndex={-1}>
+          {title}
+        </h1>
+        {pages[route]}
+      </main>
+    </div>
+  );
+}

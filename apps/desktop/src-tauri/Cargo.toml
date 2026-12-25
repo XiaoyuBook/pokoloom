@@ -1,0 +1,37 @@
+# 独立工作区：桌面外壳的依赖不进入根工作区的锁文件。
+[workspace]
+
+[package]
+name = "pokoloom_desktop"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.97.1"
+license = "GPL-3.0-or-later"
+publish = false
+default-run = "pokoloom"
+
+[lib]
+name = "pokoloom_desktop"
+path = "src/lib.rs"
+
+# Tauri 外壳单独放在二进制里，库和测试不链接 WebView 与系统对话框。
+[[bin]]
+name = "pokoloom"
+path = "src/main.rs"
+test = false
+
+[features]
+# 使用 dist 里的前端产物；不开启时窗口连接 Vite 开发服务器。
+custom-protocol = ["tauri/custom-protocol"]
+
+[build-dependencies]
+tauri-build = "2"
+
+[dependencies]
+loom_core = { path = "../../../crates/loom_core" }
+serde = { version = "1", features = ["derive"] }
+tauri = "2"
+tauri-plugin-dialog = "2"
+
+[dev-dependencies]
+serde_json = "1"

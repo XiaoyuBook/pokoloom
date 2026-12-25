@@ -1,0 +1,52 @@
+{
+  "blueprint": {
+    "bounds": {
+      "min": [
+        0,
+        0,
+        0
+      ],
+      "size": [
+        10,
+        1,
+        10
+      ]
+    },
+    "catalogId": "pokopia-original-sample",
+    "catalogVersion": "1.0.0-sample",
+    "check": {
+      "state": "not_checked"
+    },
+    "entityCount": 0,
+    "fileName": "blueprint_m1_ground_10x10.json",
+    "fillCount": 1,
+    "materials": [
+      {
+        "name": null,
+        "placeableId": "blk_brick",
+        "quantity": "100"
+      }
+    ],
+    "parts": [
+      {
+        "kind": "fill",
+        "label": "填充 1",
+        "min": [
+          0,
+          0,
+          0
+        ],
+        "name": null,
+        "placeableId": "blk_brick",
+        "rotationDeg": 0,
+        "size": [
+          10,
+          1,
+          10
+        ]
+      }
+    ],
+    "zoneCount": 0
+  },
+  "catalog": null
+}

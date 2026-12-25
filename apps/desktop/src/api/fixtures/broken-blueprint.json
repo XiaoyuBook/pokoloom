@@ -1,0 +1,175 @@
+{
+  "bounds": {
+    "min": [
+      0,
+      0,
+      0
+    ],
+    "size": [
+      6,
+      1,
+      6
+    ]
+  },
+  "catalogId": "pokopia-original-sample",
+  "catalogVersion": "1.0.0-sample",
+  "check": {
+    "catalogMatches": true,
+    "errorCount": 3,
+    "errors": [
+      {
+        "code": "paint_slot_invalid",
+        "detail": "part does not support the requested color or pattern",
+        "path": "entities[0](bench-0).paint[0]"
+      },
+      {
+        "code": "placeable_missing",
+        "detail": "expected a non-empty ID of a catalog placeable",
+        "path": "entities[2](bench-2).placeable_id"
+      },
+      {
+        "code": "geometry_conflict",
+        "detail": "GridBox { min: Point { width_x: 3, height_y: 0, depth_z: 2 }, size: Dimensions { width_x: 1, height_y: 1, depth_z: 2 } } overlaps entities[3](bench-3) GridBox { min: Point { width_x: 3, height_y: 0, depth_z: 3 }, size: Dimensions { width_x: 1, height_y: 1, depth_z: 2 } }",
+        "path": "entities[1](bench-1)"
+      }
+    ],
+    "level": "view_only",
+    "reasons": [
+      "invalid_blueprint"
+    ],
+    "state": "checked"
+  },
+  "entityCount": 4,
+  "fileName": "broken.json",
+  "fillCount": 0,
+  "materials": [
+    {
+      "name": "旋转长椅",
+      "placeableId": "furn_bench_2x1x1",
+      "quantity": "3"
+    },
+    {
+      "name": null,
+      "placeableId": "not_in_catalog",
+      "quantity": "1"
+    }
+  ],
+  "parts": [
+    {
+      "kind": "entity",
+      "label": "bench-0",
+      "min": [
+        1,
+        0,
+        1
+      ],
+      "name": "旋转长椅",
+      "placeableId": "furn_bench_2x1x1",
+      "rotationDeg": 0,
+      "size": [
+        2,
+        1,
+        1
+      ]
+    },
+    {
+      "kind": "entity",
+      "label": "bench-1",
+      "min": [
+        3,
+        0,
+        2
+      ],
+      "name": "旋转长椅",
+      "placeableId": "furn_bench_2x1x1",
+      "rotationDeg": 90,
+      "size": [
+        1,
+        1,
+        2
+      ]
+    },
+    {
+      "kind": "entity",
+      "label": "bench-2",
+      "min": [
+        1,
+        0,
+        3
+      ],
+      "name": null,
+      "placeableId": "not_in_catalog",
+      "rotationDeg": 180,
+      "size": null
+    },
+    {
+      "kind": "entity",
+      "label": "bench-3",
+      "min": [
+        3,
+        0,
+        3
+      ],
+      "name": "旋转长椅",
+      "placeableId": "furn_bench_2x1x1",
+      "rotationDeg": 270,
+      "size": [
+        1,
+        1,
+        2
+      ]
+    },
+    {
+      "kind": "zone_place",
+      "label": "区域 1",
+      "min": [
+        1,
+        0,
+        1
+      ],
+      "name": null,
+      "placeableId": null,
+      "rotationDeg": null,
+      "size": [
+        4,
+        1,
+        4
+      ]
+    },
+    {
+      "kind": "zone_keep",
+      "label": "区域 2",
+      "min": [
+        0,
+        0,
+        0
+      ],
+      "name": null,
+      "placeableId": null,
+      "rotationDeg": null,
+      "size": [
+        1,
+        1,
+        6
+      ]
+    },
+    {
+      "kind": "zone_must_be_empty",
+      "label": "区域 3",
+      "min": [
+        5,
+        0,
+        0
+      ],
+      "name": null,
+      "placeableId": null,
+      "rotationDeg": null,
+      "size": [
+        1,
+        1,
+        6
+      ]
+    }
+  ],
+  "zoneCount": 3
+}
