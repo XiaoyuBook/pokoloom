@@ -272,9 +272,9 @@ impl Session {
         self.next = Some(Step::Open);
         self.wire_free_at = self.now;
         if let Some(manual) = &self.manual {
-            // Keep the board's minimum hold above two report periods. Release
-            // transitions are sent again on the 50 ms refresh cadence below.
-            manual.desk.set_min_hold(Duration::from_millis(35))
+            // Keep each press visible for two report periods; release frames
+            // are repeated on the independent 50 ms refresh cadence below.
+            manual.desk.set_min_hold(REPORT_PERIOD * 2)
         }
         Ok(self.generation)
     }
@@ -471,10 +471,6 @@ impl Session {
         if let Some(manual) = &mut self.manual {
             manual.owned = false;
             manual.desk.set_gate(Gate::Closed);
-            if std::mem::take(&mut manual.settling) {
-                let closed = Err(ActionError::Closed);
-                self.events.push_back(Event::Settled(closed))
-            }
         }
     }
     fn stopped(&mut self, result: StopResult) {
@@ -486,6 +482,15 @@ impl Session {
         self.finish(result);
         self.owner = None;
         self.end_manual();
+        if let Some(manual) = &mut self.manual
+            && std::mem::take(&mut manual.settling)
+        {
+            self.events.push_back(Event::Settled(
+                (result == StopResult::HostWritten)
+                    .then_some(())
+                    .ok_or(ActionError::Closed),
+            ));
+        }
         self.next = None;
         self.flight = None;
         self.waiting = None;
@@ -621,8 +626,23 @@ impl Session {
         }
         let (step, state) = match self.next.take() {
             Some(Step::ManualAgain) => {
-                let manual = self.manual.as_ref();
-                (Step::ManualAgain, manual.map(|m| m.repeat)?)
+                let manual = self.manual.as_mut()?;
+                if manual.repeat_pending && manual.desk.is_live() {
+                    (Step::ManualAgain, manual.repeat)
+                } else {
+                    let current = pad::expressible(
+                        manual.desk.output(manual.written, self.now).0,
+                        manual.written,
+                    );
+                    if current.is_neutral() {
+                        (Step::Release, manual::PadState::default())
+                    } else if current != manual.repeat {
+                        manual.repeat = current;
+                        (Step::Manual, current)
+                    } else {
+                        (Step::ManualAgain, current)
+                    }
+                }
             }
             Some(step) => (step, manual::PadState::default()),
             None => self.manual_step()?,
@@ -668,6 +688,15 @@ impl Session {
             deadline,
             frame,
         }))
+    }
+    pub fn is_stop_write(&self, id: u64) -> bool {
+        self.flight.as_ref().is_some_and(|flight| {
+            flight.id == id
+                && matches!(
+                    flight.step,
+                    Step::StopFlush | Step::StopZero | Step::Release | Step::ReleaseAgain
+                )
+        })
     }
     /// Ends the outstanding operation if `id` names it. True means it was overdue.
     fn land(&mut self, id: u64, open: bool, now: Duration) -> Option<Flight> {

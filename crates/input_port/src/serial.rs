@@ -7,6 +7,11 @@ use crate::Frame;
 
 /// 每次协议交换的最大读写预算，单位毫秒。
 pub const SERIAL_TIMEOUT: Duration = Duration::from_millis(200);
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WriteCommit {
+    Rejected,
+    Submitted,
+}
 
 /// 单个连接的字节传输。由同一个串口线程依次调用，一个实例按打开、读写、关闭的顺序使用。
 /// 各方法须遵守共享单调时钟 `Instant` 的绝对截止时间，发生超时应返回 `TimedOut`。
@@ -18,6 +23,18 @@ pub trait SerialTransport: Send + 'static {
 
     /// 在截止时间前提交完整字节序列。成功只证明串口写入，设备应答须另读。
     fn write_all(&mut self, frame: Frame, deadline: Instant) -> io::Result<()>;
+    fn write_if(
+        &mut self,
+        frame: Frame,
+        deadline: Instant,
+        allow: &dyn Fn() -> bool,
+    ) -> io::Result<WriteCommit> {
+        if !allow() {
+            return Ok(WriteCommit::Rejected);
+        }
+        self.write_all(frame, deadline)
+            .map(|()| WriteCommit::Submitted)
+    }
 
     /// 读最多 `buffer.len()` 字节，在截止时间前返回已读数据，`0` 表示流结束。
     fn read(&mut self, buffer: &mut [u8], deadline: Instant) -> io::Result<usize>;

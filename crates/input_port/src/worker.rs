@@ -8,7 +8,7 @@ use crate::{
     manual::{ActionError, Capabilities, Desk},
     policy::{Request, Route},
     port::{CloseReason, Closed, Error, Info, Outcome, Receipt, Reply, Shared, Timebase},
-    serial::{SERIAL_TIMEOUT, SerialTransport},
+    serial::{SERIAL_TIMEOUT, SerialTransport, WriteCommit},
     status::{LinkState, ManualStatus, Owner, Status},
 };
 use std::{
@@ -332,10 +332,30 @@ impl<T: SerialTransport> Worker<T> {
         match self.commands.try_recv() {
             Ok(Command::Acquire(reply)) => self.acquire(reply),
             Ok(Command::AcquireManual(reply)) => self.acquire_manual(reply),
-            Ok(Command::ReleaseManual(reply)) => self.operate(Operation::Neutralize, reply),
-            Ok(Command::Operate(operation, reply)) => self.operate(operation, Some(reply)),
+            Ok(Command::ReleaseManual(reply)) => {
+                if self.shared.stop_requested() {
+                    if let Some(reply) = reply {
+                        reply.send(Err(ActionError::Closed));
+                    }
+                } else {
+                    self.operate(Operation::Neutralize, reply)
+                }
+            }
+            Ok(Command::Operate(operation, reply)) => {
+                if self.shared.stop_requested() {
+                    reply.send(Err(ActionError::Closed));
+                } else {
+                    self.operate(operation, Some(reply))
+                }
+            }
             Ok(Command::Poll) => self.device.poll_soon(),
             Ok(Command::Release(reply)) => {
+                if self.shared.stop_requested() {
+                    if let Some(reply) = reply {
+                        reply.send(Err(Error::Closed));
+                    }
+                    return;
+                }
                 let result = match std::mem::take(&mut self.leased) {
                     true if self.action.is_some() => {
                         self.stop();
@@ -411,15 +431,24 @@ impl<T: SerialTransport> Worker<T> {
     }
     fn write(&mut self, write: PendingWrite) {
         self.outstanding = Some(Outstanding::Write(write.write_id));
-        let result = match self
-            .transport
-            .write_all(write.frame, self.time.epoch + write.deadline)
-        {
-            Ok(()) => WriteResult::Written,
-            Err(error) if error.kind() == io::ErrorKind::TimedOut => WriteResult::TimedOut,
-            Err(_) if !self.transport.is_connected() => WriteResult::Disconnected,
-            Err(_) => WriteResult::Failed,
-        };
+        let result =
+            match self
+                .transport
+                .write_if(write.frame, self.time.epoch + write.deadline, &|| {
+                    !self.shared.stop_requested() || self.device.is_stop_write(write.write_id)
+                }) {
+                Ok(WriteCommit::Submitted) => WriteResult::Written,
+                Ok(WriteCommit::Rejected) => WriteResult::Failed,
+                Err(error)
+                    if error.kind() == io::ErrorKind::TimedOut
+                        && !self.transport.is_connected() =>
+                {
+                    WriteResult::Disconnected
+                }
+                Err(error) if error.kind() == io::ErrorKind::TimedOut => WriteResult::TimedOut,
+                Err(_) if !self.transport.is_connected() => WriteResult::Disconnected,
+                Err(_) => WriteResult::Failed,
+            };
         self.outstanding = None;
         let now = self.time.now();
         self.device.on_write_result(write.write_id, result, now);
@@ -487,7 +516,7 @@ impl<T: SerialTransport> Worker<T> {
         });
         // A release the previous side could not confirm: starting up has.
         if let Some(reply) = self.operating.take() {
-            reply.send(Ok(()))
+            reply.send(Err(ActionError::Closed))
         }
         self.join();
     }

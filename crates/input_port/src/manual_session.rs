@@ -399,6 +399,11 @@ impl ManualSession {
             frame: command.encode(),
         })
     }
+    pub fn is_stop_write(&self, id: u64) -> bool {
+        self.flight.as_ref().is_some_and(|flight| {
+            flight.id == id && matches!(flight.step, Step::Zero | Step::Center)
+        })
+    }
     pub fn on_write_result(&mut self, id: u64, result: WriteResult, now: Duration) {
         if self.flight.is_none_or(|w| w.id != id) {
             return;

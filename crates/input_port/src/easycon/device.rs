@@ -52,6 +52,9 @@ impl EasyCon {
     }
 }
 impl Device for EasyCon {
+    fn is_stop_write(&self, id: u64) -> bool {
+        self.session.is_stop_write(id)
+    }
     fn start(&mut self, side: Side, now: Duration) -> Result<(), Error> {
         self.side = side;
         self.session.connect(now).map(|_| ())

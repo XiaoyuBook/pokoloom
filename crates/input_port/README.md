@@ -113,7 +113,7 @@ let status = port.status();                // 可克隆，get() 或 wait_newer()
 
 ## 伊机控的不同之处
 
-调用方式完全相同，只在连接选项里选 `DeviceKind::EasyCon`。差别都写在 `Capabilities` 里：
+调用方式完全相同，只在连接选项里选 `DeviceKind::EasyCon`。`Capabilities` 只描述设备本身支持的按键、模式、主机状态与断线行为；自动化路线许可和 45 毫秒最短上限由连接策略校验，不应由上层从 `Capabilities` 推断：
 
 | 项目 | TwinJoy | 伊机控 |
 | --- | --- | --- |

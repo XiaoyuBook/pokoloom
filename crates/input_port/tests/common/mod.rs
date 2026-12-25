@@ -108,6 +108,25 @@ impl<T: SerialTransport, C: Clock> SerialTransport for Trapped<T, C> {
         assert!(!self.1.hit(Trap::AfterWrite), "injected panic");
         result
     }
+    fn write_if(
+        &mut self,
+        frame: Frame,
+        deadline: Instant,
+        allow: &dyn Fn() -> bool,
+    ) -> io::Result<input_port::serial::WriteCommit> {
+        if !allow() {
+            return Ok(input_port::serial::WriteCommit::Rejected);
+        }
+        if let Some((before, after)) = self.1.gate.lock().unwrap().take() {
+            before.wait();
+            after.wait();
+        }
+        if !allow() {
+            return Ok(input_port::serial::WriteCommit::Rejected);
+        }
+        self.write_all(frame, deadline)
+            .map(|()| input_port::serial::WriteCommit::Submitted)
+    }
     fn read(&mut self, buffer: &mut [u8], deadline: Instant) -> io::Result<usize> {
         let budget = deadline.saturating_duration_since(self.2.now());
         let mut longest = self.1.longest_read.lock().unwrap();

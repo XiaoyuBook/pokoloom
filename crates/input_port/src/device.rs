@@ -64,6 +64,10 @@ pub(crate) trait Device: Send {
     fn side(&self) -> Side;
 
     fn next_io(&mut self, now: Duration) -> Option<Io>;
+    fn is_stop_write(&self, id: u64) -> bool {
+        let _ = id;
+        false
+    }
     fn on_open_result(&mut self, id: u64, opened: bool, now: Duration);
     fn on_write_result(&mut self, id: u64, result: WriteResult, now: Duration);
     /// Everything one read returned, possibly nothing. `from` is when it began.
@@ -168,6 +172,15 @@ impl TwinJoy {
     }
 }
 impl Device for TwinJoy {
+    fn is_stop_write(&self, id: u64) -> bool {
+        match self.side {
+            Side::Automation => self
+                .automation
+                .as_ref()
+                .is_some_and(|s| s.is_stop_write(id)),
+            Side::Manual => self.manual.as_ref().is_some_and(|s| s.is_stop_write(id)),
+        }
+    }
     fn start(&mut self, side: Side, now: Duration) -> Result<(), Error> {
         self.side = side;
         if self.port == Port::Open {
@@ -330,7 +343,7 @@ impl Device for TwinJoy {
     }
     fn release(&mut self) -> Result<(), Error> {
         match (&mut self.automation, self.lease.take()) {
-            (Some(session), Some(lease)) => session.release(&lease),
+            (Some(session), Some(lease)) => session.begin_release(&lease).map(|_| ()),
             _ => Err(Error::StaleLease),
         }
     }

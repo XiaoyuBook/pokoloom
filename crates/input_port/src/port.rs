@@ -198,7 +198,7 @@ struct Progress {
 }
 #[derive(Debug)]
 pub(crate) struct Shared {
-    stop: AtomicBool,
+    stop_latch: AtomicU64,
     pointer_asleep: AtomicBool,
     progress: Mutex<Progress>,
     changed: Condvar,
@@ -214,7 +214,7 @@ impl Shared {
             manual: None,
         };
         Self {
-            stop: AtomicBool::new(false),
+            stop_latch: AtomicU64::new(0),
             pointer_asleep: AtomicBool::new(false),
             progress: Mutex::new(Progress {
                 phase: Phase::Connecting,
@@ -240,10 +240,13 @@ impl Shared {
         matches!(self.progress().phase, Phase::Connecting)
     }
     pub fn stop_requested(&self) -> bool {
-        self.stop.load(Ordering::SeqCst)
+        self.stop_latch.load(Ordering::Acquire) != 0
     }
     fn request_stop(&self) {
-        self.stop.store(true, Ordering::SeqCst);
+        let stamp = Instant::now().elapsed().as_nanos().saturating_add(1) as u64;
+        let _ = self
+            .stop_latch
+            .compare_exchange(0, stamp, Ordering::AcqRel, Ordering::Acquire);
         let mut progress = self.progress();
         progress.stopped_at.get_or_insert_with(Instant::now);
         self.notify(&progress);
