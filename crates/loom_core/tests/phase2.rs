@@ -750,6 +750,7 @@ fn four_context_bindings_and_landmark_recalibration_invalidate_candidates() {
         })
         .unwrap();
     assert_eq!(r2, r1 + 1);
+    assert_ne!(island.content_digest(), recalibrated.content_digest());
     let rev_ctx = ExecutionContext {
         island: &recalibrated,
         ..base_ctx
@@ -2113,48 +2114,30 @@ fn independent_reference_model_covers_all_four_projection_classes() {
         let expected = match state {
             0 => CellState::Unknown { evidence: None },
             1 => {
-                island
-                    .apply_vision_observation(vision_obs(
-                        anchor,
-                        VisionCellState::Empty,
-                        10,
-                        Some(100),
-                    ))
-                    .unwrap();
-                island.cell(anchor)
+                let obs = vision_obs(anchor, VisionCellState::Empty, 10, Some(100));
+                let evidence = obs.evidence.clone();
+                island.apply_vision_observation(obs).unwrap();
+                CellState::Empty { evidence }
             }
             2 => {
-                island
-                    .apply_vision_observation(vision_obs(
-                        anchor,
-                        VisionCellState::Empty,
-                        10,
-                        Some(20),
-                    ))
-                    .unwrap();
-                island.cell(anchor)
+                let obs = vision_obs(anchor, VisionCellState::Empty, 10, Some(20));
+                let evidence = obs.evidence.clone();
+                island.apply_vision_observation(obs).unwrap();
+                CellState::Empty { evidence }
             }
             3 => {
-                island
-                    .apply_vision_observation(vision_obs(
-                        anchor,
-                        VisionCellState::Occupied,
-                        10,
-                        Some(100),
-                    ))
-                    .unwrap();
-                island.cell(anchor)
+                let obs = vision_obs(anchor, VisionCellState::Occupied, 10, Some(100));
+                let evidence = obs.evidence.clone();
+                island.apply_vision_observation(obs).unwrap();
+                CellState::OccupiedUnknown { evidence }
             }
             4 => {
-                island
-                    .apply_vision_observation(vision_obs(
-                        anchor,
-                        VisionCellState::Unknown,
-                        10,
-                        Some(100),
-                    ))
-                    .unwrap();
-                island.cell(anchor)
+                let obs = vision_obs(anchor, VisionCellState::Unknown, 10, Some(100));
+                let evidence = obs.evidence.clone();
+                island.apply_vision_observation(obs).unwrap();
+                CellState::Unknown {
+                    evidence: Some(evidence),
+                }
             }
             _ => {
                 island
