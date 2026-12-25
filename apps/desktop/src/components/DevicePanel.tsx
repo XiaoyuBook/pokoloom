@@ -71,7 +71,7 @@ export function DevicePanel({ session, devices, mode }: Props) {
 function describeProblem({ controller: { error, occupied, operating }, failed }: SessionView): string | null {
   if (error) return error;
   if (occupied) return "自动施工正在使用设备，手动按键不会生效。急停仍可使用。";
-  if (operating) return "设备正在处理上一项操作，全部按键已松开，完成后可继续。";
+  if (operating) return "设备正在处理上一项操作，期间按键不起作用，完成后可继续。";
   return failed ? "操作没有完成，请再试一次。" : null;
 }
 

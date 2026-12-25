@@ -105,16 +105,17 @@ export interface PadReport {
   readonly card: { readonly title: string; readonly next: string; readonly alarm: boolean } | null;
 }
 
+/** 只说键盘和鼠标归谁。按键松没松开要由固件回报，这里不作断言。 */
 const NOTICE_TEXT: Record<Exclude<PadNotice, "mouseIdle">, { title: string; next: string }> = {
   elevated: {
     title: "收不到键盘了",
     next: "前台窗口有管理员权限，Windows 不让 PokoLoom 收到按键。换个窗口再单击继续，或以管理员身份重开 PokoLoom。",
   },
   lost: { title: "键鼠已还给电脑", next: "刚才锁屏、弹出了系统提示，或系统没有响应。单击继续。" },
-  notConnected: { title: "设备重新连上了", next: "按键都已松开。单击继续。" },
-  operating: { title: "按键已松开", next: "刚才在切换模式、操作主机，或打开了对话框。单击继续。" },
+  notConnected: { title: "设备重新连上了", next: "刚才按着的键要重新按。单击继续。" },
+  operating: { title: "键鼠已还给电脑", next: "刚才在切换模式、操作主机，或打开了对话框。单击继续。" },
   occupied: { title: "自动施工停下了", next: "现在可以手动操作。单击继续。" },
-  windowSilent: { title: "悬浮窗刚才没有响应", next: "按键已松开，键鼠已还给电脑。单击继续。" },
+  windowSilent: { title: "悬浮窗刚才没有响应", next: "键鼠已还给电脑。单击继续。" },
   typing: { title: "正在主窗口里用键盘", next: "键盘已还给电脑。用完后单击继续。" },
 };
 

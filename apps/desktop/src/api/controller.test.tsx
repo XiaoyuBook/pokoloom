@@ -551,6 +551,14 @@ describe("设备界面", () => {
     expect(alert()).toMatch(/之前用的「伊机控」（COM3）.*按键很可能还按着/);
   });
 
+  it("设备忙的时候，不说按键已经松开", async () => {
+    await show();
+    await pick("simulatedTwinjoy");
+    await backend.ready({ device: "simulatedTwinjoy", operating: true });
+    expect(screen.getByLabelText("输入设备").textContent).toMatch(/正在处理/);
+    expect(document.body.textContent).not.toMatch(/已松开/);
+  });
+
   it("模拟设备始终标注", async () => {
     await show();
     await pick("simulatedTwinjoy");

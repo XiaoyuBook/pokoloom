@@ -8,9 +8,10 @@ import {
   type PadNotice,
   type PadState,
 } from "../src/client.ts";
+import { describePad, describeStop } from "../src/labels.ts";
 import { MOCK_EASYCON, MOCK_TWINJOY, MockControllerClient, MockPadClient } from "../src/mock-client.ts";
 import { Pad } from "../src/Pad.tsx";
-import { GamepadSession } from "../src/session.ts";
+import { GamepadSession, type SessionView, type StopView } from "../src/session.ts";
 import { fc } from "./replay.ts";
 
 let client: MockControllerClient;
@@ -38,6 +39,10 @@ function press(target: Element, button: number, ...path: [number, number][]) {
   for (const [x, y] of path) fireEvent.pointerMove(target, at(x, y));
   fireEvent.pointerUp(target, at(...(path.at(-1) ?? [0, 0])));
 }
+
+const NOTICES: (PadNotice | null)[] = [
+  null, "elevated", "lost", "notConnected", "operating", "occupied", "windowSilent", "typing", "mouseIdle",
+];
 
 beforeEach(() => {
   // jsdom 没有实现。
@@ -188,9 +193,6 @@ describe("显示", () => {
 
 /** 用户只看得到悬浮窗，所以每种状态都要说清楚：现在归谁、为什么停下、接下来做什么。 */
 describe("属性：提示说的和实际做的一致", () => {
-  const NOTICES: (PadNotice | null)[] = [
-    null, "elevated", "lost", "notConnected", "operating", "occupied", "windowSilent", "typing", "mouseIdle",
-  ];
   const states = fc.record({
     device: fc.constantFrom(MOCK_TWINJOY, MOCK_EASYCON),
     mode: fc.constantFrom("gamepad", "pointer"),
@@ -283,4 +285,41 @@ describe("属性：提示说的和实际做的一致", () => {
       vi.useRealTimers();
     }
   });
+});
+
+const CAUSES = ["emergencyStop", "disconnect", "linkLost"] as const;
+const RESULTS = ["firmwareProcessed", "hostWritten", "unconfirmed", null] as const;
+
+/** 清空输入、写出指令都不等于松开，只有固件的回报能这么说。 */
+it("没有固件的回报时，任何状态下都不说按键已经松开；没有确认的警告在重新连上之前一直在", () => {
+  const { device } = new MockControllerClient().getState();
+  const stops: (StopView | null)[] = [
+    null,
+    { phase: "pending" },
+    ...CAUSES.flatMap((cause) =>
+      RESULTS.flatMap((result) =>
+        [true, false].map((holdsOnLinkLoss) => ({ phase: "done", cause, result, holdsOnLinkLoss, reported: true }) as const),
+      ),
+    ),
+  ];
+  const either = [true, false];
+  for (const connection of ["disconnected", "connecting", "connected", "stopped"] as const)
+    for (const stop of stops)
+      for (const operating of either)
+        for (const occupied of either)
+          for (const mode of ["gamepad", "pointer"] as const) {
+            const controller = { connection, generation: 1, operating, occupied, mode, device, release: null, error: null };
+            const view: SessionView = { controller, ready: false, stop, failed: false };
+            const said = describeStop(view);
+            for (const grab of ["paused", "keys", "all"] as const)
+              for (const notice of NOTICES) {
+                const { label, hint, card } = describePad(view, { grab, notice }, false);
+                const text = [label, hint, card?.title, card?.next, said?.title, said?.next].join("\n");
+                const where = JSON.stringify({ connection, stop, operating, occupied, mode, grab, notice });
+                expect(text.replaceAll("不能确定按键已松开", ""), where).not.toMatch(/松开了|已松开|已经松/);
+                const result = stop?.phase === "done" ? stop.result : undefined;
+                expect(/固件已处理/.test(text), where).toBe(result === "firmwareProcessed" && said !== null);
+                if (result === "unconfirmed") expect(card, where).toMatchObject({ title: said?.title, alarm: true });
+              }
+          }
 });
