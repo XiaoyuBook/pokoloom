@@ -1,6 +1,7 @@
 //! TwinJoy SERIAL.md @ 3b95b6e, v1.7 only. No raw command escape hatch.
 use crate::{
     Frame,
+    manual::{Buttons, ControlMode, Grip, HostAction, PadButton, PadState, Refusal, StickPosition},
     policy::{Button, Pointer, Route},
 };
 use core::time::Duration;
@@ -21,6 +22,10 @@ pub(crate) enum Command {
     Stick { x: i16, y: i16, pan: bool },
     Tap(Button),
     Move(Pointer),
+    // Manual control only. `Session` never builds these.
+    Pad(PadState),
+    Control(ControlMode),
+    Host(HostAction),
 }
 impl Command {
     pub fn encode(self) -> Frame {
@@ -42,8 +47,82 @@ impl Command {
             Tap(Button::L) => dual(0x10, 0, 0, 0),
             Tap(Button::R) => dual(0, 0, 0, 0x10),
             Tap(Button::A) => dual(0, 0, 0, 0x02),
+            Pad(pad) => {
+                let (left, right) = masks(pad);
+                let [lx, ly, rx, ry] =
+                    [pad.left.x, pad.left.y, pad.right.x, pad.right.y].map(stick_units);
+                format!("D {left:X} {lx} {ly} {right:X} {rx} {ry}")
+            }
+            Control(mode) => format!("MODE {}", mode_number(mode)),
+            Host(HostAction::Wake) => "HOST WAKE".into(),
+            Host(HostAction::Pause) => "HOST PAUSE".into(),
+            Host(HostAction::Connect) => "HOST CONNECT".into(),
+            Host(HostAction::Grip(Grip::Left)) => "GRIP LEFT".into(),
+            Host(HostAction::Grip(Grip::Both)) => "GRIP BOTH".into(),
+            Host(HostAction::Grip(Grip::Right)) => "GRIP RIGHT".into(),
+            Host(HostAction::Regroup) => "REGROUP".into(),
         };
         Frame(format!("{line}\n").into_bytes())
+    }
+}
+pub(crate) fn mode_number(mode: ControlMode) -> u8 {
+    match mode {
+        ControlMode::Gamepad => 0,
+        ControlMode::Pointer => 1,
+        ControlMode::Motion => 2,
+    }
+}
+fn stick_units(per_mille: i16) -> i16 {
+    (i32::from(per_mille) * 1500 / i32::from(StickPosition::FULL)) as i16
+}
+fn masks(pad: PadState) -> (u16, u16) {
+    use PadButton::*;
+    let (mut left, mut right) = (0, 0);
+    for button in pad.buttons.iter() {
+        let (side, bit) = match button {
+            Down => (&mut left, 0x0001),
+            Right => (&mut left, 0x0002),
+            Left => (&mut left, 0x0004),
+            Up => (&mut left, 0x0008),
+            L => (&mut left, 0x0010),
+            Zl => (&mut left, 0x0020),
+            Minus => (&mut left, 0x0040),
+            LeftStick => (&mut left, 0x0080),
+            Capture => (&mut left, 0x0100),
+            LeftSr => (&mut left, 0x4000),
+            LeftSl => (&mut left, 0x8000),
+            B => (&mut right, 0x0001),
+            A => (&mut right, 0x0002),
+            Y => (&mut right, 0x0004),
+            X => (&mut right, 0x0008),
+            R => (&mut right, 0x0010),
+            Zr => (&mut right, 0x0020),
+            Plus => (&mut right, 0x0040),
+            RightStick => (&mut right, 0x0080),
+            Home => (&mut right, 0x0100),
+            C => (&mut right, 0x1000),
+            RightSr => (&mut right, 0x4000),
+            RightSl => (&mut right, 0x8000),
+        };
+        *side |= bit;
+    }
+    (left, right)
+}
+/// The state without the parts whose side is away. The firmware remembers a
+/// frame for a missing side, so sending one could press on a side just back.
+pub(crate) fn for_sides(pad: PadState, [left, right]: [bool; 2]) -> PadState {
+    let on_left = |button| {
+        masks(PadState {
+            buttons: Buttons::NONE.with(button),
+            ..pad
+        })
+        .0 != 0
+    };
+    let here = |button: &PadButton| if on_left(*button) { left } else { right };
+    PadState {
+        buttons: pad.buttons.iter().filter(here).collect(),
+        left: if left { pad.left } else { Default::default() },
+        right: if right { pad.right } else { Default::default() },
     }
 }
 fn dual(left: u16, x: i16, y: i16, right: u16) -> String {
@@ -199,8 +278,181 @@ pub(crate) fn parse(bytes: &[u8]) -> Result<Reply, Fault> {
     }
 }
 
+/// The same lines read for manual control, where a missing console, another
+/// grip or a running pairing sequence is a state to show, not a fault.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum BoardReply {
+    /// The report period, if this side is up and sampling input.
+    Side(usize, Option<Duration>),
+    Host {
+        paused: bool,
+        waking: bool,
+    },
+    HostRefused(Refusal),
+    Grip {
+        grip: Option<Grip>,
+        idle: bool,
+    },
+    GripRefused,
+    Muted {
+        mouse: bool,
+        muted: bool,
+    },
+    Motion(Motion),
+    /// A controller link went up or down; ask for the new state.
+    LinkChanged,
+    Log,
+}
+pub(crate) fn parse_board(bytes: &[u8]) -> Result<BoardReply, Fault> {
+    let line = core::str::from_utf8(bytes)
+        .map_err(|_| Fault::Malformed)?
+        .trim_end_matches('\r');
+    let mut parts = line.split_ascii_whitespace();
+    let (head, second) = (parts.next().unwrap_or_default(), parts.next());
+    let f = Fields(line);
+    Ok(match head {
+        "left" | "right" if matches!(second, Some("CONNECT" | "DISCONNECT" | "ENCRYPTED")) => {
+            BoardReply::LinkChanged
+        }
+        "C3-L" | "C3-R" | "S3-L" | "S3-R" | "C6-L" | "C6-R" => {
+            if second != Some("v1.7") {
+                return Err(Fault::Version);
+            }
+            let mut ready = true;
+            for flag in ["enabled", "enc", "stream", "sub", "conn"] {
+                ready &= f.bit(flag)?;
+            }
+            let period = Duration::from_micros(f.num::<u32>("us")?.into());
+            BoardReply::Side(
+                usize::from(head.ends_with('R')),
+                (ready && !period.is_zero()).then_some(period),
+            )
+        }
+        "HOST" => BoardReply::Host {
+            paused: f.bit("paused")?,
+            waking: f.num::<u32>("wake")? > 0,
+        },
+        "HOST_ERR" => BoardReply::HostRefused(match second {
+            Some("ONLINE") => Refusal::Online,
+            Some("UNPAIRED") => Refusal::Unpaired,
+            Some("BUSY") => Refusal::Busy,
+            _ => Refusal::Device,
+        }),
+        "GRIP" => BoardReply::Grip {
+            grip: match second {
+                Some("LEFT") => Some(Grip::Left),
+                Some("BOTH") => Some(Grip::Both),
+                Some("RIGHT") => Some(Grip::Right),
+                Some("NONE") => None,
+                _ => return Err(Fault::Malformed),
+            },
+            idle: f.get("state")? == "idle",
+        },
+        "GRIP_ERR" => BoardReply::GripRefused,
+        "HID-K" | "HID-M" => BoardReply::Muted {
+            mouse: head == "HID-M",
+            muted: f.bit("muted")?,
+        },
+        "MOTION" => match parse(bytes)? {
+            Reply::Motion(motion) => BoardReply::Motion(motion),
+            _ => return Err(Fault::Malformed),
+        },
+        _ => BoardReply::Log,
+    })
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn manual_frames_follow_the_published_tables() {
+        use PadButton::*;
+        let pad = |buttons: &[PadButton]| PadState {
+            buttons: buttons.iter().copied().collect(),
+            ..Default::default()
+        };
+        for (button, left, right) in [
+            (Down, "1", "0"),
+            (Right, "2", "0"),
+            (Left, "4", "0"),
+            (Up, "8", "0"),
+            (L, "10", "0"),
+            (Zl, "20", "0"),
+            (Minus, "40", "0"),
+            (LeftStick, "80", "0"),
+            (Capture, "100", "0"),
+            (LeftSr, "4000", "0"),
+            (LeftSl, "8000", "0"),
+            (B, "0", "1"),
+            (A, "0", "2"),
+            (Y, "0", "4"),
+            (X, "0", "8"),
+            (R, "0", "10"),
+            (Zr, "0", "20"),
+            (Plus, "0", "40"),
+            (RightStick, "0", "80"),
+            (Home, "0", "100"),
+            (C, "0", "1000"),
+            (RightSr, "0", "4000"),
+            (RightSl, "0", "8000"),
+        ] {
+            let frame = Command::Pad(pad(&[button])).encode().0;
+            assert_eq!(frame, format!("D {left} 0 0 {right} 0 0\n").as_bytes());
+        }
+        let mut all = pad(&PadButton::ALL);
+        all.left = StickPosition { x: -1000, y: 1000 };
+        all.right = StickPosition { x: 1, y: -500 };
+        let frame = Command::Pad(all).encode().0;
+        assert_eq!(frame, b"D C1FF -1500 1500 D1FF 1 -750\n");
+        for (command, line) in [
+            (Host(HostAction::Wake), "HOST WAKE"),
+            (Host(HostAction::Pause), "HOST PAUSE"),
+            (Host(HostAction::Connect), "HOST CONNECT"),
+            (Host(HostAction::Grip(Grip::Left)), "GRIP LEFT"),
+            (Host(HostAction::Grip(Grip::Both)), "GRIP BOTH"),
+            (Host(HostAction::Grip(Grip::Right)), "GRIP RIGHT"),
+            (Host(HostAction::Regroup), "REGROUP"),
+            (Control(ControlMode::Gamepad), "MODE 0"),
+            (Control(ControlMode::Pointer), "MODE 1"),
+            (Control(ControlMode::Motion), "MODE 2"),
+        ] {
+            assert_eq!(command.encode().0, format!("{line}\n").as_bytes());
+        }
+    }
+    #[test]
+    fn an_absent_console_is_a_state_for_manual_control_only() {
+        let line = b"S3-R v1.7 adv=0 bond=1 conn=0 h=65535 enc=0 stream=0 us=0 sent=0 drop=0 sub=0 paced=0 enabled=1 dual=0";
+        assert_eq!(parse_board(line), Ok(BoardReply::Side(1, None)));
+        assert_eq!(parse(line), Err(Fault::NotReady));
+        for (line, reply) in [
+            (
+                "HOST paused=0 wake=30 timeout=0 bonds=3",
+                BoardReply::Host {
+                    paused: false,
+                    waking: true,
+                },
+            ),
+            (
+                "HOST_ERR UNPAIRED",
+                BoardReply::HostRefused(Refusal::Unpaired),
+            ),
+            (
+                "GRIP LEFT saved=LEFT state=waiting attempt=0",
+                BoardReply::Grip {
+                    grip: Some(Grip::Left),
+                    idle: false,
+                },
+            ),
+            (
+                "S3-L v1.7 enabled=1 enc=1 stream=1 sub=1 conn=1 us=5000",
+                BoardReply::Side(0, Some(Duration::from_millis(5))),
+            ),
+            ("left DISCONNECT reason=8 sent=4", BoardReply::LinkChanged),
+            ("CHORD BOTH", BoardReply::Log),
+        ] {
+            assert_eq!(parse_board(line.as_bytes()), Ok(reply), "{line}");
+        }
+        assert_eq!(parse_board(b"S3-R v1.8 enabled=1"), Err(Fault::Version));
+    }
     #[test]
     fn disconnect_is_a_two_token_prefix() {
         for line in ["left DISCONNECT reason=8", "right DISCONNECT reason=19"] {

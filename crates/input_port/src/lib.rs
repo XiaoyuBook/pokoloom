@@ -8,9 +8,12 @@ pub struct Frame(pub(crate) Vec<u8>);
 /// Transport input is intentionally opaque: never log raw lines.
 pub struct ReceivedLine(pub(crate) Vec<u8>);
 pub mod easycon;
+pub mod manual;
+mod manual_session;
 pub mod policy;
 pub mod port;
 pub mod session;
 pub mod sim;
+pub mod status;
 mod twinjoy;
 mod worker;
