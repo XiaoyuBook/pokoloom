@@ -338,7 +338,7 @@ impl IslandState {
 
     /// Stable content digest used to bind candidates to this exact sandbox,
     /// including sparse cell evidence, entities and landmarks.
-    pub(crate) fn content_digest(&self) -> crate::digest::ContentDigest {
+    pub fn content_digest(&self) -> crate::digest::ContentDigest {
         let cells: Vec<_> = self
             .cells
             .iter()
@@ -440,6 +440,10 @@ impl IslandState {
     /// - Vision `Empty` on any cell of an `OccupiedKnown` entity invalidates that
     ///   entire entity (all footprint cells) before recording the new observation.
     /// - If any observation in the batch is invalid, both state and revision remain unchanged.
+    /// - Observations older than the stored evidence are ignored. At an equal
+    ///   timestamp, the conservative order is Empty < Unknown < OccupiedUnknown;
+    ///   equal-state observations retain existing evidence and do not bump the
+    ///   revision. Every decision in a batch uses the pre-batch snapshot.
     pub fn apply_vision_batch(
         &mut self,
         observations: &[VisionObservation],
@@ -481,26 +485,18 @@ impl IslandState {
             let incoming_at = obs.evidence.observed_at;
             let existing_rank = stored_rank(existing);
             let incoming_rank = vision_rank(obs.state);
-            if incoming_at < existing_at
-                || (incoming_at == existing_at && incoming_rank < existing_rank)
-            {
-                continue;
-            }
-            if obs.state == VisionCellState::Empty
-                && let StoredCell::OccupiedKnown { .. } = existing
-            {
-                if incoming_at > existing_at {
-                    accepted[index] = true;
-                }
-                continue;
-            }
             if let StoredCell::OccupiedKnown { entity_id } = existing {
-                if obs.state == VisionCellState::Occupied
-                    && incoming_at > existing_at
-                    && invalidated_entities.contains(entity_id)
+                if invalidated_entities.contains(entity_id)
+                    && incoming_at >= existing_at
+                    && !(obs.state == VisionCellState::Empty && incoming_at == existing_at)
                 {
                     accepted[index] = true;
                 }
+                continue;
+            }
+            if incoming_at < existing_at
+                || (incoming_at == existing_at && incoming_rank <= existing_rank)
+            {
                 continue;
             }
             accepted[index] = true;
@@ -699,16 +695,16 @@ impl IslandState {
 
 fn vision_rank(state: VisionCellState) -> u8 {
     match state {
-        VisionCellState::Unknown => 0,
-        VisionCellState::Empty => 1,
+        VisionCellState::Empty => 0,
+        VisionCellState::Unknown => 1,
         VisionCellState::Occupied => 2,
     }
 }
 
 fn stored_rank(cell: &StoredCell) -> u8 {
     match cell {
-        StoredCell::Unknown { .. } => 0,
-        StoredCell::Empty { .. } => 1,
+        StoredCell::Empty { .. } => 0,
+        StoredCell::Unknown { .. } => 1,
         StoredCell::OccupiedUnknown { .. } => 2,
         StoredCell::OccupiedKnown { .. } => 3,
     }

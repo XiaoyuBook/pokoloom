@@ -418,6 +418,56 @@ fn multi_cell_entity_atomic_write_invalidation_and_attribute_conflicts() {
         CellState::OccupiedUnknown { .. }
     ));
 
+    for (state, at) in [
+        (VisionCellState::Empty, 15),
+        (VisionCellState::Empty, 20),
+        (VisionCellState::Unknown, 25),
+        (VisionCellState::Occupied, 20),
+    ] {
+        let mut batch_state = IslandState::new("batch-companion").unwrap();
+        batch_state
+            .record_confirmed_placement(
+                &cat,
+                ConfirmedPlacement {
+                    entity_id: "b0".into(),
+                    placeable_id: "furn_bench_2x1x1".into(),
+                    at: cell_a,
+                    rotation_deg: RotationDeg::D0,
+                    paint: vec![],
+                    evidence: confirmed_evidence(1, 20, Some(100)),
+                },
+            )
+            .unwrap();
+        batch_state
+            .apply_vision_batch(&[
+                vision_obs(cell_a, VisionCellState::Empty, 25, Some(100)),
+                vision_obs(cell_b, state, at, Some(100)),
+            ])
+            .unwrap();
+        assert!(batch_state.entity("b0").is_none());
+        match (state, at) {
+            (VisionCellState::Empty, 15 | 20) => {
+                assert!(matches!(
+                    batch_state.cell(cell_b),
+                    CellState::Unknown { evidence: None }
+                ))
+            }
+            (VisionCellState::Unknown, _) => {
+                assert!(matches!(
+                    batch_state.cell(cell_b),
+                    CellState::Unknown { evidence: Some(_) }
+                ))
+            }
+            (VisionCellState::Occupied, _) => {
+                assert!(matches!(
+                    batch_state.cell(cell_b),
+                    CellState::OccupiedUnknown { .. }
+                ))
+            }
+            _ => unreachable!(),
+        }
+    }
+
     // Older evidence never downgrades newer occupancy; equal timestamps are
     // conservative ties as well.
     let mut ordering = IslandState::new("vision-ordering").unwrap();
@@ -438,6 +488,31 @@ fn multi_cell_entity_atomic_write_invalidation_and_attribute_conflicts() {
         ordering.cell(cell_a),
         CellState::OccupiedUnknown { .. }
     ));
+
+    let mut tie_a = IslandState::new("tie-a").unwrap();
+    tie_a
+        .apply_vision_observation(vision_obs(cell_a, VisionCellState::Empty, 40, Some(100)))
+        .unwrap();
+    tie_a
+        .apply_vision_observation(vision_obs(cell_a, VisionCellState::Unknown, 40, Some(100)))
+        .unwrap();
+    assert!(matches!(
+        tie_a.cell(cell_a),
+        CellState::Unknown { evidence: Some(e) } if e.observed_at == 40
+    ));
+    let rev = tie_a.revision();
+    tie_a
+        .apply_vision_observation(vision_obs(cell_a, VisionCellState::Unknown, 40, Some(90)))
+        .unwrap();
+    assert_eq!(tie_a.revision(), rev);
+    let mut tie_b = IslandState::new("tie-b").unwrap();
+    tie_b
+        .apply_vision_observation(vision_obs(cell_a, VisionCellState::Unknown, 40, Some(100)))
+        .unwrap();
+    tie_b
+        .apply_vision_observation(vision_obs(cell_a, VisionCellState::Empty, 40, Some(100)))
+        .unwrap();
+    assert!(matches!(tie_b.cell(cell_a), CellState::Unknown { .. }));
 
     // Conflict causes: wrong placeable, wrong rotation, wrong paint, shifted anchor, must_be_empty.
     let mut conflict_island = IslandState::new("conflicts").unwrap();
@@ -628,18 +703,32 @@ fn four_context_bindings_and_landmark_recalibration_invalidate_candidates() {
     backwards_ctx.logical_time = 49;
     assert_eq!(
         candidate.verify_binding(&backwards_ctx).unwrap_err().code,
-        StateCode::InvalidEvidence.as_str()
+        StateCode::CandidateTimeRegression.as_str()
     );
     let mut expired_ctx = base_ctx;
     expired_ctx.logical_time = 201;
     assert_eq!(
         candidate.verify_binding(&expired_ctx).unwrap_err().code,
-        StateCode::InvalidEvidence.as_str()
+        StateCode::CandidateEvidenceExpired.as_str()
     );
+    let mut at_expiry_ctx = base_ctx;
+    at_expiry_ctx.logical_time = 200;
+    candidate.verify_binding(&at_expiry_ctx).unwrap();
     let exec = candidate
         .authorize(ExecutionTarget::Hardware, &base_ctx)
         .unwrap();
     assert_eq!(exec.operations().len(), 100);
+    assert_eq!(
+        exec.verify_binding(&backwards_ctx).unwrap_err().code,
+        StateCode::CandidateTimeRegression.as_str()
+    );
+    assert_eq!(
+        candidate
+            .authorize(ExecutionTarget::Hardware, &backwards_ctx)
+            .unwrap_err()
+            .code,
+        StateCode::CandidateTimeRegression.as_str()
+    );
 
     // 1a. Island revision changes via landmark recalibration (even at same coordinates).
     let mut recalibrated = island.clone();
@@ -780,6 +869,107 @@ fn projection_enforces_configured_cell_limit() {
     )
     .unwrap_err();
     assert_eq!(err.code, StateCode::ProjectionLimitExceeded.as_str());
+    let exact = OperationCandidate::project_with_limits(
+        &bp,
+        &cat,
+        &island,
+        IslandPoint::new(0, 0, 0),
+        1,
+        ProjectionLimits { max_cells: 100 },
+    )
+    .unwrap();
+    assert_eq!(exact.checked_cell_count(), 100);
+    assert_eq!(exact.summary().total(), 100);
+    assert_eq!(
+        OperationCandidate::project_with_limits(
+            &bp,
+            &cat,
+            &island,
+            IslandPoint::new(0, 0, 0),
+            1,
+            ProjectionLimits { max_cells: 99 },
+        )
+        .unwrap_err()
+        .code,
+        StateCode::ProjectionLimitExceeded.as_str()
+    );
+
+    let mut overlap = ground();
+    overlap.bounds = GridBox {
+        min: pt(0, 0, 0),
+        size: dims(1, 1, 1),
+    };
+    overlap.fills.clear();
+    overlap.entities.clear();
+    overlap.zones = vec![
+        Zone {
+            kind: ZoneKind::MustBeEmpty,
+            bounds: overlap.bounds.clone(),
+        },
+        Zone {
+            kind: ZoneKind::MustBeEmpty,
+            bounds: overlap.bounds.clone(),
+        },
+    ];
+    let overlap_candidate = OperationCandidate::project_with_limits(
+        &overlap,
+        &cat,
+        &island,
+        IslandPoint::new(0, 0, 0),
+        1,
+        ProjectionLimits { max_cells: 2 },
+    )
+    .unwrap();
+    assert_eq!(overlap_candidate.checked_cell_count(), 2);
+    assert!(overlap_candidate.summary().total() < overlap_candidate.checked_cell_count());
+
+    let mut huge = bp.clone();
+    huge.bounds.size = dims(100_000, 1, 100_000);
+    huge.fills[0].bounds = huge.bounds.clone();
+    assert_eq!(
+        OperationCandidate::project_with_limits(
+            &huge,
+            &cat,
+            &island,
+            IslandPoint::new(0, 0, 0),
+            1,
+            ProjectionLimits::default(),
+        )
+        .unwrap_err()
+        .code,
+        StateCode::ProjectionLimitExceeded.as_str()
+    );
+    huge.bounds.size = dims(u32::MAX, u32::MAX, u32::MAX);
+    huge.fills[0].bounds = huge.bounds.clone();
+    assert_eq!(
+        OperationCandidate::project_with_limits(
+            &huge,
+            &cat,
+            &island,
+            IslandPoint::new(0, 0, 0),
+            1,
+            ProjectionLimits::default(),
+        )
+        .unwrap_err()
+        .code,
+        StateCode::ProjectionLimitExceeded.as_str()
+    );
+
+    let mut mismatch = benches();
+    mismatch.catalog_ref.catalog_id = "other-catalog".into();
+    assert_eq!(
+        OperationCandidate::project_with_limits(
+            &mismatch,
+            &cat,
+            &island,
+            IslandPoint::new(0, 0, 0),
+            1,
+            ProjectionLimits { max_cells: 0 },
+        )
+        .unwrap_err()
+        .code,
+        StateCode::ProjectionLimitExceeded.as_str()
+    );
 }
 
 #[test]
@@ -1168,6 +1358,46 @@ fn failed_writes_never_mutate_state_or_revision() {
         StateCode::EntityNotFound.as_str()
     );
     assert_eq!(island, baseline);
+}
+
+#[test]
+fn successful_landmark_removal_and_entity_invalidation_are_monotonic() {
+    let cat = catalog();
+    let mut island = IslandState::new("mutation-guards").unwrap();
+    let first = island
+        .calibrate_landmark(LandmarkAnchor {
+            landmark_id: "anchor".into(),
+            label: "Anchor".into(),
+            position: IslandPoint::new(0, 0, 0),
+            calibrated_at: 1,
+        })
+        .unwrap();
+    let removed = island.remove_landmark("anchor").unwrap();
+    assert_eq!(removed, first + 1);
+    island
+        .record_confirmed_placement(
+            &cat,
+            ConfirmedPlacement {
+                entity_id: "bench".into(),
+                placeable_id: "furn_bench_2x1x1".into(),
+                at: IslandPoint::new(3, 0, 3),
+                rotation_deg: RotationDeg::D0,
+                paint: vec![],
+                evidence: confirmed_evidence(1, 10, Some(100)),
+            },
+        )
+        .unwrap();
+    let before = island.revision();
+    island.invalidate_entity("bench").unwrap();
+    assert_eq!(island.revision(), before + 1);
+    assert_eq!(
+        island.cell(IslandPoint::new(3, 0, 3)),
+        CellState::Unknown { evidence: None }
+    );
+    assert_eq!(
+        island.cell(IslandPoint::new(4, 0, 3)),
+        CellState::Unknown { evidence: None }
+    );
 }
 
 #[test]
@@ -1848,6 +2078,126 @@ fn seeded_property_projection_invariants_and_unknown_default() {
                     "seed {seed}: blind vision scan altered OccupiedKnown cell {cell_pt:?}"
                 );
             }
+        }
+    }
+}
+
+fn reference_simple_classification(cell: &CellState, logical_time: u64) -> CellClassification {
+    match cell {
+        CellState::Unknown { .. } => CellClassification::NeedsVerification,
+        CellState::Empty { evidence } if evidence.is_fresh_at(logical_time) => {
+            CellClassification::Buildable
+        }
+        CellState::Empty { .. } => CellClassification::NeedsVerification,
+        CellState::OccupiedUnknown { .. } => CellClassification::Conflict,
+        CellState::OccupiedKnown(_) => CellClassification::Satisfied,
+    }
+}
+
+#[test]
+fn independent_reference_model_covers_all_four_projection_classes() {
+    let cat = catalog();
+    let anchor = IslandPoint::new(0, 0, 0);
+    for seed in 0..200u64 {
+        let mut bp = ground();
+        bp.bounds = GridBox {
+            min: pt(0, 0, 0),
+            size: dims(1, 1, 1),
+        };
+        bp.fills[0].bounds = bp.bounds.clone();
+        bp.fills.truncate(1);
+        bp.entities.clear();
+        bp.zones.clear();
+        let mut island = IslandState::new(format!("ref-{seed}")).unwrap();
+        let state = seed % 6;
+        let expected = match state {
+            0 => CellState::Unknown { evidence: None },
+            1 => {
+                island
+                    .apply_vision_observation(vision_obs(
+                        anchor,
+                        VisionCellState::Empty,
+                        10,
+                        Some(100),
+                    ))
+                    .unwrap();
+                island.cell(anchor)
+            }
+            2 => {
+                island
+                    .apply_vision_observation(vision_obs(
+                        anchor,
+                        VisionCellState::Empty,
+                        10,
+                        Some(20),
+                    ))
+                    .unwrap();
+                island.cell(anchor)
+            }
+            3 => {
+                island
+                    .apply_vision_observation(vision_obs(
+                        anchor,
+                        VisionCellState::Occupied,
+                        10,
+                        Some(100),
+                    ))
+                    .unwrap();
+                island.cell(anchor)
+            }
+            4 => {
+                island
+                    .apply_vision_observation(vision_obs(
+                        anchor,
+                        VisionCellState::Unknown,
+                        10,
+                        Some(100),
+                    ))
+                    .unwrap();
+                island.cell(anchor)
+            }
+            _ => {
+                island
+                    .record_confirmed_placement(
+                        &cat,
+                        ConfirmedPlacement {
+                            entity_id: "ref-known".into(),
+                            placeable_id: "blk_brick".into(),
+                            at: anchor,
+                            rotation_deg: RotationDeg::D0,
+                            paint: vec![],
+                            evidence: confirmed_evidence(1, 10, Some(100)),
+                        },
+                    )
+                    .unwrap();
+                island.cell(anchor)
+            }
+        };
+        let logical_time = 50;
+        let candidate =
+            OperationCandidate::project(&bp, &cat, &island, anchor, logical_time).unwrap();
+        assert_eq!(candidate.cells().len(), 1);
+        assert_eq!(
+            candidate.cells()[0].classification,
+            reference_simple_classification(&expected, logical_time),
+            "seed {seed} reference classification mismatch"
+        );
+        assert_eq!(candidate.checked_cell_count(), 1);
+        if state == 2 {
+            let ctx = ExecutionContext {
+                blueprint: &bp,
+                catalog: &cat,
+                island: &island,
+                placement_anchor: anchor,
+                logical_time,
+            };
+            assert_eq!(
+                candidate
+                    .authorize(ExecutionTarget::OfflineSimulation, &ctx)
+                    .unwrap_err()
+                    .code,
+                StateCode::CandidateNeedsVerification.as_str()
+            );
         }
     }
 }

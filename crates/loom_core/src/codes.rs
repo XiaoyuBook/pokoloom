@@ -62,7 +62,9 @@ define_codes!(StateCode {
     OfflineSampleHardwareForbidden => "offline_sample_hardware_forbidden",
     CandidateHasConflicts => "candidate_has_conflicts",
     CandidateNeedsVerification => "candidate_needs_verification",
-    ProjectionLimitExceeded => "projection_limit_exceeded"
+    ProjectionLimitExceeded => "projection_limit_exceeded",
+    CandidateTimeRegression => "candidate_time_regression",
+    CandidateEvidenceExpired => "candidate_evidence_expired"
 });
 
 define_codes!(ProjectionReasonCode {

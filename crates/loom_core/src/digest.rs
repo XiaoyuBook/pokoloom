@@ -3,7 +3,7 @@
 //! Uses FIPS 180-4 SHA-256 over domain-separated canonical JSON without relying
 //! on `std::collections::hash_map::DefaultHasher` or JSON map iteration order.
 
-use crate::{Blueprint, Catalog};
+use crate::Blueprint;
 use serde::Serialize;
 use serde_json::Value;
 use std::fmt;
@@ -54,8 +54,8 @@ pub(crate) fn digest_blueprint(blueprint: &Blueprint) -> ContentDigest {
     digest_domain_json(BLUEPRINT_DOMAIN, &value)
 }
 
-pub(crate) fn digest_catalog(catalog: &Catalog) -> ContentDigest {
-    let value = serde_json::to_value(catalog).expect("catalog serializes to JSON value");
+pub(crate) fn digest_catalog_data(data: &crate::catalog::CatalogData) -> ContentDigest {
+    let value = serde_json::to_value(data).expect("catalog data serializes to JSON value");
     digest_domain_json(CATALOG_DOMAIN, &value)
 }
 

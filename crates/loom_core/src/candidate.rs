@@ -110,17 +110,23 @@ pub struct CandidateBinding {
     pub placement_anchor: IslandPoint,
     pub island_digest: ContentDigest,
     pub projected_at: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub valid_until: Option<u64>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub const DEFAULT_MAX_PROJECTED_CELLS: usize = 262_144;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ProjectionLimits {
-    pub max_cells: u64,
+    pub max_cells: usize,
 }
 
 impl Default for ProjectionLimits {
     fn default() -> Self {
-        Self { max_cells: 262_144 }
+        Self {
+            max_cells: DEFAULT_MAX_PROJECTED_CELLS,
+        }
     }
 }
 
@@ -149,7 +155,7 @@ pub struct PlaceOperation {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OperationCandidate {
     binding: CandidateBinding,
-    logical_time: u64,
+    checked_cell_count: usize,
     capability: BlueprintCapability,
     cells: Vec<ProjectedCell>,
     summary: ProjectionSummary,
@@ -193,6 +199,15 @@ impl OperationCandidate {
         logical_time: u64,
         limits: ProjectionLimits,
     ) -> Result<Self, CandidateError> {
+        let catalog_matches = blueprint.catalog_ref.catalog_id == catalog.catalog_id
+            && blueprint.catalog_ref.catalog_version == catalog.catalog_version;
+        let preflight_cells = preflight_cell_count(blueprint, catalog, catalog_matches)?;
+        if preflight_cells > limits.max_cells as u64 {
+            return Err(CandidateError::new(
+                StateCode::ProjectionLimitExceeded,
+                "projection exceeds configured cell limit",
+            ));
+        }
         let report = blueprint.diagnose(catalog);
         if !report.errors.is_empty() {
             return Err(CandidateError::new(
@@ -205,12 +220,10 @@ impl OperationCandidate {
         }
 
         let bp_anchor = blueprint.effective_anchor();
-        let catalog_matches = blueprint.catalog_ref.catalog_id == catalog.catalog_id
-            && blueprint.catalog_ref.catalog_version == catalog.catalog_version;
         let mut cells = Vec::new();
         let mut buildable_operations = Vec::new();
         let mut seen_cells = BTreeSet::new();
-        let mut inspected_cells = 0u64;
+        let mut inspected_cells = 0usize;
         let mut inspect_one = || -> Result<(), CandidateError> {
             inspected_cells = inspected_cells.checked_add(1).ok_or_else(|| {
                 CandidateError::new(
@@ -294,6 +307,7 @@ impl OperationCandidate {
             let entity_anchor =
                 IslandPoint::project_blueprint_point(placement_anchor, &entity.at, bp_anchor)?;
             if !catalog_matches {
+                inspect_one()?;
                 if !seen_cells.insert(entity_anchor) {
                     return Err(CandidateError::new(
                         StateCode::InvalidBlueprint,
@@ -532,7 +546,7 @@ impl OperationCandidate {
 
         Ok(Self {
             binding,
-            logical_time,
+            checked_cell_count: inspected_cells,
             capability: report.capability,
             cells,
             summary,
@@ -544,12 +558,16 @@ impl OperationCandidate {
         &self.binding
     }
 
+    pub const fn checked_cell_count(&self) -> usize {
+        self.checked_cell_count
+    }
+
     pub fn capability(&self) -> &BlueprintCapability {
         &self.capability
     }
 
     pub const fn logical_time(&self) -> u64 {
-        self.logical_time
+        self.binding.projected_at
     }
 
     pub fn cells(&self) -> &[ProjectedCell] {
@@ -662,6 +680,72 @@ impl ExecutableCandidate {
     }
 }
 
+fn preflight_cell_count(
+    blueprint: &Blueprint,
+    catalog: &Catalog,
+    catalog_matches: bool,
+) -> Result<u64, CandidateError> {
+    let mut total = 0u64;
+    let mut add_volume = |dims: &Dimensions| -> Result<(), CandidateError> {
+        let volume = u64::from(dims.width_x)
+            .checked_mul(u64::from(dims.height_y))
+            .and_then(|v| v.checked_mul(u64::from(dims.depth_z)))
+            .ok_or_else(|| {
+                CandidateError::new(
+                    StateCode::ProjectionLimitExceeded,
+                    "projection cell count overflow",
+                )
+            })?;
+        total = total.checked_add(volume).ok_or_else(|| {
+            CandidateError::new(
+                StateCode::ProjectionLimitExceeded,
+                "projection cell count overflow",
+            )
+        })?;
+        Ok(())
+    };
+    for fill in &blueprint.fills {
+        add_volume(&fill.bounds.size)?;
+    }
+    for entity in &blueprint.entities {
+        if catalog_matches {
+            let placeable = catalog.placeable(&entity.placeable_id).ok_or_else(|| {
+                CandidateError::new(
+                    StateCode::InvalidBlueprint,
+                    format!("entity {} references missing placeable", entity.uid),
+                )
+            })?;
+            let dims = placeable
+                .rotation
+                .bounds_by_deg
+                .get(&u16::from(entity.rotation_deg).to_string())
+                .ok_or_else(|| {
+                    CandidateError::new(
+                        StateCode::InvalidBlueprint,
+                        format!("entity {} has no rotation bounds", entity.uid),
+                    )
+                })?;
+            add_volume(&Dimensions {
+                width_x: dims.width,
+                height_y: dims.height,
+                depth_z: dims.depth,
+            })?;
+        } else {
+            add_volume(&Dimensions {
+                width_x: 1,
+                height_y: 1,
+                depth_z: 1,
+            })?;
+        }
+    }
+    for zone in &blueprint.zones {
+        if zone.kind == ZoneKind::MustBeEmpty {
+            add_volume(&zone.bounds.size)?;
+        }
+    }
+    Ok(total)
+}
+
 fn verify_binding_impl(
     binding: &CandidateBinding,
     ctx: &ExecutionContext<'_>,
@@ -720,7 +804,7 @@ fn verify_binding_impl(
     }
     if ctx.logical_time < binding.projected_at {
         return Err(CandidateError::new(
-            StateCode::InvalidEvidence,
+            StateCode::CandidateTimeRegression,
             "logical time moved backwards",
         ));
     }
@@ -729,7 +813,7 @@ fn verify_binding_impl(
         .is_some_and(|until| ctx.logical_time > until)
     {
         return Err(CandidateError::new(
-            StateCode::InvalidEvidence,
+            StateCode::CandidateEvidenceExpired,
             "candidate evidence expired",
         ));
     }
