@@ -1,4 +1,5 @@
-import { GamepadSession } from "@pokoloom/virtual-gamepad";
+import { GamepadSession, describeRelease } from "@pokoloom/virtual-gamepad";
+import type { StopResult } from "@pokoloom/virtual-gamepad";
 import { emit } from "@tauri-apps/api/event";
 import { clearMocks } from "@tauri-apps/api/mocks";
 import { act, cleanup, render, screen, waitFor, within } from "@testing-library/react";
@@ -549,6 +550,42 @@ describe("设备界面", () => {
     const alert = () => screen.getByRole("alert").textContent;
     await waitFor(() => expect(alert()).toMatch(/急停：/));
     expect(alert()).toMatch(/之前用的「伊机控」（COM3）.*按键很可能还按着/);
+  });
+
+  /** 第一块没有确认松键，接着连第二块，途中急停。`null`：端口还没打开。 */
+  it.each(
+    (["emergencyStop", "linkLost"] as const).flatMap((cause) =>
+      (["hostWritten", "unconfirmed"] as const).flatMap((first) =>
+        (["hostWritten", "unconfirmed", null] as const).map((second) => ({ cause, first, second })),
+      ),
+    ),
+  )("换第二块同样的开发板时急停，两块的结果都看得到，同一次不说两遍：$cause $first，$second", async ({ cause, first, second }) => {
+    await show();
+    await pick("easycon");
+    await backend.push(EASYCON_READY);
+    /** 结束连接，后端随后报告。 */
+    const end = async (port: string, cause: "emergencyStop" | "linkLost", result: StopResult | null) => {
+      const stopped = cause === "emergencyStop";
+      backend.replies.gamepad_ended = () => result;
+      if (stopped) await click(/急停/);
+      const release = result && ({ generation: 1, device: "easycon", cause, result, holdsOnLinkLoss: true } as const);
+      const others = backend.gamepad.unreleased.map((old) => ({ ...old, latest: false }));
+      const unreleased = release ? [...others, { ...release, port, latest: true }] : others;
+      await backend.push({ connection: stopped ? "stopped" : "disconnected", capabilities: null, release, unreleased });
+    };
+    await end("COM3", cause, first);
+    await backend.push({ connection: "connecting", error: null });
+    await end("COM12", "emergencyStop", second);
+
+    const { unreleased } = backend.gamepad;
+    expect(unreleased).toHaveLength(second ? 2 : 1);
+    const said = [...screen.getByRole("alert").querySelectorAll("p")].map((line) => line.textContent);
+    for (const { port, latest, ...release } of unreleased) {
+      const { title, next } = describeRelease(release);
+      const listed = said.filter((line) => line.includes(`（${port}）`) && line.includes(title + next)).length;
+      const above = said.filter((line) => latest && line === title + next).length;
+      expect(listed + above, `${port}：${said.join("\n")}`).toBe(1);
+    }
   });
 
   it("设备忙的时候，不说按键已经松开", async () => {

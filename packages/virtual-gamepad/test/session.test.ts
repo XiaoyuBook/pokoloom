@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import type { StopResult } from "../src/client.ts";
+import type { ReleaseReport, StopResult } from "../src/client.ts";
 import { describeStop } from "../src/labels.ts";
 import { MOCK_EASYCON, MOCK_TWINJOY, MockControllerClient, type MockFaults } from "../src/mock-client.ts";
 import { GamepadSession, STOP_TIMEOUT_MS } from "../src/session.ts";
@@ -48,6 +48,18 @@ describe("连接和模式", () => {
     client.faults.setMode = "ok";
     await session.setMode("pointer");
     expect(session.getView()).toMatchObject({ failed: false, controller: { mode: "pointer" } });
+  });
+
+  it("重新连接还在等断开时会话被销毁，之后不再连上", async () => {
+    const { client, session } = await connected();
+    client.faults.latencyMs = 100;
+    const connect = vi.spyOn(client, "connect");
+    const switching = session.connect("pointer");
+    session.dispose();
+    await wait(1000);
+    await switching;
+    expect(connect).not.toHaveBeenCalled();
+    expect(client.getState().connection).toBe("disconnected");
   });
 
   it("自动施工占用时不能操作", async () => {
@@ -244,6 +256,19 @@ describe("急停", () => {
     expect(session.getView().stop).toMatchObject({ result: "hostWritten", reported: true });
   });
 
+  it("重新连接途中又急停，后端有了新的报告：显示的仍是之前更坏的那次，不能算作新的这次", async () => {
+    const { client, session } = await connected();
+    client.faults.stop = "unconfirmed";
+    await session.emergencyStop();
+    expect(session.getView().stop).toMatchObject({ result: "unconfirmed", reported: true });
+    Object.assign(client.faults, { latencyMs: 100, stop: "hostWritten" });
+    void session.connect("gamepad");
+    void session.emergencyStop();
+    await wait(200);
+    expect(client.getState()).toMatchObject({ connection: "stopped", release: { result: "hostWritten" } });
+    expect(session.getView().stop).toMatchObject({ result: "unconfirmed", reported: false });
+  });
+
   /** 悬浮窗上也有急停，重新连接却只能在主窗口里做。 */
   it("在另一个窗口里重新连接后，这里也恢复", async () => {
     const { client, session } = await connected();
@@ -299,6 +324,12 @@ const op = fc.oneof(
 );
 const SEVERITY = { firmwareProcessed: 1, hostWritten: 2, unconfirmed: 3 };
 const LIVE = ["connecting", "connected"];
+/** 一次松键结果里告诉用户的内容。 */
+const told = ({ cause, result, holdsOnLinkLoss }: Omit<ReleaseReport, "generation" | "result"> & { result: StopResult | null }) => ({
+  cause,
+  result,
+  holdsOnLinkLoss,
+});
 
 it("属性：急停之后，只有后来发起的连接连上才能操作，之前一直看得到最坏的结果；到时限一定有说法，总能恢复", async () => {
   await fc.assert(
@@ -356,6 +387,7 @@ it("属性：急停之后，只有后来发起的连接连上才能操作，之�
         expect(needless).toEqual([]);
         if (owed) expect(stop).not.toBeNull();
         if (owed && stop?.phase === "done") expect(stop.result && SEVERITY[stop.result]).toBeGreaterThanOrEqual(worst);
+        if (stop?.phase === "done" && stop.reported) expect(client.getState().release).toMatchObject(told(stop));
       };
       session.subscribe(check);
 

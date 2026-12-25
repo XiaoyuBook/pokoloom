@@ -243,13 +243,13 @@ describe("属性：提示说的和实际做的一致", () => {
         else if (actual === "all") expect(text).toMatch(/Tab 取回鼠标|晃一下鼠标/);
         else expect([text, action]).toEqual([expect.stringMatching(/^(正在连接|设备处理中请稍候|自动施工中)$/), undefined]);
         // 不能操作、又不是在等一件马上会完成的事，就要说明原因。
-        const waiting = (connection === "connecting" && !halted) || (connection === "connected" && operating);
+        const waiting = (connection === "connecting" && (!halted || result === null)) || (connection === "connected" && operating);
         const ownPause = usable && (notice === null || notice === "mouseIdle");
         expect(report === "").toBe(waiting || ownPause || actual !== "paused");
         // 松键没有得到确认时，警告不能被别的说明代替；没有结果时说出断开的原因。
         if (connection === "disconnected" || halted) {
           if (result === "unconfirmed") expect(report).toMatch(/断开设备电源|拔掉开发板的电/);
-          if (result === null) expect(report).toMatch(halted ? /没有发送过任何按键/ : (error ?? /重新连接/));
+          if (result === null && connection !== "connecting") expect(report).toMatch(halted ? /没有发送过任何按键/ : (error ?? /重新连接/));
         }
       }),
     );
@@ -320,6 +320,7 @@ it("没有固件的回报时，任何状态下都不说按键已经松开；没�
                 const result = stop?.phase === "done" ? stop.result : undefined;
                 expect(/固件已处理/.test(text), where).toBe(result === "firmwareProcessed" && said !== null);
                 if (result === "unconfirmed") expect(card, where).toMatchObject({ title: said?.title, alarm: true });
+                if (connection === "connecting" && result === null) expect(text, where).not.toMatch(/取消/);
               }
           }
 });

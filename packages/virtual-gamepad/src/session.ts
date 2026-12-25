@@ -17,12 +17,14 @@ export type StopView =
       /** 为 null 表示急停时设备还没有打开过，没有发送过任何按键。 */
       readonly result: StopResult | null;
       readonly holdsOnLinkLoss?: boolean | undefined;
-      /** 说的就是 `ControllerState.release`。为 false 时是急停调用自己的结果，后端还没有报告。 */
+      /** 说的就是此刻的 `ControllerState.release`。急停调用自己的结果，或后来又有了别的报告时为 false。 */
       readonly reported: boolean;
     };
 type StopOutcome = Extract<StopView, { phase: "done" }>;
 const SEVERITY = { firmwareProcessed: 1, hostWritten: 2, unconfirmed: 3 };
 const severity = ({ result }: StopOutcome) => (result === null ? 0 : SEVERITY[result]);
+const saysSame = (a: StopOutcome, b: StopOutcome | null) =>
+  a.cause === b?.cause && a.result === b.result && a.holdsOnLinkLoss === b.holdsOnLinkLoss;
 
 export interface SessionView {
   readonly controller: ControllerState;
@@ -56,7 +58,7 @@ export class GamepadSession {
   #connects = 0;
   /** 急停以来最坏的结果。后来的回执不能追认之前没有确认的，所以只升不降。 */
   #outcome: StopOutcome | null = null;
-  /** 用户按过几次急停或断开，用来发现重新连接途中的取消。 */
+  /** 急停、断开和销毁的次数，用来发现重新连接途中的取消。 */
   #ends = 0;
   #failed = false;
   #view: SessionView;
@@ -141,6 +143,7 @@ export class GamepadSession {
   }
 
   dispose(): void {
+    this.#ends++;
     this.#unsubscribe();
     this.#listeners.clear();
   }
@@ -226,8 +229,11 @@ export class GamepadSession {
 
   #stopView(): StopView | null {
     if (this.#stopping) return { phase: "pending" };
-    if (this.#stopped) return this.#outcome;
-    return this.#controller.connection === "disconnected" ? this.#report() : null;
+    const report = this.#report();
+    if (!this.#stopped) return this.#controller.connection === "disconnected" ? report : null;
+    // 接着连第二块开发板时又急停：最坏的还是第一块的，后端的报告已经是第二块的了。
+    const outcome = this.#outcome;
+    return outcome && { ...outcome, reported: outcome.reported && saysSame(outcome, report) };
   }
 
   #emit(): void {

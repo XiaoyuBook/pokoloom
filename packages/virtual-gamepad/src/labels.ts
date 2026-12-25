@@ -71,7 +71,7 @@ export interface StopReport {
 }
 
 /** 急停、断开或断线之后该告诉用户什么。主动断开且一切正常时返回 null。 */
-export function describeStop({ stop }: SessionView): StopReport | null {
+export function describeStop({ controller, stop }: SessionView): StopReport | null {
   if (stop === null) return null;
   if (stop.phase === "pending") {
     return { result: "pending", title: "急停：正在等待设备回应", next: "还不能确定按键已松开。" };
@@ -79,6 +79,8 @@ export function describeStop({ stop }: SessionView): StopReport | null {
   const { cause, result, holdsOnLinkLoss } = stop;
   if (cause === "disconnect" && result === "firmwareProcessed") return null;
   if (result === null) {
+    // 又在连接了，再说「已取消」会像是这一次也被取消。
+    if (controller.connection === "connecting") return null;
     return { result: "none", title: "急停：连接已取消", next: "设备还没有打开，没有发送过任何按键。" };
   }
   return { result, ...describeRelease({ cause, result, holdsOnLinkLoss }) };
