@@ -423,7 +423,13 @@ impl ManualSession {
         let releasing = self.state == State::Stopping;
         match result {
             WriteResult::Written => {}
-            WriteResult::TimedOut => return self.abort(Fault::Timeout),
+            // A timeout may have committed a prefix; enter the bounded recovery
+            // sequence (SYNC -> ZERO -> CENTER) rather than abandoning the
+            // neutralizing writes.
+            WriteResult::TimedOut => {
+                self.fail(Fault::Timeout);
+                return;
+            }
             WriteResult::Disconnected => return self.abort(Fault::Disconnected),
             WriteResult::Failed if releasing => return self.abort(Fault::Write),
             WriteResult::Failed => {

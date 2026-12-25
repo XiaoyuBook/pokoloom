@@ -325,6 +325,8 @@ impl Key {
     fn release(&mut self) {
         self.waiting = 0;
         self.pending_lock_only = false;
+        self.active_seq = 0;
+        self.queued_seq = 0;
         if self.down {
             self.down = false;
             self.until = None;
@@ -682,5 +684,138 @@ impl Desk {
             step as i16
         };
         (take(&mut pending.0), take(&mut pending.1))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    const MODES: &[ControlMode] = &[ControlMode::Gamepad, ControlMode::Pointer];
+    const HOST: &[HostAction] = &[];
+    fn caps() -> Capabilities {
+        Capabilities {
+            device: "test",
+            buttons: Buttons::ALL,
+            opposite_directions: true,
+            modes: MODES,
+            host_actions: HOST,
+            host_status: false,
+            link_loss: LinkLoss::HoldsLastState,
+            best_release: StopResult::HostWritten,
+        }
+    }
+    fn input() -> Input {
+        Input {
+            resume: ResumePoint::default(),
+            live: Buttons::NONE,
+            expires: None,
+            locks: Vec::new(),
+            keys: [Key::UP; PadButton::ALL.len()],
+            sticks: Default::default(),
+            min_hold: Duration::ZERO,
+            pending: (0, 0),
+            press_seq: 0,
+        }
+    }
+    #[test]
+    fn expired_unwritten_lock_is_not_replayed_as_a_tap() {
+        let mut i = input();
+        i.submit(
+            &Snapshot {
+                seq: 1,
+                locks: vec![LockRequest {
+                    id: 1,
+                    button: PadButton::A,
+                    remaining: Duration::from_millis(5),
+                }],
+                ..Snapshot::default()
+            },
+            Gate::Open(ControlMode::Gamepad),
+            &caps(),
+            |x| x,
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert!(
+            i.output(PadState::default(), Duration::from_millis(10), true)
+                .is_neutral()
+        );
+    }
+    #[test]
+    fn raw_reverse_pointer_increment_is_rejected_even_when_backlog_cancels_it() {
+        let mut i = input();
+        let c = caps();
+        i.submit(
+            &Snapshot {
+                seq: 1,
+                pointer: (20_000, 0),
+                ..Snapshot::default()
+            },
+            Gate::Open(ControlMode::Pointer),
+            &c,
+            |x| x,
+            Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(
+            i.submit(
+                &Snapshot {
+                    seq: 2,
+                    pointer: (-15_000, 0),
+                    ..Snapshot::default()
+                },
+                Gate::Open(ControlMode::Pointer),
+                &c,
+                |x| x,
+                Duration::ZERO
+            ),
+            Err(SubmitError::Invalid)
+        );
+    }
+    #[test]
+    fn clear_input_is_idempotent_and_preserves_resume_point() {
+        let d = Desk::new(caps(), |x| x);
+        d.set_gate(Gate::Open(ControlMode::Gamepad));
+        d.submit(
+            &Snapshot {
+                seq: 7,
+                buttons: Buttons::ALL,
+                ..Snapshot::default()
+            },
+            Duration::ZERO,
+        )
+        .unwrap();
+        let r = d.resume_point();
+        assert_eq!(d.clear_input(), Ok(()));
+        assert_eq!(d.clear_input(), Ok(()));
+        assert_eq!(d.resume_point(), r);
+        assert!(d.output(PadState::default(), Duration::ZERO).0.is_neutral());
+    }
+    #[test]
+    fn key_release_clears_sequence_state() {
+        let mut k = Key {
+            down: true,
+            until: Some(Duration::ZERO),
+            waiting: 1,
+            pending_lock_only: false,
+            active_seq: 7,
+            queued_seq: 9,
+        };
+        k.release();
+        assert_eq!((k.active_seq, k.queued_seq, k.waiting), (0, 0, 0));
+    }
+    #[test]
+    fn opposite_direction_order_prefers_earlier_submission() {
+        let mut i = input();
+        i.press_seq = 1;
+        i.live = Buttons::NONE.with(PadButton::Up);
+        i.keys[0].active_seq = 1;
+        i.keys[0].down = true;
+        i.live = i.live.with(PadButton::Down);
+        i.keys[1].active_seq = 2;
+        i.keys[1].down = true;
+        let out = i.output(PadState::default(), Duration::ZERO, false);
+        assert!(out.buttons.contains(PadButton::Up));
+        assert!(!out.buttons.contains(PadButton::Down));
     }
 }

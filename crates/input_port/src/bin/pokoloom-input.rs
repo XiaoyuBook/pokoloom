@@ -467,7 +467,16 @@ fn run() -> u8 {
                     0
                 }
                 Ok(ports) => {
-                    say!("{}", ports.join("\n"));
+                    let ports: Vec<_> = ports
+                        .into_iter()
+                        .filter(|port| valid_port_name(port))
+                        .map(|port| port_short_name(&port).to_owned())
+                        .collect();
+                    if ports.is_empty() {
+                        say!("没有找到串口");
+                    } else {
+                        say!("{}", ports.join("\n"));
+                    }
                     0
                 }
                 Err(error) => {

@@ -305,7 +305,7 @@ impl Session {
             false
         }
     }
-    #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn has_owner(&self) -> bool {
         self.owner.is_some()
     }

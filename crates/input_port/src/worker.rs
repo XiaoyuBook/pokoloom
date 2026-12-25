@@ -84,6 +84,8 @@ pub(crate) struct Worker<T> {
     pending: Option<Pending>,
     action: Option<Reply<Receipt>>,
     operating: Option<Answer<(), ActionError>>,
+    /// Reply held while the device completes a release barrier.
+    release_reply: Option<Answer<()>>,
     outstanding: Option<Outstanding>,
     fault: Option<Fault>,
     release: Option<StopResult>,
@@ -118,6 +120,7 @@ impl<T: SerialTransport> Worker<T> {
             pending: None,
             action: None,
             operating: None,
+            release_reply: None,
             outstanding: None,
             fault: None,
             release: None,
@@ -173,11 +176,20 @@ impl<T: SerialTransport> Worker<T> {
         }
     }
     fn turn(&mut self) {
-        self.serve_command();
-        self.start_pending();
+        self.try_deferred_release();
+        if self.shared.stop_requested() {
+            self.emergency_stop();
+        } else {
+            self.serve_command();
+        }
+        if self.shared.stop_requested() {
+            self.emergency_stop();
+        } else {
+            self.start_pending();
+        }
         // Last thing before every write, so nothing accepted above can precede it.
         if self.shared.stop_requested() {
-            self.stop()
+            self.emergency_stop()
         }
         let now = self.time.now();
         let io = self.device.next_io(now);
@@ -191,6 +203,10 @@ impl<T: SerialTransport> Worker<T> {
     }
     /// False if the connection has to end here.
     fn hand_over(&mut self) -> bool {
+        if self.shared.stop_requested() {
+            self.emergency_stop();
+            return false;
+        }
         if !self.device.restartable() {
             return false;
         }
@@ -243,6 +259,36 @@ impl<T: SerialTransport> Worker<T> {
         let now = self.time.now();
         self.device.stop(now);
         self.drain_events();
+    }
+    fn emergency_stop(&mut self) {
+        self.handover = None;
+        self.joining = None;
+        self.pending = None;
+        self.release_reply = None;
+        self.stop();
+    }
+    fn try_deferred_release(&mut self) {
+        if self.release_reply.is_none() || self.action.is_some() {
+            return;
+        }
+        let result = if self.leased {
+            self.device.begin_release(self.time.now())
+        } else {
+            Err(link::Error::NotReady)
+        };
+        match result {
+            Ok(()) => {
+                self.leased = false;
+                if let Some(reply) = self.release_reply.take() {
+                    reply.send(Ok(()));
+                }
+            }
+            Err(error) => {
+                if let Some(reply) = self.release_reply.take() {
+                    reply.send(Err(error.into()));
+                }
+            }
+        }
     }
     fn stop_after_panic(&mut self) {
         // An unknown write may have left half a frame in the device, which is
@@ -361,10 +407,10 @@ impl<T: SerialTransport> Worker<T> {
                         self.stop();
                         Err(Error::Busy)
                     }
-                    true => self
-                        .device
-                        .begin_release(self.time.now())
-                        .map_err(Error::from),
+                    true => match self.device.begin_release(self.time.now()) {
+                        Ok(()) => Ok(()),
+                        Err(error) => Err(error.into()),
+                    },
                     false => Err(Error::Closed),
                 };
                 if let Some(reply) = reply {
@@ -394,6 +440,11 @@ impl<T: SerialTransport> Worker<T> {
             return;
         };
         let now = self.time.now();
+        if self.shared.stop_requested() {
+            pending.reply.send(Err(Error::Closed));
+            self.emergency_stop();
+            return;
+        }
         let result = match self.leased {
             true => self.device.request(pending.request, now),
             false => Err(link::Error::StaleLease),
