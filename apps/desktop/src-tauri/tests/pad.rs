@@ -753,22 +753,24 @@ fn it_works_with_real_time_and_its_own_thread() {
     assert_eq!(gamepad.ended(), Some(Release::FirmwareProcessed));
 }
 
-/// 处理线程里出错时放开键鼠，之后还能接着用。
+/// 处理线程里出错时放开键鼠，马上告诉界面，之后还能接着用。
 #[test]
 fn an_error_while_processing_lets_go_and_does_not_end_the_pad() {
     let hands = Hands::default();
     let breaks = Arc::new(AtomicBool::new(false));
-    let broken = breaks.clone();
+    let shown = Arc::new(Mutex::new(None));
+    let (broken, told) = (breaks.clone(), shown.clone());
     let (gamepad, pad) = Pad::wire(
         SystemBackend,
         hands.clone(),
         |_| {},
-        move |_| {
+        move |view: &PadView| {
             let here = thread::current().name() == Some("pad");
             assert!(
                 !here || !broken.swap(false, Ordering::SeqCst),
                 "测试：处理时出错"
             );
+            *told.lock().unwrap() = Some((view.grab, view.notice));
         },
     );
     let kind = DeviceKind::SimulatedTwinjoy;
@@ -785,10 +787,14 @@ fn an_error_while_processing_lets_go_and_does_not_end_the_pad() {
     pad.ready();
     wait("接管键盘", &|| hands.wants().keyboard);
     breaks.store(true, Ordering::SeqCst);
-    // 下一次推送最晚在问悬浮窗的时候。
-    wait("放开", &|| pad.state().grab == Grab::Paused);
-    assert_eq!(pad.state().notice, Some(Notice::Lost));
+    // 界面只靠推送。下一次推送最晚在问悬浮窗的时候。
+    let paused = Some((Grab::Paused, Some(Notice::Lost)));
+    wait("界面知道已经暂停", &|| {
+        *shown.lock().unwrap() == paused
+    });
+    wait("放开键盘", &|| !hands.wants().keyboard);
     pad.enter(Grab::Keys).unwrap();
+    wait("重新接管", &|| hands.wants().keyboard);
     assert!(hands.key("KeyL", true));
     let held = || gamepad.state().held.map(|held| held.buttons);
     wait("按下", &|| held() == Some(vec!["a"]));

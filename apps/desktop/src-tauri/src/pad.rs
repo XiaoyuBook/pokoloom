@@ -27,6 +27,8 @@ const BEAT: Duration = Duration::from_secs(1);
 const SILENCE: Duration = Duration::from_secs(5);
 /// 没有别的事时，最多歇这么久。
 const IDLE: Duration = Duration::from_secs(60);
+/// 处理时出了错，隔这么久再来一轮，才会卸掉钩子并告诉界面。一直出错也不会占满处理器。
+const RETRY: Duration = Duration::from_millis(100);
 
 /// 电脑的键盘和鼠标此刻归谁。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -552,10 +554,11 @@ impl Inner {
             let open = self.state().session == Some(session);
             let rest = catch_unwind(AssertUnwindSafe(|| self.step())).unwrap_or_else(|_| {
                 // 出错时没有人提交输入，不能还占着键鼠。设备上的由驱动到时限松开。
+                let now = self.now();
                 let mut state = self.state();
+                state.interrupt(Some(Notice::Lost), now);
                 state.mapper.lost();
-                state.notice = Some(Notice::Lost);
-                IDLE
+                RETRY
             });
             if !open {
                 return;
