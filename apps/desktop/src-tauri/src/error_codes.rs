@@ -44,17 +44,46 @@ impl DesktopIssueCode {
     }
 }
 
+/// 输入设备与窗口关闭门禁产生的错误码，与前端 `messages.ts` 严格对齐。
+pub const GAMEPAD_ISSUE_CODES: &[&str] = &[
+    "port_unavailable",
+    "port_open_failed",
+    "port_list_failed",
+    "device_incompatible",
+    "console_not_ready",
+    "device_changed",
+    "device_limits",
+    "device_protocol",
+    "device_timeout",
+    "device_stopped",
+    "device_internal",
+    "link_lost",
+    "connection_closed",
+    "device_busy",
+    "device_occupied",
+    "action_unsupported",
+    "host_online",
+    "host_unpaired",
+    "host_busy",
+    "host_refused",
+    "input_not_released",
+    "closing",
+];
+
 pub const ISSUE_CODES: &[&str] = IssueCode::strings();
 pub const LIMIT_CODES: &[&str] = LimitCode::strings();
 
 #[derive(Serialize)]
-pub struct ErrorCodes<'a> {
-    pub issues: &'a [&'a str],
-    pub limits: &'a [&'a str],
+pub struct ErrorCodes {
+    pub issues: Vec<&'static str>,
+    pub limits: &'static [&'static str],
 }
-pub fn all() -> ErrorCodes<'static> {
+pub fn all() -> ErrorCodes {
+    let mut issues = Vec::with_capacity(ISSUE_CODES.len() + GAMEPAD_ISSUE_CODES.len());
+    issues.extend_from_slice(ISSUE_CODES);
+    issues.extend_from_slice(GAMEPAD_ISSUE_CODES);
     ErrorCodes {
-        issues: ISSUE_CODES,
+        issues,
         limits: LIMIT_CODES,
     }
 }

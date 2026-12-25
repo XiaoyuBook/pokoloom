@@ -2,7 +2,9 @@ import { IslandEditor } from "@pokoloom/island-editor";
 import type { EditorHost, EditorSession } from "@pokoloom/island-editor";
 import "@pokoloom/island-editor/style.css";
 import { useMemo } from "react";
+import { beginModalRest, endModalRest } from "../api";
 import { noticeMessage } from "../components/NoticeView";
+import { issueMessage } from "../messages";
 import type { Notice, WorkspaceState } from "../useWorkspace";
 
 /** 编辑器会把抛出的说明显示在画面下方。 */
@@ -30,6 +32,18 @@ export default function IslandEditorPane({ files, session }: { files: WorkspaceS
       async openAssetPack() {
         check(await chooseAssetPack());
         return null;
+      },
+      async beforeModal() {
+        try {
+          const hold = await beginModalRest();
+          if (hold === null) return;
+          return () => {
+            void endModalRest(hold).catch(() => {});
+          };
+        } catch (code) {
+          const { title, fix } = issueMessage(String(code));
+          throw new Error(`${title}。${fix}`);
+        }
       },
       async newPlan(plan) {
         check(await newPlan(plan));

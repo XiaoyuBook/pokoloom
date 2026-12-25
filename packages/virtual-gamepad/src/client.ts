@@ -26,6 +26,8 @@ export interface DeviceCapabilities {
   readonly modes: readonly ControlMode[];
   /** 不支持的按键或模式为什么不能用，直接显示给用户。 */
   readonly unsupportedReason?: string;
+  /** 为 true 时，断线后设备会一直按着最后的键，只有断电才能松开。 */
+  readonly holdsOnLinkLoss?: boolean | undefined;
 }
 
 export interface ControllerDevice {
@@ -49,19 +51,38 @@ export interface ReleaseReport {
   readonly generation: number;
   readonly cause: "emergencyStop" | "disconnect" | "linkLost";
   readonly result: StopResult;
+  /** 这台设备断线后是否会一直按着最后的键。 */
+  readonly holdsOnLinkLoss?: boolean | undefined;
 }
 
 /** `stopped`：急停流程已走完，须重新连接才能继续控制。它本身不表示设备已松键。 */
 export type ConnectionPhase = "disconnected" | "connecting" | "connected" | "stopped";
 
+/**
+ * 界面接管输入的凭据。后端每次发放时，原子地清空原有输入、作废旧凭据并记下续接点，
+ * 因此旧界面、在途包或对话框弹出前还在路上的快照不会再生效。
+ */
+export interface InputAttachment {
+  /** 提交时带上。每次发放都不同。 */
+  readonly id: number;
+  /** 同一次连接内，以下三项都要从这里继续，重新载入的界面不能从 0 开始。 */
+  readonly seq: number;
+  readonly lockId: number;
+  readonly pointer: { readonly x: number; readonly y: number };
+}
+
 export interface ControllerState {
   readonly connection: ConnectionPhase;
   /** 连接代数。每次成功连接都必须递增。 */
   readonly generation: number;
-  /** 本代已消费的序号上界（含 busy），新连接为 0。只用于判旧与续号，不是接受或松键确认。 */
-  readonly lastSeq: number;
-  /** 与 lastSeq 同步的累计位移基准（含 busy），新连接从原点开始。 */
-  readonly lastPointer?: { readonly x: number; readonly y: number };
+  /** 只有已接管且可以输入时才有。`id` 变化时，前端丢弃旧输入，从续接点重新开始。 */
+  readonly attachment: InputAttachment | null;
+  /** 正在切换模式、执行设备操作或弹出模态框，期间不接受输入。 */
+  readonly operating: boolean;
+  /** 自动施工正在使用设备。 */
+  readonly occupied: boolean;
+  /** 设备上仍然生效的锁定编号。锁定有没有生效以它为准，快照被接受不算数。 */
+  readonly locks: readonly number[];
   readonly mode: ControlMode;
   /** 当前选定的设备；没有选定时为 null。 */
   readonly device: ControllerDevice | null;
@@ -81,7 +102,9 @@ export interface LockedButton {
 /** 某一时刻的完整输入。后到的快照整体覆盖先前的快照，漏收一份不影响最终状态。 */
 export interface InputSnapshot {
   readonly generation: number;
-  /** 同一代内严格递增。 */
+  /** 当前凭据的编号。 */
+  readonly attachment: number;
+  /** 同一代内严格递增，重新接管后也不能变小。 */
   readonly seq: number;
   /** 正在按住、但没有锁定的按键。 */
   readonly buttons: readonly ControllerButton[];
@@ -89,20 +112,30 @@ export interface InputSnapshot {
   readonly sticks: Readonly<Record<StickSide, StickPosition>>;
   /**
    * 鼠标模式下本代连接以来的累计位移，右、下为正。减去上次消费的基准得到本次位移。
-   * busy 只推进基准，不执行位移。
+   * 除 `stale` 和 `detached` 外，被拒绝的位移视为已消费，不执行位移。
    */
   readonly pointer: { readonly x: number; readonly y: number };
+  /** 界面是否不可见。此时浏览器会大幅放慢定时器，后端据此放宽判断界面失联的时间。 */
+  readonly hidden: boolean;
 }
 
 /**
  * - `accepted`：快照已成为后端的当前输入。不代表设备或游戏已收到。
- * - notConnected：非当前连接，不改变输出。
- * - stale：同代 seq <= lastSeq，优先于 busy 判定，不归中、不续期、不改变基准。
- * - busy：同代新序号被拒绝，须同步消费序号和位移基准，清空手动输入和锁定。
+ * - `rejected`：快照未生效。
+ *   - `notConnected`：非当前连接，不改变输出。
+ *   - `operating`：正在切换模式、执行设备操作或弹窗封锁中。
+ *   - `detached`：凭据已作废，不改变输出或续接点，由持有新凭据的界面负责输入。
+ *   - `stale`：同代 seq <= 已消费上界，优先于 `busy` 判定，不归中、不续期、不改变基准，可附带最新上界。
+ *   - `busy`：自动施工占用设备，须同步消费序号和位移基准，清空手动输入和锁定。
+ *   - `invalid`：内容不合法或设备不支持，须清空全部手动输入和锁定。
  */
 export type SubmitResult =
   | { readonly status: "accepted" }
-  | { readonly status: "rejected"; readonly reason: "stale" | "notConnected" | "busy" };
+  | { readonly status: "rejected"; readonly reason: "stale"; readonly lastSeq?: number }
+  | {
+      readonly status: "rejected";
+      readonly reason: "notConnected" | "busy" | "operating" | "detached" | "invalid";
+    };
 
 export interface ControllerClient {
   /** 返回最近一次收到的状态。状态不变时返回同一个对象。 */
@@ -110,10 +143,14 @@ export interface ControllerClient {
   subscribe(listener: () => void): () => void;
   /** 仅本次调用成功建立并发布中立的新代 connected 后才 resolve；失败、取消或被覆盖必须 reject。 */
   connect(mode: ControlMode): Promise<void>;
+  /** 保持连接切换模式。后端先松开全部输入，期间 `operating` 为 true。 */
+  setMode(mode: ControlMode): Promise<void>;
   /** 松键归中后断开。 */
   disconnect(): Promise<void>;
-  /** 抛出异常表示结果不明，前端会清空输入并重复提交中立快照，直到被接受。 */
+  /** 抛出异常表示结果不明，前端会清空输入、重新申请凭据并提交中立快照，直到被接受。 */
   submit(snapshot: InputSnapshot): Promise<SubmitResult>;
+  /** 原子清空后端手动输入、作废旧凭据并换发新凭据，使旧在途包不能再改动位移基准。 */
+  reattach(): Promise<void>;
   /** 不经过普通输入队列，任何时候都可调用，重复调用无副作用。 */
   emergencyStop(): Promise<StopResult>;
 }

@@ -1,0 +1,417 @@
+//! 外壳里与安全有关的顺序：弹框前松键、关闭窗口握手、重新载入、门禁与退出。
+//! 窗口和对话框由 `main.rs` 提供，测试换成假的。
+//!
+//! 锁顺序：
+//! - `close` 只保护关闭状态机，持有期间从不等待前端回应、对话框或任何设备操作。
+//! - 关闭门禁通过 `Gamepad::set_close_gate` 同步到无锁原子位，因此等待前端核对或弹出关闭提示期间
+//!   均不持有任何设备锁，急停始终立即可用。
+
+use crate::asset_pack::AssetPack;
+use crate::close::{CloseGuard, CloseRequest};
+use crate::error_codes::DesktopIssueCode;
+use crate::gamepad::{
+    Attached, DeviceKind, Gamepad, Mode, Release, ReleaseReport, Submitted, View,
+};
+use crate::workspace::{Failure, OpenOutcome, SaveOutcome, Workspace};
+use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::thread;
+use std::time::Duration;
+
+const DEFAULT_CLOSE_CHECK_TIMEOUT: Duration = Duration::from_millis(200);
+
+/// 系统文件对话框。用户取消时返回空。
+pub trait Dialogs {
+    fn pick_json(&self, title: &str) -> Result<Option<PathBuf>, String>;
+    fn save_json(&self, title: &str, name: &str) -> Result<Option<PathBuf>, String>;
+    fn pick_folder(&self, title: &str) -> Result<Option<PathBuf>, String>;
+}
+/// 正在关闭的窗口。提示都等到用户回答才返回。
+pub trait Closing: Send + Sync + 'static {
+    /// 触发前端未保存状态核对（`pokoloom://close-check`）。
+    fn emit_close_check(&self, token: u64);
+    /// 有没保存的改动或状态不明时询问，返回选中按钮的文字，直接关掉提示时为空。
+    fn ask_discard(&self, description: &str) -> Option<String>;
+    /// 没能确认松键，提醒断电。
+    fn warn_not_released(&self);
+    /// 真正关掉窗口，没关成时返回 false。
+    fn destroy(&self) -> bool;
+}
+
+/// 当前素材包。每次选择都换一个编号，界面拿旧编号读不到新文件夹。
+#[derive(Default)]
+struct PackSlot {
+    id: u32,
+    pack: Option<AssetPack>,
+}
+
+struct CloseState {
+    guard: CloseGuard,
+    pending_window: Option<Arc<dyn Closing>>,
+    cancel_timeout: Option<mpsc::Sender<()>>,
+    warned_release: Option<ReleaseReport>,
+    check_timeout: Duration,
+}
+impl CloseState {
+    fn new(check_timeout: Duration) -> Self {
+        Self {
+            guard: CloseGuard::default(),
+            pending_window: None,
+            cancel_timeout: None,
+            warned_release: None,
+            check_timeout,
+        }
+    }
+    fn cancel_watcher(&mut self) {
+        if let Some(cancel) = self.cancel_timeout.take() {
+            let _ = cancel.send(());
+        }
+    }
+}
+
+pub struct Shell {
+    pub gamepad: Gamepad,
+    workspace: Mutex<Workspace>,
+    pack: Mutex<PackSlot>,
+    close: Mutex<CloseState>,
+}
+
+/// 这些状态都是整体替换，持锁期间崩溃也不会留下半份内容，可以继续使用。
+fn lock<T>(state: &Mutex<T>) -> MutexGuard<'_, T> {
+    state.lock().unwrap_or_else(PoisonError::into_inner)
+}
+fn not_released(code: &str) -> Failure {
+    Failure {
+        file_name: String::new(),
+        code: code.to_owned(),
+        detail: String::new(),
+    }
+}
+
+impl Shell {
+    pub fn new(gamepad: Gamepad) -> Self {
+        Self::with_close_check_timeout(gamepad, DEFAULT_CLOSE_CHECK_TIMEOUT)
+    }
+    pub fn with_close_check_timeout(gamepad: Gamepad, check_timeout: Duration) -> Self {
+        Self {
+            gamepad,
+            workspace: Mutex::default(),
+            pack: Mutex::default(),
+            close: Mutex::new(CloseState::new(check_timeout)),
+        }
+    }
+    pub fn workspace(&self) -> MutexGuard<'_, Workspace> {
+        lock(&self.workspace)
+    }
+    fn sync_gate(&self, state: &CloseState) {
+        self.gamepad
+            .set_close_gate(state.guard.is_asking_or_closing());
+    }
+
+    // ---- 对话框 ----
+
+    /// 系统对话框会禁用整个窗口，急停也按不到，因此先松开全部输入并等待固件确认。
+    /// 没能确认松键、自动施工占用或窗口关闭中均拒绝弹出。
+    fn modal<T>(&self, show: impl FnOnce() -> T) -> Result<T, &'static str> {
+        let _rest = self.gamepad.rest()?;
+        Ok(show())
+    }
+    pub fn open(
+        &self,
+        dialogs: &impl Dialogs,
+        title: &str,
+        load: fn(&mut Workspace, &Path) -> Result<(), Failure>,
+    ) -> Result<OpenOutcome, String> {
+        let path = match self.modal(|| dialogs.pick_json(title)) {
+            Ok(picked) => picked?,
+            Err(code) => {
+                let failure = not_released(code);
+                return Ok(OpenOutcome::Failed { failure });
+            }
+        };
+        let Some(path) = path else {
+            return Ok(OpenOutcome::Cancelled);
+        };
+        let mut workspace = self.workspace();
+        Ok(match load(&mut workspace, &path) {
+            Ok(()) => OpenOutcome::Opened {
+                snapshot: Box::new(workspace.snapshot()),
+            },
+            Err(failure) => OpenOutcome::Failed { failure },
+        })
+    }
+    /// 先校验再选位置：写不出去的内容不必让用户白选一次。覆盖确认由系统对话框负责。
+    pub fn save_blueprint(
+        &self,
+        dialogs: &impl Dialogs,
+        text: &str,
+    ) -> Result<SaveOutcome, String> {
+        let (checked, name) = {
+            let workspace = self.workspace();
+            let name = workspace.blueprint_file_name().unwrap_or("新规划.json");
+            match workspace.check_for_save(text) {
+                Ok(checked) => (checked, name.to_owned()),
+                Err(failure) => return Ok(SaveOutcome::Failed { failure }),
+            }
+        };
+        let path = match self.modal(|| dialogs.save_json("保存蓝图", &name)) {
+            Ok(picked) => picked?,
+            Err(code) => {
+                let failure = not_released(code);
+                return Ok(SaveOutcome::Failed { failure });
+            }
+        };
+        let Some(path) = path else {
+            return Ok(SaveOutcome::Cancelled);
+        };
+        let mut workspace = self.workspace();
+        Ok(match workspace.save_blueprint(&path, checked) {
+            Ok(()) => SaveOutcome::Saved {
+                workspace: Box::new(workspace.view()),
+            },
+            Err(failure) => SaveOutcome::Failed { failure },
+        })
+    }
+    /// 返回之后读取要用的编号；取消时返回空，失败时返回错误码。
+    pub fn open_asset_pack(&self, dialogs: &impl Dialogs) -> Result<Option<u32>, String> {
+        let picked = self.modal(|| dialogs.pick_folder("选择素材包文件夹"))?;
+        let Some(folder) = picked.map_err(|_| DesktopIssueCode::PackNotReadable.as_str())? else {
+            return Ok(None);
+        };
+        let pack =
+            AssetPack::open(&folder).map_err(|_| DesktopIssueCode::PackNotReadable.as_str())?;
+        let mut slot = lock(&self.pack);
+        slot.id += 1;
+        slot.pack = Some(pack);
+        Ok(Some(slot.id))
+    }
+    pub fn asset_pack(&self, id: u32) -> Option<AssetPack> {
+        let slot = lock(&self.pack);
+        slot.pack.clone().filter(|_| slot.id == id)
+    }
+
+    // ---- 受关闭门禁约束的手柄生命周期入口 ----
+
+    pub fn gamepad_attach(&self) -> Attached {
+        self.gamepad.attach()
+    }
+    pub fn gamepad_submit(&self, snapshot: serde_json::Value) -> Submitted {
+        self.gamepad.submit(snapshot)
+    }
+    pub fn gamepad_connect(
+        &self,
+        device: DeviceKind,
+        port: String,
+        mode: Mode,
+    ) -> Result<View, &'static str> {
+        self.gamepad.connect(device, port, mode)
+    }
+    pub fn gamepad_set_mode(&self, mode: Mode) -> Result<(), &'static str> {
+        self.gamepad.set_mode(mode)
+    }
+    pub fn gamepad_host(&self, action: &str) -> Result<(), &'static str> {
+        self.gamepad.host(action)
+    }
+    pub fn gamepad_begin_modal(&self) -> Result<u64, &'static str> {
+        self.gamepad.acquire_modal_hold()
+    }
+    pub fn gamepad_end_modal(&self, id: u64) {
+        self.gamepad.release_modal_hold(id);
+    }
+    /// 急停与断开永不受关闭门禁阻挡。
+    pub fn gamepad_end(&self, emergency: bool) {
+        self.gamepad.end(emergency);
+    }
+    pub fn gamepad_ended(&self) -> Release {
+        self.gamepad.ended()
+    }
+    pub fn gamepad_ports(&self) -> Result<Vec<String>, &'static str> {
+        self.gamepad.ports()
+    }
+
+    // ---- 窗口关闭保护（带会话代际与递增修订号） ----
+
+    /// 前端页面加载或刷新后申请新的关闭保护会话代际。
+    pub fn begin_close_session(&self) -> u64 {
+        lock(&self.close).guard.begin_session()
+    }
+    /// 同步沙盘未保存状态；旧代际或旧修订号自动忽略。
+    pub fn set_unsaved(&self, epoch: u64, revision: u64, unsaved: bool) {
+        lock(&self.close).guard.sync(epoch, revision, unsaved);
+    }
+    /// 前端同步未保存状态失败时标记未知，关闭时保守提示。
+    pub fn mark_unsaved_sync_unknown(&self, epoch: u64) {
+        lock(&self.close).guard.mark_sync_unknown(epoch);
+    }
+    /// 页面开始载入。旧界面来不及松键，由这里清空并回收旧页面残留的前端模态封锁。
+    pub fn page_started(&self) {
+        self.gamepad.detach();
+    }
+    /// 用户要关闭窗口。立即返回：先向前端发起 `pokoloom://close-check` 核对，
+    /// 超时后转入保守提示；等待回应期间不持有设备锁，急停不受阻塞。
+    pub fn close_requested(self: &Arc<Self>, window: impl Closing) {
+        let (token, timeout, cancel_rx, window) = {
+            let mut state = lock(&self.close);
+            if !state.guard.is_idle() {
+                return;
+            }
+            let token = state.guard.begin_check();
+            let window: Arc<dyn Closing> = Arc::new(window);
+            state.pending_window = Some(window.clone());
+            let (tx, rx) = mpsc::channel();
+            state.cancel_watcher();
+            state.cancel_timeout = Some(tx);
+            self.sync_gate(&state);
+            (token, state.check_timeout, rx, window)
+        };
+        window.emit_close_check(token);
+        let shell = self.clone();
+        let spawned = thread::Builder::new()
+            .name("close-check-timeout".into())
+            .spawn(move || {
+                if cancel_rx.recv_timeout(timeout) == Err(mpsc::RecvTimeoutError::Timeout) {
+                    let timed_out = {
+                        let mut state = lock(&shell.close);
+                        if state.guard.timeout_check(token) {
+                            state.cancel_timeout = None;
+                            shell.sync_gate(&state);
+                            let desc = state.guard.prompt_description();
+                            let win = state.pending_window.clone();
+                            Some((desc, win))
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some((desc, Some(win))) = timed_out {
+                        shell.run_ask_and_close(win, desc);
+                    }
+                }
+            });
+        if spawned.is_err() {
+            let fallback = {
+                let mut state = lock(&self.close);
+                if state.guard.timeout_check(token) {
+                    state.cancel_timeout = None;
+                    self.sync_gate(&state);
+                    Some((
+                        state.guard.prompt_description(),
+                        state.pending_window.clone(),
+                    ))
+                } else {
+                    None
+                }
+            };
+            if let Some((desc, Some(win))) = fallback {
+                let shell = self.clone();
+                let _ = thread::Builder::new()
+                    .name("close-fallback".into())
+                    .spawn(move || shell.run_ask_and_close(win, desc));
+            }
+        }
+    }
+    /// 前端回应 `pokoloom://close-check` 后推进关闭流程。
+    pub fn confirm_close_state(
+        self: &Arc<Self>,
+        token: u64,
+        epoch: u64,
+        revision: u64,
+        unsaved: bool,
+    ) {
+        let action = {
+            let mut state = lock(&self.close);
+            if !state.guard.finish_check(token, epoch, unsaved, revision) {
+                return;
+            }
+            state.cancel_watcher();
+            let request = state.guard.request();
+            let desc = state.guard.prompt_description();
+            let win = state.pending_window.clone();
+            if request == CloseRequest::Close {
+                state.guard.begin_closing();
+            }
+            self.sync_gate(&state);
+            (request, desc, win)
+        };
+        let (request, desc, Some(win)) = action else {
+            return;
+        };
+        let shell = self.clone();
+        match request {
+            CloseRequest::Close => {
+                let _ = thread::Builder::new()
+                    .name("close-shutdown".into())
+                    .spawn(move || shell.finish_closing(win));
+            }
+            CloseRequest::Ask => {
+                let _ = thread::Builder::new()
+                    .name("close-ask".into())
+                    .spawn(move || shell.run_ask_and_close(win, desc));
+            }
+            CloseRequest::Wait => {}
+        }
+    }
+    /// 先完成未保存确认，再松键并断开设备。用户选「返回」时保留改动和设备连接。
+    fn run_ask_and_close(&self, window: Arc<dyn Closing>, description: &'static str) {
+        // 弹窗期间暂停手动输入并清空按键，但不断开连接，也不阻塞串口。
+        let hold = self.gamepad.suspend_input();
+        let chosen = window.ask_discard(description);
+        let exit = {
+            let mut state = lock(&self.close);
+            let exit = state.guard.answer(chosen.as_deref());
+            if exit {
+                state.guard.begin_closing();
+            } else {
+                state.pending_window = None;
+            }
+            self.sync_gate(&state);
+            exit
+        };
+        if !exit {
+            drop(hold);
+            return;
+        }
+        self.finish_closing(window);
+        drop(hold);
+    }
+    fn finish_closing(&self, window: Arc<dyn Closing>) {
+        let release = self.gamepad.shut_down();
+        if !matches!(release, None | Some(Release::FirmwareProcessed)) {
+            let report = self.gamepad.last_release();
+            window.warn_not_released();
+            if let Some(report) = report {
+                lock(&self.close).warned_release = Some(report);
+            }
+        }
+        if !window.destroy() {
+            let mut state = lock(&self.close);
+            state.guard.reopen();
+            state.pending_window = None;
+            self.sync_gate(&state);
+        }
+    }
+    /// 不经过窗口关闭的退出也要先松键，且不丢弃未确认松键的结果。
+    pub fn exit(&self) -> Option<Release> {
+        self.exit_with(|_| {})
+    }
+    /// 退出并在存在未曾提醒过的未确认松键结果时调用 `warn`。
+    pub fn exit_with(&self, warn: impl FnOnce(Release)) -> Option<Release> {
+        let release = self.gamepad.shut_down();
+        if let Some(result) = release
+            && result != Release::FirmwareProcessed
+        {
+            let report = self.gamepad.last_release();
+            let already_warned = {
+                let state = lock(&self.close);
+                report.is_some() && state.warned_release == report
+            };
+            if !already_warned {
+                warn(result);
+                if let Some(report) = report {
+                    lock(&self.close).warned_release = Some(report);
+                }
+            }
+        }
+        release
+    }
+}

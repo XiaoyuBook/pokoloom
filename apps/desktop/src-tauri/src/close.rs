@@ -115,11 +115,20 @@ impl CloseGuard {
         self.phase = ClosePhase::Closing;
     }
 
+    /// 窗口没能关掉时复位，允许再次尝试关闭。
+    pub fn reopen(&mut self) {
+        self.asking = false;
+        self.phase = ClosePhase::Idle;
+    }
+
     pub fn revision(&self) -> u64 {
         self.revision
     }
     pub fn is_blocking(&self) -> bool {
         !matches!(self.phase, ClosePhase::Idle) || self.asking
+    }
+    pub fn is_asking_or_closing(&self) -> bool {
+        matches!(self.phase, ClosePhase::Asking | ClosePhase::Closing) || self.asking
     }
     pub fn is_idle(&self) -> bool {
         matches!(self.phase, ClosePhase::Idle)

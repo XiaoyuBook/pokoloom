@@ -11,6 +11,11 @@ export interface EditorHost {
   openAssetPack(): Promise<AssetPackSource | null>;
   /** 提供后，新建的规划交给宿主处理；否则在当前会话里替换，可以撤销。 */
   newPlan?(plan: Plan): Promise<void>;
+  /**
+   * 弹出模态对话框之前调用，抛出异常则不弹出。对话框会挡住宿主的其他按钮，例如急停。
+   * 若返回清理函数，则在对话框关闭或组件卸载时调用以解除后端封锁。
+   */
+  beforeModal?(): Promise<(() => void) | void>;
 }
 
 function pickFiles(setup: (input: HTMLInputElement) => void): Promise<File[]> {

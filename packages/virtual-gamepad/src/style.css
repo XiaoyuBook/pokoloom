@@ -77,6 +77,7 @@
 .pl-link i { width: 10px; height: 10px; border: 2px solid var(--_muted); border-radius: 50%; }
 .pl-link[data-connection="connected"] i { border-color: var(--_ok); background: var(--_ok); }
 .pl-link[data-connection="connecting"] i { border-color: var(--_plan); }
+.pl-link[data-connection="occupied"] i { border-color: var(--_plan); background: var(--_plan); }
 .pl-link[data-connection="stopped"] i { border-color: var(--_plan); border-radius: 0; }
 .pl-modes { display: flex; border: 1px solid var(--_border); border-radius: var(--_radius); overflow: hidden; }
 .pl-modes button { min-height: 32px; padding: 0 14px; border: 0; background: none; cursor: pointer; }

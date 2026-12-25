@@ -134,10 +134,12 @@ export function PackReport({
 export function NewPlanDialog({
   session,
   dialog,
+  onClose,
   onCreate,
 }: {
   session: EditorSession;
   dialog: RefObject<HTMLDialogElement | null>;
+  onClose?: (() => void) | undefined;
   /** 宿主接管新建。不传时在当前会话里替换。 */
   onCreate?: ((plan: Plan) => void) | undefined;
 }) {
@@ -159,7 +161,7 @@ export function NewPlanDialog({
     </label>
   );
   return (
-    <dialog ref={dialog} className="pl-dialog" aria-label="新建规划">
+    <dialog ref={dialog} className="pl-dialog" aria-label="新建规划" onClose={onClose}>
       <form
         method="dialog"
         onSubmit={(e) => {

@@ -1,0 +1,544 @@
+import { GamepadSession } from "@pokoloom/virtual-gamepad";
+import { emit } from "@tauri-apps/api/event";
+import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { App } from "../App";
+import { DeviceController } from "./controller";
+// 由 Rust 测试生成，见 src-tauri/tests/gamepad.rs。
+import views from "./fixtures/gamepad.json";
+import type { GamepadView } from "./types";
+
+type Submitted = { generation: number; attachment: number; seq: number; buttons: string[] };
+type Reply = (args: Record<string, unknown>) => unknown;
+
+const IDLE = views.idle as GamepadView;
+const READY = views.ready as GamepadView;
+
+/** 按 Rust 端的约定回应。状态全部取自 Rust 生成的样例，只改要测的字段。 */
+class Backend {
+  view: GamepadView = { ...IDLE, version: 1 };
+  readonly calls: string[] = [];
+  readonly submitted: Submitted[] = [];
+  readonly replies: Record<string, Reply> = {};
+  resume = { seq: 1, lockId: 0, pointer: { x: 0, y: 0 } };
+  #attachments = 0;
+  #closeEpoch = 0;
+
+  constructor() {
+    vi.stubGlobal("isTauri", true);
+    mockIPC((command, args) => this.#serve(command, args as Record<string, unknown>), { shouldMockEvents: true });
+  }
+
+  set(patch: Partial<GamepadView>): GamepadView {
+    this.view = { ...this.view, ...patch, version: this.view.version + 1 };
+    return this.view;
+  }
+  push(patch: Partial<GamepadView>) {
+    return act(async () => {
+      await emit("gamepad", this.set(patch));
+    });
+  }
+  /** 连上一台设备。 */
+  ready(patch: Partial<GamepadView> = {}) {
+    const { version: _, attempt: _a, ...ready } = READY;
+    const next = {
+      attempt: patch.attempt ?? this.view.attempt,
+      generation: this.view.generation + 1,
+      epoch: this.view.epoch + 1,
+    };
+    return this.push({ ...ready, ...next, ...patch });
+  }
+
+  #serve(command: string, args: Record<string, unknown>): unknown {
+    if (
+      command !== "gamepad_submit" &&
+      command !== "begin_close_session" &&
+      command !== "set_unsaved" &&
+      !command.startsWith("plugin:event")
+    ) {
+      this.calls.push(command);
+    }
+    const reply = this.replies[command];
+    if (reply) return reply(args);
+    const { view } = this;
+    switch (command) {
+      case "get_snapshot":
+        return { workspace: { catalog: null, blueprint: null }, editor: { catalog: null, blueprint: null } };
+      case "begin_close_session":
+        return ++this.#closeEpoch;
+      case "set_unsaved":
+        return undefined;
+      case "gamepad_attach": {
+        const usable = view.connection === "connected" && !view.operating && !view.occupied;
+        const attachment = { id: ++this.#attachments, epoch: view.epoch, ...this.resume };
+        return { state: view, attachment: usable ? attachment : null };
+      }
+      case "gamepad_submit": {
+        const snapshot = args.snapshot as Submitted;
+        this.submitted.push(snapshot);
+        if (snapshot.attachment !== this.#attachments) return { status: "rejected", reason: "detached" };
+        return { status: "accepted" };
+      }
+      case "gamepad_ports":
+        return ["COM12", "COM3"];
+      case "gamepad_connect":
+        return this.set({
+          connection: "connecting",
+          attempt: view.attempt + 1,
+          mode: args.mode as GamepadView["mode"],
+          device: args.device as GamepadView["device"],
+          error: null,
+        });
+      case "gamepad_ended":
+        return "firmwareProcessed";
+      default:
+        return undefined;
+    }
+  }
+}
+
+let backend: Backend;
+let devices: DeviceController;
+let session: GamepadSession;
+const open = async () => {
+  devices = new DeviceController();
+  session = new GamepadSession(devices);
+  await waitFor(() => expect(devices.getDevices().view).not.toBeNull());
+};
+
+beforeEach(() => {
+  vi.stubGlobal("scrollTo", () => {});
+  vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
+  localStorage.clear();
+  backend = new Backend();
+});
+afterEach(() => {
+  cleanup();
+  session.dispose();
+  clearMocks();
+  vi.unstubAllGlobals();
+  vi.useRealTimers();
+});
+
+describe("手柄通道", () => {
+  it("启动时只订阅和取状态，不列端口，更不连接", async () => {
+    await open();
+    expect(backend.calls).toEqual(["gamepad_attach"]);
+    expect(session.getView()).toMatchObject({ ready: false, controller: { connection: "disconnected", device: null } });
+  });
+
+  it("取状态期间收到的推送不会被较旧的快照盖掉", async () => {
+    let answer!: (value: unknown) => void;
+    const old = backend.view;
+    backend.replies.gamepad_attach = () => new Promise((resolve) => (answer = resolve));
+    devices = new DeviceController();
+    session = new GamepadSession(devices);
+    await waitFor(() => expect(answer).toBeTruthy());
+    await backend.push({ error: "link_lost" });
+    await act(async () => answer({ state: old, attachment: null }));
+    expect(devices.getState().error).toMatch(/连接中断/);
+    // 乱序到达的推送同样丢弃。
+    await emit("gamepad", { ...old, error: "device_timeout" });
+    expect(devices.getState().error).toMatch(/连接中断/);
+  });
+
+  it("界面重新载入时，从后端给的续接点继续", async () => {
+    backend.view = { ...READY, version: 5, generation: 3, epoch: 8 };
+    backend.resume = { seq: 700, lockId: 41, pointer: { x: 5000, y: -9 } };
+    await open();
+    await waitFor(() => expect(session.getView().ready).toBe(true));
+    session.setLockMode(true);
+    session.press("pointer:1", "zl");
+    expect(backend.submitted.at(-1)).toMatchObject({
+      generation: 3,
+      attachment: 1,
+      seq: 702,
+      pointer: { x: 5000, y: -9 },
+      locks: [{ id: 42, button: "zl" }],
+    });
+  });
+
+  it("急停后重连：gamepad_connect 立即返回、新代 connected 后到最终可用；失败或取消则保持禁用", async () => {
+    await open();
+    devices.select({ kind: "simulated", port: null });
+    await backend.ready({ device: "simulated" });
+    await waitFor(() => expect(session.getView().ready).toBe(true));
+
+    // 急停后重连，先收到 connecting，稍后事件推送新代 connected。
+    backend.replies.gamepad_ended = async () => {
+      await emit(
+        "gamepad",
+        backend.set({
+          connection: "stopped",
+          release: {
+            generation: backend.view.generation,
+            cause: "emergencyStop",
+            result: "firmwareProcessed",
+            holdsOnLinkLoss: false,
+          },
+        }),
+      );
+      return "firmwareProcessed";
+    };
+    await session.emergencyStop();
+    expect(session.getView()).toMatchObject({ ready: false, stop: { cause: "emergencyStop" } });
+
+    // 第一次重连失败：告警保留，仍不可输入。
+    let settled = false;
+    const failed = session.connect("gamepad").then(() => {
+      settled = true;
+    });
+    await waitFor(() => expect(devices.getState().connection).toBe("connecting"));
+    expect(settled).toBe(false);
+    await backend.push({ connection: "disconnected", error: "port_unavailable" });
+    await failed;
+    expect(session.getView()).toMatchObject({
+      ready: false,
+      notice: "commandFailed",
+      stop: { cause: "emergencyStop", result: "firmwareProcessed" },
+    });
+
+    // 第二次重连成功：等到新代 connected 且中立被接受后才解除急停。
+    const recovered = session.connect("gamepad");
+    await waitFor(() => expect(devices.getState().connection).toBe("connecting"));
+    await backend.ready({ device: "simulated", mode: "gamepad" });
+    await recovered;
+    await waitFor(() => expect(session.getView()).toMatchObject({ ready: true, stop: null }));
+  });
+
+  it("连接成功事件早于 gamepad_connect IPC 返回时也能按 attempt 正常完成", async () => {
+    await open();
+    devices.select({ kind: "simulated", port: null });
+    let resolveConnect!: (view: GamepadView) => void;
+    backend.replies.gamepad_connect = (args) => {
+      const started = backend.set({
+        connection: "connecting",
+        attempt: backend.view.attempt + 1,
+        mode: args.mode as GamepadView["mode"],
+        device: args.device as GamepadView["device"],
+        error: null,
+      });
+      return new Promise<GamepadView>((resolve) => {
+        resolveConnect = () => resolve(started);
+      });
+    };
+    const connecting = session.connect("gamepad");
+    await waitFor(() => expect(resolveConnect).toBeTruthy());
+    // 事件先于 invoke 返回到达前端。
+    await backend.ready({ device: "simulated", mode: "gamepad" });
+    await act(async () => resolveConnect(backend.view));
+    await connecting;
+    await waitFor(() => expect(session.getView().ready).toBe(true));
+  });
+
+  it("急停未送达时，迟到的新代 connected 不能恢复输入或吞掉告警", async () => {
+    await open();
+    devices.select({ kind: "simulated", port: null });
+    const connecting = session.connect("gamepad");
+    await waitFor(() => expect(devices.getState().connection).toBe("connecting"));
+    backend.replies.gamepad_end = () => {
+      throw "ipc_failed";
+    };
+    expect(await session.emergencyStop()).toBe("unconfirmed");
+    expect(session.getView().stop).toEqual({
+      phase: "done",
+      cause: "emergencyStop",
+      result: "unconfirmed",
+    });
+    // 后端未收到急停，连接迟到完成并推送新代 connected。
+    await backend.ready({ device: "simulated", mode: "gamepad" });
+    await connecting;
+    await waitFor(() => expect(devices.getState().connection).toBe("connected"));
+    session.press("key", "a");
+    expect(session.getView()).toMatchObject({
+      ready: false,
+      stop: { phase: "done", cause: "emergencyStop", result: "unconfirmed" },
+    });
+    expect(backend.submitted.every((s) => s.buttons.length === 0)).toBe(true);
+  });
+
+  it("设备操作或占用结束后重新接管；被别的界面接走时不抢回来", async () => {
+    await open();
+    await backend.ready();
+    await waitFor(() => expect(session.getView().ready).toBe(true));
+    session.press("pointer:1", "a");
+    await backend.push({ operating: true });
+    expect(session.getView()).toMatchObject({ ready: false, input: { buttons: [] } });
+    await backend.push({ operating: false, epoch: backend.view.epoch + 1 });
+    await waitFor(() => expect(session.getView().ready).toBe(true));
+    expect(backend.submitted.at(-1)).toMatchObject({ attachment: 3, buttons: [] });
+
+    const attaches = () => backend.calls.filter((name) => name === "gamepad_attach").length;
+    const before = attaches();
+    let submits = 0;
+    backend.replies.gamepad_submit = () => {
+      submits += 1;
+      return { status: "rejected", reason: "detached" };
+    };
+    session.press("pointer:1", "a");
+    await waitFor(() => expect(session.getView().notice).toBe("detached"));
+    const sent = submits;
+    await backend.push({ locks: [] });
+    expect(session.getView().ready).toBe(false);
+    expect(attaches()).toBe(before);
+    expect(submits).toBe(sent);
+  });
+
+  it("状态可用但后端没给凭据时，等下一次变化，不反复请求", async () => {
+    await open();
+    let asked = 0;
+    backend.replies.gamepad_attach = () => {
+      // 避免出错时测试一直循环。
+      if (++asked > 5) throw "looping";
+      return { state: backend.view, attachment: null };
+    };
+    await backend.ready();
+    await backend.push({ locks: [] });
+    expect(asked).toBe(1);
+    delete backend.replies.gamepad_attach;
+    await backend.push({ epoch: backend.view.epoch + 1 });
+    await waitFor(() => expect(session.getView().ready).toBe(true));
+  });
+
+  it("接管的回复乱序时只用编号最大的凭据", async () => {
+    await open();
+    const waiting: (() => void)[] = [];
+    let id = 0;
+    const attach = () => ({ state: backend.view, attachment: { id: ++id, epoch: backend.view.epoch, ...backend.resume } });
+    backend.replies.gamepad_attach = () => {
+      const reply = attach();
+      return new Promise((resolve) => waiting.push(() => resolve(reply)));
+    };
+    backend.replies.gamepad_submit = ({ snapshot }) =>
+      (snapshot as Submitted).attachment === id ? { status: "accepted" } : { status: "rejected", reason: "detached" };
+    await backend.ready();
+    await backend.push({ epoch: backend.view.epoch + 1 });
+    expect(waiting).toHaveLength(2);
+    for (const answer of waiting.reverse()) await act(async () => answer());
+    await waitFor(() => expect(session.getView().ready).toBe(true));
+    expect(devices.getState().attachment?.id).toBe(2);
+    session.press("pointer:1", "a");
+    await act(async () => {});
+    expect(session.getView()).toMatchObject({ notice: null, input: { buttons: ["a"] } });
+  });
+
+  it("断线的推送丢失时，提交被拒后补取一次状态", async () => {
+    await open();
+    await backend.ready();
+    await waitFor(() => expect(session.getView().ready).toBe(true));
+    const attaches = () => backend.calls.filter((name) => name === "gamepad_attach").length;
+    const before = attaches();
+    const refuse = () => {
+      // 避免出错时测试一直循环。
+      if (attaches() > before + 5) throw "looping";
+      return { status: "rejected", reason: "notConnected" };
+    };
+    backend.replies.gamepad_submit = refuse;
+    // 后端还没来得及更新状态时也不反复请求。
+    session.press("pointer:1", "a");
+    await waitFor(() => expect(attaches()).toBe(before + 1));
+    session.press("pointer:1", "b");
+    await act(async () => {});
+    expect(attaches()).toBe(before + 1);
+
+    delete backend.replies.gamepad_submit;
+    await backend.ready();
+    await waitFor(() => expect(session.getView().ready).toBe(true));
+    backend.replies.gamepad_submit = refuse;
+    backend.set({ connection: "disconnected", capabilities: null, error: "link_lost" });
+    session.press("pointer:1", "a");
+    await waitFor(() => expect(devices.getState().connection).toBe("disconnected"));
+    expect(devices.getState().error).toMatch(/连接中断/);
+  });
+
+  it("设备报告的限制原样交给手柄界面", async () => {
+    await open();
+    const limits = { holdsOnLinkLoss: true, unsupportedReason: "没有这些按键" };
+    await backend.ready({ capabilities: { ...READY.capabilities!, buttons: ["a"], ...limits } });
+    expect(devices.getState().device?.capabilities).toMatchObject({ buttons: ["a"], ...limits });
+    await backend.ready();
+    expect(devices.getState().device?.capabilities).not.toHaveProperty("unsupportedReason");
+  });
+
+  it("急停先发出再取结果，后端没有响应时算无法确认", async () => {
+    await open();
+    await backend.ready();
+    const flags: unknown[] = [];
+    const before = backend.calls.length;
+    backend.replies.gamepad_end = ({ emergency }) => void flags.push(emergency);
+    expect(await session.emergencyStop()).toBe("firmwareProcessed");
+    expect(backend.calls.slice(before)).toEqual(["gamepad_end", "gamepad_ended"]);
+    expect(flags).toEqual([true]);
+    backend.replies.gamepad_end = () => {
+      throw "crashed";
+    };
+    expect(await session.emergencyStop()).toBe("unconfirmed");
+  });
+
+  /** 与 `src-tauri/tests/gamepad.rs` 共用：Rust 用它核对开发板收到的报文。改动后用 `UPDATE_FIXTURES=1` 重新生成。 */
+  it("生成后端测试使用的快照样例", async () => {
+    await open();
+    vi.useFakeTimers();
+    backend.resume = { ...backend.resume, seq: 10 };
+    await backend.ready({ mode: "pointer" });
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(session.getView().ready).toBe(true);
+    backend.submitted.length = 0;
+    for (const button of READY.capabilities!.buttons) {
+      session.press("pointer:1", button);
+      session.release("pointer:1");
+    }
+    session.setLockMode(true);
+    session.press("pointer:1", "zl");
+    session.startStick("pointer:2", "left", -1, 0);
+    session.startStick("pointer:3", "right", 0.6, 0.8);
+    session.startPointer("pointer:4");
+    session.movePointer("pointer:4", 120, -45);
+    await act(() => vi.advanceTimersByTimeAsync(20));
+    session.releaseAll();
+    const actual = backend.submitted.map((snapshot) => ({ ...snapshot, generation: 0, attachment: 0 }));
+    const path = "src/api/fixtures/gamepad-snapshots.json";
+    if (process.env.UPDATE_FIXTURES || !existsSync(path)) {
+      writeFileSync(path, `[\n${actual.map((snapshot) => `  ${JSON.stringify(snapshot)}`).join(",\n")}\n]\n`);
+    }
+    expect(actual).toEqual(JSON.parse(readFileSync(path, "utf8")));
+  });
+});
+
+describe("设备界面", () => {
+  const show = async () => {
+    location.hash = "#/gamepad";
+    await open();
+    render(<App gamepad={session} devices={devices} />);
+  };
+  const click = (name: string | RegExp) => userEvent.click(screen.getByRole("button", { name }));
+  const connect = () => screen.getByRole<HTMLButtonElement>("button", { name: "连接" });
+
+  it("默认不选设备；选好类型和端口后才能连接，端口名只出现在选择框里", async () => {
+    let request: unknown;
+    await show();
+    expect(screen.getByLabelText<HTMLSelectElement>("设备类型").value).toBe("");
+    expect(connect().disabled).toBe(true);
+    await userEvent.selectOptions(screen.getByLabelText("设备类型"), "twinjoy");
+    const port = await screen.findByLabelText<HTMLSelectElement>("串口");
+    await waitFor(() => expect(port.disabled).toBe(false));
+    expect([...port.options].map((option) => option.textContent)).toEqual(["请选择", "COM3", "COM12"]);
+    expect(connect().disabled).toBe(true);
+    await userEvent.selectOptions(port, "COM12");
+    expect(backend.calls).not.toContain("gamepad_connect");
+    backend.replies.gamepad_connect = (args) => {
+      request = args;
+      return backend.set({
+        connection: "connecting",
+        attempt: backend.view.attempt + 1,
+        mode: args.mode as GamepadView["mode"],
+        device: "twinjoy",
+      });
+    };
+    await userEvent.click(connect());
+    expect(request).toEqual({ device: "twinjoy", port: "COM12", mode: "gamepad" });
+    expect(screen.queryByLabelText("串口")).toBeNull();
+    expect(within(screen.getByLabelText("设备状态")).getByText("正在连接")).toBeTruthy();
+    await backend.ready();
+    devices.select(null);
+    expect(devices.getDevices().choice).toEqual({ kind: "twinjoy", port: "COM12" });
+    expect(await screen.findByText(/左右手柄都已连接/)).toBeTruthy();
+    expect(document.body.textContent).not.toContain("COM12");
+    expect(JSON.stringify({ ...localStorage })).not.toContain("COM12");
+  });
+
+  it("端口拔掉后刷新，不会留着旧选择", async () => {
+    await show();
+    await userEvent.selectOptions(screen.getByLabelText("设备类型"), "twinjoy");
+    const port = await screen.findByLabelText("串口");
+    await screen.findByRole("option", { name: "COM3" });
+    await userEvent.selectOptions(port, "COM3");
+    expect(connect().disabled).toBe(false);
+    backend.replies.gamepad_ports = () => [];
+    await click("刷新串口");
+    expect(await screen.findByText(/没有找到串口/)).toBeTruthy();
+    expect(connect().disabled).toBe(true);
+    backend.replies.gamepad_ports = () => {
+      throw "port_list_failed";
+    };
+    await click("刷新串口");
+    expect(await screen.findByText(/没能列出串口/)).toBeTruthy();
+  });
+
+  it("模拟设备始终标注", async () => {
+    await show();
+    await userEvent.selectOptions(screen.getByLabelText("设备类型"), "simulated");
+    expect(screen.queryByLabelText("串口")).toBeNull();
+    expect(screen.getByText("模拟设备", { selector: ".pl-tag" })).toBeTruthy();
+    await userEvent.click(connect());
+    await backend.ready({ device: "simulated" });
+    expect(within(screen.getByLabelText("设备状态")).getByText(/已连接.*模拟设备/)).toBeTruthy();
+    expect(screen.getByText("模拟设备", { selector: ".pl-tag" })).toBeTruthy();
+  });
+
+  it("连接失败和断线时说明原因与处理办法，不显示错误码", async () => {
+    await show();
+    await backend.push({ error: "port_unavailable" });
+    expect(screen.getByText(/打不开这个串口.*关闭占用的程序/)).toBeTruthy();
+    await backend.push(views.lost as GamepadView);
+    expect(screen.getByRole("alert").textContent).toContain("连接中断：无法确认是否松键");
+    expect(screen.getByText(/与设备的连接中断。检查连接线/)).toBeTruthy();
+    expect(document.body.textContent).not.toMatch(/link_lost|port_unavailable/);
+  });
+
+  it("自动施工占用时说明，手柄停用，急停仍可用", async () => {
+    await show();
+    await backend.ready({ occupied: true });
+    expect(within(screen.getByLabelText("设备状态")).getByText("自动施工占用中")).toBeTruthy();
+    expect(screen.getByText(/自动施工正在使用设备/)).toBeTruthy();
+    expect(session.getView().ready).toBe(false);
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: /急停/ }).disabled).toBe(false);
+  });
+
+  it("设备操作或卡写期间只提示正在尝试松键，不宣告按键已松开", async () => {
+    await show();
+    await backend.ready({ operating: true });
+    const notice = screen.getByText(/已清除本地输入并正在尝试松键/);
+    expect(notice).toBeTruthy();
+    expect(notice.textContent).not.toContain("已松开");
+  });
+
+  it("影响主机连接的操作先说明后果，确认后才发送", async () => {
+    let action: unknown;
+    backend.replies.gamepad_host = (args) => {
+      action = args.action;
+      throw "host_online";
+    };
+    await show();
+    await backend.ready();
+    await userEvent.click(screen.getByText("设备操作"));
+    await click("唤醒主机");
+    const ask = screen.getByRole("group", { name: "确认唤醒主机" });
+    expect(action).toBeUndefined();
+    await userEvent.click(within(ask).getByRole("button", { name: "返回" }));
+    expect(action).toBeUndefined();
+    await click("唤醒主机");
+    await userEvent.click(
+      within(screen.getByRole("group", { name: "确认唤醒主机" })).getByRole("button", { name: "唤醒主机" }),
+    );
+    expect(action).toBe("wake");
+    expect(await screen.findByText(/主机已经连接，不需要唤醒/)).toBeTruthy();
+  });
+
+  it("页面失焦和切页不断开设备，只松开未锁定的按键", async () => {
+    await show();
+    await backend.ready();
+    await waitFor(() => expect(session.getView().ready).toBe(true));
+    fireEvent.keyDown(document.body, { code: "KeyO" });
+    expect(session.getView().input.buttons).toHaveLength(1);
+    fireEvent.blur(window);
+    expect(session.getView().input.buttons).toEqual([]);
+    location.hash = "#/home";
+    await screen.findByRole("heading", { level: 1, name: "首页" });
+    expect(backend.calls).not.toContain("gamepad_end");
+    expect(session.getView().ready).toBe(true);
+  });
+});

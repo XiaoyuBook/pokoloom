@@ -7,6 +7,7 @@ const CONNECTION_LABELS = {
   disconnected: "未连接",
   connecting: "正在连接",
   connected: "已连接",
+  occupied: "自动施工占用中",
   stopped: "急停后已停用",
 } as const;
 
@@ -15,9 +16,17 @@ export interface ConnectionSummary {
   readonly label: string;
 }
 
-export function describeConnection({ controller: { connection }, stop }: SessionView): ConnectionSummary {
+export function describeConnection({ controller: { connection, occupied }, stop }: SessionView): ConnectionSummary {
   // 急停之后连接可能仍在，但必须重新连接才能继续。
-  const state = connection === "connected" && stop !== null ? "stopped" : connection;
+  const halted = stop !== null && (stop.phase === "pending" || stop.cause === "emergencyStop");
+  const state =
+    connection !== "connected"
+      ? connection
+      : halted
+        ? "stopped"
+        : occupied
+          ? "occupied"
+          : connection;
   return { state, label: CONNECTION_LABELS[state] };
 }
 
@@ -48,6 +57,11 @@ const STOP_TEXT: Record<StopResult, { title: string; next: string }> = {
     next: "设备可能仍按着键。请立即断开设备电源，再重新连接。",
   },
 };
+/** 断线后不会自己松键的设备，没确认松键就等于还按着。 */
+const HOLDING_TEXT = {
+  title: "按键很可能还按着",
+  next: "这个设备断线后不会自己松键。请立即断开设备电源，再重新连接。",
+};
 const CAUSE_TEXT = { emergencyStop: "急停", disconnect: "断开", linkLost: "连接中断" } as const;
 
 export interface StopReport {
@@ -62,8 +76,8 @@ export function describeStop({ stop }: SessionView): StopReport | null {
   if (stop.phase === "pending") {
     return { result: "pending", title: "急停：正在等待设备回应", next: "还不能确定按键已松开。" };
   }
-  const { cause, result } = stop;
+  const { cause, result, holdsOnLinkLoss } = stop;
   if (cause === "disconnect" && result === "firmwareProcessed") return null;
-  const { title, next } = STOP_TEXT[result];
+  const { title, next } = result === "unconfirmed" && holdsOnLinkLoss ? HOLDING_TEXT : STOP_TEXT[result];
   return { result, title: `${CAUSE_TEXT[cause]}：${title}`, next };
 }

@@ -1,6 +1,7 @@
 import {
   MAX_LOCK_MS,
   type ControllerButton,
+  type InputAttachment,
   type InputSnapshot,
   type StickPosition,
   type StickSide,
@@ -23,7 +24,7 @@ export interface Lock {
   readonly expiresAt: number;
 }
 
-export type InputBody = Omit<InputSnapshot, "generation" | "seq">;
+export type InputBody = Omit<InputSnapshot, "generation" | "attachment" | "seq" | "hidden">;
 
 export const CENTER: StickPosition = { x: 0, y: 0 };
 const OPPOSITES = [["up", "down"], ["left", "right"]] as const;
@@ -54,11 +55,16 @@ export class InputHub {
   #pointer = { x: 0, y: 0 };
   #nextLockId = 1;
 
-  /** 新连接：清空一切，并按设备能力限定可用按键。 */
-  reset(supported: Iterable<ControllerButton> = this.#supported, pointer = { x: 0, y: 0 }): void {
+  /** 重新接管：清空一切，从续接点开始编号和累计，并按设备能力限定可用按键。 */
+  reset(
+    supported: Iterable<ControllerButton> = this.#supported,
+    from: Pick<InputAttachment, "lockId" | "pointer"> = { lockId: 0, pointer: { x: 0, y: 0 } },
+    keepLockFloor = false,
+  ): void {
     this.clear();
     this.#supported = new Set(supported);
-    this.setPointer(pointer);
+    this.setPointer(from.pointer);
+    this.#nextLockId = keepLockFloor ? Math.max(this.#nextLockId, from.lockId + 1) : from.lockId + 1;
   }
 
   setPointer(pointer: InputBody["pointer"]): void {

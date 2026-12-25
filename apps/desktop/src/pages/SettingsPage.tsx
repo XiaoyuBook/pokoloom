@@ -25,11 +25,10 @@ export function SettingsPage({ theme, onTheme }: Props) {
         ))}
       </fieldset>
       <ComingSoon
-        title="设备连接"
+        title="采集画面"
         plans={[
           "选择采集卡，查看实时画面",
-          "选择输入设备并测试连接",
-          "接通后，顶部显示真实的设备状态，急停随之可用",
+          "接通后，顶部显示真实的画面状态",
         ]}
       />
     </>

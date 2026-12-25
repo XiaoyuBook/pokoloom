@@ -10,11 +10,12 @@ import { App } from "./App";
 import catalogFile from "../../../tools/catalog/samples/catalog.sample.json";
 import furnitureFile from "../../../examples/blueprint_rotating_furniture.json";
 import groundFile from "../../../examples/blueprint_m1_ground_10x10.json";
-import { createController } from "./api";
+import { DeviceController } from "./api";
 import type { BlueprintView, Snapshot, Workspace } from "./api";
-// 由 Rust 测试生成，见 src-tauri/tests/workspace.rs。
+// 由 Rust 测试生成，见 src-tauri/tests/workspace.rs 与 src-tauri/tests/gamepad.rs。
 import broken from "./api/fixtures/broken-blueprint.json";
 import furniture from "./api/fixtures/furniture.json";
+import gamepadViews from "./api/fixtures/gamepad.json";
 import ground from "./api/fixtures/ground.json";
 import mismatched from "./api/fixtures/mismatched-blueprint.json";
 import unchecked from "./api/fixtures/unchecked.json";
@@ -43,25 +44,34 @@ function desktop(start: Snapshot, replies: Record<string, Reply> = {}) {
     if (command === "get_snapshot") return start;
     if (command === "begin_close_session") return replies[command]?.(known) ?? ++epoch;
     if (command === "set_unsaved") return replies[command]?.(known) ?? undefined;
+    if (command === "gamepad_attach" && !replies[command]) return { state: gamepadViews.idle, attachment: null };
+    if (command === "gamepad_begin_modal" && !replies[command]) return 1;
+    if (command === "gamepad_end_modal" && !replies[command]) return undefined;
     if (command === "plugin:event|listen") return 1;
     if (command === "plugin:event|unlisten") return undefined;
     const reply = replies[command];
     if (!reply) throw new Error(`没有预期的命令 ${command}`);
     return reply(known);
-  });
+  }, { shouldMockEvents: true });
   return {
     calls,
     names: () =>
       calls
         .map(([name]) => name)
-        .filter((n) => n !== "set_unsaved" && n !== "begin_close_session" && !n.startsWith("plugin:event")),
+        .filter(
+          (n) =>
+            n !== "set_unsaved" &&
+            n !== "begin_close_session" &&
+            !n.startsWith("gamepad_") &&
+            !n.startsWith("plugin:event"),
+        ),
   };
 }
 
 let gamepad: GamepadSession;
-const start = (client: ControllerClient = createController()) => {
+const start = (client: ControllerClient = new DeviceController()) => {
   gamepad = new GamepadSession(client);
-  return render(<App gamepad={gamepad} />);
+  return render(<App gamepad={gamepad} devices={client instanceof DeviceController ? client : undefined} />);
 };
 async function show(route: string, client?: ControllerClient) {
   location.hash = `#/${route}`;
@@ -503,6 +513,41 @@ describe("岛屿沙盘", () => {
     expect(document.body.textContent).not.toContain("pack_not_readable");
   });
 
+  it("弹出新建对话框前持有后端模态封锁，关闭后释放，拒绝时不弹出", async () => {
+    const steps: string[] = [];
+    let allow: "ok" | "unreleased" | "occupied" = "unreleased";
+    HTMLDialogElement.prototype.showModal = () => void steps.push("dialog");
+    desktop(FURNITURE, {
+      gamepad_begin_modal: () => {
+        steps.push("begin");
+        if (allow === "unreleased") throw "input_not_released";
+        if (allow === "occupied") throw "device_occupied";
+        return 7;
+      },
+      gamepad_end_modal: ({ id }) => {
+        steps.push(`end:${String(id)}`);
+      },
+    });
+    await show("island");
+    await waitFor(() => expect(editor()).toBeTruthy());
+
+    await click("新建");
+    expect(await screen.findByText(/没能确认按键已松开/)).toBeTruthy();
+    expect(steps).toEqual(["begin"]);
+
+    allow = "occupied";
+    await click("新建");
+    expect(await screen.findByText(/自动施工正在使用设备/)).toBeTruthy();
+    expect(steps).toEqual(["begin", "begin"]);
+
+    allow = "ok";
+    await click("新建");
+    await waitFor(() => expect(steps).toEqual(["begin", "begin", "begin", "dialog"]));
+    // 对话框打开期间未提前释放；关闭后才调用 gamepad_end_modal。
+    fireEvent(document.querySelector(".pl-dialog")!, new Event("close"));
+    await waitFor(() => expect(steps).toEqual(["begin", "begin", "begin", "dialog", "end:7"]));
+  });
+
   it("目录不匹配时说明原因，蓝图仓库仍可查看", async () => {
     const file = { ...furnitureFile, catalog_ref: { ...furnitureFile.catalog_ref, catalog_version: "2.0.0" } };
     const { names } = desktop(snapshot({ ...furniture, blueprint: mismatched }, file), {
@@ -548,10 +593,11 @@ describe("岛屿沙盘", () => {
 describe("输入设备", () => {
   const stop = () => screen.getByRole<HTMLButtonElement>("button", { name: /急停/ });
 
-  it("后端未接入时手柄页不能连接，也不冒充模拟设备", () => {
+  it("浏览器里不能连接，也不冒充模拟设备", () => {
     location.hash = "#/gamepad";
     start();
-    expect(screen.getByText(/还没有接入输入设备/)).toBeTruthy();
+    expect(screen.getByText(/连接设备需要桌面软件/)).toBeTruthy();
+    expect(screen.queryByLabelText("设备类型")).toBeNull();
     expect(screen.getByRole<HTMLButtonElement>("button", { name: "连接" }).disabled).toBe(true);
     expect(screen.queryByText(/模拟设备/)).toBeNull();
   });

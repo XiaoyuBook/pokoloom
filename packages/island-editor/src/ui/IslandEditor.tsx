@@ -36,6 +36,14 @@ export function IslandEditor({ session, host = browserHost, assetPack = null }: 
   const viewport = useRef<HTMLDivElement>(null);
   const view = useRef<IslandView | null>(null);
   const newPlan = useRef<HTMLDialogElement>(null);
+  const modalHold = useRef<(() => void) | null>(null);
+  const modalOpening = useRef(false);
+  const releaseModalHold = () => {
+    const release = modalHold.current;
+    modalHold.current = null;
+    release?.();
+  };
+  useEffect(() => () => releaseModalHold(), []);
   const [source, setSource] = useState<AssetPackSource | null>(assetPack);
   const [given, setGiven] = useState(assetPack);
   const [pack, setPack] = useState<AssetPack | null>(null);
@@ -280,7 +288,30 @@ export function IslandEditor({ session, host = browserHost, assetPack = null }: 
               type="button"
               className="pl-button"
               title="新建规划"
-              onClick={() => newPlan.current?.showModal()}
+              onClick={() => {
+                if (modalOpening.current || newPlan.current?.open) return;
+                modalOpening.current = true;
+                void run("新建", async () => {
+                  try {
+                    const release = await host.beforeModal?.();
+                    const dialog = newPlan.current;
+                    if (!dialog || dialog.open || !dialog.isConnected) {
+                      release?.();
+                      return;
+                    }
+                    releaseModalHold();
+                    modalHold.current = release ?? null;
+                    try {
+                      dialog.showModal();
+                    } catch (cause) {
+                      releaseModalHold();
+                      throw cause;
+                    }
+                  } finally {
+                    modalOpening.current = false;
+                  }
+                });
+              }}
             >
               <Icon name="create" />
               <span>新建</span>
@@ -362,6 +393,7 @@ export function IslandEditor({ session, host = browserHost, assetPack = null }: 
         <NewPlanDialog
           session={session}
           dialog={newPlan}
+          onClose={releaseModalHold}
           onCreate={host.newPlan && ((plan) => void run("新建", () => host.newPlan!(plan)))}
         />
       </div>

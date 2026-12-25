@@ -164,4 +164,42 @@ describe("编辑器界面", () => {
     await click("撤销");
     expect(session.state.plan.pieces.size).toBe(0);
   });
+
+  it("弹出新建模态框前等待 beforeModal，关闭或卸载时释放封锁", async () => {
+    const events: string[] = [];
+    HTMLDialogElement.prototype.showModal = () => void events.push("showModal");
+    let allow = false;
+    const beforeModal = vi.fn(async () => {
+      events.push("beforeModal");
+      if (!allow) throw new Error("未确认松键");
+      return () => void events.push("release");
+    });
+    await act(async () => root.render(<IslandEditor session={session} host={{ ...host, beforeModal }} />));
+    await click("新建");
+    expect(events).toEqual(["beforeModal"]);
+    expect(container.querySelector(".pl-message")?.textContent).toContain("未确认松键");
+
+    allow = true;
+    await click("新建");
+    expect(events).toEqual(["beforeModal", "beforeModal", "showModal"]);
+    // 对话框打开期间不提前释放，关闭后才释放。
+    await act(async () => {
+      container.querySelector("dialog")!.dispatchEvent(new Event("close"));
+    });
+    expect(events).toEqual(["beforeModal", "beforeModal", "showModal", "release"]);
+
+    // 打开期间卸载组件也必须释放封锁。
+    await click("新建");
+    expect(events).toEqual(["beforeModal", "beforeModal", "showModal", "release", "beforeModal", "showModal"]);
+    await act(async () => root.unmount());
+    expect(events).toEqual([
+      "beforeModal",
+      "beforeModal",
+      "showModal",
+      "release",
+      "beforeModal",
+      "showModal",
+      "release",
+    ]);
+  });
 });

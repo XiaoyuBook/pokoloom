@@ -5,5 +5,7 @@
 pub mod asset_pack;
 pub mod close;
 pub mod error_codes;
+pub mod gamepad;
+pub mod shell;
 pub mod view;
 pub mod workspace;

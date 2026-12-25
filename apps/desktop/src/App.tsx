@@ -1,6 +1,7 @@
 import type { GamepadSession } from "@pokoloom/virtual-gamepad";
 import { useEffect, useRef } from "react";
 import type { ReactNode } from "react";
+import type { DeviceController } from "./api";
 import { StatusBar, StopResultBanner } from "./components/StatusBar";
 import { UnsavedDialog } from "./components/UnsavedDialog";
 import { BlueprintsPage } from "./pages/BlueprintsPage";
@@ -15,7 +16,13 @@ import type { RouteId } from "./routes";
 import { useTheme } from "./theme";
 import { useWorkspace } from "./useWorkspace";
 
-export function App({ gamepad }: { gamepad: GamepadSession }) {
+interface Props {
+  gamepad: GamepadSession;
+  /** 选择设备用。测试里只给会话时不显示设备面板。 */
+  devices?: DeviceController | undefined;
+}
+
+export function App({ gamepad, devices }: Props) {
   const route = useRoute();
   const files = useWorkspace();
   const [theme, setTheme] = useTheme();
@@ -37,7 +44,7 @@ export function App({ gamepad }: { gamepad: GamepadSession }) {
     blueprints: <BlueprintsPage files={files} />,
     build: <BuildPage />,
     materials: <MaterialsPage files={files} />,
-    gamepad: <GamepadPage session={gamepad} />,
+    gamepad: <GamepadPage session={gamepad} devices={devices} />,
     settings: <SettingsPage theme={theme} onTheme={setTheme} />,
   };
 

@@ -3,7 +3,8 @@ import { invoke, isTauri } from "@tauri-apps/api/core";
 import type { FileKind, OpenOutcome, SaveOutcome, Snapshot } from "./types";
 
 export type * from "./types";
-export { createController } from "./controller";
+export { DEVICES, DeviceController, beginModalRest, endModalRest } from "./controller";
+export type { DeviceChoice, DeviceState } from "./controller";
 
 /** 在普通浏览器中打开时为 false，此时不能调用下面的命令。 */
 export const hasBackend = (): boolean => isTauri();
