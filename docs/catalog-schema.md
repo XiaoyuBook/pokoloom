@@ -81,7 +81,7 @@ Python 版是 BOM 的离线参考实现。其他语言实现应复用 [BOM 用�
   - 有源配方编号：`{method}:{output_item_id}:no_{source_recipe_no}`
   - 无源配方编号：`{method}:{output_item_id}:idx_{seq}`（按规范化产出量与排序后材料列表确定性分配）
 - 材料项支持普通材料（`kind: "item"`）与上游料理通配占位符 `0`（`kind: "wildcard_any_ingredient"`, `item_id: null`, `wildcard_code: "0"`）。
-- BOM 展开引擎（`expand_bom`）使用路径级 `visiting` 环检测：遇到自引用或间接环时自动回退至下一条无环替代配方，全路径成环记入 `cyclic_items`；在拓扑序上合并总需求后采用纯整数向上取整 `batches = (total_needed + output_quantity - 1) // output_quantity`，避免大整数浮点精度误差；无配方且标记为 `external_or_unmapped` 的条目保留所需数量并单独归入 `external_or_unmapped`，与已知基础原料 `base_materials` 清晰区分。
+- BOM 展开引擎（`expand_bom`）使用路径级 `visiting` 环检测：遇到自引用或间接环时自动回退至下一条无环替代配方，全路径成环记入 `cyclic_items`；在拓扑序上合并总需求后采用纯整数向上取整 `batches = (total_needed + output_quantity - 1) // output_quantity`，避免大整数浮点精度误差；无配方且标记为 `external_or_unmapped` 的条目保留所需数量并单独归入 `external_or_unmapped`，与已知基础原料 `base_materials` 清晰区分。Python 版使用任意精度整数继续计算；Rust 版（`crates/loom_core`）全程采用受检 `u64` 算术，需求汇总、填充体积、批次产出或原料累计超出 `u64::MAX` 时返回明确的 `arithmetic_overflow` 错误，不得回绕或截断。
 
 ---
 

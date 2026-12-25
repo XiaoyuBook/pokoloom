@@ -1441,6 +1441,312 @@ fn blueprint_demands_and_bom_expansion() {
 }
 
 #[test]
+fn expand_blueprint_bom_rejects_mismatched_catalog_ref() {
+    let ground = Blueprint::from_json_str(GROUND).unwrap();
+
+    // Pinned minimal counterexample: same catalog_id, different catalog_version ("9.9.9"),
+    // and altered recipe (blk_brick costs 50 mat_stone instead of 2). Must fail closed
+    // instead of returning Ok with mat_stone=500.
+    let mut version_mismatch_json: Value = serde_json::from_str(SAMPLE).unwrap();
+    version_mismatch_json["catalog_version"] = json!("9.9.9");
+    let brick_recipe = version_mismatch_json["recipes"]
+        .as_array_mut()
+        .unwrap()
+        .iter_mut()
+        .find(|r| r["id"] == "craft:blk_brick:no_101")
+        .unwrap();
+    brick_recipe["ingredients"][0]["quantity"] = json!(50);
+    let version_mismatch_cat = Catalog::from_json_str(&version_mismatch_json.to_string()).unwrap();
+
+    let err =
+        expand_blueprint_bom(&version_mismatch_cat, &ground, &BomOptions::default()).unwrap_err();
+    assert_eq!(err.code, BomErrorCode::CatalogRefMismatch);
+    assert_eq!(err.code.as_str(), "catalog_ref_mismatch");
+
+    // Property over (id_mismatch, version_mismatch) x blueprint/option shapes:
+    // any catalog_ref mismatch must fail closed with CatalogRefMismatch before expanding.
+    let mut empty_bp = ground.clone();
+    empty_bp.fills.clear();
+    let mut bad_fill_bp = ground.clone();
+    bad_fill_bp.fills[0].bounds.size.width_x = 0;
+
+    let bad_opts = BomOptions {
+        method_priority: vec![],
+        recipe_overrides: BTreeMap::new(),
+    };
+
+    for (cat_id, cat_ver, expect_match) in [
+        ("pokopia-original-sample", "1.0.0-sample", true),
+        ("pokopia-other-catalog", "1.0.0-sample", false),
+        ("pokopia-original-sample", "9.9.9", false),
+        ("pokopia-other-catalog", "9.9.9", false),
+    ] {
+        let mut raw: Value = serde_json::from_str(SAMPLE).unwrap();
+        raw["catalog_id"] = json!(cat_id);
+        raw["catalog_version"] = json!(cat_ver);
+        let cat = Catalog::from_json_str(&raw.to_string()).unwrap();
+
+        if expect_match {
+            let ok = expand_blueprint_bom(&cat, &ground, &BomOptions::default()).unwrap();
+            assert_eq!(
+                ok.base_materials,
+                BTreeMap::from([("mat_stone".into(), 20)])
+            );
+            assert_eq!(
+                expand_blueprint_bom(&cat, &empty_bp, &BomOptions::default()).unwrap(),
+                BomResult::default()
+            );
+        } else {
+            for (label, bp, opts) in [
+                ("ground", &ground, &BomOptions::default()),
+                ("empty", &empty_bp, &BomOptions::default()),
+                ("bad_fill", &bad_fill_bp, &BomOptions::default()),
+                ("bad_opts", &ground, &bad_opts),
+            ] {
+                let err = expand_blueprint_bom(&cat, bp, opts).unwrap_err();
+                assert_eq!(
+                    err.code,
+                    BomErrorCode::CatalogRefMismatch,
+                    "{cat_id}@{cat_ver} ({label})"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn path_dependent_cycle_failure_does_not_poison_item() {
+    // Reviewer counterexample: a -> [x, c], x -> [c, stone(2)], c -> [x].
+    // On path a -> x -> c, `c` fails only because `x` is in `visiting`; it must not be
+    // permanently marked unresolvable for later demands or alternate branches.
+    let (mut cat_json, prov) = empty_catalog_shell();
+    cat_json["items"] = json!([
+        make_item(
+            "a",
+            "A",
+            "craftable",
+            &["craft:a:idx_1".into(), "craft:a:idx_2".into()],
+            &prov
+        ),
+        make_item("c", "C", "craftable", &["craft:c:idx_1".into()], &prov),
+        make_item("stone", "S", "base_material", &[], &prov),
+        make_item(
+            "x",
+            "X",
+            "craftable",
+            &["craft:x:idx_1".into(), "craft:x:idx_2".into()],
+            &prov
+        ),
+    ]);
+    cat_json["recipes"] = json!([
+        make_recipe(
+            "craft:a:idx_1",
+            "craft",
+            "a",
+            1,
+            vec![item_ing("x", 1)],
+            &prov
+        ),
+        make_recipe(
+            "craft:a:idx_2",
+            "craft",
+            "a",
+            1,
+            vec![item_ing("c", 1)],
+            &prov
+        ),
+        make_recipe(
+            "craft:c:idx_1",
+            "craft",
+            "c",
+            1,
+            vec![item_ing("x", 1)],
+            &prov
+        ),
+        make_recipe(
+            "craft:x:idx_1",
+            "craft",
+            "x",
+            1,
+            vec![item_ing("c", 1)],
+            &prov
+        ),
+        make_recipe(
+            "craft:x:idx_2",
+            "craft",
+            "x",
+            1,
+            vec![item_ing("stone", 2)],
+            &prov
+        ),
+    ]);
+    let cat = Catalog::from_json_str(&cat_json.to_string()).unwrap();
+
+    let single = expand_bom(&cat, [("a", 1)], &BomOptions::default()).unwrap();
+    assert_eq!(single.base_materials, BTreeMap::from([("stone".into(), 2)]));
+    assert!(single.cyclic_items.is_empty());
+    assert_bom_invariants(&cat, &[("a".into(), 1)], &single, "path_cycle_single");
+
+    let both = expand_bom(&cat, [("a", 1), ("c", 1)], &BomOptions::default()).unwrap();
+    assert_eq!(both.base_materials, BTreeMap::from([("stone".into(), 4)]));
+    assert!(both.cyclic_items.is_empty());
+    assert_eq!(both.selected_recipes["c"], "craft:c:idx_1");
+    assert_bom_invariants(
+        &cat,
+        &[("a".into(), 1), ("c".into(), 1)],
+        &both,
+        "path_cycle_both",
+    );
+
+    // Single-demand rollback-then-reuse variant: a's first recipe needs [x, z] where z cycles
+    // back to a, rolling back x after c failed under {a, x}; a's second recipe [c] must still
+    // resolve c -> x -> stone.
+    let (mut rb_json, prov2) = empty_catalog_shell();
+    rb_json["items"] = json!([
+        make_item(
+            "a",
+            "A",
+            "craftable",
+            &["craft:a:idx_1".into(), "craft:a:idx_2".into()],
+            &prov2
+        ),
+        make_item("c", "C", "craftable", &["craft:c:idx_1".into()], &prov2),
+        make_item("stone", "S", "base_material", &[], &prov2),
+        make_item(
+            "x",
+            "X",
+            "craftable",
+            &["craft:x:idx_1".into(), "craft:x:idx_2".into()],
+            &prov2
+        ),
+        make_item("z", "Z", "craftable", &["craft:z:idx_1".into()], &prov2),
+    ]);
+    rb_json["recipes"] = json!([
+        make_recipe(
+            "craft:a:idx_1",
+            "craft",
+            "a",
+            1,
+            vec![item_ing("x", 1), item_ing("z", 1)],
+            &prov2
+        ),
+        make_recipe(
+            "craft:a:idx_2",
+            "craft",
+            "a",
+            1,
+            vec![item_ing("c", 1)],
+            &prov2
+        ),
+        make_recipe(
+            "craft:c:idx_1",
+            "craft",
+            "c",
+            1,
+            vec![item_ing("x", 1)],
+            &prov2
+        ),
+        make_recipe(
+            "craft:x:idx_1",
+            "craft",
+            "x",
+            1,
+            vec![item_ing("c", 1)],
+            &prov2
+        ),
+        make_recipe(
+            "craft:x:idx_2",
+            "craft",
+            "x",
+            1,
+            vec![item_ing("stone", 2)],
+            &prov2
+        ),
+        make_recipe(
+            "craft:z:idx_1",
+            "craft",
+            "z",
+            1,
+            vec![item_ing("a", 1)],
+            &prov2
+        ),
+    ]);
+    let rb_cat = Catalog::from_json_str(&rb_json.to_string()).unwrap();
+    let rb_bom = expand_bom(&rb_cat, [("a", 1)], &BomOptions::default()).unwrap();
+    assert_eq!(rb_bom.base_materials, BTreeMap::from([("stone".into(), 2)]));
+    assert!(rb_bom.cyclic_items.is_empty());
+    assert_eq!(rb_bom.selected_recipes["a"], "craft:a:idx_2");
+    assert_eq!(rb_bom.selected_recipes["c"], "craft:c:idx_1");
+    assert_eq!(rb_bom.selected_recipes["x"], "craft:x:idx_2");
+    assert_bom_invariants(&rb_cat, &[("a".into(), 1)], &rb_bom, "path_cycle_rollback");
+}
+
+#[test]
+fn third_recipe_fallback_after_two_self_cycles() {
+    let (mut cat_json, prov) = empty_catalog_shell();
+    cat_json["items"] = json!([
+        make_item(
+            "a",
+            "A",
+            "craftable",
+            &[
+                "craft:a:idx_1".into(),
+                "craft:a:idx_2".into(),
+                "craft:a:idx_3".into()
+            ],
+            &prov
+        ),
+        make_item("stone", "S", "base_material", &[], &prov),
+    ]);
+    cat_json["recipes"] = json!([
+        make_recipe(
+            "craft:a:idx_1",
+            "craft",
+            "a",
+            1,
+            vec![item_ing("a", 1)],
+            &prov
+        ),
+        make_recipe(
+            "craft:a:idx_2",
+            "craft",
+            "a",
+            1,
+            vec![item_ing("a", 1), item_ing("stone", 1)],
+            &prov
+        ),
+        make_recipe(
+            "craft:a:idx_3",
+            "craft",
+            "a",
+            1,
+            vec![item_ing("stone", 3)],
+            &prov
+        ),
+    ]);
+    let cat = Catalog::from_json_str(&cat_json.to_string()).unwrap();
+
+    let bom = expand_bom(&cat, [("a", 2)], &BomOptions::default()).unwrap();
+    assert_eq!(bom.selected_recipes["a"], "craft:a:idx_3");
+    assert_eq!(bom.base_materials, BTreeMap::from([("stone".into(), 6)]));
+    assert!(bom.cyclic_items.is_empty());
+    assert_bom_invariants(&cat, &[("a".into(), 2)], &bom, "third_recipe_fallback");
+}
+
+#[test]
+fn bom_error_codes_catalog_is_complete_and_unique() {
+    let all = BomErrorCode::ALL;
+    let strings = BomErrorCode::strings();
+    assert_eq!(all.len(), strings.len());
+    let mut seen = BTreeSet::new();
+    for (variant, &label) in all.iter().zip(strings.iter()) {
+        assert_eq!(variant.as_str(), label);
+        assert!(seen.insert(label), "duplicate BomErrorCode string {label}");
+    }
+    assert!(seen.contains("catalog_ref_mismatch"));
+}
+
+#[test]
 fn seeded_random_catalogs_satisfy_order_invariance_and_conservation() {
     for (label, master_seed, dense) in [
         ("general", FUZZ_MASTER_SEED, false),

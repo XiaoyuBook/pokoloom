@@ -10,32 +10,33 @@ use std::fmt;
 /// Default recipe method priority order, matching `docs/catalog-schema.md`.
 pub const DEFAULT_METHOD_PRIORITY: [&str; 3] = ["craft", "print_3d", "cook"];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum BomErrorCode {
-    InvalidMethodPriority,
-    InvalidDemandQuantity,
-    UnknownOverrideItem,
-    UnknownOverrideRecipe,
-    OverrideOutputMismatch,
-    OverrideCycle,
-    ArithmeticOverflow,
-    InvalidFillBounds,
+macro_rules! define_bom_codes {
+    ($name:ident { $( $variant:ident => $value:literal ),+ $(,)? }) => {
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+        pub enum $name { $( $variant ),+ }
+        impl $name {
+            pub const ALL: &'static [Self] = &[ $( Self::$variant ),+ ];
+            pub const fn as_str(self) -> &'static str {
+                match self { $( Self::$variant => $value ),+ }
+            }
+            pub const fn strings() -> &'static [&'static str] {
+                &[ $( $value ),+ ]
+            }
+        }
+    };
 }
 
-impl BomErrorCode {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::InvalidMethodPriority => "invalid_method_priority",
-            Self::InvalidDemandQuantity => "invalid_demand_quantity",
-            Self::UnknownOverrideItem => "unknown_override_item",
-            Self::UnknownOverrideRecipe => "unknown_override_recipe",
-            Self::OverrideOutputMismatch => "override_output_mismatch",
-            Self::OverrideCycle => "override_cycle",
-            Self::ArithmeticOverflow => "arithmetic_overflow",
-            Self::InvalidFillBounds => "invalid_fill_bounds",
-        }
-    }
-}
+define_bom_codes!(BomErrorCode {
+    InvalidMethodPriority => "invalid_method_priority",
+    InvalidDemandQuantity => "invalid_demand_quantity",
+    UnknownOverrideItem => "unknown_override_item",
+    UnknownOverrideRecipe => "unknown_override_recipe",
+    OverrideOutputMismatch => "override_output_mismatch",
+    OverrideCycle => "override_cycle",
+    ArithmeticOverflow => "arithmetic_overflow",
+    InvalidFillBounds => "invalid_fill_bounds",
+    CatalogRefMismatch => "catalog_ref_mismatch",
+});
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BomError {
@@ -576,11 +577,29 @@ pub fn blueprint_demands(blueprint: &Blueprint) -> Result<BTreeMap<String, u64>,
 }
 
 /// Expand blueprint-level material requirements against `catalog`.
+///
+/// Callers should validate `blueprint` with [`Blueprint::validate`] beforehand:
+/// this function verifies that `blueprint.catalog_ref` matches `catalog` and checks
+/// fill bounds, but does not run geometric overlap, out-of-bounds, paint, or zone checks.
 pub fn expand_blueprint_bom(
     catalog: &Catalog,
     blueprint: &Blueprint,
     options: &BomOptions,
 ) -> Result<BomResult, BomError> {
+    if blueprint.catalog_ref.catalog_id != catalog.catalog_id
+        || blueprint.catalog_ref.catalog_version != catalog.catalog_version
+    {
+        return Err(BomError::new(
+            BomErrorCode::CatalogRefMismatch,
+            format!(
+                "blueprint catalog_ref ({}@{}) does not match catalog ({}@{})",
+                blueprint.catalog_ref.catalog_id,
+                blueprint.catalog_ref.catalog_version,
+                catalog.catalog_id,
+                catalog.catalog_version
+            ),
+        ));
+    }
     let demands = blueprint_demands(blueprint)?;
     expand_bom(catalog, demands, options)
 }
