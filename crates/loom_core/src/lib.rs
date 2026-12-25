@@ -22,6 +22,7 @@ pub use bom::{
     BomError, BomErrorCode, BomOptions, BomResult, blueprint_demands, ceil_div_batches,
     expand_blueprint_bom, expand_bom,
 };
+pub use candidate::DEFAULT_MAX_PROJECTED_CELLS;
 pub use candidate::{
     CandidateBinding, CandidateError, CellClassification, ExecutableCandidate, ExecutionContext,
     ExecutionTarget, OperationCandidate, PlaceOperation, ProjectedCell, ProjectionLimits,

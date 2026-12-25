@@ -6,8 +6,8 @@ use loom_core::{
     Blueprint, CapabilityLevel, Catalog, CellClassification, CellState, ConfirmedPlacement,
     ConfirmedPlacementEvidence, ExecutionContext, ExecutionTarget, GridBox, InventorySnapshot,
     IslandPoint, IslandState, ItemStock, LandmarkAnchor, OperationCandidate, PlacementVerification,
-    Point, ProjectionLimits, RotationDeg, StockCheck, VisionCellState, VisionEvidence,
-    VisionObservation,
+    Point, ProjectionLimits, RotationDeg, StockCheck, TargetSource, VisionCellState,
+    VisionEvidence, VisionObservation,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -387,6 +387,48 @@ fn multi_cell_entity_atomic_write_invalidation_and_attribute_conflicts() {
     assert_eq!(pb.classification, CellClassification::NeedsVerification);
     assert_eq!(pb.reason, ProjectionReasonCode::CellUnknown);
 
+    // A delayed Empty at or before confirmed_at cannot revoke OccupiedKnown.
+    for observed_at in [15, 20] {
+        let mut late = IslandState::new("late-known").unwrap();
+        late.record_confirmed_placement(
+            &cat,
+            ConfirmedPlacement {
+                entity_id: "late-bench".into(),
+                placeable_id: "furn_bench_2x1x1".into(),
+                at: cell_a,
+                rotation_deg: RotationDeg::D0,
+                paint: vec![Paint {
+                    part: 1,
+                    color: Some("#266c68".into()),
+                    pattern: None,
+                }],
+                evidence: confirmed_evidence(1, 20, Some(100)),
+            },
+        )
+        .unwrap();
+        let revision = late.revision();
+        late.apply_vision_observation(vision_obs(
+            cell_a,
+            VisionCellState::Empty,
+            observed_at,
+            Some(100),
+        ))
+        .unwrap();
+        assert_eq!(late.revision(), revision);
+        assert!(late.entity("late-bench").is_some());
+        assert!(matches!(late.cell(cell_a), CellState::OccupiedKnown(_)));
+        let protected = OperationCandidate::project(&bp, &cat, &late, anchor, 50).unwrap();
+        assert_eq!(
+            protected
+                .cells()
+                .iter()
+                .find(|cell| cell.at == cell_a)
+                .unwrap()
+                .classification,
+            CellClassification::Satisfied
+        );
+    }
+
     // Batch order independence when Empty invalidates a multi-cell entity and sibling sees Occupied.
     let mut order_1 = IslandState::new("order-check").unwrap();
     let mut order_2 = IslandState::new("order-check").unwrap();
@@ -718,6 +760,41 @@ fn four_context_bindings_and_landmark_recalibration_invalidate_candidates() {
         .authorize(ExecutionTarget::Hardware, &base_ctx)
         .unwrap();
     assert_eq!(exec.operations().len(), 100);
+    let mut fork = IslandState::new("island-binding").unwrap();
+    let occupied_batch: Vec<_> = empty_batch
+        .iter()
+        .map(|obs| {
+            vision_obs(
+                obs.at,
+                VisionCellState::Occupied,
+                obs.evidence.observed_at,
+                obs.evidence.valid_until,
+            )
+        })
+        .collect();
+    fork.apply_vision_batch(&occupied_batch).unwrap();
+    assert_eq!(fork.revision(), island.revision());
+    assert_eq!(fork.island_id(), island.island_id());
+    assert_ne!(fork.content_digest(), island.content_digest());
+    let fork_ctx = ExecutionContext {
+        island: &fork,
+        ..base_ctx
+    };
+    assert_eq!(
+        candidate.verify_binding(&fork_ctx).unwrap_err().code,
+        StateCode::IslandDigestMismatch.as_str()
+    );
+    assert_eq!(
+        candidate
+            .authorize(ExecutionTarget::Hardware, &fork_ctx)
+            .unwrap_err()
+            .code,
+        StateCode::IslandDigestMismatch.as_str()
+    );
+    assert_eq!(
+        exec.verify_binding(&fork_ctx).unwrap_err().code,
+        StateCode::IslandDigestMismatch.as_str()
+    );
     assert_eq!(
         exec.verify_binding(&backwards_ctx).unwrap_err().code,
         StateCode::CandidateTimeRegression.as_str()
@@ -728,6 +805,11 @@ fn four_context_bindings_and_landmark_recalibration_invalidate_candidates() {
             .unwrap_err()
             .code,
         StateCode::CandidateTimeRegression.as_str()
+    );
+    exec.verify_binding(&at_expiry_ctx).unwrap();
+    assert_eq!(
+        exec.verify_binding(&expired_ctx).unwrap_err().code,
+        StateCode::CandidateEvidenceExpired.as_str()
     );
 
     // 1a. Island revision changes via landmark recalibration (even at same coordinates).
@@ -853,6 +935,85 @@ fn four_context_bindings_and_landmark_recalibration_invalidate_candidates() {
             .code,
         StateCode::PlacementAnchorMismatch.as_str()
     );
+}
+
+#[test]
+fn seeded_vision_delivery_order_is_conservative_and_commutative() {
+    let cat = catalog();
+    let a = IslandPoint::new(0, 0, 0);
+    let b = IslandPoint::new(1, 0, 0);
+    let c = IslandPoint::new(10, 0, 0);
+    for seed in 0..200u64 {
+        let confirmed_at = 20;
+        let incoming_at = match seed % 3 {
+            0 => 15,
+            1 => 20,
+            _ => 25,
+        };
+        let mut left = IslandState::new(format!("vision-left-{seed}")).unwrap();
+        let mut right = IslandState::new(format!("vision-right-{seed}")).unwrap();
+        for state in [&mut left, &mut right] {
+            state
+                .record_confirmed_placement(
+                    &cat,
+                    ConfirmedPlacement {
+                        entity_id: "entity".into(),
+                        placeable_id: "furn_bench_2x1x1".into(),
+                        at: a,
+                        rotation_deg: RotationDeg::D0,
+                        paint: vec![Paint {
+                            part: 1,
+                            color: Some("#266c68".into()),
+                            pattern: None,
+                        }],
+                        evidence: confirmed_evidence(1, confirmed_at, Some(100)),
+                    },
+                )
+                .unwrap();
+            state
+                .apply_vision_observation(vision_obs(c, VisionCellState::Empty, 30, Some(100)))
+                .unwrap();
+        }
+        let first = vision_obs(a, VisionCellState::Empty, incoming_at, Some(100));
+        let sibling = vision_obs(b, VisionCellState::Unknown, incoming_at, Some(100));
+        let stale_nonknown = vision_obs(c, VisionCellState::Unknown, 20, Some(100));
+        left.apply_vision_batch(&[first.clone(), sibling.clone(), stale_nonknown.clone()])
+            .unwrap();
+        right
+            .apply_vision_batch(&[stale_nonknown, sibling, first])
+            .unwrap();
+        assert_eq!(
+            left.cell(a),
+            right.cell(a),
+            "seed {seed}: known cell order mismatch"
+        );
+        assert_eq!(
+            left.cell(b),
+            right.cell(b),
+            "seed {seed}: sibling order mismatch"
+        );
+        assert_eq!(
+            left.cell(c),
+            right.cell(c),
+            "seed {seed}: non-known stale order mismatch"
+        );
+        if incoming_at <= confirmed_at {
+            assert!(
+                left.entity("entity").is_some(),
+                "seed {seed}: stale Empty revoked entity"
+            );
+        } else {
+            assert!(
+                left.entity("entity").is_none(),
+                "seed {seed}: fresh Empty did not revoke entity"
+            );
+            assert!(matches!(
+                left.cell(b),
+                CellState::Unknown { evidence: Some(_) }
+            ));
+        }
+        assert!(matches!(left.cell(c), CellState::Empty { .. }));
+    }
 }
 
 #[test]
@@ -2028,6 +2189,47 @@ fn seeded_property_projection_invariants_and_unknown_default() {
         );
         assert_eq!(s.conflict, candidate.conflict_cells().count());
 
+        // Independent reference checks for every non-known target cell in the
+        // random multi-fill/entity/zone projection, including reason codes.
+        for projected in candidate.cells() {
+            if let Some(expected) = reference_nonknown_projection(
+                &island.cell(projected.at),
+                &projected.source,
+                logical_time,
+            ) {
+                assert_eq!(
+                    (projected.classification, projected.reason),
+                    expected,
+                    "seed {seed}: reference mismatch at {:?}",
+                    projected.at
+                );
+            }
+        }
+        let expected_valid_until = candidate
+            .cells()
+            .iter()
+            .filter_map(|cell| {
+                if !matches!(
+                    cell.classification,
+                    CellClassification::Buildable | CellClassification::Satisfied
+                ) {
+                    return None;
+                }
+                match island.cell(cell.at) {
+                    CellState::Empty { evidence } => evidence.valid_until,
+                    CellState::OccupiedKnown(entity) => entity.evidence.valid_until(),
+                    _ => None,
+                }
+            })
+            .min();
+        assert_eq!(candidate.binding().valid_until, expected_valid_until);
+        assert!(
+            candidate
+                .binding()
+                .valid_until
+                .is_none_or(|until| until >= candidate.logical_time())
+        );
+
         // Property 3: Unrecorded cells are ALWAYS Unknown { evidence: None }.
         for _ in 0..20 {
             let probe = IslandPoint::new(
@@ -2092,6 +2294,48 @@ fn reference_simple_classification(cell: &CellState, logical_time: u64) -> CellC
         CellState::Empty { .. } => CellClassification::NeedsVerification,
         CellState::OccupiedUnknown { .. } => CellClassification::Conflict,
         CellState::OccupiedKnown(_) => CellClassification::Satisfied,
+    }
+}
+
+fn reference_nonknown_projection(
+    cell: &CellState,
+    source: &TargetSource,
+    logical_time: u64,
+) -> Option<(CellClassification, ProjectionReasonCode)> {
+    if matches!(source, TargetSource::Entity { .. }) {
+        return None;
+    }
+    let is_empty_zone = matches!(source, TargetSource::MustBeEmptyZone { .. });
+    match cell {
+        CellState::Unknown { .. } => Some((
+            CellClassification::NeedsVerification,
+            ProjectionReasonCode::CellUnknown,
+        )),
+        CellState::Empty { evidence } if evidence.is_fresh_at(logical_time) => Some((
+            if is_empty_zone {
+                CellClassification::Satisfied
+            } else {
+                CellClassification::Buildable
+            },
+            if is_empty_zone {
+                ProjectionReasonCode::MustBeEmptySatisfied
+            } else {
+                ProjectionReasonCode::CellEmptyReady
+            },
+        )),
+        CellState::Empty { .. } => Some((
+            CellClassification::NeedsVerification,
+            ProjectionReasonCode::EvidenceExpired,
+        )),
+        CellState::OccupiedUnknown { .. } => Some((
+            CellClassification::Conflict,
+            if is_empty_zone {
+                ProjectionReasonCode::MustBeEmptyOccupiedUnknown
+            } else {
+                ProjectionReasonCode::CellOccupiedUnknown
+            },
+        )),
+        CellState::OccupiedKnown(_) => None,
     }
 }
 
@@ -2183,4 +2427,10 @@ fn independent_reference_model_covers_all_four_projection_classes() {
             );
         }
     }
+    let vision = vision_obs(anchor, VisionCellState::Empty, 50, Some(100));
+    assert!(!vision.evidence.is_fresh_at(49));
+    assert!(vision.evidence.is_fresh_at(50));
+    let confirmed = confirmed_evidence(99, 50, Some(100));
+    assert!(!confirmed.is_fresh_at(49));
+    assert!(confirmed.is_fresh_at(50));
 }
