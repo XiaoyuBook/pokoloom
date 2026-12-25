@@ -131,27 +131,38 @@ describe("主窗口", () => {
     expect(backend.sent("pad_open")).toMatchObject([{ size: PAD_SIZES.l, config: sent.at(-1)!.config }]);
   });
 
-  it("等着按下新键位时先取回键盘，本来就没有接管时不用", async () => {
+  // 刚打开或正在切换模式时已经是暂停的，但接下来后端会自动接管键盘，所以也要说。
+  const TAKING: [string, Partial<PadView>][] = [
+    ["键盘归主机", { open: true, grab: "keys", notice: null }],
+    ["键鼠归主机", { open: true, grab: "all", notice: null }],
+    ["刚打开", { open: true, grab: "paused", notice: null }],
+    ["正在切换模式", { open: true, grab: "paused", notice: "operating" }],
+  ];
+
+  it.each(TAKING)("等着按下新键位时先取回键盘：%s", async (_, state) => {
     await show();
     await click(/^B：/);
     await click("取消");
-    expect(backend.names()).toEqual([]);
-    await backend.pushPad({ open: true, grab: "keys" });
+    expect(backend.names(), "悬浮窗没有打开").toEqual([]);
+    await backend.pushPad(state);
     await click(/^B：/);
     expect(backend.calls).toEqual([["pad_pause", { notice: "typing" }]]);
   });
 
-  it("要在输入框里打字时先取回键盘，输入框本来就有焦点也一样", async () => {
+  it.each(TAKING)("要在输入框里打字时先取回键盘，输入框本来就有焦点也一样：%s", async (_, state) => {
     const catalog = { fileName: "a.json", catalogId: "a", catalogVersion: "1", recipeCount: 0, entries: [] };
     const files = { workspace: { catalog, blueprint: null }, editor: { catalog: null, blueprint: null } };
     await show(READY, "materials", { get_snapshot: () => files });
     const field = await screen.findByRole("searchbox");
     const pausedBy = async (target: Element) => {
-      await backend.pushPad({ open: true, grab: "keys", notice: null });
+      await backend.pushPad(state);
       backend.calls.length = 0;
       await userEvent.click(target);
       return new Set(backend.calls.map((call) => JSON.stringify(call)));
     };
+    await userEvent.click(field);
+    expect(backend.names(), "悬浮窗没有打开").toEqual([]);
+    field.blur();
     const typing = new Set([JSON.stringify(["pad_pause", { notice: "typing" }])]);
     expect(await pausedBy(field)).toEqual(typing);
     // 单击悬浮窗继续不会拿走主窗口的焦点，再单击这个输入框也不会再触发 focus。

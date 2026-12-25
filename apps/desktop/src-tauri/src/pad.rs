@@ -246,6 +246,14 @@ impl State {
             self.notice = notice;
         }
     }
+    /// 用户要用键盘，或者系统不再把键鼠交给我们。悬浮窗刚打开、正在切换模式时已经是暂停的，
+    /// 但接下来会自动接管键盘，也要作废。
+    fn interrupt(&mut self, notice: Option<Notice>, now: Duration) {
+        self.pause(notice, now);
+        if std::mem::take(&mut self.starting) || self.notice == Some(Notice::Operating) {
+            self.notice = notice;
+        }
+    }
     /// 设备上的输入已经被清空：还按着的键不再起作用，还没提交的也不要了。
     fn forget(&mut self) {
         self.mapper.release();
@@ -403,11 +411,8 @@ impl Pad {
     }
     /// 悬浮窗显示出来了。刚打开时从这里开始接管键盘，窗口自己重新载入不会恢复操作。
     pub fn ready(&self) -> PadView {
-        let starting = std::mem::take(&mut self.0.state().starting);
-        if starting {
-            // 失败的原因已经记下，会显示在悬浮窗上。
-            let _ = self.enter(Grab::Keys);
-        }
+        // 失败的原因已经记下，会显示在悬浮窗上。
+        let _ = self.take_over(Phase::Keys, |state| state.starting);
         self.state()
     }
     /// 关闭并松开全部。返回时已经不再拦截任何事件。
@@ -418,6 +423,7 @@ impl Pad {
                 return;
             }
             state.mapper.lost();
+            state.starting = false;
             state.notice = None;
         }
         // 钩子线程可能正等着 `state`，不能持有它等线程结束。
@@ -428,14 +434,17 @@ impl Pad {
     }
     /// 把键盘，或键盘和鼠标交给主机，或都还给电脑。只在用户明确要求时调用。
     pub fn enter(&self, grab: Grab) -> Result<(), &'static str> {
-        let phase = match grab {
+        match grab {
             Grab::Paused => {
                 self.pause(None);
-                return Ok(());
+                Ok(())
             }
-            Grab::Keys => Phase::Keys,
-            Grab::All => Phase::All,
-        };
+            Grab::Keys => self.take_over(Phase::Keys, |_| true),
+            Grab::All => self.take_over(Phase::All, |_| true),
+        }
+    }
+    /// `wanted` 判断此刻还要不要接管。和接管在同一次加锁里进行，中间不会再出别的事。
+    fn take_over(&self, phase: Phase, wanted: fn(&State) -> bool) -> Result<(), &'static str> {
         loop {
             let view = self.0.gamepad.state();
             self.0.follow(&view);
@@ -448,7 +457,11 @@ impl Pad {
             if state.session.is_none() {
                 return Err("pad_closed");
             }
+            if !wanted(&state) {
+                return Ok(());
+            }
             let problem = obstacle(&view);
+            state.starting = false;
             state.notice = problem;
             if problem.is_none() {
                 if state.epoch != view.epoch {
@@ -465,7 +478,7 @@ impl Pad {
     }
     pub fn pause(&self, notice: Option<Notice>) {
         let mut state = self.0.state();
-        state.pause(notice, self.0.now());
+        state.interrupt(notice, self.0.now());
         self.0.touch(state);
     }
     /// 换键位。还按着的键不再起作用，要松开重按。
@@ -478,10 +491,10 @@ impl Pad {
     pub fn set_mode(&self, mode: Mode) -> Result<(), &'static str> {
         let active = self.0.state().active();
         self.0.gamepad.set_mode(mode)?;
-        let paused_by_this = self.0.state().notice == Some(Notice::Operating);
-        if active && paused_by_this {
+        if active {
             // 模式已经换好。不能继续的话，原因已经记下，会显示在悬浮窗上。
-            let _ = self.enter(Grab::Keys);
+            let paused_by_this = |state: &State| state.notice == Some(Notice::Operating);
+            let _ = self.take_over(Phase::Keys, paused_by_this);
         }
         Ok(())
     }
@@ -690,10 +703,9 @@ impl Listener for Inner {
         self.state().wants()
     }
     fn lost(&self, reason: Loss) {
+        let now = self.now();
         let mut state = self.state();
-        if state.active() {
-            state.notice = Some(reason.into());
-        }
+        state.interrupt(Some(reason.into()), now);
         state.mapper.lost();
         self.touch(state);
     }

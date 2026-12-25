@@ -88,9 +88,9 @@ export class PadController {
     quietly(invoke("pad_enter", { grab }));
   }
 
-  /** 要在主窗口里用键盘了：打字，或等用户按下新的键位。 */
+  /** 要在主窗口里用键盘了：打字，或等用户按下新的键位。已经暂停时也要说，后端可能马上要自动接管。 */
   typing(): void {
-    if (this.#state.grab !== "paused") quietly(invoke("pad_pause", { notice: "typing" }));
+    if (this.#state.open) quietly(invoke("pad_pause", { notice: "typing" }));
   }
 
   /** 保存，并立即用到已经打开的悬浮窗上。 */

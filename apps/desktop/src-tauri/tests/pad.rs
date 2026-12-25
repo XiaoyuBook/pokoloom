@@ -69,7 +69,8 @@ fn opening_needs_a_connection_and_waits_for_the_window<B: Board>() {
     assert_eq!(state(&rig), (Grab::Keys, None));
     assert!(!rig.hands.key("KeyL", true) && rig.hands.key("KeyM", true));
     // 悬浮窗自己重新载入，不会恢复暂停之前的操作。
-    rig.pad.pause(None);
+    rig.hands.tap("Escape");
+    assert_eq!(state(&rig), (Grab::Paused, None));
     assert_eq!(rig.pad.ready().grab, Grab::Paused);
 
     // 窗口显示出来之前断线了。
@@ -101,6 +102,8 @@ fn closing_while_opening_leaves_nothing_behind<B: Board>() {
     rig.pad.open(config(bindings()).unwrap()).unwrap();
     assert!(!rig.pad.state().open && !rig.hands.listening());
     assert_eq!(rig.pad.ready().grab, Grab::Paused);
+    rig.pad.pause(Some(Notice::Typing));
+    assert_eq!(state(&rig), (Grab::Paused, None), "关着时没有原因可说");
     rig.play(Grab::Keys);
     assert!(rig.hands.key("KeyL", true));
 }
@@ -538,6 +541,94 @@ fn a_mode_switch_never_hides_another_interruption() {
     rig.during(switching).unwrap();
     assert_eq!(rig.gamepad.state().mode, Mode::Pointer);
     assert_eq!(state(&rig), (Grab::Paused, None));
+}
+
+/// 键盘只在两种时候自动归主机：悬浮窗刚显示出来，和切换完模式。在这之前的任何一刻锁了屏、
+/// 要在主窗口里打字、用户自己暂停或关掉了，都不能再接管，还要写明最后的原因。
+#[test]
+fn nothing_is_taken_over_after_another_interruption() {
+    type Interruption = (&'static str, fn(&Hands, &Pad), Option<Notice>);
+    type Taking = (&'static str, fn() -> Rig<SimLink>, fn(&Rig<SimLink>));
+    let interruptions: [Interruption; 5] = [
+        (
+            "锁屏",
+            |hands, _| hands.lose(Loss::Unknown),
+            Some(Notice::Lost),
+        ),
+        (
+            "前台权限更高",
+            |hands, _| hands.lose(Loss::Elevated),
+            Some(Notice::Elevated),
+        ),
+        (
+            "要打字",
+            |_, pad| pad.pause(Some(Notice::Typing)),
+            Some(Notice::Typing),
+        ),
+        ("用户暂停", |_, pad| pad.pause(None), None),
+        ("关掉", |_, pad| pad.close(), None),
+    ];
+    let takings: [Taking; 3] = [
+        (
+            "刚打开",
+            || {
+                let rig = Rig::new();
+                rig.connect(Mode::Gamepad);
+                rig.pad.open(config(bindings()).unwrap()).unwrap();
+                rig
+            },
+            |rig| drop(rig.pad.ready()),
+        ),
+        (
+            "换成键鼠模式",
+            || playing(Mode::Gamepad, Grab::Keys),
+            |rig| rig.pad.set_mode(Mode::Pointer).unwrap(),
+        ),
+        (
+            "换成键盘模式",
+            || playing(Mode::Pointer, Grab::All),
+            |rig| rig.pad.set_mode(Mode::Gamepad).unwrap(),
+        ),
+    ];
+    /// 在本线程第 `nth` 次看时间之前做，从 0 数起。
+    fn at_clock(nth: usize, act: impl FnOnce() + 'static) {
+        before_next_clock(move || match nth {
+            0 => act(),
+            _ => at_clock(nth - 1, act),
+        });
+    }
+    /// 把中断依次放在每个时刻，直到已经接管完，中断没有机会发生。返回试过几个时刻。
+    fn try_every_moment((taking, begin, take): Taking, (what, act, notice): Interruption) -> usize {
+        let mut moment = 0;
+        loop {
+            let rig = begin();
+            let happened = Arc::new(AtomicBool::new(false));
+            rig.during(|| {
+                let (hands, pad, happened) = (rig.hands.clone(), rig.pad.clone(), happened.clone());
+                at_clock(moment, move || {
+                    act(&hands, &pad);
+                    happened.store(true, Ordering::SeqCst);
+                });
+                take(&rig);
+            });
+            rig.advance(ms(0));
+            if !happened.load(Ordering::SeqCst) {
+                assert_eq!(state(&rig), (Grab::Keys, None), "{taking}，没有中断");
+                return moment;
+            }
+            let context = format!("{taking}，第 {moment} 个时刻{what}");
+            assert_eq!(state(&rig), (Grab::Paused, notice), "{context}");
+            assert!(!rig.hands.key("KeyL", true), "{context}，键盘归电脑");
+            moment += 1;
+        }
+    }
+    thread::scope(|scope| {
+        for taking in takings {
+            for interruption in interruptions {
+                scope.spawn(move || assert!(try_every_moment(taking, interruption) >= 2));
+            }
+        }
+    });
 }
 
 /// 一侧与主机断开时，另一侧还能用，不算中断，但按着的键要松开重按。
