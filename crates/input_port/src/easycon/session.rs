@@ -812,6 +812,9 @@ impl Session {
                 _ => {}
             },
             State::Releasing if step == Step::ReleaseAgain && written => {
+                if self.action.as_ref().is_none_or(|a| a.button) {
+                    self.last_button_release_at = Some(self.now);
+                }
                 self.waiting = Some((Wait::Release, self.now.saturating_add(REPLY_WINDOW)));
             }
             State::Connecting if !self.verified && (!written || overdue) => {
@@ -832,14 +835,8 @@ impl Session {
             }
             Step::Release => self.next = Some(Step::ReleaseAgain),
             Step::ReleaseAgain => {
-                let releasing_action = self.action.is_some();
-                if releasing_action || self.action.as_ref().is_none_or(|a| a.button) {
-                    self.last_button_release_at = Some(self.now);
-                }
-                if releasing_action {
-                    self.state = State::Releasing;
-                    self.waiting = Some((Wait::Release, self.now.saturating_add(REPLY_WINDOW)));
-                } else if self.manual.as_ref().is_some_and(|m| m.settling) {
+                self.last_button_release_at = Some(self.now);
+                if self.manual.as_ref().is_some_and(|m| m.settling) {
                     self.waiting = Some((Wait::Settle, self.now.saturating_add(REPLY_WINDOW)))
                 }
             }

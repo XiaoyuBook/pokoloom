@@ -11,11 +11,7 @@ use input_port::{
 };
 use std::{
     io,
-    sync::{
-        Arc, Barrier, Mutex,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
+    sync::{Arc, Barrier, atomic::Ordering, mpsc},
     thread,
     time::{Duration, Instant},
 };
@@ -127,49 +123,6 @@ fn stop_latch_rejects_new_attempt_without_consuming_or_writing() {
             .any(|op| matches!(op, Observed::Dual(c) if c.key.is_some()))
     );
     assert_eq!(r.presses(), 0);
-}
-struct StopOnClock {
-    link: SimLink,
-    armed: Arc<AtomicBool>,
-    stop: Arc<Mutex<Option<StopHandle>>>,
-}
-impl Clock for StopOnClock {
-    fn now(&self) -> Instant {
-        if self.armed.swap(false, Ordering::SeqCst)
-            && let Some(stop) = self.stop.lock().unwrap().as_ref()
-        {
-            stop.request();
-        }
-        self.link.now()
-    }
-}
-
-#[test]
-fn start_pending_stop_during_clock_read_rejects_without_accepting() {
-    let link = SimLink::manual(PERIOD);
-    let traps = Traps::default();
-    let armed = Arc::new(AtomicBool::new(false));
-    let stop = Arc::new(Mutex::new(None));
-    let clock = StopOnClock {
-        link: link.clone(),
-        armed: armed.clone(),
-        stop: stop.clone(),
-    };
-    let transport = Trapped(link.transport(), traps.clone(), link.clone());
-    let port = InputPort::connect_with(options(Route::Controller), transport, clock).unwrap();
-    *stop.lock().unwrap() = Some(port.stop_handle());
-    let lease = port.acquire().unwrap();
-    armed.store(true, Ordering::SeqCst);
-    assert_eq!(lease.place(tap(1)).unwrap_err(), Error::Closed);
-    link.advance(ms(100));
-    assert_eq!(
-        link.with_device(|d| d
-            .trace()
-            .iter()
-            .filter(|op| matches!(op, Observed::Dual(c) if c.key.is_some()))
-            .count()),
-        0
-    );
 }
 
 #[test]

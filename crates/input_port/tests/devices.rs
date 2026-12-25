@@ -1285,28 +1285,40 @@ fn easycon_clear_input_really_releases_buttons_and_preserves_resume_point() {
 
 #[test]
 fn easycon_manual_again_drops_stale_b_after_unsupported_button_clear() {
-    let (r, lease) = easycon();
-    lease
-        .submit(&hold(1, &[PadButton::A, PadButton::B]))
-        .unwrap();
-    r.link.inject(EasyFault::Block(ms(100)));
-    r.advance(10);
-    assert_eq!(
-        lease.submit(&hold(2, &[PadButton::C])),
-        Err(SubmitError::UnsupportedButton(PadButton::C))
-    );
-    lease.clear_input().unwrap();
-    r.advance(160);
-    assert_eq!(r.report(), Report::NEUTRAL);
-    let reports = r
-        .link
-        .with_device(|d| d.samples().iter().map(|s| s.report).collect::<Vec<_>>());
-    assert!(
-        !reports
+    for use_clear_input in [false, true] {
+        let (r, lease) = easycon();
+        lease
+            .submit(&hold(1, &[PadButton::A, PadButton::B]))
+            .unwrap();
+        r.advance(60);
+        assert_eq!(r.report().buttons, 6);
+        let before = r.link.with_device(|d| d.trace().len());
+        r.link.inject(EasyFault::Block(ms(100)));
+        lease.submit(&hold(2, &[PadButton::B])).unwrap();
+        r.advance(10);
+        if use_clear_input {
+            lease.clear_input().unwrap();
+        } else {
+            assert_eq!(
+                lease.submit(&hold(3, &[PadButton::C])),
+                Err(SubmitError::UnsupportedButton(PadButton::C))
+            );
+        }
+        r.advance(160);
+        assert_eq!(r.report(), Report::NEUTRAL);
+        let tail: Vec<_> = r
+            .link
+            .with_device(|d| d.trace()[before..].iter().map(|(_, op)| *op).collect());
+        let b_only = tail
             .iter()
-            .skip(1)
-            .any(|report| report.buttons & 2 != 0 && report.buttons & 4 == 0)
-    );
+            .filter(|op| matches!(op, EasyObserved::Applied(report) if report.buttons == 2))
+            .count();
+        assert_eq!(
+            b_only, 1,
+            "use_clear_input={use_clear_input}, expected only the in-flight first B frame, got {tail:?}"
+        );
+        assert_eq!(tail.last(), Some(&EasyObserved::Applied(Report::NEUTRAL)));
+    }
 }
 
 #[test]

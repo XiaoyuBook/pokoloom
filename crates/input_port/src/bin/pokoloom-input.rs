@@ -295,10 +295,12 @@ impl Interrupt {
     }
 }
 
-struct Console {
+struct Console<O = std::io::Stdout, E = std::io::Stderr> {
     port: InputPort,
     lease: Lease,
     attempts: u64,
+    out: O,
+    err: E,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Next {
@@ -307,7 +309,7 @@ enum Next {
     Failed,
     End,
 }
-impl Console {
+impl<O: Write, E: Write> Console<O, E> {
     fn run(&mut self, line: Line) -> Next {
         let action = match line {
             Line::Empty => return Next::Continue,
@@ -332,7 +334,8 @@ impl Console {
                     LinkLoss::ReleasesUnverified(_) => "由固件自动松键（待实机核实）",
                     LinkLoss::HoldsLastState => "不会自动松键，须断开电源",
                 };
-                say!(
+                let _ = writeln!(
+                    self.out,
                     "已就绪：{}，路线 {}，报告周期 {period}，断线后{link_loss}",
                     info.capabilities.device,
                     info.route.map_or("无".into(), |route| format!("{route:?}")),
@@ -350,7 +353,7 @@ impl Console {
             }
         };
         if let Ok(action) = &action {
-            say!("动作 {}：已受理，等待执行", action.id());
+            let _ = writeln!(self.out, "动作 {}：已受理，等待执行", action.id());
         }
         match action.map(Action::wait) {
             Ok(receipt) => {
@@ -361,7 +364,8 @@ impl Console {
                     Outcome::Interrupted => "被中断，可能已生效，不会重发",
                 };
                 if receipt.outcome == Outcome::Skipped {
-                    complain!(
+                    let _ = writeln!(
+                        self.err,
                         "动作 {}：剩余时间不足，已中止后续动作；未发送松键结果",
                         receipt.action_id
                     );
@@ -369,9 +373,14 @@ impl Console {
                     return next_for_outcome(receipt.outcome);
                 }
                 if receipt.outcome == Outcome::MoveAccepted {
-                    say!("动作 {}：{outcome}；请以画面核对", receipt.action_id);
+                    let _ = writeln!(
+                        self.out,
+                        "动作 {}：{outcome}；请以画面核对",
+                        receipt.action_id
+                    );
                 } else {
-                    say!(
+                    let _ = writeln!(
+                        self.out,
                         "动作 {}：{outcome}；{}；请以画面核对",
                         receipt.action_id,
                         release_text(receipt.release)
@@ -380,7 +389,7 @@ impl Console {
                 Next::Continue
             }
             Err(error) => {
-                say!("{}", error_text(error));
+                let _ = writeln!(self.out, "{}", error_text(error));
                 match error {
                     Error::Closed | Error::Unresponsive => Next::End,
                     _ => Next::Rejected,
@@ -396,20 +405,20 @@ impl Console {
                 return true;
             }
             if self.port.take_pointer_asleep_hint() {
-                say!("提示：指针可能已休眠，请先唤醒并在画面上重新定位");
+                let _ = writeln!(self.out, "提示：指针可能已休眠，请先唤醒并在画面上重新定位");
             }
             let line = match lines.recv_timeout(Duration::from_millis(50)) {
                 Ok(line) => line,
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => return true,
             };
-            let next = parse_line(&line).map_or_else(
-                |message| {
-                    say!("{message}");
+            let next = match parse_line(&line) {
+                Ok(line) => self.run(line),
+                Err(message) => {
+                    let _ = writeln!(self.out, "{message}");
                     Next::Rejected
-                },
-                |line| self.run(line),
-            );
+                }
+            };
             match next {
                 Next::End => return true,
                 Next::Failed => return false,
@@ -563,6 +572,8 @@ fn run() -> u8 {
         port,
         lease,
         attempts: 0,
+        out: std::io::stdout(),
+        err: std::io::stderr(),
     };
     console.run(Line::Status);
     let unreadable = Arc::new(AtomicBool::new(false));
@@ -686,8 +697,43 @@ mod tests {
     }
     #[test]
     fn skipped_boundary_30ms_vs_29ms_aborts_following_actions() {
-        fn run_case(inject_ms: u64) -> (Next, Vec<EasyObserved>) {
-            let link = SimLink::manual_with(SimEasyCon::new(115_200, Duration::from_millis(15)));
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Instant;
+
+        /// Advances time by `skew` right between `start_pending()` and `next_io()`.
+        #[derive(Clone)]
+        struct SkewClock {
+            link: SimLink<SimEasyCon>,
+            skew: Duration,
+            armed: Arc<AtomicBool>,
+            calls: Arc<AtomicUsize>,
+        }
+        impl Clock for SkewClock {
+            fn now(&self) -> Instant {
+                let offset = if self.armed.load(Ordering::SeqCst)
+                    && self.calls.fetch_add(1, Ordering::SeqCst) >= 2
+                {
+                    self.skew
+                } else {
+                    Duration::ZERO
+                };
+                self.link.now() + offset
+            }
+            fn waiting(&self, blocked: bool) {
+                self.link.waiting(blocked)
+            }
+        }
+
+        fn run_case(inject_ms: u64) -> (bool, String, Vec<EasyObserved>) {
+            let link =
+                SimLink::manual_with(SimEasyCon::new(115_200, Duration::from_millis(15))).in_step();
+            let armed = Arc::new(AtomicBool::new(false));
+            let clock = SkewClock {
+                link: link.clone(),
+                skew: Duration::from_millis(inject_ms),
+                armed: armed.clone(),
+                calls: Arc::new(AtomicUsize::new(0)),
+            };
             let options = ConnectOptions {
                 device: DeviceKind::EasyCon,
                 port: "sim".into(),
@@ -703,69 +749,77 @@ mod tests {
             };
             let port = std::thread::scope(|scope| {
                 let l = link.clone();
-                let h = scope.spawn(move || InputPort::connect_with(options, l.transport(), l));
+                let c = clock.clone();
+                let h = scope.spawn(move || InputPort::connect_with(options, l.transport(), c));
                 while !h.is_finished() {
-                    link.advance(Duration::from_millis(1));
-                    std::thread::yield_now();
+                    link.turn(Duration::from_millis(1));
                 }
                 h.join().unwrap().unwrap()
             });
             let lease = std::thread::scope(|scope| {
                 let p = &port;
-                let l = link.clone();
                 let h = scope.spawn(move || p.acquire());
                 while !h.is_finished() {
-                    l.advance(Duration::from_millis(1));
-                    std::thread::yield_now();
+                    link.turn(Duration::from_millis(1));
                 }
                 h.join().unwrap().unwrap()
             });
-            let result = std::thread::scope(|scope| {
-                let l = link.clone();
+            // Park the worker inside its idle read so the next Clock::now() sequence is exact.
+            link.advance(Duration::ZERO);
+            let (tx, rx) = mpsc::channel();
+            for line in "steer 50 0 30\ntap-place\n".lines() {
+                tx.send(line.to_owned()).unwrap();
+            }
+            drop(tx);
+            let (served, output) = std::thread::scope(|scope| {
                 let h = scope.spawn(move || {
                     let mut console = Console {
                         port,
                         lease,
                         attempts: 0,
+                        out: Vec::new(),
+                        err: Vec::new(),
                     };
-                    let next = console.run(Line::Steer(Stick {
-                        x: 50,
-                        y: 0,
-                        hold: Duration::from_millis(30),
-                    }));
-                    if next == Next::Continue && inject_ms == 0 {
-                        console.run(Line::Place)
-                    } else {
-                        next
-                    }
+                    let served = console.serve(rx, false);
+                    let _ = console.port.close();
+                    let mut text = String::from_utf8(console.out).unwrap();
+                    text.push_str(&String::from_utf8(console.err).unwrap());
+                    (served, text)
                 });
-                for n in 0..40 {
-                    if h.is_finished() {
-                        break;
-                    }
-                    l.advance(if n == 0 {
-                        Duration::ZERO
-                    } else if n == 1 {
-                        Duration::from_millis(inject_ms)
-                    } else {
-                        Duration::from_millis(30)
-                    });
+                while !link.is_waiting(h.thread().id()) && !h.is_finished() {
                     std::thread::yield_now();
+                }
+                armed.store(true, Ordering::SeqCst);
+                while !h.is_finished() {
+                    link.turn(Duration::from_millis(1));
                 }
                 h.join().unwrap()
             });
             let trace =
                 link.with_device(|d| d.trace().iter().map(|(_, observed)| *observed).collect());
-            (result, trace)
+            (served, output, trace)
         }
-        let (ok, _) = run_case(0);
-        assert_eq!(ok, Next::Continue);
-        let (_skipped, trace) = run_case(1);
-        assert_eq!(next_for_outcome(Outcome::Skipped), Next::Failed);
+
+        let (ok, _ok_out, ok_trace) = run_case(0);
+        assert!(ok);
         assert!(
-            !trace
+            ok_trace
                 .iter()
-                .any(|op| matches!(op, EasyObserved::Applied(report) if report.buttons & 4 != 0))
+                .any(|op| matches!(op, EasyObserved::Applied(report) if report.buttons & 4 != 0)),
+            "0 ms case should press button A: {ok_trace:?}"
+        );
+
+        let (skipped_served, skipped_out, skipped_trace) = run_case(1);
+        assert!(!skipped_served, "1 ms skew must fail script: {skipped_out}");
+        assert!(
+            !skipped_trace
+                .iter()
+                .any(|op| matches!(op, EasyObserved::Applied(report) if report.buttons & 4 != 0)),
+            "1 ms skew must abort before pressing A: {skipped_trace:?}"
+        );
+        assert!(
+            !skipped_out.contains("松键已写入串口"),
+            "skipped action must not report host-written release: {skipped_out}"
         );
     }
 }

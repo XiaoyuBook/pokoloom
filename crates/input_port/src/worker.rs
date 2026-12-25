@@ -641,3 +641,103 @@ impl<T: SerialTransport> Worker<T> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        device::TwinJoy,
+        manual::Desk,
+        policy::{Button, Limits, PlaceTap},
+        port::Clock,
+        sim::SimLink,
+    };
+    use std::{
+        sync::{
+            Arc, OnceLock,
+            atomic::{AtomicBool, Ordering},
+            mpsc,
+        },
+        time::{Duration, Instant},
+    };
+
+    #[derive(Clone)]
+    struct StopOnClock {
+        link: SimLink,
+        shared: Arc<OnceLock<Arc<Shared>>>,
+        armed: Arc<AtomicBool>,
+    }
+    impl Clock for StopOnClock {
+        fn now(&self) -> Instant {
+            if self.armed.swap(false, Ordering::SeqCst)
+                && let Some(shared) = self.shared.get()
+            {
+                shared.request_stop();
+            }
+            self.link.now()
+        }
+    }
+
+    #[test]
+    fn start_pending_stop_during_clock_read_rejects_without_accepting() {
+        let link = SimLink::manual(Duration::from_millis(15));
+        let shared_slot = Arc::new(OnceLock::new());
+        let armed = Arc::new(AtomicBool::new(false));
+        let clock = StopOnClock {
+            link: link.clone(),
+            shared: shared_slot.clone(),
+            armed: armed.clone(),
+        };
+        let time = Timebase::new(clock);
+        let shared = Arc::new(Shared::new(time.clone()));
+        shared_slot.set(shared.clone()).unwrap();
+        let limits = Limits {
+            place_button: Button::A,
+            place_hold: Duration::from_millis(45),
+            max_move: Duration::from_secs(1),
+            max_axis: 900,
+            max_nudge: 12000,
+            mouse_gain: 240,
+        };
+        let device = Box::new(TwinJoy::new(Some((Route::Controller, limits)), None).unwrap());
+        let (_tx, rx) = mpsc::channel();
+        let desk = Arc::new(Desk::new(TwinJoy::CAPABILITIES, TwinJoy::stick));
+        let mut worker = Worker::new(
+            device,
+            Some(Route::Controller),
+            link.transport(),
+            time,
+            shared.clone(),
+            desk,
+            rx,
+        );
+        worker.port = "sim".into();
+        assert!(worker.start(Side::Automation));
+        while !worker.device.ready() {
+            let now = worker.time.now();
+            match worker.device.next_io(now) {
+                Some(Io::Open(open)) => worker.open(open),
+                Some(Io::Write(write)) => worker.write(write),
+                None => worker.read(),
+            }
+        }
+        worker.device.acquire().unwrap();
+        worker.leased = true;
+        let reply = Reply::new(&shared);
+        let waiter = reply.waiter();
+        worker.pending = Some(Pending {
+            request: Request::Place(PlaceTap { attempt_id: 77 }),
+            reply,
+            done: Reply::new(&shared),
+        });
+        armed.store(true, Ordering::SeqCst);
+        worker.start_pending();
+        assert_eq!(waiter.wait(Duration::ZERO).unwrap(), Err(Error::Closed));
+        assert!(!worker.device.ready());
+        assert!(worker.action.is_none());
+        let Some(Io::Write(next)) = worker.device.next_io(worker.time.now()) else {
+            panic!("expected emergency-stop neutral frame");
+        };
+        assert_eq!(next.frame.0, b"D 0 0 0 0 0 0\n");
+    }
+}

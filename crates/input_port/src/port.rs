@@ -59,7 +59,7 @@ pub(crate) struct Timebase {
     pub epoch: Instant,
 }
 impl Timebase {
-    fn new(clock: impl Clock) -> Self {
+    pub(crate) fn new(clock: impl Clock) -> Self {
         let epoch = clock.now();
         let clock = Arc::new(clock);
         Self { clock, epoch }
@@ -208,7 +208,7 @@ pub(crate) struct Shared {
     time: Timebase,
 }
 impl Shared {
-    fn new(time: Timebase) -> Self {
+    pub(crate) fn new(time: Timebase) -> Self {
         let status = Status {
             version: 0,
             connection: CONNECTIONS.fetch_add(1, Ordering::Relaxed) + 1,
@@ -244,7 +244,7 @@ impl Shared {
     pub fn stop_requested(&self) -> bool {
         self.stop_latch.load(Ordering::Acquire) != 0
     }
-    fn request_stop(&self) {
+    pub(crate) fn request_stop(&self) {
         let stamp = stop_stamp().max(1);
         let _ = self
             .stop_latch
@@ -357,13 +357,13 @@ pub(crate) struct Reply<T> {
     slot: Arc<Mutex<Option<T>>>,
 }
 impl<T> Reply<T> {
-    fn new(shared: &Arc<Shared>) -> Self {
+    pub(crate) fn new(shared: &Arc<Shared>) -> Self {
         Self {
             shared: shared.clone(),
             slot: Arc::default(),
         }
     }
-    fn waiter(&self) -> Self {
+    pub(crate) fn waiter(&self) -> Self {
         Self {
             shared: self.shared.clone(),
             slot: self.slot.clone(),
@@ -379,7 +379,7 @@ impl<T> Reply<T> {
         self.shared.notify(&progress);
     }
     /// `Err(true)` after a timeout, `Err(false)` if the connection ended first.
-    fn wait(self, timeout: Duration) -> Result<T, bool> {
+    pub(crate) fn wait(self, timeout: Duration) -> Result<T, bool> {
         self.shared
             .wait(timeout, |progress| match self.slot().take() {
                 Some(answer) => Some(Ok(answer)),
