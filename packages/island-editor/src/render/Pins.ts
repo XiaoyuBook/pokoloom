@@ -53,26 +53,31 @@ export class Pins {
       };
     };
     // 先把尺寸量完再改样式，浏览器只排一次版。
-    const spots = [...this.#pins].map(([element, { at, toward, weight }]) => ({
-      element,
-      toward,
-      // 焦点所在的一直留着，否则键盘操作会中断。
-      weight: element.contains(document.activeElement) ? Infinity : weight,
-      width: element.offsetWidth,
-      height: element.offsetHeight,
-      ...project(at),
-    }));
+    const spots = [...this.#pins].map(([element, { at, toward, weight }]) => {
+      const focused = element.contains(document.activeElement);
+      return {
+        element,
+        toward,
+        focused,
+        weight: focused ? Infinity : weight,
+        width: element.offsetWidth,
+        height: element.offsetHeight,
+        ...project(at),
+      };
+    });
     const texts = declutter(spots.filter((s) => !s.toward && s.inView));
     for (const spot of spots) {
-      const { element, toward, x, y } = spot;
+      const { element, toward, focused, x, y } = spot;
       const covered =
         x < insets.left + EDGE ||
         x > width - insets.right - EDGE ||
         y < insets.top + EDGE ||
         y > height - insets.bottom - EDGE;
       const shown = toward ? spot.inView && !covered : texts.has(spot);
-      element.style.visibility = shown ? "visible" : "hidden";
-      if (!shown) continue;
+      // 焦点所在的只变透明。隐藏的话浏览器会收走焦点，键盘操作就断了。
+      element.style.visibility = shown || focused ? "visible" : "hidden";
+      element.style.opacity = shown ? "" : "0";
+      if (!shown && !focused) continue;
       element.style.transform = `translate(${x.toFixed(1)}px, ${y.toFixed(1)}px)`;
       if (!toward) continue;
       const to = project(toward);

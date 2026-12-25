@@ -1,7 +1,7 @@
 import { vi } from "vitest";
 
-/** jsdom 没有 WebGL。调用照收、什么也不画，让真实的画面代码能在测试里运行。 */
-function fakeContext(canvas: HTMLCanvasElement): WebGL2RenderingContext {
+/** jsdom 没有 WebGL。调用照收、什么也不画，让真实的画面代码能在测试里运行。`held` 记着还没释放的显存。 */
+function fakeContext(canvas: HTMLCanvasElement, renderer: string, held: Map<unknown, string>): WebGL2RenderingContext {
   const codes = new Map<string, number>();
   const names = new Map<number, string>();
   const code = (name: string) => {
@@ -17,13 +17,13 @@ function fakeContext(canvas: HTMLCanvasElement): WebGL2RenderingContext {
     const name = names.get(value) ?? "";
     if (name === "VERSION") return "WebGL 2.0";
     if (name === "SHADING_LANGUAGE_VERSION") return "WebGL GLSL ES 3.00";
-    if (name === "RENDERER" || name === "VENDOR") return "test";
+    if (name === "RENDERER" || name === "VENDOR") return renderer;
     if (/_BOX$|^VIEWPORT$/.test(name)) return new Int32Array([0, 0, canvas.width, canvas.height]);
     return /^MAX_/.test(name) ? 1024 : 0;
   };
   const answers: Record<string, (...args: never[]) => unknown> = {
     getParameter: parameter,
-    getExtension: () => null,
+    getExtension: (name: string) => (name === "WEBGL_lose_context" ? { loseContext() {} } : null),
     getSupportedExtensions: () => [],
     getContextAttributes: () => ({ alpha: true, antialias: true }),
     getShaderPrecisionFormat: () => ({ precision: 23, rangeMin: 127, rangeMax: 127 }),
@@ -41,7 +41,15 @@ function fakeContext(canvas: HTMLCanvasElement): WebGL2RenderingContext {
       if (typeof key !== "string") return undefined;
       if (/^[A-Z][A-Z\d_]*$/.test(key)) return code(key);
       if (key.startsWith("drawingBuffer")) return key.endsWith("Width") ? canvas.width : canvas.height;
-      return answers[key] ?? (/^(create|getUniformLocation)/.test(key) ? () => ({}) : () => undefined);
+      if (/^create/.test(key)) {
+        return () => {
+          const made = {};
+          held.set(made, key.slice("create".length));
+          return made;
+        };
+      }
+      if (/^delete/.test(key)) return (made: unknown) => void held.delete(made);
+      return answers[key] ?? (key === "getUniformLocation" ? () => ({}) : () => undefined);
     },
   });
 }
@@ -71,10 +79,15 @@ export interface FakeBrowser {
   run: (seconds: number) => void;
   /** 元素的尺寸变了。 */
   resized: () => void;
+  /** 占着没有释放的贴图、缓冲和着色器，每个写出是哪一种。 */
+  held: () => string[];
 }
 
-/** 装上假画布和假时钟。用 `vi.useRealTimers()`、`vi.unstubAllGlobals()` 和 `vi.restoreAllMocks()` 还原。 */
-export function fakeBrowser({ calm = false } = {}): FakeBrowser {
+/**
+ * 装上假画布和假时钟。用 `vi.useRealTimers()`、`vi.unstubAllGlobals()` 和 `vi.restoreAllMocks()` 还原。
+ * `calm` 是系统要求减少动态效果，`renderer` 是显卡的名字，`density` 是屏幕的像素比。
+ */
+export function fakeBrowser({ calm = false, renderer = "test", density = 1 } = {}): FakeBrowser {
   vi.useFakeTimers({
     toFake: ["performance", "requestAnimationFrame", "cancelAnimationFrame", "setTimeout", "clearTimeout"],
   });
@@ -95,12 +108,16 @@ export function fakeBrowser({ calm = false } = {}): FakeBrowser {
       }
     },
   );
+  vi.stubGlobal("devicePixelRatio", density);
+  const held = new Map<unknown, string>();
   const contexts = new WeakMap<HTMLCanvasElement, unknown>();
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(function (
     this: HTMLCanvasElement,
     kind: string,
   ) {
-    if (!contexts.has(this)) contexts.set(this, kind === "2d" ? flatContext() : fakeContext(this));
+    if (!contexts.has(this)) {
+      contexts.set(this, kind === "2d" ? flatContext() : fakeContext(this, renderer, held));
+    }
     return contexts.get(this) as never;
   });
   vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation((done) => {
@@ -113,5 +130,6 @@ export function fakeBrowser({ calm = false } = {}): FakeBrowser {
     resized: () => {
       for (const notify of watching) notify();
     },
+    held: () => [...held.values()].sort(),
   };
 }

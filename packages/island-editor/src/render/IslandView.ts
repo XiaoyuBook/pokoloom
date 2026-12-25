@@ -56,8 +56,19 @@ const LEAVE_AT = 2.1;
 /** 环境动画的帧间隔。没有操作这么久之后停下来，单位为秒。 */
 const AMBIENT_STEP = 1 / 31;
 const REST_AFTER = 45;
+/** 取景时四角上方留出的高度，放得下一层楼。 */
+const HEADROOM = 5;
 /** 一张阴影图最多照顾多大的范围（半径，格）。 */
 const SHADOW_REACH = 130;
+
+/** 一块地的起伏，坐标相对规划的最小角。 */
+interface Relief {
+  readonly plot: Plot;
+  /** 地面上的点，加上四角留出的高度。全都看得到，整块地就看得到。 */
+  readonly points: readonly Vector3[];
+  /** 地面的平均高度，镜头绕着这个高度转。 */
+  readonly level: number;
+}
 
 /** Three.js 画面。读取会话状态并把指针操作交回会话，自身不保存计划。 */
 export class IslandView {
@@ -100,6 +111,8 @@ export class IslandView {
   #composed: { readonly polar: number; readonly azimuth: number } | null = null;
   /** 岛的外轮廓，取景用。 */
   #outline: readonly Vector3[] = [];
+  /** 最近一次量过的地块。 */
+  #relief: Relief | null = null;
   readonly #watchers = new Set<(azimuth: number) => void>();
   #pointer: { x: number; y: number } | null = null;
   #pointerMoved = false;
@@ -113,6 +126,8 @@ export class IslandView {
   #disposed = false;
   #request = 0;
   #urgent = false;
+  /** 动画还没播完，上一帧自己要了这一帧。 */
+  #rolling = false;
   #last = 0;
   #touched = 0;
   /** 刚放下的物件弹完的时刻。 */
@@ -231,6 +246,8 @@ export class IslandView {
     this.#world.dispose();
     for (const o of [this.#prop, this.#ghostProp, this.#tiles, this.#skins, this.#sun]) o.dispose();
     this.#renderer.dispose();
+    // 不等垃圾回收。来回切换页面时，关掉的画面不会一直占着显存。
+    this.#renderer.forceContextLoss();
     this.#renderer.domElement.remove();
   }
 
@@ -320,26 +337,36 @@ export class IslandView {
 
   /** 当前该看的范围刚好看全的姿态：俯瞰时是整座岛，建造时是地块。 */
   #pose(polar: number, azimuth: number): Pose {
-    const { plot, plan } = this.#seen;
-    const { min, size } = plan.bounds;
+    const { plot } = this.#seen;
+    if (!plot) {
+      return this.#rig.fit(this.#outline, this.#world.terrain.sea + 2, polar, azimuth, 1.04);
+    }
+    const { points, level } = this.#survey(plot);
+    return this.#rig.fit(points, level, polar, azimuth);
+  }
+  #survey(plot: Plot): Relief {
+    if (this.#relief?.plot === plot) return this.#relief;
+    const { min, size } = this.#seen.plan.bounds;
     const { terrain } = this.#world;
-    if (!plot) return this.#rig.fit(this.#outline, terrain.sea + 2, polar, azimuth, 1.04);
-    const [x, z] = [plot.x - min.x, plot.z - min.z];
-    let [low, high] = [size.y, 0];
-    for (let dz = 0; dz < plot.depth; dz++) {
-      for (let dx = 0; dx < plot.width; dx++) {
-        const y = terrain.standing(x + dx, z + dz);
-        low = Math.min(low, y);
-        high = Math.max(high, y);
+    const [x0, z0] = [plot.x - min.x, plot.z - min.z];
+    const [x1, z1] = [x0 + plot.width, z0 + plot.depth];
+    const points: Vector3[] = [];
+    let total = 0;
+    for (let z = z0; z < z1; z++) {
+      for (let x = x0; x < x1; x++) {
+        const y = terrain.standing(x, z);
+        total += y;
+        for (const cx of [x, x + 1]) {
+          for (const cz of [z, z + 1]) {
+            points.push(new Vector3(cx, y, cz));
+            if ((cx === x0 || cx === x1) && (cz === z0 || cz === z1)) {
+              points.push(new Vector3(cx, Math.min(size.y, y + HEADROOM), cz));
+            }
+          }
+        }
       }
     }
-    const top = Math.min(size.y, Math.max(low + 5, Math.min(high, low + 12)));
-    const corners = [low, top].flatMap((y) =>
-      [x, x + plot.width].flatMap((cx) =>
-        [z, z + plot.depth].map((cz) => new Vector3(cx, y, cz)),
-      ),
-    );
-    return this.#rig.fit(corners, (low + Math.min(high, low + 6)) / 2, polar, azimuth);
+    return (this.#relief = { plot, points, level: total / (plot.width * plot.depth) });
   }
   /** 岛的外轮廓：各个方向上最远的陆地，加上山顶。 */
   #coast(): Vector3[] {
@@ -363,32 +390,36 @@ export class IslandView {
     }
     return [...far.map((f) => f.at), summit];
   }
-  /** 从附近几个方位里挑一个，看得清地块、不被山挡住。优先保持现在的方位。 */
-  #openAzimuth(plot: Plot, polar: number, azimuth: number): number {
+  /**
+   * 从附近几个方位里挑一个，看得清地块、不被山挡住。
+   * 现在的方位能看清 `enough`（满分 1）就不换。
+   */
+  #openAzimuth(plot: Plot, polar: number, azimuth: number, enough: number): number {
     const { min, size } = this.#seen.plan.bounds;
     const { terrain } = this.#world;
+    const spots = Array.from({ length: 64 }, (_, i) => {
+      const x = Math.floor(plot.x - min.x + ((i % 8) + 0.5) * (plot.width / 8));
+      const z = Math.floor(plot.z - min.z + (Math.floor(i / 8) + 0.5) * (plot.depth / 8));
+      const at = new Vector3(x + 0.5, terrain.standing(x, z) + 0.05, z + 0.5);
+      return { at, wet: terrain.waterAt(x, z) > terrain.height(x, z) };
+    });
+    // 水面到处看得见，不能抵作陆地看得清。
+    const land = spots.filter((s) => !s.wet);
+    const goals = land.length > 0 ? land : spots;
     const seen = (turn: number) => {
       const { target, radius } = this.#pose(polar, azimuth + turn);
-      const eye = new Vector3()
-        .setFromSphericalCoords(radius, polar, azimuth + turn)
-        .add(target);
-      let clear = 0;
-      for (let i = 0; i < 25; i++) {
-        const x = plot.x - min.x + ((i % 5) + 0.5) * (plot.width / 5);
-        const z = plot.z - min.z + (Math.floor(i / 5) + 0.5) * (plot.depth / 5);
-        const from = new Vector3(x, terrain.standing(Math.floor(x), Math.floor(z)) + 0.6, z);
-        const blocked = raycastCells(from, eye.clone().sub(from), size, (cx, cy, cz) =>
-          terrain.solid(cx, cy, cz) || undefined,
-        );
-        if (!blocked) clear++;
-      }
-      return clear;
+      const eye = new Vector3().setFromSphericalCoords(radius, polar, azimuth + turn).add(target);
+      const clear = goals.filter(
+        ({ at }) =>
+          !raycastCells(at, eye.clone().sub(at), size, (x, y, z) => terrain.solid(x, y, z) || undefined),
+      );
+      return clear.length / goals.length;
     };
     let best = { turn: 0, clear: -1 };
     for (const turn of [0, 0.7, -0.7, 1.4, -1.4, 2.2, -2.2, Math.PI]) {
       const clear = seen(turn);
       if (clear > best.clear) best = { turn, clear };
-      if (clear >= 23) break;
+      if (clear >= enough) break;
     }
     return azimuth + best.turn;
   }
@@ -399,16 +430,19 @@ export class IslandView {
     this.invalidate();
   }
   #compose(polar: number, azimuth: number, jump?: boolean): void {
+    const pose = this.#pose(polar, azimuth);
     this.#composed = { polar, azimuth };
-    this.#go(this.#pose(polar, azimuth), jump);
+    // 有山的地块，换个角度看，刚好看全的距离会差很多。缩小多少才离开，从这次取景的远近算起。
+    if (this.#seen.plot) this.#plotRadius = pose.radius;
+    this.#limit();
+    this.#go(pose, jump);
   }
   /** 面板或窗口大小变了：没有手动动过镜头的话，按原来的角度重新取景。 */
   #recompose(jump?: boolean): void {
     this.#gauge();
-    this.#limit();
     if (this.#composed && !this.#rig.touched) {
       this.#compose(this.#composed.polar, this.#composed.azimuth, jump);
-    }
+    } else this.#limit();
     this.invalidate();
   }
   /** 量出俯瞰和当前地块刚好看全时的距离，缩放到多近、多远据此决定。 */
@@ -483,14 +517,11 @@ export class IslandView {
     this.#urgent = false;
     this.#last = now;
     if (urgent) this.#touched = now;
-    if (urgent && gap < 0.4) {
-      if (this.#quality.note(gap)) this.#applyQuality();
-    } else {
-      this.#quality.pause();
-    }
+    // 只量动画自己接着画的帧。等下一次操作等了多久，与画得快慢无关。
+    if (this.#rolling && this.#quality.note(gap)) this.#applyQuality();
 
-    // 停了一阵之后的第一帧，按正常的帧间隔算，动画不会跳过去。
-    const dt = gap > 0.25 ? 1 / 60 : gap;
+    // 停了一阵之后的第一帧，按正常的帧间隔算，动画不会跳过去。画得慢的机器照实推进，不会越慢越拖。
+    const dt = gap <= 0.25 ? gap : this.#rolling ? 0.25 : 1 / 60;
     const driven = this.#steer(dt);
     const flying = this.#rig.update(now, dt);
     if (flying) {
@@ -510,7 +541,8 @@ export class IslandView {
     if (flying || this.#pins.stale) {
       this.#pins.place(this.#rig.camera, this.#size.width, this.#size.height, this.#insets);
     }
-    if (flying || driven || easing || now < this.#settledAt) this.invalidate();
+    this.#rolling = flying || driven || easing || now < this.#settledAt;
+    if (this.#rolling) this.invalidate();
     else if (this.#lively && now - this.#touched < REST_AFTER && !document.hidden) {
       this.#request ||= requestAnimationFrame(this.#tick);
     }
@@ -674,7 +706,6 @@ export class IslandView {
   /** 直接到位，不飞过去。 */
   #settle(): void {
     this.#gauge();
-    this.#limit();
     this.#compose(HOME.polar, HOME.azimuth, true);
     this.#followSun();
     this.#pins.touch();
@@ -684,23 +715,27 @@ export class IslandView {
     const { plot } = this.#seen;
     const { azimuth } = this.#rig.pose;
     this.#visiting = this.#hinted = null;
-    if (!plot) {
-      this.#limit();
-      this.#compose(HOME.polar, azimuth);
-      return;
+    if (!plot) return this.#compose(HOME.polar, azimuth);
+    const beside =
+      from &&
+      Math.abs(plot.x - from.x) < plot.width &&
+      Math.abs(plot.z - from.z) < plot.depth;
+    if (!beside) {
+      // 从别的地块跳过来时尽量不转方位，免得认不清方向。
+      const open = this.#openAzimuth(plot, PLOT_POLAR, azimuth, from ? 0.5 : 0.8);
+      return this.#compose(PLOT_POLAR, open);
     }
-    if (from) {
-      // 挪到旁边的地块：角度和远近不变，只平移过去。
-      const { target, ...rest } = this.#rig.pose;
-      this.#limit();
-      const shift = new Vector3(plot.x - from.x, 0, plot.z - from.z);
-      this.#composed = null;
-      this.#go({ ...rest, target: target.clone().add(shift) });
-      return;
+    if (this.#composed && !this.#rig.touched) {
+      return this.#compose(this.#composed.polar, this.#composed.azimuth);
     }
+    // 手动调过镜头：角度和远近不变，跟着地势平移过去。
+    const { target, ...rest } = this.#rig.pose;
+    const rise = this.#survey(plot).level - this.#survey(from).level;
+    const shift = new Vector3(plot.x - from.x, rise, plot.z - from.z);
+    this.#composed = null;
     this.#gauge();
     this.#limit();
-    this.#compose(PLOT_POLAR, this.#openAzimuth(plot, PLOT_POLAR, azimuth));
+    this.#go({ ...rest, target: target.clone().add(shift) });
   }
 
   #resetPieces(): void {

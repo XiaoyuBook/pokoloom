@@ -69,11 +69,20 @@ export const STAGE_FRAGMENT = /* glsl */ `
     float c = noise21(p) * 0.65 + noise21(p * 2.3 + 11.0) * 0.35;
     return 1.0 - 0.17 * smoothstep(0.52, 0.74, c) * breeze;
   }
-  /** 点到矩形边框的距离，矩形内为负。 */
+  /** 点到矩形两组对边的距离，矩形内为负。 */
+  vec2 toSides(vec2 at, vec4 rect) {
+    return abs(at - (rect.xy + rect.zw) * 0.5) - (rect.zw - rect.xy) * 0.5;
+  }
   float toRect(vec2 at, vec4 rect) {
-    vec2 center = (rect.xy + rect.zw) * 0.5;
-    vec2 q = abs(at - center) - (rect.zw - rect.xy) * 0.5;
+    vec2 q = toSides(at, rect);
     return max(q.x, q.y);
+  }
+  /** 地面上的框线，w 是线宽的一半。崖壁正好落在框线上时不画，否则整面崖壁都是线的颜色。 */
+  float outline(vec2 at, vec4 rect, float w, float px) {
+    vec2 q = toSides(at, rect);
+    vec2 facing = abs(vFace.xz);
+    float flush = step(0.9, q.x > q.y ? facing.x : facing.y);
+    return (1.0 - smoothstep(w, w + px * 1.2, abs(max(q.x, q.y)))) * (1.0 - flush);
   }
   /** root 决定算不算地块内，整株草木和整个物件因此不会被边界切成两半。 */
   vec3 stageLight(vec3 color, vec2 root, bool flatTop, float marks) {
@@ -91,14 +100,10 @@ export const STAGE_FRAGMENT = /* glsl */ `
       float l = 1.0 - smoothstep(0.4, 1.3, min(g.x, g.y));
       color = mix(color, line, l * 0.2 * grid * smoothstep(0.24, 0.07, px));
     }
-    float w = max(0.07, px * 1.3);
-    float border = 1.0 - smoothstep(w, w + px * 1.2, abs(d));
-    color = mix(color, line, border * 0.92 * focus);
+    color = mix(color, line, outline(at, plot, max(0.07, px * 1.3), px) * 0.92 * focus);
     if (frameOn > 0.0) {
-      float f = toRect(at, frame);
-      float fw = max(0.16, px * 1.5);
-      color = mix(color, line, frameOn * 0.2 * step(f, 0.0));
-      color = mix(color, line, frameOn * (1.0 - smoothstep(fw, fw + px * 1.2, abs(f))));
+      color = mix(color, line, frameOn * 0.2 * step(toRect(at, frame), 0.0));
+      color = mix(color, line, outline(at, frame, max(0.16, px * 1.5), px) * frameOn);
     }
     return color;
   }

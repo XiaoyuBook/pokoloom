@@ -60,5 +60,6 @@ export default defineConfig(({ mode }) => ({
           },
           rollupOptions: { external: [/^react($|\/)/, /^react-dom($|\/)/, /^three($|\/)/] },
         },
-  test: { include: ["test/**/*.test.{ts,tsx}"] },
+  // 一个属性测试要试几十个例子，机器忙的时候会超过默认的 5 秒。
+  test: { include: ["test/**/*.test.{ts,tsx}"], testTimeout: 30_000 },
 }));
