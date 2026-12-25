@@ -516,7 +516,11 @@ impl<T: SerialTransport> Worker<T> {
         });
         // A release the previous side could not confirm: starting up has.
         if let Some(reply) = self.operating.take() {
-            reply.send(Err(ActionError::Closed))
+            reply.send(if self.shared.stop_requested() {
+                Err(ActionError::Closed)
+            } else {
+                Ok(())
+            })
         }
         self.join();
     }
