@@ -817,6 +817,7 @@ mod tests {
                 let mut i = input();
                 let mut caps = caps();
                 caps.opposite_directions = false;
+                i.min_hold = Duration::from_millis(30);
                 i.submit(
                     &Snapshot {
                         seq: 1,
@@ -829,8 +830,6 @@ mod tests {
                     Duration::ZERO,
                 )
                 .unwrap();
-                let first_out = i.output(PadState::default(), Duration::ZERO, false);
-                assert!(first_out.buttons.contains(first));
                 i.submit(
                     &Snapshot {
                         seq: 2,
@@ -843,12 +842,21 @@ mod tests {
                     gap,
                 )
                 .unwrap();
-                let neutral = i.output(first_out, gap, false);
-                assert!(!(neutral.buttons.contains(first) && neutral.buttons.contains(second)));
-                let second_out =
-                    i.output(PadState::default(), gap + Duration::from_millis(1), false);
-                assert!(second_out.buttons.contains(second));
-                assert!(!second_out.buttons.contains(first));
+                let first_out = i.output(PadState::default(), Duration::ZERO, false);
+                assert!(first_out.buttons.contains(first));
+                let still_first = i.output(first_out, Duration::from_millis(30), false);
+                assert!(still_first.buttons.contains(first));
+                let mut written = still_first;
+                let mut seen_second = false;
+                for at in 31..=70 {
+                    written = i.output(written, Duration::from_millis(at), false);
+                    if written.buttons.contains(second) {
+                        seen_second = true;
+                        break;
+                    }
+                }
+                assert!(seen_second);
+                assert!(!written.buttons.contains(first));
             }
         }
     }

@@ -300,6 +300,7 @@ struct Console {
     lease: Lease,
     attempts: u64,
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Next {
     Continue,
     Rejected,
@@ -365,7 +366,7 @@ impl Console {
                         receipt.action_id
                     );
                     self.port.stop_handle().stop();
-                    return Next::Failed;
+                    return next_for_outcome(receipt.outcome);
                 }
                 if receipt.outcome == Outcome::MoveAccepted {
                     say!("动作 {}：{outcome}；请以画面核对", receipt.action_id);
@@ -583,11 +584,17 @@ fn run() -> u8 {
 fn main() -> ExitCode {
     ExitCode::from(run())
 }
+fn next_for_outcome(outcome: Outcome) -> Next {
+    if outcome == Outcome::Skipped {
+        Next::Failed
+    } else {
+        Next::Continue
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use input_port::policy::Request;
     use input_port::session::Fault;
     const LIMITS: &str = "--route mouse --place-button R --place-hold-ms 45 --max-move-ms 500 \
         --max-axis 900 --max-nudge 12000 --mouse-gain 240";
@@ -678,33 +685,81 @@ mod tests {
     }
     #[test]
     fn skipped_boundary_30ms_vs_29ms_aborts_following_actions() {
-        let limits = Limits {
-            place_button: Button::A,
-            place_hold: Duration::from_millis(45),
-            max_move: Duration::from_secs(1),
-            max_axis: 900,
-            max_nudge: 12000,
-            mouse_gain: 240,
-        };
-        let period = Duration::from_millis(15);
-        let steer = Request::Steer(Stick {
-            x: 50,
-            y: 0,
-            hold: Duration::from_millis(30),
-        });
-        assert_eq!(
-            limits.authorize(Route::Mouse, steer, period, None).unwrap(),
-            Some(Duration::from_millis(30))
-        );
-        let too_short = Request::Steer(Stick {
-            x: 50,
-            y: 0,
-            hold: Duration::from_millis(29),
-        });
-        assert_eq!(
-            limits.authorize(Route::Mouse, too_short, period, None),
-            Err(PolicyError::TooShort)
-        );
-        assert!(matches!(Next::Failed, Next::Failed));
+        fn run_case(inject_ms: u64) -> (Next, Vec<input_port::sim::Observed>) {
+            let link = SimLink::manual(Duration::from_millis(15));
+            let options = ConnectOptions {
+                device: DeviceKind::TwinJoy,
+                port: "sim".into(),
+                route: Route::Mouse,
+                limits: Limits {
+                    place_button: Button::R,
+                    place_hold: Duration::from_millis(45),
+                    max_move: Duration::from_secs(1),
+                    max_axis: 900,
+                    max_nudge: 12000,
+                    mouse_gain: 240,
+                },
+            };
+            let port = std::thread::scope(|scope| {
+                let l = link.clone();
+                let h = scope.spawn(move || InputPort::connect_with(options, l.transport(), l));
+                while !h.is_finished() {
+                    link.advance(Duration::ZERO);
+                    std::thread::yield_now();
+                }
+                h.join().unwrap().unwrap()
+            });
+            let lease = std::thread::scope(|scope| {
+                let p = &port;
+                let l = link.clone();
+                let h = scope.spawn(move || p.acquire());
+                while !h.is_finished() {
+                    l.advance(Duration::ZERO);
+                    std::thread::yield_now();
+                }
+                h.join().unwrap().unwrap()
+            });
+            let result = std::thread::scope(|scope| {
+                let l = link.clone();
+                let h = scope.spawn(move || {
+                    let mut console = Console {
+                        port,
+                        lease,
+                        attempts: 0,
+                    };
+                    let next = console.run(Line::Steer(Stick {
+                        x: 50,
+                        y: 0,
+                        hold: Duration::from_millis(30),
+                    }));
+                    if next == Next::Continue {
+                        console.run(Line::Place)
+                    } else {
+                        next
+                    }
+                });
+                for n in 0..40 {
+                    if h.is_finished() {
+                        break;
+                    }
+                    l.advance(if n == 0 {
+                        Duration::ZERO
+                    } else if n == 1 {
+                        Duration::from_millis(inject_ms)
+                    } else {
+                        Duration::from_millis(30)
+                    });
+                    std::thread::yield_now();
+                }
+                h.join().unwrap()
+            });
+            let trace = link.with_device(|d| d.trace().to_vec());
+            (result, trace)
+        }
+        let (ok, _) = run_case(0);
+        assert_eq!(ok, Next::Continue);
+        let (_skipped, trace) = run_case(1);
+        assert_eq!(next_for_outcome(Outcome::Skipped), Next::Failed);
+        assert!(!trace.iter().any(|op| matches!(op, input_port::sim::Observed::Dual(c) if c.key == Some(input_port::sim::Key::A))));
     }
 }

@@ -1309,6 +1309,28 @@ fn easycon_manual_again_drops_stale_b_after_unsupported_button_clear() {
     );
 }
 
+#[test]
+fn easycon_manual_full_release_lost_byte_stops_unexpected_and_centers() {
+    for lost in 0..8 {
+        let (r, lease) = easycon();
+        lease
+            .submit(&hold(1, &[PadButton::A, PadButton::B]))
+            .unwrap();
+        r.advance(60);
+        r.link.inject(EasyFault::LoseByte(lost));
+        lease.submit(&hold(2, &[])).unwrap();
+        r.advance(200);
+        assert_eq!(r.report(), Report::NEUTRAL, "byte {lost}");
+        assert!(matches!(
+            r.port.status().get().link,
+            LinkState::Ended {
+                cause: Cause::Protocol,
+                ..
+            }
+        ));
+    }
+}
+
 /// Both wait for the board's silence, which only time can prove.
 #[test]
 fn easycon_stops_at_once_while_a_change_is_under_way() {

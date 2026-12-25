@@ -832,12 +832,11 @@ impl Session {
             }
             Step::Release => self.next = Some(Step::ReleaseAgain),
             Step::ReleaseAgain => {
-                if self.action.is_some() {
+                let releasing_action = self.action.is_some();
+                if releasing_action || self.action.as_ref().is_none_or(|a| a.button) {
                     self.last_button_release_at = Some(self.now);
-                } else if self.action.as_ref().is_none_or(|a| a.button) {
-                    self.last_button_release_at = Some(self.now)
                 }
-                if self.action.is_some() {
+                if releasing_action {
                     self.state = State::Releasing;
                     self.waiting = Some((Wait::Release, self.now.saturating_add(REPLY_WINDOW)));
                 } else if self.manual.as_ref().is_some_and(|m| m.settling) {
