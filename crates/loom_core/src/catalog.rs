@@ -226,7 +226,7 @@ fn require(ok: bool, code: IssueCode, context: &str) -> Check {
 fn schema(ok: bool, context: &str) -> Check {
     require(ok, IssueCode::SchemaKeyMismatch, context)
 }
-fn blank(s: &str) -> bool {
+pub(crate) fn blank(s: &str) -> bool {
     s.trim().is_empty()
 }
 pub(crate) fn valid_id(id: &str) -> bool {
@@ -433,6 +433,9 @@ impl Catalog {
     }
     pub fn placeable(&self, id: &str) -> Option<&Placeable> {
         self.placeables.iter().find(|p| p.id == id)
+    }
+    pub fn content_digest(&self) -> crate::digest::ContentDigest {
+        crate::digest::digest_catalog(self)
     }
     pub fn validate(&self) -> Check {
         schema(

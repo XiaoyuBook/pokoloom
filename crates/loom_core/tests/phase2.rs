@@ -1,0 +1,1792 @@
+//! Phase 2 tests for Issue #18: IslandState, InventorySnapshot, and OperationCandidate.
+
+use loom_core::blueprint::{Dimensions, Entity, Fill, Paint, Zone, ZoneKind};
+use loom_core::codes::{ProjectionReasonCode, StateCode};
+use loom_core::{
+    Blueprint, CapabilityLevel, Catalog, CellClassification, CellState, ConfirmedPlacement,
+    ConfirmedPlacementEvidence, ExecutionContext, ExecutionTarget, GridBox, InventorySnapshot,
+    IslandPoint, IslandState, ItemStock, LandmarkAnchor, OperationCandidate, PlacementVerification,
+    Point, RotationDeg, StockCheck, VisionCellState, VisionEvidence, VisionObservation,
+};
+use serde_json::{Value, json};
+use std::collections::BTreeSet;
+
+const SAMPLE: &str = include_str!("../../../tools/catalog/samples/catalog.sample.json");
+const GROUND: &str = include_str!("../../../examples/blueprint_m1_ground_10x10.json");
+const BENCHES: &str = include_str!("../../../examples/blueprint_rotating_furniture.json");
+
+fn catalog() -> Catalog {
+    Catalog::from_json_str(SAMPLE).unwrap()
+}
+
+fn ground() -> Blueprint {
+    Blueprint::from_json_str(GROUND).unwrap()
+}
+
+fn benches() -> Blueprint {
+    Blueprint::from_json_str(BENCHES).unwrap()
+}
+
+/// In-memory counterfactual catalog marking `blk_brick` and `furn_bench_2x1x1` as `hardware_l4`.
+/// Never persisted as real hardware verification evidence.
+fn hardware_catalog() -> Catalog {
+    let mut raw: Value = serde_json::from_str(SAMPLE).unwrap();
+    let mut source = raw["sources"][0].clone();
+    source["kind"] = json!("upstream_pinned");
+    source["source_id"] = json!("test-hw");
+    source["upstream_repo"] = json!("test/fixture");
+    source["upstream_commit"] = json!("12345678");
+    raw["sources"].as_array_mut().unwrap().push(source);
+    for p in raw["placeables"].as_array_mut().unwrap() {
+        if matches!(p["id"].as_str(), Some("blk_brick" | "furn_bench_2x1x1")) {
+            p["verification"]["level"] = json!("hardware_l4");
+            p["provenance"]["source_id"] = json!("test-hw");
+        }
+    }
+    Catalog::from_json_str(&raw.to_string()).unwrap()
+}
+
+fn confirmed_evidence(
+    action_id: u64,
+    confirmed_at: u64,
+    valid_until: Option<u64>,
+) -> ConfirmedPlacementEvidence {
+    ConfirmedPlacementEvidence::from_post_place(
+        true,
+        PlacementVerification::Confirmed,
+        action_id,
+        "loom_test_runner",
+        confirmed_at,
+        valid_until,
+    )
+    .unwrap()
+}
+
+fn vision_obs(
+    at: IslandPoint,
+    state: VisionCellState,
+    observed_at: u64,
+    valid_until: Option<u64>,
+) -> VisionObservation {
+    VisionObservation {
+        at,
+        state,
+        evidence: VisionEvidence::new(
+            "vision_core_test",
+            Some(observed_at),
+            observed_at,
+            valid_until,
+        )
+        .unwrap(),
+    }
+}
+
+fn pt(x: u32, y: u32, z: u32) -> Point {
+    Point {
+        width_x: x,
+        height_y: y,
+        depth_z: z,
+    }
+}
+
+fn dims(x: u32, y: u32, z: u32) -> Dimensions {
+    Dimensions {
+        width_x: x,
+        height_y: y,
+        depth_z: z,
+    }
+}
+
+#[test]
+fn ground_10x10_resume_after_36_cells_and_vision_rescan_preserves_known() {
+    let cat = catalog();
+    let bp = ground();
+    let anchor = IslandPoint::new(10, 0, 20);
+    let mut island = IslandState::new("island-m1").unwrap();
+
+    let all_bp_cells: Vec<Point> = bp.fills[0].cells().unwrap().collect();
+    assert_eq!(all_bp_cells.len(), 100);
+
+    // Mark all 100 cells empty at t=50 (valid until t=200), then place first 36 cells at t=100 (valid until t=150).
+    let empty_batch: Vec<VisionObservation> = all_bp_cells
+        .iter()
+        .map(|p| {
+            let at =
+                IslandPoint::project_blueprint_point(anchor, p, bp.effective_anchor()).unwrap();
+            vision_obs(at, VisionCellState::Empty, 50, Some(200))
+        })
+        .collect();
+    island.apply_vision_batch(&empty_batch).unwrap();
+
+    for (idx, p) in all_bp_cells.iter().take(36).enumerate() {
+        let at = IslandPoint::project_blueprint_point(anchor, p, bp.effective_anchor()).unwrap();
+        island
+            .record_confirmed_placement(
+                &cat,
+                ConfirmedPlacement {
+                    entity_id: format!("brick-{idx}"),
+                    placeable_id: "blk_brick".into(),
+                    at,
+                    rotation_deg: RotationDeg::D0,
+                    paint: vec![],
+                    evidence: confirmed_evidence((idx + 1) as u64, 100, Some(150)),
+                },
+            )
+            .unwrap();
+    }
+
+    // Re-project at t=120: 36 satisfied, 64 buildable.
+    let candidate = OperationCandidate::project(&bp, &cat, &island, anchor, 120).unwrap();
+    assert_eq!(candidate.capability().level, CapabilityLevel::OfflineSample);
+    assert_eq!(candidate.summary().satisfied, 36);
+    assert_eq!(candidate.summary().buildable, 64);
+    assert_eq!(candidate.summary().needs_verification, 0);
+    assert_eq!(candidate.summary().conflict, 0);
+
+    let ctx = ExecutionContext {
+        blueprint: &bp,
+        catalog: &cat,
+        island: &island,
+        placement_anchor: anchor,
+    };
+    let exec = candidate
+        .authorize(ExecutionTarget::OfflineSimulation, &ctx)
+        .unwrap();
+    assert_eq!(exec.operations().len(), 64);
+    let satisfied_pts: BTreeSet<IslandPoint> = candidate.satisfied_cells().map(|c| c.at).collect();
+    assert!(
+        exec.operations()
+            .iter()
+            .all(|op| !satisfied_pts.contains(&op.at))
+    );
+    assert_eq!(
+        candidate
+            .authorize(ExecutionTarget::Hardware, &ctx)
+            .unwrap_err()
+            .code,
+        StateCode::OfflineSampleHardwareForbidden.as_str()
+    );
+
+    // Apply a full-grid vision scan saying "Occupied" with a LATER validity (t=130..300)
+    // and also an "Unknown" scan at t=140..400: first 36 must stay OccupiedKnown & Satisfied,
+    // and their valid_until MUST NOT be refreshed past 150.
+    let occupied_scan: Vec<VisionObservation> = all_bp_cells
+        .iter()
+        .map(|p| {
+            let at =
+                IslandPoint::project_blueprint_point(anchor, p, bp.effective_anchor()).unwrap();
+            vision_obs(at, VisionCellState::Occupied, 130, Some(300))
+        })
+        .collect();
+    island.apply_vision_batch(&occupied_scan).unwrap();
+
+    let unknown_on_first = vision_obs(
+        IslandPoint::project_blueprint_point(anchor, &all_bp_cells[0], bp.effective_anchor())
+            .unwrap(),
+        VisionCellState::Unknown,
+        140,
+        Some(400),
+    );
+    let rev_before_unknown = island.revision();
+    island.apply_vision_observation(unknown_on_first).unwrap();
+    assert_eq!(island.revision(), rev_before_unknown);
+
+    let after_scan = OperationCandidate::project(&bp, &cat, &island, anchor, 145).unwrap();
+    assert_eq!(after_scan.summary().satisfied, 36);
+    assert_eq!(after_scan.summary().conflict, 64);
+    assert!(
+        after_scan
+            .satisfied_cells()
+            .all(|c| satisfied_pts.contains(&c.at))
+    );
+
+    // Advance logical time to 151 (> original 150, still <= vision scan's 300/400):
+    // all 36 OccupiedKnown cells must now expire into NeedsVerification.
+    let expired = OperationCandidate::project(&bp, &cat, &island, anchor, 151).unwrap();
+    assert_eq!(expired.summary().satisfied, 0);
+    assert_eq!(expired.summary().needs_verification, 36);
+    assert_eq!(expired.summary().conflict, 64);
+    assert!(
+        expired
+            .needs_verification_cells()
+            .all(|c| c.reason == ProjectionReasonCode::EvidenceExpired)
+    );
+
+    // Vision explicitly observes cell 0 as Empty -> it must no longer count as Satisfied.
+    let first_pt =
+        IslandPoint::project_blueprint_point(anchor, &all_bp_cells[0], bp.effective_anchor())
+            .unwrap();
+    island
+        .apply_vision_observation(vision_obs(first_pt, VisionCellState::Empty, 146, Some(250)))
+        .unwrap();
+    let after_empty = OperationCandidate::project(&bp, &cat, &island, anchor, 146).unwrap();
+    assert_eq!(after_empty.summary().satisfied, 35);
+    assert_eq!(after_empty.summary().buildable, 1);
+    assert_eq!(after_empty.buildable_cells().next().unwrap().at, first_pt);
+}
+
+#[test]
+fn evidence_source_gates_and_vision_type_cannot_construct_occupied_known() {
+    // Exhaustive match proves VisionCellState has only Unknown, Empty, Occupied (no OccupiedKnown).
+    for state in [
+        VisionCellState::Unknown,
+        VisionCellState::Empty,
+        VisionCellState::Occupied,
+    ] {
+        let _ = match state {
+            VisionCellState::Unknown => 0,
+            VisionCellState::Empty => 1,
+            VisionCellState::Occupied => 2,
+        };
+    }
+
+    for (placed_by_software, verification) in [
+        (false, PlacementVerification::Confirmed),
+        (true, PlacementVerification::Unconfirmed),
+        (true, PlacementVerification::Failed),
+        (false, PlacementVerification::Failed),
+    ] {
+        let err = ConfirmedPlacementEvidence::from_post_place(
+            placed_by_software,
+            verification,
+            1,
+            "runner",
+            10,
+            Some(50),
+        )
+        .unwrap_err();
+        assert_eq!(err.code, StateCode::PlacementNotConfirmed.as_str());
+    }
+
+    assert_eq!(
+        ConfirmedPlacementEvidence::from_post_place(
+            true,
+            PlacementVerification::Confirmed,
+            0,
+            "runner",
+            10,
+            Some(50),
+        )
+        .unwrap_err()
+        .code,
+        StateCode::InvalidEvidence.as_str()
+    );
+    assert_eq!(
+        ConfirmedPlacementEvidence::from_post_place(
+            true,
+            PlacementVerification::Confirmed,
+            1,
+            "runner",
+            50,
+            Some(49),
+        )
+        .unwrap_err()
+        .code,
+        StateCode::InvalidEvidence.as_str()
+    );
+    assert_eq!(
+        ConfirmedPlacementEvidence::from_post_place(
+            true,
+            PlacementVerification::Confirmed,
+            1,
+            "https://example.invalid",
+            10,
+            Some(50),
+        )
+        .unwrap_err()
+        .code,
+        StateCode::RedlineUrlMedia.as_str()
+    );
+}
+
+#[test]
+fn multi_cell_entity_atomic_write_invalidation_and_attribute_conflicts() {
+    let cat = catalog();
+    let bp = benches();
+    let anchor = IslandPoint::new(0, 0, 0);
+    let mut island = IslandState::new("island-furniture").unwrap();
+
+    // bench-0 in example is at (1,0,1) with anchor (1,0,1), so projected anchor is (0,0,0), size 2x1x1.
+    let cell_a = IslandPoint::new(0, 0, 0);
+    let cell_b = IslandPoint::new(1, 0, 0);
+
+    // Record bench-0 atomically.
+    island
+        .record_confirmed_placement(
+            &cat,
+            ConfirmedPlacement {
+                entity_id: "placed-bench-0".into(),
+                placeable_id: "furn_bench_2x1x1".into(),
+                at: cell_a,
+                rotation_deg: RotationDeg::D0,
+                // Case-insensitive hex color matches #266C68.
+                paint: vec![Paint {
+                    part: 1,
+                    color: Some("#266c68".into()),
+                    pattern: None,
+                }],
+                evidence: confirmed_evidence(1, 10, Some(100)),
+            },
+        )
+        .unwrap();
+
+    match (island.cell(cell_a), island.cell(cell_b)) {
+        (CellState::OccupiedKnown(a), CellState::OccupiedKnown(b)) => {
+            assert_eq!(a.entity_id, "placed-bench-0");
+            assert_eq!(b.entity_id, "placed-bench-0");
+            assert_eq!(a.cells, vec![cell_a, cell_b]);
+        }
+        other => panic!("expected both cells OccupiedKnown, got {other:?}"),
+    }
+
+    // Attempt overlapping placement at cell_b -> must fail atomically with revision unchanged.
+    let snapshot = island.clone();
+    let err = island
+        .record_confirmed_placement(
+            &cat,
+            ConfirmedPlacement {
+                entity_id: "overlap-bench".into(),
+                placeable_id: "furn_bench_2x1x1".into(),
+                at: cell_b,
+                rotation_deg: RotationDeg::D0,
+                paint: vec![],
+                evidence: confirmed_evidence(2, 11, Some(100)),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code, StateCode::CellAlreadyOccupied.as_str());
+    assert_eq!(island, snapshot);
+
+    // Project: bench-0 cells are Satisfied (case-insensitive paint match).
+    let cand = OperationCandidate::project(&bp, &cat, &island, anchor, 50).unwrap();
+    for pt in [cell_a, cell_b] {
+        let cell = cand.cells().iter().find(|c| c.at == pt).unwrap();
+        assert_eq!(cell.classification, CellClassification::Satisfied);
+        assert_eq!(cell.reason, ProjectionReasonCode::OccupiedKnownMatches);
+    }
+
+    // Vision sees ONLY cell_a as Empty -> whole entity invalidates; cell_a=Empty, cell_b=Unknown.
+    island
+        .apply_vision_observation(vision_obs(cell_a, VisionCellState::Empty, 60, Some(120)))
+        .unwrap();
+    assert!(island.entity("placed-bench-0").is_none());
+    assert!(matches!(island.cell(cell_a), CellState::Empty { .. }));
+    assert_eq!(island.cell(cell_b), CellState::Unknown { evidence: None });
+
+    // Multi-cell bench with one Empty and one Unknown must NOT report cell_a as Buildable.
+    let partial = OperationCandidate::project(&bp, &cat, &island, anchor, 65).unwrap();
+    let pa = partial.cells().iter().find(|c| c.at == cell_a).unwrap();
+    let pb = partial.cells().iter().find(|c| c.at == cell_b).unwrap();
+    assert_eq!(pa.classification, CellClassification::NeedsVerification);
+    assert_eq!(
+        pa.reason,
+        ProjectionReasonCode::EntityFootprintNeedsVerification
+    );
+    assert_eq!(pb.classification, CellClassification::NeedsVerification);
+    assert_eq!(pb.reason, ProjectionReasonCode::CellUnknown);
+
+    // Batch order independence when Empty invalidates a multi-cell entity and sibling sees Occupied.
+    let mut order_1 = IslandState::new("order-check").unwrap();
+    let mut order_2 = IslandState::new("order-check").unwrap();
+    for state in [&mut order_1, &mut order_2] {
+        state
+            .record_confirmed_placement(
+                &cat,
+                ConfirmedPlacement {
+                    entity_id: "b0".into(),
+                    placeable_id: "furn_bench_2x1x1".into(),
+                    at: cell_a,
+                    rotation_deg: RotationDeg::D0,
+                    paint: vec![],
+                    evidence: confirmed_evidence(1, 10, Some(100)),
+                },
+            )
+            .unwrap();
+    }
+    let obs_empty = vision_obs(cell_a, VisionCellState::Empty, 20, Some(100));
+    let obs_occ = vision_obs(cell_b, VisionCellState::Occupied, 20, Some(100));
+    order_1
+        .apply_vision_batch(&[obs_empty.clone(), obs_occ.clone()])
+        .unwrap();
+    order_2.apply_vision_batch(&[obs_occ, obs_empty]).unwrap();
+    assert_eq!(order_1, order_2);
+    assert!(matches!(order_1.cell(cell_a), CellState::Empty { .. }));
+    assert!(matches!(
+        order_1.cell(cell_b),
+        CellState::OccupiedUnknown { .. }
+    ));
+
+    // Conflict causes: wrong placeable, wrong rotation, wrong paint, shifted anchor, must_be_empty.
+    let mut conflict_island = IslandState::new("conflicts").unwrap();
+    // bench-0 at (0,0,0) D0 paint #266C68 -> place wrong placeable at (0,0,0)
+    conflict_island
+        .record_confirmed_placement(
+            &cat,
+            ConfirmedPlacement {
+                entity_id: "wrong-mat".into(),
+                placeable_id: "blk_brick".into(),
+                at: cell_a,
+                rotation_deg: RotationDeg::D0,
+                paint: vec![],
+                evidence: confirmed_evidence(1, 10, Some(100)),
+            },
+        )
+        .unwrap();
+    // bench-1 in example is at bp (3,0,1) -> projected (2,0,0) D90 paint #DF913C -> place D270 (same 1x1x2 footprint, wrong rotation!)
+    conflict_island
+        .record_confirmed_placement(
+            &cat,
+            ConfirmedPlacement {
+                entity_id: "wrong-rot".into(),
+                placeable_id: "furn_bench_2x1x1".into(),
+                at: IslandPoint::new(2, 0, 0),
+                rotation_deg: RotationDeg::D270,
+                paint: vec![Paint {
+                    part: 1,
+                    color: Some("#DF913C".into()),
+                    pattern: None,
+                }],
+                evidence: confirmed_evidence(2, 10, Some(100)),
+            },
+        )
+        .unwrap();
+    // bench-2 at bp (1,0,3) -> projected (0,0,2) D180 paint #463874 -> place wrong paint #000000
+    conflict_island
+        .record_confirmed_placement(
+            &cat,
+            ConfirmedPlacement {
+                entity_id: "wrong-paint".into(),
+                placeable_id: "furn_bench_2x1x1".into(),
+                at: IslandPoint::new(0, 0, 2),
+                rotation_deg: RotationDeg::D180,
+                paint: vec![Paint {
+                    part: 1,
+                    color: Some("#000000".into()),
+                    pattern: None,
+                }],
+                evidence: confirmed_evidence(3, 10, Some(100)),
+            },
+        )
+        .unwrap();
+    // bench-3 at bp (3,0,3) -> projected (2,0,2) D270 paint #AB4E41 -> place shifted at (2,0,3) D270
+    conflict_island
+        .record_confirmed_placement(
+            &cat,
+            ConfirmedPlacement {
+                entity_id: "shifted-bench".into(),
+                placeable_id: "furn_bench_2x1x1".into(),
+                at: IslandPoint::new(2, 0, 3),
+                rotation_deg: RotationDeg::D270,
+                paint: vec![Paint {
+                    part: 1,
+                    color: Some("#AB4E41".into()),
+                    pattern: None,
+                }],
+                evidence: confirmed_evidence(4, 10, Some(100)),
+            },
+        )
+        .unwrap();
+    // must_be_empty zone in benches example is bp x=5, z=0..6 -> projected x=4, z=-1..5
+    conflict_island
+        .apply_vision_batch(&[
+            vision_obs(
+                IslandPoint::new(4, 0, -1),
+                VisionCellState::Empty,
+                10,
+                Some(100),
+            ),
+            vision_obs(
+                IslandPoint::new(4, 0, 0),
+                VisionCellState::Occupied,
+                10,
+                Some(100),
+            ),
+            vision_obs(
+                IslandPoint::new(4, 0, 1),
+                VisionCellState::Empty,
+                10,
+                Some(20),
+            ),
+        ])
+        .unwrap();
+    conflict_island
+        .record_confirmed_placement(
+            &cat,
+            ConfirmedPlacement {
+                entity_id: "in-empty-zone".into(),
+                placeable_id: "blk_brick".into(),
+                at: IslandPoint::new(4, 0, 2),
+                rotation_deg: RotationDeg::D0,
+                paint: vec![],
+                evidence: confirmed_evidence(5, 10, Some(100)),
+            },
+        )
+        .unwrap();
+
+    let report = OperationCandidate::project(&bp, &cat, &conflict_island, anchor, 50).unwrap();
+    let by_pt = |p: IslandPoint| report.cells().iter().find(|c| c.at == p).unwrap();
+    assert_eq!(
+        by_pt(cell_a).reason,
+        ProjectionReasonCode::PlaceableMismatch
+    );
+    assert_eq!(
+        by_pt(IslandPoint::new(2, 0, 0)).reason,
+        ProjectionReasonCode::RotationMismatch
+    );
+    assert_eq!(
+        by_pt(IslandPoint::new(0, 0, 2)).reason,
+        ProjectionReasonCode::PaintMismatch
+    );
+    assert_eq!(
+        by_pt(IslandPoint::new(2, 0, 3)).reason,
+        ProjectionReasonCode::PositionMismatch
+    );
+    assert_eq!(
+        by_pt(IslandPoint::new(4, 0, -1)).classification,
+        CellClassification::Satisfied
+    );
+    assert_eq!(
+        by_pt(IslandPoint::new(4, 0, -1)).reason,
+        ProjectionReasonCode::MustBeEmptySatisfied
+    );
+    assert_eq!(
+        by_pt(IslandPoint::new(4, 0, 0)).reason,
+        ProjectionReasonCode::MustBeEmptyOccupiedUnknown
+    );
+    assert_eq!(
+        by_pt(IslandPoint::new(4, 0, 1)).classification,
+        CellClassification::NeedsVerification
+    );
+    assert_eq!(
+        by_pt(IslandPoint::new(4, 0, 1)).reason,
+        ProjectionReasonCode::EvidenceExpired
+    );
+    assert_eq!(
+        by_pt(IslandPoint::new(4, 0, 2)).reason,
+        ProjectionReasonCode::MustBeEmptyOccupiedKnown
+    );
+    assert_eq!(
+        by_pt(IslandPoint::new(4, 0, 3)).classification,
+        CellClassification::NeedsVerification
+    );
+    assert_eq!(
+        by_pt(IslandPoint::new(4, 0, 3)).reason,
+        ProjectionReasonCode::CellUnknown
+    );
+}
+
+#[test]
+fn four_context_bindings_and_landmark_recalibration_invalidate_candidates() {
+    let cat = hardware_catalog();
+    let bp = ground();
+    let anchor = IslandPoint::new(0, 0, 0);
+    let mut island = IslandState::new("island-binding").unwrap();
+    let empty_batch: Vec<_> = bp.fills[0]
+        .cells()
+        .unwrap()
+        .map(|p| {
+            let at =
+                IslandPoint::project_blueprint_point(anchor, &p, bp.effective_anchor()).unwrap();
+            vision_obs(at, VisionCellState::Empty, 10, Some(200))
+        })
+        .collect();
+    island.apply_vision_batch(&empty_batch).unwrap();
+
+    let candidate = OperationCandidate::project(&bp, &cat, &island, anchor, 50).unwrap();
+    let base_ctx = ExecutionContext {
+        blueprint: &bp,
+        catalog: &cat,
+        island: &island,
+        placement_anchor: anchor,
+    };
+    candidate.verify_binding(&base_ctx).unwrap();
+    let exec = candidate
+        .authorize(ExecutionTarget::Hardware, &base_ctx)
+        .unwrap();
+    assert_eq!(exec.operations().len(), 100);
+
+    // 1a. Island revision changes via landmark recalibration (even at same coordinates).
+    let mut recalibrated = island.clone();
+    let r1 = recalibrated
+        .calibrate_landmark(LandmarkAnchor {
+            landmark_id: "plaza-east".into(),
+            label: "East Plaza Marker".into(),
+            position: IslandPoint::new(-5, 0, 12),
+            calibrated_at: 60,
+        })
+        .unwrap();
+    assert_eq!(r1, island.revision() + 1);
+    let r2 = recalibrated
+        .calibrate_landmark(LandmarkAnchor {
+            landmark_id: "plaza-east".into(),
+            label: "East Plaza Marker".into(),
+            position: IslandPoint::new(-5, 0, 12),
+            calibrated_at: 61,
+        })
+        .unwrap();
+    assert_eq!(r2, r1 + 1);
+    let rev_ctx = ExecutionContext {
+        island: &recalibrated,
+        ..base_ctx
+    };
+    assert_eq!(
+        candidate.verify_binding(&rev_ctx).unwrap_err().code,
+        StateCode::IslandRevisionMismatch.as_str()
+    );
+    assert_eq!(
+        exec.verify_binding(&rev_ctx).unwrap_err().code,
+        StateCode::IslandRevisionMismatch.as_str()
+    );
+
+    // 1b. Different island_id with same revision.
+    let mut other_island = IslandState::new("island-other").unwrap();
+    other_island.apply_vision_batch(&empty_batch).unwrap();
+    assert_eq!(other_island.revision(), island.revision());
+    assert_eq!(
+        candidate
+            .verify_binding(&ExecutionContext {
+                island: &other_island,
+                ..base_ctx
+            })
+            .unwrap_err()
+            .code,
+        StateCode::IslandIdMismatch.as_str()
+    );
+
+    // 2. Blueprint content changes.
+    let mut changed_bp = bp.clone();
+    changed_bp.anchor = Some(pt(0, 0, 0));
+    assert_ne!(changed_bp.content_digest(), bp.content_digest());
+    assert_eq!(
+        candidate
+            .verify_binding(&ExecutionContext {
+                blueprint: &changed_bp,
+                ..base_ctx
+            })
+            .unwrap_err()
+            .code,
+        StateCode::BlueprintDigestMismatch.as_str()
+    );
+
+    // 3a. Catalog ID changes.
+    let mut raw_cat: Value = serde_json::to_value(&cat).unwrap();
+    raw_cat["catalog_id"] = json!("pokopia-renamed");
+    let cat_id_changed = Catalog::from_json_str(&raw_cat.to_string()).unwrap();
+    assert_eq!(
+        candidate
+            .verify_binding(&ExecutionContext {
+                catalog: &cat_id_changed,
+                ..base_ctx
+            })
+            .unwrap_err()
+            .code,
+        StateCode::CatalogIdMismatch.as_str()
+    );
+
+    // 3b. Catalog version changes.
+    let mut raw_cat: Value = serde_json::to_value(&cat).unwrap();
+    raw_cat["catalog_version"] = json!("2.0.0-sample");
+    let cat_ver_changed = Catalog::from_json_str(&raw_cat.to_string()).unwrap();
+    assert_eq!(
+        candidate
+            .verify_binding(&ExecutionContext {
+                catalog: &cat_ver_changed,
+                ..base_ctx
+            })
+            .unwrap_err()
+            .code,
+        StateCode::CatalogVersionMismatch.as_str()
+    );
+
+    // 3c. Catalog content changes with IDENTICAL catalog_id and catalog_version.
+    let mut raw_cat: Value = serde_json::to_value(&cat).unwrap();
+    raw_cat["items"][0]["names"]["zh"] = json!("改动后的名称");
+    let cat_digest_changed = Catalog::from_json_str(&raw_cat.to_string()).unwrap();
+    assert_eq!(cat_digest_changed.catalog_id, cat.catalog_id);
+    assert_eq!(cat_digest_changed.catalog_version, cat.catalog_version);
+    assert_ne!(cat_digest_changed.content_digest(), cat.content_digest());
+    assert_eq!(
+        candidate
+            .verify_binding(&ExecutionContext {
+                catalog: &cat_digest_changed,
+                ..base_ctx
+            })
+            .unwrap_err()
+            .code,
+        StateCode::CatalogDigestMismatch.as_str()
+    );
+
+    // 4. Placement anchor changes.
+    assert_eq!(
+        candidate
+            .verify_binding(&ExecutionContext {
+                placement_anchor: IslandPoint::new(1, 0, 0),
+                ..base_ctx
+            })
+            .unwrap_err()
+            .code,
+        StateCode::PlacementAnchorMismatch.as_str()
+    );
+}
+
+#[test]
+fn capability_levels_enforce_view_only_and_offline_sample_gates() {
+    let cat = catalog();
+    let hw_cat = hardware_catalog();
+    let anchor = IslandPoint::new(0, 0, 0);
+    let mut island = IslandState::new("island-cap").unwrap();
+    for z in 0..10i64 {
+        for x in 0..10i64 {
+            island
+                .apply_vision_observation(vision_obs(
+                    IslandPoint::new(x, 0, z),
+                    VisionCellState::Empty,
+                    10,
+                    Some(200),
+                ))
+                .unwrap();
+        }
+    }
+
+    // ViewOnly via unverified extension -> projectable for inspection, NEVER executable.
+    let mut view_only_bp = benches();
+    view_only_bp.entities[0].support_entity_uid = Some("bench-1".into());
+    let vo_cand = OperationCandidate::project(&view_only_bp, &hw_cat, &island, anchor, 50).unwrap();
+    assert_eq!(vo_cand.capability().level, CapabilityLevel::ViewOnly);
+    let vo_ctx = ExecutionContext {
+        blueprint: &view_only_bp,
+        catalog: &hw_cat,
+        island: &island,
+        placement_anchor: anchor,
+    };
+    assert_eq!(
+        vo_cand
+            .authorize(ExecutionTarget::OfflineSimulation, &vo_ctx)
+            .unwrap_err()
+            .code,
+        StateCode::ViewOnlyNotExecutable.as_str()
+    );
+    assert_eq!(
+        vo_cand
+            .authorize(ExecutionTarget::Hardware, &vo_ctx)
+            .unwrap_err()
+            .code,
+        StateCode::ViewOnlyNotExecutable.as_str()
+    );
+
+    // ViewOnly via catalog_ref mismatch -> projectable for inspection, NEVER executable.
+    let mut mismatched = ground();
+    mismatched.catalog_ref.catalog_id = "other-catalog".into();
+    let mis_cand = OperationCandidate::project(&mismatched, &cat, &island, anchor, 50).unwrap();
+    assert_eq!(mis_cand.capability().level, CapabilityLevel::ViewOnly);
+    assert_eq!(mis_cand.summary().needs_verification, 100);
+    assert!(
+        mis_cand
+            .needs_verification_cells()
+            .all(|c| c.reason == ProjectionReasonCode::CatalogRefMismatch)
+    );
+    let mis_ctx = ExecutionContext {
+        blueprint: &mismatched,
+        catalog: &cat,
+        island: &island,
+        placement_anchor: anchor,
+    };
+    assert_eq!(
+        mis_cand
+            .authorize(ExecutionTarget::OfflineSimulation, &mis_ctx)
+            .unwrap_err()
+            .code,
+        StateCode::ViewOnlyNotExecutable.as_str()
+    );
+
+    // OfflineSample -> allowed on OfflineSimulation, forbidden on Hardware.
+    let bp = ground();
+    let off_cand = OperationCandidate::project(&bp, &cat, &island, anchor, 50).unwrap();
+    assert_eq!(off_cand.capability().level, CapabilityLevel::OfflineSample);
+    let off_ctx = ExecutionContext {
+        blueprint: &bp,
+        catalog: &cat,
+        island: &island,
+        placement_anchor: anchor,
+    };
+    assert_eq!(
+        off_cand
+            .authorize(ExecutionTarget::OfflineSimulation, &off_ctx)
+            .unwrap()
+            .operations()
+            .len(),
+        100
+    );
+    assert_eq!(
+        off_cand
+            .authorize(ExecutionTarget::Hardware, &off_ctx)
+            .unwrap_err()
+            .code,
+        StateCode::OfflineSampleHardwareForbidden.as_str()
+    );
+
+    // HardwareAutoBuild -> allowed on both OfflineSimulation and Hardware.
+    let hw_cand = OperationCandidate::project(&bp, &hw_cat, &island, anchor, 50).unwrap();
+    assert_eq!(
+        hw_cand.capability().level,
+        CapabilityLevel::HardwareAutoBuild
+    );
+    let hw_ctx = ExecutionContext {
+        blueprint: &bp,
+        catalog: &hw_cat,
+        island: &island,
+        placement_anchor: anchor,
+    };
+    assert_eq!(
+        hw_cand
+            .authorize(ExecutionTarget::Hardware, &hw_ctx)
+            .unwrap()
+            .operations()
+            .len(),
+        100
+    );
+}
+
+#[test]
+fn negative_coordinates_omitted_anchor_and_checked_overflow_boundaries() {
+    let cat = catalog();
+    let mut bp = ground();
+    // Non-zero bounds.min with omitted anchor defaults anchor to bounds.min = (5, 2, 3).
+    bp.bounds = GridBox {
+        min: pt(5, 2, 3),
+        size: dims(2, 1, 2),
+    };
+    bp.anchor = None;
+    bp.fills[0].bounds = bp.bounds.clone();
+
+    let neg_anchor = IslandPoint::new(-100, -5, -200);
+    let island = IslandState::new("island-neg").unwrap();
+    let cand = OperationCandidate::project(&bp, &cat, &island, neg_anchor, 10).unwrap();
+    let coords: Vec<IslandPoint> = cand.cells().iter().map(|c| c.at).collect();
+    assert_eq!(
+        coords,
+        vec![
+            IslandPoint::new(-100, -5, -200),
+            IslandPoint::new(-99, -5, -200),
+            IslandPoint::new(-100, -5, -199),
+            IslandPoint::new(-99, -5, -199),
+        ]
+    );
+
+    // Explicit anchor inside box shifts min corner to negative offsets.
+    bp.anchor = Some(pt(6, 2, 4));
+    let cand_shifted =
+        OperationCandidate::project(&bp, &cat, &island, IslandPoint::new(0, 0, 0), 10).unwrap();
+    let shifted_coords: Vec<IslandPoint> = cand_shifted.cells().iter().map(|c| c.at).collect();
+    assert_eq!(
+        shifted_coords,
+        vec![
+            IslandPoint::new(-1, 0, -1),
+            IslandPoint::new(0, 0, -1),
+            IslandPoint::new(-1, 0, 0),
+            IslandPoint::new(0, 0, 0),
+        ]
+    );
+
+    // Exact upper/lower i64 boundaries succeed; 1 further overflows cleanly on every axis.
+    // With anchor = (6,2,4) and cells in [5..=6, 2..=2, 3..=4]:
+    // dx in [-1, 0], dy in [0, 0], dz in [-1, 0].
+    let exact_min = IslandPoint::new(i64::MIN + 1, i64::MIN, i64::MIN + 1);
+    assert!(OperationCandidate::project(&bp, &cat, &island, exact_min, 10).is_ok());
+
+    for underflow_anchor in [
+        IslandPoint::new(i64::MIN, 0, 0),
+        IslandPoint::new(0, 0, i64::MIN),
+    ] {
+        let err =
+            OperationCandidate::project(&bp, &cat, &island, underflow_anchor, 10).unwrap_err();
+        assert_eq!(err.code, StateCode::CoordinateOverflow.as_str());
+    }
+
+    // Now anchor at min (5,2,3): dx in [0, 1], dy in [0, 0], dz in [0, 1].
+    bp.anchor = None;
+    let exact_max = IslandPoint::new(i64::MAX - 1, i64::MAX, i64::MAX - 1);
+    assert!(OperationCandidate::project(&bp, &cat, &island, exact_max, 10).is_ok());
+    for overflow_anchor in [
+        IslandPoint::new(i64::MAX, 0, 0),
+        IslandPoint::new(0, 0, i64::MAX),
+    ] {
+        let err = OperationCandidate::project(&bp, &cat, &island, overflow_anchor, 10).unwrap_err();
+        assert_eq!(err.code, StateCode::CoordinateOverflow.as_str());
+    }
+
+    // Height axis overflow via 1x2x1 multi-cell entity (`decor_stone_dup`) in both project and record.
+    let mut tall = ground();
+    tall.fills.clear();
+    tall.bounds = GridBox {
+        min: pt(0, 0, 0),
+        size: dims(1, 2, 1),
+    };
+    tall.entities.push(Entity {
+        uid: "lantern".into(),
+        placeable_id: "decor_stone_dup".into(),
+        at: pt(0, 0, 0),
+        rotation_deg: RotationDeg::D0,
+        paint: vec![],
+        attach: None,
+        fine_offset: None,
+        support_entity_uid: None,
+    });
+    assert!(
+        OperationCandidate::project(
+            &tall,
+            &cat,
+            &island,
+            IslandPoint::new(0, i64::MAX - 1, 0),
+            10
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        OperationCandidate::project(&tall, &cat, &island, IslandPoint::new(0, i64::MAX, 0), 10)
+            .unwrap_err()
+            .code,
+        StateCode::CoordinateOverflow.as_str()
+    );
+
+    let mut state = IslandState::new("overflow-record").unwrap();
+    let before = state.clone();
+    let err = state
+        .record_confirmed_placement(
+            &cat,
+            ConfirmedPlacement {
+                entity_id: "tall-0".into(),
+                placeable_id: "decor_stone_dup".into(),
+                at: IslandPoint::new(0, i64::MAX, 0),
+                rotation_deg: RotationDeg::D0,
+                paint: vec![],
+                evidence: confirmed_evidence(1, 10, Some(100)),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code, StateCode::CoordinateOverflow.as_str());
+    assert_eq!(state, before);
+}
+
+#[test]
+fn failed_writes_never_mutate_state_or_revision() {
+    let cat = catalog();
+    let mut island = IslandState::new("atomic-island").unwrap();
+    island
+        .apply_vision_observation(vision_obs(
+            IslandPoint::new(0, 0, 0),
+            VisionCellState::Empty,
+            10,
+            Some(100),
+        ))
+        .unwrap();
+    let baseline = island.clone();
+
+    // Invalid landmark id / blank label / redline / missing remove
+    assert!(
+        island
+            .calibrate_landmark(LandmarkAnchor {
+                landmark_id: "Bad Id".into(),
+                label: "ok".into(),
+                position: IslandPoint::new(0, 0, 0),
+                calibrated_at: 20,
+            })
+            .is_err()
+    );
+    assert!(
+        island
+            .calibrate_landmark(LandmarkAnchor {
+                landmark_id: "lm-1".into(),
+                label: "   ".into(),
+                position: IslandPoint::new(0, 0, 0),
+                calibrated_at: 20,
+            })
+            .is_err()
+    );
+    assert!(
+        island
+            .calibrate_landmark(LandmarkAnchor {
+                landmark_id: "lm-1".into(),
+                label: "icon.png".into(),
+                position: IslandPoint::new(0, 0, 0),
+                calibrated_at: 20,
+            })
+            .is_err()
+    );
+    assert_eq!(
+        island.remove_landmark("missing").unwrap_err().code,
+        StateCode::LandmarkNotFound.as_str()
+    );
+    assert_eq!(island, baseline);
+
+    // Invalid vision batch: valid first item + invalid second item (duplicate or bad expiry)
+    assert_eq!(
+        island
+            .apply_vision_batch(&[
+                vision_obs(
+                    IslandPoint::new(1, 0, 0),
+                    VisionCellState::Occupied,
+                    20,
+                    Some(100)
+                ),
+                vision_obs(
+                    IslandPoint::new(1, 0, 0),
+                    VisionCellState::Empty,
+                    20,
+                    Some(100)
+                ),
+            ])
+            .unwrap_err()
+            .code,
+        StateCode::DuplicateObservationCell.as_str()
+    );
+    assert_eq!(
+        island
+            .apply_vision_batch(&[
+                vision_obs(
+                    IslandPoint::new(2, 0, 0),
+                    VisionCellState::Empty,
+                    20,
+                    Some(100)
+                ),
+                VisionObservation {
+                    at: IslandPoint::new(3, 0, 0),
+                    state: VisionCellState::Empty,
+                    evidence: VisionEvidence {
+                        source: "cam".into(),
+                        frame_seq: None,
+                        observed_at: 50,
+                        valid_until: Some(40),
+                    },
+                },
+            ])
+            .unwrap_err()
+            .code,
+        StateCode::InvalidEvidence.as_str()
+    );
+    assert_eq!(island, baseline);
+
+    // Invalid placement: unknown placeable, disallowed rotation, invalid paint, missing invalidate
+    for (placeable_id, rotation_deg, paint, expected_code) in [
+        (
+            "missing_id",
+            RotationDeg::D0,
+            vec![],
+            StateCode::PlaceableNotFound,
+        ),
+        (
+            "blk_brick",
+            RotationDeg::D90,
+            vec![],
+            StateCode::RotationNotAllowed,
+        ),
+        (
+            "blk_brick",
+            RotationDeg::D0,
+            vec![Paint {
+                part: 1,
+                color: Some("#112233".into()),
+                pattern: None,
+            }],
+            StateCode::InvalidPaint,
+        ),
+    ] {
+        let err = island
+            .record_confirmed_placement(
+                &cat,
+                ConfirmedPlacement {
+                    entity_id: "bad-p".into(),
+                    placeable_id: placeable_id.into(),
+                    at: IslandPoint::new(5, 0, 5),
+                    rotation_deg,
+                    paint,
+                    evidence: confirmed_evidence(1, 10, Some(100)),
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.code, expected_code.as_str());
+    }
+    assert_eq!(
+        island.invalidate_entity("absent").unwrap_err().code,
+        StateCode::EntityNotFound.as_str()
+    );
+    assert_eq!(island, baseline);
+}
+
+#[test]
+fn inventory_snapshot_distinguishes_uninventoried_from_zero_stock() {
+    let mut inv = InventorySnapshot::new(100, Some(200)).unwrap();
+    assert_eq!(inv.stock("blk_brick"), ItemStock::Uninventoried);
+    assert_eq!(inv.counted_quantity("blk_brick"), None);
+    assert!(!inv.is_counted("blk_brick"));
+    assert_eq!(
+        inv.check_requirement("blk_brick", 0, 150),
+        StockCheck::Uninventoried
+    );
+
+    // Explicitly record 0 stock for blk_brick and 25 for mat_wood.
+    inv.set_counted("blk_brick", 0).unwrap();
+    inv.set_counted("mat_wood", 25).unwrap();
+    assert_eq!(inv.stock("blk_brick"), ItemStock::Counted { quantity: 0 });
+    assert_eq!(inv.counted_quantity("blk_brick"), Some(0));
+    assert!(inv.is_counted("blk_brick"));
+    assert_eq!(inv.stock("mat_stone"), ItemStock::Uninventoried);
+
+    assert_eq!(
+        inv.check_requirement("blk_brick", 1, 150),
+        StockCheck::Insufficient {
+            available: 0,
+            missing: 1
+        }
+    );
+    assert_eq!(
+        inv.check_requirement("blk_brick", 0, 150),
+        StockCheck::Sufficient { available: 0 }
+    );
+    assert_eq!(
+        inv.check_requirement("mat_wood", 25, 150),
+        StockCheck::Sufficient { available: 25 }
+    );
+    assert_eq!(
+        inv.check_requirement("mat_wood", 30, 150),
+        StockCheck::Insufficient {
+            available: 25,
+            missing: 5
+        }
+    );
+    // Out-of-window logical time -> Stale (both before captured_at and after valid_until).
+    assert_eq!(inv.check_requirement("mat_wood", 1, 99), StockCheck::Stale);
+    assert_eq!(inv.check_requirement("mat_wood", 1, 201), StockCheck::Stale);
+
+    // JSON round-trip preserves zero vs uninventoried distinction.
+    let encoded = inv.to_json_string().unwrap();
+    let decoded = InventorySnapshot::from_json_str(&encoded).unwrap();
+    assert_eq!(decoded, inv);
+    assert_eq!(
+        decoded.stock("blk_brick"),
+        ItemStock::Counted { quantity: 0 }
+    );
+    assert_eq!(decoded.stock("mat_stone"), ItemStock::Uninventoried);
+
+    // Mark back to uninventoried.
+    assert!(inv.mark_uninventoried("blk_brick"));
+    assert!(!inv.mark_uninventoried("blk_brick"));
+    assert_eq!(inv.stock("blk_brick"), ItemStock::Uninventoried);
+
+    // Validation failures.
+    assert_eq!(
+        InventorySnapshot::new(200, Some(100)).unwrap_err().code,
+        StateCode::InvalidEvidence.as_str()
+    );
+    assert_eq!(
+        inv.set_counted("   ", 1).unwrap_err().code,
+        StateCode::InvalidItemId.as_str()
+    );
+    assert_eq!(
+        inv.set_counted("sprite.png", 1).unwrap_err().code,
+        StateCode::RedlineUrlMedia.as_str()
+    );
+    assert_eq!(
+        InventorySnapshot::from_json_str(r#"{"captured_at":1,"counts":{"a":1,"a":2}}"#)
+            .unwrap_err()
+            .code,
+        StateCode::InvalidJson.as_str()
+    );
+}
+
+#[test]
+fn content_digests_are_stable_and_formatting_independent() {
+    let cat_a = catalog();
+    let bp_ground_a = ground();
+    let bp_benches_a = benches();
+
+    // Re-serialize with compact formatting and CRLF; digests must match identically.
+    let compact_cat = serde_json::to_string(&cat_a).unwrap();
+    let crlf_ground = GROUND.replace('\n', "\r\n");
+    let cat_b = Catalog::from_json_str(&compact_cat).unwrap();
+    let bp_ground_b = Blueprint::from_json_str(&crlf_ground).unwrap();
+
+    assert_eq!(cat_a.content_digest(), cat_b.content_digest());
+    assert_eq!(bp_ground_a.content_digest(), bp_ground_b.content_digest());
+    assert_ne!(bp_ground_a.content_digest(), bp_benches_a.content_digest());
+
+    // Golden cross-process/cross-platform SHA-256 digests (independently verified with Python hashlib).
+    assert_eq!(
+        bp_ground_a.content_digest().to_string(),
+        "sha256:fa49c91c9be7c7550cfc20267a4e72d0413577b7c19fd6227631630bebfc85fd"
+    );
+    assert_eq!(
+        cat_a.content_digest().to_string(),
+        "sha256:c523661aa89381189be7e8ed02e633b946d47d6aeae9d8f78cd1d78164d3e16f"
+    );
+}
+
+#[test]
+fn multi_cell_authorization_must_be_empty_blockers_and_paint_order() {
+    let cat = catalog();
+    let bp = benches();
+    let anchor = IslandPoint::new(0, 0, 0);
+    let mut island = IslandState::new("island-benches-auth").unwrap();
+
+    // Mark the entire projected 6x1x6 blueprint bounds (bp 0..6 shifted by anchor (1,0,1) -> -1..5) empty.
+    let mut empty_all = Vec::new();
+    for z in -1..5i64 {
+        for x in -1..5i64 {
+            empty_all.push(vision_obs(
+                IslandPoint::new(x, 0, z),
+                VisionCellState::Empty,
+                10,
+                Some(200),
+            ));
+        }
+    }
+    island.apply_vision_batch(&empty_all).unwrap();
+
+    // All 4 benches (8 cells) buildable, 6 must_be_empty cells satisfied -> 4 PlaceOperations.
+    let cand = OperationCandidate::project(&bp, &cat, &island, anchor, 50).unwrap();
+    assert_eq!(cand.summary().buildable, 8);
+    assert_eq!(cand.summary().satisfied, 6);
+    assert_eq!(cand.summary().needs_verification, 0);
+    assert_eq!(cand.summary().conflict, 0);
+    let ctx = ExecutionContext {
+        blueprint: &bp,
+        catalog: &cat,
+        island: &island,
+        placement_anchor: anchor,
+    };
+    let exec = cand
+        .authorize(ExecutionTarget::OfflineSimulation, &ctx)
+        .unwrap();
+    assert_eq!(exec.operations().len(), 4);
+
+    // Place bench-0 -> 3 remaining PlaceOperations.
+    island
+        .record_confirmed_placement(
+            &cat,
+            ConfirmedPlacement {
+                entity_id: "bench-0-placed".into(),
+                placeable_id: "furn_bench_2x1x1".into(),
+                at: IslandPoint::new(0, 0, 0),
+                rotation_deg: RotationDeg::D0,
+                paint: vec![Paint {
+                    part: 1,
+                    color: Some("#266C68".into()),
+                    pattern: None,
+                }],
+                evidence: confirmed_evidence(1, 20, Some(200)),
+            },
+        )
+        .unwrap();
+    let cand2 = OperationCandidate::project(&bp, &cat, &island, anchor, 50).unwrap();
+    assert_eq!(cand2.summary().satisfied, 8);
+    assert_eq!(cand2.summary().buildable, 6);
+    let ctx2 = ExecutionContext {
+        blueprint: &bp,
+        catalog: &cat,
+        island: &island,
+        placement_anchor: anchor,
+    };
+    let exec2 = cand2
+        .authorize(ExecutionTarget::OfflineSimulation, &ctx2)
+        .unwrap();
+    assert_eq!(exec2.operations().len(), 3);
+
+    // OccupiedUnknown in must_be_empty zone blocks authorization (never skips or demolishes).
+    let mut blocked = island.clone();
+    blocked
+        .apply_vision_observation(vision_obs(
+            IslandPoint::new(4, 0, 0),
+            VisionCellState::Occupied,
+            30,
+            Some(200),
+        ))
+        .unwrap();
+    let blocked_cand = OperationCandidate::project(&bp, &cat, &blocked, anchor, 50).unwrap();
+    assert_eq!(blocked_cand.summary().conflict, 1);
+    assert_eq!(
+        blocked_cand
+            .authorize(
+                ExecutionTarget::OfflineSimulation,
+                &ExecutionContext {
+                    blueprint: &bp,
+                    catalog: &cat,
+                    island: &blocked,
+                    placement_anchor: anchor,
+                }
+            )
+            .unwrap_err()
+            .code,
+        StateCode::CandidateHasConflicts.as_str()
+    );
+
+    // Overlapping MustBeEmpty zones deduplicate cleanly and check overflow.
+    let mut overlap_zones = bp.clone();
+    let existing_empty = overlap_zones
+        .zones
+        .iter()
+        .find(|z| z.kind == ZoneKind::MustBeEmpty)
+        .unwrap()
+        .clone();
+    overlap_zones.zones.push(existing_empty);
+    let dedup = OperationCandidate::project(&overlap_zones, &cat, &island, anchor, 50).unwrap();
+    assert_eq!(dedup.cells().len(), 14);
+    assert_eq!(
+        OperationCandidate::project(
+            &overlap_zones,
+            &cat,
+            &island,
+            IslandPoint::new(i64::MAX, 0, 0),
+            50
+        )
+        .unwrap_err()
+        .code,
+        StateCode::CoordinateOverflow.as_str()
+    );
+
+    // Structurally invalid blueprint cannot be projected.
+    let mut invalid_bp = ground();
+    invalid_bp.fills.push(invalid_bp.fills[0].clone());
+    assert_eq!(
+        OperationCandidate::project(&invalid_bp, &cat, &island, anchor, 50)
+            .unwrap_err()
+            .code,
+        StateCode::InvalidBlueprint.as_str()
+    );
+
+    // Empty blueprint is ViewOnly and never executable.
+    let mut empty_bp = ground();
+    empty_bp.fills.clear();
+    let empty_cand = OperationCandidate::project(&empty_bp, &cat, &island, anchor, 50).unwrap();
+    assert_eq!(empty_cand.capability().level, CapabilityLevel::ViewOnly);
+    assert_eq!(
+        empty_cand
+            .authorize(
+                ExecutionTarget::OfflineSimulation,
+                &ExecutionContext {
+                    blueprint: &empty_bp,
+                    catalog: &cat,
+                    island: &island,
+                    placement_anchor: anchor,
+                }
+            )
+            .unwrap_err()
+            .code,
+        StateCode::ViewOnlyNotExecutable.as_str()
+    );
+
+    // Multi-part paint order independence and pattern mismatch detection.
+    let mut painted_bp = ground();
+    painted_bp.bounds.size = dims(1, 1, 1);
+    painted_bp.fills[0].bounds.size = dims(1, 1, 1);
+    painted_bp.fills[0].placeable_id = "blk_paint_tile".into();
+    painted_bp.fills[0].paint = vec![
+        Paint {
+            part: 2,
+            color: Some("#AABBCC".into()),
+            pattern: None,
+        },
+        Paint {
+            part: 1,
+            color: Some("#112233".into()),
+            pattern: Some("stripe".into()),
+        },
+    ];
+    let mut paint_island = IslandState::new("paint-order").unwrap();
+    paint_island
+        .record_confirmed_placement(
+            &cat,
+            ConfirmedPlacement {
+                entity_id: "tile-0".into(),
+                placeable_id: "blk_paint_tile".into(),
+                at: IslandPoint::new(0, 0, 0),
+                rotation_deg: RotationDeg::D0,
+                paint: vec![
+                    Paint {
+                        part: 1,
+                        color: Some("#112233".into()),
+                        pattern: Some("stripe".into()),
+                    },
+                    Paint {
+                        part: 2,
+                        color: Some("#aabbcc".into()),
+                        pattern: None,
+                    },
+                ],
+                evidence: confirmed_evidence(1, 10, Some(100)),
+            },
+        )
+        .unwrap();
+    let matched =
+        OperationCandidate::project(&painted_bp, &cat, &paint_island, anchor, 50).unwrap();
+    assert_eq!(matched.summary().satisfied, 1);
+
+    painted_bp.fills[0].paint[1].pattern = Some("checker".into());
+    let mismatched_pat =
+        OperationCandidate::project(&painted_bp, &cat, &paint_island, anchor, 50).unwrap();
+    assert_eq!(mismatched_pat.summary().conflict, 1);
+    assert_eq!(
+        mismatched_pat.cells()[0].reason,
+        ProjectionReasonCode::PaintMismatch
+    );
+}
+
+struct Rng(u64);
+impl Rng {
+    fn new(seed: u64) -> Self {
+        Self(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1)
+    }
+    fn next_u64(&mut self) -> u64 {
+        self.0 ^= self.0 << 13;
+        self.0 ^= self.0 >> 7;
+        self.0 ^= self.0 << 17;
+        self.0
+    }
+    fn below(&mut self, n: u32) -> u32 {
+        ((self.next_u64() >> 32) % u64::from(n)) as u32
+    }
+    fn range_i64(&mut self, lo: i64, hi_inclusive: i64) -> i64 {
+        let span = (hi_inclusive - lo + 1) as u64;
+        lo + (self.next_u64() % span) as i64
+    }
+}
+
+#[test]
+fn seeded_property_projection_invariants_and_unknown_default() {
+    let cat = catalog();
+    let sample_ground = ground();
+
+    for seed in 0..200u64 {
+        let mut r = Rng::new(seed);
+        let base_x = r.below(6);
+        let base_y = r.below(3);
+        let base_z = r.below(6);
+
+        let mut bp = sample_ground.clone();
+        bp.fills.clear();
+        bp.entities.clear();
+        bp.zones.clear();
+        bp.bounds = GridBox {
+            min: pt(base_x, base_y, base_z),
+            size: dims(12, 3, 12),
+        };
+        bp.anchor = if r.below(2) == 0 {
+            None
+        } else {
+            Some(pt(
+                base_x + r.below(12),
+                base_y + r.below(3),
+                base_z + r.below(12),
+            ))
+        };
+
+        // Allocate non-overlapping slots on a 2D partition of the 12x12 grid so the blueprint is valid.
+        let mut occupied_bp = BTreeSet::<(u32, u32, u32)>::new();
+        let mut expected_targets_bp = BTreeSet::<(u32, u32, u32)>::new();
+
+        // Add 1..=3 fills
+        for _ in 0..(1 + r.below(3)) {
+            let fx = base_x + r.below(10);
+            let fy = base_y + r.below(2);
+            let fz = base_z + r.below(10);
+            let fw = 1 + r.below(3);
+            let fd = 1 + r.below(3);
+            let mut cells = Vec::new();
+            let mut clash = false;
+            for dz in 0..fd {
+                for dx in 0..fw {
+                    let c = (fx + dx, fy, fz + dz);
+                    if occupied_bp.contains(&c) {
+                        clash = true;
+                    }
+                    cells.push(c);
+                }
+            }
+            if !clash {
+                for &c in &cells {
+                    occupied_bp.insert(c);
+                    expected_targets_bp.insert(c);
+                }
+                bp.fills.push(Fill {
+                    placeable_id: "blk_brick".into(),
+                    bounds: GridBox {
+                        min: pt(fx, fy, fz),
+                        size: dims(fw, 1, fd),
+                    },
+                    rotation_deg: RotationDeg::D0,
+                    paint: vec![],
+                });
+            }
+        }
+
+        // Add 0..=3 rotated multi-cell benches
+        for idx in 0..r.below(4) {
+            let ex = base_x + r.below(10);
+            let ey = base_y + r.below(2);
+            let ez = base_z + r.below(10);
+            let rot = RotationDeg::try_from(r.below(4) as u16 * 90).unwrap();
+            let (ew, _ed) = match rot {
+                RotationDeg::D0 | RotationDeg::D180 => (2, 1),
+                RotationDeg::D90 | RotationDeg::D270 => (1, 2),
+            };
+            let cells = if ew == 2 {
+                vec![(ex, ey, ez), (ex + 1, ey, ez)]
+            } else {
+                vec![(ex, ey, ez), (ex, ey, ez + 1)]
+            };
+            if cells.iter().all(|c| !occupied_bp.contains(c)) {
+                for &c in &cells {
+                    occupied_bp.insert(c);
+                    expected_targets_bp.insert(c);
+                }
+                bp.entities.push(Entity {
+                    uid: format!("b{idx}"),
+                    placeable_id: "furn_bench_2x1x1".into(),
+                    at: pt(ex, ey, ez),
+                    rotation_deg: rot,
+                    paint: vec![],
+                    attach: None,
+                    fine_offset: None,
+                    support_entity_uid: None,
+                });
+            }
+        }
+
+        // Add 0..=2 MustBeEmpty zones (may overlap each other, never occupied_bp).
+        let mut must_be_empty_bp = BTreeSet::<(u32, u32, u32)>::new();
+        for _ in 0..r.below(3) {
+            let zx = base_x + r.below(10);
+            let zy = base_y + r.below(2);
+            let zz = base_z + r.below(10);
+            let zw = 1 + r.below(3);
+            let zd = 1 + r.below(3);
+            let mut zcells = Vec::new();
+            for dz in 0..zd {
+                for dx in 0..zw {
+                    zcells.push((zx + dx, zy, zz + dz));
+                }
+            }
+            if zcells.iter().all(|c| !occupied_bp.contains(c)) {
+                for &c in &zcells {
+                    must_be_empty_bp.insert(c);
+                    expected_targets_bp.insert(c);
+                }
+                bp.zones.push(Zone {
+                    kind: ZoneKind::MustBeEmpty,
+                    bounds: GridBox {
+                        min: pt(zx, zy, zz),
+                        size: dims(zw, 1, zd),
+                    },
+                });
+            }
+        }
+
+        bp.validate(&cat)
+            .unwrap_or_else(|e| panic!("seed {seed}: generated invalid blueprint {e:?}"));
+
+        let anchor = IslandPoint::new(
+            r.range_i64(-50, 50),
+            r.range_i64(-10, 10),
+            r.range_i64(-50, 50),
+        );
+        let expected_island_targets: BTreeSet<IslandPoint> = expected_targets_bp
+            .iter()
+            .map(|&(x, y, z)| {
+                IslandPoint::project_blueprint_point(anchor, &pt(x, y, z), bp.effective_anchor())
+                    .unwrap()
+            })
+            .collect();
+
+        let mut island = IslandState::new(format!("prop-{seed}")).unwrap();
+        let mut written_points = BTreeSet::<IslandPoint>::new();
+        let mut action_seq = 1u64;
+
+        // Randomly populate a subset of target cells with vision / confirmed placements.
+        for &target in &expected_island_targets {
+            match r.below(6) {
+                0 => {
+                    // Leave unrecorded
+                }
+                1 => {
+                    let t = u64::from(r.below(100));
+                    let exp = Some(t + u64::from(r.below(80)));
+                    island
+                        .apply_vision_observation(vision_obs(
+                            target,
+                            VisionCellState::Empty,
+                            t,
+                            exp,
+                        ))
+                        .unwrap();
+                    written_points.insert(target);
+                }
+                2 => {
+                    let t = u64::from(r.below(100));
+                    island
+                        .apply_vision_observation(vision_obs(
+                            target,
+                            VisionCellState::Occupied,
+                            t,
+                            Some(t + 50),
+                        ))
+                        .unwrap();
+                    written_points.insert(target);
+                }
+                3 => {
+                    let t = u64::from(r.below(100));
+                    island
+                        .apply_vision_observation(vision_obs(
+                            target,
+                            VisionCellState::Unknown,
+                            t,
+                            Some(t + 50),
+                        ))
+                        .unwrap();
+                    written_points.insert(target);
+                }
+                4 => {
+                    // Try recording a 1x1x1 brick
+                    let t = u64::from(r.below(100));
+                    let exp = Some(t + u64::from(r.below(80)));
+                    let id = format!("p-{action_seq}");
+                    if island
+                        .record_confirmed_placement(
+                            &cat,
+                            ConfirmedPlacement {
+                                entity_id: id,
+                                placeable_id: "blk_brick".into(),
+                                at: target,
+                                rotation_deg: RotationDeg::D0,
+                                paint: vec![],
+                                evidence: confirmed_evidence(action_seq, t, exp),
+                            },
+                        )
+                        .is_ok()
+                    {
+                        action_seq += 1;
+                        written_points.insert(target);
+                    }
+                }
+                _ => {
+                    // Try recording a 2x1x1 rotated bench
+                    let t = u64::from(r.below(100));
+                    let exp = Some(t + u64::from(r.below(80)));
+                    let rot = RotationDeg::try_from(r.below(4) as u16 * 90).unwrap();
+                    let id = format!("m-{action_seq}");
+                    if island
+                        .record_confirmed_placement(
+                            &cat,
+                            ConfirmedPlacement {
+                                entity_id: id.clone(),
+                                placeable_id: "furn_bench_2x1x1".into(),
+                                at: target,
+                                rotation_deg: rot,
+                                paint: vec![],
+                                evidence: confirmed_evidence(action_seq, t, exp),
+                            },
+                        )
+                        .is_ok()
+                    {
+                        action_seq += 1;
+                        for &c in &island.entity(&id).unwrap().cells {
+                            written_points.insert(c);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Property 1: Projection does NOT modify IslandState.
+        let before_projection = island.clone();
+        let logical_time = u64::from(r.below(200));
+        let candidate =
+            OperationCandidate::project(&bp, &cat, &island, anchor, logical_time).unwrap();
+        assert_eq!(
+            island, before_projection,
+            "seed {seed}: projection mutated island"
+        );
+
+        // Property 2: Every target cell appears once and belongs to exactly one of the 4 classes.
+        let mut seen = BTreeSet::new();
+        for cell in candidate.cells() {
+            assert!(
+                seen.insert(cell.at),
+                "seed {seed}: duplicate projected cell {:?}",
+                cell.at
+            );
+            assert!(
+                !cell.reason_code().is_empty(),
+                "seed {seed}: empty reason code"
+            );
+        }
+        assert_eq!(
+            seen, expected_island_targets,
+            "seed {seed}: projected cell set mismatch"
+        );
+        let s = candidate.summary();
+        assert_eq!(
+            s.total(),
+            expected_island_targets.len(),
+            "seed {seed}: summary total mismatch"
+        );
+        assert_eq!(s.satisfied, candidate.satisfied_cells().count());
+        assert_eq!(s.buildable, candidate.buildable_cells().count());
+        assert_eq!(
+            s.needs_verification,
+            candidate.needs_verification_cells().count()
+        );
+        assert_eq!(s.conflict, candidate.conflict_cells().count());
+
+        // Property 3: Unrecorded cells are ALWAYS Unknown { evidence: None }.
+        for _ in 0..20 {
+            let probe = IslandPoint::new(
+                r.range_i64(-100, 100),
+                r.range_i64(-20, 20),
+                r.range_i64(-100, 100),
+            );
+            if !written_points.contains(&probe) {
+                assert_eq!(
+                    island.cell(probe),
+                    CellState::Unknown { evidence: None },
+                    "seed {seed}: unrecorded cell {probe:?} was not Unknown"
+                );
+            }
+        }
+
+        // Property 4: Vision Occupied / Unknown scan never erases or refreshes any OccupiedKnown entity.
+        let known_before: Vec<_> = island.entities().values().cloned().collect();
+        let mut blind_scan: Vec<_> = known_before
+            .iter()
+            .flat_map(|e| e.cells.iter().copied())
+            .map(|p| {
+                let st = if r.below(2) == 0 {
+                    VisionCellState::Occupied
+                } else {
+                    VisionCellState::Unknown
+                };
+                vision_obs(p, st, 500, Some(999))
+            })
+            .collect();
+        // Include an unrelated far-away Empty cell so the batch always executes a real state transition.
+        blind_scan.push(vision_obs(
+            IslandPoint::new(10_000, 0, 10_000),
+            VisionCellState::Empty,
+            500,
+            Some(999),
+        ));
+        island.apply_vision_batch(&blind_scan).unwrap();
+        let known_after: Vec<_> = island.entities().values().cloned().collect();
+        assert_eq!(
+            known_after, known_before,
+            "seed {seed}: blind vision scan altered OccupiedKnown entities"
+        );
+        for entity in &known_before {
+            for &cell_pt in &entity.cells {
+                assert_eq!(
+                    island.cell(cell_pt),
+                    CellState::OccupiedKnown(entity.clone()),
+                    "seed {seed}: blind vision scan altered OccupiedKnown cell {cell_pt:?}"
+                );
+            }
+        }
+    }
+}

@@ -28,3 +28,61 @@ define_codes!(IssueCode {
 define_codes!(LimitCode {
     EmptyBlueprint => "empty_blueprint", CatalogRefMismatch => "catalog_ref_mismatch", InvalidBlueprint => "invalid_blueprint", UnverifiedExtension => "unverified_extension", RotationUnverified => "rotation_unverified", AutoBuildDisabled => "auto_build_disabled", MultiPartSet => "multi_part_set", InstallTypeUnsupported => "install_type_unsupported", VerificationInsufficient => "verification_insufficient"
 });
+
+define_codes!(StateCode {
+    InvalidIslandId => "invalid_island_id",
+    InvalidLandmarkId => "invalid_landmark_id",
+    InvalidLandmarkLabel => "invalid_landmark_label",
+    LandmarkNotFound => "landmark_not_found",
+    InvalidEntityId => "invalid_entity_id",
+    DuplicateEntityId => "duplicate_entity_id",
+    EntityNotFound => "entity_not_found",
+    InvalidItemId => "invalid_item_id",
+    InvalidEvidence => "invalid_evidence",
+    PlacementNotConfirmed => "placement_not_confirmed",
+    PlaceableNotFound => "placeable_not_found",
+    RotationNotAllowed => "rotation_not_allowed",
+    InvalidPaint => "invalid_paint",
+    CellAlreadyOccupied => "cell_already_occupied",
+    DuplicateObservationCell => "duplicate_observation_cell",
+    CoordinateOverflow => "coordinate_overflow",
+    RevisionOverflow => "revision_overflow",
+    RedlineUrlMedia => "redline_url_media",
+    InvalidJson => "invalid_json",
+    InvalidBlueprint => "invalid_blueprint",
+    IslandIdMismatch => "island_id_mismatch",
+    IslandRevisionMismatch => "island_revision_mismatch",
+    BlueprintDigestMismatch => "blueprint_digest_mismatch",
+    CatalogIdMismatch => "catalog_id_mismatch",
+    CatalogVersionMismatch => "catalog_version_mismatch",
+    CatalogDigestMismatch => "catalog_digest_mismatch",
+    PlacementAnchorMismatch => "placement_anchor_mismatch",
+    ViewOnlyNotExecutable => "view_only_not_executable",
+    OfflineSampleHardwareForbidden => "offline_sample_hardware_forbidden",
+    CandidateHasConflicts => "candidate_has_conflicts",
+    CandidateNeedsVerification => "candidate_needs_verification"
+});
+
+define_codes!(ProjectionReasonCode {
+    OccupiedKnownMatches => "occupied_known_matches",
+    MustBeEmptySatisfied => "must_be_empty_satisfied",
+    CellEmptyReady => "cell_empty_ready",
+    CellUnknown => "cell_unknown",
+    EvidenceExpired => "evidence_expired",
+    EntityFootprintNeedsVerification => "entity_footprint_needs_verification",
+    CatalogRefMismatch => "catalog_ref_mismatch",
+    CellOccupiedUnknown => "cell_occupied_unknown",
+    PlaceableMismatch => "placeable_mismatch",
+    PositionMismatch => "position_mismatch",
+    RotationMismatch => "rotation_mismatch",
+    PaintMismatch => "paint_mismatch",
+    EntityFootprintConflict => "entity_footprint_conflict",
+    MustBeEmptyOccupiedUnknown => "must_be_empty_occupied_unknown",
+    MustBeEmptyOccupiedKnown => "must_be_empty_occupied_known"
+});
+
+impl serde::Serialize for ProjectionReasonCode {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
+    }
+}
