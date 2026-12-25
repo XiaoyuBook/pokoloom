@@ -2,6 +2,7 @@ import { StrictMode, useMemo, useState } from "react";
 import { createRoot } from "react-dom/client";
 import catalogJson from "../../../tools/catalog/samples/catalog.sample.json";
 import { type CatalogJson, IslandEditor, readCatalog } from "../src";
+import "../src/style.css";
 import { loadLocal } from "./local";
 import { SCENES, type SceneName, brokenPack, buildScene, samplePack } from "./scenes";
 
