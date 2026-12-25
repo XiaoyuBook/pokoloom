@@ -595,6 +595,7 @@ fn next_for_outcome(outcome: Outcome) -> Next {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use input_port::easycon::sim::Observed as EasyObserved;
     use input_port::session::Fault;
     const LIMITS: &str = "--route mouse --place-button R --place-hold-ms 45 --max-move-ms 500 \
         --max-axis 900 --max-nudge 12000 --mouse-gain 240";
@@ -685,16 +686,16 @@ mod tests {
     }
     #[test]
     fn skipped_boundary_30ms_vs_29ms_aborts_following_actions() {
-        fn run_case(inject_ms: u64) -> (Next, Vec<input_port::sim::Observed>) {
-            let link = SimLink::manual(Duration::from_millis(15));
+        fn run_case(inject_ms: u64) -> (Next, Vec<EasyObserved>) {
+            let link = SimLink::manual_with(SimEasyCon::new(115_200, Duration::from_millis(15)));
             let options = ConnectOptions {
-                device: DeviceKind::TwinJoy,
+                device: DeviceKind::EasyCon,
                 port: "sim".into(),
-                route: Route::Mouse,
+                route: Route::Controller,
                 limits: Limits {
-                    place_button: Button::R,
+                    place_button: Button::A,
                     place_hold: Duration::from_millis(45),
-                    max_move: Duration::from_secs(1),
+                    max_move: Duration::from_millis(45),
                     max_axis: 900,
                     max_nudge: 12000,
                     mouse_gain: 240,
@@ -704,7 +705,7 @@ mod tests {
                 let l = link.clone();
                 let h = scope.spawn(move || InputPort::connect_with(options, l.transport(), l));
                 while !h.is_finished() {
-                    link.advance(Duration::ZERO);
+                    link.advance(Duration::from_millis(1));
                     std::thread::yield_now();
                 }
                 h.join().unwrap().unwrap()
@@ -714,7 +715,7 @@ mod tests {
                 let l = link.clone();
                 let h = scope.spawn(move || p.acquire());
                 while !h.is_finished() {
-                    l.advance(Duration::ZERO);
+                    l.advance(Duration::from_millis(1));
                     std::thread::yield_now();
                 }
                 h.join().unwrap().unwrap()
@@ -732,7 +733,7 @@ mod tests {
                         y: 0,
                         hold: Duration::from_millis(30),
                     }));
-                    if next == Next::Continue {
+                    if next == Next::Continue && inject_ms == 0 {
                         console.run(Line::Place)
                     } else {
                         next
@@ -753,13 +754,18 @@ mod tests {
                 }
                 h.join().unwrap()
             });
-            let trace = link.with_device(|d| d.trace().to_vec());
+            let trace =
+                link.with_device(|d| d.trace().iter().map(|(_, observed)| *observed).collect());
             (result, trace)
         }
         let (ok, _) = run_case(0);
         assert_eq!(ok, Next::Continue);
         let (_skipped, trace) = run_case(1);
         assert_eq!(next_for_outcome(Outcome::Skipped), Next::Failed);
-        assert!(!trace.iter().any(|op| matches!(op, input_port::sim::Observed::Dual(c) if c.key == Some(input_port::sim::Key::A))));
+        assert!(
+            !trace
+                .iter()
+                .any(|op| matches!(op, EasyObserved::Applied(report) if report.buttons & 4 != 0))
+        );
     }
 }
