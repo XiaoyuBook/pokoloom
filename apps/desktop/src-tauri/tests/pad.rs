@@ -22,6 +22,7 @@ on_each_board! {
     a_tap_too_short_to_sample_still_reaches_the_game
     keys_that_are_not_mapped_stay_with_the_computer
     every_interruption_releases_and_pauses_until_the_user_returns
+    a_device_lost_while_taking_over_is_never_missed
     holding_escape_is_an_emergency_stop
     closing_gives_everything_back
     waiting_costs_nothing
@@ -287,6 +288,23 @@ fn every_interruption_releases_and_pauses_until_the_user_returns<B: Board>() {
             });
         }
     });
+}
+
+/// 用户单击继续的同时连接断了：交出键盘的一方拿着断开之前的状态，不能因此以为还连着。
+fn a_device_lost_while_taking_over_is_never_missed<B: Board>() {
+    let rig = playing::<B>(Mode::Gamepad, Grab::Paused);
+    let entering = || {
+        let gamepad = rig.gamepad.clone();
+        before_next_clock(move || {
+            gamepad.request_end(EndCause::Disconnect);
+            gamepad.ended();
+        });
+        rig.pad.enter(Grab::Keys)
+    };
+    assert_eq!(rig.during(entering), Err("connection_closed"));
+    assert_eq!(state(&rig), (Grab::Paused, Some(Notice::NotConnected)));
+    rig.advance(ms(0));
+    assert!(!rig.hands.key("KeyL", true), "键盘还归电脑");
 }
 
 fn holding_escape_is_an_emergency_stop<B: Board>() {

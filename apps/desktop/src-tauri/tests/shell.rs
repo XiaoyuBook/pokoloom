@@ -1274,16 +1274,21 @@ fn void_inc(counter: &AtomicUsize) {
     counter.fetch_add(1, Ordering::SeqCst);
 }
 
-/// 松键卡住时，采集设备要等它有了结果才释放，不能抢在前面。
+/// 先把键盘和鼠标还给电脑，再松键，最后才释放采集设备。松键卡住时，前一步不等它，后一步不抢先。
 #[test]
-fn leaving_waits_for_the_buttons_before_touching_the_capture_device() {
+fn leaving_goes_in_order_even_when_the_release_is_stuck() {
     let rig = Rig::<SimLink>::new();
     let capture = watching();
     let shell = shell_with(&rig, &capture);
     holding(&rig);
+    rig.play(Grab::Keys);
     rig.link().block(ms(60_000));
     thread::scope(|scope| {
         let leaving = scope.spawn(|| shell.exit());
+        while rig.hands.listening() && !leaving.is_finished() {
+            thread::sleep(ms(1));
+        }
+        assert_eq!(rig.gamepad.state().connection, Phase::Connected);
         while rig.gamepad.state().connection == Phase::Connected {
             assert_eq!(capture.state().phase, capture::Phase::Live);
             thread::sleep(ms(5));

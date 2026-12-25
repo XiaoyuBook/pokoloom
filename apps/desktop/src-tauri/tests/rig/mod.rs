@@ -101,7 +101,7 @@ pub trait Board: Clock + Clone {
     /// 丢掉设备的下一次回应。
     fn lose_reply(&self);
     fn samples(&self) -> Vec<Seen>;
-    /// 开发板最后处理的是归中。
+    /// 开发板最后做的动作是归中。
     fn is_centered(&self) -> bool;
 }
 impl Board for SimLink {
@@ -148,7 +148,9 @@ impl Board for SimLink {
         })
     }
     fn is_centered(&self) -> bool {
-        self.with_device(|d| matches!(d.trace().last(), Some(Observed::Center)))
+        // 驱动每秒查询一次状态，不算动作。
+        let acts = |seen: &&Observed| **seen != Observed::Query;
+        self.with_device(|d| d.trace().iter().rfind(acts) == Some(&Observed::Center))
     }
 }
 pub type EasyLink = SimLink<SimEasyCon>;
@@ -404,6 +406,26 @@ pub struct Rig<B> {
     answered: AtomicU64,
     /// 为真时页面卡住，不再回应。
     pub frozen: AtomicBool,
+    pub pushing: Arc<Pushing>,
+}
+/// 设备状态推送给界面的过程，可以让它卡住。
+#[derive(Default)]
+pub struct Pushing {
+    pub stuck: AtomicBool,
+    pub waiting: AtomicBool,
+}
+impl Pushing {
+    /// 只卡住专门负责推送的线程。
+    fn pass(&self) {
+        if thread::current().name() != Some("gamepad-watch") {
+            return;
+        }
+        while self.stuck.load(Ordering::SeqCst) {
+            self.waiting.store(true, Ordering::SeqCst);
+            thread::sleep(ms(1));
+        }
+        self.waiting.store(false, Ordering::SeqCst);
+    }
 }
 impl Rig<SimLink> {
     pub fn report(&self) -> PadReport {
@@ -440,11 +462,15 @@ impl<B: Board> Rig<B> {
         };
         let (views, pad_views) = (Arc::default(), Arc::default());
         let (hands, time) = (Hands::default(), Arc::new(AtomicU64::new(0)));
-        let clock = time.clone();
+        let pushing = Arc::<Pushing>::default();
+        let (clock, gate, keep) = (time.clone(), pushing.clone(), log(&views));
         let (gamepad, pad) = Pad::wire_stepped(
             bench.clone(),
             hands.clone(),
-            log(&views),
+            move |view: &View| {
+                keep(view);
+                gate.pass();
+            },
             log(&pad_views),
             move || {
                 if let Some(act) = BEFORE_CLOCK.take() {
@@ -464,6 +490,7 @@ impl<B: Board> Rig<B> {
             rounds: AtomicU64::new(0),
             answered: AtomicU64::new(0),
             frozen: AtomicBool::new(false),
+            pushing,
         }
     }
     pub fn link(&self) -> B {

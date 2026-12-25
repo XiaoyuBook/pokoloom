@@ -93,6 +93,29 @@ fn an_interruption_is_atomic_with_concurrent_input<B: Board>() {
     }
 }
 
+/// 一侧断开时设备会松开全部。向界面推送卡住了，也不能让还按着的键随下一次提交又按下去。
+#[test]
+fn a_side_leaving_is_noticed_even_when_pushing_is_stuck() {
+    let rig = Rig::<SimLink>::new();
+    let epoch = rig.connect(Mode::Gamepad);
+    rig.pushing.stuck.store(true, Ordering::SeqCst);
+    // 按键状态的变化让推送卡住，之后只有提交时才看得到两侧的变化。
+    let press = || {
+        rig.link().advance(ms(10));
+        thread::sleep(ms(1));
+        rig.press(epoch, &["a"])
+    };
+    let start = Instant::now();
+    while !rig.pushing.waiting.load(Ordering::SeqCst) {
+        assert_eq!(press(), Ok(()));
+        assert!(start.elapsed() < PATIENCE, "没有推送");
+    }
+    rig.link().inject(Injection::LoseLeft);
+    let refused = (0..1000).find_map(|_| press().err());
+    rig.pushing.stuck.store(false, Ordering::SeqCst);
+    assert_eq!(refused, Some(Refused::Cleared(epoch + 1)));
+}
+
 fn input_never_crosses_connections<B: Board>() {
     let rig = Rig::<B>::new();
     assert_eq!(rig.press(0, &["a"]), Err(Refused::Unavailable));
@@ -142,8 +165,9 @@ fn modal_dialogs_open_only_after_a_confirmed_release<B: Board>() {
     for epoch in [epoch, during.epoch] {
         assert_eq!(rig.press(epoch, &["a"]), Err(Refused::Unavailable));
     }
-    rig.advance(ms(300));
+    rig.advance(ms(1300));
     assert!(rig.is_neutral());
+    assert!(rig.link().is_centered(), "期间只查询过状态");
 
     drop(rest);
     let after = rig.gamepad.state();
