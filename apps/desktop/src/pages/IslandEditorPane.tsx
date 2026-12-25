@@ -23,7 +23,7 @@ export default function IslandEditorPane({ files, session }: { files: WorkspaceS
         return null;
       },
       async saveBlueprint(json) {
-        const notice = await save(json);
+        const notice = await save({ text: json, revision: session.state.revision });
         check(notice);
         return !notice;
       },

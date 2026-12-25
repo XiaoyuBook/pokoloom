@@ -128,4 +128,30 @@ describe("IslandView 资源生命周期", () => {
     view.dispose();
     host.remove();
   });
+
+  it("画布点击会确认放置物件，非法位置保留危险预览且不改计划", () => {
+    const host = document.createElement("div");
+    document.body.append(host);
+    const session = EditorSession.empty(sampleCatalog, vec(8, 3, 8));
+    session.setTool("place");
+    const view = new IslandView(host, session);
+    const canvas = host.querySelector("canvas")!;
+    vi.spyOn(canvas, "getBoundingClientRect").mockReturnValue({ left: 0, top: 0, width: 100, height: 100, right: 100, bottom: 100, x: 0, y: 0, toJSON: () => ({}) });
+    const pointer = (type: string, x = 50, y = 50) => {
+      const event = new Event(type, { bubbles: true }) as PointerEvent;
+      Object.defineProperties(event, { button: { value: 0 }, buttons: { value: 1 }, clientX: { value: x }, clientY: { value: y }, pointerId: { value: 8 } });
+      return event;
+    };
+    canvas.dispatchEvent(pointer("pointerdown"));
+    canvas.dispatchEvent(pointer("pointerup"));
+    expect(session.state.plan.pieces.size).toBe(1);
+    session.choose("furn_bench_2x1x1");
+    session.hover(vec(7, 0, 7));
+    expect(session.state.preview?.problems.length).toBeGreaterThan(0);
+    const before = session.state.plan.pieces.size;
+    expect(session.apply()).toBe(false);
+    expect(session.state.plan.pieces.size).toBe(before);
+    view.dispose();
+    host.remove();
+  });
 });

@@ -3,13 +3,14 @@ import type { GamepadSession } from "@pokoloom/virtual-gamepad";
 import { useSyncExternalStore } from "react";
 
 /** 所有页面常驻。输入设备和急停由手柄会话的真实状态驱动；采集画面还没有后端，固定为未连接。 */
-export function StatusBar({ gamepad }: { gamepad: GamepadSession }) {
+export function StatusBar({ gamepad, syncUncertain = false }: { gamepad: GamepadSession; syncUncertain?: boolean }) {
   const view = useSyncExternalStore(gamepad.subscribe, gamepad.getView);
   const link = describeConnection(view);
   const stop = describeStopButton(view);
   return (
     <header className="pl-app-bar">
       <span className="pl-app-brand">PokoLoom</span>
+      {syncUncertain && <span role="status">未保存状态同步失败，关闭窗口将保守拦截</span>}
       <dl className="pl-app-devices" aria-label="设备状态">
         <div>
           <dt>采集画面</dt>

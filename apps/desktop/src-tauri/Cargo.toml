@@ -33,6 +33,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tauri = "2"
 tauri-plugin-dialog = "2"
+tokio = { version = "1", features = ["time"] }
 tempfile = "3"
 # 与对话框插件用同一份。插件会把直接关掉提示报成选中第二个按钮，关闭提示须能分清两者。
 rfd = { version = "0.18", default-features = false, features = ["common-controls-v6"] }

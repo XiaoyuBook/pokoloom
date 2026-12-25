@@ -43,11 +43,12 @@ export interface WorkspaceState extends EditorState {
   notices: Partial<Record<FileKind, Notice>>;
   /** 沙盘里有没写入文件的改动。 */
   unsaved: boolean;
+  syncUncertain: boolean;
   question: UnsavedQuestion | null;
   assetPack: AssetPackSource | null;
   /** 没有成功时返回原因；用户在提示里选择返回时算取消。 */
   open: (kind: FileKind) => Promise<Notice | undefined>;
-  save: (text?: string) => Promise<Notice | undefined>;
+  save: (input?: string | { text: string; revision: number }) => Promise<Notice | undefined>;
   /** 放下当前蓝图，改为编辑这份新规划。不传时用当前目录新建空白规划。 */
   newPlan: (plan?: Plan) => Promise<Notice | undefined>;
   chooseAssetPack: () => Promise<Notice | undefined>;
@@ -78,6 +79,7 @@ export function useWorkspace(): WorkspaceState {
   const current = useRef(session);
   current.current = session;
   const syncSeq = useRef(0);
+  const syncAttempt = useRef(0);
 
   const actions = useMemo(() => {
     // 状态更新前的连续点击也只执行一次。
@@ -99,12 +101,13 @@ export function useWorkspace(): WorkspaceState {
       setEditor(state ?? startEditing(editor));
     };
 
-    const write = async (text?: string): Promise<Notice | undefined> => {
+    const write = async (input?: string | { text: string; revision: number }): Promise<Notice | undefined> => {
       const session = current.current;
       if (!session) return CANCELLED;
       setBusy("save");
-      const { revision } = session.state;
-      const outcome = await saveBlueprint(text ?? session.exportBlueprint());
+      const revision = typeof input === "object" ? input.revision : session.state.revision;
+      const text = typeof input === "string" ? input : input?.text ?? session.exportBlueprint();
+      const outcome = await saveBlueprint(text);
       if (outcome.status === "failed") return { type: "failed", failure: outcome.failure };
       if (outcome.status === "cancelled") return CANCELLED;
       setWorkspace(outcome.workspace);
@@ -147,7 +150,7 @@ export function useWorkspace(): WorkspaceState {
     return {
       show,
       open,
-      save: (text?: string) => exclusive(() => write(text)),
+      save: (input?: string | { text: string; revision: number }) => exclusive(() => write(input)),
       newPlan: (plan?: Plan) =>
         exclusive(async () => {
           if (!(await mayDiscard())) return CANCELLED;
@@ -188,22 +191,30 @@ export function useWorkspace(): WorkspaceState {
   }, [available, actions]);
 
   useEffect(() => {
-    if (available) {
-      const revision = ++syncSeq.current;
-      void (async () => {
-        for (let attempt = 0; attempt < 3; attempt += 1) {
-          try { await setUnsaved(revision, unsaved); setSyncUncertain(false); return; }
-          catch (error) {
-            if (attempt === 2) {
-              setSyncUncertain(true);
-              await markUnsavedSyncUnknown().catch(() => undefined);
-              console.error("同步未保存状态失败", error);
-            } else await new Promise((resolve) => setTimeout(resolve, 25 * 2 ** attempt));
-          }
+    if (!available) return;
+    const revision = ++syncSeq.current;
+    const attemptId = ++syncAttempt.current;
+    void (async () => {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        if (attemptId !== syncAttempt.current) return;
+        try {
+          await setUnsaved(revision, unsaved);
+          if (attemptId === syncAttempt.current) setSyncUncertain(false);
+          return;
+        } catch (error) {
+          if (attempt === 2) {
+            if (attemptId !== syncAttempt.current) return;
+            setSyncUncertain(true);
+            await markUnsavedSyncUnknown().catch(() => undefined);
+            console.error("同步未保存状态失败", error);
+          } else await new Promise((resolve) => setTimeout(resolve, 25 * 2 ** attempt));
         }
-      })();
-    }
-    if (!unsaved && !syncUncertain) return;
+      }
+    })();
+  }, [available, unsaved]);
+
+  useEffect(() => {
+    if (!available || (!unsaved && !syncUncertain)) return;
     // 关闭窗口由 Rust 端提示，这里拦住刷新。
     const keep = (event: BeforeUnloadEvent) => event.preventDefault();
     addEventListener("beforeunload", keep);
@@ -215,9 +226,8 @@ export function useWorkspace(): WorkspaceState {
     let disposed = false;
     let unlisten: (() => void) | undefined;
     void listen<{ token: number }>("pokoloom://close-check", (event) => {
-      const session = current.current;
-      const revision = session?.state.revision ?? 0;
-      const dirty = session?.state.dirty ?? false;
+      const revision = syncSeq.current;
+      const dirty = current.current?.state.dirty ?? false;
       void confirmCloseState(event.payload.token, revision, dirty).catch(() => {
         void markUnsavedSyncUnknown();
       });
@@ -239,6 +249,7 @@ export function useWorkspace(): WorkspaceState {
     busy,
     notices,
     unsaved,
+    syncUncertain,
     question,
     assetPack,
     open,

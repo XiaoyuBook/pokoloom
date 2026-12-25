@@ -169,7 +169,9 @@ export function IslandEditor({ session, host = browserHost, assetPack = null }: 
         case "-":
           return view.current?.zoom(1.18);
       }
-      if (!inView || !view.current) return false;
+      if (!inView) return false;
+      if (key === "enter" || key === " ") return confirmAtCursor(session);
+      if (!view.current) return false;
       const { right, down } = view.current.screenAxes();
       const flip = (v: typeof right) => vec(0 - v.x, 0, 0 - v.z);
       switch (key) {
@@ -181,9 +183,6 @@ export function IslandEditor({ session, host = browserHost, assetPack = null }: 
           return session.nudge(down);
         case "arrowup":
           return session.nudge(flip(down));
-        case "enter":
-        case " ":
-          return confirmAtCursor(session);
       }
       return false;
     })();

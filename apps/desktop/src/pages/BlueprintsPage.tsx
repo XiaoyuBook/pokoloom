@@ -5,7 +5,7 @@ import { PlanDrawing } from "../components/PlanDrawing";
 import { count, position, size } from "../format";
 import { href } from "../routes";
 import type { WorkspaceState } from "../useWorkspace";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 
 const KINDS: Record<PartKind, string> = {
   fill: "填充",
@@ -63,6 +63,15 @@ function Materials({ plan }: { plan: BlueprintView }) {
   const [page, setPage] = useState(0);
   const pageSize = 50;
   const pages = Math.max(1, Math.ceil(plan.materials.length / pageSize));
+  // A new snapshot may keep the same file name (for example after saving over
+  // the current file), so include the shape counts in the identity used to
+  // reset pagination.  This prevents a stale page from rendering an empty
+  // table when switching from a large blueprint to a short one.
+  useEffect(
+    () => setPage(0),
+    [plan.fileName, plan.catalogId, plan.catalogVersion, plan.materialCount, plan.entityCount, plan.fillCount, plan.zoneCount],
+  );
+  useEffect(() => setPage((current) => Math.min(current, pages - 1)), [pages]);
   const rows = plan.materials.slice(page * pageSize, (page + 1) * pageSize);
   const invalid = plan.check.state === "checked" && plan.check.errorCount > 0;
   return (

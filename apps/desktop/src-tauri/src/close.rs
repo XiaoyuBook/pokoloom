@@ -5,9 +5,12 @@ const DISCARD: &str = "不保存并退出";
 /// 提示里的按钮，按显示顺序。系统把第一个当作默认按钮，直接按 Enter 会选中它。
 pub const BUTTONS: [&str; 2] = [STAY, DISCARD];
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SyncState {
-    Known { revision: u64 },
+    Known {
+        revision: u64,
+    },
+    #[default]
     Unknown,
 }
 
@@ -34,12 +37,6 @@ pub struct CloseGuard {
     asking: bool,
 }
 
-impl Default for SyncState {
-    fn default() -> Self {
-        Self::Known { revision: 0 }
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CloseRequest {
     /// 没有要保存的内容，直接关闭。
@@ -63,6 +60,7 @@ impl CloseGuard {
         self.sync_state = SyncState::Unknown;
     }
     pub fn begin_check(&mut self) -> u64 {
+        debug_assert!(matches!(self.phase, ClosePhase::Idle));
         self.token = self.token.wrapping_add(1);
         self.phase = ClosePhase::Checking { token: self.token };
         self.token
@@ -72,6 +70,7 @@ impl CloseGuard {
             return false;
         }
         self.sync(revision, unsaved);
+        self.phase = ClosePhase::Idle;
         true
     }
     pub fn timeout_check(&mut self, token: u64) -> bool {
@@ -93,11 +92,17 @@ impl CloseGuard {
     pub fn is_blocking(&self) -> bool {
         !matches!(self.phase, ClosePhase::Idle) || self.asking
     }
+    pub fn is_idle(&self) -> bool {
+        matches!(self.phase, ClosePhase::Idle)
+    }
 
     pub fn request(&mut self) -> CloseRequest {
+        if !matches!(self.phase, ClosePhase::Idle) {
+            return CloseRequest::Wait;
+        }
         if matches!(self.sync_state, SyncState::Unknown) {
-            self.asking = true;
             self.phase = ClosePhase::Asking;
+            self.asking = true;
             CloseRequest::Ask
         } else if !self.unsaved {
             CloseRequest::Close

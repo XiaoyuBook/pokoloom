@@ -1,69 +1,47 @@
 use serde::Serialize;
 
-pub const ISSUE_CODES: &[&str] = &[
-    "file_not_found",
-    "file_permission_denied",
-    "file_read_failed",
-    "file_too_large",
-    "pack_path_forbidden",
-    "pack_not_readable",
-    "pack_too_large",
-    "pack_too_many_files",
-    "blueprint_too_large",
-    "catalog_not_open",
-    "catalog_ref_mismatch",
-    "file_write_denied",
-    "disk_full",
-    "file_write_failed",
-    "invalid_json",
-    "invalid_unicode",
-    "json_depth",
-    "duplicate_json_key",
-    "schema_key_mismatch",
-    "redline_url_media",
-    "coordinate_system_mismatch",
-    "source_identity_mismatch",
-    "license_mismatch",
-    "unknown_field_forbidden",
-    "asset_key_invalid",
-    "footprint_mismatch",
-    "rotation_mode_mismatch",
-    "rotation_bounds_mismatch",
-    "permission_matrix",
-    "cross_table_duplicate_id",
-    "recipe_index_mismatch",
-    "acquisition_recipe_mismatch",
-    "invalid_header",
-    "bounds_invalid",
-    "bounds_overflow",
-    "anchor_out_of_bounds",
-    "out_of_bounds",
-    "geometry_conflict",
-    "placeable_missing",
-    "fill_requires_unit_placeable",
-    "rotation_not_allowed",
-    "invalid_uid",
-    "support_reference_invalid",
-    "paint_part_invalid",
-    "paint_empty",
-    "paint_color_invalid",
-    "paint_pattern_invalid",
-    "paint_slot_invalid",
-    "zone_conflict",
-    "keep_overlap",
-    "must_be_empty_overlap",
-];
-pub const LIMIT_CODES: &[&str] = &[
-    "empty_blueprint",
-    "catalog_ref_mismatch",
-    "invalid_blueprint",
-    "unverified_extension",
-    "rotation_unverified",
-    "auto_build_disabled",
-    "multi_part_set",
-    "install_type_unsupported",
-    "verification_insufficient",
-];
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DesktopIssueCode {
+    FileNotFound,
+    PackNotReadable,
+    FileReadFailed,
+    FileTooLarge,
+    PackPathForbidden,
+    PackTooLarge,
+    PackTooManyFiles,
+    BlueprintTooLarge,
+    CatalogNotOpen,
+    CatalogRefMismatch,
+    FilePermissionDenied,
+    FileWriteDenied,
+    DiskFull,
+    FileWriteFailed,
+    InvalidJson,
+}
+impl DesktopIssueCode {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::FileNotFound => "file_not_found",
+            Self::PackNotReadable => "pack_not_readable",
+            Self::FileReadFailed => "file_read_failed",
+            Self::FileTooLarge => "file_too_large",
+            Self::PackPathForbidden => "pack_path_forbidden",
+            Self::PackTooLarge => "pack_too_large",
+            Self::PackTooManyFiles => "pack_too_many_files",
+            Self::BlueprintTooLarge => "blueprint_too_large",
+            Self::CatalogNotOpen => "catalog_not_open",
+            Self::CatalogRefMismatch => "catalog_ref_mismatch",
+            Self::FilePermissionDenied => "file_permission_denied",
+            Self::FileWriteDenied => "file_write_denied",
+            Self::DiskFull => "disk_full",
+            Self::FileWriteFailed => "file_write_failed",
+            Self::InvalidJson => "invalid_json",
+        }
+    }
+}
+
+pub const ISSUE_CODES: &[&str] = loom_core::codes::IssueCode::strings();
+pub const LIMIT_CODES: &[&str] = loom_core::codes::LimitCode::strings();
 
 #[derive(Serialize)]
 pub struct ErrorCodes<'a> {

@@ -6,7 +6,7 @@
 
 use pokoloom_desktop::asset_pack::AssetPack;
 use pokoloom_desktop::close::{BUTTONS, CloseGuard, CloseRequest};
-use pokoloom_desktop::error_codes;
+use pokoloom_desktop::error_codes::{self, DesktopIssueCode};
 use pokoloom_desktop::view::Snapshot;
 use pokoloom_desktop::workspace::{Failure, OpenOutcome, SaveOutcome, Workspace};
 use rfd::{AsyncMessageDialog, MessageButtons, MessageDialogResult, MessageLevel};
@@ -169,7 +169,7 @@ async fn open_asset_pack(
         let pack = local(folder)
             .ok()
             .and_then(|path| AssetPack::open(&path).ok())
-            .ok_or("pack_not_readable")?;
+            .ok_or(DesktopIssueCode::PackNotReadable.as_str())?;
         let mut slot = lock(&state.pack);
         slot.id += 1;
         slot.pack = Some(pack);
@@ -189,7 +189,7 @@ async fn read_asset_pack_file(
         let slot = lock(&state.pack);
         slot.pack.clone().filter(|_| slot.id == pack)
     };
-    let current = current.ok_or("file_not_found")?;
+    let current = current.ok_or(DesktopIssueCode::FileNotFound.as_str())?;
     let bytes = blocking(move || current.read(&path)).await??;
     Ok(Response::new(bytes))
 }
@@ -273,7 +273,14 @@ fn main() {
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
-                let token = lock(&window.state::<Shared>().close).begin_check();
+                let token = {
+                    let state = window.state::<Shared>();
+                    let mut guard = lock(&state.close);
+                    if !guard.is_idle() {
+                        return;
+                    }
+                    guard.begin_check()
+                };
                 let _ = window.emit(
                     "pokoloom://close-check",
                     serde_json::json!({ "token": token }),
@@ -282,7 +289,7 @@ fn main() {
                     .get_webview_window(window.label())
                     .expect("主窗口不存在");
                 tauri::async_runtime::spawn(async move {
-                    std::thread::sleep(std::time::Duration::from_millis(200));
+                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                     let should_ask = {
                         let state = delayed.state::<Shared>();
                         let mut guard = lock(&state.close);

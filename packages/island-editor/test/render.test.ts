@@ -134,6 +134,9 @@ describe("默认外观", () => {
     );
     expect([0, 1, 2, 3, 4, 5].map((i) => data[i * 4 + 1])).toEqual([1, 1, 2, 1, 1, 2]);
     writeZoneCells(data, { x: 3, z: 2 }, vec(0, 0, 0), 1, [
+      // Put an unrelated layer first: a regression that only checks the
+      // first zone would incorrectly leave the target layer empty.
+      { kind: 1, box: { min: vec(0, 2, 0), size: vec(3, 1, 2) } },
       { kind: 3, box: { min: vec(0, 1, 0), size: vec(3, 1, 2) } },
     ]);
     expect([0, 1, 2, 3, 4, 5].map((i) => data[i * 4 + 1])).toEqual([3, 3, 3, 3, 3, 3]);

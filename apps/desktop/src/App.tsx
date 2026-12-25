@@ -43,7 +43,7 @@ export function App({ gamepad }: { gamepad: GamepadSession }) {
 
   return (
     <div className="pl-app" data-page={route}>
-      <StatusBar gamepad={gamepad} />
+      <StatusBar gamepad={gamepad} syncUncertain={files.syncUncertain} />
       <StopResultBanner gamepad={gamepad} />
       <nav className="pl-app-nav" aria-label="页面" inert={files.question !== null}>
         {ROUTES.map((r) => (

@@ -26,7 +26,7 @@ flowchart LR
 ```
 
 - **填充**：`placeable_id` 只能引用目录中 1×1×1 的 placeable，不能引用 item。`bounds` 是整体填充盒。`rotation_deg` 默认为 0，与显式角度遵循相同的校验规则；每格应用相同的可选 `paint`。`Fill::cells()` 按 (y,z,x) 顺序惰性展开，x 最快变化。碰撞直接比较盒，不分配逐格数组。
-- **实体**：`uid` 在蓝图内唯一，只用 ASCII 字母、数字、点、下划线和连字符，UTF-8 不得超过 128 字节；诊断路径使用 ntities[i] 序号而不回显 uid。`placeable_id` 查目录。`rotation_deg` 必填，绕 y 顺时针（`y_cw`）取 0、90、180 或 270。`at` 是旋转后包围盒的最小角，并非游戏内转轴。尺寸只取 `rotation.bounds_by_deg`；理论尺寸不代表旋转已获授权。可调整拼接方式只查 `linking.adjustable`，不写入蓝图。
+- **实体**：`uid` 在蓝图内唯一，只用 ASCII 字母、数字、点、下划线和连字符，UTF-8 不得超过 128 字节；诊断路径使用 `entities[i]` 序号而不回显 uid。`placeable_id` 查目录。`rotation_deg` 必填，绕 y 顺时针（`y_cw`）取 0、90、180 或 270。`at` 是旋转后包围盒的最小角，并非游戏内转轴。尺寸只取 `rotation.bounds_by_deg`；理论尺寸不代表旋转已获授权。可调整拼接方式只查 `linking.adjustable`，不写入蓝图。
 - **涂装**：每个填充或实体的 `paint[]` 中正整数 `part` 不重复。`color`（`#RRGGBB`）只能选 `paint_parts`，非空 `pattern` 只能选 `pattern_parts`；至少一项，两者并存须同时合法。
 - **未核实扩展**：实体可带 `attach: {entity_uid, socket}`、`fine_offset`（三轴 i32）、`support_entity_uid`。引用允许前向声明，禁止自引用和悬空。扩展可往返，不参与几何求解，出现即禁施工（含全零偏移）。
 - **区域**：每项为 `{kind, bounds}`。`keep`（保留）和 `must_be_empty`（须为空）不得彼此相交，也不得与计划占用相交。同类可重叠；`place` 可与其他区重叠，但不能抵消冲突。

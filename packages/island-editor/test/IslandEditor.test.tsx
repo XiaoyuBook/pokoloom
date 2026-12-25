@@ -148,7 +148,7 @@ describe("编辑器界面", () => {
     const view = container.querySelector(".pl-viewport")!;
     session.hover(vec(1, 0, 1));
     expect(session.state.plan.pieces.size).toBe(0);
-    session.apply();
+    await key(view, "Enter");
     expect(session.state.plan.pieces.size).toBe(1);
   });
 

@@ -1,8 +1,9 @@
 //! 用仓库自带的样本走完整的打开流程，并把结果固定成前端测试使用的样例。
 
 use loom_core::{Blueprint, Catalog};
+use pokoloom_desktop::error_codes;
 use pokoloom_desktop::view::{self, CheckView, MAX_ROWS};
-use pokoloom_desktop::workspace::{OpenOutcome, Workspace};
+use pokoloom_desktop::workspace::{Failure, OpenOutcome, SaveOutcome, Workspace};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::fs;
@@ -110,6 +111,53 @@ fn views_match_frontend_fixtures() {
         OpenOutcome::Failed { failure },
     ];
     assert_fixture("open-outcomes.json", outcomes);
+}
+
+#[test]
+fn exported_error_and_save_outcome_contracts_match_fixtures() {
+    assert_fixture("error-codes.json", error_codes::all());
+    let workspace = sample_workspace(GROUND);
+    let outcomes = vec![
+        SaveOutcome::Saved {
+            workspace: Box::new(workspace.view()),
+        },
+        SaveOutcome::Cancelled,
+        SaveOutcome::Failed {
+            failure: Failure {
+                file_name: String::new(),
+                code: "file_write_failed".into(),
+                detail: String::new(),
+            },
+        },
+    ];
+    assert_fixture("save-outcomes.json", outcomes);
+}
+
+#[test]
+fn replacing_catalog_rechecks_cached_blueprint_diagnostics() {
+    let mut workspace = sample_workspace(FURNITURE);
+    let path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("cached-plan.json");
+    let checked = workspace.check_for_save(&text(FURNITURE)).unwrap();
+    workspace.save_blueprint(&path, checked).unwrap();
+    let mut raw: Value = serde_json::from_str(&text(CATALOG)).unwrap();
+    let placeables = raw["placeables"].as_array_mut().unwrap();
+    let bench = placeables
+        .iter_mut()
+        .find(|p| p["id"] == "furn_bench_2x1x1")
+        .unwrap();
+    bench["placement_support"]["auto_build_supported"] = json!(false);
+    bench["placement_support"]["unsupported_reason"] = json!("test");
+    let catalog_path = Path::new(env!("CARGO_TARGET_TMPDIR")).join("changed-catalog.json");
+    fs::write(&catalog_path, serde_json::to_vec(&raw).unwrap()).unwrap();
+    workspace.open_catalog(&catalog_path).unwrap();
+    let shown = workspace.view().blueprint.unwrap();
+    let CheckView::Checked { reasons, .. } = shown.check else {
+        panic!("应重新诊断")
+    };
+    assert!(
+        reasons.iter().any(|reason| reason == "auto_build_disabled"),
+        "更换同 ID/版本目录后不能复用旧诊断"
+    );
 }
 
 #[test]

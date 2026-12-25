@@ -1,4 +1,5 @@
 import { GamepadSession } from "@pokoloom/virtual-gamepad";
+import { EditorSession } from "@pokoloom/island-editor/core";
 import type { ControllerClient } from "@pokoloom/virtual-gamepad";
 import { MockControllerClient } from "@pokoloom/virtual-gamepad/mock";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
@@ -39,7 +40,7 @@ function desktop(start: Snapshot, replies: Record<string, Reply> = {}) {
     const known = args as Record<string, unknown>;
     calls.push([command, known]);
     if (command === "get_snapshot") return start;
-    if (command === "set_unsaved") return undefined;
+    if (command === "set_unsaved") return replies[command]?.(known) ?? undefined;
     if (command === "plugin:event|listen") return 1;
     if (command === "plugin:event|unlisten") return undefined;
     const reply = replies[command];
@@ -275,6 +276,18 @@ describe("岛屿沙盘", () => {
     expect(pieces()).toContain("4 个物件");
   });
 
+  it("未保存状态 IPC 失败会重试并显示保守提示", async () => {
+    let attempts = 0;
+    desktop(FURNITURE, {
+      set_unsaved: () => { attempts += 1; throw new Error("断开"); },
+      mark_unsaved_sync_unknown: () => undefined,
+    });
+    await show("island");
+    await edit();
+    await waitFor(() => expect(attempts).toBeGreaterThanOrEqual(3), { timeout: 3000 });
+    await waitFor(() => expect(screen.getByText(/未保存状态同步失败/)).toBeTruthy());
+  });
+
   it("在任何页面打开的内容，沙盘和其他页面都是同一份", async () => {
     desktop(FURNITURE, { open_blueprint: opened(GROUND) });
     await show("blueprints");
@@ -347,9 +360,20 @@ describe("岛屿沙盘", () => {
   });
 
   it("保存后清除未保存标记，蓝图仓库显示保存的内容", async () => {
-    const saved = structuredClone(furniture) as unknown as Workspace;
-    saved.blueprint!.fileName = "改过的.json";
-    const { calls } = desktop(FURNITURE, { save_blueprint: () => ({ status: "saved", workspace: saved }) });
+    const exportSpy = vi.spyOn(EditorSession.prototype, "exportBlueprint");
+    const { calls } = desktop(FURNITURE, {
+      save_blueprint: ({ text }) => {
+        const submitted = JSON.parse(String(text)) as { entities: unknown[]; fills: unknown[]; zones: unknown[] };
+        const saved = structuredClone(furniture) as unknown as Workspace;
+        saved.blueprint!.fileName = "改过的.json";
+        saved.blueprint!.entityCount = submitted.entities.length;
+        saved.blueprint!.fillCount = submitted.fills.length;
+        saved.blueprint!.zoneCount = submitted.zones.length;
+        saved.blueprint!.materialCount = 0;
+        saved.blueprint!.materials = [];
+        return { status: "saved", workspace: saved };
+      },
+    });
     await show("island");
     await edit();
     await click("保存");
@@ -357,10 +381,13 @@ describe("岛屿沙盘", () => {
     expect(screen.getByText("已保存")).toBeTruthy();
     const sent = calls.find(([name]) => name === "save_blueprint")![1].text as string;
     expect(JSON.parse(sent)).toMatchObject({ entities: [], catalog_ref: furnitureFile.catalog_ref });
+    expect(exportSpy).toHaveBeenCalledTimes(1);
     expect(calls.at(-1)).toEqual(["set_unsaved", { revision: expect.any(Number), unsaved: false }]);
     // 编辑会话没有更换，撤销记录还在。
     await click("撤销");
     expect(pieces()).toContain("4 个物件");
+    await goto("blueprints", "蓝图仓库");
+    expect(screen.getByText("这份蓝图没有要摆放的物件。")).toBeTruthy();
   });
 
   it.each([

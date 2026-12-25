@@ -60,14 +60,7 @@ function assertBlueprintShape(blueprint: NonNullable<Workspace["blueprint"]>) {
 describe("错误说明", () => {
   it("导出的 Rust 错误码清单与前端翻译严格相等", () => {
     const exported = errorCodes as { issues: string[]; limits: string[] };
-    const translated = new Set(Object.keys({
-      ...Object.fromEntries(ISSUE_CODES.map((code) => [code, true])),
-      file_not_found: true, file_permission_denied: true, file_read_failed: true, file_too_large: true,
-      pack_path_forbidden: true, pack_not_readable: true, pack_too_large: true, pack_too_many_files: true,
-      blueprint_too_large: true, catalog_not_open: true, catalog_ref_mismatch: true, file_write_denied: true,
-      disk_full: true, file_write_failed: true,
-    }));
-    expect(new Set(exported.issues)).toEqual(translated);
+    expect(new Set(exported.issues)).toEqual(new Set(ISSUE_CODES));
     expect(new Set(exported.limits)).toEqual(new Set(LIMIT_CODES));
   });
   it("覆盖 loom_core 和桌面后端的全部错误码与限制", () => {

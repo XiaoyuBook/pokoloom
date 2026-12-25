@@ -45,7 +45,7 @@ fn delayed_sync_times_out_to_conservative_prompt() {
     let token = guard.begin_check();
     assert!(guard.is_blocking());
     assert!(guard.timeout_check(token));
-    assert_eq!(guard.request(), CloseRequest::Ask);
+    assert_eq!(guard.request(), CloseRequest::Wait);
     assert!(guard.is_blocking());
     assert!(!guard.answer(Some("返回")));
     assert!(!guard.is_blocking());
@@ -78,6 +78,7 @@ fn every_sequence_keeps_at_most_one_prompt() {
     const STEPS: u32 = 8;
     for sequence in 0..4_u32.pow(STEPS) {
         let mut guard = CloseGuard::default();
+        guard.sync(0, false);
         let mut prompts = 0;
         for step in 0..STEPS {
             match sequence / 4_u32.pow(step) % 4 {
@@ -90,7 +91,7 @@ fn every_sequence_keeps_at_most_one_prompt() {
                         prompts += 1;
                     }
                     CloseRequest::Wait => {
-                        assert!(guard.unsaved && prompts == 1, "{sequence}");
+                        assert!(prompts == 1, "{sequence}");
                     }
                 },
                 _ if prompts > 0 => {

@@ -1,5 +1,6 @@
 //! 素材包读取。前端已检查过路径，这里不依赖它，重新做一遍约束。
 
+use crate::error_codes::DesktopIssueCode;
 use crate::workspace::{MAX_FILE_BYTES, read};
 use std::collections::HashMap;
 use std::fs;
@@ -48,14 +49,14 @@ impl Used {
     fn room(&self, path: &Path, limits: Limits) -> Result<u64, &'static str> {
         let before = self.sizes.get(path);
         if before.is_none() && self.sizes.len() >= limits.files {
-            return Err("pack_too_many_files");
+            return Err(DesktopIssueCode::PackTooManyFiles.as_str());
         }
         Ok(limits.bytes - (self.total - before.unwrap_or(&0)))
     }
 
     fn add(&mut self, path: PathBuf, size: u64, limits: Limits) -> Result<(), &'static str> {
         if size > self.room(&path, limits)? {
-            return Err("pack_too_large");
+            return Err(DesktopIssueCode::PackTooLarge.as_str());
         }
         self.total += size;
         self.total -= self.sizes.insert(path, size).unwrap_or(0);
@@ -91,28 +92,28 @@ impl AssetPack {
                 .all(|c| matches!(c, Component::Normal(_)));
         let known = allowed_extension(relative);
         if !plain || !known {
-            return Err("pack_path_forbidden");
+            return Err(DesktopIssueCode::PackPathForbidden.as_str());
         }
         let real = fs::canonicalize(self.root.join(relative)).map_err(|e| match e.kind() {
-            io::ErrorKind::NotFound => "file_not_found",
-            _ => "file_read_failed",
+            io::ErrorKind::NotFound => DesktopIssueCode::FileNotFound.as_str(),
+            _ => DesktopIssueCode::FileReadFailed.as_str(),
         })?;
         // 符号链接和目录联接解析之后仍须在包内，并且是普通文件。
         if !real.starts_with(&self.root) || !real.is_file() {
-            return Err("pack_path_forbidden");
+            return Err(DesktopIssueCode::PackPathForbidden.as_str());
         }
         // A link may resolve to a file with a different extension.  Validate
         // the canonical target as well as the user supplied name so a
         // `foo.json -> secret.exe` link cannot cross the allow-list.
         let real_known = allowed_extension(&real);
         if !real_known {
-            return Err("pack_path_forbidden");
+            return Err(DesktopIssueCode::PackPathForbidden.as_str());
         }
         let used = || self.used.lock().unwrap_or_else(PoisonError::into_inner);
         // 先按剩余额度限制读取量，读完再记账：同时读取的其他文件可能已经用掉了额度。
         let room = used().room(&real, self.limits)?;
         let bytes = read(&real, room.min(MAX_FILE_BYTES)).map_err(|(code, _)| match code {
-            "file_too_large" if room < MAX_FILE_BYTES => "pack_too_large",
+            "file_too_large" if room < MAX_FILE_BYTES => DesktopIssueCode::PackTooLarge.as_str(),
             _ => code,
         })?;
         used().add(real, bytes.len() as u64, self.limits)?;

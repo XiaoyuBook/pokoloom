@@ -1,5 +1,6 @@
 //! 当前打开的素材目录和蓝图。打开失败时保留原来的内容。
 
+use crate::error_codes::DesktopIssueCode;
 use crate::view::{self, EditorSource, Snapshot, WorkspaceView};
 use loom_core::{Blueprint, Catalog, Diagnostics};
 use serde::Serialize;
@@ -14,12 +15,14 @@ pub const MAX_FILE_BYTES: u64 = 32 * 1024 * 1024;
 pub struct Workspace {
     catalog: Option<Opened<Catalog>>,
     blueprint: Option<Opened<Blueprint>>,
+    catalog_gen: u64,
 }
 
 struct Opened<T> {
     file_name: String,
     data: T,
     diagnostics: Option<Diagnostics>,
+    diagnostics_gen: Option<u64>,
 }
 
 /// 文件没能打开的原因。`file_name` 只含文件名，不含目录。
@@ -49,9 +52,11 @@ pub enum SaveOutcome {
 
 impl Workspace {
     pub fn open_catalog(&mut self, path: &Path) -> Result<(), Failure> {
-        self.catalog = Some(open(path, |bytes| {
+        let opened = open(path, |bytes| {
             Catalog::from_json_bytes(bytes).map_err(|e| (e.code, e.message))
-        })?);
+        })?;
+        self.catalog_gen = self.catalog_gen.wrapping_add(1);
+        self.catalog = Some(opened);
         Ok(())
     }
 
@@ -79,20 +84,28 @@ impl Workspace {
         let catalog = self
             .catalog
             .as_ref()
-            .ok_or_else(|| refuse("catalog_not_open", String::new()))?;
+            .ok_or_else(|| refuse(DesktopIssueCode::CatalogNotOpen.as_str(), String::new()))?;
         let wanted = &plan.catalog_ref;
         if wanted.catalog_id != catalog.data.catalog_id
             || wanted.catalog_version != catalog.data.catalog_version
         {
             let detail = format!("{} {}", wanted.catalog_id, wanted.catalog_version);
-            return Err(refuse("catalog_ref_mismatch", detail));
+            return Err(refuse(
+                DesktopIssueCode::CatalogRefMismatch.as_str(),
+                detail,
+            ));
         }
         let report = plan.diagnose(&catalog.data);
         if let Some(error) = report.errors.first() {
             return Err(refuse(error.code, error.to_string()));
         }
         let text = encode(&plan, MAX_FILE_BYTES).map_err(|(code, detail)| refuse(code, detail))?;
-        Ok(Checked { plan, text, report })
+        Ok(Checked {
+            plan,
+            text,
+            report,
+            catalog_gen: self.catalog_gen,
+        })
     }
 
     /// 写入文件，成功后它就是当前打开的蓝图。失败时原文件和已打开的内容都不变。
@@ -101,9 +114,9 @@ impl Workspace {
         replace_file(path, checked.text.as_bytes()).map_err(|e| Failure {
             file_name: file_name.clone(),
             code: match e.kind() {
-                io::ErrorKind::PermissionDenied => "file_write_denied",
-                io::ErrorKind::StorageFull => "disk_full",
-                _ => "file_write_failed",
+                io::ErrorKind::PermissionDenied => DesktopIssueCode::FileWriteDenied.as_str(),
+                io::ErrorKind::StorageFull => DesktopIssueCode::DiskFull.as_str(),
+                _ => DesktopIssueCode::FileWriteFailed.as_str(),
             }
             .to_owned(),
             detail: e.to_string(),
@@ -112,6 +125,7 @@ impl Workspace {
             file_name,
             data: checked.plan,
             diagnostics: Some(checked.report),
+            diagnostics_gen: Some(checked.catalog_gen),
         });
         Ok(())
     }
@@ -140,7 +154,9 @@ impl Workspace {
                     &b.file_name,
                     &b.data,
                     catalog.map(|c| &c.data),
-                    b.diagnostics.as_ref(),
+                    (b.diagnostics_gen == Some(self.catalog_gen))
+                        .then_some(b.diagnostics.as_ref())
+                        .flatten(),
                 )
             }),
         }
@@ -159,7 +175,10 @@ fn encode(plan: &Blueprint, limit: u64) -> Result<String, (&'static str, String)
     if fits(&compact) {
         return Ok(compact);
     }
-    Err(("blueprint_too_large", format!("limit: {limit} bytes")))
+    Err((
+        DesktopIssueCode::BlueprintTooLarge.as_str(),
+        format!("limit: {limit} bytes"),
+    ))
 }
 
 /// 已通过校验、可以写入文件的蓝图。只能由 `check_for_save` 得到。
@@ -168,6 +187,7 @@ pub struct Checked {
     plan: Blueprint,
     text: String,
     report: Diagnostics,
+    catalog_gen: u64,
 }
 
 /// 先写同目录的临时文件并落盘，再整体替换。中途失败时临时文件自动删除。
@@ -197,6 +217,7 @@ fn open<T>(
             file_name,
             data,
             diagnostics: None,
+            diagnostics_gen: None,
         }),
         Err((code, detail)) => Err(Failure {
             file_name,
@@ -217,16 +238,19 @@ pub(crate) fn read(path: &Path, limit: u64) -> Result<Vec<u8>, (&'static str, St
         .and_then(|file| file.take(limit + 1).read_to_end(&mut bytes))
         .map_err(failed)?;
     if bytes.len() as u64 > limit {
-        return Err(("file_too_large", format!("limit: {limit} bytes")));
+        return Err((
+            DesktopIssueCode::FileTooLarge.as_str(),
+            format!("limit: {limit} bytes"),
+        ));
     }
     Ok(bytes)
 }
 
 fn io_error_code(kind: io::ErrorKind) -> &'static str {
     match kind {
-        io::ErrorKind::NotFound => "file_not_found",
-        io::ErrorKind::PermissionDenied => "file_permission_denied",
-        _ => "file_read_failed",
+        io::ErrorKind::NotFound => DesktopIssueCode::FileNotFound.as_str(),
+        io::ErrorKind::PermissionDenied => DesktopIssueCode::FilePermissionDenied.as_str(),
+        _ => DesktopIssueCode::FileReadFailed.as_str(),
     }
 }
 
