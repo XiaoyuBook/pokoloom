@@ -1,4 +1,6 @@
-import { ComingSoon } from "../components/ComingSoon";
+import type { CaptureController } from "../api";
+import { CapturePicker } from "../components/CapturePicker";
+import { href } from "../routes";
 import type { ThemeChoice } from "../theme";
 
 const THEMES: [ThemeChoice, string][] = [
@@ -10,9 +12,10 @@ const THEMES: [ThemeChoice, string][] = [
 interface Props {
   theme: ThemeChoice;
   onTheme: (choice: ThemeChoice) => void;
+  capture: CaptureController;
 }
 
-export function SettingsPage({ theme, onTheme }: Props) {
+export function SettingsPage({ theme, onTheme, capture }: Props) {
   return (
     <>
       <fieldset className="pl-app-choices">
@@ -24,13 +27,13 @@ export function SettingsPage({ theme, onTheme }: Props) {
           </label>
         ))}
       </fieldset>
-      <ComingSoon
-        title="采集画面"
-        plans={[
-          "选择采集卡，查看实时画面",
-          "接通后，顶部显示真实的画面状态",
-        ]}
-      />
+      <section>
+        <h2>采集画面</h2>
+        <p>
+          开始后，在<a href={href("gamepad")}>虚拟手柄</a>页观看。只用来观看，不录制，也不识别内容。
+        </p>
+        <CapturePicker capture={capture} />
+      </section>
     </>
   );
 }

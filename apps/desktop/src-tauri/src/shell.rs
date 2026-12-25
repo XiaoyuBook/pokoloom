@@ -7,6 +7,7 @@
 //!   均不持有任何设备锁，急停始终立即可用。
 
 use crate::asset_pack::AssetPack;
+use crate::capture::{self, Capture, SourceGroup, Wanted};
 use crate::close::{CloseGuard, CloseRequest};
 use crate::error_codes::DesktopIssueCode;
 use crate::gamepad::{
@@ -72,6 +73,7 @@ impl CloseState {
 
 pub struct Shell {
     pub gamepad: Gamepad,
+    pub capture: Capture,
     workspace: Mutex<Workspace>,
     pack: Mutex<PackSlot>,
     close: Mutex<CloseState>,
@@ -90,12 +92,17 @@ fn not_released(code: &str) -> Failure {
 }
 
 impl Shell {
-    pub fn new(gamepad: Gamepad) -> Self {
-        Self::with_close_check_timeout(gamepad, DEFAULT_CLOSE_CHECK_TIMEOUT)
+    pub fn new(gamepad: Gamepad, capture: Capture) -> Self {
+        Self::with_close_check_timeout(gamepad, capture, DEFAULT_CLOSE_CHECK_TIMEOUT)
     }
-    pub fn with_close_check_timeout(gamepad: Gamepad, check_timeout: Duration) -> Self {
+    pub fn with_close_check_timeout(
+        gamepad: Gamepad,
+        capture: Capture,
+        check_timeout: Duration,
+    ) -> Self {
         Self {
             gamepad,
+            capture,
             workspace: Mutex::default(),
             pack: Mutex::default(),
             close: Mutex::new(CloseState::new(check_timeout)),
@@ -105,8 +112,9 @@ impl Shell {
         lock(&self.workspace)
     }
     fn sync_gate(&self, state: &CloseState) {
-        self.gamepad
-            .set_close_gate(state.guard.is_asking_or_closing());
+        let active = state.guard.is_asking_or_closing();
+        self.gamepad.set_close_gate(active);
+        self.capture.set_close_gate(active);
     }
 
     // ---- 对话框 ----
@@ -230,6 +238,24 @@ impl Shell {
         self.gamepad.ports()
     }
 
+    // ---- 采集画面入口（与手柄隔离：不共用锁或线程） ----
+
+    pub fn capture_state(&self) -> capture::View {
+        self.capture.state()
+    }
+    pub fn capture_sources(&self) -> Vec<SourceGroup> {
+        self.capture.sources()
+    }
+    pub fn capture_start(&self, source: u64) -> Result<capture::View, &'static str> {
+        self.capture.start(source)
+    }
+    pub fn capture_stop(&self) {
+        self.capture.stop()
+    }
+    pub fn capture_request(&self, wanted: Wanted, reply: impl FnOnce(Vec<u8>) + Send + 'static) {
+        self.capture.request(wanted, reply)
+    }
+
     // ---- 窗口关闭保护（带会话代际与递增修订号） ----
 
     /// 前端页面加载或刷新后申请新的关闭保护会话代际。
@@ -351,10 +377,24 @@ impl Shell {
             CloseRequest::Wait => {}
         }
     }
-    /// 先完成未保存确认，再松键并断开设备。用户选「返回」时保留改动和设备连接。
+    /// 先停止自动施工（若正在占用）或暂停手动输入，再完成未保存确认，最后松键并断开设备。
+    /// 用户选「返回」时保留改动；普通手动连接会保持连接，自动施工则保持停用不自动恢复。
     fn run_ask_and_close(&self, window: Arc<dyn Closing>, description: &'static str) {
-        // 弹窗期间暂停手动输入并清空按键，但不断开连接，也不阻塞串口。
+        // 弹窗期间暂停手动输入并清空按键，但不断开连接，也不阻塞串口；
+        // 若自动施工正在占用设备，弹系统提示前先停止施工并确认松键，绝不在施工进行中遮挡急停。
         let hold = self.gamepad.suspend_input();
+        if let Some(release) = self.gamepad.stop_automation_if_occupied()
+            && release != Release::FirmwareProcessed
+        {
+            window.warn_not_released();
+            let mut state = lock(&self.close);
+            state.guard.reopen();
+            state.pending_window = None;
+            self.sync_gate(&state);
+            drop(state);
+            drop(hold);
+            return;
+        }
         let chosen = window.ask_discard(description);
         let exit = {
             let mut state = lock(&self.close);
@@ -383,6 +423,8 @@ impl Shell {
                 lock(&self.close).warned_release = Some(report);
             }
         }
+        // 松键优先于释放采集设备。
+        self.capture.shut_down();
         if !window.destroy() {
             let mut state = lock(&self.close);
             state.guard.reopen();
@@ -412,6 +454,7 @@ impl Shell {
                 }
             }
         }
+        self.capture.shut_down();
         release
     }
 }

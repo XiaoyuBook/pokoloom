@@ -199,6 +199,79 @@ describe("键盘", () => {
   });
 });
 
+describe("宿主的画面", () => {
+  const drag = (target: Element) => {
+    fireEvent.pointerDown(target, { pointerId: 1, button: 0, clientX: 100, clientY: 100 });
+    fireEvent.pointerMove(target, { pointerId: 1, clientX: 140, clientY: 90 });
+    fireEvent.pointerUp(target, { pointerId: 1 });
+  };
+  const moved = () => session.getView().input.pointer;
+
+  it("只有鼠标模式下，在画面上拖动才移动指针；画面里的按钮照常使用", async () => {
+    const picture = <><p>画面</p><button type="button">停止采集</button></>;
+    render(<VirtualGamepad session={session} screen={picture} screenDraggable emphasis="screen" />);
+    await act(() => session.connect("gamepad"));
+    await settle();
+    drag(screen.getByText("画面"));
+    expect(moved()).toEqual({ x: 0, y: 0 });
+
+    await act(() => session.setMode("pointer"));
+    await settle();
+    expect(screen.queryByRole("img", { name: /位移区/ })).toBeNull();
+    drag(key("停止采集"));
+    expect(moved()).toEqual({ x: 0, y: 0 });
+    drag(screen.getByText("画面"));
+    const { x, y } = moved();
+    expect(x > 0 && y < 0).toBe(true);
+    await settle(50);
+    expect(output().pointer).toEqual({ x, y });
+  });
+
+  it.each([true, false])("拖动途中画面能否拖动发生变化（先为 %s）：立即松开，不跳动，重新按下才继续", async (first) => {
+    const release = vi.spyOn(session, "release");
+    const ui = (draggable: boolean) => (
+      <VirtualGamepad session={session} screen={<p>画面</p>} screenDraggable={draggable} />
+    );
+    const { rerender } = render(ui(first));
+    await act(() => session.connect("pointer"));
+    await settle();
+    const target = (draggable: boolean) =>
+      draggable ? screen.getByText("画面") : screen.getByRole("img", { name: /位移区/ });
+    const old = target(first);
+    fireEvent.pointerDown(old, { pointerId: 1, button: 0, clientX: 100, clientY: 100 });
+    fireEvent.pointerMove(old, { pointerId: 1, clientX: 110, clientY: 100 });
+    await settle(50);
+    const before = moved();
+    expect(before.x).toBeGreaterThan(0);
+    release.mockClear();
+    rerender(ui(!first));
+    expect(release).toHaveBeenCalledWith("pointer:1");
+    for (const element of [old, target(!first)]) {
+      fireEvent.pointerMove(element, { pointerId: 1, clientX: 900, clientY: 500 });
+      fireEvent.pointerUp(element, { pointerId: 1 });
+    }
+    await settle(50);
+    expect(moved()).toEqual(before);
+    drag(target(!first));
+    expect(moved().x).toBeGreaterThan(before.x);
+    expect(moved().x).toBeLessThan(before.x + 200);
+  });
+
+  it("画面不能拖动时仍有位移区，提示也对应", async () => {
+    const ui = (draggable: boolean) => <VirtualGamepad session={session} screen={<p>画面</p>} screenDraggable={draggable} />;
+    const { rerender } = render(ui(false));
+    await act(() => session.connect("pointer"));
+    await settle();
+    drag(screen.getByText("画面"));
+    expect(moved()).toEqual({ x: 0, y: 0 });
+    expect(screen.queryByText(/在画面上拖动/)).toBeNull();
+    expect(screen.getByText(/在这里拖动/)).toBeTruthy();
+    rerender(ui(true));
+    expect(screen.getByText(/在画面上拖动/)).toBeTruthy();
+    expect(screen.queryByText(/在这里拖动/)).toBeNull();
+  });
+});
+
 describe("锁定", () => {
   it("切页重挂载只清瞬时输入，原锁定不延期", async () => {
     const ui = await open();

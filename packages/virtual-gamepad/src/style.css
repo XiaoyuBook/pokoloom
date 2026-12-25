@@ -138,6 +138,18 @@
   background-size: 48px 48px;
   background-position: center top;
 }
+/* 有画面时，中间一列让给画面，手柄按「画面优先」或「手柄优先」取宽度。 */
+.pl-center { display: grid; gap: 16px; min-width: 0; }
+.pl-sheet[data-screen] {
+  --_half: clamp(190px, min(21cqw, (100vh - 330px) * 0.4286), 320px);
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: clamp(12px, 2cqw, 32px);
+}
+.pl-sheet[data-screen="screen"] { --_half: clamp(150px, min(15cqw, (100vh - 330px) * 0.4286), 240px); }
+.pl-sheet[data-screen] .pl-half { width: var(--_half); }
+.pl-sheet[data-screen] .pl-console { grid-template-columns: repeat(auto-fit, minmax(min(100%, 230px), 1fr)); align-items: start; }
+.pl-screen { display: grid; gap: 8px; min-width: 0; }
+.pl-screen[data-usable] { cursor: move; touch-action: none; user-select: none; }
 .pl-half {
   position: relative;
   container-type: inline-size;
@@ -281,8 +293,14 @@
   .pl-device { order: -2; flex: 1 0 calc(100% - 140px); }
   .pl-link { margin-right: auto; }
   .pl-sheet { grid-template-columns: auto auto; gap: 16px 12px; }
+  .pl-sheet[data-screen] { --_half: min(46cqw, 260px); grid-template-columns: 1fr 1fr; gap: 16px 12px; }
+  .pl-sheet[data-screen] .pl-half:first-child { justify-self: end; }
   .pl-half { width: min(46cqw, 260px); }
+  .pl-center { display: contents; }
+  .pl-screen { grid-row: 1; grid-column: 1 / -1; }
   .pl-console { grid-row: 2; grid-column: 1 / -1; }
+  .pl-sheet[data-screen] .pl-half { grid-row: 2; }
+  .pl-sheet[data-screen] .pl-console { grid-row: 3; }
 }
 
 @media (prefers-reduced-motion: no-preference) {

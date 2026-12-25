@@ -4,6 +4,7 @@
 //! Tauri 外壳。命令均为实验性接口，对应前端的 `apps/desktop/src/api/`。
 //! 前端不传本机路径：文件和文件夹只能由用户在系统对话框里选。
 
+use pokoloom_desktop::capture::{self, Capture, SourceGroup, Wanted};
 use pokoloom_desktop::close::BUTTONS;
 use pokoloom_desktop::error_codes::{self, DesktopIssueCode};
 use pokoloom_desktop::gamepad::{
@@ -13,6 +14,7 @@ use pokoloom_desktop::shell::{Closing, Dialogs, Shell};
 use pokoloom_desktop::view::Snapshot;
 use pokoloom_desktop::workspace::{Failure, OpenOutcome, SaveOutcome, Workspace};
 use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
+use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use tauri::ipc::Response;
@@ -242,6 +244,47 @@ fn gamepad_end_modal(shell: State<'_, Shared>, id: u64) {
     shell.gamepad_end_modal(id);
 }
 
+// 采集画面。都不等待设备，也不经过手柄的锁、线程和状态。
+
+#[tauri::command]
+fn capture_state(shell: State<'_, Shared>) -> capture::View {
+    shell.capture_state()
+}
+/// 只列出名称，不打开设备。
+#[tauri::command]
+async fn capture_sources(shell: State<'_, Shared>) -> Result<Vec<SourceGroup>, String> {
+    let shell = Shared::clone(&shell);
+    apart(move || shell.capture_sources()).await
+}
+#[tauri::command]
+fn capture_start(shell: State<'_, Shared>, source: u64) -> Result<capture::View, &'static str> {
+    shell.capture_start(source)
+}
+#[tauri::command]
+fn capture_stop(shell: State<'_, Shared>) {
+    shell.capture_stop()
+}
+/// 取最新一帧，格式见 `Capture::request`。用二进制响应，画面不转成 JSON。
+#[tauri::command]
+async fn capture_frame(
+    shell: State<'_, Shared>,
+    generation: u64,
+    after: u64,
+    edge: u32,
+) -> Result<Response, String> {
+    let (send, mut receive) = tauri::async_runtime::channel(1);
+    let wanted = Wanted {
+        generation,
+        after,
+        edge,
+    };
+    shell.capture_request(wanted, move |frame| {
+        let _ = send.try_send(frame);
+    });
+    let frame = receive.recv().await;
+    Ok(Response::new(frame.unwrap_or_default()))
+}
+
 fn show_unreleased_warning(parent: Option<&Window>) {
     let mut dialog = MessageDialog::new()
         .set_level(MessageLevel::Warning)
@@ -292,20 +335,26 @@ impl Closing for ClosingWindow {
     }
 }
 
+fn push<T: Serialize + Clone>(app: &OnceLock<AppHandle>, event: &str, view: &T) {
+    if let Some(app) = app.get()
+        && let Err(error) = app.emit(event, view)
+    {
+        eprintln!("推送状态失败（{event}）：{error}");
+    }
+}
+
 fn main() {
     // 先于窗口建好，页面第一次载入时就能用。
     let app: Arc<OnceLock<AppHandle>> = Arc::default();
     let emitter = app.clone();
-    let gamepad = Gamepad::new(SystemBackend, move |view| {
-        if let Some(app) = emitter.get()
-            && let Err(error) = app.emit("gamepad", view)
-        {
-            eprintln!("推送手柄状态失败：{error}");
-        }
+    let gamepad = Gamepad::new(SystemBackend, move |view| push(&emitter, "gamepad", view));
+    let emitter = app.clone();
+    let capture = Capture::new(capture::SystemBackend, move |view| {
+        push(&emitter, "capture", view)
     });
     let built = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .manage(Shared::new(Shell::new(gamepad)))
+        .manage(Shared::new(Shell::new(gamepad, capture)))
         .on_page_load(|webview, page| {
             if page.event() == PageLoadEvent::Started {
                 webview.state::<Shared>().page_started();
@@ -340,7 +389,12 @@ fn main() {
             gamepad_set_mode,
             gamepad_host,
             gamepad_begin_modal,
-            gamepad_end_modal
+            gamepad_end_modal,
+            capture_state,
+            capture_sources,
+            capture_start,
+            capture_stop,
+            capture_frame
         ])
         .build(tauri::generate_context!())
         .expect("PokoLoom 启动失败");

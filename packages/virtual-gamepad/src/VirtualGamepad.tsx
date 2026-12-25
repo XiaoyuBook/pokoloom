@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, useSyncExternalStore, type PointerEvent } from "react";
+import { useEffect, useRef, useState, useSyncExternalStore, type PointerEvent, type ReactNode } from "react";
 import { MAX_LOCK_MS, type ControlMode } from "./client.ts";
 import { ControllerHalf, pointerRelease } from "./ControllerHalf.tsx";
 import { describeConnection, describeStop, describeStopButton } from "./labels.ts";
@@ -20,6 +20,12 @@ export interface VirtualGamepadProps {
   readonly onSettingsChange?: (settings: GamepadSettings) => void;
   /** 宿主已常驻显示接到同一会话的急停按钮和结果时设为 true，本组件不再重复显示。 */
   readonly hostStop?: boolean;
+  /** 显示在两侧手柄之间的主机画面。 */
+  readonly screen?: ReactNode;
+  /** 此刻有没有画面可以拖动。为 true 时，鼠标模式下在画面上拖动等同于位移区，否则仍显示位移区。 */
+  readonly screenDraggable?: boolean;
+  /** 有画面时，让画面还是手柄占更大的地方。默认手柄。 */
+  readonly emphasis?: "screen" | "gamepad";
 }
 
 export function VirtualGamepad({
@@ -27,11 +33,15 @@ export function VirtualGamepad({
   settings,
   onSettingsChange,
   hostStop = false,
+  screen,
+  screenDraggable = false,
+  emphasis = "gamepad",
 }: VirtualGamepadProps) {
   const view = useSyncExternalStore(session.subscribe, session.getView);
   const [ownSettings, setOwnSettings] = useState(DEFAULT_SETTINGS);
   const [editing, setEditing] = useState(false);
   const current = settings ?? ownSettings;
+  const draggable = Boolean(screen) && screenDraggable;
 
   useReleaseOnLeave(session);
   useKeyboard(session, current, !editing);
@@ -54,14 +64,21 @@ export function VirtualGamepad({
       {editing ? (
         <SettingsPanel settings={current} onChange={changeSettings} onClose={toggleEditing} />
       ) : (
-        <div className="pl-sheet">
+        <div className="pl-sheet" data-screen={screen ? emphasis : undefined}>
           <ControllerHalf
             side="left"
             session={session}
             view={view}
             bindings={current.keyboardEnabled ? current.bindings : null}
           />
-          <Console session={session} view={view} settings={current} onEdit={toggleEditing} />
+          <div className="pl-center">
+            {screen && (
+              <Screen session={session} view={view} gain={current.pointerGain} draggable={draggable}>
+                {screen}
+              </Screen>
+            )}
+            <Console session={session} view={view} settings={current} onEdit={toggleEditing} hasPad={!draggable} />
+          </div>
           <ControllerHalf
             side="right"
             session={session}
@@ -284,10 +301,12 @@ interface ConsoleProps {
   readonly view: SessionView;
   readonly settings: GamepadSettings;
   readonly onEdit: () => void;
+  /** 鼠标模式下显示位移区。 */
+  readonly hasPad: boolean;
 }
 
 /** 两侧手柄之间的操作台：当前输入、锁定与位移区。 */
-function Console({ session, view, settings, onEdit }: ConsoleProps) {
+function Console({ session, view, settings, onEdit, hasPad }: ConsoleProps) {
   const { input, controller, ready } = view;
   const { device } = controller;
   const missing = device?.capabilities.unsupportedReason;
@@ -297,7 +316,7 @@ function Console({ session, view, settings, onEdit }: ConsoleProps) {
   ];
   return (
     <div className="pl-console">
-      {controller.mode === "pointer" && controller.connection === "connected" && (
+      {hasPad && isPointing(view) && (
         <PointerPad session={session} view={view} gain={settings.pointerGain} />
       )}
       <section className="pl-readout" aria-label="本地输入">
@@ -398,43 +417,92 @@ function useRerender(active: boolean): void {
   }, [active]);
 }
 
-function PointerPad({ session, view, gain }: { session: GamepadSession; view: SessionView; gain: number }) {
+const isPointing = ({ controller }: SessionView): boolean =>
+  controller.mode === "pointer" && controller.connection === "connected";
+
+/** 拖动产生相对位移。不捕获系统鼠标，也不知道游戏指针在哪里。 */
+function usePointerDrag(session: GamepadSession, active: boolean, gain: number) {
   const last = useRef(new Map<number, { x: number; y: number }>());
-  const { x, y } = view.input.pointer;
   const release = pointerRelease(session);
+  // 拖动途中不能再拖或元素消失时，松开事件可能收不到，这里代为松开。
+  useEffect(() => {
+    if (!active) return;
+    const dragging = last.current;
+    return () => {
+      for (const id of dragging.keys()) session.release(`pointer:${id}`);
+      dragging.clear();
+    };
+  }, [session, active]);
   const end = (event: PointerEvent) => {
-    last.current.delete(event.pointerId);
-    release.onPointerUp(event);
+    if (last.current.delete(event.pointerId)) release.onPointerUp(event);
   };
+  return {
+    onPointerDown: (event: PointerEvent<HTMLElement>) => {
+      if (event.button !== 0 || !active) return;
+      // 画面上可能放着按钮和选择框。
+      if ((event.target as Element).closest("button, select, input, a, summary")) return;
+      event.currentTarget.setPointerCapture?.(event.pointerId);
+      last.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
+      session.startPointer(`pointer:${event.pointerId}`);
+    },
+    onPointerMove: (event: PointerEvent) => {
+      const previous = last.current.get(event.pointerId);
+      if (!previous) return;
+      last.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
+      session.movePointer(
+        `pointer:${event.pointerId}`,
+        (event.clientX - previous.x) * gain,
+        (event.clientY - previous.y) * gain,
+      );
+    },
+    onPointerUp: end,
+    onPointerCancel: end,
+    onLostPointerCapture: end,
+  };
+}
+
+interface DragProps {
+  readonly session: GamepadSession;
+  readonly view: SessionView;
+  readonly gain: number;
+}
+
+function PointerPad({ session, view, gain }: DragProps) {
+  const drag = usePointerDrag(session, view.ready, gain);
+  const { x, y } = view.input.pointer;
   return (
     <div
       className="pl-pad"
       role="img"
       aria-label="位移区，拖动移动游戏内指针"
       data-usable={view.ready || undefined}
-      onPointerDown={(event) => {
-        if (event.button !== 0 || !view.ready) return;
-        event.currentTarget.setPointerCapture?.(event.pointerId);
-        last.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
-        session.startPointer(`pointer:${event.pointerId}`);
-      }}
-      onPointerMove={(event) => {
-        const previous = last.current.get(event.pointerId);
-        if (!previous) return;
-        last.current.set(event.pointerId, { x: event.clientX, y: event.clientY });
-        session.movePointer(
-          `pointer:${event.pointerId}`,
-          (event.clientX - previous.x) * gain,
-          (event.clientY - previous.y) * gain,
-        );
-      }}
-      onPointerUp={end}
-      onPointerCancel={end}
-      onLostPointerCapture={end}
+      {...drag}
       onContextMenu={(event) => event.preventDefault()}
     >
       <span>在这里拖动，移动游戏内指针</span>
       <small>本地累计位移 {x}, {y}</small>
+    </div>
+  );
+}
+
+function Screen({
+  session,
+  view,
+  gain,
+  draggable,
+  children,
+}: DragProps & { readonly draggable: boolean; readonly children: ReactNode }) {
+  const pointing = draggable && isPointing(view);
+  const drag = usePointerDrag(session, pointing && view.ready, gain);
+  const { x, y } = view.input.pointer;
+  return (
+    <div className="pl-screen" data-usable={(pointing && view.ready) || undefined} {...drag}>
+      {children}
+      {pointing && (
+        <p className="pl-hint">
+          在画面上拖动，移动游戏内指针。拖动的位置与游戏指针的位置无关。本地累计位移 <output>{x}, {y}</output>
+        </p>
+      )}
     </div>
   );
 }

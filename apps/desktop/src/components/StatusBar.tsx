@@ -1,9 +1,19 @@
 import { describeConnection, describeStop, describeStopButton } from "@pokoloom/virtual-gamepad";
 import type { GamepadSession } from "@pokoloom/virtual-gamepad";
 import { useSyncExternalStore } from "react";
+import type { CaptureController } from "../api";
+import { describeCapture } from "./CapturePicker";
 
-/** 所有页面常驻。输入设备和急停由手柄会话的真实状态驱动；采集画面还没有后端，固定为未连接。 */
-export function StatusBar({ gamepad, syncUncertain = false }: { gamepad: GamepadSession; syncUncertain?: boolean }) {
+interface Props {
+  gamepad: GamepadSession;
+  capture: CaptureController;
+  syncUncertain?: boolean;
+}
+
+/** 所有页面常驻，由手柄会话和采集通道的真实状态驱动。 */
+export function StatusBar({ gamepad, capture, syncUncertain = false }: Props) {
+  const captureState = useSyncExternalStore(capture.subscribe, capture.getState);
+  const picture = describeCapture(captureState);
   const view = useSyncExternalStore(gamepad.subscribe, gamepad.getView);
   const link = describeConnection(view);
   const stop = describeStopButton(view);
@@ -14,7 +24,10 @@ export function StatusBar({ gamepad, syncUncertain = false }: { gamepad: Gamepad
       <dl className="pl-app-devices" aria-label="设备状态">
         <div>
           <dt>采集画面</dt>
-          <dd data-state="disconnected">未连接</dd>
+          <dd data-state={picture.state}>
+            {picture.label}
+            {captureState.view.unreleased && "（有设备未释放）"}
+          </dd>
         </div>
         <div>
           <dt>输入设备</dt>

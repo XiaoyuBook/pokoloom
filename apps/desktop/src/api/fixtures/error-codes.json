@@ -72,7 +72,18 @@
     "host_busy",
     "host_refused",
     "input_not_released",
-    "closing"
+    "closing",
+    "page_reloaded",
+    "window_minimized",
+    "window_closed",
+    "window_open_failed",
+    "capture_device_unavailable",
+    "source_lost",
+    "frames_stopped",
+    "source_outdated",
+    "capture_not_released",
+    "capture_open_timeout",
+    "capture_internal"
   ],
   "limits": [
     "empty_blueprint",
