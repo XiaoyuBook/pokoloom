@@ -10,11 +10,13 @@
 pub mod hook;
 mod key;
 mod mapper;
+#[cfg(any(windows, test))]
+mod watch;
 
 pub use key::Key;
 pub use mapper::{Action, Config, Direction, Input, Mapper, MouseInput, Phase, Side, Wants};
 
-/// 接收键鼠事件的一方。两个方法都在钩子线程里调用，整台电脑的键鼠都在等它，必须立即返回。
+/// 接收键鼠事件的一方。这些方法都在钩子线程里调用，整台电脑的键鼠都在等它，必须立即返回。
 pub trait Listener: Send + Sync + 'static {
     /// 返回 true 表示拦下，电脑上的程序不会收到。
     fn input(&self, input: Input) -> bool;
@@ -28,6 +30,6 @@ pub trait Listener: Send + Sync + 'static {
 pub enum Loss {
     /// 前台窗口的权限比我们高，例如以管理员身份运行。Windows 不让我们看到它的输入。
     Elevated,
-    /// 锁屏、系统的权限提示，或钩子被系统撤掉。
+    /// 锁屏、断开远程桌面、系统的权限提示，或钩子被系统撤掉。
     Unknown,
 }

@@ -3,17 +3,24 @@
 //! 系统在安装钩子的线程里回调，所以单独用一个线程，不受界面和串口的影响。只在需要时安装：
 //! 暂停后两个都卸掉，鼠标钩子只在鼠标归主机时才有。进程退出时由系统撤掉，不改动任何系统设置。
 
+use crate::watch::{Pair, Sight, Watch};
 use crate::{Input, Key, Listener, Loss, MouseInput, Wants};
 use std::cell::RefCell;
 use std::io;
 use std::sync::{Arc, mpsc};
 use std::thread::{self, JoinHandle};
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
+use windows::Win32::Foundation::{E_ACCESSDENIED, HANDLE, HWND, LPARAM, LRESULT, POINT, WPARAM};
 use windows::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
     TOKEN_QUERY, TokenIntegrityLevel,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::RemoteDesktop::{
+    NOTIFY_FOR_THIS_SESSION, WTSRegisterSessionNotification, WTSUnRegisterSessionNotification,
+};
+use windows::Win32::System::StationsAndDesktops::{
+    GetThreadDesktop, GetUserObjectInformationW, UOI_IO,
+};
 use windows::Win32::System::Threading::{
     GetCurrentProcess, GetCurrentThread, GetCurrentThreadId, OpenProcess, OpenProcessToken,
     PROCESS_QUERY_LIMITED_INFORMATION, SetThreadPriority, THREAD_PRIORITY_HIGHEST,
@@ -22,26 +29,33 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    GetAsyncKeyState, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
-    MAPVK_VK_TO_VSC_EX, MOUSEEVENTF_MOVE, MOUSEINPUT, MapVirtualKeyW, SendInput, VIRTUAL_KEY,
-    VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN,
+    GetAsyncKeyState, GetLastInputInfo, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
+    KEYEVENTF_KEYUP, LASTINPUTINFO, MAPVK_VK_TO_VSC_EX, MOUSEEVENTF_MOVE, MOUSEINPUT,
+    MapVirtualKeyW, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallNextHookEx, GetCursorPos, GetForegroundWindow, GetMessageW, GetWindowThreadProcessId,
-    HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, KillTimer, LLKHF_EXTENDED, LLKHF_UP, MSG, MSLLHOOKSTRUCT,
-    PM_NOREMOVE, PeekMessageW, PostThreadMessageW, SetCursorPos, SetTimer, SetWindowsHookExW,
-    UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOWS_HOOK_ID, WM_APP, WM_LBUTTONDOWN,
-    WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER, WM_XBUTTONDOWN, WM_XBUTTONUP,
+    CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
+    GetForegroundWindow, GetMessageW, GetWindowThreadProcessId, HC_ACTION, HHOOK, KBDLLHOOKSTRUCT,
+    KillTimer, LLKHF_EXTENDED, LLKHF_UP, MSG, MSLLHOOKSTRUCT, PM_NOREMOVE, PeekMessageW,
+    PostThreadMessageW, RegisterClassW, SetCursorPos, SetTimer, SetWindowsHookExW,
+    UnhookWindowsHookEx, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WINDOWS_HOOK_ID, WM_APP, WM_CLOSE, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
+    WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_QUIT, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_TIMER,
+    WM_WTSSESSION_CHANGE, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WTS_CONSOLE_DISCONNECT,
+    WTS_REMOTE_DISCONNECT, WTS_SESSION_LOCK,
 };
-use windows::core::Owned;
+use windows::core::{BOOL, Owned, PCWSTR, w};
 
 /// 自检事件的标记。自己发出、自己拦下，不会到达任何程序。
 const PROBE: usize = 0x504B_4C4D;
 /// 没有分配给任何键，而且只发松开，漏出去也没有作用。
 const UNASSIGNED: VIRTUAL_KEY = VIRTUAL_KEY(0xE8);
-/// 每隔这么久自检一次，下一次还没看到上一次的就是失联。
+/// 每隔这么久检查一次，下一次还没看到上一次的自检事件就是失联。
 const CHECK_MS: u32 = 250;
+/// 要重新问一次 [`Listener::wants`]。
+const ASK: u32 = WM_APP;
+/// 用户锁了屏，或断开了远程桌面。
+const LEFT: u32 = WM_APP + 1;
 
 /// 钩子线程。丢弃时卸掉钩子并等线程结束。
 pub struct Hooks {
@@ -67,7 +81,7 @@ impl Hooks {
     }
     /// `wants` 的答案变了，马上重新问一次。
     pub fn wake(&self) {
-        post(self.thread, WM_APP);
+        post(self.thread, ASK);
     }
 }
 impl Drop for Hooks {
@@ -102,6 +116,76 @@ impl Drop for Hook {
     }
 }
 
+/// 收锁屏通知的窗口，从不显示。
+///
+/// 锁屏时系统先在原来的桌面上盖一层画面，这期间钩子和自检都照常，只有这个通知说得准。
+struct SessionWindow(HWND);
+impl SessionWindow {
+    fn open() -> windows::core::Result<Self> {
+        const CLASS: PCWSTR = w!("PokoLoomSession");
+        // SAFETY: 传入的指针在调用期间都有效；回调是本模块里的函数，和进程一样长寿。
+        unsafe {
+            let module = GetModuleHandleW(None)?.into();
+            // 以前打开过就已经注册了，返回的错误不必处理。
+            RegisterClassW(&WNDCLASSW {
+                lpfnWndProc: Some(on_session),
+                hInstance: module,
+                lpszClassName: CLASS,
+                ..WNDCLASSW::default()
+            });
+            let window = Self(CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                CLASS,
+                PCWSTR::null(),
+                WINDOW_STYLE::default(),
+                0,
+                0,
+                0,
+                0,
+                None,
+                None,
+                Some(module),
+                None,
+            )?);
+            WTSRegisterSessionNotification(window.0, NOTIFY_FOR_THIS_SESSION)?;
+            Ok(window)
+        }
+    }
+}
+impl Drop for SessionWindow {
+    fn drop(&mut self) {
+        // SAFETY: 窗口由本线程创建，只在这里销毁。没有登记成功时返回错误，不必处理。
+        unsafe {
+            let _ = WTSUnRegisterSessionNotification(self.0);
+            let _ = DestroyWindow(self.0);
+        }
+    }
+}
+unsafe extern "system" fn on_session(
+    window: HWND,
+    message: u32,
+    what: WPARAM,
+    data: LPARAM,
+) -> LRESULT {
+    const GONE: [u32; 3] = [
+        WTS_SESSION_LOCK,
+        WTS_CONSOLE_DISCONNECT,
+        WTS_REMOTE_DISCONNECT,
+    ];
+    match message {
+        // 可能正在处理别的事，回到消息循环再做。
+        // SAFETY: 没有参数，返回当前线程的编号。
+        WM_WTSSESSION_CHANGE if GONE.contains(&(what.0 as u32)) => {
+            post(unsafe { GetCurrentThreadId() }, LEFT);
+            LRESULT(0)
+        }
+        // 要求程序关闭的消息会发给每个窗口，由主窗口处理。
+        WM_CLOSE => LRESULT(0),
+        // SAFETY: 原样交给系统处理。
+        _ => unsafe { DefWindowProcW(window, message, what, data) },
+    }
+}
+
 struct State {
     listener: Arc<dyn Listener>,
     only: Option<usize>,
@@ -110,10 +194,7 @@ struct State {
     mouse: Option<Hook>,
     /// 接管鼠标之前光标的位置。
     parked: Option<POINT>,
-    /// 键盘、鼠标的自检事件已发出，还没有回来。
-    missing: [bool; 2],
-    /// 上次看到的前台窗口。装上钩子时清空，好重新看一次。
-    front: HWND,
+    watch: Watch,
 }
 thread_local!(static STATE: RefCell<Option<State>> = const { RefCell::new(None) });
 
@@ -133,16 +214,25 @@ fn run(listener: Arc<dyn Listener>, only: Option<usize>, ready: &mpsc::Sender<u3
         keyboard: None,
         mouse: None,
         parked: None,
-        missing: [false; 2],
-        front: HWND::default(),
+        watch: Watch::default(),
     }));
+    let session = SessionWindow::open();
+    if let Err(error) = &session {
+        eprintln!("锁屏时不能自动暂停：{error}");
+    }
     // SAFETY: 没有参数，返回当前线程的编号。
     let _ = ready.send(unsafe { GetCurrentThreadId() });
     // 钩子的回调也在取消息时进行。返回 0 表示要求退出，负数表示出错。
     // SAFETY: `message` 在循环期间有效。
     while unsafe { GetMessageW(&mut message, None, 0, 0) }.0 > 0 {
+        if !message.hwnd.is_invalid() {
+            // SAFETY: 消息刚刚取到，是发给 `session` 的。
+            let _ = unsafe { DispatchMessageW(&message) };
+            continue;
+        }
         match message.message {
-            WM_APP => sync(),
+            ASK => sync(),
+            LEFT => with(State::fail),
             WM_TIMER => check(),
             _ => {}
         }
@@ -174,51 +264,85 @@ fn sync() {
         }
     });
 }
-/// 按着东西时，收不到松开就会一直按下去。系统不会告诉我们钩子失效了，只能自己发事件来确认。
-/// 锁屏、权限提示和管理员权限的窗口在前台时，事件发不出去，同样当作失联。
+/// 看一看系统还会不会把事件交给我们，拿不准时发自检事件来确认，见 [`Watch`]。
 fn check() {
     let probes = with(|state| {
-        let wanted = state.listener.wants();
-        if state.is_shut_out() || state.applied.check && state.missing.contains(&true) {
-            state.fail();
-            return Vec::new();
+        let hooked = [state.keyboard.is_some(), state.mouse.is_some()];
+        if hooked == Pair::default() {
+            return hooked;
         }
-        state.applied.check = wanted.check;
-        state.missing =
-            [state.keyboard.is_some(), state.mouse.is_some()].map(|on| on && wanted.check);
-        let events = [
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: UNASSIGNED,
-                        dwFlags: KEYEVENTF_KEYUP,
-                        dwExtraInfo: PROBE,
-                        ..KEYBDINPUT::default()
-                    },
-                },
-            },
-            // 位移为 0 的事件会被系统直接丢掉。
-            INPUT {
-                r#type: INPUT_MOUSE,
-                Anonymous: INPUT_0 {
-                    mi: MOUSEINPUT {
-                        dx: 1,
-                        dwFlags: MOUSEEVENTF_MOVE,
-                        dwExtraInfo: PROBE,
-                        ..MOUSEINPUT::default()
-                    },
-                },
-            },
-        ];
-        let sent = events.into_iter().zip(state.missing);
-        sent.filter_map(|(event, wanted)| wanted.then_some(event))
-            .collect()
+        let probes = state.watch.check(Sight {
+            hooked,
+            reachable: desktop_is_active() && !front_is_elevated(),
+            holding: state.listener.wants().check,
+            last_input: last_input(),
+        });
+        probes.unwrap_or_else(|| {
+            state.fail();
+            Pair::default()
+        })
     });
-    if !probes.is_empty() {
-        // SAFETY: 事件和大小都来自同一个类型。发不出去时，下次自检会当作失联。
-        unsafe { SendInput(&probes, size_of::<INPUT>() as i32) };
+    let events = [
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: UNASSIGNED,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    dwExtraInfo: PROBE,
+                    ..KEYBDINPUT::default()
+                },
+            },
+        },
+        // 位移为 0 的事件会被系统直接丢掉。
+        INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 1,
+                    dwFlags: MOUSEEVENTF_MOVE,
+                    dwExtraInfo: PROBE,
+                    ..MOUSEINPUT::default()
+                },
+            },
+        },
+    ];
+    let events: Vec<_> = (events.into_iter().zip(probes))
+        .filter_map(|(event, wanted)| wanted.then_some(event))
+        .collect();
+    if !events.is_empty() {
+        // SAFETY: 事件和大小都来自同一个类型。发不出去时，下次检查会当作失联。
+        unsafe { SendInput(&events, size_of::<INPUT>() as i32) };
+        with(|state| state.watch.sent(last_input()));
     }
+}
+/// 电脑最后一次收到键鼠事件的时间。被我们拦下的也算。
+fn last_input() -> u32 {
+    let mut info = LASTINPUTINFO {
+        cbSize: size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    // SAFETY: `info` 在调用期间有效，大小如实。失败时时间为 0，只会多自检一次。
+    let _ = unsafe { GetLastInputInfo(&mut info) };
+    info.dwTime
+}
+/// 权限提示、Ctrl+Alt+Del 和带密码的屏保会换到另一个桌面，那里的键鼠不经过我们。
+fn desktop_is_active() -> bool {
+    let mut active = BOOL::from(true);
+    // SAFETY: `active` 在调用期间有效，大小如实。得到的桌面句柄不必关闭。
+    // 问不出来时当作没有换，免得一直不能用；按着东西时还有自检。
+    unsafe {
+        if let Ok(desktop) = GetThreadDesktop(GetCurrentThreadId()) {
+            let _ = GetUserObjectInformationW(
+                HANDLE(desktop.0),
+                UOI_IO,
+                Some((&raw mut active).cast()),
+                size_of::<BOOL>() as u32,
+                None,
+            );
+        }
+    }
+    active.as_bool()
 }
 
 impl State {
@@ -238,13 +362,11 @@ impl State {
             ),
             (&mut self.mouse, wants.mouse, WH_MOUSE_LL, on_mouse),
         ];
-        for ((hook, wanted, kind, handler), missing) in hooks.into_iter().zip(&mut self.missing) {
+        for (which, (hook, wanted, kind, handler)) in hooks.into_iter().enumerate() {
             if wanted == hook.is_some() {
                 continue;
             }
-            // 还在路上的自检事件不会再回来，不能算作失联。
-            *missing = false;
-            self.front = HWND::default();
+            self.watch.settle(which);
             *hook = wanted.then(|| Hook::install(kind, handler).ok()).flatten();
             installed &= wanted == hook.is_some();
         }
@@ -260,14 +382,6 @@ impl State {
         self.applied = wants;
         installed
     }
-    /// 前台换成了权限更高的窗口，以后的键鼠都收不到。闲着的时候不发自检事件，也要能发现，
-    /// 否则用户切过去再按键，两边都没有反应。
-    fn is_shut_out(&mut self) -> bool {
-        // SAFETY: 没有参数。
-        let front = unsafe { GetForegroundWindow() };
-        let hooked = self.keyboard.is_some() || self.mouse.is_some();
-        hooked && std::mem::replace(&mut self.front, front) != front && front_is_elevated()
-    }
     fn unpark(&mut self) {
         if let Some(POINT { x, y }) = self.parked.take() {
             // SAFETY: 只传数值。
@@ -275,7 +389,6 @@ impl State {
         }
     }
     fn fail(&mut self) {
-        self.missing = [false; 2];
         self.listener.lost(match front_is_elevated() {
             true => Loss::Elevated,
             false => Loss::Unknown,
@@ -285,7 +398,7 @@ impl State {
     /// 事件交给监听的一方，返回要不要拦下。`tag` 是注入的一方附带的标记。
     fn event(&mut self, tag: usize, probe: usize, input: impl FnOnce() -> Option<Input>) -> bool {
         if tag == PROBE {
-            self.missing[probe] = false;
+            self.watch.settle(probe);
             return true;
         }
         if self.only.is_some_and(|only| only != tag) {
@@ -295,7 +408,7 @@ impl State {
         if self.listener.wants() != self.applied {
             // 不能在回调里装卸钩子，回到消息循环再做。
             // SAFETY: 没有参数，返回当前线程的编号。
-            post(unsafe { GetCurrentThreadId() }, WM_APP);
+            post(unsafe { GetCurrentThreadId() }, ASK);
         }
         taken
     }
@@ -306,20 +419,23 @@ fn front_is_elevated() -> bool {
     let mut process = 0;
     // SAFETY: `process` 在调用期间有效。没有前台窗口时编号仍为 0。
     unsafe { GetWindowThreadProcessId(GetForegroundWindow(), Some(&mut process)) };
-    if process == 0 {
-        return false;
-    }
+    is_elevated(process)
+}
+fn is_elevated(process: u32) -> bool {
     // SAFETY: 只传数值，得到的句柄交给 `Owned` 关闭。
-    let front = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process) };
-    let front = front.and_then(|front| {
+    let other = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, process) };
+    let other = other.and_then(|other| {
         // SAFETY: 句柄刚刚打开，只由这里关闭。
-        let front = unsafe { Owned::new(front) };
-        integrity(*front)
+        let other = unsafe { Owned::new(other) };
+        integrity(*other)
     });
     // SAFETY: 返回当前进程的伪句柄，不必关闭。
     let own = integrity(unsafe { GetCurrentProcess() });
-    // 连看都不让看的，权限一定更高。
-    own.is_ok_and(|own| front.map_or(true, |front| front > own))
+    own.is_ok_and(|own| match other {
+        Ok(other) => other > own,
+        // 连看都不让看的，权限一定更高。其他错误多半是它刚好结束了，或者没有前台窗口。
+        Err(error) => error.code() == E_ACCESSDENIED,
+    })
 }
 fn integrity(process: HANDLE) -> windows::core::Result<u32> {
     let mut token = HANDLE::default();
@@ -424,17 +540,25 @@ fn mouse_input(message: u32, event: &MSLLHOOKSTRUCT) -> Option<Input> {
 
 #[cfg(test)]
 mod tests {
-    //! 在当前桌面上用真的钩子。只理会自己注入、带标记的事件，全部拦下或本来就没有作用，
-    //! 真实的键鼠照常可用。手动运行：`cargo test -p pc_input -- --ignored --test-threads=1`。
+    //! 标为 `ignored` 的在当前桌面上用真的钩子。只理会自己注入、带标记的事件，全部拦下或本来就
+    //! 没有作用，真实的键鼠照常可用。手动运行：`cargo test -p pc_input -- --ignored --test-threads=1`。
 
     use super::*;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use std::time::Duration;
+    use windows::Win32::Foundation::GENERIC_ALL;
+    use windows::Win32::System::StationsAndDesktops::{
+        CloseDesktop, CreateDesktopW, HDESK, SetThreadDesktop,
+    };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         KEYBD_EVENT_FLAGS, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_SCANCODE, MOUSE_EVENT_FLAGS,
         MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_WHEEL, MOUSEEVENTF_XDOWN,
         MOUSEEVENTF_XUP,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumThreadWindows, SendMessageW, WTS_CONSOLE_CONNECT, WTS_REMOTE_CONNECT,
+        WTS_SESSION_UNLOCK,
     };
 
     const TAG: usize = 0x5445_5354;
@@ -446,8 +570,10 @@ mod tests {
         elevated: AtomicBool,
         /// 光标要停在哪里。
         cursor: Mutex<Option<(i32, i32)>>,
-        /// 闲着，不需要自检。
+        /// 没有按着东西。
         idle: bool,
+        /// 不装钩子。
+        off: bool,
     }
     impl Listener for Recorder {
         fn input(&self, input: Input) -> bool {
@@ -455,7 +581,7 @@ mod tests {
             !matches!(input, Input::Key { key: None, .. })
         }
         fn wants(&self) -> Wants {
-            let on = self.lost.load(Ordering::SeqCst) == 0;
+            let on = !self.off && self.lost.load(Ordering::SeqCst) == 0;
             Wants {
                 keyboard: on,
                 mouse: on,
@@ -519,6 +645,74 @@ mod tests {
         // SAFETY: 只传数值。
         let state = unsafe { GetAsyncKeyState(vk.into()) };
         state < 0
+    }
+
+    /// 锁屏时先出现的画面还在原来的桌面上，钩子和自检都照常，所以要认系统的通知。
+    /// 这里直接把通知发给自己的窗口，不会真的锁屏。
+    #[test]
+    fn leaving_the_session_counts_as_lost() {
+        unsafe extern "system" fn tell(window: HWND, what: LPARAM) -> BOOL {
+            let what = WPARAM(what.0 as usize);
+            // SAFETY: 窗口属于被测的线程，消息里只有数值。
+            let _ = unsafe { SendMessageW(window, WM_WTSSESSION_CHANGE, Some(what), None) };
+            true.into()
+        }
+        for (what, left) in [
+            (WTS_SESSION_LOCK, true),
+            (WTS_SESSION_UNLOCK, false),
+            (WTS_CONSOLE_DISCONNECT, true),
+            (WTS_CONSOLE_CONNECT, false),
+            (WTS_REMOTE_DISCONNECT, true),
+            (WTS_REMOTE_CONNECT, false),
+        ] {
+            let recorder = Arc::new(Recorder {
+                off: true,
+                ..Recorder::default()
+            });
+            let hooks = Hooks::start_for(recorder.clone(), Some(TAG)).unwrap();
+            // SAFETY: 回调只在调用期间使用。
+            let _ = unsafe { EnumThreadWindows(hooks.thread, Some(tell), LPARAM(what as isize)) };
+            // 等线程处理完前面的消息才返回。
+            drop(hooks);
+            let lost = recorder.lost.load(Ordering::SeqCst);
+            assert_eq!(lost, u32::from(left), "{what}");
+        }
+    }
+
+    /// 前台窗口恰好关掉时也查不到它的权限，不能因此当成权限更高而暂停。
+    #[test]
+    fn only_a_higher_privilege_shuts_us_out() {
+        assert!(is_elevated(4), "Windows 的系统进程");
+        assert!(!is_elevated(std::process::id()));
+        assert!(!is_elevated(0), "没有前台窗口");
+        let mut ended = std::process::Command::new("cmd")
+            .args(["/c", "exit"])
+            .spawn()
+            .unwrap();
+        ended.wait().unwrap();
+        let process = ended.id();
+        drop(ended);
+        assert!(!is_elevated(process), "已经结束的进程");
+    }
+
+    /// 权限提示和 Ctrl+Alt+Del 会换到另一个桌面。这里反过来，让线程待在一个从不显示的桌面上。
+    #[test]
+    fn a_desktop_the_user_is_not_on_is_noticed() {
+        let elsewhere = thread::spawn(|| {
+            // SAFETY: 名称在调用期间有效；线程刚刚开始，还没有窗口和钩子。
+            let desktop = unsafe {
+                let name = w!("PokoLoomTest");
+                let flags = Default::default();
+                let desktop = CreateDesktopW(name, None, None, flags, GENERIC_ALL.0, None).unwrap();
+                SetThreadDesktop(desktop).unwrap();
+                desktop
+            };
+            (desktop.0 as usize, desktop_is_active())
+        });
+        let (desktop, active) = elsewhere.join().unwrap();
+        // SAFETY: 用它的线程已经结束。
+        unsafe { CloseDesktop(HDESK(desktop as _)).unwrap() };
+        assert!(!active);
     }
 
     #[test]
@@ -707,38 +901,61 @@ mod tests {
     }
 
     /// 后装的钩子先收到事件。让它吞掉自检事件，等于系统不再把事件交给我们。
+    /// 按着东西时马上发现；闲着时不发自检事件，有人动过键鼠才发现。
     #[test]
-    #[ignore = "会向当前桌面注入带标记的键鼠事件"]
+    #[ignore = "会向当前桌面注入带标记的键鼠事件，期间不要动键鼠"]
     fn losing_the_hook_is_noticed() {
+        static PROBES: AtomicU32 = AtomicU32::new(0);
         unsafe extern "system" fn thief(code: i32, message: WPARAM, data: LPARAM) -> LRESULT {
             // SAFETY: 同 `on_keyboard`。
             if code == HC_ACTION as i32
                 && unsafe { &*(data.0 as *const KBDLLHOOKSTRUCT) }.dwExtraInfo == PROBE
             {
+                PROBES.fetch_add(1, Ordering::SeqCst);
                 return LRESULT(1);
             }
             // SAFETY: 原样交给下一个钩子。
             unsafe { CallNextHookEx(None, code, message, data) }
         }
-        let (recorder, hooks) = start();
-        thread::sleep(Duration::from_millis(1000));
-        assert_eq!(recorder.lost.load(Ordering::SeqCst), 0);
-        let _thief = Hook::install(WH_KEYBOARD_LL, thief).unwrap();
-        // SAFETY: 定时器属于本线程，只用来让下面的循环定期醒来。
-        unsafe { SetTimer(None, 0, 20, None) };
-        let start = std::time::Instant::now();
-        let mut message = MSG::default();
-        while recorder.lost.load(Ordering::SeqCst) == 0 {
-            assert!(start.elapsed() < Duration::from_secs(5), "没有发现");
-            // SAFETY: `message` 在调用期间有效。
-            let _ = unsafe { GetMessageW(&mut message, None, 0, 0) };
-        }
-        assert!(
-            start.elapsed() < Duration::from_millis(800),
-            "{:?}",
+        /// 本线程的钩子要靠取消息才会被调用。
+        fn pump(time: Duration, until: impl Fn() -> bool) -> Duration {
+            // SAFETY: 定时器属于本线程，只用来让下面的循环定期醒来。
+            let timer = unsafe { SetTimer(None, 0, 20, None) };
+            let start = std::time::Instant::now();
+            let mut message = MSG::default();
+            while start.elapsed() < time && !until() {
+                // SAFETY: `message` 在调用期间有效。
+                let _ = unsafe { GetMessageW(&mut message, None, 0, 0) };
+            }
+            // SAFETY: 定时器由本线程创建。
+            let _ = unsafe { KillTimer(None, timer) };
             start.elapsed()
-        );
-        drop(hooks);
-        assert_eq!(recorder.lost.load(Ordering::SeqCst), 1);
+        }
+        for idle in [false, true] {
+            let recorder = Arc::new(Recorder {
+                idle,
+                ..Recorder::default()
+            });
+            let hooks = Hooks::start_for(recorder.clone(), Some(TAG)).unwrap();
+            hooks.wake();
+            let lost = || recorder.lost.load(Ordering::SeqCst);
+            thread::sleep(Duration::from_millis(1000));
+            assert_eq!(lost(), 0, "没有误报");
+            let _thief = Hook::install(WH_KEYBOARD_LL, thief).unwrap();
+            PROBES.store(0, Ordering::SeqCst);
+            if idle {
+                pump(Duration::from_millis(1000), || false);
+                let probes = PROBES.load(Ordering::SeqCst);
+                assert_eq!((probes, lost()), (0, 0), "没人动过就不发自检事件");
+                // 没有作用的一次松开，代替有人动了键鼠。
+                let up = key(UNASSIGNED.0, 0, KEYEVENTF_KEYUP);
+                // SAFETY: 事件和大小都来自同一个类型。
+                unsafe { SendInput(&[up], size_of::<INPUT>() as i32) };
+            }
+            let took = pump(Duration::from_secs(5), || lost() > 0);
+            assert!(took < Duration::from_millis(800), "闲着={idle}：{took:?}");
+            drop(hooks);
+            assert_eq!(lost(), 1);
+        }
     }
 }

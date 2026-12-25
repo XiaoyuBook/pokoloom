@@ -16,8 +16,6 @@ const DRAG_START: f64 = 8.0;
 const DRAG_FULL: f64 = 160.0;
 /// 鼠标这么久没动就还给电脑。键盘失灵时，这是拿回鼠标的最后办法。
 const MOUSE_IDLE: Duration = Duration::from_secs(180);
-/// 没有按着东西时，最近这么久用过才算正在用。
-const RECENT: Duration = Duration::from_secs(5);
 /// 没人取走时只留最新的状态。
 const MAX_STEPS: usize = 64;
 
@@ -104,7 +102,7 @@ pub struct Wants {
     pub mouse: bool,
     /// 鼠标归主机期间，光标停在这个屏幕位置，之后回到原处。
     pub cursor: Option<(i32, i32)>,
-    /// 按着东西或正在操作，要不断确认系统仍把事件交给我们。
+    /// 按着东西，要不断确认系统仍把事件交给我们，否则收不到松开。
     pub check: bool,
 }
 
@@ -162,7 +160,6 @@ pub struct Mapper {
     wheel: i32,
     escape_since: Option<Duration>,
     stop: bool,
-    used_at: Duration,
     mouse_used_at: Duration,
     /// 不足一格的位移留到下次，慢慢移动也不会丢。
     motion: (f64, f64),
@@ -210,7 +207,7 @@ impl Mapper {
             self.escape_since = None;
         }
         self.phase = phase;
-        (self.used_at, self.mouse_used_at) = (self.now, self.now);
+        self.mouse_used_at = self.now;
         self.settle();
     }
     /// 松开全部。还按着的键不再起作用，要松开重按。
@@ -228,7 +225,7 @@ impl Mapper {
     /// 返回 true 表示归主机，不能再交给电脑。
     pub fn input(&mut self, input: Input, now: Duration) -> bool {
         self.now = self.now.max(now);
-        let taken = match input {
+        match input {
             Input::Key {
                 key,
                 down,
@@ -238,11 +235,7 @@ impl Mapper {
             Input::Button { button, down } => self.button(button, down),
             Input::Wheel(delta) => self.wheel(delta),
             Input::Move { dx, dy } => self.travel(dx.into(), dy.into()),
-        };
-        if taken {
-            self.used_at = self.now;
         }
-        taken
     }
     fn key(&mut self, key: Key, down: bool, held_by_pc: bool, shortcut: bool) -> bool {
         let source = Source::Key(key);
@@ -425,7 +418,7 @@ impl Mapper {
             keyboard: active || held(false),
             mouse: self.phase == Phase::All || held(true),
             cursor: None,
-            check: active && (!self.held.is_neutral() || self.now < self.used_at + RECENT),
+            check: active && !self.held.is_neutral(),
         }
     }
 

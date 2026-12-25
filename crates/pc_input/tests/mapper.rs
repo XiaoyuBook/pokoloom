@@ -366,14 +366,12 @@ fn keys_have_to_be_pressed_again_after_a_release() {
 }
 
 #[test]
-fn checking_stops_when_nothing_is_at_stake() {
+fn only_something_held_has_to_be_checked_all_the_time() {
     let mut hands = Hands::new(false, Phase::Keys);
-    assert!(hands.mapper.wants().check);
-    hands.wait(ms(5000));
-    assert!(!hands.mapper.wants().check, "闲置时电脑照常可以睡眠");
+    assert!(!hands.mapper.wants().check, "没按着东西时电脑照常可以睡眠");
     hands.key("KeyL", true);
     hands.wait(ms(60_000));
-    assert!(hands.mapper.wants().check, "按着东西就要一直确认");
+    assert!(hands.mapper.wants().check);
     hands.key("Escape", true);
     let wants = hands.mapper.wants();
     assert!(wants.keyboard && !wants.check);
