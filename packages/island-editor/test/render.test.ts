@@ -127,13 +127,16 @@ describe("默认外观", () => {
       vec(0, 0, 0),
       0,
       [
+        { kind: 3, box: { min: vec(0, 1, 0), size: vec(3, 1, 2) } },
         { kind: 1, box: { min: vec(0, 0, 0), size: vec(2, 1, 2) } },
         { kind: 2, box: { min: vec(1, 0, 0), size: vec(2, 1, 2) } },
-        { kind: 3, box: { min: vec(0, 1, 0), size: vec(3, 1, 2) } },
       ],
     );
     expect([0, 1, 2, 3, 4, 5].map((i) => data[i * 4 + 1])).toEqual([1, 1, 2, 1, 1, 2]);
     writeZoneCells(data, { x: 3, z: 2 }, vec(0, 0, 0), 1, [
+      // Put an unrelated layer first: a regression that only checks the
+      // first zone would incorrectly leave the target layer empty.
+      { kind: 1, box: { min: vec(0, 2, 0), size: vec(3, 1, 2) } },
       { kind: 3, box: { min: vec(0, 1, 0), size: vec(3, 1, 2) } },
     ]);
     expect([0, 1, 2, 3, 4, 5].map((i) => data[i * 4 + 1])).toEqual([3, 3, 3, 3, 3, 3]);
@@ -335,6 +338,9 @@ describe("载入素材包", () => {
       new Set(["t:glb", "t:large", "t:triangles"]),
     );
     expect(assets.size).toBe(0);
-    expect(issues.map((issue) => issue.message).join("\n")).toMatch(/外部文件|文件过大|50,000/);
+    const byKey = (key: string) => issues.find((issue) => issue.assetKey === `t:${key}`)?.message ?? "";
+    expect(byKey("glb")).toMatch(/外部文件/);
+    expect(byKey("large")).toMatch(/文件过大/);
+    expect(byKey("triangles")).toMatch(/50000/);
   });
 });

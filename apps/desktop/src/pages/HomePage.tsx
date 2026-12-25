@@ -9,7 +9,7 @@ export function HomePage({ files }: { files: WorkspaceState }) {
   return (
     <>
       <p className="pl-app-lead">
-        在电脑上规划《Pokémon Pokopia》的海岛，以后再由它在主机上自动摆放方块。现在可以打开素材目录和蓝图，核对内容、材料数量和校验错误。
+        在电脑上规划《Pokémon Pokopia》的海岛，以后再由它在主机上自动摆放方块。现在可以打开素材目录和蓝图，核对材料与错误，并在沙盘里编辑和保存。
       </p>
       <h2>核对一份蓝图</h2>
       <ol className="pl-app-steps">

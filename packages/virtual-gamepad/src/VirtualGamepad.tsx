@@ -17,9 +17,11 @@ export interface VirtualGamepadProps {
   /** 不传时由组件自己保存，卸载后恢复默认。 */
   readonly settings?: GamepadSettings;
   readonly onSettingsChange?: (settings: GamepadSettings) => void;
+  /** Host-level stop state; the session remains the source of truth. */
+  readonly hostStop?: boolean;
 }
 
-export function VirtualGamepad({ session, settings, onSettingsChange }: VirtualGamepadProps) {
+export function VirtualGamepad({ session, settings, onSettingsChange, hostStop = false }: VirtualGamepadProps) {
   const view = useSyncExternalStore(session.subscribe, session.getView);
   const [ownSettings, setOwnSettings] = useState(DEFAULT_SETTINGS);
   const [editing, setEditing] = useState(false);
@@ -40,8 +42,8 @@ export function VirtualGamepad({ session, settings, onSettingsChange }: VirtualG
 
   return (
     <div className="pl-gamepad">
-      <Header session={session} view={view} />
-      <StopBanner stop={view.stop} />
+      <Header session={session} view={view} hostStop={hostStop} />
+      {!hostStop && <StopBanner stop={view.stop} />}
       <Notice view={view} />
       {editing ? (
         <SettingsPanel settings={current} onChange={changeSettings} onClose={toggleEditing} />
@@ -149,7 +151,7 @@ const CONNECTION_LABELS = {
   stopped: "急停后手动输入已停用",
 } as const;
 
-function Header({ session, view }: { session: GamepadSession; view: SessionView }) {
+function Header({ session, view, hostStop }: { session: GamepadSession; view: SessionView; hostStop: boolean }) {
   const { connection, device, mode } = view.controller;
   const [wantedMode, setWantedMode] = useState<ControlMode>(mode);
   const modes = device?.capabilities.modes ?? [];
@@ -163,7 +165,7 @@ function Header({ session, view }: { session: GamepadSession; view: SessionView 
   const selected = live ? mode : modes.includes(wantedMode) ? wantedMode : (modes[0] ?? "gamepad");
 
   return (
-    <header className="pl-header">
+    <header className="pl-header" data-host-stop={hostStop ? "" : undefined}>
       <div className="pl-device">
         <strong>{device ? device.name : "没有选择设备"}</strong>
         <span className="pl-muted">{device ? device.detail : "请先在设备设置里选择"}</span>
@@ -208,7 +210,7 @@ function Header({ session, view }: { session: GamepadSession; view: SessionView 
           {halted ? "重新连接" : "连接"}
         </button>
       )}
-      <button
+      {!hostStop && <button
         type="button"
         className="pl-stop"
         disabled={connection === "disconnected"}
@@ -219,7 +221,7 @@ function Header({ session, view }: { session: GamepadSession; view: SessionView 
         <small>
           {connection === "disconnected" ? "未连接" : stopping ? "正在发送" : "松键并停用"}
         </small>
-      </button>
+      </button>}
     </header>
   );
 }

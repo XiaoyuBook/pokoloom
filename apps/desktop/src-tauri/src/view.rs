@@ -1,7 +1,9 @@
 //! 发给界面的数据。实验性接口，字段须与 `apps/desktop/src/api/types.ts` 一致。
 //! 校验结论全部来自 `loom_core`，这里只做整理。
 
-use loom_core::{Blueprint, BlueprintError, CapabilityLevel, Catalog, EntryCapability, Placeable};
+use loom_core::{
+    Blueprint, BlueprintError, CapabilityLevel, Catalog, Diagnostics, EntryCapability, Placeable,
+};
 use serde::Serialize;
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -14,6 +16,20 @@ const MAX_SAMPLED_PER_CODE: usize = 21;
 pub struct WorkspaceView {
     pub catalog: Option<CatalogView>,
     pub blueprint: Option<BlueprintView>,
+}
+
+/// 界面显示的内容，以及编辑器所用的同一份原始数据。
+#[derive(Debug, Clone, Serialize)]
+pub struct Snapshot {
+    pub workspace: WorkspaceView,
+    pub editor: EditorSource,
+}
+
+/// 字段与磁盘上的素材目录、蓝图格式相同。
+#[derive(Debug, Clone, Serialize)]
+pub struct EditorSource {
+    pub catalog: Option<Catalog>,
+    pub blueprint: Option<Blueprint>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -56,6 +72,7 @@ pub struct BlueprintView {
     pub fill_count: usize,
     pub entity_count: usize,
     pub zone_count: usize,
+    pub material_count: usize,
     pub materials: Vec<MaterialRow>,
     /// 按填充、实体、区域的顺序排列，最多 `MAX_ROWS` 条。
     pub parts: Vec<PartView>,
@@ -158,6 +175,15 @@ pub fn catalog(file_name: &str, catalog: &Catalog) -> CatalogView {
 }
 
 pub fn blueprint(file_name: &str, plan: &Blueprint, catalog: Option<&Catalog>) -> BlueprintView {
+    blueprint_with_report(file_name, plan, catalog, None)
+}
+
+pub fn blueprint_with_report(
+    file_name: &str,
+    plan: &Blueprint,
+    catalog: Option<&Catalog>,
+    cached: Option<&Diagnostics>,
+) -> BlueprintView {
     // 目录不匹配时，即使 ID 相同也不能借用它的名称和尺寸。
     let matched = catalog.filter(|c| {
         c.catalog_id == plan.catalog_ref.catalog_id
@@ -171,9 +197,17 @@ pub fn blueprint(file_name: &str, plan: &Blueprint, catalog: Option<&Catalog>) -
         fill_count: plan.fills.len(),
         entity_count: plan.entities.len(),
         zone_count: plan.zones.len(),
+        material_count: material_count(plan),
         materials: materials(plan, matched),
         parts: parts(plan, matched),
-        check: catalog.map_or(CheckView::NotChecked, |c| check(plan, c, matched.is_some())),
+        check: catalog.map_or(CheckView::NotChecked, |c| {
+            check_with_report(
+                plan,
+                c,
+                matched.is_some(),
+                cached.filter(|_| matched.is_some()),
+            )
+        }),
     }
 }
 
@@ -200,7 +234,19 @@ fn materials(plan: &Blueprint, catalog: Option<&Catalog>) -> Vec<MaterialRow> {
             name: name(catalog.and_then(|c| c.placeable(id))),
             quantity: quantity.to_string(),
         })
+        .take(MAX_ROWS)
         .collect()
+}
+
+fn material_count(plan: &Blueprint) -> usize {
+    let mut ids = HashSet::new();
+    for fill in &plan.fills {
+        ids.insert(fill.placeable_id.as_str());
+    }
+    for entity in &plan.entities {
+        ids.insert(entity.placeable_id.as_str());
+    }
+    ids.len()
 }
 
 fn parts(plan: &Blueprint, catalog: Option<&Catalog>) -> Vec<PartView> {
@@ -217,12 +263,16 @@ fn parts(plan: &Blueprint, catalog: Option<&Catalog>) -> Vec<PartView> {
             rotation_deg: Some(fill.rotation_deg.into()),
         }
     });
-    let entities = plan.entities.iter().map(|entity| {
+    let entities = plan.entities.iter().enumerate().map(|(index, entity)| {
         let placeable = find(&entity.placeable_id);
         let rotation = u16::from(entity.rotation_deg);
         PartView {
             kind: "entity",
-            label: entity.uid.clone(),
+            label: if entity.uid.len() <= 128 {
+                entity.uid.clone()
+            } else {
+                format!("物件 {}", index + 1)
+            },
             min: [entity.at.width_x, entity.at.height_y, entity.at.depth_z],
             size: placeable.map(|p| {
                 let d = &p.rotation.bounds_by_deg[&rotation.to_string()];
@@ -253,8 +303,20 @@ fn parts(plan: &Blueprint, catalog: Option<&Catalog>) -> Vec<PartView> {
     fills.chain(entities).chain(zones).take(MAX_ROWS).collect()
 }
 
-fn check(plan: &Blueprint, catalog: &Catalog, catalog_matches: bool) -> CheckView {
-    let report = plan.diagnose(catalog);
+fn check_with_report(
+    plan: &Blueprint,
+    catalog: &Catalog,
+    catalog_matches: bool,
+    cached: Option<&Diagnostics>,
+) -> CheckView {
+    let owned;
+    let report = match cached {
+        Some(report) => report,
+        None => {
+            owned = plan.diagnose(catalog);
+            &owned
+        }
+    };
     CheckView::Checked {
         catalog_matches,
         level: match report.capability.level {
@@ -263,9 +325,13 @@ fn check(plan: &Blueprint, catalog: &Catalog, catalog_matches: bool) -> CheckVie
             // 不认识的等级一律按最低处理。
             _ => "view_only",
         },
-        reasons: limits(&report.entries, report.capability.reasons, &report.errors),
+        reasons: limits(
+            &report.entries,
+            report.capability.reasons.clone(),
+            &report.errors,
+        ),
         error_count: report.error_total,
-        errors: sample_errors(report.errors),
+        errors: sample_errors(report.errors.clone()),
     }
 }
 

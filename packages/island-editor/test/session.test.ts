@@ -134,6 +134,37 @@ describe("编辑会话", () => {
     expect(session.exportBlueprint()).toBe(before);
   });
 
+  it("成组旋转遇占格不同且目标角度不允许时拒绝并保持计划不变", () => {
+    const catalog = { ...sampleCatalog, placeables: new Map(sampleCatalog.placeables) };
+    const bench = catalog.placeables.get("furn_bench_2x1x1")!;
+    catalog.placeables.set("furn_bench_2x1x1", { ...bench, allowedRotations: [0] });
+    const current = EditorSession.empty(catalog, vec(10, 4, 10));
+    const put = (id: string, x: number, z: number) => {
+      current.choose(id);
+      current.hover(vec(x, 0, z));
+      expect(current.apply()).toBe(true);
+    };
+    put("furn_table_2x1x2", 1, 1);
+    put("furn_bench_2x1x1", 5, 1);
+    current.selectVisible();
+    const before = current.exportBlueprint();
+    current.rotate();
+    expect(current.state.notice?.tone).toBe("error");
+    expect(current.exportBlueprint()).toBe(before);
+  });
+
+  it("旋转会改变物件朝向，现场未确认的物件不标为已确认", () => {
+    place("furn_bench_2x1x1", 1, 1);
+    const piece = pieces()[0]!;
+    const before = piece.rotation;
+    session.setSite({ confirmed: [], empty: [] });
+    expect(session.state.site?.confirmed({ min: piece.at, size: session.state.plan.boxOf(piece).size })).toBe(false);
+    session.setTool("select");
+    session.select([piece.id]);
+    session.rotate();
+    expect(pieces()[0]!.rotation).not.toBe(before);
+  });
+
   it("属性：混合单向与四向物件连续四次成组旋转恒等复原", async () => {
     await fc.assert(
       fc.property(fc.integer({ min: 0, max: 5 }), (offset) => {

@@ -4,12 +4,26 @@
  * `fixtures/` 由 Rust 测试生成，两边不一致时测试会失败。
  */
 
+import type { BlueprintJson, CatalogJson } from "@pokoloom/island-editor/core";
+
 /** 依次为 宽 x、高 y、深 z。 */
 export type Triple = [number, number, number];
 
 export interface Workspace {
   catalog: CatalogView | null;
   blueprint: BlueprintView | null;
+}
+
+/** 界面显示的内容，以及编辑器所用的同一份原始数据。 */
+export interface Snapshot {
+  workspace: Workspace;
+  editor: EditorSource;
+}
+
+/** 字段与磁盘上的素材目录、蓝图格式相同。 */
+export interface EditorSource {
+  catalog: CatalogJson | null;
+  blueprint: BlueprintJson | null;
 }
 
 export interface CatalogView {
@@ -38,6 +52,7 @@ export interface BlueprintView {
   fillCount: number;
   entityCount: number;
   zoneCount: number;
+  materialCount: number;
   materials: Material[];
   /** 数量多时只含前一部分，总数以三个 count 为准。 */
   parts: Part[];
@@ -84,13 +99,19 @@ export interface Issue {
 }
 
 export interface Failure {
+  /** 没有涉及具体文件时为空。 */
   fileName: string;
   code: string;
   detail: string;
 }
 
 export type OpenOutcome =
-  | { status: "opened"; workspace: Workspace }
+  | { status: "opened"; snapshot: Snapshot }
+  | { status: "cancelled" }
+  | { status: "failed"; failure: Failure };
+
+export type SaveOutcome =
+  | { status: "saved"; workspace: Workspace }
   | { status: "cancelled" }
   | { status: "failed"; failure: Failure };
 

@@ -29,11 +29,11 @@
   outline: 2px solid var(--_text);
   outline-offset: 2px;
 }
-.pl-muted,
-.pl-hint { color: var(--_muted); }
-.pl-hint { font-size: 13px; }
+:where(.pl-gamepad) .pl-muted,
+:where(.pl-gamepad) .pl-hint { color: var(--_muted); }
+:where(.pl-gamepad) .pl-hint { font-size: 13px; }
 
-.pl-button {
+:where(.pl-gamepad) .pl-button {
   min-height: 34px;
   padding: 0 14px;
   border: 1px solid var(--_border);
@@ -41,15 +41,15 @@
   background: var(--_surface-2);
   cursor: pointer;
 }
-.pl-button:hover:not(:disabled) { border-color: var(--_muted); }
-.pl-button:disabled { color: var(--_muted); cursor: not-allowed; }
-.pl-button-primary:not(:disabled) {
+:where(.pl-gamepad) .pl-button:hover:not(:disabled) { border-color: var(--_muted); }
+:where(.pl-gamepad) .pl-button:disabled { color: var(--_muted); cursor: not-allowed; }
+:where(.pl-gamepad) .pl-button-primary:not(:disabled) {
   border-color: var(--_accent);
   background: var(--_accent);
   color: var(--_bg);
   font-weight: 600;
 }
-.pl-button kbd { margin-left: 8px; color: var(--_muted); font: inherit; font-size: 12px; }
+:where(.pl-gamepad) .pl-button kbd { margin-left: 8px; color: var(--_muted); font: inherit; font-size: 12px; }
 
 /* 顶栏：急停始终在右上角，滚动时不离开视野 */
 .pl-header {
@@ -63,6 +63,8 @@
   border-bottom: 1px solid var(--_border);
   background: var(--_surface);
 }
+/* 宿主提供常驻急停时，顶栏不必再固定。 */
+.pl-header[data-host-stop] { position: static; }
 .pl-device { display: flex; align-items: baseline; flex-wrap: wrap; gap: 0 10px; margin-right: auto; }
 .pl-tag {
   padding: 0 8px;
@@ -147,7 +149,7 @@
 .pl-half-body { fill: var(--_surface); }
 .pl-half-rail { fill: var(--_bg); }
 
-.pl-key {
+:where(.pl-gamepad) .pl-key {
   position: absolute;
   display: grid;
   place-content: center;
@@ -160,25 +162,25 @@
   cursor: pointer;
   touch-action: none;
 }
-.pl-key-square { border-radius: var(--_radius); }
-.pl-key-rail { border-radius: var(--_radius); }
-.pl-key-shoulder { border-radius: 40px 40px var(--_radius) var(--_radius); }
-.pl-key-shoulder { grid-auto-flow: column; align-items: center; gap: 8px; }
-.pl-key-face { font-size: max(12px, 6.6cqw); font-weight: 600; }
-.pl-key-face[data-long] { font-size: max(10px, 4.4cqw); }
-.pl-key-square .pl-key-face,
-.pl-key[aria-label*="摇杆按下"] .pl-key-face { font-size: max(10px, 4.8cqw); }
-.pl-key-hint { color: var(--_muted); font: inherit; font-size: max(10px, 4.6cqw); }
-.pl-key[aria-disabled="true"] { color: var(--_muted); cursor: not-allowed; }
-.pl-key[data-state="unsupported"] { border-style: dashed; border-color: var(--_border); background: none; }
-.pl-key[data-state="pressed"] { border-color: var(--_accent); background: var(--_accent); color: var(--_bg); }
-.pl-key[data-state="locked"] {
+:where(.pl-gamepad) .pl-key-square { border-radius: var(--_radius); }
+:where(.pl-gamepad) .pl-key-rail { border-radius: var(--_radius); }
+:where(.pl-gamepad) .pl-key-shoulder { border-radius: 40px 40px var(--_radius) var(--_radius); }
+:where(.pl-gamepad) .pl-key-shoulder { grid-auto-flow: column; align-items: center; gap: 8px; }
+:where(.pl-gamepad) .pl-key-face { font-size: max(12px, 6.6cqw); font-weight: 600; }
+:where(.pl-gamepad) .pl-key-face[data-long] { font-size: max(10px, 4.4cqw); }
+:where(.pl-gamepad) .pl-key-square .pl-key-face,
+:where(.pl-gamepad) .pl-key[aria-label*="摇杆按下"] .pl-key-face { font-size: max(10px, 4.8cqw); }
+:where(.pl-gamepad) .pl-key-hint { color: var(--_muted); font: inherit; font-size: max(10px, 4.6cqw); }
+:where(.pl-gamepad) .pl-key[aria-disabled="true"] { color: var(--_muted); cursor: not-allowed; }
+:where(.pl-gamepad) .pl-key[data-state="unsupported"] { border-style: dashed; border-color: var(--_border); background: none; }
+:where(.pl-gamepad) .pl-key[data-state="pressed"] { border-color: var(--_accent); background: var(--_accent); color: var(--_bg); }
+:where(.pl-gamepad) .pl-key[data-state="locked"] {
   border-color: var(--_plan);
   background: var(--_plan);
   color: var(--_bg);
   box-shadow: 0 0 0 3px var(--_bg), 0 0 0 5px var(--_plan);
 }
-.pl-key:is([data-state="pressed"], [data-state="locked"]) .pl-key-hint { color: inherit; }
+:where(.pl-gamepad) .pl-key:is([data-state="pressed"], [data-state="locked"]) .pl-key-hint { color: inherit; }
 
 .pl-stick {
   position: absolute;
@@ -283,5 +285,5 @@
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  .pl-key, .pl-button { transition: background-color 80ms, border-color 80ms; }
+  :where(.pl-gamepad) :is(.pl-key, .pl-button) { transition: background-color 80ms, border-color 80ms; }
 }

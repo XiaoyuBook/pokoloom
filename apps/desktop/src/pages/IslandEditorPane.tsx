@@ -1,0 +1,41 @@
+import { IslandEditor } from "@pokoloom/island-editor";
+import type { EditorHost, EditorSession } from "@pokoloom/island-editor";
+import "@pokoloom/island-editor/style.css";
+import { useMemo } from "react";
+import { noticeMessage } from "../components/NoticeView";
+import type { Notice, WorkspaceState } from "../useWorkspace";
+
+/** 编辑器会把抛出的说明显示在画面下方。 */
+function check(notice: Notice | undefined): void {
+  if (!notice || notice.type === "cancelled") return;
+  const { title, fix } = noticeMessage(notice);
+  throw new Error(`${title}。${fix}`);
+}
+
+/** 单独成块按需载入，Three.js 只在打开沙盘页时下载。 */
+export default function IslandEditorPane({ files, session }: { files: WorkspaceState; session: EditorSession }) {
+  const { open, save, newPlan, chooseAssetPack } = files;
+  const host = useMemo<EditorHost>(
+    () => ({
+      // 打开后整个会话都会更换，所以不把内容交回编辑器。
+      async openBlueprint() {
+        check(await open("blueprint"));
+        return null;
+      },
+      async saveBlueprint(json) {
+        const notice = await save({ text: json, revision: session.state.revision });
+        check(notice);
+        return !notice;
+      },
+      async openAssetPack() {
+        check(await chooseAssetPack());
+        return null;
+      },
+      async newPlan(plan) {
+        check(await newPlan(plan));
+      },
+    }),
+    [open, save, newPlan, chooseAssetPack, session],
+  );
+  return <IslandEditor session={session} host={host} assetPack={files.assetPack} />;
+}

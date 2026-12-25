@@ -197,6 +197,17 @@ describe("区域铺设", () => {
 });
 
 describe("蓝图文件", () => {
+  it("不同位置重复 uid 报告具体实体路径", () => {
+    const entity = (uid: string, at: { x: number; y: number; z: number }) => ({ uid, placeable_id: "furn_bench_2x1x1", at: xyz(at.x, at.y, at.z), rotation_deg: 0 });
+    const file = JSON.stringify({ ...emptyFile, entities: [entity("same", vec(0, 0, 0)), entity("same", vec(3, 0, 0))] });
+    expect(() => Plan.fromBlueprint(parseBlueprint(file), sampleCatalog)).toThrow(/uid/);
+  });
+
+  it("attach.socket 含无效 Unicode 时指出具体字段", () => {
+    const file = JSON.stringify({ ...emptyFile, entities: [{ uid: "a", placeable_id: "furn_bench_2x1x1", at: xyz(0, 0, 0), rotation_deg: 0, attach: { entity_uid: "missing", socket: "\uD800" } }] });
+    expect(() => parseBlueprint(file)).toThrow(/包含无效的 Unicode 字符.*attach\.socket/);
+  });
+
   it("固化导入规则的最小反例", () => {
     const entity = (uid: string, links: object = {}) => ({
       uid,

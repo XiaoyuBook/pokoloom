@@ -501,6 +501,16 @@ fn reference_checks_survive_mismatch() {
         b.entities[0].uid = uid.into();
         error(&b, &c, "invalid_uid");
     }
+    let mut huge = benches();
+    huge.entities[0].uid = "a".repeat(loom_core::blueprint::MAX_UID_BYTES + 1);
+    let report = huge.diagnose(&c);
+    let invalid = report
+        .errors
+        .iter()
+        .find(|e| e.code == "invalid_uid")
+        .unwrap();
+    assert_eq!(invalid.path, "entities[0].uid");
+    assert!(!invalid.path.contains(&huge.entities[0].uid));
 }
 
 #[test]

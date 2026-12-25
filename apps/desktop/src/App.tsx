@@ -1,6 +1,8 @@
+import type { GamepadSession } from "@pokoloom/virtual-gamepad";
 import { useEffect, useRef } from "react";
 import type { ReactNode } from "react";
-import { StatusBar } from "./components/StatusBar";
+import { StatusBar, StopResultBanner } from "./components/StatusBar";
+import { UnsavedDialog } from "./components/UnsavedDialog";
 import { BlueprintsPage } from "./pages/BlueprintsPage";
 import { BuildPage } from "./pages/BuildPage";
 import { GamepadPage } from "./pages/GamepadPage";
@@ -13,7 +15,7 @@ import type { RouteId } from "./routes";
 import { useTheme } from "./theme";
 import { useWorkspace } from "./useWorkspace";
 
-export function App() {
+export function App({ gamepad }: { gamepad: GamepadSession }) {
   const route = useRoute();
   const files = useWorkspace();
   const [theme, setTheme] = useTheme();
@@ -31,30 +33,32 @@ export function App() {
 
   const pages: Record<RouteId, ReactNode> = {
     home: <HomePage files={files} />,
-    island: <IslandPage />,
+    island: <IslandPage files={files} />,
     blueprints: <BlueprintsPage files={files} />,
     build: <BuildPage />,
     materials: <MaterialsPage files={files} />,
-    gamepad: <GamepadPage />,
+    gamepad: <GamepadPage session={gamepad} />,
     settings: <SettingsPage theme={theme} onTheme={setTheme} />,
   };
 
   return (
-    <div className="pl-app">
-      <StatusBar />
-      <nav className="pl-app-nav" aria-label="页面">
+    <div className="pl-app" data-page={route}>
+      <StatusBar gamepad={gamepad} syncUncertain={files.syncUncertain} />
+      <StopResultBanner gamepad={gamepad} />
+      <nav className="pl-app-nav" aria-label="页面" inert={files.question !== null}>
         {ROUTES.map((r) => (
           <a key={r.id} href={href(r.id)} aria-current={r.id === route ? "page" : undefined}>
             {r.title}
           </a>
         ))}
       </nav>
-      <main className="pl-app-main">
+      <main className="pl-app-main" inert={files.question !== null}>
         <h1 ref={heading} tabIndex={-1}>
           {title}
         </h1>
         {pages[route]}
       </main>
+      {files.question && <UnsavedDialog question={files.question} />}
     </div>
   );
 }

@@ -1,0 +1,305 @@
+[
+  {
+    "status": "saved",
+    "workspace": {
+      "blueprint": {
+        "bounds": {
+          "min": [
+            0,
+            0,
+            0
+          ],
+          "size": [
+            10,
+            1,
+            10
+          ]
+        },
+        "catalogId": "pokopia-original-sample",
+        "catalogVersion": "1.0.0-sample",
+        "check": {
+          "catalogMatches": true,
+          "errorCount": 0,
+          "errors": [],
+          "level": "offline_sample",
+          "reasons": [],
+          "state": "checked"
+        },
+        "entityCount": 0,
+        "fileName": "blueprint_m1_ground_10x10.json",
+        "fillCount": 1,
+        "materialCount": 1,
+        "materials": [
+          {
+            "name": "红砖方块",
+            "placeableId": "blk_brick",
+            "quantity": "100"
+          }
+        ],
+        "parts": [
+          {
+            "kind": "fill",
+            "label": "填充 1",
+            "min": [
+              0,
+              0,
+              0
+            ],
+            "name": "红砖方块",
+            "placeableId": "blk_brick",
+            "rotationDeg": 0,
+            "size": [
+              10,
+              1,
+              10
+            ]
+          }
+        ],
+        "zoneCount": 0
+      },
+      "catalog": {
+        "catalogId": "pokopia-original-sample",
+        "catalogVersion": "1.0.0-sample",
+        "entries": [
+          {
+            "acquisitionStatus": "craftable",
+            "category": "方块",
+            "disambiguation": null,
+            "id": "blk_brick",
+            "name": "红砖方块",
+            "placeable": {
+              "autoBuildSupported": true,
+              "size": [
+                1,
+                1,
+                1
+              ],
+              "verification": "sample_declared"
+            }
+          },
+          {
+            "acquisitionStatus": "craftable",
+            "category": "方块",
+            "disambiguation": null,
+            "id": "blk_paint_tile",
+            "name": "彩绘花砖",
+            "placeable": {
+              "autoBuildSupported": true,
+              "size": [
+                1,
+                1,
+                1
+              ],
+              "verification": "sample_declared"
+            }
+          },
+          {
+            "acquisitionStatus": "craftable",
+            "category": "装饰",
+            "disambiguation": "普通款",
+            "id": "decor_stone_dup",
+            "name": "石灯笼",
+            "placeable": {
+              "autoBuildSupported": true,
+              "size": [
+                1,
+                2,
+                1
+              ],
+              "verification": "sample_declared"
+            }
+          },
+          {
+            "acquisitionStatus": "craftable",
+            "category": "装饰",
+            "disambiguation": "青苔款",
+            "id": "decor_stone_dup_2",
+            "name": "石灯笼",
+            "placeable": {
+              "autoBuildSupported": true,
+              "size": [
+                1,
+                2,
+                1
+              ],
+              "verification": "sample_declared"
+            }
+          },
+          {
+            "acquisitionStatus": "craftable",
+            "category": "家具",
+            "disambiguation": null,
+            "id": "furn_bench_2x1x1",
+            "name": "旋转长椅",
+            "placeable": {
+              "autoBuildSupported": true,
+              "size": [
+                2,
+                1,
+                1
+              ],
+              "verification": "sample_declared"
+            }
+          },
+          {
+            "acquisitionStatus": "craftable",
+            "category": "家具",
+            "disambiguation": null,
+            "id": "furn_table_2x1x2",
+            "name": "长木桌",
+            "placeable": {
+              "autoBuildSupported": true,
+              "size": [
+                2,
+                1,
+                2
+              ],
+              "verification": "sample_declared"
+            }
+          },
+          {
+            "acquisitionStatus": "craftable",
+            "category": "栅栏",
+            "disambiguation": null,
+            "id": "path_fence_link",
+            "name": "可拼接木栅栏",
+            "placeable": {
+              "autoBuildSupported": true,
+              "size": [
+                1,
+                1,
+                1
+              ],
+              "verification": "sample_declared"
+            }
+          },
+          {
+            "acquisitionStatus": "external_or_unmapped",
+            "category": "套组",
+            "disambiguation": null,
+            "id": "set_gazebo_01",
+            "name": "凉亭套组",
+            "placeable": {
+              "autoBuildSupported": false,
+              "size": [
+                3,
+                3,
+                3
+              ],
+              "verification": "unverified"
+            }
+          },
+          {
+            "acquisitionStatus": "external_or_unmapped",
+            "category": "照明",
+            "disambiguation": null,
+            "id": "wall_lamp_01",
+            "name": "复古壁灯",
+            "placeable": {
+              "autoBuildSupported": false,
+              "size": [
+                1,
+                1,
+                1
+              ],
+              "verification": "unverified"
+            }
+          },
+          {
+            "acquisitionStatus": "craftable",
+            "category": "料理",
+            "disambiguation": null,
+            "id": "dish_pure_cycle",
+            "name": "永动料理",
+            "placeable": null
+          },
+          {
+            "acquisitionStatus": "craftable",
+            "category": "料理",
+            "disambiguation": null,
+            "id": "dish_soup",
+            "name": "田园浓汤",
+            "placeable": null
+          },
+          {
+            "acquisitionStatus": "craftable",
+            "category": "料理",
+            "disambiguation": null,
+            "id": "dish_stew",
+            "name": "循味炖菜",
+            "placeable": null
+          },
+          {
+            "acquisitionStatus": "external_or_unmapped",
+            "category": "杂项",
+            "disambiguation": "仅示例",
+            "id": "item_unmapped_relic",
+            "name": "古代陶片",
+            "placeable": null
+          },
+          {
+            "acquisitionStatus": "base_material",
+            "category": "食材",
+            "disambiguation": null,
+            "id": "mat_flour",
+            "name": "面粉",
+            "placeable": null
+          },
+          {
+            "acquisitionStatus": "base_material",
+            "category": "食材",
+            "disambiguation": null,
+            "id": "mat_herb",
+            "name": "香草",
+            "placeable": null
+          },
+          {
+            "acquisitionStatus": "craftable",
+            "category": "材料",
+            "disambiguation": null,
+            "id": "mat_plank",
+            "name": "加工木板",
+            "placeable": null
+          },
+          {
+            "acquisitionStatus": "base_material",
+            "category": "材料",
+            "disambiguation": null,
+            "id": "mat_resin",
+            "name": "打印树脂",
+            "placeable": null
+          },
+          {
+            "acquisitionStatus": "base_material",
+            "category": "材料",
+            "disambiguation": null,
+            "id": "mat_stone",
+            "name": "石材",
+            "placeable": null
+          },
+          {
+            "acquisitionStatus": "base_material",
+            "category": "材料",
+            "disambiguation": null,
+            "id": "mat_wood",
+            "name": "木材",
+            "placeable": null
+          }
+        ],
+        "fileName": "catalog.sample.json",
+        "recipeCount": 13
+      }
+    }
+  },
+  {
+    "status": "cancelled"
+  },
+  {
+    "failure": {
+      "code": "file_write_failed",
+      "detail": "",
+      "fileName": ""
+    },
+    "status": "failed"
+  }
+]

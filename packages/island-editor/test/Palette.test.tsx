@@ -41,7 +41,9 @@ let root: Root;
 let container: HTMLElement;
 
 afterEach(() => {
-  root?.unmount();
+  act(() => {
+    root?.unmount();
+  });
   container?.remove();
 });
 

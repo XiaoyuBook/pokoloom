@@ -54,7 +54,7 @@ export interface SessionState {
   readonly grab: Vec3 | null;
   readonly preview: Preview | null;
   readonly notice: Notice | null;
-  /** 有未导出的修改。 */
+  /** 有未保存的修改。 */
   readonly dirty: boolean;
 }
 
@@ -298,6 +298,14 @@ export class EditorSession {
     for (let i = 0; i < (direction === 1 ? 1 : 3); i++) {
       drafts = drafts.map(({ piece, box }) => ({ piece, box: rotateBoxInside(box, size) }));
       size = vec(size.z, size.y, size.x);
+    }
+    for (const { piece } of drafts) {
+      const placeable = plan.catalog.placeables.get(piece.placeableId)!;
+      const next = turn(piece.rotation, direction);
+      if (!rotationAllowed(placeable, next) && !same(placeable.boundsByRotation[piece.rotation], placeable.boundsByRotation[next])) {
+        this.#fail(`「${placeable.name}」不能转到该角度`);
+        return;
+      }
     }
     this.#replaceSelection(
       drafts.map(({ piece, box }) => {

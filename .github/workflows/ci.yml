@@ -97,7 +97,15 @@ jobs:
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: ${{ matrix.dir }}/package-lock.json
+          # apps/desktop also installs the two component packages it links to.
+          cache-dependency-path: |
+            ${{ matrix.dir }}/package-lock.json
+            ${{ matrix.dir == 'apps/desktop' && 'packages/*/package-lock.json' || '' }}
+      # The desktop app imports the packages' dist/, which is not committed.
+      - name: Build component packages
+        if: matrix.dir == 'apps/desktop' && steps.detect.outputs.exists == 'true'
+        working-directory: ${{ matrix.dir }}
+        run: npm run build:packages
       - if: steps.detect.outputs.exists == 'true'
         working-directory: ${{ matrix.dir }}
         run: npm ci
@@ -135,12 +143,15 @@ jobs:
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: apps/desktop/package-lock.json
+          cache-dependency-path: |
+            apps/desktop/package-lock.json
+            packages/*/package-lock.json
       # The Tauri macros read the built frontend at compile time.
       - name: Build frontend
         if: steps.detect.outputs.exists == 'true'
         working-directory: apps/desktop
         run: |
+          npm run build:packages
           npm ci
           npm run build
       - name: Install toolchain from rust-toolchain.toml

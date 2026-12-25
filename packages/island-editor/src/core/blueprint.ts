@@ -67,6 +67,7 @@ export const fromBox = (b: BoxJson): Box => ({ min: fromPoint(b.min), size: from
 const U32_MAX = 0xffff_ffff;
 const ID = /^[a-z0-9][a-z0-9._-]*$/;
 const UID = /^[A-Za-z0-9._-]+$/;
+export const MAX_UID_BYTES = 128;
 const COLOR = /^#[0-9a-fA-F]{6}$/;
 // 与 loom_core 的红线相同：禁止网址和媒体文件引用。
 const MEDIA =
@@ -158,6 +159,12 @@ export function parseBlueprint(source: string): BlueprintJson {
   const raw = parseStrictJson(source, (message) => new BlueprintError("$", message), {
     strictIntegers: true,
   });
+  return readBlueprint(raw);
+}
+
+/** Validate an already decoded blueprint received over a trusted IPC boundary.
+ * Keeping this separate avoids serialising the same blueprint just to reopen it. */
+export function readBlueprint(raw: unknown): BlueprintJson {
   const root = object(
     raw,
     "$",
@@ -195,14 +202,14 @@ export function parseBlueprint(source: string): BlueprintJson {
       const attach =
         "attach" in o ? object(o.attach, `${p}.attach`, ["entity_uid", "socket"]) : null;
       return {
-        uid: text(o.uid, `${p}.uid`, UID),
+        uid: boundedUid(o.uid, `${p}.uid`),
         placeable_id: text(o.placeable_id, `${p}.placeable_id`),
         at: point(o.at, `${p}.at`),
         rotation_deg: rotation(o.rotation_deg, `${p}.rotation_deg`),
         paint: "paint" in o ? paint(o.paint, `${p}.paint`) : [],
         ...(attach && {
           attach: {
-            entity_uid: text(attach.entity_uid, `${p}.attach.entity_uid`),
+            entity_uid: boundedUid(attach.entity_uid, `${p}.attach.entity_uid`),
             socket: text(attach.socket, `${p}.attach.socket`),
           },
         }),
@@ -210,7 +217,7 @@ export function parseBlueprint(source: string): BlueprintJson {
           fine_offset: point(o.fine_offset, `${p}.fine_offset`, -0x8000_0000, 0x7fff_ffff),
         }),
         ...("support_entity_uid" in o && {
-          support_entity_uid: text(o.support_entity_uid, `${p}.support_entity_uid`),
+          support_entity_uid: boundedUid(o.support_entity_uid, `${p}.support_entity_uid`),
         }),
       };
     }),
@@ -225,3 +232,11 @@ export function parseBlueprint(source: string): BlueprintJson {
 }
 
 export const writeBlueprint = (b: BlueprintJson): string => `${JSON.stringify(b, null, 2)}\n`;
+
+function boundedUid(value: unknown, path: string): string {
+  const result = text(value, path, UID);
+  if (new TextEncoder().encode(result).byteLength > MAX_UID_BYTES) {
+    throw new BlueprintError(path, `uid length exceeds ${MAX_UID_BYTES} bytes`);
+  }
+  return result;
+}

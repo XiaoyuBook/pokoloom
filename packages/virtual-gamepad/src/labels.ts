@@ -1,0 +1,69 @@
+import type { StopResult } from "./client.ts";
+import type { SessionView } from "./session.ts";
+
+/** 连接与急停的措辞。宿主的常驻状态栏也用它，两处说法才会一致。 */
+
+const CONNECTION_LABELS = {
+  disconnected: "未连接",
+  connecting: "正在连接",
+  connected: "已连接",
+  stopped: "急停后已停用",
+} as const;
+
+export interface ConnectionSummary {
+  readonly state: keyof typeof CONNECTION_LABELS;
+  readonly label: string;
+}
+
+export function describeConnection({ controller: { connection }, stop }: SessionView): ConnectionSummary {
+  // 急停之后连接可能仍在，但必须重新连接才能继续。
+  const state = connection === "connected" && stop !== null ? "stopped" : connection;
+  return { state, label: CONNECTION_LABELS[state] };
+}
+
+export interface StopButtonState {
+  readonly disabled: boolean;
+  readonly busy: boolean;
+  readonly label: string;
+}
+
+/** 急停按钮能不能按、下方写什么。 */
+export function describeStopButton({ controller: { connection }, stop }: SessionView): StopButtonState {
+  const busy = stop?.phase === "pending";
+  const disabled = connection === "disconnected";
+  return { disabled, busy, label: disabled ? "未连接" : busy ? "正在发送" : "松键并停用" };
+}
+
+const STOP_TEXT: Record<StopResult, { title: string; next: string }> = {
+  firmwareProcessed: {
+    title: "固件已处理松键",
+    next: "这不代表游戏已收到，请看游戏画面确认。",
+  },
+  hostWritten: {
+    title: "松键指令已写出，固件没有回应",
+    next: "不能确定按键已松开。请看游戏画面，如果还在动，断开设备电源。",
+  },
+  unconfirmed: {
+    title: "无法确认是否松键",
+    next: "设备可能仍按着键。请立即断开设备电源，再重新连接。",
+  },
+};
+const CAUSE_TEXT = { emergencyStop: "急停", disconnect: "断开", linkLost: "连接中断" } as const;
+
+export interface StopReport {
+  readonly result: StopResult | "pending";
+  readonly title: string;
+  readonly next: string;
+}
+
+/** 急停、断开或断线之后该告诉用户什么。主动断开且一切正常时返回 null。 */
+export function describeStop({ stop }: SessionView): StopReport | null {
+  if (stop === null) return null;
+  if (stop.phase === "pending") {
+    return { result: "pending", title: "急停：正在等待设备回应", next: "还不能确定按键已松开。" };
+  }
+  const { cause, result } = stop;
+  if (cause === "disconnect" && result === "firmwareProcessed") return null;
+  const { title, next } = STOP_TEXT[result];
+  return { result, title: `${CAUSE_TEXT[cause]}：${title}`, next };
+}

@@ -24,7 +24,7 @@ export function SelectionPanel({ session }: { session: EditorSession }) {
           </dd>
           <dt>占地</dt>
           <dd>
-            宽 {box.size.x} 深 {box.size.z} 高 {box.size.y}
+            宽 {box.size.x} 高 {box.size.y} 深 {box.size.z}
           </dd>
           <dt>朝向</dt>
           <dd>{only.rotation}°</dd>
@@ -75,7 +75,7 @@ export function StatusBar({ session }: { session: EditorSession }) {
       </span>
       {preview && preview.kind !== "place" && (
         <span>
-          范围 {preview.box.size.x}×{preview.box.size.z}×{preview.box.size.y}
+          范围 {preview.box.size.x}×{preview.box.size.y}×{preview.box.size.z}
         </span>
       )}
       <span className="pl-legend">
@@ -93,8 +93,8 @@ export function StatusBar({ session }: { session: EditorSession }) {
         )}
       </span>
       <span className="pl-status-end">
-        {plan.pieces.size.toLocaleString("en")} 个物件，范围 {size.x}×{size.z}×{size.y}
-        {dirty && "，未导出"}
+        {plan.pieces.size.toLocaleString("en")} 个物件，范围 {size.x}×{size.y}×{size.z}
+        {dirty && "，未保存"}
       </span>
     </footer>
   );
@@ -134,14 +134,17 @@ export function PackReport({
 export function NewPlanDialog({
   session,
   dialog,
+  onCreate,
 }: {
   session: EditorSession;
   dialog: RefObject<HTMLDialogElement | null>;
+  /** 宿主接管新建。不传时在当前会话里替换。 */
+  onCreate?: ((plan: Plan) => void) | undefined;
 }) {
-  const [size, setSize] = useState({ x: 24, z: 24, y: 8 });
+  const [size, setSize] = useState({ x: 24, y: 8, z: 24 });
   const [error, setError] = useState<string | null>(null);
   const { limits, catalog } = session.state.plan;
-  const field = (key: "x" | "z" | "y", label: string, max: number) => (
+  const field = (key: "x" | "y" | "z", label: string, max: number) => (
     <label>
       {label}
       <input
@@ -162,7 +165,9 @@ export function NewPlanDialog({
         onSubmit={(e) => {
           try {
             const box = { min: vec(0, 0, 0), size: vec(size.x, size.y, size.z) };
-            session.replace(new Plan(catalog, box, [], undefined, limits));
+            const plan = new Plan(catalog, box, [], undefined, limits);
+            if (onCreate) onCreate(plan);
+            else session.replace(plan);
             setError(null);
           } catch (cause) {
             e.preventDefault();
@@ -173,10 +178,10 @@ export function NewPlanDialog({
         <h3>新建规划</h3>
         <div className="pl-dialog-fields">
           {field("x", "宽", limits.side)}
-          {field("z", "深", limits.side)}
           {field("y", "高", limits.height)}
+          {field("z", "深", limits.side)}
         </div>
-        <p className="pl-muted">单位为格。当前规划会被替换，可用撤销找回。</p>
+        <p className="pl-muted">单位为格。当前规划会被替换，{onCreate ? "有未保存的改动时会先询问" : "可用撤销找回"}。</p>
         {error && <p role="alert">{error}</p>}
         <div className="pl-dialog-actions">
           <button type="button" className="pl-button" onClick={() => dialog.current?.close()}>

@@ -1,14 +1,43 @@
 /** 前端调用桌面后端的唯一入口。实验性接口，见 `types.ts`。 */
 import { invoke, isTauri } from "@tauri-apps/api/core";
-import type { FileKind, OpenOutcome, Workspace } from "./types";
+import type { FileKind, OpenOutcome, SaveOutcome, Snapshot } from "./types";
 
 export type * from "./types";
+export { createController } from "./controller";
 
 /** 在普通浏览器中打开时为 false，此时不能调用下面的命令。 */
 export const hasBackend = (): boolean => isTauri();
 
-export const getWorkspace = (): Promise<Workspace> => invoke("get_workspace");
+export const getSnapshot = (): Promise<Snapshot> => invoke("get_snapshot");
 
 /** 弹出系统对话框选文件，读取和校验都在 Rust 端完成。 */
 export const openFile = (kind: FileKind): Promise<OpenOutcome> =>
   invoke(kind === "catalog" ? "open_catalog" : "open_blueprint");
+
+/** 关闭当前蓝图，开始一份还没有文件的新规划。 */
+export const closeBlueprint = (): Promise<Snapshot> => invoke("close_blueprint");
+
+/** 由 Rust 端校验、选位置并写入。成功后，写入的文件就是当前蓝图。 */
+export const saveBlueprint = (text: string): Promise<SaveOutcome> => invoke("save_blueprint", { text });
+
+/** 页面加载或刷新后向后端申请新的关闭保护会话编号。 */
+export const beginCloseSession = (): Promise<number> => invoke("begin_close_session");
+
+/** 告诉后端有没有未保存的改动，关闭窗口时据此提示。 */
+export const setUnsaved = (epoch: number, revision: number, unsaved: boolean): Promise<void> =>
+  invoke("set_unsaved", { epoch, revision, unsaved });
+export const markUnsavedSyncUnknown = (epoch: number): Promise<void> =>
+  invoke("mark_unsaved_sync_unknown", { epoch });
+export const confirmCloseState = (
+  token: number,
+  epoch: number,
+  revision: number,
+  unsaved: boolean,
+): Promise<void> => invoke("confirm_close_state", { token, epoch, revision, unsaved });
+
+/** 选择素材包文件夹。返回读取时要用的编号，取消时为 null。 */
+export const openAssetPack = (): Promise<number | null> => invoke("open_asset_pack");
+
+/** 读取包内文件。失败时以错误码拒绝。 */
+export const readAssetPackFile = (pack: number, path: string): Promise<ArrayBuffer> =>
+  invoke("read_asset_pack_file", { pack, path });

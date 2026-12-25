@@ -39,6 +39,29 @@ describe("与 loom_core 对照", () => {
     expect(() => parseBlueprint(source)).toThrow("规范整数");
   });
 
+  it("实体 uid 严格执行 128 字节上限且不回显超长内容", () => {
+    const withUid = (uid: string) =>
+      JSON.stringify({
+        schema_version: "1.0.0",
+        catalog_ref: { catalog_id: "synthetic-sizes", catalog_version: "1" },
+        bounds: { min: { width_x: 0, height_y: 0, depth_z: 0 }, size: { width_x: 2, height_y: 1, depth_z: 2 } },
+        fills: [],
+        entities: [{ uid, placeable_id: "none_1x1x1", at: { width_x: 0, height_y: 0, depth_z: 0 }, rotation_deg: 0 }],
+        zones: [],
+      });
+    const ok = "a".repeat(128);
+    const over = "a".repeat(129);
+    expect(() => parseBlueprint(withUid(ok))).not.toThrow();
+    try {
+      parseBlueprint(withUid(over));
+      expect.unreachable("129 字节 uid 必须被拒绝");
+    } catch (error) {
+      expect(error).toBeInstanceOf(BlueprintError);
+      expect((error as Error).message).toMatch(/128/);
+      expect((error as Error).message).not.toContain(over);
+    }
+  });
+
   it.each(loomCore.occupancy)("$id 转到 $rotation° 时占格一致", ({ id, rotation, at, cells }) => {
     const placeable = catalog.placeables.get(id)!;
     const origin = vec(at[0]!, at[1]!, at[2]!);

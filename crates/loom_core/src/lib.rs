@@ -4,6 +4,7 @@
 
 pub mod blueprint;
 pub mod catalog;
+pub mod codes;
 mod json;
 mod overlap;
 

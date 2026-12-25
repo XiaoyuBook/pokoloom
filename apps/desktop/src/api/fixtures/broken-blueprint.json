@@ -20,17 +20,17 @@
       {
         "code": "paint_slot_invalid",
         "detail": "part does not support the requested color or pattern",
-        "path": "entities[0](bench-0).paint[0]"
+        "path": "entities[0].paint[0]"
       },
       {
         "code": "placeable_missing",
         "detail": "expected a non-empty ID of a catalog placeable",
-        "path": "entities[2](bench-2).placeable_id"
+        "path": "entities[2].placeable_id"
       },
       {
         "code": "geometry_conflict",
-        "detail": "GridBox { min: Point { width_x: 3, height_y: 0, depth_z: 2 }, size: Dimensions { width_x: 1, height_y: 1, depth_z: 2 } } overlaps entities[3](bench-3) GridBox { min: Point { width_x: 3, height_y: 0, depth_z: 3 }, size: Dimensions { width_x: 1, height_y: 1, depth_z: 2 } }",
-        "path": "entities[1](bench-1)"
+        "detail": "GridBox { min: Point { width_x: 3, height_y: 0, depth_z: 2 }, size: Dimensions { width_x: 1, height_y: 1, depth_z: 2 } } overlaps entities[3] GridBox { min: Point { width_x: 3, height_y: 0, depth_z: 3 }, size: Dimensions { width_x: 1, height_y: 1, depth_z: 2 } }",
+        "path": "entities[1]"
       }
     ],
     "level": "view_only",
@@ -42,6 +42,7 @@
   "entityCount": 4,
   "fileName": "broken.json",
   "fillCount": 0,
+  "materialCount": 2,
   "materials": [
     {
       "name": "旋转长椅",

@@ -1,4 +1,4 @@
-use crate::json;
+use crate::{codes::IssueCode, json};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
@@ -13,17 +13,17 @@ pub struct CatalogError {
     pub message: String,
 }
 impl CatalogError {
-    fn format(code: &'static str, context: impl Into<String>) -> Self {
+    fn format(code: IssueCode, context: impl Into<String>) -> Self {
         Self {
             class: "format",
-            code,
+            code: code.as_str(),
             message: context.into(),
         }
     }
-    fn compliance(code: &'static str, context: impl Into<String>) -> Self {
+    fn compliance(code: IssueCode, context: impl Into<String>) -> Self {
         Self {
             class: "compliance",
-            code,
+            code: code.as_str(),
             message: context.into(),
         }
     }
@@ -216,7 +216,7 @@ pub struct Names {
     pub en: Option<String>,
 }
 type Check = Result<(), CatalogError>;
-fn require(ok: bool, code: &'static str, context: &str) -> Check {
+fn require(ok: bool, code: IssueCode, context: &str) -> Check {
     if ok {
         Ok(())
     } else {
@@ -224,7 +224,7 @@ fn require(ok: bool, code: &'static str, context: &str) -> Check {
     }
 }
 fn schema(ok: bool, context: &str) -> Check {
-    require(ok, "schema_key_mismatch", context)
+    require(ok, IssueCode::SchemaKeyMismatch, context)
 }
 fn blank(s: &str) -> bool {
     s.trim().is_empty()
@@ -263,12 +263,12 @@ impl Source {
         };
         require(
             valid && valid_id(&self.source_id) && !blank(&self.name) && !blank(&self.license),
-            "source_identity_mismatch",
+            IssueCode::SourceIdentityMismatch,
             "sources",
         )?;
         if reserved_id && self.license != "GPL-3.0-only" {
             return Err(CatalogError::compliance(
-                "license_mismatch",
+                IssueCode::LicenseMismatch,
                 "sources.license",
             ));
         }
@@ -280,23 +280,23 @@ fn provenance<'a>(
     p: &Provenance,
     unknown: &BTreeMap<String, Value>,
 ) -> Result<&'a Source, CatalogError> {
-    let source = *sources
-        .get(p.source_id.as_str())
-        .ok_or_else(|| CatalogError::format("source_identity_mismatch", "provenance.source_id"))?;
+    let source = *sources.get(p.source_id.as_str()).ok_or_else(|| {
+        CatalogError::format(IssueCode::SourceIdentityMismatch, "provenance.source_id")
+    })?;
     schema(
         !p.source_record_id.is_empty(),
         "provenance.source_record_id",
     )?;
     if source.license != p.license {
         return Err(CatalogError::compliance(
-            "license_mismatch",
+            IssueCode::LicenseMismatch,
             "provenance.license",
         ));
     }
     // All three static allowlists are empty in 1.0.0. Never echo unknown keys or values.
     if !unknown.is_empty() {
         return Err(CatalogError::compliance(
-            "unknown_field_forbidden",
+            IssueCode::UnknownFieldForbidden,
             "unknown_fields",
         ));
     }
@@ -320,7 +320,7 @@ impl Placeable {
         )?;
         require(
             u64::from(d.width).checked_mul(u64::from(d.depth)) == Some(self.footprint_cells),
-            "footprint_mismatch",
+            IssueCode::FootprintMismatch,
             &self.id,
         )?;
         let r = &self.rotation;
@@ -329,11 +329,16 @@ impl Placeable {
             "2_way" => Some(&[0, 90]),
             "4_way" => Some(&[0, 90, 180, 270]),
             "unknown" => None,
-            _ => return Err(CatalogError::format("rotation_mode_mismatch", &self.id)),
+            _ => {
+                return Err(CatalogError::format(
+                    IssueCode::RotationModeMismatch,
+                    &self.id,
+                ));
+            }
         };
         require(
             r.allowed_rotations.as_deref() == allowed,
-            "rotation_mode_mismatch",
+            IssueCode::RotationModeMismatch,
             &self.id,
         )?;
         let turned = Dimensions {
@@ -346,7 +351,7 @@ impl Placeable {
                 let swap = r.mode != "none" && matches!(angle, "90" | "270");
                 r.bounds_by_deg.get(angle) == Some(if swap { &turned } else { d })
             });
-        require(valid, "rotation_bounds_mismatch", &self.id)?;
+        require(valid, IssueCode::RotationBoundsMismatch, &self.id)?;
         for parts in [&self.paint_parts, &self.pattern_parts] {
             schema(
                 !parts.contains(&0) && parts.windows(2).all(|w| w[0] < w[1]),
@@ -366,7 +371,7 @@ impl Placeable {
         let evidence = match (source.kind.as_str(), self.verification.level.as_str()) {
             ("original_sample", "sample_declared") | ("upstream_pinned", "hardware_l4") => true,
             (_, "unverified" | "upstream_static") => false,
-            _ => return Err(CatalogError::format("permission_matrix", &self.id)),
+            _ => return Err(CatalogError::format(IssueCode::PermissionMatrix, &self.id)),
         };
         let valid = if ps.auto_build_supported {
             evidence
@@ -390,7 +395,7 @@ impl Placeable {
                         | "special_other"
                 )
         };
-        require(valid, "permission_matrix", &self.id)
+        require(valid, IssueCode::PermissionMatrix, &self.id)
     }
 }
 
@@ -398,13 +403,16 @@ impl Catalog {
     pub fn from_json_bytes(bytes: &[u8]) -> Result<Self, CatalogError> {
         Self::from_json_str(
             std::str::from_utf8(bytes)
-                .map_err(|_| CatalogError::format("invalid_json", "UTF-8"))?,
+                .map_err(|_| CatalogError::format(IssueCode::InvalidJson, "UTF-8"))?,
         )
     }
     pub fn from_json_str(text: &str) -> Result<Self, CatalogError> {
         let raw = json::parse(text).map_err(|code| CatalogError::format(code, "catalog JSON"))?;
         if json::redline(&raw) {
-            return Err(CatalogError::compliance("redline_url_media", "catalog"));
+            return Err(CatalogError::compliance(
+                IssueCode::RedlineUrlMedia,
+                "catalog",
+            ));
         }
         // A non-string asset key is a compliance violation, not a serde type error.
         for table in ["items", "placeables"] {
@@ -413,12 +421,12 @@ impl Catalog {
                     .get("asset_key")
                     .is_some_and(|k| !k.as_str().is_some_and(asset_key))
                 {
-                    return Err(CatalogError::compliance("asset_key_invalid", table));
+                    return Err(CatalogError::compliance(IssueCode::AssetKeyInvalid, table));
                 }
             }
         }
         let data = serde_json::from_value(raw)
-            .map_err(|e| CatalogError::format("schema_key_mismatch", e.to_string()))?;
+            .map_err(|e| CatalogError::format(IssueCode::SchemaKeyMismatch, e.to_string()))?;
         let catalog = Catalog(data);
         catalog.validate()?;
         Ok(catalog)
@@ -440,20 +448,20 @@ impl Catalog {
                 && cs.units == "grid_cell"
                 && cs.rotations_deg == [0, 90, 180, 270]
                 && cs.rotation_axis == "y_cw",
-            "coordinate_system_mismatch",
+            IssueCode::CoordinateSystemMismatch,
             "coordinate_system",
         )?;
         let mut sources = BTreeMap::new();
         require(
             !self.sources.is_empty(),
-            "source_identity_mismatch",
+            IssueCode::SourceIdentityMismatch,
             "sources",
         )?;
         for s in &self.sources {
             s.validate()?;
             require(
                 sources.insert(s.source_id.as_str(), s).is_none(),
-                "source_identity_mismatch",
+                IssueCode::SourceIdentityMismatch,
                 "source_id",
             )?;
         }
@@ -493,7 +501,7 @@ impl Catalog {
             schema(!id.is_empty() && !oid.is_empty(), "id")?;
             require(
                 entries.insert(id, recipes).is_none() && official.insert(oid),
-                "cross_table_duplicate_id",
+                IssueCode::CrossTableDuplicateId,
                 id,
             )?;
             schema(
@@ -509,7 +517,7 @@ impl Catalog {
             )?;
             require(
                 recipes.iter().all(|r| !blank(r)) && recipes.windows(2).all(|w| w[0] < w[1]),
-                "recipe_index_mismatch",
+                IssueCode::RecipeIndexMismatch,
                 id,
             )?;
             let valid = if recipes.is_empty() {
@@ -517,7 +525,7 @@ impl Catalog {
             } else {
                 status == "craftable"
             };
-            require(valid, "acquisition_recipe_mismatch", id)?;
+            require(valid, IssueCode::AcquisitionRecipeMismatch, id)?;
         }
         let mut ids = BTreeSet::new();
         let mut outputs: BTreeMap<&String, Vec<&String>> = BTreeMap::new();
@@ -531,7 +539,7 @@ impl Catalog {
             )?;
             require(
                 ids.insert(&r.id) && entries.contains_key(&r.output_item_id),
-                "recipe_index_mismatch",
+                IssueCode::RecipeIndexMismatch,
                 &r.id,
             )?;
             provenance(&sources, &r.provenance, &r.unknown_fields)?;
@@ -557,7 +565,11 @@ impl Catalog {
         for (id, index) in entries {
             let mut expected = outputs.remove(id).unwrap_or_default();
             expected.sort_unstable();
-            require(index.iter().eq(expected), "recipe_index_mismatch", id)?;
+            require(
+                index.iter().eq(expected),
+                IssueCode::RecipeIndexMismatch,
+                id,
+            )?;
         }
         Ok(())
     }
