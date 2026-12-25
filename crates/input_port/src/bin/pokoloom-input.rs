@@ -587,6 +587,7 @@ fn main() -> ExitCode {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use input_port::policy::Request;
     use input_port::session::Fault;
     const LIMITS: &str = "--route mouse --place-button R --place-hold-ms 45 --max-move-ms 500 \
         --max-axis 900 --max-nudge 12000 --mouse-gain 240";
@@ -674,5 +675,36 @@ mod tests {
             assert_eq!(code(StopResult::HostWritten), expected);
             assert_eq!(code(StopResult::FirmwareProcessed), expected);
         }
+    }
+    #[test]
+    fn skipped_boundary_30ms_vs_29ms_aborts_following_actions() {
+        let limits = Limits {
+            place_button: Button::A,
+            place_hold: Duration::from_millis(45),
+            max_move: Duration::from_secs(1),
+            max_axis: 900,
+            max_nudge: 12000,
+            mouse_gain: 240,
+        };
+        let period = Duration::from_millis(15);
+        let steer = Request::Steer(Stick {
+            x: 50,
+            y: 0,
+            hold: Duration::from_millis(30),
+        });
+        assert_eq!(
+            limits.authorize(Route::Mouse, steer, period, None).unwrap(),
+            Some(Duration::from_millis(30))
+        );
+        let too_short = Request::Steer(Stick {
+            x: 50,
+            y: 0,
+            hold: Duration::from_millis(29),
+        });
+        assert_eq!(
+            limits.authorize(Route::Mouse, too_short, period, None),
+            Err(PolicyError::TooShort)
+        );
+        assert!(matches!(Next::Failed, Next::Failed));
     }
 }

@@ -34,6 +34,13 @@ fn steer(hold: u64) -> Request {
         hold: ms(hold),
     })
 }
+fn pan(hold: u64) -> Request {
+    Request::Pan(Stick {
+        x: 900,
+        y: -300,
+        hold: ms(hold),
+    })
+}
 
 struct Rig {
     s: Session,
@@ -181,6 +188,119 @@ const SPOILED_PREFACE: Report = Report {
     right: (128, 0xA5),
     ..Report::NEUTRAL
 };
+
+fn pending_automatic_release() -> (Rig, Lease) {
+    let (mut r, lease) = Rig::ready();
+    r.request(&lease, steer(40)).unwrap();
+    let start = r.d.now();
+    r.run(ms(39));
+    r.d.advance_to(start + ms(40));
+    assert!(r.step());
+    assert!(r.step());
+    assert_eq!(r.s.state(), State::Releasing);
+    (r, lease)
+}
+
+#[test]
+fn regression_lost_release_byte_keeps_control_unresolved_until_reply_read() {
+    let (mut r, lease) = Rig::ready();
+    r.request(&lease, place(1)).unwrap();
+    let start = r.d.now();
+    r.run(ms(44));
+    r.d.inject(Injection::LoseByte(7));
+    r.d.advance_to(start + ms(45));
+    assert!(r.step());
+    assert_eq!(r.s.state(), State::Releasing);
+    assert_eq!(r.request(&lease, steer(40)), Err(Error::Busy));
+    assert!(r.step());
+    assert_eq!(r.s.state(), State::Releasing);
+    assert!(r.s.next_io(start + ms(100)).is_none());
+    let read_from = r.d.now();
+    let bytes = r.d.read_at(read_from).unwrap();
+    r.s.on_bytes(r.link, &bytes, read_from);
+    assert_eq!(r.s.state(), State::Stopping);
+    r.run(ms(200));
+    assert_eq!(r.s.state(), State::Invalid(Fault::UnexpectedReply));
+    assert_eq!(r.d.report(), Report::NEUTRAL);
+}
+
+#[test]
+fn property_lost_release_bytes_block_automation_and_manual_interleavings() {
+    for (request, hold) in [(steer(40), 40), (pan(40), 40), (place(1), 45)] {
+        for lost in 0..8 {
+            let (mut r, lease) = Rig::ready();
+            r.request(&lease, request).unwrap();
+            let start = r.d.now();
+            r.run(ms(hold - 1));
+            r.d.inject(Injection::LoseByte(lost));
+            r.d.advance_to(start + ms(hold));
+            assert!(r.step());
+            assert_eq!(r.s.state(), State::Releasing);
+            assert_eq!(r.request(&lease, steer(40)), Err(Error::Busy));
+            assert!(r.step());
+            assert!(r.s.next_io(start + ms(hold + 80)).is_none());
+            let read_from = r.d.now();
+            let bytes = r.d.read_at(read_from).unwrap();
+            r.s.on_bytes(r.link, &bytes, read_from);
+            assert_eq!(r.s.state(), State::Stopping);
+            r.run(ms(200));
+            assert_eq!(r.s.state(), State::Invalid(Fault::UnexpectedReply));
+            assert_eq!(r.d.report(), Report::NEUTRAL);
+        }
+    }
+}
+
+#[test]
+fn release_window_requires_real_late_read_and_preserves_lease_contract() {
+    let (mut r, lease) = pending_automatic_release();
+    let release_at = r.d.now();
+    assert_eq!(r.request(&lease, steer(40)), Err(Error::Busy));
+    let first = r.d.read_at(release_at).unwrap();
+    r.s.on_bytes(r.link, &first, release_at);
+    assert_eq!(r.s.state(), State::Releasing);
+    r.d.advance_to(release_at + ms(49));
+    r.s.on_bytes(r.link, &[], release_at + ms(49));
+    assert_eq!(r.s.state(), State::Releasing);
+    r.d.advance_to(release_at + ms(50));
+    r.s.on_bytes(r.link, &[], release_at + ms(50));
+    assert_eq!(r.s.state(), State::Ready);
+    assert!(r.request(&lease, place(1)).is_ok());
+}
+
+#[test]
+fn late_refusal_after_release_window_never_claims_host_written() {
+    let (mut r, lease) = Rig::ready();
+    r.request(&lease, place(1)).unwrap();
+    let start = r.d.now();
+    r.run(ms(44));
+    r.d.inject(Injection::Script(true));
+    r.d.advance_to(start + ms(45));
+    assert!(r.step());
+    assert!(r.step());
+    let release_at = r.d.now();
+    assert_eq!(r.s.state(), State::Releasing);
+    r.d.advance_to(release_at + ms(60));
+    let bytes = r.d.read_at(release_at + ms(60)).unwrap();
+    r.s.on_bytes(r.link, &bytes, release_at + ms(60));
+    assert_eq!(r.s.state(), State::Stopping);
+    r.run(ms(200));
+    assert_eq!(r.s.state(), State::Invalid(Fault::Refused));
+    let events = r.events();
+    assert!(events.iter().any(|event| matches!(
+        event,
+        Event::Finished(Receipt {
+            release_result: ReleaseResult::Unconfirmed,
+            ..
+        })
+    )));
+    assert!(!events.iter().any(|event| matches!(
+        event,
+        Event::Finished(Receipt {
+            release_result: ReleaseResult::HostWritten,
+            ..
+        })
+    )));
+}
 
 #[test]
 fn handshake_is_neutral_hello_neutral_at_either_baud() {

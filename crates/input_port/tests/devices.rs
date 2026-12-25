@@ -1270,6 +1270,45 @@ fn easycon_partial_release_survives_a_lost_byte() {
     }
 }
 
+#[test]
+fn easycon_clear_input_really_releases_buttons_and_preserves_resume_point() {
+    let (r, lease) = easycon();
+    lease.submit(&hold(1, &[PadButton::A])).unwrap();
+    r.advance(60);
+    assert_ne!(r.report().buttons, 0);
+    let resume = lease.resume_point();
+    lease.clear_input().unwrap();
+    r.advance(60);
+    assert_eq!(r.report(), Report::NEUTRAL);
+    assert_eq!(lease.resume_point(), resume);
+}
+
+#[test]
+fn easycon_manual_again_drops_stale_b_after_unsupported_button_clear() {
+    let (r, lease) = easycon();
+    lease
+        .submit(&hold(1, &[PadButton::A, PadButton::B]))
+        .unwrap();
+    r.link.inject(EasyFault::Block(ms(100)));
+    r.advance(10);
+    assert_eq!(
+        lease.submit(&hold(2, &[PadButton::C])),
+        Err(SubmitError::UnsupportedButton(PadButton::C))
+    );
+    lease.clear_input().unwrap();
+    r.advance(160);
+    assert_eq!(r.report(), Report::NEUTRAL);
+    let reports = r
+        .link
+        .with_device(|d| d.samples().iter().map(|s| s.report).collect::<Vec<_>>());
+    assert!(
+        !reports
+            .iter()
+            .skip(1)
+            .any(|report| report.buttons & 2 != 0 && report.buttons & 4 == 0)
+    );
+}
+
 /// Both wait for the board's silence, which only time can prove.
 #[test]
 fn easycon_stops_at_once_while_a_change_is_under_way() {

@@ -86,6 +86,10 @@ struct Flight {
     step: Step,
     deadline: Duration,
 }
+#[derive(Clone, Copy)]
+enum Recovery {
+    WriteTimeout { deadline: Duration },
+}
 #[derive(Default)]
 struct Seen {
     sides: [bool; 2],
@@ -124,6 +128,7 @@ pub(crate) struct ManualSession {
     poll_at: Duration,
     moved_at: Duration,
     travelled: u32,
+    recovery: Option<Recovery>,
 }
 impl ManualSession {
     pub fn new(desk: Arc<Desk>) -> Self {
@@ -153,6 +158,7 @@ impl ManualSession {
             poll_at: Duration::ZERO,
             moved_at: Duration::ZERO,
             travelled: 0,
+            recovery: None,
         }
     }
     /// Requires a transport without replies in transit.
@@ -283,6 +289,7 @@ impl ManualSession {
         self.state = State::Off;
         self.script.clear();
         self.flight = None;
+        self.recovery = None;
         self.waiting = None;
         if let Some(operation) = self.operation.take() {
             // The stop releases just as well as a release would have. If it is
@@ -324,6 +331,12 @@ impl ManualSession {
     }
     pub fn tick(&mut self, now: Duration) {
         self.now = self.now.max(now);
+        if self
+            .recovery
+            .is_some_and(|Recovery::WriteTimeout { deadline }| self.now >= deadline)
+        {
+            return self.abort(Fault::Timeout);
+        }
         if self.flight.is_some_and(|w| self.now >= w.deadline) {
             return self.abort(Fault::Timeout);
         }
@@ -416,7 +429,14 @@ impl ManualSession {
         if self.flight.is_none_or(|w| w.id != id) {
             return;
         }
-        self.tick(now);
+        // A transport timeout is the event that consumes the flight; ticking
+        // first would see the deadline and abort before recovery can schedule
+        // SYNC -> ZERO -> CENTER.
+        if !matches!(result, WriteResult::TimedOut) {
+            self.tick(now);
+        } else {
+            self.now = self.now.max(now);
+        }
         let Some(Flight { step, .. }) = self.flight.take() else {
             return;
         };
@@ -427,7 +447,13 @@ impl ManualSession {
             // sequence (SYNC -> ZERO -> CENTER) rather than abandoning the
             // neutralizing writes.
             WriteResult::TimedOut => {
+                if self.state == State::Stopping || self.recovery.is_some() {
+                    return self.abort(Fault::Timeout);
+                }
+                let deadline = self.now.saturating_add(REPLY_BUDGET);
+                self.recovery = Some(Recovery::WriteTimeout { deadline });
                 self.fail(Fault::Timeout);
+                self.script.push_front(Step::Sync);
                 return;
             }
             WriteResult::Disconnected => return self.abort(Fault::Disconnected),
@@ -450,6 +476,9 @@ impl ManualSession {
             _ => {}
         }
         if releasing && step == Step::Center && self.ambiguous {
+            if matches!(self.recovery, Some(Recovery::WriteTimeout { .. })) {
+                return self.stopped(StopResult::Unconfirmed);
+            }
             return self.stopped(StopResult::HostWritten);
         }
         // Regroup answers nothing if a sequence is already running.

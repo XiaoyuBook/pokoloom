@@ -797,6 +797,7 @@ impl From<Error> for ActionError {
         }
     }
 }
+
 impl From<session::Error> for Error {
     fn from(error: session::Error) -> Self {
         match error {
@@ -804,5 +805,39 @@ impl From<session::Error> for Error {
             session::Error::Policy(policy) => Self::Policy(policy),
             session::Error::NotReady | session::Error::StaleLease => Self::Closed,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    #[test]
+    fn stop_request_is_lock_free_and_first_timestamp_wins() {
+        assert_eq!(std::mem::size_of::<AtomicU64>(), 8);
+        let shared = Arc::new(Shared::new(Timebase::new(SystemClock)));
+        shared.request_stop();
+        let first = shared.stop_latch.load(Ordering::Acquire);
+        shared.request_stop();
+        assert_ne!(first, 0);
+        assert_eq!(shared.stop_latch.load(Ordering::Acquire), first);
+    }
+    #[test]
+    fn lost_stop_notification_is_still_bounded_by_guard() {
+        let shared = Arc::new(Shared::new(Timebase::new(SystemClock)));
+        let waiter = Arc::clone(&shared);
+        let started = Instant::now();
+        let handle = std::thread::spawn(move || {
+            waiter.wait(Duration::from_secs(9), |p| {
+                matches!(p.phase, Phase::Closed(_)).then_some(())
+            })
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        let old = stop_stamp()
+            .saturating_sub(GUARD.as_nanos() as u64 + 1)
+            .max(1);
+        shared.stop_latch.store(old, Ordering::Release);
+        let _ = handle.join();
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }

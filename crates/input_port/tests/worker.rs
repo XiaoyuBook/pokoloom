@@ -126,6 +126,15 @@ fn stop_latch_rejects_new_attempt_without_consuming_or_writing() {
 }
 
 #[test]
+fn start_pending_stop_during_clock_read_rejects_without_accepting() {
+    let (r, lease) = Rig::new(Route::Controller);
+    r.port.stop_handle().request();
+    assert_eq!(lease.place(tap(1)).unwrap_err(), Error::Closed);
+    r.advance(100);
+    assert_eq!(r.presses(), 0);
+}
+
+#[test]
 fn issue48_submission_barrier_has_no_new_non_neutral_frame() {
     let (r, lease) = Rig::new(Route::Controller);
     let before_trace = r.trace().len();

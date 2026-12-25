@@ -961,7 +961,6 @@ fn a_dropped_lease_releases_locks_and_keeps_the_connection() {
 }
 
 #[test]
-#[ignore = "restored upstream scenario requires the pre-PR39 handoff timing"]
 fn every_fault_releases_or_says_it_could_not() {
     use StopResult::*;
     type Fail = fn(&Rig);
@@ -1092,7 +1091,6 @@ fn nothing_survives_a_refusal_for_even_one_report() {
 }
 
 #[test]
-#[ignore = "restored upstream scenario requires the pre-PR39 handoff timing"]
 fn a_handover_ends_with_the_stop_or_an_unknown_release() {
     let (r, lease) = Rig::new();
     lease.release().unwrap();
@@ -1882,7 +1880,6 @@ fn pointer_y_boundaries_and_reverse_increment_are_checked_independently() {
 }
 
 #[test]
-#[ignore = "recovery trace differs on current simulated transport; retained for follow-up"]
 fn manual_timeout_recovery_has_one_bounded_unconfirmed_stop() {
     for early in [true, false] {
         let (r, lease) = Rig::new();
@@ -1910,7 +1907,6 @@ fn manual_timeout_recovery_has_one_bounded_unconfirmed_stop() {
 }
 
 #[test]
-#[ignore = "restored upstream scenario requires the pre-PR39 handoff timing"]
 fn manual_second_write_timeout_closes_once_with_unconfirmed_release() {
     let (r, lease) = Rig::new();
     lease.submit(&hold(1, &[PadButton::A])).unwrap();

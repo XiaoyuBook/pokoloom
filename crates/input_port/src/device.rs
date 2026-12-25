@@ -92,9 +92,9 @@ pub(crate) trait Device: Send {
     fn acquire(&mut self) -> Result<(), Error>;
     fn release(&mut self) -> Result<(), Error>;
     /// Begin an explicit release barrier without handing control to another side.
-    fn begin_release(&mut self, now: Duration) -> Result<(), Error> {
+    fn begin_release(&mut self, now: Duration) -> Result<bool, Error> {
         let _ = now;
-        self.release()
+        self.release().map(|()| true)
     }
     fn request(&mut self, request: Request, now: Duration) -> Result<u64, Error>;
 
@@ -362,9 +362,26 @@ impl Device for TwinJoy {
         self.lease = Some(session.acquire()?);
         Ok(())
     }
+    fn begin_release(&mut self, now: Duration) -> Result<bool, Error> {
+        let _ = now;
+        match (&mut self.automation, self.lease.as_ref()) {
+            (Some(session), Some(lease)) => {
+                if !session.has_owner() {
+                    self.lease = None;
+                    return Ok(true);
+                }
+                let done = session.begin_release(lease)?;
+                if done {
+                    self.lease = None;
+                }
+                Ok(done)
+            }
+            _ => Err(Error::StaleLease),
+        }
+    }
     fn release(&mut self) -> Result<(), Error> {
-        match (&mut self.automation, self.lease.take()) {
-            (Some(session), Some(lease)) => session.begin_release(&lease).map(|_| ()),
+        match (&mut self.automation, self.lease.as_ref()) {
+            (Some(session), Some(lease)) => session.release(lease),
             _ => Err(Error::StaleLease),
         }
     }

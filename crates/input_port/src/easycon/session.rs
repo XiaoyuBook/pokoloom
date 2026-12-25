@@ -832,7 +832,9 @@ impl Session {
             }
             Step::Release => self.next = Some(Step::ReleaseAgain),
             Step::ReleaseAgain => {
-                if self.action.as_ref().is_none_or(|a| a.button) {
+                if self.action.is_some() {
+                    self.last_button_release_at = Some(self.now);
+                } else if self.action.as_ref().is_none_or(|a| a.button) {
                     self.last_button_release_at = Some(self.now)
                 }
                 if self.action.is_some() {

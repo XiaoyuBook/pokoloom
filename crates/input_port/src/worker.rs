@@ -86,6 +86,7 @@ pub(crate) struct Worker<T> {
     operating: Option<Answer<(), ActionError>>,
     /// Reply held while the device completes a release barrier.
     release_reply: Option<Answer<()>>,
+    release_deferred: bool,
     outstanding: Option<Outstanding>,
     fault: Option<Fault>,
     release: Option<StopResult>,
@@ -121,6 +122,7 @@ impl<T: SerialTransport> Worker<T> {
             action: None,
             operating: None,
             release_reply: None,
+            release_deferred: false,
             outstanding: None,
             fault: None,
             release: None,
@@ -265,10 +267,11 @@ impl<T: SerialTransport> Worker<T> {
         self.joining = None;
         self.pending = None;
         self.release_reply = None;
+        self.release_deferred = false;
         self.stop();
     }
     fn try_deferred_release(&mut self) {
-        if self.release_reply.is_none() || self.action.is_some() {
+        if !self.release_deferred || self.action.is_some() {
             return;
         }
         let result = if self.leased {
@@ -277,13 +280,16 @@ impl<T: SerialTransport> Worker<T> {
             Err(link::Error::NotReady)
         };
         match result {
-            Ok(()) => {
+            Ok(true) => {
                 self.leased = false;
+                self.release_deferred = false;
                 if let Some(reply) = self.release_reply.take() {
                     reply.send(Ok(()));
                 }
             }
+            Ok(false) => {}
             Err(error) => {
+                self.release_deferred = false;
                 if let Some(reply) = self.release_reply.take() {
                     reply.send(Err(error.into()));
                 }
@@ -402,13 +408,21 @@ impl<T: SerialTransport> Worker<T> {
                     }
                     return;
                 }
-                let result = match std::mem::take(&mut self.leased) {
+                let result = match self.leased {
                     true if self.action.is_some() => {
                         self.stop();
                         Err(Error::Busy)
                     }
                     true => match self.device.begin_release(self.time.now()) {
-                        Ok(()) => Ok(()),
+                        Ok(true) => {
+                            self.leased = false;
+                            Ok(())
+                        }
+                        Ok(false) => {
+                            self.release_reply = reply;
+                            self.release_deferred = true;
+                            return;
+                        }
                         Err(error) => Err(error.into()),
                     },
                     false => Err(Error::Closed),

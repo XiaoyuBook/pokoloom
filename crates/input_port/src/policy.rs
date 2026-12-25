@@ -87,7 +87,7 @@ impl Limits {
         }
         Ok(())
     }
-    pub(crate) fn authorize(
+    pub fn authorize(
         self,
         route: Route,
         request: Request,

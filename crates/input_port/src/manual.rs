@@ -806,16 +806,50 @@ mod tests {
     }
     #[test]
     fn opposite_direction_order_prefers_earlier_submission() {
-        let mut i = input();
-        i.press_seq = 1;
-        i.live = Buttons::NONE.with(PadButton::Up);
-        i.keys[0].active_seq = 1;
-        i.keys[0].down = true;
-        i.live = i.live.with(PadButton::Down);
-        i.keys[1].active_seq = 2;
-        i.keys[1].down = true;
-        let out = i.output(PadState::default(), Duration::ZERO, false);
-        assert!(out.buttons.contains(PadButton::Up));
-        assert!(!out.buttons.contains(PadButton::Down));
+        let pairs = [
+            (PadButton::Down, PadButton::Up),
+            (PadButton::Up, PadButton::Down),
+            (PadButton::Right, PadButton::Left),
+            (PadButton::Left, PadButton::Right),
+        ];
+        for (first, second) in pairs {
+            for gap in [Duration::ZERO, Duration::from_millis(10)] {
+                let mut i = input();
+                let mut caps = caps();
+                caps.opposite_directions = false;
+                i.submit(
+                    &Snapshot {
+                        seq: 1,
+                        buttons: Buttons::NONE.with(first),
+                        ..Snapshot::default()
+                    },
+                    Gate::Open(ControlMode::Gamepad),
+                    &caps,
+                    |x| x,
+                    Duration::ZERO,
+                )
+                .unwrap();
+                let first_out = i.output(PadState::default(), Duration::ZERO, false);
+                assert!(first_out.buttons.contains(first));
+                i.submit(
+                    &Snapshot {
+                        seq: 2,
+                        buttons: Buttons::NONE.with(second),
+                        ..Snapshot::default()
+                    },
+                    Gate::Open(ControlMode::Gamepad),
+                    &caps,
+                    |x| x,
+                    gap,
+                )
+                .unwrap();
+                let neutral = i.output(first_out, gap, false);
+                assert!(!(neutral.buttons.contains(first) && neutral.buttons.contains(second)));
+                let second_out =
+                    i.output(PadState::default(), gap + Duration::from_millis(1), false);
+                assert!(second_out.buttons.contains(second));
+                assert!(!second_out.buttons.contains(first));
+            }
+        }
     }
 }
