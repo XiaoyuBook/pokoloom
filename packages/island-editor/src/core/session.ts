@@ -405,8 +405,12 @@ export class EditorSession {
 
   cancel(): void {
     const { corner, grab, selection, notice } = this.#state;
-    // 先退出进行中的操作，再清空选择，最后回到俯瞰。
-    if (corner || grab) this.#set({ corner: null, grab: null });
+    // 先放弃进行中的操作，再清空选择，最后回到俯瞰。
+    if (this.#stroke) {
+      const { steps } = this.#stroke;
+      this.endStroke();
+      if (steps > 0) this.undo();
+    } else if (corner || grab) this.#set({ corner: null, grab: null });
     else if (selection.size > 0 || notice) this.#set({ selection: new Set(), notice: null });
     else this.leavePlot();
   }

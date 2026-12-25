@@ -1,4 +1,3 @@
-import type { KeyboardEvent } from "react";
 import { type EditorSession, type Vec3, vec } from "../core";
 import type { Drive, IslandView } from "../render/IslandView";
 
@@ -18,13 +17,19 @@ const ARROWS: Readonly<Record<string, Drive>> = {
 };
 const TOOLS = { v: "select", b: "place", g: "area", x: "erase" } as const;
 
+/** 浏览器和 React 的键盘事件都行。 */
+type KeyPress = Pick<KeyboardEvent, "key" | "ctrlKey" | "metaKey" | "altKey" | "shiftKey"> & {
+  readonly target: EventTarget | null;
+  preventDefault(): void;
+};
+
 const back = (v: Vec3) => vec(0 - v.x, 0, 0 - v.z);
-const typing = (e: KeyboardEvent) =>
+const typing = (e: KeyPress) =>
   (e.target as HTMLElement).closest("input, textarea, select, dialog") !== null;
 
 /** 编辑器的快捷键。`inView` 表示焦点在三维画面上，方向键和回车只在这时有用。 */
 export function onKeyDown(
-  e: KeyboardEvent,
+  e: KeyPress,
   session: EditorSession,
   view: IslandView | null,
   inView: boolean,
@@ -34,7 +39,7 @@ export function onKeyDown(
 }
 
 /** 松开按住移动镜头的键。焦点中途移到别处也要停下来。 */
-export function onKeyUp(e: KeyboardEvent, view: IslandView | null): void {
+export function onKeyUp(e: KeyPress, view: IslandView | null): void {
   const key = e.key.toLowerCase();
   const drive = DRIVES[key] ?? ARROWS[key];
   if (drive) view?.drive(drive, false);
@@ -42,7 +47,7 @@ export function onKeyUp(e: KeyboardEvent, view: IslandView | null): void {
 
 /** 返回 false 表示这个键没有用处，交还给浏览器。 */
 function act(
-  e: KeyboardEvent,
+  e: KeyPress,
   session: EditorSession,
   view: IslandView | null,
   inView: boolean,

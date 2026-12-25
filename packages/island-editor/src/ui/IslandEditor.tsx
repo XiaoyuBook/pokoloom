@@ -118,6 +118,23 @@ export function IslandEditor({ session, host = browserHost, assetPack = null }: 
   useEffect(() => view?.setPack(pack), [pack, view]);
   useEffect(() => view?.setGreenery(greenery), [greenery, view]);
 
+  useEffect(() => {
+    // 焦点没有落在任何控件上时，按键也算画面的。按钮用完就消失或停用，或者点了面板的空白处，都会这样。
+    const down = (e: KeyboardEvent) => {
+      if (e.target !== document.body) return;
+      // 外层把编辑器设为不可操作，或者有对话框开着。
+      const blocked = frame.current?.closest("[inert]") || document.querySelector("dialog[open]");
+      if (!blocked) onKeyDown(e, session, view, true);
+    };
+    const up = (e: KeyboardEvent) => onKeyUp(e, view);
+    document.addEventListener("keydown", down);
+    document.addEventListener("keyup", up);
+    return () => {
+      document.removeEventListener("keydown", down);
+      document.removeEventListener("keyup", up);
+    };
+  }, [session, view]);
+
   const run = async (label: string, action: () => Promise<unknown>) => {
     try {
       await action();
@@ -169,7 +186,7 @@ export function IslandEditor({ session, host = browserHost, assetPack = null }: 
     });
   };
 
-  // 按下的按钮随界面一起消失，焦点交给画面，快捷键才继续有效。
+  // 按下的按钮随界面一起消失，焦点交给画面，用 Tab 时从这里接着走。
   const focusView = () => viewport.current?.focus({ preventScroll: true });
   const visit = (x: number, z: number) => {
     session.enterPlot(x, z);
@@ -186,7 +203,6 @@ export function IslandEditor({ session, host = browserHost, assetPack = null }: 
     <div
       className="pl-island"
       onKeyDown={(e) => onKeyDown(e, session, view, e.target === viewport.current)}
-      onKeyUp={(e) => onKeyUp(e, view)}
     >
       <div className="pl-island-frame" ref={frame} data-overview={building ? undefined : ""}>
         <main className="pl-stage">

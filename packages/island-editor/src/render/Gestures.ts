@@ -38,6 +38,8 @@ interface Held {
   x: number;
   y: number;
   dragged: boolean;
+  /** 已经开始搬动物件。中途取消以后，这次按着不再重新开始。 */
+  moving: boolean;
   readonly press: Press;
 }
 
@@ -121,6 +123,7 @@ export class Gestures {
       startY: at.y,
       ...at,
       dragged: false,
+      moving: false,
       press,
     };
     this.#canvas.setPointerCapture(e.pointerId);
@@ -197,7 +200,8 @@ export class Gestures {
     this.#stage.invalidate();
   };
 
-  #drag({ press, x, y, dragged }: Held, dx: number, dy: number): void {
+  #drag(held: Held, dx: number, dy: number): void {
+    const { press, x, y, dragged } = held;
     const session = this.#session;
     switch (press.kind) {
       case "look":
@@ -217,8 +221,10 @@ export class Gestures {
       }
       case "piece": {
         if (!dragged) return;
-        if (!session.state.grab) session.startMove(press.from);
-        const { selection, snap } = session.state;
+        if (!held.moving) session.startMove(press.from);
+        held.moving = true;
+        const { grab, selection, snap } = session.state;
+        if (!grab) return;
         const level = press.from.y;
         const cell =
           snap === "layer"
@@ -235,9 +241,10 @@ export class Gestures {
     if (!held || held.id !== e.pointerId) return;
     this.#release();
     const { press, dragged } = held;
+    const { corner, grab } = this.#session.state;
     if (press.kind === "stroke") this.#session.endStroke();
-    else if (press.kind === "area") this.#session.apply();
-    else if (press.kind === "piece" && this.#session.state.grab) this.#session.apply();
+    // 拖动途中按过 Esc 的话，松手时已经没有要落下的东西。
+    else if (press.kind === "area" ? corner : press.kind === "piece" && grab) this.#session.apply();
     else if (press.kind === "look" && !dragged) press.tap?.();
     if (e.pointerType !== "touch") this.#stage.hover(this.#at(e));
   };

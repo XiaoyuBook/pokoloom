@@ -1,4 +1,5 @@
 // @vitest-environment jsdom
+import * as fc from "fast-check";
 import { act } from "react";
 import { type Root, createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -34,8 +35,8 @@ let root: Root;
 const text = () => container.textContent!;
 const stage = () => container.querySelector<HTMLElement>(".pl-viewport")!;
 const buttons = () => [...container.querySelectorAll("button")];
-const button = (name: string) =>
-  buttons().find((b) => (b.getAttribute("aria-label") ?? b.textContent!).startsWith(name));
+const nameOf = (b: HTMLElement) => b.getAttribute("aria-label") ?? b.textContent!;
+const button = (name: string) => buttons().find((b) => nameOf(b).startsWith(name));
 const click = (name: string) => act(async () => button(name)!.click());
 const key = (value: string, init: KeyboardEventInit = {}, type = "keydown") =>
   act(async () => {
@@ -181,13 +182,13 @@ describe("从全岛到地块", () => {
     expect(session.state.plan).toBe(before);
   });
 
-  it("现场核对接入后，图例区分计划、现场已确认和未知", async () => {
+  it("现场核对接入后，图例区分计划、现场已确认占用和未知", async () => {
     expect(container.querySelector(".pl-status")?.textContent).toContain("画面里的都是计划，未接入现场核对");
     await act(async () =>
       session.setSite({ confirmed: [{ min: vec(0, 0, 0), size: vec(1, 1, 1) }], empty: [] }),
     );
     const legend = container.querySelector(".pl-legend")!.textContent!;
-    for (const word of ["计划", "现场已确认", "未知"]) expect(legend).toContain(word);
+    for (const word of ["计划", "现场已确认占用", "未知"]) expect(legend).toContain(word);
   });
 
   it("很大的平台没有地名，说明地面是空白的", async () => {
@@ -197,5 +198,113 @@ describe("从全岛到地块", () => {
     expect(container.querySelectorAll(".pl-place")).toHaveLength(0);
     await act(async () => session.enterPlot(45, 30));
     expect(button("全岛")).toBeDefined();
+  });
+});
+
+describe("快捷键", () => {
+  /** 浏览器会把焦点从停用或不可操作的按钮上收走，jsdom 不会。 */
+  const settle = () => {
+    const held = document.activeElement as HTMLElement;
+    if (held.matches(":disabled") || held.closest("[inert]")) held.blur();
+  };
+
+  it("不管刚才点了哪个按钮，按了什么键，快捷键都还有用", async () => {
+    // 这几个会打开系统的窗口。
+    const opensWindow = /^(新建|打开|保存|素材包)$/;
+    const keys = fc.constantFrom("Escape", "Delete", "Enter", "ArrowRight", "x", "v", "PageUp");
+    const press = async (step: number | string) => {
+      if (typeof step === "string") return key(step);
+      const usable = buttons().filter(
+        (b) => !b.disabled && !b.closest("[inert], [hidden], dialog") && !opensWindow.test(nameOf(b)),
+      );
+      const b = usable[step % usable.length]!;
+      b.focus();
+      await act(async () => b.click());
+    };
+    await fc.assert(
+      fc.asyncProperty(fc.array(fc.oneof(fc.nat(), keys), { minLength: 1, maxLength: 12 }), async (steps) => {
+        await show(EditorSession.island(sampleCatalog));
+        for (const step of steps) {
+          await press(step);
+          settle();
+          view.topView.mockClear();
+          await key("t");
+          expect(view.topView).toHaveBeenCalledTimes(1);
+        }
+      }),
+      { numRuns: 40 },
+    );
+  });
+
+  it("在快捷栏上按 Esc、滚轮缩小、挪到岛边之后，方向键仍归画面管", async () => {
+    const leave: Record<string, () => Promise<void>> = {
+      "在快捷栏上按 Esc": async () => {
+        container.querySelectorAll<HTMLElement>(".pl-slot")[1]!.focus();
+        await key("Escape");
+      },
+      滚轮缩小: async () => {
+        container.querySelectorAll<HTMLElement>(".pl-slot")[1]!.focus();
+        await act(async () => session.leavePlot());
+      },
+      挪到岛边: async () => {
+        await act(async () => session.enterPlot(98, 24));
+        button("挪到北边")!.focus();
+        await click("挪到北边");
+        expect(button("挪到北边")).toBeUndefined();
+      },
+    };
+    for (const go of Object.values(leave)) {
+      await show(EditorSession.island(sampleCatalog));
+      await click("中央草地");
+      await go();
+      settle();
+      const before = session.state.cursor;
+      view.drive.mockClear();
+      await key("ArrowUp");
+      expect(view.drive.mock.calls.length > 0 || session.state.cursor !== before).toBe(true);
+    }
+  });
+
+  it("点过面板的空白处以后，方向键和回车照常放置", async () => {
+    await click("中央草地");
+    (document.activeElement as HTMLElement).blur();
+    await key("ArrowRight");
+    await key("Enter");
+    expect(placed()).toEqual([session.state.cursor]);
+  });
+
+  it("编辑器被外层锁住、有对话框开着，或者焦点在别处时，按键不起作用", async () => {
+    await click("中央草地");
+    await key("x");
+    expect(session.state.tool).toBe("erase");
+    (document.activeElement as HTMLElement).blur();
+    const outside = document.body.appendChild(document.createElement("input"));
+    const dialog = container.querySelector("dialog")!;
+    const states: [on: () => void, off: () => void][] = [
+      [() => container.setAttribute("inert", ""), () => container.removeAttribute("inert")],
+      [() => dialog.setAttribute("open", ""), () => dialog.removeAttribute("open")],
+      [() => outside.focus(), () => outside.blur()],
+    ];
+    for (const [on, off] of states) {
+      on();
+      await key("b");
+      expect(session.state.tool).toBe("erase");
+      off();
+      await key("b");
+      expect(session.state.tool).toBe("place");
+      await key("x");
+    }
+    outside.remove();
+  });
+
+  it("按住方向键时焦点去了别处，松开后镜头照样停下", async () => {
+    stage().focus();
+    await key("w");
+    expect(view.drive).toHaveBeenLastCalledWith("forward", true);
+    const outside = document.body.appendChild(document.createElement("input"));
+    outside.focus();
+    await key("w", {}, "keyup");
+    expect(view.drive).toHaveBeenLastCalledWith("forward", false);
+    outside.remove();
   });
 });

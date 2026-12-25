@@ -146,7 +146,7 @@ function Selection({ session }: { session: EditorSession }) {
           </div>
           <div>
             <dt>状态</dt>
-            <dd>{site?.confirmed(box) ? "现场已确认" : site ? "计划，现场未确认" : "计划"}</dd>
+            <dd>{site?.confirmed(box) ? "现场已确认占用" : site ? "计划，现场未确认" : "计划"}</dd>
           </div>
         </dl>
       )}

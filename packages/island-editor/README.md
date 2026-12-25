@@ -50,7 +50,7 @@ const session = EditorSession.island(readCatalog(catalogJson));
 | 转动、平移、缩放镜头 | 右键拖动、中键拖动、滚轮 | Q 和 E、W A S D、+ 和 − |
 | 复位视角、俯视 | 「复位」「俯视」 | Home、T |
 
-拖动连着放的一整笔算一步撤销。
+拖动连着放的一整笔算一步撤销。拖到一半按 Esc，这一次拖动做的全部收回。
 
 ## 示意小岛
 

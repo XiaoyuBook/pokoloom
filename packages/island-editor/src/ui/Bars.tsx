@@ -131,7 +131,7 @@ export function StatusBar({ session }: { session: EditorSession }) {
           <i className="pl-key pl-key-plan" />
           计划
           <i className="pl-key pl-key-confirmed" />
-          现场已确认
+          现场已确认占用
           <i className="pl-key pl-key-unknown" />
           未知
         </span>
