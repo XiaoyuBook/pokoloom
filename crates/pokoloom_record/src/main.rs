@@ -3,8 +3,9 @@
 use input_port::{
     cli::{
         CONNECTION_VALUE_FLAGS, ConnectionConfig, FAILED, Interrupt, USAGE, list_available_ports,
-        number, parse_connection_config, port_device_path, port_short_name,
+        number, parse_connection_config, policy_error_text, port_device_path, port_short_name,
     },
+    easycon::sim::SimEasyCon,
     port::{ConnectOptions, DeviceKind, InputPort},
     sim::SimLink,
 };
@@ -35,13 +36,13 @@ const HELP: &str = "\
 连接选项（默认使用模拟器）：
   --sim                                使用模拟器
   --port <串口> --confirm-real-device  操作真实设备，两项缺一不可
-  --device <twinjoy|easycon>           开发板类型，默认 twinjoy（本工具暂不支持录制 easycon）
+  --device <twinjoy|easycon>           开发板类型，默认 twinjoy；easycon 只支持 controller
 
 六项上限（全部必填，没有默认值，与 pokoloom-input 一致）：
   --route <controller|mouse>    路线
   --place-button <A|R|L>        放置键：controller 用 A，mouse 用 R 或 L
-  --place-hold-ms <毫秒>        放置按住时长，最长 150
-  --max-move-ms <毫秒>          单次移动最长时间
+  --place-hold-ms <毫秒>        放置按住时长，最长 150，easycon 最短 45
+  --max-move-ms <毫秒>          单次移动最长时间，easycon 不能小于 45
   --max-axis <1..1500>          摇杆最大幅度
   --max-nudge <单位>            单次最大位移
   --mouse-gain <10..1000>       鼠标增益
@@ -305,13 +306,10 @@ fn parse_record_args(args: &[String]) -> Result<RecordArgs, String> {
     }
 
     let connection = parse_connection_config(&connection_values, sim, confirmed)?;
-    if connection.device != DeviceKind::TwinJoy {
-        return Err("当前版本暂不支持录制 easycon，请使用 --device twinjoy".into());
-    }
     connection
-        .limits
-        .check(connection.route)
-        .map_err(|policy| format!("上限无效（{policy:?}）"))?;
+        .device
+        .check_automation(connection.route, connection.limits)
+        .map_err(policy_error_text)?;
 
     if !cfg!(windows) && video != VideoBackend::Synthetic {
         return Err("当前平台仅支持 synthetic 视频来源".into());
@@ -480,15 +478,6 @@ fn open_video_source(
     }
 }
 
-fn input_backend_name(real: bool, device: DeviceKind) -> &'static str {
-    match (real, device) {
-        (true, DeviceKind::TwinJoy) => "twinjoy",
-        (true, DeviceKind::EasyCon) => "easycon",
-        (false, DeviceKind::TwinJoy) => "sim-twinjoy",
-        (false, DeviceKind::EasyCon) => "sim-easycon",
-    }
-}
-
 fn cmd_record(args: RecordArgs) -> u8 {
     let interrupt = Interrupt::default();
     let handler = interrupt.clone();
@@ -508,13 +497,13 @@ fn cmd_record(args: RecordArgs) -> u8 {
         },
     };
 
-    let input_backend = input_backend_name(args.connection.real.is_some(), args.connection.device);
     let interactive = args.commands.is_empty() && io::stdin().is_terminal();
     let config = SessionConfig {
         out,
         route: args.connection.route,
         limits: args.connection.limits,
-        input_backend,
+        device: args.connection.device,
+        real_device: args.connection.real.is_some(),
         video_backend: args.video.as_str(),
         requested_video: args.requested_video,
         commit: option_env!("POKO_GIT_COMMIT").unwrap_or("unknown").into(),
@@ -532,12 +521,13 @@ fn cmd_record(args: RecordArgs) -> u8 {
         open_video_source(video, video_device.as_deref(), requested_video, generation)
     };
 
+    let period = Duration::from_millis(15);
     let device = args.connection.device;
     let real_port = args.connection.real;
     let route = args.connection.route;
     let limits = args.connection.limits;
-    let connect_input = move || match real_port {
-        Some(port) => {
+    let connect_input = move || match (real_port, device) {
+        (Some(port), _) => {
             let _ = writeln!(io::stdout(), "正在连接真实设备 {}", port_short_name(&port));
             InputPort::connect(ConnectOptions {
                 device,
@@ -546,9 +536,23 @@ fn cmd_record(args: RecordArgs) -> u8 {
                 limits,
             })
         }
-        None => {
+        (None, DeviceKind::TwinJoy) => {
             let _ = writeln!(io::stdout(), "正在连接模拟器，不会操作真实设备");
-            let link = SimLink::realtime(Duration::from_millis(15));
+            let link = SimLink::realtime(period);
+            InputPort::connect_with(
+                ConnectOptions {
+                    device,
+                    port: "sim".into(),
+                    route,
+                    limits,
+                },
+                link.transport(),
+                link,
+            )
+        }
+        (None, DeviceKind::EasyCon) => {
+            let _ = writeln!(io::stdout(), "正在连接模拟器，不会操作真实设备");
+            let link = SimLink::realtime_with(SimEasyCon::new(115_200, period));
             InputPort::connect_with(
                 ConnectOptions {
                     device,
@@ -654,22 +658,39 @@ mod tests {
     }
 
     #[test]
-    fn device_flag_shares_parser_and_explicitly_rejects_easycon() {
+    fn device_flag_shares_parser_and_validates_easycon_policy() {
         let tj = parse(&format!("--device twinjoy {LIMITS}")).unwrap();
         assert_eq!(tj.connection.device, DeviceKind::TwinJoy);
-        assert_eq!(
-            input_backend_name(false, tj.connection.device),
-            "sim-twinjoy"
-        );
-        assert_eq!(input_backend_name(true, tj.connection.device), "twinjoy");
-        assert_eq!(input_backend_name(true, DeviceKind::EasyCon), "easycon");
-        assert_eq!(
-            input_backend_name(false, DeviceKind::EasyCon),
-            "sim-easycon"
-        );
 
-        let err = parse(&format!("--device easycon {LIMITS}")).unwrap_err();
-        assert!(err.contains("easycon"), "{err}");
+        let ec_sim = parse(&format!("--sim --device easycon {LIMITS}")).unwrap();
+        assert_eq!(ec_sim.connection.device, DeviceKind::EasyCon);
+        assert!(ec_sim.connection.real.is_none());
+
+        let exact_min = parse(
+            "--device easycon --route controller --place-button A --place-hold-ms 45 \
+             --max-move-ms 45 --max-axis 900 --max-nudge 10000 --mouse-gain 240",
+        )
+        .unwrap();
+        assert_eq!(exact_min.connection.device, DeviceKind::EasyCon);
+
+        let port = if cfg!(windows) { "COM42" } else { "ttyUSB42" };
+        let ec_real = parse(&format!(
+            "--port {port} --confirm-real-device --device easycon {LIMITS}"
+        ))
+        .unwrap();
+        assert_eq!(ec_real.connection.device, DeviceKind::EasyCon);
+        assert_eq!(ec_real.connection.real.as_deref(), Some(port));
+
+        for bad in [
+            "--device easycon --route mouse --place-button R --place-hold-ms 45 --max-move-ms 2000 --max-axis 100 --max-nudge 10000 --mouse-gain 240",
+            "--device easycon --route mouse --place-button L --place-hold-ms 45 --max-move-ms 2000 --max-axis 100 --max-nudge 10000 --mouse-gain 240",
+            "--device easycon --route mouse --place-button A --place-hold-ms 45 --max-move-ms 2000 --max-axis 100 --max-nudge 10000 --mouse-gain 240",
+            "--device easycon --route controller --place-button A --place-hold-ms 44 --max-move-ms 2000 --max-axis 100 --max-nudge 10000 --mouse-gain 240",
+            "--device easycon --route controller --place-button A --place-hold-ms 45 --max-move-ms 44 --max-axis 100 --max-nudge 10000 --mouse-gain 240",
+            "--device easycon --route controller --place-button A --place-hold-ms 44 --max-move-ms 44 --max-axis 100 --max-nudge 10000 --mouse-gain 240",
+        ] {
+            assert!(parse(bad).is_err(), "{bad}");
+        }
         assert!(parse(&format!("--device unknown {LIMITS}")).is_err());
     }
 

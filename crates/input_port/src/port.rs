@@ -96,6 +96,15 @@ pub enum DeviceKind {
     /// EasyCon (伊机控) firmware. Automation takes the controller route only.
     EasyCon,
 }
+impl DeviceKind {
+    /// Validates route and automation limits for this board before opening a port.
+    pub fn check_automation(self, route: Route, limits: Limits) -> Result<(), PolicyError> {
+        match self {
+            Self::TwinJoy => limits.check(route),
+            Self::EasyCon => EasyCon::check_automation(route, limits),
+        }
+    }
+}
 #[derive(Clone, Debug)]
 pub struct SharedOptions {
     pub device: DeviceKind,

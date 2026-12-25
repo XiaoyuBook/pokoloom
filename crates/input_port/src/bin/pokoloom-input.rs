@@ -5,10 +5,9 @@ use input_port::{
     cli::{
         CONNECTION_VALUE_FLAGS, ConnectionConfig, Console, FAILED, Interrupt, Line, Next,
         NoopObserver, ServeOutcome, USAGE, list_available_ports, parse_connection_config,
-        parse_line, port_device_path, port_short_name, read_lines, report,
+        parse_line, policy_error_text, port_device_path, port_short_name, read_lines, report,
     },
     easycon::sim::SimEasyCon,
-    policy::PolicyError,
     port::{Clock, ConnectError, ConnectOptions, DeviceKind, InputPort},
     serial::SerialTransport,
     sim::SimLink,
@@ -181,13 +180,8 @@ fn run() -> u8 {
             say!("无法打开串口（{kind}）");
             return FAILED;
         }
-        Err(ConnectError::Policy(PolicyError::LimitTooShort { minimum })) => {
-            let minimum = minimum.as_millis();
-            say!("上限过小，未连接：--place-hold-ms 与 --max-move-ms 都不能小于 {minimum}");
-            return USAGE;
-        }
         Err(ConnectError::Policy(policy)) => {
-            say!("上限无效，未连接（{policy:?}）");
+            say!("{}", policy_error_text(policy));
             return USAGE;
         }
         Err(ConnectError::Thread) => {
