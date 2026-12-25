@@ -10,6 +10,7 @@ pub struct ReceivedLine(pub(crate) Vec<u8>);
 mod device;
 pub mod easycon;
 mod link;
+pub use link::StopResult;
 pub mod manual;
 mod manual_session;
 pub mod policy;

@@ -66,6 +66,9 @@ impl Device for EasyCon {
     fn is_stop_write(&self, id: u64) -> bool {
         self.session.is_stop_write(id)
     }
+    fn cancel_unsubmitted_write(&mut self, id: u64) -> bool {
+        self.session.cancel_unsubmitted_write(id)
+    }
     fn start(&mut self, side: Side, now: Duration) -> Result<(), Error> {
         self.side = side;
         self.session.connect(now).map(|_| ())
@@ -148,7 +151,10 @@ impl Device for EasyCon {
                 SessionEvent::Invalid(fault) => Event::Invalid(fault),
                 SessionEvent::Stopped(result) => {
                     self.lease = None;
-                    Event::Stopped(result)
+                    Event::Stopped(match result {
+                        ReleaseResult::HostWritten => crate::link::StopResult::HostWritten,
+                        ReleaseResult::Unconfirmed => crate::link::StopResult::Unconfirmed,
+                    })
                 }
             });
         }

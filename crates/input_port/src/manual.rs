@@ -265,18 +265,35 @@ struct Key {
     until: Option<Duration>,
     /// Changes of level still to follow the current one.
     waiting: u8,
+    pending_lock_only: bool,
+    active_seq: u64,
+    queued_seq: u64,
 }
 impl Key {
     const UP: Self = Self {
         down: false,
         until: Some(Duration::ZERO),
         waiting: 0,
+        pending_lock_only: false,
+        active_seq: 0,
+        queued_seq: 0,
     };
-    fn want(&mut self, down: bool) {
+    fn want(&mut self, down: bool, lock_only: bool, seq: u64) {
+        if !down && self.pending_lock_only {
+            self.waiting = self.waiting.saturating_sub(1);
+            self.pending_lock_only = false;
+        }
+        if down && !lock_only {
+            self.pending_lock_only = false;
+        }
         if down == (self.down ^ (self.waiting % 2 == 1)) {
             return;
         }
         self.waiting += 1;
+        self.queued_seq = seq;
+        if down && lock_only {
+            self.pending_lock_only = true;
+        }
         // At most one press waits. A further one merges into it.
         if self.waiting > 2 + u8::from(self.down) {
             self.waiting -= 2
@@ -290,11 +307,14 @@ impl Key {
             self.waiting -= 1;
             self.down = !self.down;
             self.until = None;
+            self.active_seq = self.queued_seq;
+            self.pending_lock_only = false;
         }
         self.down
     }
     fn release(&mut self) {
         self.waiting = 0;
+        self.pending_lock_only = false;
         if self.down {
             self.down = false;
             self.until = None;
@@ -349,6 +369,7 @@ struct Input {
     sticks: [Push; 2],
     min_hold: Duration,
     pending: (i32, i32),
+    press_seq: u64,
 }
 impl Input {
     /// Release everything at once. Used up ids and distances stay used up.
@@ -384,19 +405,40 @@ impl Input {
     fn follow(&mut self) {
         let held = self.held();
         for (key, button) in self.keys.iter_mut().zip(PadButton::ALL) {
-            key.want(held.contains(button));
+            let live = self.live.contains(button);
+            key.want(held.contains(button), !live, self.press_seq);
         }
     }
     fn output(&mut self, written: PadState, now: Duration) -> PadState {
         self.tick(now);
         let min_hold = self.min_hold;
         let down = self.keys.iter_mut().zip(PadButton::ALL);
-        let buttons: Buttons = down
+        let mut buttons: Buttons = down
             .filter_map(|(key, button)| {
                 key.output(written.buttons.contains(button), now, min_hold)
                     .then_some(button)
             })
             .collect();
+        for (a, b) in [
+            (PadButton::Up, PadButton::Down),
+            (PadButton::Left, PadButton::Right),
+        ] {
+            if buttons.contains(a) && buttons.contains(b) {
+                let ia = PadButton::ALL.iter().position(|x| *x == a).unwrap();
+                let ib = PadButton::ALL.iter().position(|x| *x == b).unwrap();
+                let keep = if written.buttons.contains(a) {
+                    a
+                } else if written.buttons.contains(b) {
+                    b
+                } else if self.keys[ia].active_seq <= self.keys[ib].active_seq {
+                    a
+                } else {
+                    b
+                };
+                let drop = if keep == a { b } else { a };
+                buttons = buttons.iter().filter(|x| *x != drop).collect();
+            }
+        }
         let [left, right] = &mut self.sticks;
         PadState {
             buttons,
@@ -432,6 +474,7 @@ impl Input {
         let (locks, pending) = checked.inspect_err(|_| self.clear())?;
         self.locks = locks;
         self.pending = pending;
+        self.press_seq = self.press_seq.wrapping_add(1);
         self.expires = Some(now.saturating_add(INPUT_TTL));
         self.live = snapshot.buttons;
         // From here on only what the device can hold: anything finer would never
@@ -462,11 +505,15 @@ impl Input {
             return Err(SubmitError::UnsupportedPointer);
         }
         let add = |pending: i32, total: i64, seen: i64| {
-            let sum = i128::from(total) - i128::from(seen) + i128::from(pending);
-            i32::try_from(sum)
-                .ok()
-                .filter(|sum| i64::from(sum.unsigned_abs()) <= MAX_POINTER_JUMP)
-                .ok_or(SubmitError::Invalid)
+            let delta = i128::from(total) - i128::from(seen);
+            if delta.unsigned_abs() > MAX_POINTER_JUMP as u128 {
+                return Err(SubmitError::Invalid);
+            }
+            let sum = delta + i128::from(pending);
+            if sum.unsigned_abs() > MAX_POINTER_JUMP as u128 {
+                return Err(SubmitError::Invalid);
+            }
+            i32::try_from(sum).map_err(|_| SubmitError::Invalid)
         };
         let pending = (
             add(self.pending.0, snapshot.pointer.0, seen.pointer.0)?,
@@ -548,6 +595,7 @@ impl Desk {
             sticks: Default::default(),
             min_hold: Duration::ZERO,
             pending: (0, 0),
+            press_seq: 0,
         };
         Self {
             capabilities,

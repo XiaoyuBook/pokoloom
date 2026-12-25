@@ -91,6 +91,11 @@ pub(crate) trait Device: Send {
     fn report_period(&self) -> Option<Duration>;
     fn acquire(&mut self) -> Result<(), Error>;
     fn release(&mut self) -> Result<(), Error>;
+    /// Begin an explicit release barrier without handing control to another side.
+    fn begin_release(&mut self, now: Duration) -> Result<(), Error> {
+        let _ = now;
+        self.release()
+    }
     fn request(&mut self, request: Request, now: Duration) -> Result<u64, Error>;
 
     /// Present while the manual side runs.

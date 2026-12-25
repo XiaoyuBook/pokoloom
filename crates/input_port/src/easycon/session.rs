@@ -34,7 +34,7 @@ use super::{
     protocol::{self, BAUD_RATES, REPLY_ACK, REPLY_BUSY, REPLY_HELLO},
 };
 pub use crate::link::{
-    DisconnectCapability, Error, Fault, Io, PendingOpen, PendingWrite, StopResult, WriteResult,
+    DisconnectCapability, Error, Fault, Io, PendingOpen, PendingWrite, WriteResult,
 };
 use crate::{
     manual::{self, ActionError, ControlMode, Desk, Gate},
@@ -86,7 +86,7 @@ pub enum State {
     Ready,
     Releasing,
     Stopping,
-    Stopped(StopResult),
+    Stopped(ReleaseResult),
     Invalid(Fault),
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -99,7 +99,7 @@ pub enum Event {
     /// before the board could confirm the release.
     Settled(bool),
     Invalid(Fault),
-    Stopped(StopResult),
+    Stopped(ReleaseResult),
 }
 
 /// Exclusive automation control. Unique while held, so a revoked lease never
@@ -172,7 +172,7 @@ pub struct Session {
     state: State,
     /// Why the running stop sequence will end in `Invalid`.
     invalidating: Option<Fault>,
-    last_stop: Option<(u64, StopResult)>,
+    last_stop: Option<(u64, ReleaseResult)>,
     generation: u64,
     owner: Option<Arc<()>>,
     now: Duration,
@@ -411,17 +411,17 @@ impl Session {
     }
     /// Repeated calls never enqueue a second stop. A stale handle cannot stop a new connection.
     /// `None` means unfinished. Treat it as unconfirmed if you cannot wait any longer.
-    pub fn stop(&mut self, generation: u64, now: Duration) -> Option<StopResult> {
+    pub fn stop(&mut self, generation: u64, now: Duration) -> Option<ReleaseResult> {
         if let Some((g, result)) = self.last_stop
             && g == generation
         {
             return Some(result);
         }
         if generation != self.generation {
-            return Some(StopResult::Unconfirmed);
+            return Some(ReleaseResult::Unconfirmed);
         }
         match self.state {
-            State::Disconnected | State::Invalid(_) => return Some(StopResult::Unconfirmed),
+            State::Disconnected | State::Invalid(_) => return Some(ReleaseResult::Unconfirmed),
             State::Connecting | State::Ready | State::Releasing => self.begin_stop(None),
             State::Stopping | State::Stopped(_) => {}
         }
@@ -439,7 +439,7 @@ impl Session {
         if self.state != State::Stopping {
             self.begin_stop(Some(Fault::Read))
         } else if self.waiting.is_some() {
-            self.stopped(StopResult::Unconfirmed)
+            self.stopped(ReleaseResult::Unconfirmed)
         }
         self.tick(now);
     }
@@ -456,7 +456,7 @@ impl Session {
         if self.state != State::Stopping {
             self.invalidating = Some(fault);
         }
-        self.stopped(StopResult::Unconfirmed)
+        self.stopped(ReleaseResult::Unconfirmed)
     }
     fn attempt_failed(&mut self, fault: Fault) {
         self.link_open = false;
@@ -467,7 +467,7 @@ impl Session {
             self.next = Some(Step::Open);
         } else {
             self.invalidating = Some(fault);
-            self.stopped(StopResult::Unconfirmed)
+            self.stopped(ReleaseResult::Unconfirmed)
         }
     }
     fn begin_stop(&mut self, fault: Option<Fault>) {
@@ -481,8 +481,12 @@ impl Session {
         // An operation in flight cannot be recalled; neutral follows its result.
         self.next = Some(Step::StopFlush);
         if !self.link_open && self.flight.is_none() {
-            self.stopped(StopResult::Unconfirmed)
+            self.stopped(ReleaseResult::Unconfirmed)
         }
+    }
+    fn begin_release(&mut self) {
+        self.state = State::Releasing;
+        self.next = Some(Step::Release);
     }
     fn end_manual(&mut self) {
         if let Some(manual) = &mut self.manual {
@@ -490,11 +494,11 @@ impl Session {
             manual.desk.set_gate(Gate::Closed);
         }
     }
-    fn stopped(&mut self, result: StopResult) {
+    fn stopped(&mut self, result: ReleaseResult) {
         let result = if self.verified && !self.refused {
             result
         } else {
-            StopResult::Unconfirmed
+            ReleaseResult::Unconfirmed
         };
         self.finish(result);
         self.owner = None;
@@ -503,7 +507,7 @@ impl Session {
             && std::mem::take(&mut manual.settling)
         {
             self.events
-                .push_back(Event::Settled(result == StopResult::HostWritten));
+                .push_back(Event::Settled(result == ReleaseResult::HostWritten));
         }
         self.next = None;
         self.flight = None;
@@ -519,14 +523,9 @@ impl Session {
         }
         self.events.push_back(Event::Stopped(result));
     }
-    fn finish(&mut self, result: StopResult) {
+    fn finish(&mut self, result: ReleaseResult) {
         if let Some(mut action) = self.action.take() {
-            action.receipt.release_result = match result {
-                StopResult::HostWritten | StopResult::FirmwareProcessed => {
-                    ReleaseResult::HostWritten
-                }
-                StopResult::Unconfirmed => ReleaseResult::Unconfirmed,
-            };
+            action.receipt.release_result = result;
             self.events.push_back(Event::Finished(action.receipt));
         }
     }
@@ -557,17 +556,17 @@ impl Session {
                 self.events.push_back(Event::Settled(true));
             }
             Wait::Release => {
-                self.finish(StopResult::HostWritten);
+                self.finish(ReleaseResult::HostWritten);
                 self.state = State::Ready;
             }
             Wait::Stop if self.spoiled && !self.refused => self.retry_stop(),
-            Wait::Stop => self.stopped(StopResult::HostWritten),
+            Wait::Stop => self.stopped(ReleaseResult::HostWritten),
         }
     }
     /// Without a watchdog a key would stay down, so neutral is worth repeating.
     fn retry_stop(&mut self) {
         if self.stop_retries == 0 {
-            return self.stopped(StopResult::Unconfirmed);
+            return self.stopped(ReleaseResult::Unconfirmed);
         }
         self.stop_retries -= 1;
         self.spoiled = false;
@@ -602,7 +601,11 @@ impl Session {
                 self.events.push_back(Event::Skipped(action.receipt));
             }
         } else if self.action.as_ref().is_some_and(|a| left(a).is_zero()) {
-            self.next = Some(Step::Release)
+            if self.action.as_ref().is_some_and(|action| !action.button) {
+                self.begin_release()
+            } else {
+                self.next = Some(Step::Release)
+            }
         }
     }
     /// The next change to the manual state, or a repetition that is due.
@@ -652,16 +655,19 @@ impl Session {
         let (step, state) = match self.next.take() {
             Some(Step::ManualAgain) => {
                 let manual = self.manual.as_mut()?;
-                if manual.repeat_pending && manual.desk.is_live() {
-                    (Step::ManualAgain, manual.repeat)
-                } else if !manual.owned || manual.settling {
+                if !manual.owned || manual.settling {
                     (Step::Release, manual::PadState::default())
                 } else {
-                    let current = pad::expressible(
+                    let mut current = pad::expressible(
                         manual.desk.output(manual.written, self.now).0,
                         manual.written,
                     );
-                    if current.is_neutral() {
+                    if manual.repeat_pending && current == manual.written {
+                        current = manual.repeat;
+                    }
+                    if manual.repeat_pending && current == manual.repeat {
+                        (Step::ManualAgain, current)
+                    } else if current.is_neutral() {
                         (Step::Release, manual::PadState::default())
                     } else if current != manual.repeat {
                         manual.repeat = current;
@@ -726,9 +732,10 @@ impl Session {
         })
     }
     pub fn cancel_unsubmitted_write(&mut self, id: u64) -> bool {
-        if self.flight.as_ref().is_some_and(|flight| flight.id == id) {
+        if self.flight.as_ref().is_some_and(|flight| {
+            flight.id == id && !matches!(flight.step, Step::StopFlush | Step::StopZero)
+        }) {
             self.flight = None;
-            self.next = None;
             true
         } else {
             false
@@ -752,7 +759,7 @@ impl Session {
         self.link_open = opened;
         match (self.state, opened) {
             (State::Stopping, true) => {}
-            (State::Stopping, false) => self.stopped(StopResult::Unconfirmed),
+            (State::Stopping, false) => self.stopped(ReleaseResult::Unconfirmed),
             (_, true) if !overdue => self.next = Some(Step::Preface),
             _ => self.attempt_failed(Fault::Open),
         }
@@ -799,7 +806,7 @@ impl Session {
         match self.state {
             State::Stopping => match step {
                 Step::StopFlush if written => self.next = Some(Step::StopZero),
-                Step::StopZero if written && self.deaf => self.stopped(StopResult::Unconfirmed),
+                Step::StopZero if written && self.deaf => self.stopped(ReleaseResult::Unconfirmed),
                 Step::StopZero if written => {
                     self.waiting = Some((Wait::Stop, self.now.saturating_add(REPLY_WINDOW)))
                 }
@@ -831,8 +838,11 @@ impl Session {
                 if self.action.as_ref().is_none_or(|a| a.button) {
                     self.last_button_release_at = Some(self.now)
                 }
-                if self.action.is_some() {
-                    self.finish(StopResult::HostWritten);
+                if self.action.as_ref().is_some_and(|action| !action.button) {
+                    self.state = State::Releasing;
+                    self.waiting = Some((Wait::Release, self.now.saturating_add(REPLY_WINDOW)));
+                } else if self.action.is_some() {
+                    self.finish(ReleaseResult::HostWritten);
                 } else if self.manual.as_ref().is_some_and(|m| m.settling) {
                     self.waiting = Some((Wait::Settle, self.now.saturating_add(REPLY_WINDOW)))
                 }

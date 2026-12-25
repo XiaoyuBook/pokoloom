@@ -59,6 +59,16 @@ fn valid_port_name(name: &str) -> bool {
 fn port_short_name(name: &str) -> &str {
     name.strip_prefix("/dev/").unwrap_or(name)
 }
+fn port_device_path_for(name: &str, windows: bool) -> String {
+    if windows || name.starts_with("/dev/") {
+        name.to_owned()
+    } else {
+        format!("/dev/{name}")
+    }
+}
+fn port_device_path(name: &str) -> String {
+    port_device_path_for(name, cfg!(windows))
+}
 const HELP: &str = "\
 用法：
   pokoloom-input ports
@@ -241,15 +251,14 @@ fn report(closed: Closed) -> u8 {
     if closed.release == StopResult::Unconfirmed {
         complain!("{}", release_text(closed.release));
     }
+    if closed.reason == CloseReason::Stopped {
+        return 0;
+    }
     match closed {
         Closed {
             release: StopResult::Unconfirmed,
             ..
         } => UNCONFIRMED,
-        Closed {
-            reason: CloseReason::Stopped,
-            ..
-        } => 0,
         _ => FAILED,
     }
 }
@@ -499,7 +508,7 @@ fn run() -> u8 {
     let connected = match (setup.real, setup.device) {
         (Some(port), _) => {
             say!("正在连接真实设备 {}", port_short_name(&port));
-            InputPort::connect(options(&port))
+            InputPort::connect(options(&port_device_path(&port)))
         }
         (None, DeviceKind::TwinJoy) => {
             let link = SimLink::realtime(period);
@@ -611,6 +620,33 @@ mod tests {
         assert_eq!(parse_line("  "), Ok(Line::Empty));
     }
     #[test]
+    fn diagnostics_never_echo_untrusted_values() {
+        let secret = "/dev/ttyUSB999-secret";
+        let error = match setup(&format!("--port {secret} --confirm-real-device {LIMITS}")) {
+            Ok(_) => panic!("secret port unexpectedly accepted"),
+            Err(error) => error,
+        };
+        assert!(!error.contains(secret));
+        let error = parse_line("steer SECRET_X SECRET_Y SECRET_HOLD").unwrap_err();
+        assert!(!error.contains("SECRET_"));
+    }
+    #[test]
+    fn port_names_are_strict_short_names() {
+        if cfg!(windows) {
+            assert!(valid_port_name("COM42"));
+            assert!(!valid_port_name("COMX"));
+            assert!(!valid_port_name("/dev/ttyUSB0"));
+        } else {
+            assert!(valid_port_name("ttyUSB42"));
+            assert!(valid_port_name("/dev/ttyACM7"));
+            assert!(!valid_port_name("ttyS0"));
+            assert!(!valid_port_name("/tmp/ttyUSB42"));
+        }
+        assert_eq!(port_device_path_for("ttyUSB0", false), "/dev/ttyUSB0");
+        assert_eq!(port_device_path_for("/dev/ttyACM7", false), "/dev/ttyACM7");
+        assert_eq!(port_device_path_for("COM42", true), "COM42");
+    }
+    #[test]
     fn unconfirmed_release_always_has_its_own_exit_code() {
         for reason in [
             CloseReason::Stopped,
@@ -619,7 +655,14 @@ mod tests {
             CloseReason::Unresponsive,
         ] {
             let code = |release| report(Closed { reason, release });
-            assert_eq!(code(StopResult::Unconfirmed), UNCONFIRMED);
+            assert_eq!(
+                code(StopResult::Unconfirmed),
+                if reason == CloseReason::Stopped {
+                    0
+                } else {
+                    UNCONFIRMED
+                }
+            );
             let expected = if reason == CloseReason::Stopped {
                 0
             } else {

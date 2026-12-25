@@ -1,6 +1,7 @@
 //! EasyCon end-to-end software checks on virtual time. Replay a failing
 //! property with EASYCON_SEED=<decimal> and its test name.
 use input_port::{
+    StopResult,
     easycon::{session::*, sim::*},
     policy::*,
     sim::Failure,
@@ -149,7 +150,12 @@ impl Rig {
         self.s.request(lease, request, self.d.now())
     }
     fn stop(&mut self) -> Option<StopResult> {
-        self.s.stop(self.s.generation(), self.d.now())
+        self.s
+            .stop(self.s.generation(), self.d.now())
+            .map(|r| match r {
+                ReleaseResult::HostWritten => StopResult::HostWritten,
+                ReleaseResult::Unconfirmed => StopResult::Unconfirmed,
+            })
     }
     fn events(&mut self) -> Vec<Event> {
         std::iter::from_fn(|| self.s.next_event()).collect()
@@ -210,7 +216,7 @@ fn handshake_failures_end_invalid_and_unconfirmed() {
         assert!(r.applied().iter().all(|r| *r == Report::NEUTRAL));
         assert_eq!(
             r.events().last(),
-            Some(&Event::Stopped(StopResult::Unconfirmed))
+            Some(&Event::Stopped(ReleaseResult::Unconfirmed))
         );
         r.s.state()
     };
@@ -311,7 +317,7 @@ fn regression_release_survives_a_short_write() {
                     ..
                 }),
                 Event::Invalid(Fault::Write),
-                Event::Stopped(StopResult::HostWritten)
+                Event::Stopped(ReleaseResult::HostWritten)
             ]
         ));
     }
@@ -342,7 +348,7 @@ fn a_very_late_write_result_still_leads_to_neutral() {
     assert_eq!(r.d.report(), Report::NEUTRAL);
     assert_eq!(
         r.events().last(),
-        Some(&Event::Stopped(StopResult::HostWritten))
+        Some(&Event::Stopped(ReleaseResult::HostWritten))
     );
     // Without any result the owner is stuck, and that is reported as such.
     let (mut r, lease) = Rig::ready();
@@ -400,7 +406,7 @@ fn stop_overtakes_a_queued_press_and_is_idempotent() {
                 first_active_frame_written_at: None,
                 ..
             }),
-            Event::Stopped(StopResult::HostWritten)
+            Event::Stopped(ReleaseResult::HostWritten)
         ]
     ));
     r.s.connect(r.d.now()).unwrap();
@@ -433,7 +439,7 @@ fn refusal_by_an_on_board_script_blocks_ready_and_downgrades_release() {
         r.events(),
         [
             Event::Invalid(Fault::Refused),
-            Event::Stopped(StopResult::Unconfirmed)
+            Event::Stopped(ReleaseResult::Unconfirmed)
         ]
     );
     // A script that starts while a key is down also refuses the release.
@@ -666,7 +672,7 @@ fn only_a_read_begun_after_the_window_concludes_it() {
     r.s.on_bytes(r.link, &[], written + ms(49));
     assert_eq!(r.s.state(), State::Stopping);
     r.s.on_bytes(r.link, &[], written + ms(50));
-    assert_eq!(r.s.state(), State::Stopped(StopResult::HostWritten));
+    assert_eq!(r.s.state(), State::Stopped(ReleaseResult::HostWritten));
 }
 
 /// Plausible reply latency at 9600 baud behind a USB adapter.
@@ -745,7 +751,7 @@ fn regression_a_failed_read_still_releases() {
                     ..
                 }),
                 Event::Invalid(Fault::Read),
-                Event::Stopped(StopResult::Unconfirmed)
+                Event::Stopped(ReleaseResult::Unconfirmed)
             ]
         ));
         r.s.connect(r.d.now()).unwrap();
@@ -1018,8 +1024,8 @@ fn automation(rng: &mut SplitMix64, history: &mut Vec<String>) {
             }
         }
         for event in r.events() {
-            assert!(!(r.read_failed && event == Event::Stopped(StopResult::HostWritten)));
-            if event == Event::Stopped(StopResult::HostWritten) && !complaint_lost {
+            assert!(!(r.read_failed && event == Event::Stopped(ReleaseResult::HostWritten)));
+            if event == Event::Stopped(ReleaseResult::HostWritten) && !complaint_lost {
                 assert_eq!(r.d.report(), Report::NEUTRAL, "false release claim");
             }
         }

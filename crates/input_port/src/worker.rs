@@ -361,7 +361,10 @@ impl<T: SerialTransport> Worker<T> {
                         self.stop();
                         Err(Error::Busy)
                     }
-                    true => self.device.release().map_err(Error::from),
+                    true => self
+                        .device
+                        .begin_release(self.time.now())
+                        .map_err(Error::from),
                     false => Err(Error::Closed),
                 };
                 if let Some(reply) = reply {
