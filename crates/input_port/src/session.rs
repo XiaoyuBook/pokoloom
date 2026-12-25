@@ -382,6 +382,7 @@ impl Session {
                 generation: self.generation,
                 action_id: self.action_seq,
                 first_active_frame_written_at: None,
+                release_frame_written_at: None,
                 release_result: StopResult::Unconfirmed,
             },
         });
@@ -698,9 +699,17 @@ impl Session {
                     action.refresh = self.now.saturating_add(REFRESH);
                 }
                 if matches!(w.step, Release | StopZero)
-                    && self.action.as_ref().is_some_and(Action::button)
+                    && let Some(action) = self.action.as_mut()
                 {
-                    self.last_button_release_at = Some(self.now);
+                    if matches!(self.recovery, Recovery::None) {
+                        action
+                            .receipt
+                            .release_frame_written_at
+                            .get_or_insert(self.now);
+                    }
+                    if action.button() && matches!(self.recovery, Recovery::None) {
+                        self.last_button_release_at = Some(self.now);
+                    }
                 }
                 if late {
                     if !matches!(self.recovery, Recovery::None) {
@@ -1082,6 +1091,7 @@ mod tests {
             }
         };
         assert!(receipt.first_active_frame_written_at.is_some());
+        assert!(receipt.release_frame_written_at.is_none());
     }
     #[test]
     fn failed_active_write_does_not_claim_host_written() {
@@ -1122,6 +1132,36 @@ mod tests {
             }
             let receipt = seen.expect("failure recovery must finish the action");
             assert_eq!(receipt.first_active_frame_written_at, None, "{result:?}");
+            assert_eq!(receipt.release_frame_written_at, None, "{result:?}");
+        }
+    }
+    #[test]
+    fn button_actions_record_release_frame_timestamp() {
+        for request in [
+            Request::Pan(crate::policy::Stick {
+                x: 10,
+                y: 0,
+                hold: Duration::from_millis(50),
+            }),
+            Request::Place(crate::policy::PlaceTap { attempt_id: 991 }),
+        ] {
+            let mut s = verified();
+            let lease = s.acquire().unwrap();
+            s.request(&lease, request, s.now).unwrap();
+            let active = s.next_write(s.now).unwrap();
+            s.on_write_result(active.write_id, WriteResult::Written, s.now);
+            s.tick(s.now + Duration::from_millis(100));
+            let release = s.next_write(s.now).unwrap();
+            s.on_write_result(release.write_id, WriteResult::Written, s.now);
+            let receipt = loop {
+                if let Some(Event::Finished(receipt)) = s.next_event() {
+                    break receipt;
+                }
+                if let Some(w) = s.next_write(s.now) {
+                    s.on_write_result(w.write_id, WriteResult::Written, s.now);
+                }
+            };
+            assert!(receipt.release_frame_written_at.is_some());
         }
     }
     #[test]

@@ -12,10 +12,11 @@ use std::{
     path::{Path, PathBuf},
     sync::{
         Arc, Mutex,
-        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+        atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
         mpsc::{self, SyncSender, TrySendError},
     },
     thread::{self, JoinHandle},
+    time::Duration,
 };
 
 use serde::{Deserialize, Serialize};
@@ -142,6 +143,55 @@ pub struct RecordingManifest {
     pub frames_file: String,
     pub actions_file: String,
     pub stats: Option<RecorderStats>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub events_file: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub conditions: Option<RecordingConditions>,
+}
+
+/// Sanitized test conditions persisted by the developer recorder. It contains
+/// only stable route/backend names and numeric limits; device paths are never
+/// part of this type.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct RecordingConditions {
+    pub commit: String,
+    pub input_route: String,
+    pub input_backend: String,
+    pub video_backend: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requested_fps: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_width: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frame_height: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub observed_fps_x100: Option<u32>,
+    pub session_started_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub limits: Option<InputLimitsSnapshot>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct InputLimitsSnapshot {
+    pub place_button: String,
+    pub place_hold_ms: u64,
+    pub max_move_ms: u64,
+    pub max_axis: i16,
+    pub max_nudge: i16,
+    pub mouse_gain: u16,
+}
+
+/// 录制器在采集出口侧观测到的画面元数据（不解码 MJPG）。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ObservedVideo {
+    pub observed_frames: u64,
+    pub frame_width: Option<u32>,
+    pub frame_height: Option<u32>,
+    pub observed_fps_x100: Option<u32>,
 }
 
 impl RecordingManifest {
@@ -166,6 +216,8 @@ impl RecordingManifest {
             frames_file: "frames.bin".into(),
             actions_file: "actions.jsonl".into(),
             stats: None,
+            events_file: None,
+            conditions: None,
         }
     }
 
@@ -444,6 +496,22 @@ pub struct RecorderStats {
 
 pub type WarningCallback = Arc<dyn Fn(RecordingWarning) + Send + Sync>;
 
+/// 只读录制监控句柄，可在后台健康检查线程安全轮询，即使写盘线程阻塞也不会卡住。
+#[derive(Clone)]
+pub struct RecorderMonitor {
+    shared: Arc<RecorderShared>,
+}
+
+impl RecorderMonitor {
+    pub fn stats(&self) -> RecorderStats {
+        self.shared.snapshot()
+    }
+
+    pub fn observed_video(&self) -> ObservedVideo {
+        self.shared.observed_video()
+    }
+}
+
 struct RecorderShared {
     max_buffered_bytes: usize,
     buffered_bytes: AtomicUsize,
@@ -454,6 +522,11 @@ struct RecorderShared {
     dropped_backpressure: AtomicU64,
     dropped_io_error: AtomicU64,
     warning_count: AtomicU64,
+    observed_frames: AtomicU64,
+    first_observed_ms: AtomicU64,
+    last_observed_ms: AtomicU64,
+    last_width: AtomicU32,
+    last_height: AtomicU32,
     /// 待由后台写盘线程触发的背压告警队列（采集线程绝不执行外部告警回调）。
     pending_drop_warning_seq: AtomicU64,
     io_faulted: AtomicBool,
@@ -473,10 +546,51 @@ impl RecorderShared {
             dropped_backpressure: AtomicU64::new(0),
             dropped_io_error: AtomicU64::new(0),
             warning_count: AtomicU64::new(0),
+            observed_frames: AtomicU64::new(0),
+            first_observed_ms: AtomicU64::new(u64::MAX),
+            last_observed_ms: AtomicU64::new(0),
+            last_width: AtomicU32::new(0),
+            last_height: AtomicU32::new(0),
             pending_drop_warning_seq: AtomicU64::new(0),
             io_faulted: AtomicBool::new(false),
             last_error: Mutex::new(None),
             on_warning,
+        }
+    }
+
+    fn note_observed_frame(&self, frame: &RecordedFrame) {
+        self.observed_frames.fetch_add(1, Ordering::Relaxed);
+        let _ = self.first_observed_ms.compare_exchange(
+            u64::MAX,
+            frame.captured_at_ms,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        self.last_observed_ms
+            .fetch_max(frame.captured_at_ms, Ordering::AcqRel);
+        self.last_width.store(frame.width, Ordering::Release);
+        self.last_height.store(frame.height, Ordering::Release);
+    }
+
+    fn observed_video(&self) -> ObservedVideo {
+        let observed_frames = self.observed_frames.load(Ordering::Acquire);
+        let width = self.last_width.load(Ordering::Acquire);
+        let height = self.last_height.load(Ordering::Acquire);
+        let first = self.first_observed_ms.load(Ordering::Acquire);
+        let last = self.last_observed_ms.load(Ordering::Acquire);
+        let observed_fps_x100 = if observed_frames >= 2 && first != u64::MAX && last > first {
+            let intervals = u128::from(observed_frames - 1);
+            let span_ms = u128::from(last - first);
+            let fps_x100 = intervals.saturating_mul(100_000) / span_ms;
+            Some(u32::try_from(fps_x100).unwrap_or(u32::MAX))
+        } else {
+            None
+        };
+        ObservedVideo {
+            observed_frames,
+            frame_width: (width != 0).then_some(width),
+            frame_height: (height != 0).then_some(height),
+            observed_fps_x100,
         }
     }
 
@@ -573,6 +687,7 @@ impl RecordingTap for BoundedRecorderTap {
         self.shared.fail(format!("采集故障: {error:?}"));
     }
     fn on_frame(&self, frame: RecordedFrame) {
+        self.shared.note_observed_frame(&frame);
         if self.shared.io_faulted.load(Ordering::Acquire) {
             self.shared.dropped_io_error.fetch_add(1, Ordering::Relaxed);
             return;
@@ -625,6 +740,19 @@ impl BoundedRecorder {
         limits: RecordingLimits,
         on_warning: Option<WarningCallback>,
     ) -> Result<Self, RecordingError> {
+        Self::open_dir_with_writer(dir, manifest, limits, on_warning, |file| {
+            Box::new(BufWriter::with_capacity(256 * 1024, file))
+        })
+    }
+
+    /// 与 `open_dir` 相同，但允许调用方包装底层的 `frames.bin` 文件句柄（便于测试注入卡盘、慢盘或写盘故障）。
+    pub fn open_dir_with_writer(
+        dir: impl AsRef<Path>,
+        manifest: RecordingManifest,
+        limits: RecordingLimits,
+        on_warning: Option<WarningCallback>,
+        wrap_writer: impl FnOnce(File) -> Box<dyn Write + Send>,
+    ) -> Result<Self, RecordingError> {
         limits.validate()?;
         let dir = dir.as_ref().to_path_buf();
         if dir.exists() {
@@ -662,7 +790,6 @@ impl BoundedRecorder {
             .create_new(true)
             .open(&frames_path)
             .map_err(|e| map_exists(&frames_path, e))?;
-        let frames_file = BufWriter::with_capacity(256 * 1024, frames_raw);
 
         let actions_file = OpenOptions::new()
             .write(true)
@@ -681,7 +808,7 @@ impl BoundedRecorder {
             mf.flush()?;
         }
 
-        let mut recorder = Self::with_writer(Box::new(frames_file), limits, on_warning)?;
+        let mut recorder = Self::with_writer(wrap_writer(frames_raw), limits, on_warning)?;
         recorder.dir_state = Some((dir, manifest));
         recorder.action_log = Some(Mutex::new(ActionLogState {
             next_event_id: 1,
@@ -719,6 +846,13 @@ impl BoundedRecorder {
                     worker_shared.release_bytes(item.reserved_bytes);
                     match write_res {
                         Ok(written_len) => {
+                            if let Err(err) = writer.flush() {
+                                worker_shared
+                                    .dropped_io_error
+                                    .fetch_add(1, Ordering::Relaxed);
+                                worker_shared.record_io_error(frame_seq, err.to_string());
+                                continue;
+                            }
                             worker_shared.written_frames.fetch_add(1, Ordering::Release);
                             worker_shared
                                 .written_bytes
@@ -766,6 +900,18 @@ impl BoundedRecorder {
     /// 读取当前录制统计与告警计数。
     pub fn stats(&self) -> RecorderStats {
         self.shared.snapshot()
+    }
+
+    /// 返回可在后台线程轮询的只读监控句柄。
+    pub fn monitor(&self) -> RecorderMonitor {
+        RecorderMonitor {
+            shared: self.shared.clone(),
+        }
+    }
+
+    /// 返回截至目前观测到的画面尺寸和帧率统计。
+    pub fn observed_video(&self) -> ObservedVideo {
+        self.shared.observed_video()
     }
 
     /// 使用统一 `VideoClock` 实时标注一条玩家操作动作并立即落盘刷新到 `actions.jsonl`。
@@ -822,6 +968,36 @@ impl BoundedRecorder {
         {
             self.mark_failed("录制写盘线程异常退出");
         }
+        self.flush_action_log();
+        self.commit_manifest::<fn(&mut RecordingManifest)>(None)
+    }
+
+    /// Finalize a directory recording within a bounded timeout and apply a
+    /// caller-owned patch to its manifest before the single atomic commit.
+    /// A timed-out call commits the durable prefix as `Failed`.
+    pub fn finish_bounded(
+        mut self,
+        timeout: Duration,
+        patch: impl FnOnce(&mut RecordingManifest),
+    ) -> Result<RecorderStats, RecordingError> {
+        self.tap.take();
+        self.flush_action_log();
+        if let Some(worker) = self.worker.take() {
+            let (done_tx, done_rx) = mpsc::sync_channel(0);
+            thread::spawn(move || {
+                let ok = worker.join().is_ok();
+                let _ = done_tx.send(ok);
+            });
+            match done_rx.recv_timeout(timeout) {
+                Ok(true) => {}
+                Ok(false) => self.mark_failed("录制写盘线程异常退出"),
+                Err(_) => self.mark_failed("FINALIZE_TIMEOUT"),
+            }
+        }
+        self.commit_manifest(Some(patch))
+    }
+
+    fn flush_action_log(&mut self) {
         if let Some(log) = self.action_log.take() {
             match log.into_inner() {
                 Ok(mut log) => {
@@ -832,6 +1008,12 @@ impl BoundedRecorder {
                 Err(_) => self.mark_failed("动作写入线程异常退出"),
             }
         }
+    }
+
+    fn commit_manifest<F>(mut self, patch: Option<F>) -> Result<RecorderStats, RecordingError>
+    where
+        F: FnOnce(&mut RecordingManifest),
+    {
         if self.shared.written_frames.load(Ordering::Acquire) == 0 {
             self.mark_failed("录制未写入任何帧");
         }
@@ -848,6 +1030,9 @@ impl BoundedRecorder {
             manifest.dropped_frames = stats.dropped_backpressure;
             manifest.error = stats.last_error.clone();
             manifest.stats = Some(stats.clone());
+            if let Some(patch) = patch {
+                patch(&mut manifest);
+            }
             write_manifest_file(&dir, &manifest)?;
         }
         Ok(stats)
@@ -1037,6 +1222,11 @@ impl RecordingReader<BufReader<File>> {
 }
 
 impl<R: Read> RecordingReader<R> {
+    /// Number of bytes consumed from the stream, including the 16-byte header.
+    pub fn bytes_read(&self) -> u64 {
+        self.offset
+    }
+
     pub fn from_reader(mut reader: R) -> Result<Self, RecordingError> {
         let mut header = [0u8; 16];
         reader.read_exact(&mut header).map_err(|err| {

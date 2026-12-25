@@ -60,7 +60,7 @@ pub enum PolicyError {
 }
 
 impl Limits {
-    pub(crate) fn check(self, route: Route) -> Result<(), PolicyError> {
+    pub fn check(self, route: Route) -> Result<(), PolicyError> {
         if !matches!(
             (route, self.place_button),
             (Route::Controller, Button::A) | (Route::Mouse, Button::R | Button::L)

@@ -76,6 +76,9 @@ pub struct Receipt {
     pub generation: u64,
     pub action_id: u64,
     pub first_active_frame_written_at: Option<Duration>,
+    /// Timestamp of the first successfully written release/stop-zero frame.
+    /// `None` means no release frame was confirmed on the wire.
+    pub release_frame_written_at: Option<Duration>,
     pub release_result: ReleaseResult,
 }
 
@@ -406,6 +409,7 @@ impl Session {
                 generation: self.generation,
                 action_id: self.action_seq,
                 first_active_frame_written_at: None,
+                release_frame_written_at: None,
                 release_result: ReleaseResult::Unconfirmed,
             },
         });
@@ -772,6 +776,15 @@ impl Session {
         {
             action.receipt.first_active_frame_written_at = Some(self.now);
         }
+        if written
+            && matches!(step, Step::Release | Step::ReleaseAgain | Step::StopZero)
+            && let Some(action) = &mut self.action
+        {
+            action
+                .receipt
+                .release_frame_written_at
+                .get_or_insert(self.now);
+        }
         if written && let Some(manual) = &mut self.manual {
             if step == Step::Manual && (manual.repeat_pending || lets_go(&manual.written, &state)) {
                 if !manual.repeat_pending {
@@ -1062,5 +1075,133 @@ mod tests {
         assert_eq!(s.state(), State::Ready);
         s.release(&lease).unwrap();
         assert!(s.acquire_manual());
+    }
+
+    #[test]
+    fn easycon_receipts_record_release_frame_written_at_only_when_release_written() {
+        let new_ready = || {
+            let limits = Limits {
+                place_button: crate::policy::Button::A,
+                place_hold: ms(45),
+                max_move: ms(500),
+                max_axis: 1500,
+                max_nudge: 1,
+                mouse_gain: 100,
+            };
+            let mut s = Session::build(Some(limits), None).unwrap();
+            s.connect(ms(0)).unwrap();
+            let Some(Io::Open(open)) = s.next_io(ms(0)) else {
+                panic!()
+            };
+            s.on_open_result(open.open_id, true, ms(0));
+            write(&mut s, ms(0));
+            write(&mut s, ms(0));
+            s.on_bytes(LINK, &[REPLY_HELLO], ms(0));
+            write(&mut s, ms(0));
+            s.on_bytes(LINK, &[], ms(50));
+            let lease = s.acquire().unwrap();
+            (s, lease)
+        };
+
+        // 1) Completed action: both active and release timestamps are recorded.
+        {
+            let (mut s, lease) = new_ready();
+            s.request(
+                &lease,
+                Request::Place(crate::policy::PlaceTap { attempt_id: 1 }),
+                ms(60),
+            )
+            .unwrap();
+            write(&mut s, ms(60));
+            write(&mut s, ms(105));
+            write(&mut s, ms(106));
+            s.on_bytes(LINK, &[], ms(156));
+            let receipt = std::iter::from_fn(|| s.next_event())
+                .find_map(|e| match e {
+                    Event::Finished(r) => Some(r),
+                    _ => None,
+                })
+                .expect("completed receipt");
+            assert_eq!(receipt.first_active_frame_written_at, Some(ms(60)));
+            assert_eq!(receipt.release_frame_written_at, Some(ms(105)));
+        }
+
+        // 2) Emergency stop with StopZero written: records StopZero timestamp.
+        {
+            let (mut s, lease) = new_ready();
+            s.request(
+                &lease,
+                Request::Steer(crate::policy::Stick {
+                    x: 100,
+                    y: 0,
+                    hold: ms(300),
+                }),
+                ms(60),
+            )
+            .unwrap();
+            write(&mut s, ms(60));
+            s.stop(s.generation(), ms(80));
+            write(&mut s, ms(81)); // StopFlush
+            write(&mut s, ms(82)); // StopZero
+            s.on_bytes(LINK, &[], ms(132));
+            let receipt = std::iter::from_fn(|| s.next_event())
+                .find_map(|e| match e {
+                    Event::Finished(r) => Some(r),
+                    _ => None,
+                })
+                .expect("stopped receipt");
+            assert_eq!(receipt.first_active_frame_written_at, Some(ms(60)));
+            assert_eq!(receipt.release_frame_written_at, Some(ms(82)));
+        }
+
+        // 3) Disconnected during action: no release frame written -> None.
+        {
+            let (mut s, lease) = new_ready();
+            s.request(
+                &lease,
+                Request::Steer(crate::policy::Stick {
+                    x: 100,
+                    y: 0,
+                    hold: ms(300),
+                }),
+                ms(60),
+            )
+            .unwrap();
+            write(&mut s, ms(60));
+            s.disconnect(LINK);
+            let receipt = std::iter::from_fn(|| s.next_event())
+                .find_map(|e| match e {
+                    Event::Finished(r) => Some(r),
+                    _ => None,
+                })
+                .expect("disconnected receipt");
+            assert_eq!(receipt.first_active_frame_written_at, Some(ms(60)));
+            assert_eq!(receipt.release_frame_written_at, None);
+            assert_eq!(receipt.release_result, ReleaseResult::Unconfirmed);
+        }
+
+        // 4) Skipped action: neither active nor release frame written -> both None.
+        {
+            let (mut s, lease) = new_ready();
+            s.request(
+                &lease,
+                Request::Steer(crate::policy::Stick {
+                    x: 100,
+                    y: 0,
+                    hold: ms(30),
+                }),
+                ms(60),
+            )
+            .unwrap();
+            s.tick(ms(61)); // only 29 ms left < 30 ms minimum -> Skipped
+            let receipt = std::iter::from_fn(|| s.next_event())
+                .find_map(|e| match e {
+                    Event::Skipped(r) => Some(r),
+                    _ => None,
+                })
+                .expect("skipped receipt");
+            assert_eq!(receipt.first_active_frame_written_at, None);
+            assert_eq!(receipt.release_frame_written_at, None);
+        }
     }
 }

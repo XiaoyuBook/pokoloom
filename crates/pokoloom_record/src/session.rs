@@ -1,0 +1,973 @@
+#![forbid(unsafe_code)]
+
+use crate::{
+    export::MAX_EVENT_LINE_BYTES,
+    sanitize::{assert_sanitized_jsonl, safe_command_label, sanitize_manifest_error},
+};
+use input_port::{
+    cli::{
+        Console, ConsoleObserver, FAILED, Interrupt, Line, ServeOutcome, UNCONFIRMED, USAGE,
+        read_lines_from, read_lines_with, report,
+    },
+    policy::{Button, Limits, PolicyError, Route},
+    port::{CloseReason, ConnectError, Error as InputError, InputPort, Outcome, Receipt},
+    session::{Fault as InputFault, StopResult},
+};
+use serde_json::{Value, json};
+use std::{
+    fs::OpenOptions,
+    io::{self, BufRead, BufWriter, Write},
+    num::NonZeroUsize,
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex, OnceLock, PoisonError,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+        mpsc::{self, SyncSender, TrySendError},
+    },
+    thread,
+    time::{Duration, Instant},
+};
+use video_hub::{
+    BoundedRecorder, CaptureSource, CaptureStatus, FrameHub, InputLimitsSnapshot, InputRoute,
+    RecordingConditions, RecordingError, RecordingLimits, RecordingManifest, SessionStatus,
+    SuiteTier, VideoCapture, monotonic_ms, monotonic_ms_of,
+};
+
+pub const FIRST_FRAME_TIMEOUT_MS: u64 = 5_000;
+pub const SLOW_DISK_DROP_THRESHOLD: u64 = 30;
+pub const FINALIZE_TIMEOUT_MS: u64 = 2_000;
+
+#[derive(Clone, Debug)]
+pub struct SessionConfig {
+    pub out: PathBuf,
+    pub route: Route,
+    pub limits: Limits,
+    pub input_backend: &'static str,
+    pub video_backend: &'static str,
+    pub requested_video: Option<(u32, u32, u32)>,
+    pub commit: String,
+    pub interactive: bool,
+    pub first_frame_timeout: Duration,
+    pub slow_disk_drop_threshold: u64,
+    pub finalize_timeout: Duration,
+    pub recording_limits: RecordingLimits,
+}
+
+impl SessionConfig {
+    pub fn limits_snapshot(&self) -> InputLimitsSnapshot {
+        InputLimitsSnapshot {
+            place_button: match self.limits.place_button {
+                Button::A => "A",
+                Button::R => "R",
+                Button::L => "L",
+            }
+            .into(),
+            place_hold_ms: self.limits.place_hold.as_millis() as u64,
+            max_move_ms: self.limits.max_move.as_millis() as u64,
+            max_axis: self.limits.max_axis,
+            max_nudge: self.limits.max_nudge,
+            mouse_gain: self.limits.mouse_gain,
+        }
+    }
+}
+
+pub enum CommandSource {
+    Stdin,
+    Reader(Box<dyn BufRead + Send>),
+    Commands(Vec<String>),
+}
+
+struct EventLog {
+    tx: Option<SyncSender<String>>,
+    failed: Arc<AtomicBool>,
+    dropped: Arc<AtomicU64>,
+    next_seq: u64,
+    last_at_ms: u64,
+    join: Option<thread::JoinHandle<()>>,
+}
+
+impl EventLog {
+    fn new(path: &Path) -> io::Result<Self> {
+        let file = OpenOptions::new().write(true).create_new(true).open(path)?;
+        Self::with_writer(Box::new(BufWriter::new(file)))
+    }
+
+    fn with_writer(mut writer: Box<dyn Write + Send>) -> io::Result<Self> {
+        let (tx, rx) = mpsc::sync_channel::<String>(1024);
+        let failed = Arc::new(AtomicBool::new(false));
+        let worker_failed = failed.clone();
+        let join = thread::Builder::new()
+            .name("record-events".into())
+            .spawn(move || {
+                while let Ok(line) = rx.recv() {
+                    if writer.write_all(line.as_bytes()).is_err() || writer.flush().is_err() {
+                        worker_failed.store(true, Ordering::Release);
+                        break;
+                    }
+                }
+                if writer.flush().is_err() {
+                    worker_failed.store(true, Ordering::Release);
+                }
+            })?;
+        Ok(Self {
+            tx: Some(tx),
+            failed,
+            dropped: Arc::new(AtomicU64::new(0)),
+            next_seq: 1,
+            last_at_ms: 0,
+            join: Some(join),
+        })
+    }
+
+    fn failed_flag(&self) -> Arc<AtomicBool> {
+        self.failed.clone()
+    }
+
+    fn failed(&self) -> bool {
+        self.failed.load(Ordering::Acquire) || self.dropped.load(Ordering::Acquire) != 0
+    }
+
+    fn append(&mut self, value: Value, at: u64) -> bool {
+        self.last_at_ms = self.last_at_ms.max(at);
+        let at_ms = self.last_at_ms;
+        self.append_raw(value, at_ms)
+    }
+
+    /// Appends an event stamped at its exact trigger instant without advancing
+    /// or rolling back `last_at_ms` for subsequent events.
+    fn append_at_exact(&mut self, value: Value, at_ms: u64) -> bool {
+        self.append_raw(value, at_ms)
+    }
+
+    fn append_raw(&mut self, mut value: Value, at_ms: u64) -> bool {
+        let Some(object) = value.as_object_mut() else {
+            self.failed.store(true, Ordering::Release);
+            return false;
+        };
+        object.insert("schema_version".into(), json!(1));
+        object.insert("seq".into(), json!(self.next_seq));
+        object.insert("at_ms".into(), json!(at_ms));
+        self.next_seq += 1;
+        let Ok(mut line) = serde_json::to_string(&value) else {
+            self.failed.store(true, Ordering::Release);
+            return false;
+        };
+        if assert_sanitized_jsonl(&line, &[]).is_err() || line.len() > MAX_EVENT_LINE_BYTES {
+            self.failed.store(true, Ordering::Release);
+            return false;
+        }
+        line.push('\n');
+        match self.tx.as_ref().expect("event log closed").try_send(line) {
+            Ok(()) => true,
+            Err(TrySendError::Full(_)) | Err(TrySendError::Disconnected(_)) => {
+                self.dropped.fetch_add(1, Ordering::AcqRel);
+                self.failed.store(true, Ordering::Release);
+                false
+            }
+        }
+    }
+
+    fn finish(mut self, timeout: Duration) -> bool {
+        self.tx.take();
+        if let Some(join) = self.join.take() {
+            let (tx, rx) = mpsc::sync_channel(0);
+            thread::spawn(move || {
+                let ok = join.join().is_ok();
+                let _ = tx.send(ok);
+            });
+            match rx.recv_timeout(timeout) {
+                Ok(true) => {}
+                Ok(false) | Err(_) => self.failed.store(true, Ordering::Release),
+            }
+        }
+        !self.failed()
+    }
+}
+
+fn record_first_fault(slot: &Mutex<Option<(&'static str, u64)>>, code: &'static str, at_ms: u64) {
+    let mut guard = slot.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.get_or_insert((code, at_ms));
+}
+
+fn current_fault(slot: &Mutex<Option<(&'static str, u64)>>) -> Option<(&'static str, u64)> {
+    *slot.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn route_name(route: Route) -> &'static str {
+    match route {
+        Route::Controller => "controller",
+        Route::Mouse => "mouse",
+    }
+}
+
+fn stop_name(result: StopResult) -> &'static str {
+    match result {
+        StopResult::FirmwareProcessed => "firmware_processed",
+        StopResult::HostWritten => "host_written",
+        StopResult::Unconfirmed => "unconfirmed",
+    }
+}
+
+fn outcome_name(outcome: Outcome) -> &'static str {
+    match outcome {
+        Outcome::Completed => "completed",
+        Outcome::MoveAccepted => "move_accepted",
+        Outcome::Skipped => "skipped",
+        Outcome::Interrupted => "interrupted",
+    }
+}
+
+fn close_reason_code(reason: CloseReason) -> &'static str {
+    match reason {
+        CloseReason::Stopped => "stopped",
+        CloseReason::Open(_) => "open_error",
+        CloseReason::Fault(InputFault::Version) => "fault_version",
+        CloseReason::Fault(InputFault::NotReady) => "fault_not_ready",
+        CloseReason::Fault(InputFault::Grip) => "fault_grip",
+        CloseReason::Fault(InputFault::Malformed) => "fault_malformed",
+        CloseReason::Fault(InputFault::Configuration) => "fault_configuration",
+        CloseReason::Fault(InputFault::CounterRollback) => "fault_counter_rollback",
+        CloseReason::Fault(InputFault::MoveCount) => "fault_move_count",
+        CloseReason::Fault(InputFault::Limits) => "fault_limits",
+        CloseReason::Fault(InputFault::Write) => "fault_write",
+        CloseReason::Fault(InputFault::Disconnected) => "fault_disconnected",
+        CloseReason::Fault(InputFault::Timeout) => "fault_timeout",
+        CloseReason::Fault(InputFault::UnexpectedReply) => "fault_unexpected_reply",
+        CloseReason::Fault(InputFault::Open) => "fault_open",
+        CloseReason::Fault(InputFault::Handshake) => "fault_handshake",
+        CloseReason::Fault(InputFault::Read) => "fault_read",
+        CloseReason::Fault(InputFault::Refused) => "fault_refused",
+        CloseReason::Panicked => "panicked",
+        CloseReason::Unresponsive => "unresponsive",
+    }
+}
+
+fn close_fault_code(reason: CloseReason) -> &'static str {
+    match reason {
+        CloseReason::Fault(InputFault::Disconnected) => "INPUT_DISCONNECTED",
+        _ => "INPUT_FAULT",
+    }
+}
+
+fn input_error_code(error: InputError) -> &'static str {
+    match error {
+        InputError::Busy => "BUSY",
+        InputError::Closed => "CLOSED",
+        InputError::Unresponsive => "UNRESPONSIVE",
+        InputError::NotConfigured | InputError::NotReady(_) | InputError::WrongGrant => {
+            "UNAVAILABLE"
+        }
+        InputError::Policy(policy) => match policy {
+            PolicyError::InvalidLimits => "INVALID_LIMITS",
+            PolicyError::LimitTooShort { .. } => "LIMIT_TOO_SHORT",
+            PolicyError::UnsupportedButton => "UNSUPPORTED_BUTTON",
+            PolicyError::WrongRoute => "WRONG_ROUTE",
+            PolicyError::TooShort => "TOO_SHORT",
+            PolicyError::TooLong => "TOO_LONG",
+            PolicyError::TooSoon => "TOO_SOON",
+            PolicyError::OutOfRange => "OUT_OF_RANGE",
+            PolicyError::DuplicateAttempt => "DUPLICATE_ATTEMPT",
+        },
+    }
+}
+
+fn command_and_params(line: Line, attempt_id: Option<u64>) -> (&'static str, Value) {
+    match line {
+        Line::Steer(stick) => (
+            "steer",
+            json!({
+                "x": stick.x,
+                "y": stick.y,
+                "hold_ms": stick.hold.as_millis() as u64,
+            }),
+        ),
+        Line::Pan(stick) => (
+            "pan",
+            json!({
+                "x": stick.x,
+                "y": stick.y,
+                "hold_ms": stick.hold.as_millis() as u64,
+            }),
+        ),
+        Line::Nudge(pointer) => (
+            "nudge",
+            json!({
+                "dx": pointer.dx,
+                "dy": pointer.dy,
+            }),
+        ),
+        Line::Place => (
+            "tap-place",
+            json!({
+                "attempt_id": attempt_id.unwrap_or(0),
+            }),
+        ),
+        Line::Wait(duration) => (
+            "wait",
+            json!({ "duration_ms": duration.as_millis() as u64 }),
+        ),
+        Line::Status => ("status", json!({})),
+        Line::Stop => ("stop", json!({})),
+        Line::Quit => ("quit", json!({})),
+        Line::Empty => ("empty", json!({})),
+    }
+}
+
+struct RecordObserver<'a> {
+    events: &'a mut EventLog,
+    fault: Arc<Mutex<Option<(&'static str, u64)>>>,
+    interrupt: Interrupt,
+    stop_seen_at: Arc<OnceLock<Instant>>,
+    stop_logged: bool,
+    unreadable_at: Arc<OnceLock<Instant>>,
+    stop_handle: input_port::port::StopHandle,
+    hub: Arc<video_hub::LatestFrameHub>,
+    generation: u64,
+    recorder_monitor: video_hub::RecorderMonitor,
+    drop_threshold: u64,
+}
+
+impl RecordObserver<'_> {
+    fn poll_health(&self) -> bool {
+        if let Some(code) = check_health_fault(
+            &self.hub,
+            self.generation,
+            &self.recorder_monitor,
+            self.drop_threshold,
+            self.events.failed(),
+        ) {
+            record_first_fault(&self.fault, code, monotonic_ms());
+            self.stop_handle.request();
+            return true;
+        }
+        false
+    }
+}
+
+impl ConsoleObserver for RecordObserver<'_> {
+    fn should_stop(&mut self) -> bool {
+        current_fault(&self.fault).is_some()
+            || self.interrupt.is_raised()
+            || self.stop_seen_at.get().is_some()
+            || self.unreadable_at.get().is_some()
+            || self.poll_health()
+    }
+
+    fn on_invalid_line(&mut self, raw: &str, _message: &str) {
+        self.events.append(
+            json!({
+                "kind": "action_rejected",
+                "command": safe_command_label(raw),
+                "reason": "INVALID_COMMAND",
+            }),
+            monotonic_ms(),
+        );
+    }
+
+    fn on_accepted(&mut self, action_id: u64, line: Line, attempt_id: Option<u64>) {
+        let (command, params) = command_and_params(line, attempt_id);
+        self.events.append(
+            json!({
+                "kind": "action_accepted",
+                "action_id": action_id,
+                "command": command,
+                "params": params,
+            }),
+            monotonic_ms(),
+        );
+    }
+
+    fn on_receipt(&mut self, line: Line, attempt_id: Option<u64>, receipt: Receipt) {
+        let (command, params) = command_and_params(line, attempt_id);
+        let (release, active_at_ms, release_at_ms) = if receipt.outcome == Outcome::Skipped {
+            (Value::Null, None, None)
+        } else {
+            (
+                json!(stop_name(receipt.release)),
+                receipt.first_active_frame_written_at.map(monotonic_ms_of),
+                receipt.release_frame_written_at.map(monotonic_ms_of),
+            )
+        };
+        self.events.append(
+            json!({
+                "kind": "action_receipt",
+                "action_id": receipt.action_id,
+                "command": command,
+                "params": params,
+                "outcome": outcome_name(receipt.outcome),
+                "release": release,
+                "active_at_ms": active_at_ms,
+                "release_at_ms": release_at_ms,
+            }),
+            monotonic_ms(),
+        );
+    }
+
+    fn on_rejected(&mut self, line: Line, attempt_id: Option<u64>, error: InputError) {
+        let (command, params) = command_and_params(line, attempt_id);
+        self.events.append(
+            json!({
+                "kind": "action_rejected",
+                "command": command,
+                "params": params,
+                "reason": input_error_code(error),
+            }),
+            monotonic_ms(),
+        );
+    }
+
+    fn on_stop_command(&mut self, triggered_at: Instant) {
+        if !self.stop_logged {
+            self.stop_logged = true;
+            let at_ms = monotonic_ms_of(triggered_at);
+            self.events.append_at_exact(
+                json!({
+                    "kind": "emergency_stop",
+                    "source": "command",
+                    "triggered_at_ms": at_ms,
+                }),
+                at_ms,
+            );
+        }
+    }
+
+    fn on_pointer_asleep(&mut self) {
+        self.events
+            .append(json!({ "kind": "pointer_asleep_hint" }), monotonic_ms());
+    }
+}
+
+fn check_health_fault(
+    hub: &video_hub::LatestFrameHub,
+    generation: u64,
+    monitor: &video_hub::RecorderMonitor,
+    drop_threshold: u64,
+    event_failed: bool,
+) -> Option<&'static str> {
+    if event_failed {
+        return Some("EVENT_LOG_FAULT");
+    }
+    let stats = monitor.stats();
+    if stats.last_error.is_some() || stats.dropped_io_error > 0 {
+        return Some("RECORDER_IO");
+    }
+    if stats.dropped_backpressure >= drop_threshold {
+        return Some("RECORDER_SLOW_DISK");
+    }
+    match hub.status(generation) {
+        Ok(CaptureStatus::Failed(_)) | Err(_) => Some("SOURCE_LOST"),
+        Ok(CaptureStatus::NoFrames) => Some("NO_FRAMES"),
+        Ok(CaptureStatus::Live | CaptureStatus::WaitingForFirstFrame | CaptureStatus::Idle) => None,
+    }
+}
+
+fn finalize_recording(
+    recorder: BoundedRecorder,
+    timeout: Duration,
+    fault_code: Option<&'static str>,
+) -> bool {
+    let observed = recorder.observed_video();
+    let res = recorder.finish_bounded(timeout, |manifest| {
+        if let Some(conditions) = manifest.conditions.as_mut() {
+            conditions.frame_width = observed.frame_width;
+            conditions.frame_height = observed.frame_height;
+            conditions.observed_fps_x100 = observed.observed_fps_x100;
+        }
+        if let Some(code) = fault_code {
+            manifest.status = SessionStatus::Failed;
+            manifest.error = Some(code.to_owned());
+        } else if manifest.status == SessionStatus::Failed || manifest.error.is_some() {
+            manifest.status = SessionStatus::Failed;
+        }
+        manifest.error = sanitize_manifest_error(manifest.error.as_deref());
+        if let Some(stats) = manifest.stats.as_mut() {
+            stats.last_error = sanitize_manifest_error(stats.last_error.as_deref());
+        }
+    });
+    match res {
+        Ok(stats) => stats.last_error.is_none(),
+        Err(_) => {
+            let _ = writeln!(io::stderr(), "录制收尾失败：无法提交录制清单");
+            false
+        }
+    }
+}
+
+/// Runs a full synchronized recording session with dependency injection for
+/// video source, input port, recorder opener, command source, and interrupt.
+///
+/// Startup strictly prepares recording and video capture (and waits for the
+/// first frame) before connecting input hardware; teardown strictly closes the
+/// input port before stopping capture, finishing events, and committing the
+/// recording manifest.
+pub fn run_session<FV, FI, FR>(
+    config: SessionConfig,
+    open_video: FV,
+    connect_input: FI,
+    open_recorder: FR,
+    commands: CommandSource,
+    interrupt: Interrupt,
+) -> u8
+where
+    FV: FnOnce(u64) -> Result<Box<dyn CaptureSource>, String>,
+    FI: FnOnce() -> Result<InputPort, ConnectError>,
+    FR: FnOnce(
+        &Path,
+        RecordingManifest,
+        RecordingLimits,
+    ) -> Result<BoundedRecorder, RecordingError>,
+{
+    if let Err(policy) = config.limits.check(config.route) {
+        let _ = writeln!(io::stderr(), "上限无效，未连接（{policy:?}）");
+        return USAGE;
+    }
+
+    let session_started_at_ms = monotonic_ms();
+    let mut manifest = RecordingManifest::new(
+        format!("rec-{session_started_at_ms}"),
+        config.video_backend,
+        if config.route == Route::Controller {
+            InputRoute::Gamepad
+        } else {
+            InputRoute::Mouse
+        },
+        SuiteTier::MustPass,
+    );
+    manifest.events_file = Some("events.jsonl".into());
+    manifest.conditions = Some(RecordingConditions {
+        commit: config.commit.clone(),
+        input_route: route_name(config.route).into(),
+        input_backend: config.input_backend.into(),
+        video_backend: config.video_backend.into(),
+        requested_width: config.requested_video.map(|(w, _, _)| w),
+        requested_height: config.requested_video.map(|(_, h, _)| h),
+        requested_fps: config.requested_video.map(|(_, _, f)| f),
+        frame_width: None,
+        frame_height: None,
+        observed_fps_x100: None,
+        session_started_at_ms,
+        limits: Some(config.limits_snapshot()),
+    });
+
+    let recorder = match open_recorder(&config.out, manifest, config.recording_limits) {
+        Ok(recorder) => recorder,
+        Err(RecordingError::OutputAlreadyExists(_)) => {
+            let _ = writeln!(io::stderr(), "录制输出目录已存在，拒绝覆盖");
+            return USAGE;
+        }
+        Err(_) => {
+            let _ = writeln!(io::stderr(), "无法创建录制输出目录");
+            return FAILED;
+        }
+    };
+
+    let mut events = match EventLog::new(&config.out.join("events.jsonl")) {
+        Ok(events) => events,
+        Err(_) => {
+            let _ = writeln!(io::stderr(), "无法创建事件日志");
+            let _ = finalize_recording(recorder, config.finalize_timeout, Some("EVENT_LOG_FAULT"));
+            return FAILED;
+        }
+    };
+    events.append(
+        json!({
+            "kind": "session_start",
+            "input_route": route_name(config.route),
+            "input_backend": config.input_backend,
+            "video_backend": config.video_backend,
+        }),
+        session_started_at_ms,
+    );
+
+    let mut capture = match VideoCapture::new(NonZeroUsize::new(2).unwrap(), 60, 80) {
+        Ok(capture) => capture,
+        Err(_) => {
+            let _ = writeln!(io::stderr(), "无法初始化视频采集");
+            let _ = events.finish(config.finalize_timeout);
+            let _ = finalize_recording(recorder, config.finalize_timeout, Some("SOURCE_LOST"));
+            return FAILED;
+        }
+    };
+    let hub = capture.hub();
+    let generation = hub.generation();
+    let source = match open_video(generation) {
+        Ok(source) => source,
+        Err(message) => {
+            let _ = writeln!(io::stderr(), "无法打开视频源：{message}");
+            let _ = events.finish(config.finalize_timeout);
+            let _ = finalize_recording(recorder, config.finalize_timeout, Some("SOURCE_LOST"));
+            return FAILED;
+        }
+    };
+    let tap = match hub.attach_recorder(generation, &recorder) {
+        Ok(tap) => tap,
+        Err(_) => {
+            let _ = writeln!(io::stderr(), "无法挂载视频录制出口");
+            let _ = events.finish(config.finalize_timeout);
+            let _ = finalize_recording(recorder, config.finalize_timeout, Some("SOURCE_LOST"));
+            return FAILED;
+        }
+    };
+    let first_frame_timeout_ms = config
+        .first_frame_timeout
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64;
+    if capture.start(source, first_frame_timeout_ms).is_err() {
+        let _ = writeln!(io::stderr(), "无法启动视频采集");
+        drop(tap);
+        let _ = events.finish(config.finalize_timeout);
+        let _ = finalize_recording(recorder, config.finalize_timeout, Some("SOURCE_LOST"));
+        return FAILED;
+    }
+
+    let recorder_monitor = recorder.monitor();
+    let mut first_frame_fault: Option<&'static str> = None;
+    let mut got_first_frame = false;
+    let wait_start = Instant::now();
+    while wait_start.elapsed() < config.first_frame_timeout {
+        if interrupt.is_raised() {
+            first_frame_fault = Some("INTERRUPTED");
+            break;
+        }
+        if events.failed() {
+            first_frame_fault = Some("EVENT_LOG_FAULT");
+            break;
+        }
+        let stats = recorder_monitor.stats();
+        if stats.last_error.is_some() || stats.dropped_io_error > 0 {
+            first_frame_fault = Some("RECORDER_IO");
+            break;
+        }
+        match hub.latest_meta(generation) {
+            Ok(meta) => {
+                got_first_frame = true;
+                events.append(
+                    json!({
+                        "kind": "first_frame",
+                        "frame_seq": meta.frame_seq,
+                        "width": meta.width,
+                        "height": meta.height,
+                    }),
+                    meta.captured_at_ms,
+                );
+                break;
+            }
+            Err(video_hub::VideoError::NoFrames) => {
+                if matches!(
+                    hub.status(generation),
+                    Ok(CaptureStatus::Failed(_)) | Err(_)
+                ) {
+                    first_frame_fault = Some("SOURCE_LOST");
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            Err(_) => {
+                first_frame_fault = Some("SOURCE_LOST");
+                break;
+            }
+        }
+    }
+    if !got_first_frame {
+        let code = first_frame_fault.unwrap_or("NO_FRAMES");
+        let _ = writeln!(io::stderr(), "未收到视频首帧，未连接输入设备（{code}）");
+        let _ = capture.stop(2000);
+        drop(tap);
+        let _ = events.finish(config.finalize_timeout);
+        let _ = finalize_recording(recorder, config.finalize_timeout, Some(code));
+        return FAILED;
+    }
+
+    if interrupt.is_raised() {
+        let _ = capture.stop(2000);
+        drop(tap);
+        let _ = events.finish(config.finalize_timeout);
+        let _ = finalize_recording(recorder, config.finalize_timeout, Some("INTERRUPTED"));
+        return FAILED;
+    }
+
+    let port = match connect_input() {
+        Ok(port) => port,
+        Err(ConnectError::Closed(closed)) => {
+            let _ = writeln!(io::stdout(), "连接失败");
+            let code = report(closed).max(FAILED);
+            events.append(
+                json!({
+                    "kind": "connection_closed",
+                    "reason": close_reason_code(closed.reason),
+                    "release": stop_name(closed.release),
+                }),
+                monotonic_ms(),
+            );
+            let _ = capture.stop(2000);
+            drop(tap);
+            let _ = events.finish(config.finalize_timeout);
+            let fault_code = if closed.release == StopResult::Unconfirmed {
+                "UNCONFIRMED_RELEASE"
+            } else {
+                "INPUT_CONNECT_FAILED"
+            };
+            let _ = finalize_recording(recorder, config.finalize_timeout, Some(fault_code));
+            return code;
+        }
+        Err(ConnectError::Open(kind)) => {
+            let _ = writeln!(io::stderr(), "无法打开串口（{kind}）");
+            let _ = capture.stop(2000);
+            drop(tap);
+            let _ = events.finish(config.finalize_timeout);
+            let _ = finalize_recording(
+                recorder,
+                config.finalize_timeout,
+                Some("INPUT_CONNECT_FAILED"),
+            );
+            return FAILED;
+        }
+        Err(ConnectError::Policy(PolicyError::LimitTooShort { minimum })) => {
+            let minimum = minimum.as_millis();
+            let _ = writeln!(
+                io::stderr(),
+                "上限过小，未连接：--place-hold-ms 与 --max-move-ms 都不能小于 {minimum}"
+            );
+            let _ = capture.stop(2000);
+            drop(tap);
+            let _ = events.finish(config.finalize_timeout);
+            let _ = finalize_recording(
+                recorder,
+                config.finalize_timeout,
+                Some("INPUT_CONNECT_FAILED"),
+            );
+            return USAGE;
+        }
+        Err(ConnectError::Policy(policy)) => {
+            let _ = writeln!(io::stderr(), "上限无效，未连接（{policy:?}）");
+            let _ = capture.stop(2000);
+            drop(tap);
+            let _ = events.finish(config.finalize_timeout);
+            let _ = finalize_recording(
+                recorder,
+                config.finalize_timeout,
+                Some("INPUT_CONNECT_FAILED"),
+            );
+            return USAGE;
+        }
+        Err(ConnectError::Thread) => {
+            let _ = writeln!(io::stderr(), "无法启动串口线程，未连接");
+            let _ = capture.stop(2000);
+            drop(tap);
+            let _ = events.finish(config.finalize_timeout);
+            let _ = finalize_recording(
+                recorder,
+                config.finalize_timeout,
+                Some("INPUT_CONNECT_FAILED"),
+            );
+            return FAILED;
+        }
+    };
+
+    let stop_handle = port.stop_handle();
+    interrupt.attach(stop_handle.clone());
+    let lease = match port.acquire() {
+        Ok(lease) => lease,
+        Err(_) => {
+            let closed = port.close();
+            let code = report(closed).max(FAILED);
+            events.append(
+                json!({
+                    "kind": "connection_closed",
+                    "reason": close_reason_code(closed.reason),
+                    "release": stop_name(closed.release),
+                }),
+                monotonic_ms(),
+            );
+            let _ = capture.stop(2000);
+            drop(tap);
+            let _ = events.finish(config.finalize_timeout);
+            let fault_code = if closed.release == StopResult::Unconfirmed {
+                "UNCONFIRMED_RELEASE"
+            } else {
+                "INPUT_CONNECT_FAILED"
+            };
+            let _ = finalize_recording(recorder, config.finalize_timeout, Some(fault_code));
+            return code;
+        }
+    };
+
+    let fault = Arc::new(Mutex::new(None::<(&'static str, u64)>));
+    let monitor_done = Arc::new(AtomicBool::new(false));
+    let monitor_join = {
+        let stop_handle = stop_handle.clone();
+        let hub = hub.clone();
+        let monitor = recorder_monitor.clone();
+        let event_failed = events.failed_flag();
+        let fault = fault.clone();
+        let done = monitor_done.clone();
+        let drop_threshold = config.slow_disk_drop_threshold;
+        thread::Builder::new()
+            .name("record-health".into())
+            .spawn(move || {
+                while !done.load(Ordering::Acquire) {
+                    if let Some(code) = check_health_fault(
+                        &hub,
+                        generation,
+                        &monitor,
+                        drop_threshold,
+                        event_failed.load(Ordering::Acquire),
+                    ) {
+                        record_first_fault(&fault, code, monotonic_ms());
+                        stop_handle.request();
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(15));
+                }
+            })
+            .ok()
+    };
+
+    let unreadable_at = Arc::new(OnceLock::new());
+    let stop_seen_at = Arc::new(OnceLock::new());
+    let (rx, interactive) = match commands {
+        CommandSource::Stdin => (
+            read_lines_with(
+                stop_handle.clone(),
+                unreadable_at.clone(),
+                Some(stop_seen_at.clone()),
+            ),
+            config.interactive,
+        ),
+        CommandSource::Reader(reader) => (
+            read_lines_from(
+                reader,
+                stop_handle.clone(),
+                unreadable_at.clone(),
+                Some(stop_seen_at.clone()),
+            ),
+            config.interactive,
+        ),
+        CommandSource::Commands(list) => {
+            let (tx, rx) = mpsc::channel();
+            for cmd in list {
+                let _ = tx.send(cmd);
+            }
+            (rx, false)
+        }
+    };
+
+    let mut console = Console::new(port, lease);
+    let mut observer = RecordObserver {
+        events: &mut events,
+        fault: fault.clone(),
+        interrupt: interrupt.clone(),
+        stop_seen_at: stop_seen_at.clone(),
+        stop_logged: false,
+        unreadable_at: unreadable_at.clone(),
+        stop_handle: stop_handle.clone(),
+        hub: hub.clone(),
+        generation,
+        recorder_monitor: recorder_monitor.clone(),
+        drop_threshold: config.slow_disk_drop_threshold,
+    };
+    let serve_outcome = console.serve(rx, interactive, &mut observer);
+    let stop_already_logged = observer.stop_logged;
+
+    monitor_done.store(true, Ordering::Release);
+    if let Some(join) = monitor_join {
+        let _ = join.join();
+    }
+
+    if let Some((health_fault, triggered_at_ms)) = current_fault(&fault) {
+        events.append_at_exact(
+            json!({
+                "kind": "emergency_stop",
+                "source": health_fault,
+                "triggered_at_ms": triggered_at_ms,
+            }),
+            triggered_at_ms,
+        );
+    }
+    if let Some(at) = unreadable_at.get().copied() {
+        let at_ms = monotonic_ms_of(at);
+        let _ = writeln!(io::stdout(), "输入无法读取或不是 UTF-8，已急停");
+        events.append_at_exact(
+            json!({
+                "kind": "emergency_stop",
+                "source": "unreadable_input",
+                "triggered_at_ms": at_ms,
+            }),
+            at_ms,
+        );
+        record_first_fault(&fault, "INPUT_UNREADABLE", at_ms);
+    }
+    if let Some(at) = interrupt.raised_at() {
+        let at_ms = monotonic_ms_of(at);
+        events.append_at_exact(
+            json!({
+                "kind": "emergency_stop",
+                "source": "ctrl_c",
+                "triggered_at_ms": at_ms,
+            }),
+            at_ms,
+        );
+        record_first_fault(&fault, "INTERRUPTED", at_ms);
+    }
+    if let Some(at) = stop_seen_at.get().copied() {
+        let at_ms = monotonic_ms_of(at);
+        if !stop_already_logged {
+            events.append_at_exact(
+                json!({
+                    "kind": "emergency_stop",
+                    "source": "command",
+                    "triggered_at_ms": at_ms,
+                }),
+                at_ms,
+            );
+        }
+        record_first_fault(&fault, "INTERRUPTED", at_ms);
+    } else if serve_outcome == ServeOutcome::Interrupted {
+        record_first_fault(&fault, "INTERRUPTED", monotonic_ms());
+    }
+    if serve_outcome == ServeOutcome::Failed {
+        record_first_fault(&fault, "ACTION_SKIPPED", monotonic_ms());
+    }
+    if serve_outcome == ServeOutcome::Rejected {
+        record_first_fault(&fault, "COMMAND_REJECTED", monotonic_ms());
+    }
+
+    // Mandatory teardown order: close input port first, then stop capture,
+    // detach tap, flush event log, and finally commit the manifest.
+    let closed = console.close();
+    let _ = report(closed);
+    events.append(
+        json!({
+            "kind": "connection_closed",
+            "reason": close_reason_code(closed.reason),
+            "release": stop_name(closed.release),
+        }),
+        monotonic_ms(),
+    );
+    if closed.release == StopResult::Unconfirmed {
+        record_first_fault(&fault, "UNCONFIRMED_RELEASE", monotonic_ms());
+    } else if closed.reason != CloseReason::Stopped {
+        record_first_fault(&fault, close_fault_code(closed.reason), monotonic_ms());
+    }
+
+    if capture.stop(2000).is_err() {
+        record_first_fault(&fault, "SOURCE_LOST", monotonic_ms());
+    }
+    drop(tap);
+
+    let event_ok = events.finish(config.finalize_timeout);
+    if !event_ok {
+        record_first_fault(&fault, "EVENT_LOG_FAULT", monotonic_ms());
+    }
+
+    let final_fault = current_fault(&fault).map(|(code, _)| code);
+    let finalize_ok = finalize_recording(recorder, config.finalize_timeout, final_fault);
+
+    if closed.release == StopResult::Unconfirmed {
+        UNCONFIRMED
+    } else if final_fault.is_some() || !finalize_ok || !event_ok {
+        FAILED
+    } else {
+        0
+    }
+}

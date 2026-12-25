@@ -25,6 +25,8 @@ pub mod synthetic;
 pub mod wgc;
 mod worker;
 
+static MONOTONIC_ORIGIN: OnceLock<Instant> = OnceLock::new();
+
 pub use hub::{
     CaptureStatus, FrameWake, JpegFrame, LatestFrameHub, PreviewSubscription, PublishGuard,
     RawSubscription, RecordingTapGuard, VideoCapture,
@@ -32,9 +34,10 @@ pub use hub::{
 pub use pixels::{DEFAULT_PREVIEW_MAX_EDGE, PREVIEW_MAX_EDGE_TIERS, parse_preview_max_edge};
 pub use recording::{
     ActionEvent, ActionKind, BoundedRecorder, EvalPartition, FrameEncoding, FreezeInjectingReader,
-    FreezeWindow, InputRoute, RecordedFrame, RecordedPayload, RecorderStats, RecordingError,
-    RecordingLimits, RecordingManifest, RecordingReader, RecordingTap, RecordingWarning,
-    SessionStatus, StreamFrame, SuiteTier,
+    FreezeWindow, InputLimitsSnapshot, InputRoute, ObservedVideo, RecordedFrame, RecordedPayload,
+    RecorderMonitor, RecorderStats, RecordingConditions, RecordingError, RecordingLimits,
+    RecordingManifest, RecordingReader, RecordingTap, RecordingWarning, SessionStatus, StreamFrame,
+    SuiteTier,
 };
 pub use worker::CaptureCancellation;
 
@@ -78,11 +81,20 @@ pub fn monotonic_ms() -> u64 {
     monotonic_us() / 1_000
 }
 
+/// Returns the monotonic millisecond timestamp for an instant using the same
+/// process-wide origin as captured frames. Instants before the origin are
+/// clamped to zero so callers never observe a wrapped timestamp.
+pub fn monotonic_ms_of(at: Instant) -> u64 {
+    let origin = *MONOTONIC_ORIGIN.get_or_init(Instant::now);
+    at.saturating_duration_since(origin)
+        .as_millis()
+        .min(u64::MAX as u128) as u64
+}
+
 /// 与视频采集同一原点的单调微秒数，超过 `u64` 时饱和。不会改变已采集帧的毫秒时间戳。
 pub fn monotonic_us() -> u64 {
     // SPEC-08/14：同一毫秒内可能已过选球或取名时机，不能从截断后的采集毫秒反推微秒。
-    static ORIGIN: OnceLock<Instant> = OnceLock::new();
-    ORIGIN
+    MONOTONIC_ORIGIN
         .get_or_init(Instant::now)
         .elapsed()
         .as_micros()

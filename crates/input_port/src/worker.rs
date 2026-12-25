@@ -630,10 +630,14 @@ impl<T: SerialTransport> Worker<T> {
             let first_active_frame_written_at = receipt
                 .first_active_frame_written_at
                 .map(|at| self.time.epoch + at);
+            let release_frame_written_at = receipt
+                .release_frame_written_at
+                .map(|at| self.time.epoch + at);
             let receipt = Receipt {
                 connection: self.connection,
                 action_id: receipt.action_id,
                 first_active_frame_written_at,
+                release_frame_written_at,
                 outcome,
                 release: receipt.release_result,
             };

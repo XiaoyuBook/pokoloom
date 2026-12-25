@@ -493,6 +493,7 @@ impl LatestFrameHub {
         }
         if let Some(error) = self.hard_fault_for(&state, now) {
             let _ = state.source_fault.set(error);
+            self.wake.notify();
             return true;
         }
         false
