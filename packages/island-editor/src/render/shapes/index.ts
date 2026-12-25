@@ -19,9 +19,13 @@ export function solid(shape: Shape, color: Color): Solid {
 export const shapeKey = ({ kind, tile, roofing }: Solid, { x, y, z }: Vec3): string =>
   `${kind}:${tile}:${roofing ?? ""}:${x}x${y}x${z}`;
 
-export function buildShape({ kind, tile, roofing }: Solid, { x: w, y: h, z: d }: Vec3): BufferGeometry {
+/** 细节随尺寸增加到这么多格为止，再大就整体放大。目录里的尺寸没有上限，面数得有。 */
+const DETAILED = 16;
+
+export function buildShape({ kind, tile, roofing }: Solid, { x, y, z }: Vec3): BufferGeometry {
   const build: Builder = BUILD[kind];
-  const g = build({ w, h, d }, tile, roofing);
+  const [w, h, d] = [Math.min(x, DETAILED), Math.min(y, DETAILED), Math.min(z, DETAILED)];
+  const g = build({ w, h, d }, tile, roofing).scale(x / w, y / h, z / d);
   // 根和石头底部埋进地里的一截压平到地面，放在半空中时下面不会露出来。
   const position = g.getAttribute("position");
   for (let i = 0; i < position.count; i++) {

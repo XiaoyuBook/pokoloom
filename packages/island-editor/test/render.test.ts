@@ -179,6 +179,33 @@ describe("默认外观", () => {
       { numRuns: 12 },
     );
   });
+  it("目录里的尺寸再大，面数也不跟着涨", async () => {
+    // 目录允许任意 32 位的尺寸。列表里没有图标的物件不用放下就会生成形体。
+    const huge = fc.oneof(
+      fc.integer({ min: 1, max: 40 }),
+      fc.constantFrom(1024, 50_000, 0xffffffff),
+      fc.integer({ min: 1, max: 0xffffffff }),
+    );
+    const check = (kind: ShapeKind, tiles: Roofing | undefined, [x, y, z]: [number, number, number]) => {
+      const geometry = buildShape(plain(kind, tiles), vec(x, y, z));
+      expect((geometry.index?.count ?? geometry.getAttribute("position").count) / 3).toBeLessThan(12_000);
+      for (const name of ["position", "normal"]) {
+        expect(geometry.getAttribute(name).array.every(Number.isFinite), name).toBe(true);
+      }
+      geometry.computeBoundingBox();
+      const { min, max } = geometry.boundingBox!;
+      const least = Math.min((max.x - min.x) / x, (max.y - min.y) / y, (max.z - min.z) / z);
+      expect(least).toBeGreaterThan(0);
+      if (OVERHANGING.has(kind)) return;
+      const most = Math.max((max.x - min.x) / x, max.y / y, (max.z - min.z) / z);
+      expect(most).toBeLessThan(1 + 1e-4);
+    };
+    for (const kind of KINDS) check(kind, undefined, [50_000, 1, 1]);
+    await fc.assert(
+      fc.property(fc.constantFrom(...KINDS), roofing, fc.tuple(huge, huge, huge), check),
+      { numRuns: 300 },
+    );
+  }, 60_000);
   // 曾经超出占地、或者面数过多的形体和尺寸。
   it.each<[ShapeKind, [number, number, number], Roofing?]>([
     ["cabinet", [1, 1, 1]],
