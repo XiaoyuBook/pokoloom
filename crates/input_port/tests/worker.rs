@@ -1,29 +1,21 @@
 //! Real worker thread, simulated board, virtual time. Nothing here waits for a
 //! guessed duration: `advance` returns when the worker is quiescent.
 //! Replay a property failure with INPUT_SEED=<decimal>.
+mod common;
+use common::{PERIOD, Random, Trap, Trapped, Traps, ms};
 use input_port::{
-    Frame, ReceivedLine,
     policy::*,
     port::*,
-    serial::SerialTransport,
     session::{Fault, StopResult},
     sim::*,
 };
 use std::{
     io,
-    sync::{
-        Arc, Barrier, Mutex,
-        atomic::{AtomicBool, Ordering},
-        mpsc,
-    },
+    sync::{Arc, Barrier, atomic::Ordering, mpsc},
     thread,
     time::{Duration, Instant},
 };
 
-fn ms(n: u64) -> Duration {
-    Duration::from_millis(n)
-}
-const PERIOD: Duration = Duration::from_millis(15);
 /// Watchdog of the firmware, plus one report.
 const RESIDUE: Duration = Duration::from_millis(165);
 
@@ -60,127 +52,6 @@ const ZERO: Observed = Observed::Dual(Controls {
     key: None,
     stick: (0, 0),
 });
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-enum Trap {
-    /// Panic instead of writing.
-    Write,
-    /// The frame reaches the board, then the thread panics.
-    AfterWrite,
-    Read,
-    /// Reads fail while the port stays open.
-    BrokenRead,
-    Open,
-    Hang,
-    /// The driver gives up before the deadline; how much was sent is unknown.
-    EarlyTimeout,
-}
-#[derive(Clone, Default)]
-struct Traps {
-    armed: Arc<Mutex<Vec<Trap>>>,
-    released: Arc<AtomicBool>,
-    calls: Arc<Mutex<Vec<&'static str>>>,
-    longest_read: Arc<Mutex<Duration>>,
-    gate: Gate,
-    transport_gate: Gate,
-}
-type Gate = Arc<Mutex<Option<(Arc<Barrier>, Arc<Barrier>)>>>;
-impl Traps {
-    fn arm(&self, trap: Trap) {
-        self.armed.lock().unwrap().push(trap)
-    }
-    fn hit(&self, trap: Trap) -> bool {
-        let mut armed = self.armed.lock().unwrap();
-        let found = armed.iter().position(|t| *t == trap);
-        found.map(|i| armed.remove(i)).is_some()
-    }
-    fn arm_gate(&self, before: Arc<Barrier>, after: Arc<Barrier>) {
-        *self.gate.lock().unwrap() = Some((before, after));
-    }
-    fn arm_transport_gate(&self, before: Arc<Barrier>, after: Arc<Barrier>) {
-        *self.transport_gate.lock().unwrap() = Some((before, after));
-    }
-}
-struct Trapped(SimSerialTransport, Traps, SimLink);
-impl Trapped {
-    fn note(&self, call: &'static str) {
-        self.1.calls.lock().unwrap().push(call)
-    }
-}
-impl SerialTransport for Trapped {
-    fn open(&mut self, port: &str, baud: u32, deadline: Instant) -> io::Result<()> {
-        self.note("open");
-        if self.1.hit(Trap::Open) {
-            return Err(io::ErrorKind::PermissionDenied.into());
-        }
-        self.0.open(port, baud, deadline)
-    }
-    fn write_all(&mut self, frame: Frame, deadline: Instant) -> io::Result<()> {
-        self.note("write");
-        assert!(!self.1.hit(Trap::Write), "injected panic");
-        if self.1.hit(Trap::Hang) {
-            // A driver that ignores its timeout.
-            while !self.1.released.load(Ordering::SeqCst) {
-                thread::sleep(ms(1));
-            }
-        }
-        if self.1.hit(Trap::EarlyTimeout) {
-            return Err(io::ErrorKind::TimedOut.into());
-        }
-        if let Some((before, after)) = self.1.transport_gate.lock().unwrap().take() {
-            before.wait();
-            after.wait();
-        }
-        let result = self.0.write_all(frame, deadline);
-        assert!(!self.1.hit(Trap::AfterWrite), "injected panic");
-        result
-    }
-    fn write_if(
-        &mut self,
-        frame: Frame,
-        deadline: Instant,
-        allow: &dyn Fn() -> bool,
-    ) -> io::Result<input_port::serial::WriteCommit> {
-        if let Some((before, after)) = self.1.gate.lock().unwrap().take()
-            && allow()
-        {
-            before.wait();
-            after.wait();
-            if !allow() {
-                return Ok(input_port::serial::WriteCommit::Rejected);
-            }
-        }
-        if !allow() {
-            return Ok(input_port::serial::WriteCommit::Rejected);
-        }
-        self.write_all(frame, deadline)
-            .map(|()| input_port::serial::WriteCommit::Submitted)
-    }
-    fn read(&mut self, buffer: &mut [u8], deadline: Instant) -> io::Result<usize> {
-        self.0.read(buffer, deadline)
-    }
-    fn read_line_deadline(&mut self, deadline: Instant) -> io::Result<ReceivedLine> {
-        let budget = deadline.saturating_duration_since(self.2.now());
-        let mut longest = self.1.longest_read.lock().unwrap();
-        *longest = budget.max(*longest);
-        drop(longest);
-        assert!(!self.1.hit(Trap::Read), "injected panic");
-        if self.1.hit(Trap::BrokenRead) {
-            return Err(io::ErrorKind::InvalidData.into());
-        }
-        self.0.read_line_deadline(deadline)
-    }
-    fn clear_input(&mut self, deadline: Instant) -> io::Result<()> {
-        self.note("clear");
-        self.0.clear_input(deadline)
-    }
-    fn is_connected(&self) -> bool {
-        self.0.is_connected()
-    }
-    fn close(&mut self) {
-        self.0.close()
-    }
-}
 
 struct Rig {
     link: SimLink,
@@ -239,41 +110,73 @@ fn ends_with_release(trace: &[Observed]) -> bool {
 }
 
 #[test]
-fn one_connection_runs_many_actions() {
-    let (r, lease) = Rig::new(Route::Mouse);
-    assert_eq!(r.port.info().report_period, PERIOD);
-    assert!(r.port.take_pointer_asleep_hint());
-    assert!(!r.port.take_pointer_asleep_hint());
-    let handshake = r.trace().len();
-    let moved = lease.nudge(NUDGE).unwrap().wait();
-    assert_eq!(moved.outcome, Outcome::MoveAccepted);
-    assert_eq!(
-        lease.place(tap(1)).unwrap_err(),
-        Error::Policy(PolicyError::TooSoon)
+fn stop_latch_rejects_new_attempt_without_consuming_or_writing() {
+    let (r, lease) = Rig::new(Route::Controller);
+    let before = r.trace().len();
+    r.port.stop_handle().request();
+    assert_eq!(lease.place(tap(999)).unwrap_err(), Error::Closed);
+    r.advance(100);
+    assert!(
+        !r.trace()[before..]
+            .iter()
+            .any(|op| matches!(op, Observed::Dual(c) if c.key.is_some()))
     );
-    r.advance(200);
-    let started = r.link.now();
-    let action = lease.place(tap(1)).unwrap();
-    assert_eq!(lease.steer(stick(100)).unwrap_err(), Error::Busy);
-    r.advance(60);
-    let receipt = action.wait();
-    assert_eq!(receipt.outcome, Outcome::Completed);
-    assert_eq!(receipt.release, StopResult::HostWritten);
-    assert_eq!(receipt.first_active_frame_written_at, Some(started));
-    assert_eq!(receipt.connection, r.port.info().connection);
-    assert_eq!(receipt.action_id, moved.action_id + 1);
-    // The pointer was never put back to sleep between the two actions.
-    assert!(!r.trace()[handshake..].contains(&Observed::Center));
-    assert_eq!(r.port.acquire().unwrap_err(), Error::Busy);
-    lease.release().unwrap();
-    drop(r.port.acquire().unwrap());
-    r.port.acquire().unwrap().release().unwrap();
-    let link = r.link.clone();
-    let closed = r.port.close();
-    assert_eq!(closed.reason, CloseReason::Stopped);
-    assert_eq!(closed.release, StopResult::FirmwareProcessed);
-    assert!(!link.is_open());
+    assert_eq!(r.presses(), 0);
 }
+
+#[test]
+fn issue48_submission_barrier_has_no_new_non_neutral_frame() {
+    let (r, lease) = Rig::new(Route::Controller);
+    let before_trace = r.trace().len();
+    let before = Arc::new(Barrier::new(2));
+    let after = Arc::new(Barrier::new(2));
+    r.traps.arm_gate(before.clone(), after.clone());
+    let started = thread::scope(|scope| {
+        let worker_lease = &lease;
+        let handle = scope.spawn(move || worker_lease.steer(stick(3000)));
+        before.wait();
+        r.port.stop_handle().request();
+        after.wait();
+        handle.join().unwrap()
+    });
+    let action = started.expect("request was accepted before the commit barrier");
+    assert_eq!(action.wait().outcome, Outcome::Interrupted);
+    r.advance(100);
+    let tail = r.trace()[before_trace..].to_vec();
+    let active = tail
+        .iter()
+        .filter(|op| matches!(op, Observed::Dual(c) if c.stick != (0, 0)))
+        .count();
+    assert_eq!(active, 0, "{tail:?}");
+    assert!(tail.ends_with(&[ZERO, Observed::Center]), "{tail:?}");
+}
+
+#[test]
+fn issue48_transport_barrier_allows_only_one_in_flight_frame() {
+    let (r, lease) = Rig::new(Route::Controller);
+    let before_trace = r.trace().len();
+    let before = Arc::new(Barrier::new(2));
+    let after = Arc::new(Barrier::new(2));
+    r.traps.arm_transport_gate(before.clone(), after.clone());
+    thread::scope(|scope| {
+        let worker_lease = &lease;
+        let handle = scope.spawn(move || worker_lease.steer(stick(3000)));
+        before.wait();
+        r.port.stop_handle().request();
+        after.wait();
+        let action = handle.join().unwrap().expect("in-flight action accepted");
+        assert_eq!(action.wait().outcome, Outcome::Interrupted);
+    });
+    r.advance(100);
+    let tail = r.trace()[before_trace..].to_vec();
+    let non_neutral = tail
+        .iter()
+        .filter(|op| matches!(op, Observed::Dual(c) if c.stick != (0, 0)))
+        .count();
+    assert_eq!(non_neutral, 1, "{tail:?}");
+    assert!(tail.ends_with(&[ZERO, Observed::Center]), "{tail:?}");
+}
+
 #[test]
 fn nudge_release_defers_handoff_until_pointer_settles() {
     let (r, lease) = Rig::new(Route::Mouse);
@@ -357,6 +260,43 @@ fn dropping_nudge_lease_uses_the_same_handoff_barrier() {
     let next = r.port.acquire().expect("drop handoff completed");
     next.release().unwrap();
     let _ = r.port.close();
+}
+
+#[test]
+fn one_connection_runs_many_actions() {
+    let (r, lease) = Rig::new(Route::Mouse);
+    assert_eq!(r.port.info().report_period, Some(PERIOD));
+    assert!(r.port.take_pointer_asleep_hint());
+    assert!(!r.port.take_pointer_asleep_hint());
+    let handshake = r.trace().len();
+    let moved = lease.nudge(NUDGE).unwrap().wait();
+    assert_eq!(moved.outcome, Outcome::MoveAccepted);
+    assert_eq!(
+        lease.place(tap(1)).unwrap_err(),
+        Error::Policy(PolicyError::TooSoon)
+    );
+    r.advance(200);
+    let started = r.link.now();
+    let action = lease.place(tap(1)).unwrap();
+    assert_eq!(lease.steer(stick(100)).unwrap_err(), Error::Busy);
+    r.advance(60);
+    let receipt = action.wait();
+    assert_eq!(receipt.outcome, Outcome::Completed);
+    assert_eq!(receipt.release, StopResult::HostWritten);
+    assert_eq!(receipt.first_active_frame_written_at, Some(started));
+    assert_eq!(receipt.connection, r.port.info().connection);
+    assert_eq!(receipt.action_id, moved.action_id + 1);
+    // The pointer was never put back to sleep between the two actions.
+    assert!(!r.trace()[handshake..].contains(&Observed::Center));
+    assert_eq!(r.port.acquire().unwrap_err(), Error::Busy);
+    lease.release().unwrap();
+    drop(r.port.acquire().unwrap());
+    r.port.acquire().unwrap().release().unwrap();
+    let link = r.link.clone();
+    let closed = r.port.close();
+    assert_eq!(closed.reason, CloseReason::Stopped);
+    assert_eq!(closed.release, StopResult::FirmwareProcessed);
+    assert!(!link.is_open());
 }
 #[test]
 fn steering_ends_by_itself_when_the_caller_never_returns() {
@@ -531,13 +471,24 @@ fn write_timeout_is_unconfirmed() {
         let closed = r.closed();
         assert_eq!(closed.reason, CloseReason::Fault(Fault::Timeout));
         assert_eq!(closed.release, StopResult::Unconfirmed);
-        let tail = r.trace()[before..].to_vec();
         assert!(
-            tail.ends_with(&[Observed::Sync, ZERO, Observed::Center]),
-            "{tail:?}"
+            r.trace()[before..].ends_with(&[Observed::Sync, ZERO, Observed::Center]),
+            "{:?}",
+            &r.trace()[before..]
         );
         r.assert_silent();
     }
+}
+
+#[test]
+fn unplug_reported_as_timeout_is_link_lost() {
+    let (r, lease) = Rig::new(Route::Controller);
+    let action = lease.steer(stick(3000)).unwrap();
+    r.advance(40);
+    r.traps.arm(Trap::TimeoutUnplug);
+    r.advance(300);
+    assert_eq!(action.wait().release, StopResult::Unconfirmed);
+    assert_eq!(r.closed().reason, CloseReason::Fault(Fault::Disconnected));
 }
 #[test]
 fn short_write_is_terminated_then_released() {
@@ -784,83 +735,7 @@ fn stop_races_with_commands_from_many_threads() {
         r.assert_silent();
     }
 }
-#[test]
-fn stop_latch_rejects_new_attempt_without_consuming_or_writing() {
-    let (r, lease) = Rig::new(Route::Controller);
-    let before = r.trace().len();
-    r.port.stop_handle().request();
-    assert_eq!(lease.place(tap(999)).unwrap_err(), Error::Closed);
-    r.advance(100);
-    let tail = r.trace()[before..].to_vec();
-    assert!(
-        !tail
-            .iter()
-            .any(|op| matches!(op, Observed::Dual(c) if c.key.is_some()))
-    );
-    assert_eq!(r.presses(), 0);
-}
-#[test]
-fn issue48_submission_barrier_has_no_new_non_neutral_frame() {
-    let (r, lease) = Rig::new(Route::Controller);
-    let before_trace = r.trace().len();
-    let before = Arc::new(Barrier::new(2));
-    let after = Arc::new(Barrier::new(2));
-    r.traps.arm_gate(before.clone(), after.clone());
-    let started = thread::scope(|scope| {
-        let worker_lease = &lease;
-        let handle = scope.spawn(move || worker_lease.steer(stick(3000)));
-        before.wait();
-        r.port.stop_handle().request();
-        after.wait();
-        handle.join().unwrap()
-    });
-    let action = started.expect("request was accepted before the commit barrier");
-    assert_eq!(action.wait().outcome, Outcome::Interrupted);
-    r.advance(100);
-    let tail = r.trace()[before_trace..].to_vec();
-    assert!(
-        !tail
-            .iter()
-            .any(|op| matches!(op, Observed::Dual(c) if c.stick != (0, 0)))
-    );
-    assert!(tail.ends_with(&[ZERO, Observed::Center]), "{tail:?}");
-}
 
-#[test]
-fn issue48_transport_barrier_allows_only_one_in_flight_frame() {
-    let (r, lease) = Rig::new(Route::Controller);
-    let before_trace = r.trace().len();
-    let before = Arc::new(Barrier::new(2));
-    let after = Arc::new(Barrier::new(2));
-    r.traps.arm_transport_gate(before.clone(), after.clone());
-    thread::scope(|scope| {
-        let worker_lease = &lease;
-        let handle = scope.spawn(move || worker_lease.steer(stick(3000)));
-        before.wait();
-        r.port.stop_handle().request();
-        after.wait();
-        let action = handle.join().unwrap().expect("in-flight action accepted");
-        assert_eq!(action.wait().outcome, Outcome::Interrupted);
-    });
-    r.advance(100);
-    let tail = r.trace()[before_trace..].to_vec();
-    let non_neutral = tail
-        .iter()
-        .filter(|op| matches!(op, Observed::Dual(c) if c.stick != (0, 0)))
-        .count();
-    assert!(non_neutral <= 1, "{tail:?}");
-    assert!(tail.ends_with(&[ZERO, Observed::Center]), "{tail:?}");
-}
-
-struct Random(u64);
-impl Random {
-    fn pick(&mut self, n: u64) -> u64 {
-        self.0 ^= self.0 << 13;
-        self.0 ^= self.0 >> 7;
-        self.0 ^= self.0 << 17;
-        self.0 % n
-    }
-}
 #[test]
 fn property_any_fault_ends_released_or_honestly_unconfirmed() {
     let seeds = match std::env::var("INPUT_SEED") {

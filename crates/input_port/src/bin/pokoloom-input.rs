@@ -258,6 +258,8 @@ fn error_text(error: Error) -> String {
         Error::Policy(policy) => format!("已拒绝，未发送（{policy:?}）"),
         Error::Closed => "连接已关闭，未执行".into(),
         Error::Unresponsive => "串口线程没有响应，已急停".into(),
+        // Only on connections shared with manual control.
+        Error::NotConfigured | Error::NotReady(_) | Error::WrongGrant => "不可用，未执行".into(),
     }
 }
 
@@ -311,9 +313,9 @@ impl Console {
             Line::Status => {
                 let info = self.port.info();
                 say!(
-                    "已就绪：固件 v1.7，路线 {:?}，报告周期 {} 微秒，断线能力 {:?}",
-                    info.route,
-                    info.report_period.as_micros(),
+                    "已就绪：固件 v1.7，路线 {}，报告周期 {} 微秒，断线能力 {:?}",
+                    info.route.map_or("无".into(), |route| format!("{route:?}")),
+                    info.report_period.unwrap_or_default().as_micros(),
                     info.capability
                 );
                 return Next::Continue;
@@ -352,8 +354,8 @@ impl Console {
             Err(error) => {
                 say!("{}", error_text(error));
                 match error {
-                    Error::Busy | Error::Policy(_) => Next::Rejected,
                     Error::Closed | Error::Unresponsive => Next::End,
+                    _ => Next::Rejected,
                 }
             }
         }

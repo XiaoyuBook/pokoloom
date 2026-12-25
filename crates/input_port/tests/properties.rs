@@ -840,7 +840,7 @@ fn periodic_probe_blocks_requests_and_precedes_stop_in_fifo() {
     r.write_one();
     r.write_one();
     r.d.advance_to(ms(1100));
-    for _ in 0..6 {
+    for _ in 0..7 {
         r.read_one();
         assert_eq!(r.s.state(), State::Stopping)
     }
@@ -1252,7 +1252,7 @@ fn pan_refresh_and_release_preempt_a_delayed_audit() {
     assert_eq!(r.stop(), None);
     r.pump();
     r.d.advance_to(ms(1150));
-    for _ in 0..6 {
+    for _ in 0..7 {
         r.read_one();
         assert_eq!(r.s.state(), State::Stopping)
     }

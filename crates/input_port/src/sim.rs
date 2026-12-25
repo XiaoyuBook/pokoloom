@@ -42,11 +42,37 @@ pub struct Controls {
     pub key: Option<Key>,
     pub stick: (i16, i16),
 }
+/// The full D frame in raw protocol units: masks and sticks, left then right.
+#[derive(Clone, Copy, Default, Debug, Eq, PartialEq)]
+pub struct PadReport {
+    pub keys: [u16; 2],
+    pub sticks: [(i16, i16); 2],
+}
+impl PadReport {
+    /// `None` for anything automation is not allowed to send.
+    fn controls(self) -> Option<Controls> {
+        let key = match self.keys {
+            [0, 0] => None,
+            [32, 0] => Some(Key::Zl),
+            [16, 0] => Some(Key::L),
+            [0, 16] => Some(Key::R),
+            [0, 2] => Some(Key::A),
+            _ => return None,
+        };
+        (self.sticks[1] == (0, 0)).then_some(Controls {
+            key,
+            stick: self.sticks[0],
+        })
+    }
+}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Sample {
     pub at: Duration,
+    /// What manual control and automation alike caused.
+    pub pad: PadReport,
     /// Other input reaching the host, separate from the driver's D frame.
     pub external: Option<External>,
+    /// `pad` in automation's terms, neutral if it has none. See `Observed::Pad`.
     pub controls: Controls,
     pub displacement: (i64, i64),
     pub asleep: bool,
@@ -69,9 +95,24 @@ pub enum Observed {
     Center,
     Motion,
     Dual(Controls),
+    /// A D frame outside automation's vocabulary. Manual control only.
+    Pad(PadReport),
+    Host(HostCommand),
+    /// Sides as bits: right 1, left 2.
+    Grip(u8),
+    Regroup,
     Move(i16, i16),
     Rejected,
 }
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum HostCommand {
+    Wake,
+    Pause,
+    Connect,
+}
+/// Abstract delay until a console is back, not a measurement.
+const RECONNECT: Duration = Duration::from_millis(400);
 
 #[derive(Default)]
 struct Drift(VecDeque<(i64, i64)>);
@@ -101,12 +142,17 @@ struct Board {
     flags: u8,
     muted: bool,
     linked: [bool; 2],
+    selected: u8,
+    paused: bool,
+    waking: bool,
+    /// When the selected sides connect again.
+    relink_at: Option<Duration>,
     grip_step: Option<u8>,
     direct_input: bool,
     sent: u64,
     moves: u64,
     pointer: u64,
-    controls: Controls,
+    pad: PadReport,
     expires: Duration,
     drift: Drift,
     awake_at: Option<Duration>,
@@ -121,12 +167,16 @@ impl Default for Board {
             flags: 15,
             muted: false,
             linked: [true; 2],
+            selected: 3,
+            paused: false,
+            waking: false,
+            relink_at: None,
             grip_step: None,
             direct_input: false,
             sent: 0,
             moves: 0,
             pointer: 0,
-            controls: Controls::default(),
+            pad: PadReport::default(),
             expires: Duration::ZERO,
             drift: Drift::default(),
             awake_at: None,
@@ -135,8 +185,36 @@ impl Default for Board {
     }
 }
 impl Board {
+    fn wanted(&self) -> [bool; 2] {
+        [self.selected & 2 != 0, self.selected & 1 != 0]
+    }
+    fn online(&self) -> bool {
+        self.linked == self.wanted()
+    }
     fn ready(&self) -> bool {
-        self.linked == [true; 2] && self.grip_step.is_none()
+        self.online() && self.grip_step.is_none()
+    }
+    fn unlink(&mut self) {
+        self.linked = [false; 2];
+        self.pad = PadReport::default();
+        self.sleep();
+    }
+    fn host(&self) -> String {
+        format!(
+            "HOST paused={} wake={} timeout=0 bonds=3",
+            u8::from(self.paused),
+            u8::from(self.waking) * 30
+        )
+    }
+    fn grip(&self) -> String {
+        format!(
+            "GRIP {} saved=BOTH state={}",
+            ["NONE", "RIGHT", "LEFT", "BOTH"][usize::from(self.selected)],
+            match self.grip_step {
+                Some(_) => "running",
+                None => "idle",
+            }
+        )
     }
     fn sleep(&mut self) {
         self.awake_at = None;
@@ -161,21 +239,12 @@ impl Board {
         ["K", "M"].map(|id| format!("HID-{id} muted={}", u8::from(self.muted)))
     }
     fn status(&self, period: Duration) -> Vec<String> {
-        let mut lines = vec![
-            format!(
-                "GRIP BOTH state={}",
-                if self.grip_step.is_some() {
-                    "running"
-                } else {
-                    "idle"
-                }
-            ),
-            self.motion(),
-        ];
+        let mut lines = vec![self.host(), self.grip(), self.motion()];
         lines.extend(self.hid());
         for (i, side) in ["L", "R"].iter().enumerate() {
             lines.push(format!(
-                "C3-{side} v1.7 enabled=1 enc=1 stream=1 sub=1 conn={} us={} sent={} drop=0",
+                "C3-{side} v1.7 enabled={} enc=1 stream=1 sub=1 conn={} us={} sent={} drop=0",
+                u8::from(self.wanted()[i]),
                 u8::from(self.linked[i]),
                 period.as_micros(),
                 self.sent
@@ -185,7 +254,12 @@ impl Board {
     }
     fn sample(&mut self, at: Duration) -> Option<Sample> {
         if at >= self.expires {
-            self.controls = Controls::default()
+            self.pad = PadReport::default()
+        }
+        if self.relink_at.is_some_and(|due| at >= due) {
+            self.relink_at = None;
+            self.waking = false;
+            self.linked = self.wanted();
         }
         if self
             .awake_at
@@ -194,7 +268,7 @@ impl Board {
             self.sleep()
         }
         let displacement = self.drift.take();
-        if self.linked != [true; 2] {
+        if !self.online() {
             return None;
         }
         // Abstract grip sequence, not a measurement of real chord durations.
@@ -207,6 +281,10 @@ impl Board {
                 self.grip_step = Some(2);
                 Some(External::GripA)
             }
+            Some(2) => {
+                self.grip_step = None;
+                None
+            }
             _ if self.direct_input && !self.muted => Some(External::DirectHid),
             _ => None,
         };
@@ -217,7 +295,8 @@ impl Board {
         Some(Sample {
             at,
             external,
-            controls: self.controls,
+            pad: self.pad,
+            controls: self.pad.controls().unwrap_or_default(),
             displacement,
             asleep: self.wake_units < 64,
         })
@@ -243,12 +322,59 @@ impl Board {
             }
             Center => self.sleep(),
             Motion => {}
-            Dual(c) if self.ready() => {
-                self.controls = c;
+            Dual(Controls { key, stick }) if self.ready() => {
+                let keys = match key {
+                    None => [0, 0],
+                    Some(Key::Zl) => [32, 0],
+                    Some(Key::L) => [16, 0],
+                    Some(Key::R) => [0, 16],
+                    Some(Key::A) => [0, 2],
+                };
+                self.pad = PadReport {
+                    keys,
+                    sticks: [stick, (0, 0)],
+                };
                 self.expires = now + Duration::from_millis(150);
                 return vec![];
             }
-            Move(x, y) if self.ready() && self.mode == 1 => {
+            Pad(pad) if self.ready() => {
+                self.pad = pad;
+                self.expires = now + Duration::from_millis(150);
+                return vec![];
+            }
+            Host(HostCommand::Wake) => {
+                if self.linked != [false; 2] {
+                    return vec!["HOST_ERR ONLINE".into()];
+                }
+                self.paused = false;
+                self.waking = true;
+                self.relink_at = Some(now + RECONNECT);
+                return vec![self.host()];
+            }
+            Host(command) => {
+                self.unlink();
+                self.waking = false;
+                self.grip_step = None;
+                self.paused = command == HostCommand::Pause;
+                self.relink_at = (!self.paused).then_some(now + RECONNECT);
+                return vec![self.host()];
+            }
+            Grip(selected) => {
+                if self.selected != selected {
+                    self.selected = selected;
+                    self.unlink();
+                    self.relink_at = Some(now + RECONNECT);
+                    self.grip_step = Some(0);
+                }
+                return vec![self.grip()];
+            }
+            Regroup => {
+                if self.grip_step.replace(0).is_some() {
+                    return vec![];
+                }
+                return vec![self.grip()];
+            }
+            Move(x, y) if self.ready() && self.mode != 0 => {
                 self.moves += 1;
                 self.awake_at = Some(now);
                 self.wake_units += u64::from(x.unsigned_abs()) + u64::from(y.unsigned_abs());
@@ -453,7 +579,14 @@ fn decode(bytes: &[u8]) -> Option<Observed> {
         ["MUTE"] => Some(Mute),
         ["CENTER"] => Some(Center),
         ["MOTION"] => Some(Motion),
-        ["MODE", m @ ("0" | "1")] => Some(Mode(m.parse().ok()?)),
+        ["HOST", "WAKE"] => Some(Host(HostCommand::Wake)),
+        ["HOST", "PAUSE"] => Some(Host(HostCommand::Pause)),
+        ["HOST", "CONNECT"] => Some(Host(HostCommand::Connect)),
+        ["GRIP", "RIGHT"] => Some(Grip(1)),
+        ["GRIP", "LEFT"] => Some(Grip(2)),
+        ["GRIP", "BOTH"] => Some(Grip(3)),
+        ["REGROUP"] => Some(Regroup),
+        ["MODE", m @ ("0" | "1" | "2")] => Some(Mode(m.parse().ok()?)),
         ["TUNE", a, b, c] => {
             let (a, b, c) = (a.parse().ok()?, b.parse().ok()?, c.parse().ok()?);
             ((10..=1000).contains(&a) && (1..=800).contains(&b) && c <= 15).then_some(Tune(a, b, c))
@@ -462,23 +595,24 @@ fn decode(bytes: &[u8]) -> Option<Observed> {
             let (x, y) = (x.parse::<i16>().ok()?, y.parse::<i16>().ok()?);
             (x != i16::MIN && y != i16::MIN && (x, y) != (0, 0)).then_some(Move(x, y))
         }
-        ["D", left, x, y, right, "0", "0"] => {
-            let stick = (x.parse::<i16>().ok()?, y.parse::<i16>().ok()?);
-            if stick.0.unsigned_abs().max(stick.1.unsigned_abs()) > 1500 {
-                return None;
-            }
-            let key = match (
+        ["D", left, lx, ly, right, rx, ry] => {
+            let axis = |text: &str| {
+                let value = text.parse::<i16>().ok()?;
+                (value.unsigned_abs() <= 1500).then_some(value)
+            };
+            let keys = [
                 u16::from_str_radix(left, 16).ok()?,
                 u16::from_str_radix(right, 16).ok()?,
-            ) {
-                (0, 0) => None,
-                (32, 0) => Some(Key::Zl),
-                (16, 0) => Some(Key::L),
-                (0, 16) => Some(Key::R),
-                (0, 2) => Some(Key::A),
-                _ => return None,
+            ];
+            // Bits without a button in the published table.
+            if keys[0] & !0xc1ff != 0 || keys[1] & !0xd1ff != 0 {
+                return None;
+            }
+            let pad = PadReport {
+                keys,
+                sticks: [(axis(lx)?, axis(ly)?), (axis(rx)?, axis(ry)?)],
             };
-            Some(Dual(Controls { key, stick }))
+            Some(pad.controls().map_or(Pad(pad), Dual))
         }
         _ => None,
     }
@@ -509,11 +643,11 @@ mod tests {
         send(&mut d, b"MOVE 0 0\nMOVE -32768 1\nD 0 1501 0 0 0 0\nBAD\n");
         assert_eq!(d.board.moves, 1);
         assert!(matches!(d.read_at(ms(15)), Err(Failure::Timeout)));
-        assert_eq!(d.board.controls, Controls::default());
+        assert_eq!(d.board.pad, PadReport::default());
         d.inject(Injection::LoseRight);
         send(&mut d, b"MOVE 10 1\nD 0 1 0 0 0 0\n");
         assert_eq!(d.board.moves, 1);
-        assert_eq!(d.board.controls, Controls::default());
+        assert_eq!(d.board.pad, PadReport::default());
     }
     #[test]
     fn whole_state_expires_and_does_not_cancel_motion() {

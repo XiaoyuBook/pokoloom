@@ -1,0 +1,696 @@
+//! TwinJoy under manual control: a pure reducer like [`crate::session::Session`],
+//! with the same stop semantics but the opposite outlook. It holds a changing
+//! state instead of running timed actions, and a missing console, another grip
+//! or a pairing sequence is something to show rather than a reason to give up.
+use crate::{
+    ReceivedLine,
+    manual::{
+        ActionError, Buttons, Capabilities, ControlMode, Desk, Gate, Grip, HostAction, HostLink,
+        LinkLoss, PadState, Refusal,
+    },
+    policy::Pointer,
+    session::{Fault, PendingWrite, StopResult, WriteResult},
+    twinjoy::{self, BoardReply, Command, Motion},
+};
+use core::time::Duration;
+use std::{collections::VecDeque, sync::Arc};
+
+const IO_BUDGET: Duration = Duration::from_millis(200);
+/// Generous: a listing is over 1 kB, and a grip change writes flash first.
+/// Held input keeps being refreshed meanwhile.
+const REPLY_BUDGET: Duration = Duration::from_millis(500);
+const REFRESH: Duration = Duration::from_millis(50);
+const POINTER_INTERVAL: Duration = Duration::from_millis(20);
+const POLL: Duration = Duration::from_secs(1);
+/// Used until the board has reported a real period.
+const ASSUMED_PERIOD: Duration = Duration::from_millis(15);
+/// F10: idle time after which the pointer hides, and the travel that wakes it.
+const POINTER_IDLE: Duration = Duration::from_secs(10);
+const POINTER_WAKE_UNITS: u32 = 64;
+
+pub(crate) const CAPABILITIES: Capabilities = Capabilities {
+    device: "TwinJoy",
+    buttons: Buttons::ALL,
+    modes: &[
+        ControlMode::Gamepad,
+        ControlMode::Pointer,
+        ControlMode::Motion,
+    ],
+    host_actions: &[
+        HostAction::Wake,
+        HostAction::Pause,
+        HostAction::Connect,
+        HostAction::Grip(Grip::Left),
+        HostAction::Grip(Grip::Both),
+        HostAction::Grip(Grip::Right),
+        HostAction::Regroup,
+    ],
+    link_loss: LinkLoss::ReleasesUnverified(Duration::from_millis(150)),
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Operation {
+    /// Release and confirm, nothing else.
+    Neutralize,
+    Mode(ControlMode),
+    Host(HostAction),
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Event {
+    Ready,
+    OperationDone(Result<(), ActionError>),
+    Invalid(Fault),
+    Stopped(StopResult),
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum State {
+    Off,
+    Starting,
+    Ready,
+    Stopping,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Step {
+    Sync,
+    Zero,
+    Mute,
+    CheckMute,
+    Center,
+    Query,
+    Operate,
+    // Never part of a script:
+    Pad(PadState),
+    Move,
+}
+impl Step {
+    fn awaits_reply(self) -> bool {
+        matches!(
+            self,
+            Self::CheckMute | Self::Center | Self::Query | Self::Operate
+        )
+    }
+}
+#[derive(Clone, Copy)]
+struct Flight {
+    id: u64,
+    step: Step,
+    deadline: Duration,
+}
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Recovery {
+    None,
+    ShortWrite,
+    WriteTimeout { deadline: Duration },
+}
+#[derive(Default)]
+struct Seen {
+    sides: [bool; 2],
+    muted: [bool; 2],
+    grip: bool,
+    host: bool,
+    motion: bool,
+}
+
+pub(crate) struct ManualSession {
+    desk: Arc<Desk>,
+    state: State,
+    owned: bool,
+    mode: ControlMode,
+    host: HostLink,
+    periods: [Option<Duration>; 2],
+    now: Duration,
+    write_seq: u64,
+    events: VecDeque<Event>,
+    script: VecDeque<Step>,
+    flight: Option<Flight>,
+    waiting: Option<(Step, Duration)>,
+    seen: Seen,
+    /// `MOTION` lines still owed to commands sent before the final `CENTER`.
+    owed_motion: u32,
+    /// Replies can no longer be matched, so nothing may be called confirmed.
+    ambiguous: bool,
+    recovery: Recovery,
+    invalidating: Option<Fault>,
+    operation: Option<Operation>,
+    refused: Option<Refusal>,
+    motion: Option<Motion>,
+    /// Last state written, which the firmware forgets unless refreshed.
+    written: PadState,
+    refresh_at: Duration,
+    move_at: Duration,
+    poll_at: Duration,
+    moved_at: Duration,
+    travelled: u32,
+}
+impl ManualSession {
+    pub fn new(desk: Arc<Desk>) -> Self {
+        Self {
+            desk,
+            state: State::Off,
+            owned: false,
+            mode: ControlMode::Gamepad,
+            host: HostLink::default(),
+            periods: [None; 2],
+            now: Duration::ZERO,
+            write_seq: 0,
+            events: VecDeque::new(),
+            script: VecDeque::new(),
+            flight: None,
+            waiting: None,
+            seen: Seen::default(),
+            owed_motion: 0,
+            ambiguous: false,
+            recovery: Recovery::None,
+            invalidating: None,
+            operation: None,
+            refused: None,
+            motion: None,
+            written: PadState::default(),
+            refresh_at: Duration::ZERO,
+            move_at: Duration::ZERO,
+            poll_at: Duration::ZERO,
+            moved_at: Duration::ZERO,
+            travelled: 0,
+        }
+    }
+    /// Requires a transport without replies in transit.
+    pub fn start(&mut self, now: Duration) {
+        *self = Self {
+            state: State::Starting,
+            now: self.now.max(now),
+            write_seq: self.write_seq,
+            ..Self::new(self.desk.clone())
+        };
+        self.desk.set_gate(Gate::Closed);
+        // Ask first: only neutral may reach a firmware that is not known yet.
+        self.script = [
+            Step::Sync,
+            Step::Zero,
+            Step::Query,
+            Step::Mute,
+            Step::CheckMute,
+            Step::Zero,
+            Step::Center,
+            Step::Query,
+        ]
+        .into();
+    }
+    pub fn is_off(&self) -> bool {
+        self.state == State::Off
+    }
+    pub fn is_ready(&self) -> bool {
+        self.state == State::Ready
+    }
+    pub fn is_owned(&self) -> bool {
+        self.owned
+    }
+    pub fn mode(&self) -> ControlMode {
+        self.mode
+    }
+    pub fn host(&self) -> HostLink {
+        self.host
+    }
+    /// The state most recently written to the device.
+    pub fn written(&self) -> PadState {
+        self.written
+    }
+    pub(crate) fn is_stop_write(&self, id: u64) -> bool {
+        self.state == State::Stopping
+            && self.flight.is_some_and(|flight| {
+                flight.id == id && matches!(flight.step, Step::Sync | Step::Zero | Step::Center)
+            })
+    }
+    pub(crate) fn cancel_unsubmitted_write(&mut self, id: u64) -> bool {
+        if self.state != State::Stopping && self.flight.is_some_and(|flight| flight.id == id) {
+            self.flight = None;
+            return true;
+        }
+        false
+    }
+    pub fn pointer_may_be_asleep(&self) -> bool {
+        self.travelled < POINTER_WAKE_UNITS
+    }
+    pub fn next_event(&mut self) -> Option<Event> {
+        self.events.pop_front()
+    }
+    /// False if somebody else holds it, or the session is not up.
+    pub fn acquire(&mut self) -> bool {
+        if self.state != State::Ready || self.owned {
+            return false;
+        }
+        self.owned = true;
+        self.open_gate();
+        true
+    }
+    fn open_gate(&self) {
+        self.desk.set_gate(match (self.owned, self.operation) {
+            (false, _) => Gate::Closed,
+            (true, Some(_)) => Gate::Busy,
+            (true, None) => Gate::Open(self.mode),
+        })
+    }
+    /// Give up ownership and release. False if an operation still blocks it.
+    pub fn release(&mut self, now: Duration) -> bool {
+        self.owned = false;
+        self.open_gate();
+        self.operate(Operation::Neutralize, now).is_ok()
+    }
+    /// Releases all input first and confirms it before anything else is sent.
+    pub fn operate(&mut self, operation: Operation, now: Duration) -> Result<(), ActionError> {
+        self.tick(now);
+        if self.state != State::Ready {
+            return Err(ActionError::Closed);
+        }
+        if self.operation.is_some() {
+            return Err(ActionError::Busy);
+        }
+        self.refused = None;
+        self.operation = Some(operation);
+        self.open_gate();
+        self.script = [Step::Zero, Step::Center].into();
+        if operation != Operation::Neutralize {
+            // The listing shows the result, and carries a refusal that a
+            // spontaneous status line may have overtaken.
+            self.script.extend([Step::Operate, Step::Query]);
+        }
+        Ok(())
+    }
+    /// Ask for the device state without waiting for the periodic listing.
+    pub fn poll_soon(&mut self) {
+        self.poll_at = self.now
+    }
+    /// The worker calls this between writes, never with one in flight.
+    pub fn stop(&mut self, now: Duration) {
+        self.now = self.now.max(now);
+        if matches!(self.state, State::Starting | State::Ready) {
+            self.begin_stop(None)
+        }
+        self.tick(now);
+    }
+    pub fn disconnect(&mut self) {
+        self.abort(Fault::Disconnected)
+    }
+    fn begin_stop(&mut self, fault: Option<Fault>) {
+        self.owned = false;
+        self.desk.set_gate(Gate::Closed);
+        self.state = State::Stopping;
+        self.invalidating = fault;
+        if let Some((step, _)) = self.waiting.take()
+            && self.owes_motion(step)
+            && !self.seen.motion
+        {
+            self.owed_motion += 1
+        }
+        self.script = [Step::Zero, Step::Center].into();
+    }
+    fn owes_motion(&self, step: Step) -> bool {
+        match step {
+            Step::Center | Step::Query => true,
+            Step::Operate => matches!(self.operation, Some(Operation::Mode(_))),
+            _ => false,
+        }
+    }
+    fn stopped(&mut self, result: StopResult) {
+        if self.state == State::Off {
+            return;
+        }
+        self.state = State::Off;
+        self.recovery = Recovery::None;
+        self.script.clear();
+        self.flight = None;
+        self.waiting = None;
+        if let Some(operation) = self.operation.take() {
+            // The stop releases just as well as a release would have. If it is
+            // not confirmed, the side taking over confirms it, or nobody does.
+            let done = match (operation, result) {
+                (Operation::Neutralize, StopResult::FirmwareProcessed) => Some(Ok(())),
+                (Operation::Neutralize, _) => None,
+                _ => Some(Err(ActionError::Closed)),
+            };
+            self.events.extend(done.map(Event::OperationDone))
+        }
+        if let Some(fault) = self.invalidating.take() {
+            self.events.push_back(Event::Invalid(fault))
+        }
+        self.events.push_back(Event::Stopped(result));
+    }
+    /// The link itself is gone or unusable; nothing more can be written.
+    fn abort(&mut self, fault: Fault) {
+        if self.state == State::Off {
+            return;
+        }
+        if self.state != State::Stopping {
+            self.begin_stop(Some(fault))
+        }
+        self.stopped(StopResult::Unconfirmed)
+    }
+    /// Replies are unreliable, but the release can still be written.
+    fn fail(&mut self, fault: Fault) {
+        self.ambiguous = true;
+        match self.state {
+            State::Off => {}
+            State::Stopping => {
+                if matches!(self.recovery, Recovery::WriteTimeout { .. }) {
+                    // Noise during bounded recovery cannot cancel the
+                    // Sync/Zero/Center release attempt.
+                } else if matches!(self.waiting, Some((Step::Center, _))) {
+                    self.stopped(StopResult::HostWritten)
+                }
+            }
+            _ => self.begin_stop(Some(fault)),
+        }
+    }
+    fn begin_timeout_recovery(&mut self) {
+        if matches!(self.recovery, Recovery::WriteTimeout { .. }) {
+            self.stopped(StopResult::Unconfirmed);
+            return;
+        }
+        self.ambiguous = true;
+        if self.state != State::Stopping {
+            self.begin_stop(Some(Fault::Timeout));
+        }
+        self.recovery = Recovery::WriteTimeout {
+            deadline: self.now.saturating_add(IO_BUDGET),
+        };
+        self.flight = None;
+        self.waiting = None;
+        self.script = [Step::Sync, Step::Zero, Step::Center].into();
+    }
+    pub fn tick(&mut self, now: Duration) {
+        self.now = self.now.max(now);
+        if self.state == State::Stopping
+            && let Recovery::WriteTimeout { deadline } = self.recovery
+            && self.now >= deadline
+        {
+            return self.stopped(StopResult::Unconfirmed);
+        }
+        if self.flight.is_some_and(|w| self.now >= w.deadline) {
+            // A write timeout is recoverable only through the bounded
+            // Sync -> Zero -> Center release path. It is never evidence that
+            // firmware processed the release.
+            self.begin_timeout_recovery();
+            return;
+        }
+        if self.waiting.is_some_and(|(_, at)| self.now >= at) {
+            return self.fail(Fault::Timeout);
+        }
+        if self.now >= self.moved_at.saturating_add(POINTER_IDLE) {
+            self.travelled = 0
+        }
+    }
+    fn next_step(&mut self) -> Option<Step> {
+        let ready = self.state == State::Ready && self.operation.is_none();
+        if ready {
+            // Before the reply check: input must stay fresh during a listing.
+            let (output, pointer) = self.desk.output(self.written, self.now);
+            let output = twinjoy::for_sides(output, self.periods.map(|p| p.is_some()));
+            let refresh = !output.is_neutral() && self.now >= self.refresh_at;
+            if output != self.written || refresh {
+                return Some(Step::Pad(output));
+            }
+            if pointer && self.now >= self.move_at {
+                return Some(Step::Move);
+            }
+        }
+        if self.waiting.is_some() {
+            return None;
+        }
+        if ready && self.script.is_empty() && self.now >= self.poll_at {
+            return Some(Step::Query);
+        }
+        self.script.pop_front()
+    }
+    pub fn next_write(&mut self, now: Duration) -> Option<PendingWrite> {
+        self.tick(now);
+        if self.state == State::Off || self.flight.is_some() {
+            return None;
+        }
+        let step = self.next_step()?;
+        let command = match (step, self.operation) {
+            (Step::Zero, _) => Command::Neutral,
+            (Step::Mute, _) => Command::Mute,
+            (Step::CheckMute, _) => Command::Hid,
+            (Step::Center, _) => Command::Center,
+            (Step::Query, _) => Command::Query,
+            (Step::Operate, Some(Operation::Mode(mode))) => Command::Control(mode),
+            (Step::Operate, Some(Operation::Host(action))) => Command::Host(action),
+            (Step::Sync | Step::Operate, _) => Command::Sync,
+            (Step::Pad(state), _) => Command::Pad(state),
+            (Step::Move, _) => {
+                let (dx, dy) = self.desk.take_pointer();
+                let units = u32::from(dx.unsigned_abs()) + u32::from(dy.unsigned_abs());
+                self.travelled = self.travelled.saturating_add(units);
+                self.moved_at = self.now;
+                self.move_at = self.now.saturating_add(POINTER_INTERVAL);
+                Command::Move(Pointer { dx, dy })
+            }
+        };
+        if step == Step::Query {
+            self.poll_at = self.now.saturating_add(POLL)
+        }
+        self.write_seq += 1;
+        let deadline = match self.recovery {
+            Recovery::WriteTimeout { deadline } => deadline.min(self.now.saturating_add(IO_BUDGET)),
+            _ => self.now.saturating_add(IO_BUDGET),
+        };
+        self.flight = Some(Flight {
+            id: self.write_seq,
+            step,
+            deadline,
+        });
+        Some(PendingWrite {
+            write_id: self.write_seq,
+            generation: 0,
+            action_id: None,
+            deadline,
+            frame: command.encode(),
+        })
+    }
+    pub fn on_write_result(&mut self, id: u64, result: WriteResult, now: Duration) {
+        let Some(
+            flight @ Flight {
+                id: flight_id,
+                step,
+                ..
+            },
+        ) = self.flight.take()
+        else {
+            return;
+        };
+        if flight_id != id {
+            self.flight = Some(flight);
+            return;
+        };
+        let late = now >= flight.deadline;
+        self.now = self.now.max(now);
+        // The flight is removed before ticking so a late result cannot be
+        // mistaken for the still-active write and then silently resurrected.
+        let releasing = self.state == State::Stopping;
+        match result {
+            WriteResult::Disconnected => return self.abort(Fault::Disconnected),
+            WriteResult::TimedOut => {
+                if matches!(self.recovery, Recovery::WriteTimeout { .. }) {
+                    return self.stopped(StopResult::Unconfirmed);
+                }
+                self.begin_timeout_recovery();
+                self.tick(now);
+                return;
+            }
+            WriteResult::Written if late => {
+                if matches!(self.recovery, Recovery::WriteTimeout { .. }) {
+                    return self.stopped(StopResult::Unconfirmed);
+                }
+                self.begin_timeout_recovery();
+                self.tick(now);
+                return;
+            }
+            WriteResult::Written => {}
+            WriteResult::Failed if releasing => return self.abort(Fault::Write),
+            WriteResult::Failed => {
+                // Half a line may be left in the device; end it before releasing.
+                self.recovery = Recovery::ShortWrite;
+                self.fail(Fault::Write);
+                self.script = [Step::Sync, Step::Zero, Step::Center].into();
+                return;
+            }
+        }
+        match step {
+            Step::Pad(state) => {
+                self.written = state;
+                self.refresh_at = self.now.saturating_add(REFRESH);
+            }
+            Step::Zero => self.written = PadState::default(),
+            Step::Center => self.travelled = 0,
+            Step::Operate if self.owes_motion(step) => self.travelled = 0,
+            _ => {}
+        }
+        if releasing && step == Step::Center && self.ambiguous {
+            return self.stopped(if matches!(self.recovery, Recovery::WriteTimeout { .. }) {
+                StopResult::Unconfirmed
+            } else {
+                StopResult::HostWritten
+            });
+        }
+        // Regroup answers nothing if a sequence is already running.
+        let silent =
+            step == Step::Operate && self.operation == Some(Operation::Host(HostAction::Regroup));
+        if step.awaits_reply() && !silent {
+            self.seen = Seen::default();
+            self.waiting = Some((step, self.now.saturating_add(REPLY_BUDGET)));
+        }
+        self.advance();
+        self.tick(now);
+    }
+    pub fn on_line(&mut self, line: ReceivedLine, now: Duration) {
+        self.tick(now);
+        if self.state == State::Off {
+            return;
+        }
+        let result = twinjoy::parse_board(&line.0).and_then(|reply| self.consume(reply));
+        if let Err(fault) = result {
+            self.fail(fault)
+        }
+    }
+    fn consume(&mut self, reply: BoardReply) -> Result<(), Fault> {
+        let waiting = self.waiting.map(|(step, _)| step);
+        match reply {
+            BoardReply::Log => return Ok(()),
+            BoardReply::LinkChanged => {
+                self.poll_soon();
+                return Ok(());
+            }
+            BoardReply::Motion(motion) => {
+                if let Some(old) = self.motion
+                    && (motion.moves < old.moves
+                        || motion.pointer < old.pointer
+                        || motion.rotation < old.rotation)
+                {
+                    return Err(Fault::CounterRollback);
+                }
+                self.motion = Some(motion);
+                if self.state == State::Stopping && self.owed_motion > 0 {
+                    self.owed_motion -= 1;
+                    return Ok(());
+                }
+                if self.seen.motion || !waiting.is_some_and(|step| self.owes_motion(step)) {
+                    return Err(Fault::UnexpectedReply);
+                }
+                if self.state != State::Stopping {
+                    self.check_mode(motion.config.mode, waiting)?;
+                }
+                self.seen.motion = true;
+            }
+            BoardReply::Side(index, period) => {
+                // Nothing from before may be pressed on a side that returns.
+                if self.periods[index].is_some() != period.is_some() {
+                    self.desk.clear()
+                }
+                self.periods[index] = period;
+                self.host.left_ready = self.periods[0].is_some();
+                self.host.right_ready = self.periods[1].is_some();
+                let slowest = self.periods.iter().flatten().max();
+                self.desk
+                    .set_min_hold(slowest.copied().unwrap_or(ASSUMED_PERIOD) * 2);
+                self.seen.sides[index] = true;
+            }
+            BoardReply::Host { paused, waking } => {
+                self.host.paused = paused;
+                self.host.waking = waking;
+                self.seen.host = true;
+            }
+            BoardReply::Grip { grip, idle } => {
+                self.host.grip = grip;
+                self.host.pairing = !idle;
+                self.seen.grip = true;
+            }
+            BoardReply::HostRefused(refusal) => self.refuse(refusal),
+            BoardReply::GripRefused => self.refuse(Refusal::Device),
+            BoardReply::Muted { mouse, muted } => {
+                // A board that forgot the mute has restarted behind our back.
+                let known = self.state == State::Ready || waiting == Some(Step::CheckMute);
+                if !muted && known {
+                    return Err(Fault::Configuration);
+                }
+                self.seen.muted[usize::from(mouse)] = true;
+            }
+        }
+        self.advance();
+        Ok(())
+    }
+    fn refuse(&mut self, refusal: Refusal) {
+        if matches!(self.operation, Some(Operation::Host(_))) {
+            self.refused = Some(refusal)
+        }
+    }
+    fn check_mode(&mut self, reported: u8, waiting: Option<Step>) -> Result<(), Fault> {
+        let mode = CAPABILITIES
+            .modes
+            .iter()
+            .copied()
+            .find(|mode| twinjoy::mode_number(*mode) == reported)
+            .ok_or(Fault::Configuration)?;
+        let expected = match (waiting, self.operation) {
+            (Some(Step::Operate), Some(Operation::Mode(wanted))) => wanted,
+            _ if self.state == State::Starting => mode,
+            _ => self.mode,
+        };
+        if mode != expected {
+            return Err(Fault::Configuration);
+        }
+        self.mode = mode;
+        Ok(())
+    }
+    fn reply_complete(&self, step: Step) -> bool {
+        let seen = &self.seen;
+        match (step, self.operation) {
+            (Step::CheckMute, _) => seen.muted == [true; 2],
+            (Step::Center, _) => seen.motion,
+            (Step::Query, _) => {
+                let sides = seen.sides == [true; 2] && seen.muted == [true; 2];
+                seen.motion && seen.host && seen.grip && sides
+            }
+            (Step::Operate, Some(Operation::Mode(_))) => seen.motion,
+            // A line printed just before may still name the previous grip.
+            (Step::Operate, Some(Operation::Host(HostAction::Grip(grip)))) => {
+                self.refused.is_some() || (seen.grip && self.host.grip == Some(grip))
+            }
+            (Step::Operate, _) => self.refused.is_some() || seen.host,
+            _ => true,
+        }
+    }
+    /// Close the current exchange, and the script once nothing is left of it.
+    fn advance(&mut self) {
+        if self.flight.is_some() {
+            return;
+        }
+        if let Some((step, _)) = self.waiting {
+            if !self.reply_complete(step) {
+                return;
+            }
+            self.waiting = None;
+        }
+        if !self.script.is_empty() {
+            return;
+        }
+        match self.state {
+            State::Stopping => self.stopped(StopResult::FirmwareProcessed),
+            State::Starting => {
+                self.state = State::Ready;
+                self.events.push_back(Event::Ready);
+            }
+            State::Ready => {
+                if let Some(operation) = self.operation.take() {
+                    let idle = operation == Operation::Host(HostAction::Regroup)
+                        && !self.host.pairing
+                        && self.refused.is_none();
+                    let refused = self.refused.take().or(idle.then_some(Refusal::Device));
+                    let result = refused.map_or(Ok(()), |r| Err(ActionError::Refused(r)));
+                    self.open_gate();
+                    self.events.push_back(Event::OperationDone(result));
+                }
+            }
+            State::Off => {}
+        }
+    }
+}
