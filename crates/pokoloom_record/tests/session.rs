@@ -1,12 +1,16 @@
 #![forbid(unsafe_code)]
 
 use input_port::{
-    cli::{FAILED, Interrupt, UNCONFIRMED},
-    easycon::sim::{Observed as EasyObserved, SimEasyCon},
+    Frame,
+    cli::{FAILED, Interrupt, UNCONFIRMED, USAGE},
+    easycon::sim::{
+        Injection as EasyInjection, Observed as EasyObserved, Report as EasyReport, SimEasyCon,
+    },
     policy::{Button, Limits, Route},
     port::{Clock, CloseReason, Closed, ConnectError, ConnectOptions, DeviceKind, InputPort},
+    serial::SerialTransport,
     session::{Fault as InputFault, StopResult},
-    sim::{Injection, SimLink},
+    sim::{Injection, SimLink, SimSerialTransport},
 };
 use pokoloom_record::{CommandSource, SessionConfig, assert_sanitized, export_action, run_session};
 use serde_json::Value;
@@ -1094,4 +1098,854 @@ fn recording_outcome_skipped_aborts_following_actions_and_does_not_fabricate_tim
             .all(|e| e["command"] != "tap-place")
     );
     let _ = fs::remove_dir_all(&out);
+}
+
+fn easycon_limits() -> Limits {
+    Limits {
+        place_button: Button::A,
+        place_hold: Duration::from_millis(45),
+        max_move: Duration::from_millis(5_000),
+        max_axis: 900,
+        max_nudge: 10_000,
+        mouse_gain: 240,
+    }
+}
+
+fn easycon_config(out: PathBuf, limits: Limits) -> SessionConfig {
+    let mut config = base_config(out, Route::Controller, limits);
+    config.input_backend = "sim-easycon";
+    config
+}
+
+fn connect_sim_easycon(
+    link: SimLink<SimEasyCon>,
+    limits: Limits,
+) -> impl FnOnce() -> Result<InputPort, ConnectError> {
+    move || {
+        InputPort::connect_with(
+            ConnectOptions {
+                device: DeviceKind::EasyCon,
+                port: "sim".into(),
+                route: Route::Controller,
+                limits,
+            },
+            link.transport(),
+            link,
+        )
+    }
+}
+
+fn wait_for_easycon_active(link: &SimLink<SimEasyCon>, timeout: Duration) {
+    let start = Instant::now();
+    while start.elapsed() < timeout {
+        if link.with_device(|d| d.report() != EasyReport::NEUTRAL) {
+            return;
+        }
+        thread::sleep(Duration::from_millis(10));
+    }
+    panic!("timed out waiting for SimEasyCon to apply non-neutral report");
+}
+
+/// #54 acceptance 1: Normal EasyCon recording captures move (`steer`, `pan`) and
+/// place (`tap-place`) with params, active/release write timestamps, `host_written`
+/// (never `firmware_processed`) release status, truthful `sim-easycon` / `easycon`
+/// backend label, and clean export by action ID.
+#[test]
+fn easycon_normal_recording_records_params_times_host_written_and_exports_by_action() {
+    for backend in ["sim-easycon", "easycon"] {
+        let out = temp_out(&format!("easycon_ok_{backend}"));
+        let exp1 = temp_out(&format!("easycon_ok_{backend}_exp1"));
+        let exp3 = temp_out(&format!("easycon_ok_{backend}_exp3"));
+        let limits = easycon_limits();
+        let mut config = easycon_config(out.clone(), limits);
+        config.input_backend = backend;
+        let link = SimLink::realtime_with(SimEasyCon::new(115_200, Duration::from_millis(15)));
+
+        let code = run_session(
+            config,
+            open_sim_video(VideoFault::None),
+            connect_sim_easycon(link.clone(), limits),
+            open_default_recorder,
+            CommandSource::Commands(vec![
+                "status".into(),
+                "steer 500 0 80".into(),
+                "wait 40".into(),
+                "pan 400 -200 80".into(),
+                "wait 40".into(),
+                "tap-place".into(),
+                "wait 60".into(),
+                "quit".into(),
+            ]),
+            Interrupt::default(),
+        );
+        assert_eq!(code, 0, "EasyCon happy path ({backend}) must succeed");
+
+        let manifest = read_manifest(&out).unwrap();
+        assert_eq!(manifest.status, SessionStatus::Complete);
+        let cond = manifest.conditions.expect("conditions must be recorded");
+        assert_eq!(cond.input_backend, backend);
+        assert_eq!(cond.input_route, "controller");
+        assert_eq!(cond.frame_width, Some(32));
+        assert_eq!(cond.frame_height, Some(24));
+        assert!(cond.observed_fps_x100.is_some_and(|fps| fps > 0));
+        let lim = cond.limits.expect("limits snapshot must be recorded");
+        assert_eq!(lim.place_button, "A");
+        assert_eq!(lim.place_hold_ms, 45);
+        assert_eq!(lim.max_move_ms, 5_000);
+
+        let trace: Vec<EasyObserved> =
+            link.with_device(|d| d.trace().iter().map(|(_, o)| *o).collect());
+        assert!(
+            trace.iter().any(|op| matches!(
+                op,
+                EasyObserved::Applied(r) if r.buttons == 0 && r.left.0 > 128
+            )),
+            "steer must deflect left stick: {trace:?}"
+        );
+        assert!(
+            trace.iter().any(|op| matches!(
+                op,
+                EasyObserved::Applied(r) if r.buttons & 0x0040 != 0 && r.left.0 > 128
+            )),
+            "pan must hold ZL + left stick: {trace:?}"
+        );
+        assert!(
+            trace
+                .iter()
+                .any(|op| matches!(op, EasyObserved::Applied(r) if r.buttons & 0x0004 != 0)),
+            "tap-place must press button A: {trace:?}"
+        );
+        assert_eq!(
+            link.with_device(|d| d.report()),
+            EasyReport::NEUTRAL,
+            "board must finish neutral"
+        );
+
+        let events = read_events(&out);
+        let start = events
+            .iter()
+            .find(|e| e["kind"] == "session_start")
+            .expect("session_start");
+        assert_eq!(start["input_backend"], backend);
+        assert_eq!(start["input_route"], "controller");
+
+        let receipts: Vec<&Value> = events
+            .iter()
+            .filter(|e| e["kind"] == "action_receipt")
+            .collect();
+        assert_eq!(receipts.len(), 3, "{receipts:?}");
+        for receipt in &receipts {
+            assert_eq!(receipt["outcome"], "completed");
+            assert_eq!(
+                receipt["release"], "host_written",
+                "EasyCon must never claim firmware_processed: {receipt}"
+            );
+            assert!(receipt["params"].is_object());
+            let active = receipt["active_at_ms"].as_u64().expect("active_at_ms");
+            let release = receipt["release_at_ms"].as_u64().expect("release_at_ms");
+            assert!(
+                release >= active,
+                "release_at_ms ({release}) < active_at_ms ({active})"
+            );
+        }
+        assert_eq!(receipts[0]["command"], "steer");
+        assert_eq!(receipts[0]["params"]["x"], 500);
+        assert_eq!(receipts[0]["params"]["hold_ms"], 80);
+        assert_eq!(receipts[2]["command"], "tap-place");
+        assert_eq!(receipts[2]["params"]["attempt_id"], 1);
+
+        let closed = events
+            .iter()
+            .find(|e| e["kind"] == "connection_closed")
+            .expect("connection_closed");
+        assert_eq!(closed["reason"], "stopped");
+        assert_eq!(closed["release"], "host_written");
+
+        for (action_id, exp) in [(1, &exp1), (3, &exp3)] {
+            let rec = export_action(&out, action_id, 500, 500, exp).unwrap();
+            assert!(
+                !rec.incomplete,
+                "action {action_id} export must be complete"
+            );
+            for path in [
+                exp.join("manifest.json"),
+                exp.join("summary.txt"),
+                exp.join("timeline.jsonl"),
+            ] {
+                let text = fs::read_to_string(&path).unwrap();
+                assert_sanitized(&text, &[]).unwrap();
+                assert!(!text.contains("firmware_processed"), "{text}");
+            }
+        }
+        for path in [out.join("manifest.json"), out.join("events.jsonl")] {
+            let text = fs::read_to_string(&path).unwrap();
+            assert_sanitized(&text, &[]).unwrap();
+            assert!(!text.contains("firmware_processed"), "{text}");
+        }
+
+        let _ = fs::remove_dir_all(&out);
+        let _ = fs::remove_dir_all(&exp1);
+        let _ = fs::remove_dir_all(&exp3);
+    }
+}
+
+/// #54 acceptance 2: Mid-action emergency stop (`stop`, Ctrl+C), video faults
+/// (disconnect, no-frames), and disk faults (write error, stalled writer) MUST
+/// immediately interrupt EasyCon, release to neutral (`host_written`), prevent
+/// queued commands from executing, mark manifest failed, and return non-zero.
+#[test]
+fn easycon_mid_action_stop_ctrl_c_video_and_disk_faults_interrupt_release_and_block_queued() {
+    // 1) `stop` command mid-steer
+    {
+        let out = temp_out("easycon_stop");
+        let limits = easycon_limits();
+        let config = easycon_config(out.clone(), limits);
+        let link = SimLink::realtime_with(SimEasyCon::new(115_200, Duration::from_millis(15)));
+        let (tx, reader) = ChannelReader::pair();
+        let link_watch = link.clone();
+
+        let feeder = thread::spawn(move || {
+            tx.send(b"steer 500 0 4000\n".to_vec()).unwrap();
+            wait_for_easycon_active(&link_watch, Duration::from_secs(3));
+            let stop_sent = Instant::now();
+            tx.send(b"stop\ntap-place\n".to_vec()).unwrap();
+            drop(tx);
+            stop_sent
+        });
+
+        let code = run_session(
+            config,
+            open_sim_video(VideoFault::None),
+            connect_sim_easycon(link.clone(), limits),
+            open_default_recorder,
+            CommandSource::Reader(Box::new(BufReader::new(reader))),
+            Interrupt::default(),
+        );
+        let stop_sent = feeder.join().unwrap();
+        assert_eq!(code, FAILED);
+        assert!(
+            stop_sent.elapsed() < Duration::from_millis(1000),
+            "EasyCon stop took too long: {:?}",
+            stop_sent.elapsed()
+        );
+        assert_eq!(link.with_device(|d| d.report()), EasyReport::NEUTRAL);
+        assert!(link.with_device(|d| {
+            !d.trace()
+                .iter()
+                .any(|(_, o)| matches!(o, EasyObserved::Applied(r) if r.buttons & 4 != 0))
+        }));
+        let manifest = read_manifest(&out).unwrap();
+        assert_eq!(manifest.status, SessionStatus::Failed);
+        let events = read_events(&out);
+        let receipts: Vec<&Value> = events
+            .iter()
+            .filter(|e| e["kind"] == "action_receipt")
+            .collect();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0]["outcome"], "interrupted");
+        assert_eq!(receipts[0]["release"], "host_written");
+        assert!(receipts[0]["active_at_ms"].as_u64().is_some());
+        assert!(receipts[0]["release_at_ms"].as_u64().is_some());
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    // 2) Ctrl+C mid-steer
+    {
+        let out = temp_out("easycon_ctrlc");
+        let limits = easycon_limits();
+        let config = easycon_config(out.clone(), limits);
+        let link = SimLink::realtime_with(SimEasyCon::new(115_200, Duration::from_millis(15)));
+        let interrupt = Interrupt::default();
+        let irq = interrupt.clone();
+        let link_watch = link.clone();
+
+        let trigger = thread::spawn(move || {
+            wait_for_easycon_active(&link_watch, Duration::from_secs(3));
+            let raised = Instant::now();
+            irq.raise();
+            raised
+        });
+
+        let code = run_session(
+            config,
+            open_sim_video(VideoFault::None),
+            connect_sim_easycon(link.clone(), limits),
+            open_default_recorder,
+            CommandSource::Commands(vec!["steer 500 0 4000".into(), "tap-place".into()]),
+            interrupt,
+        );
+        let raised = trigger.join().unwrap();
+        assert_eq!(code, FAILED);
+        assert!(raised.elapsed() < Duration::from_millis(1000));
+        assert_eq!(link.with_device(|d| d.report()), EasyReport::NEUTRAL);
+        assert!(link.with_device(|d| {
+            !d.trace()
+                .iter()
+                .any(|(_, o)| matches!(o, EasyObserved::Applied(r) if r.buttons & 4 != 0))
+        }));
+        let events = read_events(&out);
+        let receipts: Vec<&Value> = events
+            .iter()
+            .filter(|e| e["kind"] == "action_receipt")
+            .collect();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0]["outcome"], "interrupted");
+        assert_eq!(receipts[0]["release"], "host_written");
+        assert_eq!(read_manifest(&out).unwrap().status, SessionStatus::Failed);
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    // 3) Video disconnect & no-frames triggered strictly mid-steer
+    struct GatedFaultVideoSource {
+        inner: SyntheticSource,
+        link: SimLink<SimEasyCon>,
+        triggered: bool,
+        disconnect: bool,
+    }
+    impl CaptureSource for GatedFaultVideoSource {
+        fn next_frame(
+            &mut self,
+            timeout_ms: u64,
+        ) -> Result<Arc<video_hub::RawFrame>, video_hub::VideoError> {
+            if !self.triggered && self.link.with_device(|d| d.report() != EasyReport::NEUTRAL) {
+                self.triggered = true;
+            }
+            if self.triggered {
+                return Err(if self.disconnect {
+                    video_hub::VideoError::SourceLost
+                } else {
+                    thread::sleep(Duration::from_millis(timeout_ms.min(20)));
+                    video_hub::VideoError::NoFrames
+                });
+            }
+            self.inner.next_frame(timeout_ms)
+        }
+        fn stop(&mut self, timeout_ms: u64) -> Result<(), video_hub::VideoError> {
+            self.inner.stop(timeout_ms)
+        }
+    }
+    for (name, disconnect, expected_err) in [
+        ("disconnect", true, "SOURCE_LOST"),
+        ("no_frames", false, "NO_FRAMES"),
+    ] {
+        let out = temp_out(&format!("easycon_video_{name}"));
+        let limits = easycon_limits();
+        let config = easycon_config(out.clone(), limits);
+        let link = SimLink::realtime_with(SimEasyCon::new(115_200, Duration::from_millis(15)));
+        let video_link = link.clone();
+
+        let started = Instant::now();
+        let code = run_session(
+            config,
+            move |generation| {
+                let inner = SyntheticSource::color_bars(
+                    "synthetic",
+                    generation,
+                    32,
+                    24,
+                    60,
+                    VideoFault::None,
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(Box::new(GatedFaultVideoSource {
+                    inner,
+                    link: video_link,
+                    triggered: false,
+                    disconnect,
+                }) as Box<dyn CaptureSource>)
+            },
+            connect_sim_easycon(link.clone(), limits),
+            open_default_recorder,
+            CommandSource::Commands(vec!["steer 500 0 4000".into(), "tap-place".into()]),
+            Interrupt::default(),
+        );
+        assert_eq!(code, FAILED, "EasyCon video fault {name}");
+        assert!(
+            started.elapsed() < Duration::from_millis(2500),
+            "EasyCon video fault {name} did not interrupt promptly: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(link.with_device(|d| d.report()), EasyReport::NEUTRAL);
+        assert!(link.with_device(|d| {
+            !d.trace()
+                .iter()
+                .any(|(_, o)| matches!(o, EasyObserved::Applied(r) if r.buttons & 4 != 0))
+        }));
+        let manifest = read_manifest(&out).unwrap();
+        assert_eq!(manifest.status, SessionStatus::Failed);
+        assert_eq!(manifest.error.as_deref(), Some(expected_err));
+        let events = read_events(&out);
+        let receipts: Vec<&Value> = events
+            .iter()
+            .filter(|e| e["kind"] == "action_receipt")
+            .collect();
+        assert_eq!(receipts.len(), 1, "case {name}: steer must be interrupted");
+        assert_eq!(receipts[0]["command"], "steer");
+        assert_eq!(receipts[0]["outcome"], "interrupted");
+        assert_eq!(receipts[0]["release"], "host_written");
+        assert!(receipts[0]["active_at_ms"].as_u64().is_some());
+        assert!(receipts[0]["release_at_ms"].as_u64().is_some());
+        assert!(
+            events
+                .iter()
+                .filter(|e| e["kind"] == "action_accepted")
+                .all(|e| e["command"] != "tap-place")
+        );
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    // 4) Disk I/O failure & stalled disk writer triggered strictly mid-steer
+    struct EasyFailingWriter {
+        inner: fs::File,
+        link: SimLink<SimEasyCon>,
+        armed: bool,
+    }
+    impl Write for EasyFailingWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if !self.armed && self.link.with_device(|d| d.report() != EasyReport::NEUTRAL) {
+                self.armed = true;
+            }
+            if self.armed {
+                Err(io::Error::other("simulated disk full"))
+            } else {
+                self.inner.write(buf)
+            }
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.inner.flush()
+        }
+    }
+    {
+        let out = temp_out("easycon_disk_io");
+        let limits = easycon_limits();
+        let config = easycon_config(out.clone(), limits);
+        let link = SimLink::realtime_with(SimEasyCon::new(115_200, Duration::from_millis(15)));
+        let writer_link = link.clone();
+
+        let started = Instant::now();
+        let code = run_session(
+            config,
+            open_sim_video(VideoFault::None),
+            connect_sim_easycon(link.clone(), limits),
+            move |dir, manifest, rec_limits| {
+                BoundedRecorder::open_dir_with_writer(
+                    dir,
+                    manifest,
+                    rec_limits,
+                    None,
+                    move |file| {
+                        Box::new(EasyFailingWriter {
+                            inner: file,
+                            link: writer_link,
+                            armed: false,
+                        })
+                    },
+                )
+            },
+            CommandSource::Commands(vec!["steer 500 0 4000".into(), "tap-place".into()]),
+            Interrupt::default(),
+        );
+        assert_eq!(code, FAILED);
+        assert!(started.elapsed() < Duration::from_millis(2500));
+        assert_eq!(link.with_device(|d| d.report()), EasyReport::NEUTRAL);
+        assert!(link.with_device(|d| {
+            !d.trace()
+                .iter()
+                .any(|(_, o)| matches!(o, EasyObserved::Applied(r) if r.buttons & 4 != 0))
+        }));
+        let manifest = read_manifest(&out).unwrap();
+        assert_eq!(manifest.status, SessionStatus::Failed);
+        assert_eq!(manifest.error.as_deref(), Some("RECORDER_IO"));
+        let events = read_events(&out);
+        let receipts: Vec<&Value> = events
+            .iter()
+            .filter(|e| e["kind"] == "action_receipt")
+            .collect();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0]["command"], "steer");
+        assert_eq!(receipts[0]["outcome"], "interrupted");
+        assert_eq!(receipts[0]["release"], "host_written");
+        assert!(receipts[0]["active_at_ms"].as_u64().is_some());
+        assert!(receipts[0]["release_at_ms"].as_u64().is_some());
+        assert!(
+            events
+                .iter()
+                .filter(|e| e["kind"] == "action_accepted")
+                .all(|e| e["command"] != "tap-place")
+        );
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    struct EasyStalledWriter {
+        inner: fs::File,
+        link: SimLink<SimEasyCon>,
+        armed: bool,
+        release: Arc<(Mutex<bool>, Condvar)>,
+    }
+    impl Write for EasyStalledWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if !self.armed && self.link.with_device(|d| d.report() != EasyReport::NEUTRAL) {
+                self.armed = true;
+            }
+            if self.armed {
+                let (lock, cv) = &*self.release;
+                let mut done = lock.lock().unwrap();
+                while !*done {
+                    done = cv.wait(done).unwrap();
+                }
+            }
+            self.inner.write(buf)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.inner.flush()
+        }
+    }
+    {
+        let out = temp_out("easycon_disk_stall");
+        let limits = easycon_limits();
+        let mut config = easycon_config(out.clone(), limits);
+        config.recording_limits = RecordingLimits {
+            max_buffered_frames: 2,
+            max_buffered_bytes: 1024 * 1024,
+        };
+        config.slow_disk_drop_threshold = 8;
+        config.finalize_timeout = Duration::from_millis(200);
+        let link = SimLink::realtime_with(SimEasyCon::new(115_200, Duration::from_millis(15)));
+        let writer_link = link.clone();
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let writer_release = release.clone();
+
+        let started = Instant::now();
+        let code = run_session(
+            config,
+            open_sim_video(VideoFault::None),
+            connect_sim_easycon(link.clone(), limits),
+            move |dir, manifest, rec_limits| {
+                BoundedRecorder::open_dir_with_writer(
+                    dir,
+                    manifest,
+                    rec_limits,
+                    None,
+                    move |file| {
+                        Box::new(EasyStalledWriter {
+                            inner: file,
+                            link: writer_link,
+                            armed: false,
+                            release: writer_release,
+                        })
+                    },
+                )
+            },
+            CommandSource::Commands(vec!["steer 500 0 4000".into(), "tap-place".into()]),
+            Interrupt::default(),
+        );
+        let elapsed = started.elapsed();
+        {
+            let (lock, cv) = &*release;
+            *lock.lock().unwrap() = true;
+            cv.notify_all();
+        }
+        thread::sleep(Duration::from_millis(50));
+
+        assert_eq!(code, FAILED);
+        assert!(elapsed < Duration::from_millis(2500));
+        assert_eq!(link.with_device(|d| d.report()), EasyReport::NEUTRAL);
+        let manifest = read_manifest(&out).unwrap();
+        assert_eq!(manifest.status, SessionStatus::Failed);
+        assert_eq!(manifest.error.as_deref(), Some("RECORDER_SLOW_DISK"));
+        let events = read_events(&out);
+        let receipts: Vec<&Value> = events
+            .iter()
+            .filter(|e| e["kind"] == "action_receipt")
+            .collect();
+        assert_eq!(receipts.len(), 1);
+        assert_eq!(receipts[0]["command"], "steer");
+        assert_eq!(receipts[0]["outcome"], "interrupted");
+        assert_eq!(receipts[0]["release"], "host_written");
+        assert!(receipts[0]["active_at_ms"].as_u64().is_some());
+        assert!(receipts[0]["release_at_ms"].as_u64().is_some());
+        let _ = fs::remove_dir_all(&out);
+    }
+}
+
+/// #54 acceptance 3: Mid-action disconnect on EasyCon leaves the board holding
+/// its last state, stops immediately without waiting for EOF, marks manifest
+/// failed (`UNCONFIRMED_RELEASE`), logs `fault_disconnected` + `unconfirmed`
+/// with null `release_at_ms`, and returns exit code 3.
+#[test]
+fn easycon_mid_action_disconnect_stops_immediately_returns_3_and_marks_failed() {
+    let out = temp_out("easycon_unplug_active");
+    let limits = easycon_limits();
+    let config = easycon_config(out.clone(), limits);
+    let link = SimLink::realtime_with(SimEasyCon::new(115_200, Duration::from_millis(15)));
+    let unplug_link = link.clone();
+    let (tx, reader) = ChannelReader::pair();
+
+    let driver = thread::spawn(move || {
+        tx.send(b"steer 500 0 2000\ntap-place\n".to_vec()).unwrap();
+        wait_for_easycon_active(&unplug_link, Duration::from_secs(3));
+        let unplugged_at = Instant::now();
+        unplug_link.inject(EasyInjection::Unplug);
+        // Keep stdin open until after run_session exits to prove immediate exit.
+        (tx, unplugged_at)
+    });
+
+    let code = run_session(
+        config,
+        open_sim_video(VideoFault::None),
+        connect_sim_easycon(link.clone(), limits),
+        open_default_recorder,
+        CommandSource::Reader(Box::new(BufReader::new(reader))),
+        Interrupt::default(),
+    );
+    let (_keep_tx, unplugged_at) = driver.join().unwrap();
+
+    assert_eq!(code, UNCONFIRMED);
+    assert!(
+        unplugged_at.elapsed() < Duration::from_secs(2),
+        "EasyCon unplug must stop immediately: {:?}",
+        unplugged_at.elapsed()
+    );
+    assert_ne!(
+        link.with_device(|d| d.report()),
+        EasyReport::NEUTRAL,
+        "EasyCon holds its last report after unplug"
+    );
+
+    let manifest = read_manifest(&out).unwrap();
+    assert_eq!(manifest.status, SessionStatus::Failed);
+    assert_eq!(manifest.error.as_deref(), Some("UNCONFIRMED_RELEASE"));
+    assert_eq!(
+        manifest.conditions.as_ref().unwrap().input_backend,
+        "sim-easycon"
+    );
+
+    let events = read_events(&out);
+    let closed = events
+        .iter()
+        .find(|e| e["kind"] == "connection_closed")
+        .expect("connection_closed");
+    assert_eq!(closed["reason"], "fault_disconnected");
+    assert_eq!(closed["release"], "unconfirmed");
+
+    let receipts: Vec<&Value> = events
+        .iter()
+        .filter(|e| e["kind"] == "action_receipt")
+        .collect();
+    assert_eq!(receipts.len(), 1, "queued tap-place must not run");
+    assert_eq!(receipts[0]["outcome"], "interrupted");
+    assert_eq!(receipts[0]["release"], "unconfirmed");
+    assert!(receipts[0]["active_at_ms"].as_u64().is_some());
+    assert!(receipts[0]["release_at_ms"].is_null());
+    let _ = fs::remove_dir_all(&out);
+}
+
+/// #54 acceptance 4: When EasyCon's release write fails (`WriteZero`, `TimedOut`,
+/// or `NotConnected`), `pokoloom_record` MUST NOT record `release_at_ms`, MUST
+/// mark the recording failed, and MUST return exit code 3 (`UNCONFIRMED`).
+/// Removing the `written &&` check in `easycon/session.rs` causes this test to fail.
+#[test]
+fn easycon_release_write_failure_records_no_release_time_and_returns_3() {
+    #[derive(Clone, Copy)]
+    enum WriteFailKind {
+        WriteZero,
+        TimedOut,
+        Disconnected,
+    }
+    struct FailReleaseWritesTransport {
+        inner: SimSerialTransport<SimEasyCon>,
+        link: SimLink<SimEasyCon>,
+        kind: WriteFailKind,
+    }
+    impl SerialTransport for FailReleaseWritesTransport {
+        fn open(&mut self, port: &str, baud_rate: u32, deadline: Instant) -> io::Result<()> {
+            self.inner.open(port, baud_rate, deadline)
+        }
+        fn write_all(&mut self, frame: Frame, deadline: Instant) -> io::Result<()> {
+            if self.link.with_device(|d| d.report() != EasyReport::NEUTRAL) {
+                return match self.kind {
+                    WriteFailKind::WriteZero => Err(io::ErrorKind::WriteZero.into()),
+                    WriteFailKind::TimedOut => Err(io::ErrorKind::TimedOut.into()),
+                    WriteFailKind::Disconnected => {
+                        self.link.inject(EasyInjection::Unplug);
+                        Err(io::ErrorKind::NotConnected.into())
+                    }
+                };
+            }
+            self.inner.write_all(frame, deadline)
+        }
+        fn read(&mut self, buffer: &mut [u8], deadline: Instant) -> io::Result<usize> {
+            self.inner.read(buffer, deadline)
+        }
+        fn clear_input(&mut self, deadline: Instant) -> io::Result<()> {
+            self.inner.clear_input(deadline)
+        }
+        fn is_connected(&self) -> bool {
+            self.inner.is_connected()
+        }
+        fn close(&mut self) {
+            self.inner.close()
+        }
+    }
+
+    for (name, kind, expected_reason) in [
+        ("write_zero", WriteFailKind::WriteZero, "fault_write"),
+        ("timed_out", WriteFailKind::TimedOut, "fault_timeout"),
+        (
+            "disconnected",
+            WriteFailKind::Disconnected,
+            "fault_disconnected",
+        ),
+    ] {
+        let out = temp_out(&format!("easycon_rel_fail_{name}"));
+        let limits = easycon_limits();
+        let config = easycon_config(out.clone(), limits);
+        let link = SimLink::realtime_with(SimEasyCon::new(115_200, Duration::from_millis(15)));
+        let connect_link = link.clone();
+
+        let code = run_session(
+            config,
+            open_sim_video(VideoFault::None),
+            move || {
+                let transport = FailReleaseWritesTransport {
+                    inner: connect_link.transport(),
+                    link: connect_link.clone(),
+                    kind,
+                };
+                InputPort::connect_with(
+                    ConnectOptions {
+                        device: DeviceKind::EasyCon,
+                        port: "sim".into(),
+                        route: Route::Controller,
+                        limits,
+                    },
+                    transport,
+                    connect_link,
+                )
+            },
+            open_default_recorder,
+            CommandSource::Commands(vec!["steer 500 0 80".into(), "tap-place".into()]),
+            Interrupt::default(),
+        );
+
+        assert_eq!(code, UNCONFIRMED, "case {name} must return exit 3");
+        let manifest = read_manifest(&out).unwrap();
+        assert_eq!(manifest.status, SessionStatus::Failed, "case {name}");
+        assert_eq!(
+            manifest.error.as_deref(),
+            Some("UNCONFIRMED_RELEASE"),
+            "case {name}"
+        );
+
+        let events = read_events(&out);
+        let receipts: Vec<&Value> = events
+            .iter()
+            .filter(|e| e["kind"] == "action_receipt")
+            .collect();
+        assert_eq!(
+            receipts.len(),
+            1,
+            "case {name}: queued tap-place must not execute"
+        );
+        assert_eq!(receipts[0]["command"], "steer", "case {name}");
+        assert_eq!(receipts[0]["outcome"], "interrupted", "case {name}");
+        assert_eq!(receipts[0]["release"], "unconfirmed", "case {name}");
+        assert!(
+            receipts[0]["active_at_ms"].as_u64().is_some(),
+            "case {name}: active press was written"
+        );
+        assert!(
+            receipts[0]["release_at_ms"].is_null(),
+            "case {name}: failed release write must NEVER record release_at_ms: {}",
+            receipts[0]
+        );
+        let closed = events
+            .iter()
+            .find(|e| e["kind"] == "connection_closed")
+            .expect("connection_closed");
+        assert_eq!(closed["reason"], expected_reason, "case {name}");
+        assert_eq!(closed["release"], "unconfirmed", "case {name}");
+
+        let _ = fs::remove_dir_all(&out);
+    }
+}
+
+/// #54 acceptance 5: EasyCon rejects `mouse` route and limits below 45 ms
+/// BEFORE opening video, creating files, or connecting the device.
+#[test]
+fn easycon_invalid_route_or_short_limits_rejected_before_connecting() {
+    let cases = [
+        ("mouse_r", Route::Mouse, mouse_limits()),
+        (
+            "mouse_l",
+            Route::Mouse,
+            Limits {
+                place_button: Button::L,
+                ..mouse_limits()
+            },
+        ),
+        (
+            "hold_44",
+            Route::Controller,
+            Limits {
+                place_hold: Duration::from_millis(44),
+                ..easycon_limits()
+            },
+        ),
+        (
+            "move_44",
+            Route::Controller,
+            Limits {
+                max_move: Duration::from_millis(44),
+                ..easycon_limits()
+            },
+        ),
+        (
+            "both_1ms",
+            Route::Controller,
+            Limits {
+                place_hold: Duration::from_millis(1),
+                max_move: Duration::from_millis(1),
+                ..easycon_limits()
+            },
+        ),
+    ];
+
+    for backend in ["sim-easycon", "easycon"] {
+        for (name, route, limits) in cases {
+            let out = temp_out(&format!("easycon_reject_{backend}_{name}"));
+            let mut config = base_config(out.clone(), route, limits);
+            config.input_backend = backend;
+            let video_called = Arc::new(AtomicBool::new(false));
+            let input_called = Arc::new(AtomicBool::new(false));
+            let vf = video_called.clone();
+            let inf = input_called.clone();
+
+            let code = run_session(
+                config,
+                move |_| {
+                    vf.store(true, Ordering::SeqCst);
+                    Err("must not open video".into())
+                },
+                move || {
+                    inf.store(true, Ordering::SeqCst);
+                    Err(ConnectError::Thread)
+                },
+                open_default_recorder,
+                CommandSource::Commands(vec!["status".into()]),
+                Interrupt::default(),
+            );
+
+            assert_eq!(code, USAGE, "{backend}/{name} must return USAGE (2)");
+            assert!(
+                !input_called.load(Ordering::SeqCst),
+                "{backend}/{name} must never connect device"
+            );
+            assert!(
+                !video_called.load(Ordering::SeqCst),
+                "{backend}/{name} must reject before opening video"
+            );
+            assert!(!out.exists(), "{backend}/{name} must not create output dir");
+        }
+    }
 }

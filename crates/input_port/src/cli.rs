@@ -4,7 +4,7 @@
 
 use crate::{
     manual::LinkLoss,
-    policy::{Button, Limits, PlaceTap, Pointer, Route, Stick},
+    policy::{Button, Limits, PlaceTap, Pointer, PolicyError, Route, Stick},
     port::{
         Action, CloseReason, Closed, DeviceKind, Error, InputPort, Lease, Outcome, Receipt,
         StopHandle,
@@ -24,14 +24,6 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
-
-/// A closed output must not turn into a panic that hides the release result.
-macro_rules! say {
-    ($($text:tt)*) => {{ let _ = writeln!(std::io::stdout(), $($text)*); }};
-}
-macro_rules! complain {
-    ($($text:tt)*) => {{ let _ = writeln!(std::io::stderr(), $($text)*); }};
-}
 
 pub const FAILED: u8 = 1;
 pub const USAGE: u8 = 2;
@@ -200,6 +192,17 @@ pub fn parse_connection_config(
     })
 }
 
+pub fn policy_error_text(policy: PolicyError) -> String {
+    match policy {
+        PolicyError::LimitTooShort { minimum } => format!(
+            "上限过小，未连接：--place-hold-ms 与 --max-move-ms 都不能小于 {}",
+            minimum.as_millis()
+        ),
+        PolicyError::WrongRoute => "路线不支持，未连接（WrongRoute）".into(),
+        other => format!("上限无效，未连接（{other:?}）"),
+    }
+}
+
 pub fn release_text(result: StopResult) -> &'static str {
     match result {
         StopResult::FirmwareProcessed => "固件已处理松键（不代表游戏已收到）",
@@ -208,7 +211,7 @@ pub fn release_text(result: StopResult) -> &'static str {
     }
 }
 
-pub fn report(closed: Closed) -> u8 {
+pub fn report_with(closed: Closed, out: &mut impl Write, err: &mut impl Write) -> u8 {
     let reason = match closed.reason {
         CloseReason::Stopped => "线程已停止发令".into(),
         CloseReason::Open(kind) => format!("无法打开串口（{kind}）"),
@@ -216,9 +219,9 @@ pub fn report(closed: Closed) -> u8 {
         CloseReason::Panicked => "串口线程异常退出".into(),
         CloseReason::Unresponsive => "串口线程没有响应".into(),
     };
-    say!("{reason}；{}", release_text(closed.release));
+    let _ = writeln!(out, "{reason}；{}", release_text(closed.release));
     if closed.release == StopResult::Unconfirmed {
-        complain!("{}", release_text(closed.release));
+        let _ = writeln!(err, "{}", release_text(closed.release));
     }
     match closed {
         Closed {
@@ -231,6 +234,10 @@ pub fn report(closed: Closed) -> u8 {
         } => UNCONFIRMED,
         _ => FAILED,
     }
+}
+
+pub fn report(closed: Closed) -> u8 {
+    report_with(closed, &mut io::stdout(), &mut io::stderr())
 }
 
 pub fn error_text(error: Error) -> String {
@@ -590,6 +597,65 @@ fn pump_lines<R: BufRead>(
         }
         if sender.send(line).is_err() {
             return;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::session::Fault;
+
+    #[test]
+    fn report_with_prompts_power_off_on_unconfirmed_and_never_claims_firmware_for_host_written() {
+        for reason in [
+            CloseReason::Stopped,
+            CloseReason::Fault(Fault::Disconnected),
+            CloseReason::Fault(Fault::Write),
+            CloseReason::Fault(Fault::Timeout),
+            CloseReason::Panicked,
+            CloseReason::Unresponsive,
+        ] {
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = report_with(
+                Closed {
+                    reason,
+                    release: StopResult::Unconfirmed,
+                },
+                &mut out,
+                &mut err,
+            );
+            assert_eq!(code, UNCONFIRMED);
+            let out_text = String::from_utf8(out).unwrap();
+            let err_text = String::from_utf8(err).unwrap();
+            assert!(out_text.contains("未确认松键，请断开电源"), "{out_text}");
+            assert!(err_text.contains("未确认松键，请断开电源"), "{err_text}");
+            assert!(!out_text.contains("固件已处理"), "{out_text}");
+
+            let (mut out, mut err) = (Vec::new(), Vec::new());
+            let code = report_with(
+                Closed {
+                    reason,
+                    release: StopResult::HostWritten,
+                },
+                &mut out,
+                &mut err,
+            );
+            let expected = if reason == CloseReason::Stopped {
+                0
+            } else {
+                FAILED
+            };
+            assert_eq!(code, expected);
+            let out_text = String::from_utf8(out).unwrap();
+            let err_text = String::from_utf8(err).unwrap();
+            assert!(
+                out_text.contains("松键已写入串口，固件未确认"),
+                "{out_text}"
+            );
+            assert!(!out_text.contains("固件已处理"), "{out_text}");
+            assert!(!out_text.contains("断开电源"), "{out_text}");
+            assert!(err_text.is_empty(), "{err_text}");
         }
     }
 }

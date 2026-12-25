@@ -31,13 +31,22 @@ impl EasyCon {
         pad::nearest(position)
     }
 
+    pub(crate) fn check_automation(route: Route, limits: Limits) -> Result<(), PolicyError> {
+        if route != Route::Controller {
+            return Err(PolicyError::WrongRoute);
+        }
+        Session::check_limits(limits)
+    }
+
     pub fn new(
         automation: Option<(Route, Limits)>,
         desk: Option<Arc<Desk>>,
     ) -> Result<Self, PolicyError> {
         let limits = match automation {
-            Some((Route::Mouse, _)) => return Err(PolicyError::WrongRoute),
-            Some((Route::Controller, limits)) => Some(limits),
+            Some((route, limits)) => {
+                Self::check_automation(route, limits)?;
+                Some(limits)
+            }
             None => None,
         };
         Ok(Self {

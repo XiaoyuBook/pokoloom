@@ -58,7 +58,7 @@ const REPLY_WINDOW: Duration = Duration::from_millis(50);
 const REPORT_PERIOD: Duration = Duration::from_millis(15);
 /// Two reports of holding plus one for getting there. A limit of just two would
 /// be used up by the first turn of the owner, so that nothing is ever pressed.
-const SHORTEST_LIMIT: Duration = Duration::from_millis(45);
+pub(crate) const SHORTEST_LIMIT: Duration = Duration::from_millis(45);
 /// How often a manual state is repeated. A packet that lost its last byte
 /// becomes effective, or is complained about, with the next one only.
 const REFRESH: Duration = Duration::from_millis(50);
@@ -207,18 +207,23 @@ impl Session {
     pub fn new(limits: Limits) -> Result<Self, PolicyError> {
         Self::build(Some(limits), None)
     }
+    /// Validates EasyCon automation limits without opening any transport.
+    pub(crate) fn check_limits(limits: Limits) -> Result<(), PolicyError> {
+        limits.check(Route::Controller)?;
+        if limits.place_hold.min(limits.max_move) < SHORTEST_LIMIT {
+            return Err(PolicyError::LimitTooShort {
+                minimum: SHORTEST_LIMIT,
+            });
+        }
+        Ok(())
+    }
     /// Without limits there is no automation, without a desk no manual control.
     pub(super) fn build(
         limits: Option<Limits>,
         desk: Option<Arc<Desk>>,
     ) -> Result<Self, PolicyError> {
         if let Some(limits) = limits {
-            limits.check(Route::Controller)?;
-            if limits.place_hold.min(limits.max_move) < SHORTEST_LIMIT {
-                return Err(PolicyError::LimitTooShort {
-                    minimum: SHORTEST_LIMIT,
-                });
-            }
+            Self::check_limits(limits)?;
         }
         Ok(Self {
             limits,
@@ -1202,6 +1207,156 @@ mod tests {
                 .expect("skipped receipt");
             assert_eq!(receipt.first_active_frame_written_at, None);
             assert_eq!(receipt.release_frame_written_at, None);
+        }
+    }
+
+    #[test]
+    fn release_write_failures_never_record_release_frame_written_at() {
+        let new_active = |hold: Duration| {
+            let limits = Limits {
+                place_button: crate::policy::Button::A,
+                place_hold: ms(45),
+                max_move: ms(500),
+                max_axis: 1500,
+                max_nudge: 1,
+                mouse_gain: 100,
+            };
+            let mut s = Session::build(Some(limits), None).unwrap();
+            s.connect(ms(0)).unwrap();
+            let Some(Io::Open(open)) = s.next_io(ms(0)) else {
+                panic!()
+            };
+            s.on_open_result(open.open_id, true, ms(0));
+            write(&mut s, ms(0));
+            write(&mut s, ms(0));
+            s.on_bytes(LINK, &[REPLY_HELLO], ms(0));
+            write(&mut s, ms(0));
+            s.on_bytes(LINK, &[], ms(50));
+            let lease = s.acquire().unwrap();
+            s.request(
+                &lease,
+                Request::Steer(crate::policy::Stick { x: 500, y: 0, hold }),
+                ms(60),
+            )
+            .unwrap();
+            write(&mut s, ms(60)); // Step::Press succeeds
+            (s, lease)
+        };
+
+        // 1) Normal Step::Release fails (Failed / TimedOut / Disconnected) and no
+        // subsequent stop write succeeds: release_frame_written_at MUST stay None.
+        for failure in [
+            WriteResult::Failed,
+            WriteResult::TimedOut,
+            WriteResult::Disconnected,
+        ] {
+            let (mut s, _lease) = new_active(ms(45));
+            let mut now = ms(105);
+            while let Some(Io::Write(w)) = s.next_io(now) {
+                s.on_write_result(w.write_id, failure, now);
+                now += ms(10);
+            }
+            let receipt = std::iter::from_fn(|| s.next_event())
+                .find_map(|e| match e {
+                    Event::Finished(r) => Some(r),
+                    _ => None,
+                })
+                .expect("finished receipt");
+            assert_eq!(receipt.first_active_frame_written_at, Some(ms(60)));
+            assert_eq!(
+                receipt.release_frame_written_at, None,
+                "failed Step::Release ({failure:?}) must never record release time"
+            );
+            assert_eq!(receipt.release_result, ReleaseResult::Unconfirmed);
+        }
+
+        // 2) Step::Release fails at ms(105), then StopFlush writes at ms(110) and
+        // StopZero writes at ms(120): timestamp MUST be ms(120), NOT failed ms(105).
+        for failure in [WriteResult::Failed, WriteResult::TimedOut] {
+            let (mut s, _lease) = new_active(ms(45));
+            let Some(Io::Write(rel)) = s.next_io(ms(105)) else {
+                panic!("expected Step::Release");
+            };
+            s.on_write_result(rel.write_id, failure, ms(105));
+            write(&mut s, ms(110)); // Step::StopFlush
+            write(&mut s, ms(120)); // Step::StopZero
+            s.on_bytes(LINK, &[], ms(170));
+            let receipt = std::iter::from_fn(|| s.next_event())
+                .find_map(|e| match e {
+                    Event::Finished(r) => Some(r),
+                    _ => None,
+                })
+                .expect("recovered stop receipt");
+            assert_eq!(receipt.first_active_frame_written_at, Some(ms(60)));
+            assert_eq!(
+                receipt.release_frame_written_at,
+                Some(ms(120)),
+                "must record actual StopZero write time, not failed Release ({failure:?})"
+            );
+            assert_eq!(receipt.release_result, ReleaseResult::HostWritten);
+        }
+
+        // 3) Emergency stop Step::StopZero fails (Failed / TimedOut / Disconnected)
+        // on every attempt: release_frame_written_at MUST stay None.
+        for failure in [
+            WriteResult::Failed,
+            WriteResult::TimedOut,
+            WriteResult::Disconnected,
+        ] {
+            let (mut s, _lease) = new_active(ms(300));
+            s.stop(s.generation(), ms(80));
+            let mut now = ms(81);
+            let mut step = 0u32;
+            while let Some(Io::Write(w)) = s.next_io(now) {
+                let res = if step.is_multiple_of(2) {
+                    WriteResult::Written // Step::StopFlush succeeds
+                } else {
+                    failure // Step::StopZero fails
+                };
+                s.on_write_result(w.write_id, res, now);
+                step += 1;
+                now += ms(10);
+            }
+            let receipt = std::iter::from_fn(|| s.next_event())
+                .find_map(|e| match e {
+                    Event::Finished(r) => Some(r),
+                    _ => None,
+                })
+                .expect("failed StopZero receipt");
+            assert_eq!(receipt.first_active_frame_written_at, Some(ms(60)));
+            assert_eq!(
+                receipt.release_frame_written_at, None,
+                "failed Step::StopZero ({failure:?}) must never record release time"
+            );
+            assert_eq!(receipt.release_result, ReleaseResult::Unconfirmed);
+        }
+
+        // 4) Emergency stop Step::StopZero fails at ms(82), retry StopFlush at ms(90)
+        // and retry StopZero succeeds at ms(95): timestamp MUST be ms(95), NOT ms(82).
+        for failure in [WriteResult::Failed, WriteResult::TimedOut] {
+            let (mut s, _lease) = new_active(ms(300));
+            s.stop(s.generation(), ms(80));
+            write(&mut s, ms(81)); // StopFlush #1
+            let Some(Io::Write(z1)) = s.next_io(ms(82)) else {
+                panic!("expected Step::StopZero #1");
+            };
+            s.on_write_result(z1.write_id, failure, ms(82));
+            write(&mut s, ms(90)); // StopFlush #2
+            write(&mut s, ms(95)); // StopZero #2
+            s.on_bytes(LINK, &[], ms(145));
+            let receipt = std::iter::from_fn(|| s.next_event())
+                .find_map(|e| match e {
+                    Event::Finished(r) => Some(r),
+                    _ => None,
+                })
+                .expect("retried StopZero receipt");
+            assert_eq!(receipt.first_active_frame_written_at, Some(ms(60)));
+            assert_eq!(
+                receipt.release_frame_written_at,
+                Some(ms(95)),
+                "must record succeeded retry StopZero time, not failed attempt ({failure:?})"
+            );
+            assert_eq!(receipt.release_result, ReleaseResult::HostWritten);
         }
     }
 }
