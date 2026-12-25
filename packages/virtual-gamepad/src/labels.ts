@@ -131,13 +131,13 @@ export function describePad(
 
   const stop = describeStop(view);
   if (view.stop?.phase === "pending") return say("正在急停", "", null, stop && { ...stop, alarm: false });
-  if (connection === "connecting") return say("正在连接");
+  const ended = stop && { title: stop.title, next: stop.next, alarm: stop.result === "unconfirmed" };
+  // 重新连接期间，急停的结果还在。
+  if (connection === "connecting") return say("正在连接", "", null, ended);
   // 急停之后连接可能仍在，但必须重新连接才能继续。
   if (connection !== "connected" || view.stop !== null) {
     const label = connection === "disconnected" ? "未连接" : "已急停";
-    const card = stop
-      ? { title: stop.title, next: stop.next, alarm: stop.result === "unconfirmed" }
-      : { title: label, next: error ?? "到主窗口重新连接。", alarm: false };
+    const card = ended ?? { title: label, next: error ?? "到主窗口重新连接。", alarm: false };
     return say(label, "单击打开主窗口", "showMain", card);
   }
   if (operating) return say("设备处理中", "请稍候");

@@ -511,6 +511,46 @@ describe("设备界面", () => {
     expect(ends).toEqual([false, true]);
   });
 
+  it("急停没有送到时，连接途中也一直说明；这次连接迟些连上，会再停一次", async () => {
+    await show();
+    await pick("simulatedTwinjoy");
+    await userEvent.click(connect());
+    backend.replies.gamepad_end = () => {
+      throw "crashed";
+    };
+    const warning = /无法确认是否松键.*断开设备电源/;
+    await click(/急停/);
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toMatch(warning));
+    expect(within(screen.getByLabelText("设备状态")).getByText(/正在连接/)).toBeTruthy();
+    delete backend.replies.gamepad_end;
+    backend.replies.gamepad_ended = () => "unconfirmed";
+    await backend.ready({ device: "simulatedTwinjoy" });
+    expect(backend.sent("gamepad_end")).toEqual([{ emergency: true }, { emergency: true }]);
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toMatch(warning));
+    expect(screen.getByLabelText("设备状态").textContent).toMatch(/急停后已停用/);
+    // 用户自己重新连上，才恢复。
+    await click("重新连接");
+    await backend.push({ connection: "disconnected" });
+    await backend.ready({ device: "simulatedTwinjoy" });
+    await waitFor(() => expect(session.getView().ready).toBe(true));
+    expect(screen.getByRole("alert").textContent).toBe("");
+  });
+
+  it("连第二块同样的开发板时急停，第一块没松键的提醒还在", async () => {
+    await show();
+    await pick("easycon");
+    await backend.push(EASYCON_READY);
+    await lost();
+    await backend.push({ connection: "connecting", error: null });
+    backend.replies.gamepad_end = () => {
+      throw "crashed";
+    };
+    await click(/急停/);
+    const alert = () => screen.getByRole("alert").textContent;
+    await waitFor(() => expect(alert()).toMatch(/急停：/));
+    expect(alert()).toMatch(/之前用的「伊机控」（COM3）.*按键很可能还按着/);
+  });
+
   it("模拟设备始终标注", async () => {
     await show();
     await pick("simulatedTwinjoy");

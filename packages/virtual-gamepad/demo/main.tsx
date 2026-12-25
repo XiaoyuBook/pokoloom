@@ -60,6 +60,14 @@ const STORIES: readonly Story[] = [
     arrange: (client) => ((client.faults.stop = "unconfirmed"), void client.emergencyStop()),
   },
   {
+    name: "急停无法确认，正在重新连接",
+    arrange: async (client) => {
+      client.faults.stop = "unconfirmed";
+      await client.emergencyStop();
+      client.set({ connection: "connecting" });
+    },
+  },
+  {
     name: "伊机控断线",
     device: MOCK_EASYCON,
     arrange: (client) => client.dropLink(),

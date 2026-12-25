@@ -88,7 +88,10 @@ export interface ControllerClient {
   /** 每秒可能变化几十次，与上面的状态分开订阅。没有连接时为 null。 */
   getHeld(): HeldInput | null;
   subscribeHeld(listener: () => void): () => void;
-  /** 连接当前选定的设备。成功后代数递增，且设备处于中立状态。 */
+  /**
+   * 请求连接当前选定的设备。返回时已经受理，状态至少是 `connecting`，有没有连上看状态；没有受理就抛出异常。
+   * 每次连上代数都递增，且设备处于中立状态。
+   */
   connect(mode: ControlMode): Promise<void>;
   /** 保持连接切换模式。后端先松开全部输入，期间 `operating` 为 true。 */
   setMode(mode: ControlMode): Promise<void>;

@@ -74,11 +74,10 @@ function matchPrimaryUnreleased(
   raw: DeviceView | null,
 ): UnreleasedBoard | null {
   if (report === null || report.result === "pending") return null;
-  if (view.stop?.phase !== "done" || view.controller.connection === "connecting") return null;
+  if (view.stop?.phase !== "done" || !view.stop.reported || view.controller.connection === "connecting") return null;
   const release = raw?.release ?? null;
   if (release === null || view.controller.release !== release) return null;
   if (release.generation !== view.controller.generation) return null;
-  if (view.stop.cause !== release.cause || view.stop.result !== release.result) return null;
   return (
     raw?.unreleased.find(
       (one) =>

@@ -203,19 +203,28 @@ describe("属性：提示说的和实际做的一致", () => {
     result: fc.constantFrom(null, "firmwareProcessed", "hostWritten", "unconfirmed"),
     cause: fc.constantFrom("emergencyStop", "disconnect", "linkLost"),
     error: fc.constantFrom(null, "与设备的连接中断。请检查连接线。"),
+    // 现在的状态之前按过急停，还没有重新连上。
+    halted: fc.boolean(),
   } as const);
 
   it("说单击能做什么，单击就做什么；没说的时候单击没有动作", async () => {
     await open();
     await fc.assert(
       fc.property(states, (state) => {
-        const { device, mode, connection, operating, occupied, grab, notice, pointerAsleep, error, result, cause } = state;
+        const { device, mode, connection, operating, occupied, grab, notice, pointerAsleep, error, result } = state;
+        const halted = connection === "stopped" || (connection !== "connected" && state.halted);
+        // 急停后报告的不是这次急停，就是以前没有确认松键的记录。
+        const cause = halted && result === "firmwareProcessed" ? "emergencyStop" : state.cause;
         // 不能操作时，后端已经暂停。
         const usable = connection === "connected" && !operating && !occupied;
         const actual = !usable ? "paused" : mode === "gamepad" && grab === "all" ? "keys" : grab;
         act(() => {
-          const release = result && { generation: client.getState().generation, cause, result };
-          client.set({ device, mode, connection, operating, occupied, error, release });
+          // 每次都从刚连上的设备开始。
+          const generation = client.getState().generation + 1;
+          const release = result && { generation, cause, result };
+          client.set({ device, connection: "connected", generation, operating: false, occupied: false, release: null });
+          if (halted) client.set({ connection: "stopped", release });
+          client.set({ mode, connection, operating, occupied, error, release });
           client.hold({ pointerAsleep });
           pad.set({ grab: actual, notice });
         });
@@ -232,13 +241,13 @@ describe("属性：提示说的和实际做的一致", () => {
         else if (actual === "all") expect(text).toMatch(/Tab 取回鼠标|晃一下鼠标/);
         else expect([text, action]).toEqual([expect.stringMatching(/^(正在连接|设备处理中请稍候|自动施工中)$/), undefined]);
         // 不能操作、又不是在等一件马上会完成的事，就要说明原因。
-        const waiting = connection === "connecting" || (connection === "connected" && operating);
+        const waiting = (connection === "connecting" && !halted) || (connection === "connected" && operating);
         const ownPause = usable && (notice === null || notice === "mouseIdle");
         expect(report === "").toBe(waiting || ownPause || actual !== "paused");
         // 松键没有得到确认时，警告不能被别的说明代替；没有结果时说出断开的原因。
-        if (connection === "disconnected" || connection === "stopped") {
+        if (connection === "disconnected" || halted) {
           if (result === "unconfirmed") expect(report).toMatch(/断开设备电源|拔掉开发板的电/);
-          if (result === null && error) expect(report).toContain(error);
+          if (result === null) expect(report).toMatch(halted ? /没有发送过任何按键/ : (error ?? /重新连接/));
         }
       }),
     );

@@ -3,6 +3,7 @@ import type {
   ControllerState,
   ControlMode,
   HeldInput,
+  ReleaseReport,
   StopResult,
 } from "./client.ts";
 
@@ -12,11 +13,16 @@ export type StopView =
   | { readonly phase: "pending" }
   | {
       readonly phase: "done";
-      readonly cause: "emergencyStop" | "disconnect" | "linkLost";
+      readonly cause: ReleaseReport["cause"];
       /** 为 null 表示急停时设备还没有打开过，没有发送过任何按键。 */
       readonly result: StopResult | null;
       readonly holdsOnLinkLoss?: boolean | undefined;
+      /** 说的就是 `ControllerState.release`。为 false 时是急停调用自己的结果，后端还没有报告。 */
+      readonly reported: boolean;
     };
+type StopOutcome = Extract<StopView, { phase: "done" }>;
+const SEVERITY = { firmwareProcessed: 1, hostWritten: 2, unconfirmed: 3 };
+const severity = ({ result }: StopOutcome) => (result === null ? 0 : SEVERITY[result]);
 
 export interface SessionView {
   readonly controller: ControllerState;
@@ -39,11 +45,17 @@ export class GamepadSession {
   #controller: ControllerState;
   /** 已处理过的连接代数，用来识别新连接。 */
   #generation = 0;
-  /** 本代已请求急停，须重新连接。 */
-  #stopRequested = false;
+  /** 急停过。急停之后才发起的连接连上时解除，见 `#onState`。 */
+  #stopped = false;
   #stopping: Promise<StopResult | null> | null = null;
-  /** 后端没有给出报告时，急停调用自己的结果。 */
-  #localStop: Extract<StopView, { phase: "done" }> | null = null;
+  /** 最近一次急停是对哪一代发出的。 */
+  #stoppedIn = 0;
+  /** 急停之前发起的连接还没有结束。它迟些连上，不算重新连接。 */
+  #stale = false;
+  /** 有几个连接请求还没有答复。 */
+  #connects = 0;
+  /** 急停以来最坏的结果。后来的回执不能追认之前没有确认的，所以只升不降。 */
+  #outcome: StopOutcome | null = null;
   /** 用户按过几次急停或断开，用来发现重新连接途中的取消。 */
   #ends = 0;
   #failed = false;
@@ -76,7 +88,15 @@ export class GamepadSession {
       if (this.#controller.connection === "connected") await this.#client.disconnect();
       // 等待断开期间又按了急停或断开，就不再连上。
       if (ends !== this.#ends) return;
-      await this.#client.connect(mode);
+      // 更早的请求还没有答复时，分不清之后是谁连上的，不能算重新连接。
+      if (this.#connects === 0) this.#stale = false;
+      this.#connects++;
+      try {
+        await this.#client.connect(mode);
+      } finally {
+        this.#connects--;
+        this.#forgetStale();
+      }
     });
   }
 
@@ -94,11 +114,13 @@ export class GamepadSession {
   /** 从不抛出异常。后端报错或超时一律算无法确认。 */
   emergencyStop(): Promise<StopResult | null> {
     this.#ends++;
+    const { connection, generation, device } = this.#controller;
+    this.#stopped = true;
+    this.#stale = this.#connects > 0 || connection === "connecting" || connection === "connected";
     if (this.#stopping) return this.#stopping;
-    const { generation, device } = this.#controller;
+    this.#stoppedIn = generation;
     // 现在就记下：等到时限时连接可能已经没了，而断线后会一直按着的设备要警告得更重。
     const holdsOnLinkLoss = device?.capabilities.holdsOnLinkLoss;
-    this.#stopRequested = true;
     let timer: ReturnType<typeof setTimeout> | undefined;
     const request = (async () => this.#client.emergencyStop())();
     const timeout = new Promise<StopResult>((resolve) => {
@@ -109,9 +131,8 @@ export class GamepadSession {
       .then((result) => {
         clearTimeout(timer);
         this.#stopping = null;
-        if (this.#controller.generation === generation) {
-          this.#localStop = { phase: "done", cause: "emergencyStop", result, holdsOnLinkLoss };
-        }
+        if (this.#stopped) this.#record({ phase: "done", cause: "emergencyStop", result, holdsOnLinkLoss, reported: false });
+        this.#stopLate();
         this.#emit();
         return result;
       });
@@ -138,24 +159,66 @@ export class GamepadSession {
 
   #onState(): void {
     const state = this.#client.getState();
-    // 换了设备，上一台的急停结果就不再显示。
     const changed = state.device?.name !== this.#controller.device?.name;
-    if (changed && state.connection === "disconnected") this.#localStop = null;
     this.#controller = state;
-    if (state.connection === "connected" && state.generation !== this.#generation) {
-      this.#generation = state.generation;
-      this.#stopRequested = false;
-      this.#localStop = null;
-      this.#failed = false;
+    this.#forgetStale();
+    const { connection, generation } = state;
+    if (connection === "stopped") {
+      // 也可能是在另一个窗口里，或用键盘急停的。
+      this.#stopped = true;
+      this.#record(this.#report() ?? { phase: "done", cause: "emergencyStop", result: null, reported: false });
+    } else if (connection === "disconnected" && changed) {
+      // 换了设备，上一台的急停结果就不再显示。
+      this.#clearStop();
+    } else if (connection === "connected" && generation !== this.#generation) {
+      this.#generation = generation;
+      if (!this.#stale) {
+        this.#clearStop();
+        this.#failed = false;
+      }
     }
+    this.#stopLate();
     this.#emit();
+  }
+
+  /** 急停之前发起的连接都结束了，以后再连上的就是重新连接，包括在另一个窗口里连的。 */
+  #forgetStale(): void {
+    const { connection } = this.#controller;
+    if (this.#connects === 0 && (connection === "disconnected" || connection === "stopped")) this.#stale = false;
+  }
+
+  /** 急停没能拦住的连接现在才连上，再停一次。每一代最多一次。 */
+  #stopLate(): void {
+    const { connection, generation } = this.#controller;
+    const late = this.#stopped && connection === "connected" && generation !== this.#stoppedIn;
+    if (late && !this.#stopping) void this.emergencyStop();
+  }
+
+  #clearStop(): void {
+    this.#stopped = false;
+    this.#stale = false;
+    this.#outcome = null;
+  }
+
+  #record(outcome: StopOutcome): void {
+    const worse = this.#outcome === null ? 1 : severity(outcome) - severity(this.#outcome);
+    // 一样坏时以后端的报告为准，它还说明了是哪种断开。
+    if (worse > 0 || (worse === 0 && outcome.reported)) this.#outcome = outcome;
+  }
+
+  /** 后端对这次断开的报告。 */
+  #report(): StopOutcome | null {
+    const { generation, release } = this.#controller;
+    if (release?.generation !== generation) return null;
+    const { cause, result, holdsOnLinkLoss } = release;
+    return { phase: "done", cause, result, holdsOnLinkLoss, reported: true };
   }
 
   #buildView(): SessionView {
     const { connection, operating, occupied } = this.#controller;
     return {
       controller: this.#controller,
-      ready: connection === "connected" && !operating && !occupied && !this.#stopRequested,
+      ready: connection === "connected" && !operating && !occupied && !this.#stopped && this.#stopping === null,
       stop: this.#stopView(),
       failed: this.#failed,
     };
@@ -163,13 +226,8 @@ export class GamepadSession {
 
   #stopView(): StopView | null {
     if (this.#stopping) return { phase: "pending" };
-    const { connection, release } = this.#controller;
-    if (connection === "connecting") return null;
-    if (connection !== "connected" && release?.generation === this.#controller.generation) {
-      const { cause, result, holdsOnLinkLoss } = release;
-      return { phase: "done", cause, result, holdsOnLinkLoss };
-    }
-    return this.#localStop;
+    if (this.#stopped) return this.#outcome;
+    return this.#controller.connection === "disconnected" ? this.#report() : null;
   }
 
   #emit(): void {
