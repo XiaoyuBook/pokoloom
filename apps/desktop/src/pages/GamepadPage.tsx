@@ -2,6 +2,8 @@ import { VirtualGamepad, parseSettings } from "@pokoloom/virtual-gamepad";
 import type { GamepadSession, GamepadSettings } from "@pokoloom/virtual-gamepad";
 import "@pokoloom/virtual-gamepad/style.css";
 import { useState } from "react";
+import type { DeviceController } from "../api";
+import { DevicePanel } from "../components/DevicePanel";
 
 const KEY = "pokoloom.gamepad";
 
@@ -13,7 +15,12 @@ function load(): GamepadSettings {
   }
 }
 
-export function GamepadPage({ session }: { session: GamepadSession }) {
+interface Props {
+  session: GamepadSession;
+  devices?: DeviceController | undefined;
+}
+
+export function GamepadPage({ session, devices }: Props) {
   const [settings, setSettings] = useState(load);
   const change = (next: GamepadSettings) => {
     setSettings(next);
@@ -23,5 +30,10 @@ export function GamepadPage({ session }: { session: GamepadSession }) {
       // 存不下时只在本次运行中生效。
     }
   };
-  return <VirtualGamepad session={session} settings={settings} onSettingsChange={change} hostStop />;
+  return (
+    <>
+      {devices && <DevicePanel devices={devices} />}
+      <VirtualGamepad session={session} settings={settings} onSettingsChange={change} hostStop />
+    </>
+  );
 }

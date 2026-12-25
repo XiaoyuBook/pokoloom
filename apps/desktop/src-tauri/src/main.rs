@@ -4,37 +4,23 @@
 //! Tauri 外壳。命令均为实验性接口，对应前端的 `apps/desktop/src/api/`。
 //! 前端不传本机路径：文件和文件夹只能由用户在系统对话框里选。
 
-use pokoloom_desktop::asset_pack::AssetPack;
-use pokoloom_desktop::close::{BUTTONS, CloseGuard, CloseRequest};
+use pokoloom_desktop::close::BUTTONS;
 use pokoloom_desktop::error_codes::{self, DesktopIssueCode};
+use pokoloom_desktop::gamepad::{
+    Attached, DeviceKind, Gamepad, Mode, Release, Submitted, SystemBackend, View,
+};
+use pokoloom_desktop::shell::{Closing, Dialogs, Shell};
 use pokoloom_desktop::view::Snapshot;
 use pokoloom_desktop::workspace::{Failure, OpenOutcome, SaveOutcome, Workspace};
-use rfd::{AsyncMessageDialog, MessageButtons, MessageDialogResult, MessageLevel};
+use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, OnceLock};
 use tauri::ipc::Response;
-use tauri::{Emitter, Manager, State, WebviewWindow, WindowEvent};
+use tauri::webview::PageLoadEvent;
+use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WebviewWindow, Window, WindowEvent};
 use tauri_plugin_dialog::{DialogExt, FileDialogBuilder, FilePath};
 
-#[derive(Default)]
-struct AppState {
-    workspace: Mutex<Workspace>,
-    pack: Mutex<PackSlot>,
-    close: Mutex<CloseGuard>,
-}
-type Shared = Arc<AppState>;
-
-/// 当前素材包。每次选择都换一个编号，界面拿旧编号读不到新文件夹。
-#[derive(Default)]
-struct PackSlot {
-    id: u32,
-    pack: Option<AssetPack>,
-}
-
-/// 这些状态都是整体替换，持锁期间崩溃也不会留下半份内容，可以继续使用。
-fn lock<T>(state: &Mutex<T>) -> MutexGuard<'_, T> {
-    state.lock().unwrap_or_else(PoisonError::into_inner)
-}
+type Shared = Arc<Shell>;
 
 /// 选文件、读写和校验都放在阻塞线程池，不卡住窗口。
 async fn blocking<T: Send + 'static>(
@@ -45,268 +31,291 @@ async fn blocking<T: Send + 'static>(
         .map_err(|e| e.to_string())
 }
 
-fn dialog(window: &WebviewWindow, title: &str) -> FileDialogBuilder<tauri::Wry> {
-    window.dialog().file().set_parent(window).set_title(title)
+/// 设备操作不占用上面的线程池：对话框开得再多，也不影响断开和取回急停结果。
+async fn apart<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) -> Result<T, String> {
+    let (done, mut result) = tauri::async_runtime::channel(1);
+    std::thread::Builder::new()
+        .name("gamepad-command".into())
+        .spawn(move || {
+            let _ = done.blocking_send(work());
+        })
+        .map_err(|e| e.to_string())?;
+    result.recv().await.ok_or_else(|| "device_internal".into())
 }
 
-fn local(picked: FilePath) -> Result<PathBuf, String> {
-    picked.into_path().map_err(|e| e.to_string())
+/// 系统文件对话框，弹出时机由 `Shell` 决定。
+struct SystemDialogs(WebviewWindow);
+impl SystemDialogs {
+    fn file(&self, title: &str) -> FileDialogBuilder<tauri::Wry> {
+        let window = &self.0;
+        window.dialog().file().set_parent(window).set_title(title)
+    }
+}
+fn local(picked: Option<FilePath>) -> Result<Option<PathBuf>, String> {
+    let path = picked.map(FilePath::into_path).transpose();
+    path.map_err(|e| e.to_string())
+}
+impl Dialogs for SystemDialogs {
+    fn pick_json(&self, title: &str) -> Result<Option<PathBuf>, String> {
+        local(
+            self.file(title)
+                .add_filter("JSON 文件", &["json"])
+                .blocking_pick_file(),
+        )
+    }
+    fn save_json(&self, title: &str, name: &str) -> Result<Option<PathBuf>, String> {
+        local(
+            self.file(title)
+                .add_filter("JSON 文件", &["json"])
+                .set_file_name(name)
+                .blocking_save_file(),
+        )
+    }
+    fn pick_folder(&self, title: &str) -> Result<Option<PathBuf>, String> {
+        local(self.file(title).blocking_pick_folder())
+    }
 }
 
 async fn open(
     window: WebviewWindow,
-    state: Shared,
+    shell: State<'_, Shared>,
     title: &'static str,
     load: fn(&mut Workspace, &Path) -> Result<(), Failure>,
 ) -> Result<OpenOutcome, String> {
-    blocking(move || {
-        let picked = dialog(&window, title)
-            .add_filter("JSON 文件", &["json"])
-            .blocking_pick_file();
-        let Some(file) = picked else {
-            return Ok(OpenOutcome::Cancelled);
-        };
-        let path = local(file)?;
-        let mut workspace = lock(&state.workspace);
-        Ok(match load(&mut workspace, &path) {
-            Ok(()) => OpenOutcome::Opened {
-                snapshot: Box::new(workspace.snapshot()),
-            },
-            Err(failure) => OpenOutcome::Failed { failure },
-        })
-    })
-    .await?
+    let shell = Shared::clone(&shell);
+    blocking(move || shell.open(&SystemDialogs(window), title, load)).await?
 }
 
 #[tauri::command]
-async fn get_snapshot(state: State<'_, Shared>) -> Result<Snapshot, String> {
-    let state = Shared::clone(&state);
-    blocking(move || lock(&state.workspace).snapshot()).await
+async fn get_snapshot(shell: State<'_, Shared>) -> Result<Snapshot, String> {
+    let shell = Shared::clone(&shell);
+    blocking(move || shell.workspace().snapshot()).await
 }
 
 #[tauri::command]
-fn get_error_codes() -> pokoloom_desktop::error_codes::ErrorCodes<'static> {
+fn get_error_codes() -> error_codes::ErrorCodes {
     error_codes::all()
 }
 
 #[tauri::command]
 async fn open_catalog(
     window: WebviewWindow,
-    state: State<'_, Shared>,
+    shell: State<'_, Shared>,
 ) -> Result<OpenOutcome, String> {
-    let state = Shared::clone(&state);
-    open(window, state, "打开素材目录", Workspace::open_catalog).await
+    open(window, shell, "打开素材目录", Workspace::open_catalog).await
 }
 
 #[tauri::command]
 async fn open_blueprint(
     window: WebviewWindow,
-    state: State<'_, Shared>,
+    shell: State<'_, Shared>,
 ) -> Result<OpenOutcome, String> {
-    let state = Shared::clone(&state);
-    open(window, state, "打开蓝图", Workspace::open_blueprint).await
+    open(window, shell, "打开蓝图", Workspace::open_blueprint).await
 }
 
 #[tauri::command]
-async fn close_blueprint(state: State<'_, Shared>) -> Result<Snapshot, String> {
-    let state = Shared::clone(&state);
+async fn close_blueprint(shell: State<'_, Shared>) -> Result<Snapshot, String> {
+    let shell = Shared::clone(&shell);
     blocking(move || {
-        let mut workspace = lock(&state.workspace);
+        let mut workspace = shell.workspace();
         workspace.close_blueprint();
         workspace.snapshot()
     })
     .await
 }
 
-/// 先校验再选位置：写不出去的内容不必让用户白选一次。覆盖确认由系统对话框负责。
 #[tauri::command]
 async fn save_blueprint(
     window: WebviewWindow,
-    state: State<'_, Shared>,
+    shell: State<'_, Shared>,
     text: String,
 ) -> Result<SaveOutcome, String> {
-    let state = Shared::clone(&state);
-    blocking(move || {
-        let (checked, name) = {
-            let workspace = lock(&state.workspace);
-            let name = workspace.blueprint_file_name().unwrap_or("新规划.json");
-            match workspace.check_for_save(&text) {
-                Ok(checked) => (checked, name.to_owned()),
-                Err(failure) => return Ok(SaveOutcome::Failed { failure }),
-            }
-        };
-        let picked = dialog(&window, "保存蓝图")
-            .add_filter("JSON 文件", &["json"])
-            .set_file_name(name)
-            .blocking_save_file();
-        let Some(file) = picked else {
-            return Ok(SaveOutcome::Cancelled);
-        };
-        let path = local(file)?;
-        let mut workspace = lock(&state.workspace);
-        Ok(match workspace.save_blueprint(&path, checked) {
-            Ok(()) => SaveOutcome::Saved {
-                workspace: Box::new(workspace.view()),
-            },
-            Err(failure) => SaveOutcome::Failed { failure },
-        })
-    })
-    .await?
+    let shell = Shared::clone(&shell);
+    blocking(move || shell.save_blueprint(&SystemDialogs(window), &text)).await?
 }
 
 /// 选择素材包文件夹，返回之后读取要用的编号；取消时返回空，失败时返回错误码。
 #[tauri::command]
 async fn open_asset_pack(
     window: WebviewWindow,
-    state: State<'_, Shared>,
+    shell: State<'_, Shared>,
 ) -> Result<Option<u32>, String> {
-    let state = Shared::clone(&state);
-    blocking(move || {
-        let Some(folder) = dialog(&window, "选择素材包文件夹").blocking_pick_folder()
-        else {
-            return Ok(None);
-        };
-        let pack = local(folder)
-            .ok()
-            .and_then(|path| AssetPack::open(&path).ok())
-            .ok_or(DesktopIssueCode::PackNotReadable.as_str())?;
-        let mut slot = lock(&state.pack);
-        slot.id += 1;
-        slot.pack = Some(pack);
-        Ok(Some(slot.id))
-    })
-    .await?
+    let shell = Shared::clone(&shell);
+    blocking(move || shell.open_asset_pack(&SystemDialogs(window))).await?
 }
 
 /// 失败时返回错误码。
 #[tauri::command]
 async fn read_asset_pack_file(
-    state: State<'_, Shared>,
+    shell: State<'_, Shared>,
     pack: u32,
     path: String,
 ) -> Result<Response, String> {
-    let current = {
-        let slot = lock(&state.pack);
-        slot.pack.clone().filter(|_| slot.id == pack)
-    };
-    let current = current.ok_or(DesktopIssueCode::FileNotFound.as_str())?;
+    let current = shell
+        .asset_pack(pack)
+        .ok_or(DesktopIssueCode::FileNotFound.as_str())?;
     let bytes = blocking(move || current.read(&path)).await??;
     Ok(Response::new(bytes))
 }
 
 #[tauri::command]
-fn begin_close_session(state: State<'_, Shared>) -> u64 {
-    lock(&state.close).begin_session()
+fn begin_close_session(shell: State<'_, Shared>) -> u64 {
+    shell.begin_close_session()
 }
 
 #[tauri::command]
-fn set_unsaved(state: State<'_, Shared>, epoch: u64, revision: u64, unsaved: bool) {
-    lock(&state.close).sync(epoch, revision, unsaved);
+fn set_unsaved(shell: State<'_, Shared>, epoch: u64, revision: u64, unsaved: bool) {
+    shell.set_unsaved(epoch, revision, unsaved);
 }
 
 #[tauri::command]
-fn mark_unsaved_sync_unknown(state: State<'_, Shared>, epoch: u64) {
-    lock(&state.close).mark_sync_unknown(epoch);
+fn mark_unsaved_sync_unknown(shell: State<'_, Shared>, epoch: u64) {
+    shell.mark_unsaved_sync_unknown(epoch);
 }
 
 #[tauri::command]
 fn confirm_close_state(
-    window: WebviewWindow,
-    state: State<'_, Shared>,
+    shell: State<'_, Shared>,
     token: u64,
     epoch: u64,
     revision: u64,
     unsaved: bool,
 ) -> Result<(), String> {
-    let (request, description) = {
-        let mut guard = lock(&state.close);
-        if !guard.finish_check(token, epoch, unsaved, revision) {
-            return Ok(());
+    shell.confirm_close_state(token, epoch, revision, unsaved);
+    Ok(())
+}
+
+// 虚拟手柄。不等待设备的命令同步执行，在主线程上按到达顺序处理：
+// 急停不需要排队等工作线程，也不会被之后的连接请求覆盖。
+
+#[tauri::command]
+fn gamepad_attach(shell: State<'_, Shared>) -> Attached {
+    shell.gamepad_attach()
+}
+#[tauri::command]
+fn gamepad_submit(shell: State<'_, Shared>, snapshot: serde_json::Value) -> Submitted {
+    shell.gamepad_submit(snapshot)
+}
+#[tauri::command]
+fn gamepad_connect(
+    shell: State<'_, Shared>,
+    device: DeviceKind,
+    port: String,
+    mode: Mode,
+) -> Result<View, &'static str> {
+    shell.gamepad_connect(device, port, mode)
+}
+/// 只发出急停或断开，结果由 `gamepad_ended` 取。
+#[tauri::command]
+fn gamepad_end(shell: State<'_, Shared>, emergency: bool) {
+    shell.gamepad_end(emergency);
+}
+#[tauri::command]
+async fn gamepad_ended(shell: State<'_, Shared>) -> Result<Release, String> {
+    let shell = Shared::clone(&shell);
+    apart(move || shell.gamepad_ended()).await
+}
+/// 只列出端口名，不打开端口。
+#[tauri::command]
+async fn gamepad_ports(shell: State<'_, Shared>) -> Result<Vec<String>, String> {
+    let shell = Shared::clone(&shell);
+    Ok(apart(move || shell.gamepad_ports()).await??)
+}
+#[tauri::command]
+async fn gamepad_set_mode(shell: State<'_, Shared>, mode: Mode) -> Result<(), String> {
+    let shell = Shared::clone(&shell);
+    Ok(apart(move || shell.gamepad_set_mode(mode)).await??)
+}
+#[tauri::command]
+async fn gamepad_host(shell: State<'_, Shared>, action: String) -> Result<(), String> {
+    let shell = Shared::clone(&shell);
+    Ok(apart(move || shell.gamepad_host(&action)).await??)
+}
+/// 前端打开模态框前调用：确认固件松键并持有后端封锁，返回令牌；关闭模态框时调 `gamepad_end_modal`。
+#[tauri::command]
+async fn gamepad_begin_modal(shell: State<'_, Shared>) -> Result<u64, String> {
+    let shell = Shared::clone(&shell);
+    Ok(apart(move || shell.gamepad_begin_modal()).await??)
+}
+#[tauri::command]
+fn gamepad_end_modal(shell: State<'_, Shared>, id: u64) {
+    shell.gamepad_end_modal(id);
+}
+
+fn show_unreleased_warning(parent: Option<&Window>) {
+    let mut dialog = MessageDialog::new()
+        .set_level(MessageLevel::Warning)
+        .set_title("无法确认是否松键")
+        .set_description("设备可能仍按着键。请立即断开设备电源，再关闭这个提示。")
+        .set_buttons(MessageButtons::OkCustom("已断电，退出".into()));
+    if let Some(window) = parent {
+        dialog = dialog.set_parent(window);
+    }
+    dialog.show();
+}
+
+/// 关闭窗口时的系统提示，先后顺序由 `Shell` 决定。
+struct ClosingWindow(Window);
+impl Closing for ClosingWindow {
+    fn emit_close_check(&self, token: u64) {
+        let _ = self.0.emit(
+            "pokoloom://close-check",
+            serde_json::json!({ "token": token }),
+        );
+    }
+    fn ask_discard(&self, description: &str) -> Option<String> {
+        let chosen = MessageDialog::new()
+            .set_level(MessageLevel::Warning)
+            .set_title("退出 PokoLoom")
+            .set_description(description)
+            .set_buttons(MessageButtons::OkCancelCustom(
+                BUTTONS[0].into(),
+                BUTTONS[1].into(),
+            ))
+            .set_parent(&self.0)
+            .show();
+        // 直接关掉提示时返回 Cancel，不带按钮文字。
+        match chosen {
+            MessageDialogResult::Custom(label) => Some(label),
+            _ => None,
         }
-        (guard.request(), guard.prompt_description())
-    };
-    match request {
-        CloseRequest::Close => {
-            lock(&state.close).begin_closing();
-            window.destroy().map_err(|e| e.to_string())
+    }
+    fn warn_not_released(&self) {
+        show_unreleased_warning(Some(&self.0));
+    }
+    fn destroy(&self) -> bool {
+        let closed = self.0.destroy();
+        if let Err(error) = &closed {
+            eprintln!("关闭窗口失败：{error}");
         }
-        CloseRequest::Ask => {
-            let native = window
-                .app_handle()
-                .get_webview_window(window.label())
-                .ok_or_else(|| "window disappeared".to_owned())?;
-            confirm_close(&native, description);
-            Ok(())
-        }
-        CloseRequest::Wait => Ok(()),
+        closed.is_ok()
     }
 }
 
-/// 关闭提示放在 Rust 端：界面卡死时窗口仍能关掉，也不会悄悄丢掉改动。
-fn confirm_close(window: &WebviewWindow, description: &str) {
-    let [first, second] = BUTTONS.map(String::from);
-    let prompt = AsyncMessageDialog::new()
-        .set_level(MessageLevel::Warning)
-        .set_title("退出 PokoLoom")
-        .set_description(description)
-        .set_buttons(MessageButtons::OkCancelCustom(first, second))
-        .set_parent(window)
-        .show();
-    let window = window.clone();
-    tauri::async_runtime::spawn(async move {
-        // 直接关掉提示时返回 Cancel，不带按钮文字。
-        let chosen = match prompt.await {
-            MessageDialogResult::Custom(label) => Some(label),
-            _ => None,
-        };
-        let state = window.state::<Shared>();
-        let mut guard = lock(&state.close);
-        let exit = guard.answer(chosen.as_deref());
-        if exit {
-            guard.begin_closing();
-        }
-        drop(guard);
-        if exit && let Err(error) = window.destroy() {
-            eprintln!("关闭窗口失败：{error}");
+fn main() {
+    // 先于窗口建好，页面第一次载入时就能用。
+    let app: Arc<OnceLock<AppHandle>> = Arc::default();
+    let emitter = app.clone();
+    let gamepad = Gamepad::new(SystemBackend, move |view| {
+        if let Some(app) = emitter.get()
+            && let Err(error) = app.emit("gamepad", view)
+        {
+            eprintln!("推送手柄状态失败：{error}");
         }
     });
-}
-
-fn main() {
-    tauri::Builder::default()
+    let built = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
-        .manage(Shared::default())
+        .manage(Shared::new(Shell::new(gamepad)))
+        .on_page_load(|webview, page| {
+            if page.event() == PageLoadEvent::Started {
+                webview.state::<Shared>().page_started();
+            }
+        })
         .on_window_event(|window, event| {
             if let WindowEvent::CloseRequested { api, .. } = event {
                 api.prevent_close();
-                let token = {
-                    let state = window.state::<Shared>();
-                    let mut guard = lock(&state.close);
-                    if !guard.is_idle() {
-                        return;
-                    }
-                    guard.begin_check()
-                };
-                let _ = window.emit(
-                    "pokoloom://close-check",
-                    serde_json::json!({ "token": token }),
-                );
-                let delayed = window
-                    .get_webview_window(window.label())
-                    .expect("主窗口不存在");
-                tauri::async_runtime::spawn(async move {
-                    tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                    let description = {
-                        let state = delayed.state::<Shared>();
-                        let mut guard = lock(&state.close);
-                        guard
-                            .timeout_check(token)
-                            .then(|| guard.prompt_description())
-                    };
-                    if let Some(description) = description {
-                        confirm_close(&delayed, description);
-                    }
-                });
+                let shell = window.state::<Shared>();
+                shell.close_requested(ClosingWindow(window.clone()));
             }
         })
         .invoke_handler(tauri::generate_handler![
@@ -321,8 +330,27 @@ fn main() {
             begin_close_session,
             set_unsaved,
             mark_unsaved_sync_unknown,
-            confirm_close_state
+            confirm_close_state,
+            gamepad_attach,
+            gamepad_submit,
+            gamepad_connect,
+            gamepad_end,
+            gamepad_ended,
+            gamepad_ports,
+            gamepad_set_mode,
+            gamepad_host,
+            gamepad_begin_modal,
+            gamepad_end_modal
         ])
-        .run(tauri::generate_context!())
+        .build(tauri::generate_context!())
         .expect("PokoLoom 启动失败");
+    let _ = app.set(built.handle().clone());
+    built.run(|app, event| {
+        if let RunEvent::Exit = event {
+            app.state::<Shared>().exit_with(|release| {
+                eprintln!("退出时无法确认设备已松键：{release:?}");
+                show_unreleased_warning(None);
+            });
+        }
+    });
 }

@@ -1,9 +1,16 @@
 /**
  * 实验性接口：字段随后端调整，暂不承诺兼容。
- * 与 `src-tauri/src/view.rs`、`src-tauri/src/main.rs` 一一对应，
+ * 与 `src-tauri/src/` 里的 `view.rs`、`shell.rs`、`gamepad.rs` 一一对应，
  * `fixtures/` 由 Rust 测试生成，两边不一致时测试会失败。
  */
 
+import type {
+  ControlMode,
+  ControllerButton,
+  ControllerState,
+  InputAttachment,
+  ReleaseReport,
+} from "@pokoloom/virtual-gamepad";
 import type { BlueprintJson, CatalogJson } from "@pokoloom/island-editor/core";
 
 /** 依次为 宽 x、高 y、深 z。 */
@@ -116,3 +123,49 @@ export type SaveOutcome =
   | { status: "failed"; failure: Failure };
 
 export type FileKind = "catalog" | "blueprint";
+
+export type DeviceKind = "twinjoy" | "simulated";
+
+/** 输入设备的状态，由 Rust 端推送。不含端口名。 */
+export interface GamepadView {
+  /** 随每次变化增大，用来丢弃迟到的旧状态。 */
+  version: number;
+  connection: ControllerState["connection"];
+  /** 每次发起连接递增，用于配对本次连接尝试的结果。 */
+  attempt: number;
+  generation: number;
+  /** 变化时须重新接管。 */
+  epoch: number;
+  mode: ControlMode;
+  device: DeviceKind | null;
+  /** 只在已连接时有。 */
+  capabilities: {
+    buttons: ControllerButton[];
+    modes: ControlMode[];
+    hostActions: string[];
+    holdsOnLinkLoss: boolean;
+    unsupportedReason: string | null;
+  } | null;
+  host: HostLink | null;
+  locks: number[];
+  operating: boolean;
+  occupied: boolean;
+  release: ReleaseReport | null;
+  error: string | null;
+}
+
+/** 设备上次报告的主机连接。 */
+export interface HostLink {
+  leftReady: boolean;
+  rightReady: boolean;
+  paused: boolean;
+  waking: boolean;
+  grip: "left" | "both" | "right" | null;
+  pairing: boolean;
+}
+
+export interface Attached {
+  state: GamepadView;
+  /** 没有连接，或正在进行设备操作、关闭窗口时为空。 */
+  attachment: (InputAttachment & { epoch: number }) | null;
+}

@@ -1,7 +1,7 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { MOCK_EASYCON, MockControllerClient } from "../src/mock-client.ts";
+import { MOCK_EASYCON, MOCK_TWINJOY, MockControllerClient } from "../src/mock-client.ts";
 import { GamepadSession } from "../src/session.ts";
 import { DEFAULT_SETTINGS } from "../src/settings.ts";
 import { VirtualGamepad } from "../src/VirtualGamepad.tsx";
@@ -293,6 +293,38 @@ describe("状态显示", () => {
     fireEvent.pointerMove(screen.getByRole("img", { name: /^左摇杆/ }), { pointerId: 2, clientX: 60 });
     await settle(200);
     expect(output()).toMatchObject({ buttons: [], sticks: { left: { x: 0, y: 0 } } });
+  });
+
+  it("断线后会一直按着键的设备，事先提醒，断线时给出更重的警告", async () => {
+    await open(MOCK_EASYCON);
+    expect(screen.getByText(/断线后不会自己松键/)).toBeTruthy();
+    act(() => client.dropLink());
+    expect(screen.getByRole("alert").textContent).toContain("连接中断：按键很可能还按着");
+    cleanup();
+    await open(MOCK_TWINJOY);
+    expect(screen.queryByText(/断线后不会自己松键/)).toBeNull();
+    act(() => client.dropLink());
+    expect(screen.getByRole("alert").textContent).toContain("连接中断：无法确认是否松键");
+  });
+
+  it("设备处理操作或卡写期间只说明已清除本地输入并正在尝试松键，不宣告已松开", async () => {
+    await open();
+    act(() => client.setOperating(true));
+    const text = document.body.textContent ?? "";
+    expect(text).toContain("已清除本地输入并正在尝试松键");
+    expect(text).not.toContain("已松开");
+  });
+
+  it("连接中急停失败仍在 connecting 时仍显示无法确认告警与断电指引", async () => {
+    client.faults.latencyMs = 500;
+    client.faults.stop = "error";
+    render(<VirtualGamepad session={session} />);
+    fireEvent.click(key("连接"));
+    fireEvent.click(key("急停松键并停用"));
+    await settle(250);
+    const alert = screen.getByRole("alert");
+    expect(alert.textContent).toContain("急停：无法确认是否松键");
+    expect(alert.textContent).toContain("请立即断开设备电源");
   });
 
   it("设备不支持的按键与模式禁用并说明原因", async () => {

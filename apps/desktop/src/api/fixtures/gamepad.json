@@ -1,0 +1,124 @@
+{
+  "idle": {
+    "attempt": 0,
+    "capabilities": null,
+    "connection": "disconnected",
+    "device": null,
+    "epoch": 0,
+    "error": null,
+    "generation": 0,
+    "host": null,
+    "locks": [],
+    "mode": "gamepad",
+    "occupied": false,
+    "operating": false,
+    "release": null,
+    "version": 0
+  },
+  "lost": {
+    "attempt": 1,
+    "capabilities": null,
+    "connection": "disconnected",
+    "device": "twinjoy",
+    "epoch": 1,
+    "error": "link_lost",
+    "generation": 1,
+    "host": null,
+    "locks": [],
+    "mode": "gamepad",
+    "occupied": false,
+    "operating": false,
+    "release": {
+      "cause": "linkLost",
+      "generation": 1,
+      "holdsOnLinkLoss": false,
+      "result": "unconfirmed"
+    },
+    "version": 0
+  },
+  "ready": {
+    "attempt": 1,
+    "capabilities": {
+      "buttons": [
+        "up",
+        "down",
+        "left",
+        "right",
+        "a",
+        "b",
+        "x",
+        "y",
+        "l",
+        "r",
+        "zl",
+        "zr",
+        "minus",
+        "plus",
+        "home",
+        "capture",
+        "c",
+        "ls",
+        "rs",
+        "leftSl",
+        "leftSr",
+        "rightSl",
+        "rightSr"
+      ],
+      "holdsOnLinkLoss": false,
+      "hostActions": [
+        "wake",
+        "pause",
+        "connect",
+        "gripLeft",
+        "gripBoth",
+        "gripRight",
+        "regroup"
+      ],
+      "modes": [
+        "gamepad",
+        "pointer"
+      ],
+      "unsupportedReason": null
+    },
+    "connection": "connected",
+    "device": "twinjoy",
+    "epoch": 1,
+    "error": null,
+    "generation": 1,
+    "host": {
+      "grip": "both",
+      "leftReady": true,
+      "pairing": false,
+      "paused": false,
+      "rightReady": true,
+      "waking": false
+    },
+    "locks": [],
+    "mode": "gamepad",
+    "occupied": false,
+    "operating": false,
+    "release": null,
+    "version": 0
+  },
+  "stopped": {
+    "attempt": 2,
+    "capabilities": null,
+    "connection": "stopped",
+    "device": "twinjoy",
+    "epoch": 2,
+    "error": null,
+    "generation": 2,
+    "host": null,
+    "locks": [],
+    "mode": "pointer",
+    "occupied": false,
+    "operating": false,
+    "release": {
+      "cause": "emergencyStop",
+      "generation": 2,
+      "holdsOnLinkLoss": false,
+      "result": "firmwareProcessed"
+    },
+    "version": 0
+  }
+}

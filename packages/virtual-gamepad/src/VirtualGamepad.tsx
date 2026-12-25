@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState, useSyncExternalStore, type PointerEvent } from "react";
-import { MAX_LOCK_MS, type ControlMode, type StopResult } from "./client.ts";
+import { MAX_LOCK_MS, type ControlMode } from "./client.ts";
 import { ControllerHalf, pointerRelease } from "./ControllerHalf.tsx";
-import type { GamepadSession, SessionNotice, SessionView, StopView } from "./session.ts";
+import { describeConnection, describeStop, describeStopButton } from "./labels.ts";
+import type { GamepadSession, SessionNotice, SessionView } from "./session.ts";
 import { SettingsPanel } from "./SettingsPanel.tsx";
 import {
   DEFAULT_SETTINGS,
@@ -17,11 +18,16 @@ export interface VirtualGamepadProps {
   /** 不传时由组件自己保存，卸载后恢复默认。 */
   readonly settings?: GamepadSettings;
   readonly onSettingsChange?: (settings: GamepadSettings) => void;
-  /** Host-level stop state; the session remains the source of truth. */
+  /** 宿主已常驻显示接到同一会话的急停按钮和结果时设为 true，本组件不再重复显示。 */
   readonly hostStop?: boolean;
 }
 
-export function VirtualGamepad({ session, settings, onSettingsChange, hostStop = false }: VirtualGamepadProps) {
+export function VirtualGamepad({
+  session,
+  settings,
+  onSettingsChange,
+  hostStop = false,
+}: VirtualGamepadProps) {
   const view = useSyncExternalStore(session.subscribe, session.getView);
   const [ownSettings, setOwnSettings] = useState(DEFAULT_SETTINGS);
   const [editing, setEditing] = useState(false);
@@ -43,7 +49,7 @@ export function VirtualGamepad({ session, settings, onSettingsChange, hostStop =
   return (
     <div className="pl-gamepad">
       <Header session={session} view={view} hostStop={hostStop} />
-      {!hostStop && <StopBanner stop={view.stop} />}
+      {!hostStop && <StopBanner view={view} />}
       <Notice view={view} />
       {editing ? (
         <SettingsPanel settings={current} onChange={changeSettings} onClose={toggleEditing} />
@@ -144,36 +150,28 @@ function useKeyboard(session: GamepadSession, settings: GamepadSettings, active:
 }
 
 const MODE_LABELS: Record<ControlMode, string> = { gamepad: "手柄", pointer: "鼠标" };
-const CONNECTION_LABELS = {
-  disconnected: "未连接",
-  connecting: "正在连接",
-  connected: "已连接",
-  stopped: "急停后手动输入已停用",
-} as const;
 
 function Header({ session, view, hostStop }: { session: GamepadSession; view: SessionView; hostStop: boolean }) {
-  const { connection, device, mode } = view.controller;
+  const { connection, device, mode, error } = view.controller;
   const [wantedMode, setWantedMode] = useState<ControlMode>(mode);
   const modes = device?.capabilities.modes ?? [];
   const live = connection === "connected" || connection === "connecting";
   const stopping = view.stop?.phase === "pending";
-  /** 急停之后连接可能仍在，但必须重新连接才能继续。 */
-  const halted = connection === "stopped" || (
-    connection !== "connecting" && view.stop !== null &&
-    (view.stop.phase === "pending" || view.stop.cause === "emergencyStop")
-  );
+  const link = describeConnection(view);
+  const halted = link.state === "stopped";
+  const stopButton = describeStopButton(view);
   const selected = live ? mode : modes.includes(wantedMode) ? wantedMode : (modes[0] ?? "gamepad");
 
   return (
     <header className="pl-header" data-host-stop={hostStop ? "" : undefined}>
       <div className="pl-device">
         <strong>{device ? device.name : "没有选择设备"}</strong>
-        <span className="pl-muted">{device ? device.detail : "请先在设备设置里选择"}</span>
+        <span className="pl-muted">{device ? device.detail : !error && "请先选择设备"}</span>
         {device?.simulated && <span className="pl-tag">模拟设备</span>}
       </div>
-      <div className="pl-link" role="status" data-connection={halted ? "stopped" : connection}>
+      <div className="pl-link" role="status" data-connection={link.state}>
         <i aria-hidden="true" />
-        {halted ? CONNECTION_LABELS.stopped : CONNECTION_LABELS[connection]}
+        {link.label}
       </div>
       <div className="pl-modes" role="group" aria-label="操作模式">
         {(["gamepad", "pointer"] as const).map((value) => (
@@ -181,15 +179,20 @@ function Header({ session, view, hostStop }: { session: GamepadSession; view: Se
             key={value}
             type="button"
             aria-pressed={selected === value}
-            disabled={!modes.includes(value) || connection === "connecting" || stopping}
+            disabled={
+              !modes.includes(value) ||
+              connection === "connecting" ||
+              stopping ||
+              (connection === "connected" && !halted && !view.ready)
+            }
             title={
               device && !modes.includes(value)
                 ? device.capabilities.unsupportedReason
-                : connection === "connected" ? "切换模式会松开全部按键并重新连接" : undefined
+                : connection === "connected" ? "切换模式前会先尝试松开全部按键" : undefined
             }
             onClick={() => {
               setWantedMode(value);
-              if (connection === "connected" && !halted && value !== mode) void session.connect(value);
+              if (connection === "connected" && !halted) void session.setMode(value);
             }}
           >
             {MODE_LABELS[value]}
@@ -210,54 +213,30 @@ function Header({ session, view, hostStop }: { session: GamepadSession; view: Se
           {halted ? "重新连接" : "连接"}
         </button>
       )}
-      {!hostStop && <button
-        type="button"
-        className="pl-stop"
-        disabled={connection === "disconnected"}
-        aria-busy={stopping}
-        onClick={() => void session.emergencyStop()}
-      >
-        <strong>急停</strong>
-        <small>
-          {connection === "disconnected" ? "未连接" : stopping ? "正在发送" : "松键并停用"}
-        </small>
-      </button>}
+      {!hostStop && (
+        <button
+          type="button"
+          className="pl-stop"
+          disabled={stopButton.disabled}
+          aria-busy={stopButton.busy}
+          onClick={() => void session.emergencyStop()}
+        >
+          <strong>急停</strong>
+          <small>{stopButton.label}</small>
+        </button>
+      )}
     </header>
   );
 }
 
-const STOP_TEXT: Record<StopResult, { title: string; next: string }> = {
-  firmwareProcessed: {
-    title: "固件已处理松键",
-    next: "这不代表游戏已收到，请看游戏画面确认。",
-  },
-  hostWritten: {
-    title: "松键指令已写出，固件没有回应",
-    next: "不能确定按键已松开。请看游戏画面，如果还在动，断开设备电源。",
-  },
-  unconfirmed: {
-    title: "无法确认是否松键",
-    next: "设备可能仍按着键。请立即断开设备电源，再重新连接。",
-  },
-};
-const CAUSE_TEXT = { emergencyStop: "急停", disconnect: "断开", linkLost: "连接中断" } as const;
-
-function StopBanner({ stop }: { stop: StopView | null }) {
-  // 主动断开且一切正常时不打扰。
-  const quiet =
-    stop?.phase === "done" && stop.cause === "disconnect" && stop.result === "firmwareProcessed";
+function StopBanner({ view }: { view: SessionView }) {
+  const report = describeStop(view);
   return (
     <div className="pl-stop-live" role="alert">
-      {stop?.phase === "pending" && (
-        <p className="pl-banner" data-result="pending">
-          <strong>急停：正在等待设备回应</strong>
-          <span>还不能确定按键已松开。</span>
-        </p>
-      )}
-      {stop?.phase === "done" && !quiet && (
-        <p className="pl-banner" data-result={stop.result}>
-          <strong>{`${CAUSE_TEXT[stop.cause]}：${STOP_TEXT[stop.result].title}`}</strong>
-          <span>{STOP_TEXT[stop.result].next}</span>
+      {report && (
+        <p className="pl-banner" data-result={report.result}>
+          <strong>{report.title}</strong>
+          <span>{report.next}</span>
         </p>
       )}
     </div>
@@ -267,20 +246,33 @@ function StopBanner({ stop }: { stop: StopView | null }) {
 const NOTICE_TEXT: Record<SessionNotice, string> = {
   submitFailed: "刚才的输入没有得到确认，已清除本地输入和锁定。",
   busy: "刚才设备由自动施工占用，手动按键没有生效。",
+  detached: "控制权已转到重新载入的界面，这里的按键不再生效。",
+  lockLost: "锁定没有在设备上生效，或未继续生效，请看准后重新锁定。",
   commandFailed: "操作没有完成，请再试一次。",
 };
 
 function Notice({ view }: { view: SessionView }) {
   const { controller, notice, releasePending } = view;
-  const text = controller.error ?? (
-    releasePending && notice === "submitFailed" ? "刚才的输入没有得到确认。" : notice && NOTICE_TEXT[notice]
-  );
+  const waiting = controller.operating
+    ? "设备正在处理上一项操作，已清除本地输入并正在尝试松键，完成前不接受新按键。"
+    : null;
+  const occupied = controller.occupied
+    ? "自动施工正在使用设备，手动按键不会生效。急停仍可使用。"
+    : null;
+  const text =
+    controller.error ??
+    occupied ??
+    waiting ??
+    (releasePending && notice === "submitFailed"
+      ? "刚才的输入没有得到确认。"
+      : notice && NOTICE_TEXT[notice]);
+  const pending = !controller.error && !occupied && !waiting && releasePending;
   return (
     <div role="status">
-      {(text || releasePending) && (
+      {(text || pending) && (
         <p className="pl-notice">
           {text}
-          {releasePending && " 已清除本地输入，正在等待设备确认（仅指控制端接收中立快照）。确认前不接受新按键。"}
+          {pending && " 已清除本地输入，正在等待设备确认（仅指控制端接收中立快照）。确认前不接受新按键。"}
         </p>
       )}
     </div>
@@ -299,7 +291,10 @@ function Console({ session, view, settings, onEdit }: ConsoleProps) {
   const { input, controller, ready } = view;
   const { device } = controller;
   const missing = device?.capabilities.unsupportedReason;
-  const active = [...input.buttons.map(actionLabel), ...view.locks.map((lock) => `${actionLabel(lock.button)}（锁定）`)];
+  const active = [
+    ...input.buttons.map(actionLabel),
+    ...view.locks.map((lock) => `${actionLabel(lock.button)}（${lock.confirmed ? "锁定" : "正在锁定"}）`),
+  ];
   return (
     <div className="pl-console">
       {controller.mode === "pointer" && controller.connection === "connected" && (
@@ -329,6 +324,9 @@ function Console({ session, view, settings, onEdit }: ConsoleProps) {
         <button type="button" className="pl-button" onClick={onEdit}>键位设置</button>
       </div>
       {missing && <p className="pl-hint">画成虚线的按键不可用：{missing}。</p>}
+      {device?.capabilities.holdsOnLinkLoss && (
+        <p className="pl-hint">这个设备断线后不会自己松键。拔线前先按急停或断开。</p>
+      )}
       {!ready && controller.connection === "disconnected" && device && (
         <p className="pl-hint">连接后可用鼠标、触屏或键盘操作。</p>
       )}
@@ -364,7 +362,10 @@ function Locks({ session, view, durationMs }: { session: GamepadSession; view: S
         <ul>
           {locks.map((lock) => (
             <li key={lock.id}>
-              <span>{actionLabel(lock.button)}</span>
+              <span>
+                {actionLabel(lock.button)}
+                {!lock.confirmed && <small>（等待设备确认）</small>}
+              </span>
               <time>{formatDuration(lock.expiresAt - now)}</time>
               <button
                 type="button"

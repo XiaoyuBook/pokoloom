@@ -242,6 +242,31 @@ summary { width: max-content; cursor: pointer; }
   overflow: auto;
   background: rgb(0 0 0 / 0.5);
 }
+.pl-app-device { display: grid; gap: 10px; }
+.pl-app-device-picker { display: flex; flex-wrap: wrap; align-items: end; gap: 10px 14px; }
+.pl-app-device-picker label { display: grid; gap: 4px; min-width: 0; }
+.pl-app-device-picker select {
+  min-height: 38px;
+  min-width: 150px;
+  max-width: 100%;
+  padding: 6px 10px;
+  background: var(--pl-surface);
+  border: 1px solid var(--pl-muted);
+  border-radius: var(--pl-radius);
+}
+.pl-app-device-picker .pl-app-button { align-self: end; }
+.pl-app-device-picker .pl-app-hint { flex-basis: 100%; }
+.pl-app-device details { color: var(--pl-text); font-size: inherit; }
+.pl-app-device details > :not(summary) { margin-top: 10px; }
+.pl-app-device details > p:empty { display: none; }
+.pl-app-device-ask {
+  display: grid;
+  gap: 10px;
+  padding: 12px 14px;
+  background: var(--pl-surface);
+  border: 1px solid var(--pl-border);
+  border-left: 4px solid var(--pl-plan);
+}
 .pl-app-opener { display: grid; gap: 10px; }
 .pl-app-opener > div:empty { display: none; }
 .pl-app-steps {
@@ -372,7 +397,10 @@ input { accent-color: var(--pl-accent); }
   .pl-app { grid-template: auto auto auto 1fr / minmax(0, 1fr); }
   .pl-app-brand { display: none; }
   .pl-app-bar { gap: 12px; padding: 0 12px; }
-  .pl-app-devices { display: grid; gap: 0; margin: 0 auto 0 0; font-size: 13px; line-height: 1.5; }
+  .pl-app-devices { display: grid; gap: 0; margin: 0 auto 0 0; font-size: 13px; line-height: 1.4; }
+  .pl-app-devices div { white-space: normal; word-break: keep-all; }
+  .pl-app-devices dt { flex: none; }
+  .pl-app-estop { flex: none; }
   .pl-app-nav {
     grid-row: 3;
     position: static;
