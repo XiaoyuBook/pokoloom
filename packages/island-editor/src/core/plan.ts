@@ -24,6 +24,8 @@ import {
   vec,
   volume,
 } from "./geometry";
+import { ISLAND_SIZE, demoIsland, landscapeFor } from "./island";
+import { Terrain, terrainFits } from "./terrain";
 
 export interface Links {
   readonly attach?: { entity_uid: string; socket: string };
@@ -51,6 +53,7 @@ export type ProblemCode =
   | "out_of_bounds"
   | "overlap"
   | "zone"
+  | "terrain"
   | "rotation"
   | "unknown_placeable"
   | "too_many"
@@ -92,6 +95,7 @@ export class Plan {
   readonly #undo: Change[] = [];
   readonly #redo: Change[] = [];
   #nextId = 1;
+  #terrain: Terrain;
 
   constructor(
     readonly catalog: Catalog,
@@ -99,6 +103,7 @@ export class Plan {
     readonly zones: readonly ZoneJson[] = [],
     readonly anchor?: Vec3,
     readonly limits: Limits = DEFAULT_LIMITS,
+    terrain?: Terrain,
   ) {
     const { size } = bounds;
     if (size.x > limits.side || size.z > limits.side || size.y > limits.height) {
@@ -108,8 +113,20 @@ export class Plan {
       );
     }
     this.#layers = new Array<number>(size.y).fill(0);
+    this.#terrain = terrain ?? Terrain.flat(size.x, size.z);
+    if (!terrainFits(this.#terrain, bounds, [])) throw new BlueprintError("bounds", "地形与范围不符");
   }
 
+  /** 在示意小岛上新建的空规划。 */
+  static island(catalog: Catalog, limits = DEFAULT_LIMITS): Plan {
+    const bounds = { min: vec(0, 0, 0), size: ISLAND_SIZE };
+    return new Plan(catalog, bounds, [], undefined, limits, demoIsland());
+  }
+
+  /**
+   * 蓝图里没有地形。范围与示意小岛一致、又没有物件埋在地里时，按在岛上规划的打开，
+   * 否则当作空白平台。地形不影响蓝图是否有效，判定始终与 loom_core 一致。
+   */
   static fromBlueprint(json: BlueprintJson, catalog: Catalog, limits = DEFAULT_LIMITS): Plan {
     const ref = json.catalog_ref;
     if (ref.catalog_id !== catalog.id || ref.catalog_version !== catalog.version) {
@@ -185,6 +202,9 @@ export class Plan {
       if (problem) throw new BlueprintError(path, problem.message);
       plan.#insert({ ...draft, id: plan.#nextId++ });
     }
+    const terrain = landscapeFor(bounds.size);
+    const boxes = [...plan.#pieces.values()].map((p) => plan.boxOf(p));
+    if (terrain && terrainFits(terrain, bounds, boxes)) plan.#terrain = terrain;
     return plan;
   }
 
@@ -216,6 +236,10 @@ export class Plan {
     };
   }
 
+  /** 规划所在的地形。只是背景和障碍，不写进蓝图。 */
+  get terrain(): Terrain {
+    return this.#terrain;
+  }
   get pieces(): ReadonlyMap<number, Piece> {
     return this.#pieces;
   }
@@ -295,6 +319,10 @@ export class Plan {
             report("zone", `与${name}冲突`, cell);
         }
       }
+      const local = { min: sub(box.min, this.bounds.min), size: box.size };
+      for (const cell of this.#terrain.overlap(local, MAX_PROBLEM_CELLS)) {
+        report("terrain", "与地形重叠", add(cell, this.bounds.min));
+      }
       for (const cell of cellsOf(box)) {
         const key = this.#key(cell);
         const other = this.#occupied.get(key);
@@ -331,6 +359,20 @@ export class Plan {
     this.#undo.push(change);
     this.#redo.length = 0;
     return { problems: [], change };
+  }
+
+  /** 把最近的 `count` 步合成一步，一次撤销全部。 */
+  squash(count: number): void {
+    const steps = this.#undo.splice(Math.max(0, this.#undo.length - count));
+    if (steps.length === 0) return;
+    const removed = new Map<number, Piece>();
+    const added = new Map<number, Piece>();
+    for (const step of steps) {
+      // 中途放下又移走的，前后抵消。
+      for (const p of step.removed) if (!added.delete(p.id)) removed.set(p.id, p);
+      for (const p of step.added) added.set(p.id, p);
+    }
+    this.#undo.push({ removed: [...removed.values()], added: [...added.values()] });
   }
 
   undo(): Change | null {

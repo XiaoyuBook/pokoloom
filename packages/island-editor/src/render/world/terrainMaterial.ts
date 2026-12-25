@@ -1,0 +1,102 @@
+import { Color, type DataArrayTexture, MeshLambertMaterial } from "three";
+import { STAGE_FRAGMENT, STAGE_VERTEX, type Stage, onStage, splice } from "./stage";
+import { TILE_CELLS, tileIndex } from "./tiles";
+
+/** 每种材质的深浅两色，下标与 SURFACE 一致。成片的地面在两色之间缓慢过渡。 */
+const TONES = [
+  ["#b4d65c", "#dde67e"],
+  ["#f1dfb6", "#fdf2d6"],
+  ["#d3a26c", "#e6c08a"],
+  ["#dcaa78", "#efcb9c"],
+  ["#ebe0c8", "#faf4e4"],
+] as const;
+
+export function terrainMaterial(stage: Stage, tiles: DataArrayTexture): MeshLambertMaterial {
+  const tones = { value: TONES.flat().map((c) => new Color(c)) };
+  const tileOf = (["turf", "sand", "soil", "rock", "path"] as const).map(tileIndex);
+  return onStage(new MeshLambertMaterial(), stage, { tones, tiles: { value: tiles } }, (shader) => {
+    shader.vertexShader = splice(
+      splice(shader.vertexShader, "common", (c) => `${c}
+        ${STAGE_VERTEX}
+        attribute vec4 cell;
+        varying vec4 vCell;`),
+      "begin_vertex",
+      (c) => `${c}
+        vWorld = position;
+        vFace = normal;
+        vCell = cell;`,
+    );
+    let f = shader.fragmentShader;
+    f = splice(f, "common", (c) => `${c}
+      ${STAGE_FRAGMENT}
+      varying vec4 vCell;
+      uniform vec3 tones[10];
+      uniform highp sampler2DArray tiles;
+      const float TILE_OF[5] = float[5](${tileOf.map((t) => t.toFixed(1)).join(", ")});
+      vec3 tileAt(vec2 uv, int kind) {
+        return texture(tiles, vec3(uv, TILE_OF[kind])).rgb * 2.0;
+      }`);
+    f = splice(f, "color_fragment", () => /* glsl */ `
+      if (vWorld.y > ceiling + 0.001) discard;
+      vec3 face = normalize(vFace);
+      vec3 size = abs(face);
+      bool flatTop = size.y > 0.62;
+      vec2 at = flatTop ? vWorld.xz : vec2(size.x > size.z ? vWorld.z : vWorld.x, -vWorld.y);
+      vec3 block = floor(vWorld - face * 0.5);
+      float luck = hash21(block.xz + block.y * 17.0);
+      int kind = int(vCell.x + 0.5);
+      float below = vCell.y - vWorld.y;
+      float shadeUnder = 0.0;
+      if (!flatTop) {
+        // 顶上一层的边缘垂下来，下面露出土层，再往下是岩石。
+        float along = at.x;
+        if (kind == 0) {
+          float lip = 0.25 + 0.13 * abs(sin(along * 9.4248)) + 0.05 * sin(along * 4.1 + block.y);
+          if (below > lip) {
+            shadeUnder = 1.0 - smoothstep(0.0, 0.17, below - lip);
+            kind = 2;
+          }
+        } else if (kind == 4 && below > 0.36) {
+          shadeUnder = 1.0 - smoothstep(0.0, 0.12, below - 0.36);
+          kind = 2;
+        }
+        float layer = vCell.y - block.y - 1.0;
+        if (kind != 0 && kind != 4 && layer + luck * 0.9 > 1.5) kind = 3;
+      }
+      float drift = noise21(vWorld.xz * 0.075 + float(kind) * 13.0) * 0.72
+        + noise21(vWorld.xz * 0.31 + 5.0) * 0.28;
+      if (!flatTop) drift = 0.35 + 0.5 * hash21(vec2(block.y, float(kind)));
+      float blend = smoothstep(0.24, 0.76, drift + (luck - 0.5) * 0.34);
+      vec3 base = mix(tones[kind * 2], tones[kind * 2 + 1], blend);
+      base *= tileAt(at / ${TILE_CELLS.toFixed(1)}, kind);
+
+      // 每格边缘略微凹下，看得出是一块块方块。
+      vec2 f = fract(at);
+      vec2 px = max(fwidth(at), vec2(1e-4));
+      float close = 1.0 - smoothstep(0.1, 0.34, max(px.x, px.y));
+      vec2 toEdge = min(f, 1.0 - f);
+      float groove = 1.0 - smoothstep(0.0, 0.055, min(toEdge.x, toEdge.y));
+      base *= 1.0 - (kind == 4 ? 0.05 : 0.13) * groove * close;
+      base *= 1.0 - 0.34 * shadeUnder;
+      base *= 0.965 + 0.07 * luck;
+      diffuseColor.rgb = base;`);
+    f = splice(f, "normal_fragment_begin", (c) => `${c}
+      {
+        vec2 bend = sign(f - 0.5) * smoothstep(vec2(0.36), vec2(0.5), abs(f - 0.5)) * 0.42 * close;
+        vec3 right = flatTop ? vec3(1.0, 0.0, 0.0) : size.x > size.z ? vec3(0.0, 0.0, 1.0) : vec3(1.0, 0.0, 0.0);
+        vec3 down = flatTop ? vec3(0.0, 0.0, 1.0) : vec3(0.0, -1.0, 0.0);
+        normal = normalize((viewMatrix * vec4(normalize(face + right * bend.x + down * bend.y), 0.0)).xyz);
+      }`);
+    f = splice(f, "aomap_fragment", (c) => `${c}
+      {
+        float ao = vCell.z / 255.0;
+        float open = vCell.w / 255.0;
+        reflectedLight.indirectDiffuse *= ao * open;
+        reflectedLight.directDiffuse *= mix(1.0, ao, 0.55) * mix(1.0, open, 0.5) * cloudShade(vWorld.xz);
+      }`);
+    f = splice(f, "opaque_fragment", (c) => `
+      outgoingLight = stageLight(outgoingLight, vWorld.xz, flatTop, 1.0);
+      ${c}`);
+    shader.fragmentShader = f;
+  });
+}

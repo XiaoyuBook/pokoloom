@@ -2,7 +2,7 @@
 import { act } from "react";
 import { type Root, createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { type EditorHost, EditorSession, IslandEditor, vec } from "../src";
+import { type EditorHost, EditorSession, ISLAND_SIZE, IslandEditor, demoIsland, vec } from "../src";
 import { sampleCatalog } from "./helpers";
 
 // jsdom 没有 WebGL，这里同时验证三维画面不可用时，规划仍能编辑和保存。
@@ -48,6 +48,14 @@ describe("编辑器界面", () => {
     host.saveBlueprint.mockResolvedValueOnce(true);
     await click("保存");
     expect(host.saveBlueprint).toHaveBeenCalledWith(session.exportBlueprint());
+  });
+
+  it("岛上的规划没有画面时，不提示去点岛", async () => {
+    await act(async () =>
+      root.render(<IslandEditor session={EditorSession.island(sampleCatalog)} host={host} />),
+    );
+    expect(container.querySelector('[role="alert"]')?.textContent).toContain("无法显示三维画面");
+    expect(container.textContent).not.toContain("点岛上任意一处");
   });
 
   it("打开失败时提示原因并保留计划，取消时没有变化", async () => {
@@ -106,8 +114,17 @@ describe("编辑器界面", () => {
     await act(async () => root.render(<IslandEditor session={session} host={{ ...host, newPlan }} />));
     const { plan } = session.state;
     const form = container.querySelector("dialog form")!;
-    await act(async () => form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
-    expect(newPlan.mock.calls[0]![0].bounds.size).toEqual(vec(24, 8, 24));
+    const submit = () =>
+      act(async () => form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+    await submit();
+    expect(newPlan.mock.lastCall![0].bounds.size).toEqual(ISLAND_SIZE);
+    expect(newPlan.mock.lastCall![0].terrain).toBe(demoIsland());
+
+    const blank = [...form.querySelectorAll("label")].find((l) => l.textContent!.includes("空白平台"))!;
+    await act(async () => blank.click());
+    await submit();
+    expect(newPlan.mock.lastCall![0].bounds.size).toEqual(vec(24, 8, 24));
+    expect(newPlan.mock.lastCall![0].terrain).not.toBe(demoIsland());
     expect(session.state.plan).toBe(plan);
   });
 

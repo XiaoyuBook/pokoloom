@@ -10,6 +10,7 @@ const key = (id: number) => `test:item/${id}`;
 const path = (id: number) => `icons/item_${String(id).padStart(4, "0")}.png`;
 const GOOD = png(4, 4, cubeIcon(4, [90, 120, 60]));
 const settled = () => new Promise((done) => setImmediate(done));
+const DOT = { width: 1, height: 1, data: [200, 100, 50, 255] };
 
 /** 还没有释放的对象地址。 */
 const live = new Set<string>();
@@ -150,16 +151,15 @@ describe("按需读取图标", () => {
     expect(read).toHaveBeenCalledOnce();
   });
 
-  it("取色一时没读到时排到后面再试，次数有上限", async () => {
+  it("读像素一时没读到时排到后面再试，次数有上限", async () => {
     let failing = 1;
     const read = vi.fn(async (p: string) => {
       if (p === path(1) && failing-- <= 0) return new Blob([GOOD]);
       throw new Error("磁盘忙");
     });
-    const decode = async () => ({ width: 1, height: 1, data: [200, 100, 50, 255] });
-    const store = new IconStore({ read }, manifest, decode);
-    expect(await store.color(key(1))).toBe("#c86432");
-    expect(await store.color(key(2))).toBeNull();
+    const store = new IconStore({ read }, manifest, async () => DOT);
+    expect(await store.pixels(key(1))).toBe(DOT);
+    expect(await store.pixels(key(2))).toBeNull();
     expect(read.mock.calls.filter(([p]) => p === path(2))).toHaveLength(ICON_LIMITS.attempts);
   });
 
@@ -234,39 +234,32 @@ describe("按需读取图标", () => {
     store.dispose();
   });
 
-  it("取色排在正在显示的图标后面，同一个图标只读一次", async () => {
+  it("读像素排在正在显示的图标后面", async () => {
     const { source, pending, reads } = manualSource();
-    const decode = vi.fn(async () => ({ width: 1, height: 1, data: [200, 100, 50, 255] }));
-    const store = new IconStore(source, manifest, decode);
+    const store = new IconStore(source, manifest, async () => DOT);
     for (let id = 0; id < ICON_LIMITS.active; id++) store.acquire(key(id), () => {});
-    const first = store.color(key(100));
-    expect(store.color(key(100))).toBe(first);
+    const first = store.pixels(key(100));
     store.acquire(key(50), () => {});
     while (pending.length > 0) {
       pending.shift()!.finish();
       await settled();
     }
     expect(reads.slice(-2)).toEqual([path(50), path(100)]);
-    expect(await first).toBe("#c86432");
-    expect(decode).toHaveBeenCalledOnce();
+    expect(await first).toBe(DOT);
     // 没有这个图标。
-    const absent = store.color(key(101));
+    const absent = store.pixels(key(101));
     pending.shift()!.finish(null);
     expect(await absent).toBeNull();
   });
 
-  it("换素材包时放弃排队的取色，正在读的也不返回颜色", async () => {
+  it("换素材包时放弃排队的读取，正在读的也不返回像素", async () => {
     const { source, pending } = manualSource();
-    const store = new IconStore(source, manifest, async () => ({
-      width: 1,
-      height: 1,
-      data: [200, 100, 50, 255],
-    }));
-    const colors = Array.from({ length: 20 }, (_, id) => store.color(key(id)));
+    const store = new IconStore(source, manifest, async () => DOT);
+    const wanted = Array.from({ length: 20 }, (_, id) => store.pixels(key(id)));
     store.dispose();
     for (const read of pending) read.finish();
-    expect(await Promise.all(colors)).toEqual(colors.map(() => null));
-    expect(await store.color(key(1))).toBeNull();
+    expect(await Promise.all(wanted)).toEqual(wanted.map(() => null));
+    expect(await store.pixels(key(1))).toBeNull();
     expect(pending).toHaveLength(ICON_LIMITS.active);
   });
 
@@ -428,7 +421,7 @@ describe("按需读取图标", () => {
             } else if (kind === "hide" && shown.length > 0) {
               shown.splice(n % shown.length, 1)[0]!.release();
             } else if (kind === "color") {
-              void store.color(key(n));
+              void store.pixels(key(n));
             } else if (kind === "finish" && pending.length > 0) {
               pending.splice(n % pending.length, 1)[0]!.finish(n % 4 === 0 ? null : GOOD);
               await settled();
@@ -462,13 +455,16 @@ describe("按需读取图标", () => {
     );
   });
 
-  it("读取图标时向来源传入 2 MiB 字节上限", async () => {
+  it("读取图标与像素时向来源传入 2 MiB 字节上限", async () => {
     const { source, pending, optionsSeen } = manualSource();
-    const store = new IconStore(source, manifest);
+    const store = new IconStore(source, manifest, async () => DOT);
     store.acquire(key(1), () => {});
-    expect(optionsSeen).toEqual([ICON_LIMITS.bytes]);
-    pending.shift()!.finish();
-    await settled();
+    void store.pixels(key(2));
+    expect(optionsSeen).toEqual([ICON_LIMITS.bytes, ICON_LIMITS.bytes]);
+    while (pending.length > 0) {
+      pending.shift()!.finish();
+      await settled();
+    }
     store.dispose();
   });
 
@@ -541,7 +537,7 @@ describe("按需读取图标", () => {
     );
   });
 
-  it("取色在解码等待期间离页 dispose，解码完成后不再执行取色计算且返回 null", async () => {
+  it("读像素在解码等待期间离页 dispose，解码完成后返回 null 且不传递旧像素", async () => {
     let finishDecode = () => {};
     let touchedPixels = false;
     const decode = () =>
@@ -557,7 +553,7 @@ describe("按需读取图标", () => {
           });
       });
     const store = new IconStore(memoryPack({ [path(1)]: GOOD }).source, manifest, decode);
-    const result = store.color(key(1));
+    const result = store.pixels(key(1));
     await settled();
     // 此时 read 已完成、decode 正在进行中；立即离页 dispose。
     store.dispose();

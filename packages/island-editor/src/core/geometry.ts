@@ -97,18 +97,33 @@ export function* cellsOf(box: Box): Generator<Vec3> {
       for (let x = box.min.x; x < end.x; x++) yield vec(x, y, z);
 }
 
+type Axis = "x" | "y" | "z";
+const UNIT: Record<Axis, Vec3> = { x: vec(1, 0, 0), y: vec(0, 1, 0), z: vec(0, 0, 1) };
+export const UP = UNIT.y;
+
 /**
  * 沿射线逐格前进，返回第一个命中的结果。坐标相对网格原点，网格范围为 [0, size)。
  * 拾取只查占格表，耗时与物件总数无关。
+ *
+ * `face` 是射线进入这一格时穿过的面的朝外方向，起点就在格内时为 null。
+ * 一路没有命中时调用 `leave`，给出最后一格和离开时穿过的面（方向朝格内）。
  */
 export function raycastCells<T>(
   origin: Vec3,
   direction: Vec3,
   size: Vec3,
-  hit: (x: number, y: number, z: number) => T | undefined,
+  hit: (x: number, y: number, z: number, face: Vec3 | null) => T | undefined,
+  leave?: (cell: Vec3, face: Vec3) => T | undefined,
 ): T | undefined {
+  /** 沿 `k` 方向前进时，迎面那个面的朝外方向。 */
+  const facing = (k: Axis): Vec3 => {
+    const { x, y, z } = UNIT[k];
+    const s = direction[k] > 0 ? -1 : 1;
+    return vec(x * s + 0, y * s + 0, z * s + 0);
+  };
   let near = 0;
   let far = Infinity;
+  let face: Vec3 | null = null;
   for (const k of ["x", "y", "z"] as const) {
     if (direction[k] === 0) {
       if (origin[k] < 0 || origin[k] >= size[k]) return undefined;
@@ -116,17 +131,20 @@ export function raycastCells<T>(
     }
     const a = -origin[k] / direction[k];
     const b = (size[k] - origin[k]) / direction[k];
-    near = Math.max(near, Math.min(a, b));
+    if (Math.min(a, b) > near) {
+      near = Math.min(a, b);
+      face = facing(k);
+    }
     far = Math.min(far, Math.max(a, b));
   }
   if (near >= far) return undefined;
 
-  const start = (k: "x" | "y" | "z") => {
+  const start = (k: Axis) => {
     const at = Math.floor(origin[k] + direction[k] * (near + 1e-7));
     return Math.min(size[k] - 1, Math.max(0, at));
   };
   const cell = { x: start("x"), y: start("y"), z: start("z") };
-  const axis = (k: "x" | "y" | "z") => {
+  const axis = (k: Axis) => {
     const d = direction[k];
     if (d === 0) return { step: 0, next: Infinity, delta: Infinity };
     const edge = cell[k] + (d > 0 ? 1 : 0);
@@ -134,7 +152,7 @@ export function raycastCells<T>(
   };
   const axes = { x: axis("x"), y: axis("y"), z: axis("z") };
   for (;;) {
-    const found = hit(cell.x, cell.y, cell.z);
+    const found = hit(cell.x, cell.y, cell.z, face);
     if (found !== undefined) return found;
     const k =
       axes.x.next <= axes.y.next
@@ -144,8 +162,11 @@ export function raycastCells<T>(
         : axes.y.next <= axes.z.next
           ? "y"
           : "z";
-    cell[k] += axes[k].step;
+    if (axes[k].step === 0) return undefined;
+    face = facing(k);
+    const next = cell[k] + axes[k].step;
+    if (next < 0 || next >= size[k]) return leave?.(vec(cell.x, cell.y, cell.z), face);
+    cell[k] = next;
     axes[k].next += axes[k].delta;
-    if (axes[k].step === 0 || cell[k] < 0 || cell[k] >= size[k]) return undefined;
   }
 }

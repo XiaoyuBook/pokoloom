@@ -1,7 +1,7 @@
 /** 按需读取图标：只读正在显示的，同时读取的数量和留在内存里的数量都有上限。 */
 
 import { type AssetPackSource, PackError, messageOf } from "./assetPack";
-import { type Pixels, dominantColor } from "./iconColor";
+import type { Pixels } from "./iconColor";
 import type { IconPackManifest } from "./iconPack";
 
 export const ICON_LIMITS = {
@@ -29,16 +29,16 @@ interface Entry {
   state: IconState;
   readonly users: Set<{ notify: () => void }>;
 }
-interface ColorJob {
+interface PixelJob {
   /** 已经试过几次。 */
   tries: number;
   readonly assetKey: string;
-  readonly done: (color: string | null) => void;
+  readonly done: (pixels: Pixels | null) => void;
 }
 
 interface PoolStore {
   takeIcon(): (() => Promise<void>) | null;
-  takeColor(): (() => Promise<void>) | null;
+  takePixels(): (() => Promise<void>) | null;
 }
 
 /** 跨页面、跨素材包共享的读取并发限流器：旧在途读取真正结束后才归还名额。 */
@@ -75,7 +75,7 @@ class ReadPool {
       if (task) return task;
     }
     for (const store of ordered) {
-      const task = store.takeColor();
+      const task = store.takePixels();
       if (task) return task;
     }
     return null;
@@ -98,16 +98,15 @@ export class IconStore {
   readonly #waiting: string[] = [];
   /** 一时没读到的图标各连续失败了几次。 */
   readonly #failures = new Map<string, number>();
-  readonly #colors = new Map<string, Promise<string | null>>();
-  readonly #colorJobs: ColorJob[] = [];
+  readonly #pixelJobs: PixelJob[] = [];
   readonly #slot: PoolStore = {
     takeIcon: () => {
       const assetKey = this.#waiting.pop();
       return assetKey === undefined ? null : () => this.#readIcon(assetKey);
     },
-    takeColor: () => {
-      const job = this.#colorJobs.shift();
-      return job === undefined ? null : () => this.#readColor(job);
+    takePixels: () => {
+      const job = this.#pixelJobs.shift();
+      return job === undefined ? null : () => this.#readPixels(job);
     },
   };
   #disposed = false;
@@ -165,16 +164,16 @@ export class IconStore {
     if (entry.users.size === 0) this.#trackIdle(assetKey, entry);
   }
 
-  /** 图标的主色。没有图标或图标不能用时为 null。排在正在显示的图标之后读取。 */
-  color(assetKey: string): Promise<string | null> {
+  /**
+   * 图标的像素，大图会先缩小。没有图标或图标不能用时为 null。
+   * 排在正在显示的图标之后读取，结果不保留，由调用方自己缓存。
+   */
+  pixels(assetKey: string): Promise<Pixels | null> {
     if (this.#disposed) return Promise.resolve(null);
-    let color = this.#colors.get(assetKey);
-    if (!color) {
-      color = new Promise((done) => this.#colorJobs.push({ assetKey, done, tries: 0 }));
-      this.#colors.set(assetKey, color);
+    return new Promise((done) => {
+      this.#pixelJobs.push({ assetKey, done, tries: 0 });
       SHARED_POOL.touch(this.#slot);
-    }
-    return color;
+    });
   }
 
   /** 换素材包或离开页面时调用。之后读完的内容直接丢弃。 */
@@ -188,9 +187,9 @@ export class IconStore {
     this.#idleReady.clear();
     this.#idleMissing.clear();
     this.#waiting.length = 0;
-    for (const job of this.#colorJobs.splice(0)) job.done(null);
-    this.#colors.clear();
+    for (const job of this.#pixelJobs.splice(0)) job.done(null);
   }
+
 
   async #readIcon(assetKey: string): Promise<void> {
     const entry = this.#entries.get(assetKey);
@@ -225,7 +224,7 @@ export class IconStore {
     return state.status === "missing" && failures > 0 && failures < ICON_LIMITS.attempts;
   }
 
-  async #readColor(job: ColorJob): Promise<void> {
+  async #readPixels(job: PixelJob): Promise<void> {
     const { assetKey, done } = job;
     try {
       const blob = await this.#read(assetKey);
@@ -234,10 +233,10 @@ export class IconStore {
         return;
       }
       const pixels = await this.#decode(blob);
-      done(this.#disposed ? null : dominantColor(pixels));
+      done(this.#disposed ? null : pixels);
     } catch (error) {
       if (isPassing(error) && ++job.tries < ICON_LIMITS.attempts && !this.#disposed) {
-        this.#colorJobs.push(job);
+        this.#pixelJobs.push(job);
       } else {
         done(null);
       }
@@ -304,7 +303,7 @@ async function checkPng(blob: Blob): Promise<void> {
   }
 }
 
-/** 取色不需要更多细节，大图先缩小。 */
+/** 取色和取轮廓不需要更多细节，大图先缩小。 */
 const SAMPLE_SIDE = 128;
 
 async function decodePixels(blob: Blob): Promise<Pixels> {
@@ -317,7 +316,7 @@ async function decodePixels(blob: Blob): Promise<Pixels> {
     canvas.width = Math.max(1, Math.round(image.width * scale));
     canvas.height = Math.max(1, Math.round(image.height * scale));
     const context = canvas.getContext("2d", { willReadFrequently: true });
-    if (!context) throw new PackError("无法读取图标颜色");
+    if (!context) throw new PackError("无法读取图标的像素");
     context.drawImage(image, 0, 0, canvas.width, canvas.height);
     return context.getImageData(0, 0, canvas.width, canvas.height);
   } finally {

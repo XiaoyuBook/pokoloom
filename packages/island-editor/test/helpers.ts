@@ -1,5 +1,6 @@
 import sampleJson from "../../../tools/catalog/samples/catalog.sample.json";
-import { type Catalog, type CatalogJson, readCatalog } from "../src/core";
+import * as fc from "fast-check";
+import { type Catalog, type CatalogJson, Terrain, readCatalog } from "../src/core";
 import loomCore from "./fixtures/loom-core.json";
 
 export const sampleCatalog: Catalog = readCatalog(sampleJson as unknown as CatalogJson);
@@ -36,3 +37,30 @@ export const syntheticCatalog: Catalog = readCatalog({
     };
   }),
 });
+
+/** 随意起伏、带积水的小地形，海面在第 2 层。 */
+export const smallTerrain = (side = 6, peak = 5): fc.Arbitrary<Terrain> =>
+  fc
+    .record({ width: fc.integer({ min: 1, max: side }), depth: fc.integer({ min: 1, max: side }) })
+    .chain(({ width, depth }) => {
+      const cells = (max: number) =>
+        fc.uint8Array({ minLength: width * depth, maxLength: width * depth, max });
+      return fc
+        .record({ ground: cells(peak), wet: cells(3), surface: cells(4) })
+        .map(({ ground, wet, surface }) => {
+          // 约四分之一的列有水，水面高出地面一到三格。
+          const water = ground.map((h, i) => (wet[i] === 0 ? h + 1 + (i % 3) : 0));
+          return new Terrain({
+            name: "测试",
+            width,
+            depth,
+            ground,
+            water,
+            surface,
+            sea: 2,
+            floor: 0,
+            places: [],
+            decor: [],
+          });
+        });
+    });

@@ -1,0 +1,126 @@
+import { Color, type Material, Vector4 } from "three";
+
+/**
+ * 地形、方块和草木共用的画面参数。同一份 uniform 传给所有材质，改一处全部生效。
+ */
+export function createStage() {
+  return {
+    /** 水流、云和草木用的时间，不需要动的时候停住。 */
+    time: { value: 0 },
+    /** 一直往前走的时间，用于刚放下时的弹动。 */
+    clock: { value: 0 },
+    /** 当前地块：最小 x、最小 z、最大 x、最大 z。 */
+    plot: { value: new Vector4(0, 0, 0, 0) },
+    /** 地块以外淡化的程度。 */
+    focus: { value: 0 },
+    /** 地块内格线的强度。 */
+    grid: { value: 0 },
+    /** 俯瞰时指针所在的地块框。 */
+    frame: { value: new Vector4(0, 0, 0, 0) },
+    frameOn: { value: 0 },
+    /** 高于它的部分不画，用来看内部。 */
+    ceiling: { value: 1e4 },
+    line: { value: new Color("#ffffff") },
+    haze: { value: new Color("#dff1f6") },
+    /** 云影与草木摆动的幅度，画质降低或减少动态效果时为 0。 */
+    breeze: { value: 1 },
+  };
+}
+export type Stage = ReturnType<typeof createStage>;
+
+export const STAGE_VERTEX = /* glsl */ `
+  varying vec3 vWorld;
+  varying vec3 vFace;
+`;
+
+/** 片元侧的公共部分：云影、地块淡化、格线与边框。 */
+export const STAGE_FRAGMENT = /* glsl */ `
+  varying vec3 vWorld;
+  varying vec3 vFace;
+  uniform float time;
+  uniform vec4 plot;
+  uniform float focus;
+  uniform float grid;
+  uniform vec4 frame;
+  uniform float frameOn;
+  uniform float ceiling;
+  uniform vec3 line;
+  uniform vec3 haze;
+  uniform float breeze;
+
+  float hash21(vec2 p) {
+    vec3 q = fract(vec3(p.xyx) * 0.1031);
+    q += dot(q, q.yzx + 33.33);
+    return fract((q.x + q.y) * q.z);
+  }
+  float noise21(vec2 p) {
+    vec2 i = floor(p);
+    vec2 f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(
+      mix(hash21(i), hash21(i + vec2(1.0, 0.0)), f.x),
+      mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), f.x),
+      f.y
+    );
+  }
+  /** 缓慢飘过的云影。 */
+  float cloudShade(vec2 at) {
+    vec2 p = at * 0.021 + vec2(time * 0.012, time * 0.005);
+    float c = noise21(p) * 0.65 + noise21(p * 2.3 + 11.0) * 0.35;
+    return 1.0 - 0.17 * smoothstep(0.52, 0.74, c) * breeze;
+  }
+  /** 点到矩形边框的距离，矩形内为负。 */
+  float toRect(vec2 at, vec4 rect) {
+    vec2 center = (rect.xy + rect.zw) * 0.5;
+    vec2 q = abs(at - center) - (rect.zw - rect.xy) * 0.5;
+    return max(q.x, q.y);
+  }
+  /** root 决定算不算地块内，整株草木和整个物件因此不会被边界切成两半。 */
+  vec3 stageLight(vec3 color, vec2 root, bool flatTop, float marks) {
+    vec2 at = vWorld.xz;
+    float px = max(length(vec2(dFdx(at.x), dFdy(at.x))), length(vec2(dFdx(at.y), dFdy(at.y))));
+    px = max(px, 1e-4);
+    float d = toRect(at, plot);
+    float outside = smoothstep(-0.02, 0.35, toRect(root, plot)) * focus;
+    float grey = dot(color, vec3(0.3, 0.58, 0.12));
+    color = mix(color, mix(vec3(grey), haze, 0.4), outside * 0.4);
+    color = mix(color, haze, smoothstep(180.0, 760.0, distance(cameraPosition, vWorld)) * 0.4);
+    if (marks < 0.5) return color;
+    if (grid > 0.0 && flatTop && d < 0.0) {
+      vec2 g = abs(fract(at - 0.5) - 0.5) / px;
+      float l = 1.0 - smoothstep(0.4, 1.3, min(g.x, g.y));
+      color = mix(color, line, l * 0.2 * grid * smoothstep(0.24, 0.07, px));
+    }
+    float w = max(0.07, px * 1.3);
+    float border = 1.0 - smoothstep(w, w + px * 1.2, abs(d));
+    color = mix(color, line, border * 0.92 * focus);
+    if (frameOn > 0.0) {
+      float f = toRect(at, frame);
+      float fw = max(0.16, px * 1.5);
+      color = mix(color, line, frameOn * 0.2 * step(f, 0.0));
+      color = mix(color, line, frameOn * (1.0 - smoothstep(fw, fw + px * 1.2, abs(f))));
+    }
+    return color;
+  }
+`;
+
+/** 给 Three.js 自带的材质接上公共参数。`patch` 再做各自的改动。 */
+export function onStage<T extends Material>(
+  material: T,
+  stage: Stage,
+  uniforms: Record<string, { value: unknown }>,
+  patch: (shader: { vertexShader: string; fragmentShader: string }) => void,
+): T {
+  material.onBeforeCompile = (shader) => {
+    Object.assign(shader.uniforms, stage, uniforms);
+    patch(shader);
+  };
+  return material;
+}
+
+/** 替换着色器里的一行 include。拼错名字时直接报错，不会悄悄失效。 */
+export function splice(source: string, chunk: string, replace: (include: string) => string): string {
+  const include = `#include <${chunk}>`;
+  if (!source.includes(include)) throw new Error(`着色器里没有 ${chunk}`);
+  return source.replace(include, () => replace(include));
+}
