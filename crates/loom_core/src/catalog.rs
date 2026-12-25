@@ -65,6 +65,8 @@ pub struct CatalogData {
     pub placeables: Vec<Placeable>,
     pub recipes: Vec<Recipe>,
     pub sources: Vec<Source>,
+    #[serde(skip)]
+    pub(crate) cached_content_digest: Option<crate::digest::ContentDigest>,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -425,17 +427,23 @@ impl Catalog {
                 }
             }
         }
-        let data = serde_json::from_value(raw)
+        let data: CatalogData = serde_json::from_value(raw)
             .map_err(|e| CatalogError::format(IssueCode::SchemaKeyMismatch, e.to_string()))?;
+        let mut data = data;
+        data.cached_content_digest = None;
         let catalog = Catalog(data);
         catalog.validate()?;
+        let digest = crate::digest::digest_catalog(&catalog);
+        let mut catalog = catalog;
+        catalog.0.cached_content_digest = Some(digest);
         Ok(catalog)
     }
     pub fn placeable(&self, id: &str) -> Option<&Placeable> {
         self.placeables.iter().find(|p| p.id == id)
     }
     pub fn content_digest(&self) -> crate::digest::ContentDigest {
-        crate::digest::digest_catalog(self)
+        self.cached_content_digest
+            .unwrap_or_else(|| crate::digest::digest_catalog(self))
     }
     pub fn validate(&self) -> Check {
         schema(

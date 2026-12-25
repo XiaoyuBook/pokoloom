@@ -336,6 +336,29 @@ impl IslandState {
         self.cells.len()
     }
 
+    /// Stable content digest used to bind candidates to this exact sandbox,
+    /// including sparse cell evidence, entities and landmarks.
+    pub(crate) fn content_digest(&self) -> crate::digest::ContentDigest {
+        let cells: Vec<_> = self
+            .cells
+            .iter()
+            .map(|(point, cell)| {
+                serde_json::json!({
+                    "point": point,
+                    "cell": cell,
+                })
+            })
+            .collect();
+        let value = serde_json::json!({
+            "island_id": self.island_id,
+            "revision": self.revision,
+            "landmarks": self.landmarks,
+            "cells": cells,
+            "entities": self.entities,
+        });
+        crate::digest::digest_value("pokoloom.island.v1", &value)
+    }
+
     /// Unrecorded cells always return `CellState::Unknown { evidence: None }`.
     pub fn cell(&self, at: IslandPoint) -> CellState {
         match self.cells.get(&at) {
@@ -426,6 +449,7 @@ impl IslandState {
         }
         let mut seen = BTreeSet::new();
         let mut invalidated_entities = BTreeSet::new();
+        let mut accepted = vec![false; observations.len()];
         for obs in observations {
             if !seen.insert(obs.at) {
                 return Err(IslandError::new(
@@ -434,20 +458,58 @@ impl IslandState {
                 ));
             }
             obs.evidence.validate()?;
+        }
+        for obs in observations {
             if obs.state == VisionCellState::Empty
                 && let Some(StoredCell::OccupiedKnown { entity_id }) = self.cells.get(&obs.at)
+                && obs.evidence.observed_at
+                    > stored_observed_at(self.cells.get(&obs.at).unwrap(), &self.entities)
             {
                 invalidated_entities.insert(entity_id.clone());
             }
         }
+        // Decide every observation against the pre-batch snapshot. Older evidence
+        // can never downgrade a newer state; equal timestamps are conservative
+        // ties (occupancy wins over Empty/Unknown), while equal-state evidence is
+        // last-delivery-wins.
+        for (index, obs) in observations.iter().enumerate() {
+            let Some(existing) = self.cells.get(&obs.at) else {
+                accepted[index] = true;
+                continue;
+            };
+            let existing_at = stored_observed_at(existing, &self.entities);
+            let incoming_at = obs.evidence.observed_at;
+            let existing_rank = stored_rank(existing);
+            let incoming_rank = vision_rank(obs.state);
+            if incoming_at < existing_at
+                || (incoming_at == existing_at && incoming_rank < existing_rank)
+            {
+                continue;
+            }
+            if obs.state == VisionCellState::Empty
+                && let StoredCell::OccupiedKnown { .. } = existing
+            {
+                if incoming_at > existing_at {
+                    accepted[index] = true;
+                }
+                continue;
+            }
+            if let StoredCell::OccupiedKnown { entity_id } = existing {
+                if obs.state == VisionCellState::Occupied
+                    && incoming_at > existing_at
+                    && invalidated_entities.contains(entity_id)
+                {
+                    accepted[index] = true;
+                }
+                continue;
+            }
+            accepted[index] = true;
+        }
 
         let mut changed = !invalidated_entities.is_empty();
         if !changed {
-            for obs in observations {
-                if matches!(
-                    self.cells.get(&obs.at),
-                    Some(StoredCell::OccupiedKnown { .. })
-                ) {
+            for (index, obs) in observations.iter().enumerate() {
+                if !accepted[index] {
                     continue;
                 }
                 let next_cell = vision_to_stored(obs.state, &obs.evidence);
@@ -472,12 +534,8 @@ impl IslandState {
             }
         }
 
-        for obs in observations {
-            if matches!(
-                self.cells.get(&obs.at),
-                Some(StoredCell::OccupiedKnown { .. })
-            ) {
-                // Keep existing OccupiedKnown untouched without refreshing its expiry.
+        for (index, obs) in observations.iter().enumerate() {
+            if !accepted[index] {
                 continue;
             }
             self.cells
@@ -610,7 +668,6 @@ impl IslandState {
         })
     }
 
-    #[cfg(debug_assertions)]
     fn invariants_hold(&self) -> bool {
         let mut expected_cells = BTreeMap::new();
         for (id, entity) in &self.entities {
@@ -637,6 +694,36 @@ impl IslandState {
             }
         }
         true
+    }
+}
+
+fn vision_rank(state: VisionCellState) -> u8 {
+    match state {
+        VisionCellState::Unknown => 0,
+        VisionCellState::Empty => 1,
+        VisionCellState::Occupied => 2,
+    }
+}
+
+fn stored_rank(cell: &StoredCell) -> u8 {
+    match cell {
+        StoredCell::Unknown { .. } => 0,
+        StoredCell::Empty { .. } => 1,
+        StoredCell::OccupiedUnknown { .. } => 2,
+        StoredCell::OccupiedKnown { .. } => 3,
+    }
+}
+
+fn stored_observed_at(cell: &StoredCell, entities: &BTreeMap<String, KnownEntity>) -> u64 {
+    match cell {
+        StoredCell::Unknown { evidence }
+        | StoredCell::Empty { evidence }
+        | StoredCell::OccupiedUnknown { evidence } => evidence.observed_at,
+        StoredCell::OccupiedKnown { entity_id } => entities
+            .get(entity_id)
+            .expect("known cell must reference an existing entity")
+            .evidence
+            .confirmed_at(),
     }
 }
 

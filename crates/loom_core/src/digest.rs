@@ -67,6 +67,10 @@ fn digest_domain_json(domain: &str, value: &Value) -> ContentDigest {
     hasher.finalize()
 }
 
+pub(crate) fn digest_value(domain: &str, value: &Value) -> ContentDigest {
+    digest_domain_json(domain, value)
+}
+
 fn feed_canonical_json(hasher: &mut Sha256, value: &Value) {
     match value {
         Value::Null => hasher.update(b"null"),

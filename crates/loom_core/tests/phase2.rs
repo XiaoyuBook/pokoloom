@@ -6,7 +6,8 @@ use loom_core::{
     Blueprint, CapabilityLevel, Catalog, CellClassification, CellState, ConfirmedPlacement,
     ConfirmedPlacementEvidence, ExecutionContext, ExecutionTarget, GridBox, InventorySnapshot,
     IslandPoint, IslandState, ItemStock, LandmarkAnchor, OperationCandidate, PlacementVerification,
-    Point, RotationDeg, StockCheck, VisionCellState, VisionEvidence, VisionObservation,
+    Point, ProjectionLimits, RotationDeg, StockCheck, VisionCellState, VisionEvidence,
+    VisionObservation,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -148,6 +149,7 @@ fn ground_10x10_resume_after_36_cells_and_vision_rescan_preserves_known() {
         catalog: &cat,
         island: &island,
         placement_anchor: anchor,
+        logical_time: 120,
     };
     let exec = candidate
         .authorize(ExecutionTarget::OfflineSimulation, &ctx)
@@ -416,6 +418,27 @@ fn multi_cell_entity_atomic_write_invalidation_and_attribute_conflicts() {
         CellState::OccupiedUnknown { .. }
     ));
 
+    // Older evidence never downgrades newer occupancy; equal timestamps are
+    // conservative ties as well.
+    let mut ordering = IslandState::new("vision-ordering").unwrap();
+    ordering
+        .apply_vision_observation(vision_obs(cell_a, VisionCellState::Occupied, 25, Some(100)))
+        .unwrap();
+    ordering
+        .apply_vision_observation(vision_obs(cell_a, VisionCellState::Empty, 12, Some(100)))
+        .unwrap();
+    assert!(matches!(
+        ordering.cell(cell_a),
+        CellState::OccupiedUnknown { evidence } if evidence.observed_at == 25
+    ));
+    ordering
+        .apply_vision_observation(vision_obs(cell_a, VisionCellState::Empty, 25, Some(100)))
+        .unwrap();
+    assert!(matches!(
+        ordering.cell(cell_a),
+        CellState::OccupiedUnknown { .. }
+    ));
+
     // Conflict causes: wrong placeable, wrong rotation, wrong paint, shifted anchor, must_be_empty.
     let mut conflict_island = IslandState::new("conflicts").unwrap();
     // bench-0 at (0,0,0) D0 paint #266C68 -> place wrong placeable at (0,0,0)
@@ -598,8 +621,21 @@ fn four_context_bindings_and_landmark_recalibration_invalidate_candidates() {
         catalog: &cat,
         island: &island,
         placement_anchor: anchor,
+        logical_time: 50,
     };
     candidate.verify_binding(&base_ctx).unwrap();
+    let mut backwards_ctx = base_ctx;
+    backwards_ctx.logical_time = 49;
+    assert_eq!(
+        candidate.verify_binding(&backwards_ctx).unwrap_err().code,
+        StateCode::InvalidEvidence.as_str()
+    );
+    let mut expired_ctx = base_ctx;
+    expired_ctx.logical_time = 201;
+    assert_eq!(
+        candidate.verify_binding(&expired_ctx).unwrap_err().code,
+        StateCode::InvalidEvidence.as_str()
+    );
     let exec = candidate
         .authorize(ExecutionTarget::Hardware, &base_ctx)
         .unwrap();
@@ -730,6 +766,23 @@ fn four_context_bindings_and_landmark_recalibration_invalidate_candidates() {
 }
 
 #[test]
+fn projection_enforces_configured_cell_limit() {
+    let bp = ground();
+    let cat = catalog();
+    let island = IslandState::new("projection-limit").unwrap();
+    let err = OperationCandidate::project_with_limits(
+        &bp,
+        &cat,
+        &island,
+        IslandPoint::new(0, 0, 0),
+        1,
+        ProjectionLimits { max_cells: 10 },
+    )
+    .unwrap_err();
+    assert_eq!(err.code, StateCode::ProjectionLimitExceeded.as_str());
+}
+
+#[test]
 fn capability_levels_enforce_view_only_and_offline_sample_gates() {
     let cat = catalog();
     let hw_cat = hardware_catalog();
@@ -758,6 +811,7 @@ fn capability_levels_enforce_view_only_and_offline_sample_gates() {
         catalog: &hw_cat,
         island: &island,
         placement_anchor: anchor,
+        logical_time: 50,
     };
     assert_eq!(
         vo_cand
@@ -790,6 +844,7 @@ fn capability_levels_enforce_view_only_and_offline_sample_gates() {
         catalog: &cat,
         island: &island,
         placement_anchor: anchor,
+        logical_time: 50,
     };
     assert_eq!(
         mis_cand
@@ -808,6 +863,7 @@ fn capability_levels_enforce_view_only_and_offline_sample_gates() {
         catalog: &cat,
         island: &island,
         placement_anchor: anchor,
+        logical_time: 50,
     };
     assert_eq!(
         off_cand
@@ -836,6 +892,7 @@ fn capability_levels_enforce_view_only_and_offline_sample_gates() {
         catalog: &hw_cat,
         island: &island,
         placement_anchor: anchor,
+        logical_time: 50,
     };
     assert_eq!(
         hw_cand
@@ -1253,6 +1310,7 @@ fn multi_cell_authorization_must_be_empty_blockers_and_paint_order() {
         catalog: &cat,
         island: &island,
         placement_anchor: anchor,
+        logical_time: 50,
     };
     let exec = cand
         .authorize(ExecutionTarget::OfflineSimulation, &ctx)
@@ -1285,6 +1343,7 @@ fn multi_cell_authorization_must_be_empty_blockers_and_paint_order() {
         catalog: &cat,
         island: &island,
         placement_anchor: anchor,
+        logical_time: 50,
     };
     let exec2 = cand2
         .authorize(ExecutionTarget::OfflineSimulation, &ctx2)
@@ -1312,6 +1371,7 @@ fn multi_cell_authorization_must_be_empty_blockers_and_paint_order() {
                     catalog: &cat,
                     island: &blocked,
                     placement_anchor: anchor,
+                    logical_time: 50,
                 }
             )
             .unwrap_err()
@@ -1367,6 +1427,7 @@ fn multi_cell_authorization_must_be_empty_blockers_and_paint_order() {
                     catalog: &cat,
                     island: &island,
                     placement_anchor: anchor,
+                    logical_time: 50,
                 }
             )
             .unwrap_err()

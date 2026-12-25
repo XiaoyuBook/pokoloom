@@ -52,6 +52,7 @@ define_codes!(StateCode {
     InvalidBlueprint => "invalid_blueprint",
     IslandIdMismatch => "island_id_mismatch",
     IslandRevisionMismatch => "island_revision_mismatch",
+    IslandDigestMismatch => "island_digest_mismatch",
     BlueprintDigestMismatch => "blueprint_digest_mismatch",
     CatalogIdMismatch => "catalog_id_mismatch",
     CatalogVersionMismatch => "catalog_version_mismatch",
@@ -60,7 +61,8 @@ define_codes!(StateCode {
     ViewOnlyNotExecutable => "view_only_not_executable",
     OfflineSampleHardwareForbidden => "offline_sample_hardware_forbidden",
     CandidateHasConflicts => "candidate_has_conflicts",
-    CandidateNeedsVerification => "candidate_needs_verification"
+    CandidateNeedsVerification => "candidate_needs_verification",
+    ProjectionLimitExceeded => "projection_limit_exceeded"
 });
 
 define_codes!(ProjectionReasonCode {

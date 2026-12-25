@@ -108,6 +108,20 @@ pub struct CandidateBinding {
     pub catalog_version: String,
     pub catalog_digest: ContentDigest,
     pub placement_anchor: IslandPoint,
+    pub island_digest: ContentDigest,
+    pub projected_at: u64,
+    pub valid_until: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProjectionLimits {
+    pub max_cells: u64,
+}
+
+impl Default for ProjectionLimits {
+    fn default() -> Self {
+        Self { max_cells: 262_144 }
+    }
 }
 
 /// Live context passed before executing or reusing a candidate.
@@ -117,6 +131,7 @@ pub struct ExecutionContext<'a> {
     pub catalog: &'a Catalog,
     pub island: &'a IslandState,
     pub placement_anchor: IslandPoint,
+    pub logical_time: u64,
 }
 
 /// Placement-only operation emitted for buildable targets. v1 never represents demolition.
@@ -160,6 +175,24 @@ impl OperationCandidate {
         placement_anchor: IslandPoint,
         logical_time: u64,
     ) -> Result<Self, CandidateError> {
+        Self::project_with_limits(
+            blueprint,
+            catalog,
+            island,
+            placement_anchor,
+            logical_time,
+            ProjectionLimits::default(),
+        )
+    }
+
+    pub fn project_with_limits(
+        blueprint: &Blueprint,
+        catalog: &Catalog,
+        island: &IslandState,
+        placement_anchor: IslandPoint,
+        logical_time: u64,
+        limits: ProjectionLimits,
+    ) -> Result<Self, CandidateError> {
         let report = blueprint.diagnose(catalog);
         if !report.errors.is_empty() {
             return Err(CandidateError::new(
@@ -177,6 +210,22 @@ impl OperationCandidate {
         let mut cells = Vec::new();
         let mut buildable_operations = Vec::new();
         let mut seen_cells = BTreeSet::new();
+        let mut inspected_cells = 0u64;
+        let mut inspect_one = || -> Result<(), CandidateError> {
+            inspected_cells = inspected_cells.checked_add(1).ok_or_else(|| {
+                CandidateError::new(
+                    StateCode::ProjectionLimitExceeded,
+                    "projection cell count overflow",
+                )
+            })?;
+            if inspected_cells > limits.max_cells {
+                return Err(CandidateError::new(
+                    StateCode::ProjectionLimitExceeded,
+                    "projection exceeds configured cell limit",
+                ));
+            }
+            Ok(())
+        };
 
         for (index, fill) in blueprint.fills.iter().enumerate() {
             check_box_projection(placement_anchor, &fill.bounds, bp_anchor)?;
@@ -190,6 +239,7 @@ impl OperationCandidate {
                 .cells()
                 .map_err(|e| CandidateError::new(StateCode::InvalidBlueprint, e.to_string()))?
             {
+                inspect_one()?;
                 let at = IslandPoint::project_blueprint_point(placement_anchor, &bp_pt, bp_anchor)?;
                 if !seen_cells.insert(at) {
                     return Err(CandidateError::new(
@@ -291,6 +341,7 @@ impl OperationCandidate {
             for dy in 0..size.height_y {
                 for dz in 0..size.depth_z {
                     for dx in 0..size.width_x {
+                        inspect_one()?;
                         let bp_pt = Point {
                             width_x: entity.at.width_x.checked_add(dx).ok_or_else(|| {
                                 CandidateError::new(
@@ -406,6 +457,7 @@ impl OperationCandidate {
             for height_y in min.height_y..end_y {
                 for depth_z in min.depth_z..end_z {
                     for width_x in min.width_x..end_x {
+                        inspect_one()?;
                         let bp_pt = Point {
                             width_x,
                             height_y,
@@ -449,6 +501,22 @@ impl OperationCandidate {
             }
         }
 
+        let valid_until = cells
+            .iter()
+            .filter_map(|cell| {
+                if !matches!(
+                    cell.classification,
+                    CellClassification::Buildable | CellClassification::Satisfied
+                ) {
+                    return None;
+                }
+                match island.cell(cell.at) {
+                    CellState::Empty { evidence } => evidence.valid_until,
+                    CellState::OccupiedKnown(entity) => entity.evidence.valid_until(),
+                    _ => None,
+                }
+            })
+            .min();
         let binding = CandidateBinding {
             island_id: island.island_id().to_owned(),
             island_revision: island.revision(),
@@ -457,6 +525,9 @@ impl OperationCandidate {
             catalog_version: catalog.catalog_version.clone(),
             catalog_digest: catalog.content_digest(),
             placement_anchor,
+            island_digest: island.content_digest(),
+            projected_at: logical_time,
+            valid_until,
         };
 
         Ok(Self {
@@ -611,6 +682,12 @@ fn verify_binding_impl(
             ),
         ));
     }
+    if ctx.island.content_digest() != binding.island_digest {
+        return Err(CandidateError::new(
+            StateCode::IslandDigestMismatch,
+            "island content changed since projection",
+        ));
+    }
     if ctx.blueprint.content_digest() != binding.blueprint_digest {
         return Err(CandidateError::new(
             StateCode::BlueprintDigestMismatch,
@@ -639,6 +716,21 @@ fn verify_binding_impl(
         return Err(CandidateError::new(
             StateCode::PlacementAnchorMismatch,
             "placement_anchor changed since projection",
+        ));
+    }
+    if ctx.logical_time < binding.projected_at {
+        return Err(CandidateError::new(
+            StateCode::InvalidEvidence,
+            "logical time moved backwards",
+        ));
+    }
+    if binding
+        .valid_until
+        .is_some_and(|until| ctx.logical_time > until)
+    {
+        return Err(CandidateError::new(
+            StateCode::InvalidEvidence,
+            "candidate evidence expired",
         ));
     }
     Ok(())
