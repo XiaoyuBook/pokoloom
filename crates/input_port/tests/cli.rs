@@ -158,7 +158,7 @@ fn the_other_board_runs_the_same_script() {
     assert!(text.contains("EasyCon") && text.contains("不会自动松键"));
     assert_eq!(text.matches("主机写入完成").count(), 2, "{text}");
     assert!(
-        text.contains("已停止；松键已写入串口，固件未确认"),
+        text.contains("线程已停止发令；松键已写入串口，固件未确认"),
         "{text}"
     );
     let (code, text) = run("mouse", "status\n");

@@ -538,11 +538,8 @@ fn hold_is_exact_and_actions_do_not_queue() {
     // Two button presses need a visible gap.
     r.request(&lease, place(1)).unwrap();
     r.run(ms(60));
-    assert_eq!(
-        r.request(&lease, place(2)),
-        Err(Error::Policy(PolicyError::TooSoon))
-    );
-    r.run(ms(15));
+    assert_eq!(r.request(&lease, place(2)), Err(Error::Busy));
+    r.run(ms(60));
     r.request(&lease, place(2)).unwrap();
 }
 

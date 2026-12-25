@@ -289,14 +289,21 @@ impl Key {
         if down == (self.down ^ (self.waiting % 2 == 1)) {
             return;
         }
+        if down {
+            if self.waiting == 0 {
+                self.active_seq = seq;
+            } else {
+                self.queued_seq = seq;
+            }
+        }
         self.waiting += 1;
-        self.queued_seq = seq;
         if down && lock_only {
             self.pending_lock_only = true;
         }
         // At most one press waits. A further one merges into it.
         if self.waiting > 2 + u8::from(self.down) {
-            self.waiting -= 2
+            self.waiting -= 2;
+            self.pending_lock_only = false;
         }
     }
     fn output(&mut self, written: bool, now: Duration, min_hold: Duration) -> bool {
@@ -409,7 +416,7 @@ impl Input {
             key.want(held.contains(button), !live, self.press_seq);
         }
     }
-    fn output(&mut self, written: PadState, now: Duration) -> PadState {
+    fn output(&mut self, written: PadState, now: Duration, opposite_directions: bool) -> PadState {
         self.tick(now);
         let min_hold = self.min_hold;
         let down = self.keys.iter_mut().zip(PadButton::ALL);
@@ -419,10 +426,14 @@ impl Input {
                     .then_some(button)
             })
             .collect();
-        for (a, b) in [
-            (PadButton::Up, PadButton::Down),
-            (PadButton::Left, PadButton::Right),
-        ] {
+        for (a, b) in (!opposite_directions)
+            .then_some([
+                (PadButton::Up, PadButton::Down),
+                (PadButton::Left, PadButton::Right),
+            ])
+            .into_iter()
+            .flatten()
+        {
             if buttons.contains(a) && buttons.contains(b) {
                 let ia = PadButton::ALL.iter().position(|x| *x == a).unwrap();
                 let ib = PadButton::ALL.iter().position(|x| *x == b).unwrap();
@@ -646,7 +657,10 @@ impl Desk {
     /// `written` is what it holds; presses are timed from their first write.
     pub fn output(&self, written: PadState, now: Duration) -> (PadState, bool) {
         let input = &mut self.lock().1;
-        (input.output(written, now), input.pending != (0, 0))
+        (
+            input.output(written, now, self.capabilities.opposite_directions),
+            input.pending != (0, 0),
+        )
     }
     pub fn locks(&self, now: Duration) -> Vec<Lock> {
         let input = &mut self.lock().1;

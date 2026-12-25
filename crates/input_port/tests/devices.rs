@@ -632,7 +632,7 @@ fn the_sides_exclude_each_other_and_change_only_through_neutral<B: Board>() {
         let action = during(&r.link, || lease.steer(stick(100))).unwrap();
         r.advance(60);
         assert!(r.last().tilted);
-        r.advance(60);
+        r.advance(120);
         assert_eq!(action.wait().outcome, Outcome::Completed);
         during(&r.link, || lease.release()).unwrap();
         let lease = r.take().unwrap();

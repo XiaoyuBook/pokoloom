@@ -251,10 +251,11 @@ fn report(closed: Closed) -> u8 {
     if closed.release == StopResult::Unconfirmed {
         complain!("{}", release_text(closed.release));
     }
-    if closed.reason == CloseReason::Stopped {
-        return 0;
-    }
     match closed {
+        Closed {
+            reason: CloseReason::Stopped,
+            release: StopResult::HostWritten | StopResult::FirmwareProcessed,
+        } => 0,
         Closed {
             release: StopResult::Unconfirmed,
             ..
@@ -655,14 +656,7 @@ mod tests {
             CloseReason::Unresponsive,
         ] {
             let code = |release| report(Closed { reason, release });
-            assert_eq!(
-                code(StopResult::Unconfirmed),
-                if reason == CloseReason::Stopped {
-                    0
-                } else {
-                    UNCONFIRMED
-                }
-            );
+            assert_eq!(code(StopResult::Unconfirmed), UNCONFIRMED);
             let expected = if reason == CloseReason::Stopped {
                 0
             } else {

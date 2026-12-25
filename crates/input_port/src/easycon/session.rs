@@ -311,6 +311,9 @@ impl Session {
         if !(self.owner.as_ref()).is_some_and(|id| Arc::ptr_eq(id, &lease.0)) {
             return Err(Error::StaleLease);
         }
+        if self.state == State::Releasing {
+            return Err(Error::Busy);
+        }
         if self.state != State::Ready {
             return Err(Error::NotReady);
         }
@@ -586,9 +589,7 @@ impl Session {
             }
             return;
         }
-        if !matches!(self.state, State::Ready | State::Releasing)
-            || self.next == Some(Step::ReleaseAgain)
-        {
+        if self.state != State::Ready || self.next == Some(Step::ReleaseAgain) {
             return;
         }
         let left = |a: &Action| a.deadline.saturating_sub(now);
@@ -601,11 +602,7 @@ impl Session {
                 self.events.push_back(Event::Skipped(action.receipt));
             }
         } else if self.action.as_ref().is_some_and(|a| left(a).is_zero()) {
-            if self.action.as_ref().is_some_and(|action| !action.button) {
-                self.begin_release()
-            } else {
-                self.next = Some(Step::Release)
-            }
+            self.begin_release()
         }
     }
     /// The next change to the manual state, or a repetition that is due.
@@ -656,20 +653,20 @@ impl Session {
             Some(Step::ManualAgain) => {
                 let manual = self.manual.as_mut()?;
                 if !manual.owned || manual.settling {
+                    manual.repeat_pending = false;
                     (Step::Release, manual::PadState::default())
                 } else {
-                    let mut current = pad::expressible(
+                    let current = pad::expressible(
                         manual.desk.output(manual.written, self.now).0,
                         manual.written,
                     );
-                    if manual.repeat_pending && current == manual.written {
-                        current = manual.repeat;
-                    }
                     if manual.repeat_pending && current == manual.repeat {
                         (Step::ManualAgain, current)
                     } else if current.is_neutral() {
+                        manual.repeat_pending = false;
                         (Step::Release, manual::PadState::default())
                     } else if current != manual.repeat {
+                        manual.repeat_pending = false;
                         manual.repeat = current;
                         (Step::Manual, current)
                     } else {
@@ -838,11 +835,9 @@ impl Session {
                 if self.action.as_ref().is_none_or(|a| a.button) {
                     self.last_button_release_at = Some(self.now)
                 }
-                if self.action.as_ref().is_some_and(|action| !action.button) {
+                if self.action.is_some() {
                     self.state = State::Releasing;
                     self.waiting = Some((Wait::Release, self.now.saturating_add(REPLY_WINDOW)));
-                } else if self.action.is_some() {
-                    self.finish(ReleaseResult::HostWritten);
                 } else if self.manual.as_ref().is_some_and(|m| m.settling) {
                     self.waiting = Some((Wait::Settle, self.now.saturating_add(REPLY_WINDOW)))
                 }
