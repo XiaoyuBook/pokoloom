@@ -36,6 +36,8 @@ pub enum Cause {
     LinkLost,
     /// The device or the port did not answer in time.
     Timeout,
+    /// The device is busy with a script of its own and refuses input.
+    DeviceBusy,
     /// The program itself failed.
     Internal,
 }
@@ -47,8 +49,9 @@ impl From<Fault> for Cause {
             Fault::Configuration | Fault::CounterRollback => Self::DeviceChanged,
             Fault::Limits => Self::Limits,
             Fault::Malformed | Fault::MoveCount | Fault::UnexpectedReply => Self::Protocol,
-            Fault::Write | Fault::Disconnected => Self::LinkLost,
-            Fault::Timeout => Self::Timeout,
+            Fault::Write | Fault::Disconnected | Fault::Open | Fault::Read => Self::LinkLost,
+            Fault::Timeout | Fault::Handshake => Self::Timeout,
+            Fault::Refused => Self::DeviceBusy,
         }
     }
 }

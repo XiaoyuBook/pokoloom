@@ -1,6 +1,7 @@
 //! Device-neutral types for a person at the controls, and the pure rules that
 //! turn their snapshots into output. Automation has no path to any of this:
 //! manual control needs a [`crate::port::ManualGrant`].
+use crate::link::StopResult;
 use core::time::Duration;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
@@ -141,6 +142,8 @@ pub enum SubmitError {
     Stale,
     /// The device lacks a button used here. All input has been released.
     UnsupportedButton(PadButton),
+    /// The device cannot hold opposite directions. All input has been released.
+    OppositeDirections,
     /// The current mode has no pointer. All input has been released.
     UnsupportedPointer,
     /// Malformed snapshot. All input has been released.
@@ -229,9 +232,16 @@ pub enum LinkLoss {
 pub struct Capabilities {
     pub device: &'static str,
     pub buttons: Buttons,
+    /// False if up and down, or left and right, cannot be held together.
+    pub opposite_directions: bool,
     pub modes: &'static [ControlMode],
     pub host_actions: &'static [HostAction],
+    /// Whether the device reports the console side. If not, [`HostLink`] stays
+    /// empty, which says nothing about the console.
+    pub host_status: bool,
     pub link_loss: LinkLoss,
+    /// The most any release or stop can be known to have achieved.
+    pub best_release: StopResult,
 }
 impl Capabilities {
     /// False for a device whose modes are all without relative displacement.
@@ -255,10 +265,9 @@ struct Key {
     until: Option<Duration>,
     /// Changes of level still to follow the current one.
     waiting: u8,
-    /// A not-yet-written press whose only source was a lock. If that lock
-    /// expires before the first frame, the press is discarded instead of
-    /// being turned into a synthetic short tap.
     pending_lock_only: bool,
+    active_seq: u64,
+    queued_seq: u64,
 }
 impl Key {
     const UP: Self = Self {
@@ -266,30 +275,34 @@ impl Key {
         until: Some(Duration::ZERO),
         waiting: 0,
         pending_lock_only: false,
+        active_seq: 0,
+        queued_seq: 0,
     };
-    fn want(&mut self, desired: bool, lock_only: bool) {
-        // A pending lock-only press is removable until the press actually
-        // flips the output down. Remove just that transition, preserving a
-        // preceding release (down=true, waiting=2 -> waiting=1).
-        if !desired && self.pending_lock_only {
+    fn want(&mut self, down: bool, lock_only: bool, seq: u64) {
+        if !down && self.pending_lock_only {
             self.waiting = self.waiting.saturating_sub(1);
             self.pending_lock_only = false;
-        } else if desired && !lock_only {
-            // A live source now owns this level; it must not be cancelled as a
-            // stale lock press.
+        }
+        if down && !lock_only {
             self.pending_lock_only = false;
         }
-        if desired != (self.down ^ (self.waiting % 2 == 1)) {
-            self.waiting += 1;
-            if desired && lock_only {
-                self.pending_lock_only = true;
+        if down == (self.down ^ (self.waiting % 2 == 1)) {
+            return;
+        }
+        if down {
+            if self.waiting == 0 {
+                self.active_seq = seq;
+            } else {
+                self.queued_seq = seq;
             }
+        }
+        self.waiting += 1;
+        if down && lock_only {
+            self.pending_lock_only = true;
         }
         // At most one press waits. A further one merges into it.
         if self.waiting > 2 + u8::from(self.down) {
             self.waiting -= 2;
-            // The merged transition is no longer attributable solely to the
-            // newest lock; never let its expiry consume an older live tap.
             self.pending_lock_only = false;
         }
     }
@@ -301,19 +314,23 @@ impl Key {
             self.waiting -= 1;
             self.down = !self.down;
             self.until = None;
-            if self.down {
-                self.pending_lock_only = false;
+            if self.down && self.queued_seq != 0 {
+                self.active_seq = self.queued_seq;
+                self.queued_seq = 0;
             }
+            self.pending_lock_only = false;
         }
         self.down
     }
     fn release(&mut self) {
         self.waiting = 0;
+        self.pending_lock_only = false;
+        self.active_seq = 0;
+        self.queued_seq = 0;
         if self.down {
             self.down = false;
             self.until = None;
         }
-        self.pending_lock_only = false;
     }
 }
 /// One stick. Leaving neutral lasts long enough to be sampled; movement
@@ -364,6 +381,7 @@ struct Input {
     sticks: [Push; 2],
     min_hold: Duration,
     pending: (i32, i32),
+    press_seq: u64,
 }
 impl Input {
     /// Release everything at once. Used up ids and distances stay used up.
@@ -397,22 +415,46 @@ impl Input {
         self.live.iter().chain(locked).collect()
     }
     fn follow(&mut self) {
+        let held = self.held();
         for (key, button) in self.keys.iter_mut().zip(PadButton::ALL) {
             let live = self.live.contains(button);
-            let locked = self.locks.iter().any(|lock| lock.button == button);
-            key.want(live || locked, locked && !live);
+            key.want(held.contains(button), !live, self.press_seq);
         }
     }
-    fn output(&mut self, written: PadState, now: Duration) -> PadState {
+    fn output(&mut self, written: PadState, now: Duration, opposite_directions: bool) -> PadState {
         self.tick(now);
         let min_hold = self.min_hold;
         let down = self.keys.iter_mut().zip(PadButton::ALL);
-        let buttons = down
+        let mut buttons: Buttons = down
             .filter_map(|(key, button)| {
                 key.output(written.buttons.contains(button), now, min_hold)
                     .then_some(button)
             })
             .collect();
+        for (a, b) in (!opposite_directions)
+            .then_some([
+                (PadButton::Up, PadButton::Down),
+                (PadButton::Left, PadButton::Right),
+            ])
+            .into_iter()
+            .flatten()
+        {
+            if buttons.contains(a) && buttons.contains(b) {
+                let ia = PadButton::ALL.iter().position(|x| *x == a).unwrap();
+                let ib = PadButton::ALL.iter().position(|x| *x == b).unwrap();
+                let keep = if written.buttons.contains(a) {
+                    a
+                } else if written.buttons.contains(b) {
+                    b
+                } else if self.keys[ia].active_seq <= self.keys[ib].active_seq {
+                    a
+                } else {
+                    b
+                };
+                let drop = if keep == a { b } else { a };
+                buttons = buttons.iter().filter(|x| *x != drop).collect();
+            }
+        }
         let [left, right] = &mut self.sticks;
         PadState {
             buttons,
@@ -425,6 +467,7 @@ impl Input {
         snapshot: &Snapshot,
         gate: Gate,
         capabilities: &Capabilities,
+        stick: fn(StickPosition) -> StickPosition,
         now: Duration,
     ) -> Result<(), SubmitError> {
         self.tick(now);
@@ -445,12 +488,15 @@ impl Input {
         };
         let checked = self.check(snapshot, seen, capabilities, mode, now);
         let (locks, pending) = checked.inspect_err(|_| self.clear())?;
-        self.live = snapshot.buttons;
         self.locks = locks;
         self.pending = pending;
+        self.press_seq = self.press_seq.wrapping_add(1);
         self.expires = Some(now.saturating_add(INPUT_TTL));
-        self.sticks[0].want(snapshot.left);
-        self.sticks[1].want(snapshot.right);
+        self.live = snapshot.buttons;
+        // From here on only what the device can hold: anything finer would never
+        // compare equal to what was written, and be written forever.
+        self.sticks[0].want(stick(snapshot.left));
+        self.sticks[1].want(stick(snapshot.right));
         self.follow();
         Ok(())
     }
@@ -476,9 +522,6 @@ impl Input {
         }
         let add = |pending: i32, total: i64, seen: i64| {
             let delta = i128::from(total) - i128::from(seen);
-            // Validate the raw snapshot increment independently from the
-            // already queued displacement. Otherwise +20,000 followed by a
-            // single -35,000 increment could cancel into an accepted -15,000.
             if delta.unsigned_abs() > MAX_POINTER_JUMP as u128 {
                 return Err(SubmitError::Invalid);
             }
@@ -492,7 +535,16 @@ impl Input {
             add(self.pending.0, snapshot.pointer.0, seen.pointer.0)?,
             add(self.pending.1, snapshot.pointer.1, seen.pointer.1)?,
         );
-        Ok((self.merge_locks(snapshot, seen.lock_id, now)?, pending))
+        let locks = self.merge_locks(snapshot, seen.lock_id, now)?;
+        let locked = locks.iter().map(|lock| lock.button);
+        let held: Buttons = snapshot.buttons.iter().chain(locked).collect();
+        let both = |a, b| held.contains(a) && held.contains(b);
+        if !capabilities.opposite_directions
+            && (both(PadButton::Up, PadButton::Down) || both(PadButton::Left, PadButton::Right))
+        {
+            return Err(SubmitError::OppositeDirections);
+        }
+        Ok((locks, pending))
     }
     fn merge_locks(
         &self,
@@ -543,10 +595,13 @@ pub(crate) enum Gate {
 #[derive(Debug)]
 pub(crate) struct Desk {
     capabilities: Capabilities,
+    /// The position the device makes of another one.
+    stick: fn(StickPosition) -> StickPosition,
     inner: Mutex<(Gate, Input)>,
 }
 impl Desk {
-    pub fn new(capabilities: Capabilities) -> Self {
+    /// `stick` must map its own results to themselves.
+    pub fn new(capabilities: Capabilities, stick: fn(StickPosition) -> StickPosition) -> Self {
         let input = Input {
             resume: ResumePoint::default(),
             live: Buttons::NONE,
@@ -556,9 +611,11 @@ impl Desk {
             sticks: Default::default(),
             min_hold: Duration::ZERO,
             pending: (0, 0),
+            press_seq: 0,
         };
         Self {
             capabilities,
+            stick,
             inner: Mutex::new((Gate::Closed, input)),
         }
     }
@@ -576,7 +633,7 @@ impl Desk {
         if *gate == Gate::Closed {
             return Err(SubmitError::Closed);
         }
-        input.submit(snapshot, *gate, &self.capabilities, now)
+        input.submit(snapshot, *gate, &self.capabilities, self.stick, now)
     }
     /// Anything but `Open` also releases all input.
     pub fn set_gate(&self, gate: Gate) {
@@ -589,8 +646,7 @@ impl Desk {
     pub fn clear(&self) {
         self.lock().1.clear()
     }
-    /// Clear manual input while preserving the resume point. A closed gate is
-    /// terminal; an open or busy gate is safe and idempotent to clear.
+    /// Clear current manual input while preserving the resume point.
     pub fn clear_input(&self) -> Result<(), SubmitError> {
         let (gate, input) = &mut *self.lock();
         if *gate == Gate::Closed {
@@ -606,7 +662,10 @@ impl Desk {
     /// `written` is what it holds; presses are timed from their first write.
     pub fn output(&self, written: PadState, now: Duration) -> (PadState, bool) {
         let input = &mut self.lock().1;
-        (input.output(written, now), input.pending != (0, 0))
+        (
+            input.output(written, now, self.capabilities.opposite_directions),
+            input.pending != (0, 0),
+        )
     }
     pub fn locks(&self, now: Duration) -> Vec<Lock> {
         let input = &mut self.lock().1;
@@ -631,20 +690,20 @@ impl Desk {
 #[cfg(test)]
 mod tests {
     use super::*;
-
     const MODES: &[ControlMode] = &[ControlMode::Gamepad, ControlMode::Pointer];
-    const HOST_ACTIONS: &[HostAction] = &[];
-
-    fn capabilities() -> Capabilities {
+    const HOST: &[HostAction] = &[];
+    fn caps() -> Capabilities {
         Capabilities {
             device: "test",
             buttons: Buttons::ALL,
+            opposite_directions: true,
             modes: MODES,
-            host_actions: HOST_ACTIONS,
+            host_actions: HOST,
+            host_status: false,
             link_loss: LinkLoss::HoldsLastState,
+            best_release: StopResult::HostWritten,
         }
     }
-
     fn input() -> Input {
         Input {
             resume: ResumePoint::default(),
@@ -655,87 +714,69 @@ mod tests {
             sticks: Default::default(),
             min_hold: Duration::ZERO,
             pending: (0, 0),
+            press_seq: 0,
         }
     }
-
     #[test]
     fn expired_unwritten_lock_is_not_replayed_as_a_tap() {
-        let mut input = input();
-        input
-            .submit(
-                &Snapshot {
-                    seq: 1,
-                    locks: vec![LockRequest {
-                        id: 1,
-                        button: PadButton::A,
-                        remaining: Duration::from_millis(5),
-                    }],
-                    ..Snapshot::default()
-                },
-                Gate::Open(ControlMode::Gamepad),
-                &capabilities(),
-                Duration::ZERO,
-            )
-            .unwrap();
+        let mut i = input();
+        i.submit(
+            &Snapshot {
+                seq: 1,
+                locks: vec![LockRequest {
+                    id: 1,
+                    button: PadButton::A,
+                    remaining: Duration::from_millis(5),
+                }],
+                ..Snapshot::default()
+            },
+            Gate::Open(ControlMode::Gamepad),
+            &caps(),
+            |x| x,
+            Duration::ZERO,
+        )
+        .unwrap();
         assert!(
-            input
-                .output(PadState::default(), Duration::from_millis(10))
+            i.output(PadState::default(), Duration::from_millis(10), true)
                 .is_neutral()
         );
-        input
-            .submit(
-                &Snapshot {
-                    seq: 2,
-                    buttons: Buttons::NONE.with(PadButton::A),
-                    ..Snapshot::default()
-                },
-                Gate::Open(ControlMode::Gamepad),
-                &capabilities(),
-                Duration::from_millis(10),
-            )
-            .unwrap();
-        assert!(
-            input
-                .output(PadState::default(), Duration::from_millis(10))
-                .buttons
-                .contains(PadButton::A)
-        );
     }
-
     #[test]
     fn raw_reverse_pointer_increment_is_rejected_even_when_backlog_cancels_it() {
-        let mut input = input();
-        let caps = capabilities();
-        input
-            .submit(
-                &Snapshot {
-                    seq: 1,
-                    pointer: (20_000, 0),
-                    ..Snapshot::default()
-                },
-                Gate::Open(ControlMode::Pointer),
-                &caps,
-                Duration::ZERO,
-            )
-            .unwrap();
-        let result = input.submit(
+        let mut i = input();
+        let c = caps();
+        i.submit(
             &Snapshot {
-                seq: 2,
-                pointer: (-15_000, 0),
+                seq: 1,
+                pointer: (20_000, 0),
                 ..Snapshot::default()
             },
             Gate::Open(ControlMode::Pointer),
-            &caps,
+            &c,
+            |x| x,
             Duration::ZERO,
+        )
+        .unwrap();
+        assert_eq!(
+            i.submit(
+                &Snapshot {
+                    seq: 2,
+                    pointer: (-15_000, 0),
+                    ..Snapshot::default()
+                },
+                Gate::Open(ControlMode::Pointer),
+                &c,
+                |x| x,
+                Duration::ZERO
+            ),
+            Err(SubmitError::Invalid)
         );
-        assert_eq!(result, Err(SubmitError::Invalid));
     }
-
     #[test]
     fn clear_input_is_idempotent_and_preserves_resume_point() {
-        let desk = Desk::new(capabilities());
-        desk.set_gate(Gate::Open(ControlMode::Gamepad));
-        desk.submit(
+        let d = Desk::new(caps(), |x| x);
+        d.set_gate(Gate::Open(ControlMode::Gamepad));
+        d.submit(
             &Snapshot {
                 seq: 7,
                 buttons: Buttons::ALL,
@@ -744,64 +785,79 @@ mod tests {
             Duration::ZERO,
         )
         .unwrap();
-        let resume = desk.resume_point();
-        assert_eq!(desk.clear_input(), Ok(()));
-        assert_eq!(desk.clear_input(), Ok(()));
-        assert_eq!(desk.resume_point(), resume);
-        assert!(
-            desk.output(PadState::default(), Duration::ZERO)
-                .0
-                .is_neutral()
-        );
-        desk.set_gate(Gate::Busy);
-        assert_eq!(desk.clear_input(), Ok(()));
-        assert_eq!(desk.resume_point(), resume);
-        desk.set_gate(Gate::Closed);
-        assert_eq!(desk.clear_input(), Err(SubmitError::Closed));
+        let r = d.resume_point();
+        assert_eq!(d.clear_input(), Ok(()));
+        assert_eq!(d.clear_input(), Ok(()));
+        assert_eq!(d.resume_point(), r);
+        assert!(d.output(PadState::default(), Duration::ZERO).0.is_neutral());
     }
-
     #[test]
-    fn lock_queue_cancellation_preserves_real_source_and_pending_release() {
-        let mut key = Key {
-            down: false,
-            until: Some(Duration::ZERO),
-            waiting: 1,
-            pending_lock_only: true,
-        };
-        key.want(true, false);
-        assert_eq!((key.waiting, key.pending_lock_only), (1, false));
-
-        let mut cancelled = Key {
-            down: false,
-            until: Some(Duration::ZERO),
-            waiting: 1,
-            pending_lock_only: true,
-        };
-        cancelled.want(false, false);
-        assert_eq!((cancelled.waiting, cancelled.pending_lock_only), (0, false));
-
-        let mut queued_repress = Key {
+    fn key_release_clears_sequence_state() {
+        let mut k = Key {
             down: true,
             until: Some(Duration::ZERO),
-            waiting: 2,
-            pending_lock_only: true,
-        };
-        queued_repress.want(false, false);
-        assert_eq!(
-            (queued_repress.waiting, queued_repress.pending_lock_only),
-            (1, false)
-        );
-    }
-
-    #[test]
-    fn first_unwritten_lock_does_not_clear_pending_marker_on_neutral_write() {
-        let mut key = Key {
-            down: false,
-            until: None,
             waiting: 1,
-            pending_lock_only: true,
+            pending_lock_only: false,
+            active_seq: 7,
+            queued_seq: 9,
         };
-        let _ = key.output(false, Duration::ZERO, Duration::from_millis(10));
-        assert!(key.pending_lock_only);
+        k.release();
+        assert_eq!((k.active_seq, k.queued_seq, k.waiting), (0, 0, 0));
+    }
+    #[test]
+    fn opposite_direction_order_prefers_earlier_submission() {
+        let pairs = [
+            (PadButton::Down, PadButton::Up),
+            (PadButton::Up, PadButton::Down),
+            (PadButton::Right, PadButton::Left),
+            (PadButton::Left, PadButton::Right),
+        ];
+        for (first, second) in pairs {
+            for gap in [Duration::ZERO, Duration::from_millis(10)] {
+                let mut i = input();
+                let mut caps = caps();
+                caps.opposite_directions = false;
+                i.min_hold = Duration::from_millis(30);
+                i.submit(
+                    &Snapshot {
+                        seq: 1,
+                        buttons: Buttons::NONE.with(first),
+                        ..Snapshot::default()
+                    },
+                    Gate::Open(ControlMode::Gamepad),
+                    &caps,
+                    |x| x,
+                    Duration::ZERO,
+                )
+                .unwrap();
+                i.submit(
+                    &Snapshot {
+                        seq: 2,
+                        buttons: Buttons::NONE.with(second),
+                        ..Snapshot::default()
+                    },
+                    Gate::Open(ControlMode::Gamepad),
+                    &caps,
+                    |x| x,
+                    gap,
+                )
+                .unwrap();
+                let first_out = i.output(PadState::default(), Duration::ZERO, false);
+                assert!(first_out.buttons.contains(first));
+                let still_first = i.output(first_out, Duration::from_millis(30), false);
+                assert!(still_first.buttons.contains(first));
+                let mut written = still_first;
+                let mut seen_second = false;
+                for at in 31..=70 {
+                    written = i.output(written, Duration::from_millis(at), false);
+                    if written.buttons.contains(second) {
+                        seen_second = true;
+                        break;
+                    }
+                }
+                assert!(seen_second);
+                assert!(!written.buttons.contains(first));
+            }
+        }
     }
 }

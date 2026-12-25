@@ -1,7 +1,9 @@
 //! EasyCon serial packets: seven data bits per byte, high bit ends a packet.
 //! Only reports and the hello command exist here; flashing, scripts and
 //! pairing are deliberately not representable.
-use super::manual::{Buttons, Hat, PadState, StickPos};
+#[cfg(test)]
+use super::pad::{Buttons, Hat};
+use super::pad::{PadState, StickPos};
 use crate::{Frame, policy::Stick};
 
 pub(super) const BAUD_RATES: [u32; 2] = [115_200, 9_600];
@@ -18,18 +20,23 @@ pub(super) fn hello() -> Frame {
     Frame(vec![0xA5, 0xA5, 0x81])
 }
 
-/// Policy sticks point up for positive `y`; the wire grows downwards.
+impl StickPos {
+    /// Input points up for positive `y`; the wire grows downwards.
+    pub fn scaled(x: i32, y: i32, full: i32) -> Self {
+        let axis = |v: i32| {
+            let span = if v < 0 { 128 } else { 127 };
+            let half = if v < 0 { -full } else { full } / 2;
+            (128 + (v * span + half) / full).clamp(0, 255) as u8
+        };
+        Self {
+            x: axis(x),
+            y: axis(-y),
+        }
+    }
+}
 /// `None` when the deflection is too small to leave the center.
 pub(super) fn stick(s: Stick) -> Option<StickPos> {
-    let axis = |v: i32| {
-        let span = if v < 0 { 128 } else { 127 };
-        let half = if v < 0 { -AXIS_FULL } else { AXIS_FULL } / 2;
-        (128 + (v * span + half) / AXIS_FULL).clamp(0, 255) as u8
-    };
-    let pos = StickPos {
-        x: axis(s.x.into()),
-        y: axis(-i32::from(s.y)),
-    };
+    let pos = StickPos::scaled(s.x.into(), s.y.into(), AXIS_FULL);
     (pos != StickPos::CENTER).then_some(pos)
 }
 
@@ -54,6 +61,7 @@ impl PadState {
         Frame(frame)
     }
 
+    #[cfg(test)]
     /// Rejects a misplaced end marker, reserved button bits and unknown hats.
     pub fn decode(frame: [u8; 8]) -> Option<Self> {
         if frame[..7].iter().any(|byte| byte & 0x80 != 0) || frame[7] & 0x80 == 0 {
@@ -78,7 +86,7 @@ impl PadState {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{manual::PadButton, sim::SimEasyCon};
+    use super::super::{pad::PadButton, sim::SimEasyCon};
     use super::*;
     use core::time::Duration;
 

@@ -1,18 +1,15 @@
 //! The only thread that touches the serial port. All protocol decisions belong
-//! to `Session`; this loop supplies time, bytes and results, and stops first.
+//! to the device; this loop supplies time, bytes and results, and stops first.
 use crate::{
-    ReceivedLine,
-    manual::{ActionError, Desk},
-    manual_session::{self, ManualSession, Operation},
+    device::{Device, Event, Operation, Side},
+    link::{
+        self, DisconnectCapability, Fault, Io, PendingOpen, PendingWrite, StopResult, WriteResult,
+    },
+    manual::{ActionError, Capabilities, Desk},
     policy::{Request, Route},
     port::{CloseReason, Closed, Error, Info, Outcome, Receipt, Reply, Shared, Timebase},
     serial::{SERIAL_TIMEOUT, SerialTransport, WriteCommit},
-    session::{
-        self, DisconnectCapability, Event, Fault, PendingWrite, Session, State, StopResult,
-        WriteResult,
-    },
     status::{LinkState, ManualStatus, Owner, Status},
-    twinjoy::BAUD_RATE,
 };
 use std::{
     io,
@@ -24,7 +21,7 @@ use std::{
 /// Upper bound on how long a quiet or chatty line can delay a stop, refresh or release.
 const POLL: Duration = Duration::from_millis(2);
 
-/// After an unconfirmed exchange, replies this old belong to nobody.
+/// After a release the device did not confirm, replies this old belong to nobody.
 const DRAIN: Duration = Duration::from_millis(250);
 
 type Answer<T, E = Error> = Reply<Result<T, E>>;
@@ -47,102 +44,30 @@ struct Pending {
     done: Reply<Receipt>,
 }
 
-/// What the loop needs from whichever side currently runs the device.
-trait Protocol {
-    fn next_write(&mut self, now: Duration) -> Option<PendingWrite>;
-    fn on_write_result(&mut self, id: u64, result: WriteResult, now: Duration);
-    fn on_line(&mut self, line: ReceivedLine, now: Duration);
-    fn stop(&mut self, now: Duration);
-    fn disconnect(&mut self);
-    /// Verified and open for requests.
-    fn ready(&self) -> bool;
-    /// The release sequence is over and nothing more will be written.
-    fn finished(&self) -> bool;
-    fn is_stop_write(&self, id: u64) -> bool;
-    fn cancel_unsubmitted_write(&mut self, id: u64) -> bool;
-}
-impl Protocol for Session {
-    fn next_write(&mut self, now: Duration) -> Option<PendingWrite> {
-        self.next_write(now)
-    }
-    fn on_write_result(&mut self, id: u64, result: WriteResult, now: Duration) {
-        self.on_write_result(id, result, now)
-    }
-    fn on_line(&mut self, line: ReceivedLine, now: Duration) {
-        self.on_line(self.generation(), line, now)
-    }
-    fn stop(&mut self, now: Duration) {
-        self.stop(self.generation(), now);
-    }
-    fn disconnect(&mut self) {
-        self.disconnect(self.generation())
-    }
-    fn ready(&self) -> bool {
-        self.state() == State::Ready
-    }
-    fn finished(&self) -> bool {
-        matches!(
-            self.state(),
-            State::Disconnected | State::Stopped(_) | State::Invalid(_)
-        )
-    }
-    fn is_stop_write(&self, id: u64) -> bool {
-        self.is_stop_write(id)
-    }
-    fn cancel_unsubmitted_write(&mut self, id: u64) -> bool {
-        self.cancel_unsubmitted_write(self.generation(), id)
-    }
-}
-impl Protocol for ManualSession {
-    fn next_write(&mut self, now: Duration) -> Option<PendingWrite> {
-        self.next_write(now)
-    }
-    fn on_write_result(&mut self, id: u64, result: WriteResult, now: Duration) {
-        self.on_write_result(id, result, now)
-    }
-    fn on_line(&mut self, line: ReceivedLine, now: Duration) {
-        self.on_line(line, now)
-    }
-    fn stop(&mut self, now: Duration) {
-        self.stop(now)
-    }
-    fn disconnect(&mut self) {
-        self.disconnect()
-    }
-    fn ready(&self) -> bool {
-        self.is_ready()
-    }
-    fn finished(&self) -> bool {
-        self.is_off()
-    }
-    fn is_stop_write(&self, id: u64) -> bool {
-        self.is_stop_write(id)
-    }
-    fn cancel_unsubmitted_write(&mut self, id: u64) -> bool {
-        self.cancel_unsubmitted_write(id)
-    }
-}
-
-/// The two sides that can run the device, never both. `active` decides.
-pub(crate) struct Sessions {
-    pub automation: Option<Session>,
-    pub manual: Option<ManualSession>,
-    pub route: Option<Route>,
-}
-#[derive(Clone, Copy, Eq, PartialEq)]
-enum Side {
-    Automation,
-    Manual,
-}
 /// Start this side next, and hand its lease to whoever asked for it.
 struct Handover {
     to: Side,
     reply: Option<Answer<()>>,
 }
 
+/// Performed by the transport right now, with an unknown result.
+#[derive(Clone, Copy)]
+enum Outstanding {
+    Open(u64),
+    Write(u64),
+}
+
 pub(crate) struct Worker<T> {
-    sessions: Sessions,
-    active: Side,
+    device: Box<dyn Device>,
+    capabilities: Capabilities,
+    route: Option<Route>,
+    /// Name of the port, which only the device decides to open.
+    port: String,
+    /// Tag of the handle being read.
+    link: u64,
+    opened: bool,
+    /// Why the port did not open.
+    open_error: Option<io::ErrorKind>,
     transport: T,
     time: Timebase,
     shared: Arc<Shared>,
@@ -153,35 +78,37 @@ pub(crate) struct Worker<T> {
     handover: Option<Handover>,
     /// Waiting for the side just started to become ready.
     joining: Option<Answer<()>>,
-    lease: Option<session::Lease>,
+    /// Automation holds its lease.
+    leased: bool,
     /// At most one request, held only while a periodic status check finishes.
     pending: Option<Pending>,
     action: Option<Reply<Receipt>>,
     operating: Option<Answer<(), ActionError>>,
-    /// HandoffCenter barrier for an automation lease that is still settling.
+    /// Reply held while the device completes a release barrier.
     release_reply: Option<Answer<()>>,
-    /// Set while the transport owns a frame whose result is unknown.
-    writing: Option<u64>,
+    release_deferred: bool,
+    outstanding: Option<Outstanding>,
     fault: Option<Fault>,
     release: Option<StopResult>,
 }
 impl<T: SerialTransport> Worker<T> {
     pub fn new(
-        sessions: Sessions,
+        device: Box<dyn Device>,
+        route: Option<Route>,
         transport: T,
         time: Timebase,
         shared: Arc<Shared>,
         desk: Arc<Desk>,
         commands: Receiver<Command>,
     ) -> Self {
-        let active = if sessions.manual.is_some() {
-            Side::Manual
-        } else {
-            Side::Automation
-        };
         Self {
-            sessions,
-            active,
+            device,
+            capabilities: desk.capabilities(),
+            route,
+            port: String::new(),
+            link: 0,
+            opened: false,
+            open_error: None,
             transport,
             time,
             connection: shared.connection(),
@@ -190,23 +117,27 @@ impl<T: SerialTransport> Worker<T> {
             commands,
             handover: None,
             joining: None,
-            lease: None,
+            leased: false,
             pending: None,
             action: None,
             operating: None,
             release_reply: None,
-            writing: None,
+            release_deferred: false,
+            outstanding: None,
             fault: None,
             release: None,
         }
     }
-    pub fn run(mut self, port: &str) {
-        let mut reason = match catch_unwind(AssertUnwindSafe(|| self.open(port))) {
-            Ok(Ok(())) => None,
-            Ok(Err(error)) => Some(CloseReason::Open(error.kind())),
-            Err(_) => Some(CloseReason::Panicked),
+    pub fn run(mut self, port: String) {
+        self.port = port;
+        let side = if self.device.supports(Side::Manual) {
+            Side::Manual
+        } else {
+            Side::Automation
         };
-        if reason.is_none() && catch_unwind(AssertUnwindSafe(|| self.drive())).is_err() {
+        let mut reason = None;
+        let work = AssertUnwindSafe(|| self.start(side).then(|| self.drive()));
+        if catch_unwind(work).is_err() {
             reason = Some(CloseReason::Panicked);
             // A second panic leaves `release` unset, which reads as Unconfirmed.
             let _ = catch_unwind(AssertUnwindSafe(|| {
@@ -218,62 +149,26 @@ impl<T: SerialTransport> Worker<T> {
         // Published after closing, so the caller can reopen the port at once.
         self.shared.close(Closed {
             reason: reason
-                .or(self.fault.map(CloseReason::Fault))
+                .or(self.fault.map(|fault| match self.open_error {
+                    // Otherwise something may have been sent before.
+                    Some(kind) if fault == Fault::Open && !self.opened => CloseReason::Open(kind),
+                    _ => CloseReason::Fault(fault),
+                }))
                 .unwrap_or(CloseReason::Stopped),
             release: self.release.unwrap_or(StopResult::Unconfirmed),
         });
     }
-    fn open(&mut self, port: &str) -> io::Result<()> {
-        let deadline = self.time.instant() + SERIAL_TIMEOUT;
-        self.transport.open(port, BAUD_RATE, deadline)?;
-        self.transport
-            .clear_input(self.time.instant() + SERIAL_TIMEOUT)?;
-        self.start(self.active)
-    }
     /// The previous side has finished, and no reply to it is in transit.
-    fn start(&mut self, side: Side) -> io::Result<()> {
-        let now = self.time.now();
-        self.active = side;
+    fn start(&mut self, side: Side) -> bool {
         self.fault = None;
         self.release = None;
-        match (side, &mut self.sessions) {
-            (
-                Side::Automation,
-                Sessions {
-                    automation: Some(session),
-                    ..
-                },
-            ) => {
-                session
-                    .connect(now)
-                    .map_err(|_| io::ErrorKind::ResourceBusy)?;
-            }
-            (
-                Side::Manual,
-                Sessions {
-                    manual: Some(session),
-                    ..
-                },
-            ) => session.start(now),
-            _ => return Err(io::ErrorKind::Unsupported.into()),
-        }
-        Ok(())
-    }
-    fn protocol(&mut self) -> &mut dyn Protocol {
-        let session: Option<&mut dyn Protocol> = match self.active {
-            Side::Automation => self.sessions.automation.as_mut().map(|s| s as _),
-            Side::Manual => self.sessions.manual.as_mut().map(|s| s as _),
-        };
-        session.expect("the active side was started")
+        self.device.start(side, self.time.now()).is_ok()
     }
     /// Runs until the active side has finished its own release sequence, also
     /// after a fault, and then hands over if that was the point of stopping.
     fn drive(&mut self) {
         loop {
-            while !self.protocol().finished() {
-                if self.shared.stop_requested() {
-                    self.emergency_stop();
-                }
+            while !self.device.finished() {
                 self.turn();
                 self.publish();
             }
@@ -299,26 +194,30 @@ impl<T: SerialTransport> Worker<T> {
             self.emergency_stop()
         }
         let now = self.time.now();
-        if self.shared.stop_requested() {
-            self.emergency_stop();
-        }
-        let write = self.protocol().next_write(now);
+        let io = self.device.next_io(now);
         self.drain_events();
-        if let Some(write) = write {
-            self.write(write)
-        } else if !self.protocol().finished() {
-            self.read()
+        match io {
+            Some(Io::Open(open)) => self.open(open),
+            Some(Io::Write(write)) => self.write(write),
+            None if self.device.finished() => {}
+            None => self.read(),
         }
     }
     /// False if the connection has to end here.
     fn hand_over(&mut self) -> bool {
         if self.shared.stop_requested() {
+            self.emergency_stop();
             return false;
         }
-        let next = match (self.handover.take(), &self.sessions.manual) {
-            (Some(next), _) => next,
+        if !self.device.restartable() {
+            return false;
+        }
+        let manual_waits =
+            self.device.side() == Side::Automation && self.device.supports(Side::Manual);
+        let next = match self.handover.take() {
+            Some(next) => next,
             // Automation did not qualify. That is no reason to disconnect.
-            (None, Some(_)) if self.joining.is_some() && self.active == Side::Automation => {
+            None if self.joining.is_some() && manual_waits => {
                 let cause = self
                     .fault
                     .map_or(Error::Closed, |f| Error::NotReady(f.into()));
@@ -340,7 +239,7 @@ impl<T: SerialTransport> Worker<T> {
             return false;
         }
         self.joining = next.reply;
-        self.start(next.to).is_ok()
+        self.start(next.to)
     }
     fn discard_old_replies(&mut self) -> bool {
         let until = self.time.now() + DRAIN;
@@ -348,10 +247,9 @@ impl<T: SerialTransport> Worker<T> {
             if self.shared.stop_requested() {
                 return false;
             }
-            let deadline = self.time.instant() + POLL;
-            if self.transport.read_line_deadline(deadline).is_err()
-                && !self.transport.is_connected()
-            {
+            // The side that asked is finished, so the device drops these lines,
+            // but it keeps the start of one that is still arriving.
+            if self.receive().is_none() {
                 self.fault = Some(Fault::Disconnected);
                 self.release = None;
                 return false;
@@ -360,82 +258,65 @@ impl<T: SerialTransport> Worker<T> {
         true
     }
     fn stop(&mut self) {
-        if let Some(pending) = self.pending.take() {
-            pending.reply.send(Err(Error::Closed));
-        }
-        if let Some(reply) = self.release_reply.take() {
-            reply.send(Err(Error::Closed));
-        }
         let now = self.time.now();
-        self.protocol().stop(now);
+        self.device.stop(now);
         self.drain_events();
     }
+    fn emergency_stop(&mut self) {
+        self.handover = None;
+        self.joining = None;
+        self.pending = None;
+        self.release_reply = None;
+        self.release_deferred = false;
+        self.stop();
+    }
     fn try_deferred_release(&mut self) {
-        if self.release_reply.is_none() || self.action.is_some() {
+        if !self.release_deferred || self.action.is_some() {
             return;
         }
-        let Some(lease) = self.lease.as_ref() else {
-            if let Some(reply) = self.release_reply.take() {
-                reply.send(Err(Error::Closed));
-            }
-            return;
+        let result = if self.leased {
+            self.device.begin_release(self.time.now())
+        } else {
+            Err(link::Error::NotReady)
         };
-        let Some(session) = self.sessions.automation.as_mut() else {
-            if let Some(reply) = self.release_reply.take() {
-                reply.send(Err(Error::Closed));
-            }
-            return;
-        };
-        session.tick(self.time.now());
-        if session.state() != State::Ready {
-            self.lease = None;
-            if let Some(reply) = self.release_reply.take() {
-                reply.send(Err(Error::Closed));
-            }
-            return;
-        }
-        if !session.has_owner() {
-            self.lease = None;
-            if let Some(reply) = self.release_reply.take() {
-                reply.send(Ok(()));
-            }
-            return;
-        }
-        match session.begin_release(lease) {
+        match result {
             Ok(true) => {
-                self.lease = None;
+                self.leased = false;
+                self.release_deferred = false;
                 if let Some(reply) = self.release_reply.take() {
                     reply.send(Ok(()));
                 }
             }
             Ok(false) => {}
             Err(error) => {
+                self.release_deferred = false;
                 if let Some(reply) = self.release_reply.take() {
                     reply.send(Err(error.into()));
                 }
             }
         }
     }
-    /// Stop the active side without creating a handover. This is the only
-    /// path used by the out-of-band emergency latch.
-    fn emergency_stop(&mut self) {
-        self.handover = None;
-        self.joining = None;
-        self.stop();
-    }
     fn stop_after_panic(&mut self) {
-        // An unknown write may have left half a line in the device, which is
-        // what `Failed` means: the session then ends that line before releasing.
+        // An unknown write may have left half a frame in the device, which is
+        // what `Failed` means: the device then makes up for it when releasing.
+        // An unknown open leaves no handle that could carry a release.
         self.handover = None;
         self.joining = None;
-        if let Some(id) = self.writing.take() {
-            let now = self.time.now();
-            self.protocol()
-                .on_write_result(id, WriteResult::Failed, now)
+        let now = self.time.now();
+        match self.outstanding.take() {
+            Some(Outstanding::Open(id)) => self.device.on_open_result(id, false, now),
+            Some(Outstanding::Write(id)) => {
+                self.device.on_write_result(id, WriteResult::Failed, now)
+            }
+            None => {}
         }
         self.stop()
     }
-    fn leave_for(&mut self, to: Side, reply: Answer<()>) {
+    fn change_to(&mut self, to: Side, reply: Answer<()>) {
+        if self.device.switch(to, self.time.now()) {
+            self.joining = Some(reply);
+            return self.drain_events();
+        }
         self.handover = Some(Handover {
             to,
             reply: Some(reply),
@@ -443,59 +324,36 @@ impl<T: SerialTransport> Worker<T> {
         self.stop()
     }
     fn acquire(&mut self, reply: Answer<()>) {
-        if self.handover.is_some() || self.joining.is_some() || self.release_reply.is_some() {
+        if self.handover.is_some() || self.joining.is_some() {
             return reply.send(Err(Error::Busy));
         }
-        match (self.active, &mut self.sessions) {
-            (
-                _,
-                Sessions {
-                    automation: None, ..
-                },
-            ) => reply.send(Err(Error::NotConfigured)),
-            (
-                Side::Automation,
-                Sessions {
-                    automation: Some(session),
-                    ..
-                },
-            ) => {
-                let result = session.acquire().map(|lease| self.lease = Some(lease));
+        if !self.device.supports(Side::Automation) {
+            return reply.send(Err(Error::NotConfigured));
+        }
+        match self.device.manual() {
+            None => {
+                let result = self.device.acquire();
+                self.leased |= result.is_ok();
                 reply.send(result.map_err(Error::from))
             }
-            (
-                Side::Manual,
-                Sessions {
-                    manual: Some(manual),
-                    ..
-                },
-            ) if manual.is_owned() => reply.send(Err(Error::Busy)),
-            (Side::Manual, _) => self.leave_for(Side::Automation, reply),
+            Some(manual) if manual.owned => reply.send(Err(Error::Busy)),
+            Some(_) => self.change_to(Side::Automation, reply),
         }
     }
     fn acquire_manual(&mut self, reply: Answer<()>) {
-        let automation_busy =
-            self.lease.is_some() || self.action.is_some() || self.pending.is_some();
-        if self.handover.is_some()
-            || self.joining.is_some()
-            || self.release_reply.is_some()
-            || automation_busy
-        {
+        let automation_busy = self.leased || self.action.is_some() || self.pending.is_some();
+        if self.handover.is_some() || self.joining.is_some() || automation_busy {
             return reply.send(Err(Error::Busy));
         }
-        match (self.active, &mut self.sessions.manual) {
-            (Side::Manual, Some(manual)) => {
-                if manual.is_owned() {
-                    reply.send(Err(Error::Busy))
-                } else if manual.acquire() {
-                    reply.send(Ok(()))
-                } else {
-                    // Still starting, after automation did not qualify.
-                    self.joining = Some(reply)
-                }
-            }
-            (Side::Automation, Some(_)) => self.leave_for(Side::Manual, reply),
-            (_, None) => reply.send(Err(Error::NotConfigured)),
+        if !self.device.supports(Side::Manual) {
+            return reply.send(Err(Error::NotConfigured));
+        }
+        match self.device.manual() {
+            Some(manual) if manual.owned => reply.send(Err(Error::Busy)),
+            Some(_) if self.device.acquire_manual() => reply.send(Ok(())),
+            // Still starting, after automation did not qualify, or releasing.
+            Some(_) => self.joining = Some(reply),
+            None => self.change_to(Side::Manual, reply),
         }
     }
     /// The side just started is ready; give its lease to whoever waited for it.
@@ -503,19 +361,16 @@ impl<T: SerialTransport> Worker<T> {
         let Some(reply) = self.joining.take() else {
             return;
         };
-        match self.active {
+        match self.device.side() {
             Side::Automation => self.acquire(reply),
             Side::Manual => self.acquire_manual(reply),
         }
     }
     fn operate(&mut self, operation: Operation, reply: Option<Answer<(), ActionError>>) {
         let now = self.time.now();
-        let result = match (self.active, &mut self.sessions.manual) {
-            (Side::Manual, Some(manual)) if operation == Operation::Neutralize => {
-                manual.release(now).then_some(()).ok_or(ActionError::Busy)
-            }
-            (Side::Manual, Some(manual)) => manual.operate(operation, now),
-            _ => Err(ActionError::Closed),
+        let result = match self.device.side() {
+            Side::Manual => self.device.operate(operation, now),
+            Side::Automation => Err(ActionError::Closed),
         };
         match (result, reply) {
             (Ok(()), reply) => self.operating = reply,
@@ -529,13 +384,23 @@ impl<T: SerialTransport> Worker<T> {
         match self.commands.try_recv() {
             Ok(Command::Acquire(reply)) => self.acquire(reply),
             Ok(Command::AcquireManual(reply)) => self.acquire_manual(reply),
-            Ok(Command::ReleaseManual(reply)) => self.operate(Operation::Neutralize, reply),
-            Ok(Command::Operate(operation, reply)) => self.operate(operation, Some(reply)),
-            Ok(Command::Poll) => {
-                if let Some(manual) = &mut self.sessions.manual {
-                    manual.poll_soon()
+            Ok(Command::ReleaseManual(reply)) => {
+                if self.shared.stop_requested() {
+                    if let Some(reply) = reply {
+                        reply.send(Err(ActionError::Closed));
+                    }
+                } else {
+                    self.operate(Operation::Neutralize, reply)
                 }
             }
+            Ok(Command::Operate(operation, reply)) => {
+                if self.shared.stop_requested() {
+                    reply.send(Err(ActionError::Closed));
+                } else {
+                    self.operate(operation, Some(reply))
+                }
+            }
+            Ok(Command::Poll) => self.device.poll_soon(),
             Ok(Command::Release(reply)) => {
                 if self.shared.stop_requested() {
                     if let Some(reply) = reply {
@@ -543,31 +408,24 @@ impl<T: SerialTransport> Worker<T> {
                     }
                     return;
                 }
-                if self.release_reply.is_some() {
-                    if let Some(reply) = reply {
-                        reply.send(Err(Error::Busy));
-                    }
-                    return;
-                }
-                let result = match (self.lease.as_ref(), &mut self.sessions.automation) {
-                    (Some(_), _) if self.action.is_some() => {
+                let result = match self.leased {
+                    true if self.action.is_some() => {
                         self.stop();
                         Err(Error::Busy)
                     }
-                    (Some(lease), Some(session)) => match session.begin_release(lease) {
+                    true => match self.device.begin_release(self.time.now()) {
                         Ok(true) => {
-                            self.lease = None;
+                            self.leased = false;
                             Ok(())
                         }
                         Ok(false) => {
-                            if let Some(reply) = reply {
-                                self.release_reply = Some(reply);
-                            }
+                            self.release_reply = reply;
+                            self.release_deferred = true;
                             return;
                         }
                         Err(error) => Err(error.into()),
                     },
-                    _ => Err(Error::Closed),
+                    false => Err(Error::Closed),
                 };
                 if let Some(reply) = reply {
                     reply.send(result)
@@ -596,21 +454,19 @@ impl<T: SerialTransport> Worker<T> {
             return;
         };
         let now = self.time.now();
-        // The stop latch may be raised while reading the clock. Reject the
-        // request before handing it to Session; no action may cross this gate.
         if self.shared.stop_requested() {
             pending.reply.send(Err(Error::Closed));
             self.emergency_stop();
             return;
         }
-        let result = match (&self.lease, &mut self.sessions.automation) {
-            (Some(lease), Some(session)) => session.request(lease, pending.request, now),
-            _ => Err(session::Error::StaleLease),
+        let result = match self.leased {
+            true => self.device.request(pending.request, now),
+            false => Err(link::Error::StaleLease),
         };
         match result {
             // No action is running, so this is only the periodic status check.
             // Its reply timeout bounds the wait; the caller is blocked meanwhile.
-            Err(session::Error::Busy) => self.pending = Some(pending),
+            Err(link::Error::Busy) => self.pending = Some(pending),
             Ok(id) => {
                 self.action = Some(pending.done);
                 pending.reply.send(Ok((self.connection, id)))
@@ -619,24 +475,42 @@ impl<T: SerialTransport> Worker<T> {
         }
         self.drain_events();
     }
+    fn open(&mut self, open: PendingOpen) {
+        self.outstanding = Some(Outstanding::Open(open.open_id));
+        self.link = open.link;
+        self.transport.close();
+        let deadline = self.time.epoch + open.deadline;
+        let opened = self
+            .transport
+            .open(&self.port, open.baud_rate, deadline)
+            .and_then(|()| {
+                let deadline = self.time.instant() + SERIAL_TIMEOUT;
+                self.transport.clear_input(deadline)
+            });
+        self.outstanding = None;
+        match &opened {
+            Ok(()) => self.opened = true,
+            Err(error) => self.open_error = Some(error.kind()),
+        }
+        let now = self.time.now();
+        self.device
+            .on_open_result(open.open_id, opened.is_ok(), now);
+        self.drain_events();
+    }
     fn write(&mut self, write: PendingWrite) {
-        self.writing = Some(write.write_id);
-        // The stop latch is checked immediately before transport submission;
-        // only a release frame already in flight may cross that gate.
-        let stop_write = self.protocol().is_stop_write(write.write_id);
+        self.outstanding = Some(Outstanding::Write(write.write_id));
         let result =
             match self
                 .transport
                 .write_if(write.frame, self.time.epoch + write.deadline, &|| {
-                    !self.shared.stop_requested() || stop_write
+                    !self.shared.stop_requested() || self.device.is_stop_write(write.write_id)
                 }) {
+                Ok(WriteCommit::Submitted) => WriteResult::Written,
                 Ok(WriteCommit::Rejected) => {
-                    self.writing = None;
-                    self.protocol().cancel_unsubmitted_write(write.write_id);
-                    self.emergency_stop();
+                    let _ = self.device.cancel_unsubmitted_write(write.write_id);
+                    self.outstanding = None;
                     return;
                 }
-                Ok(WriteCommit::Submitted) => WriteResult::Written,
                 Err(error)
                     if error.kind() == io::ErrorKind::TimedOut
                         && !self.transport.is_connected() =>
@@ -647,95 +521,85 @@ impl<T: SerialTransport> Worker<T> {
                 Err(_) if !self.transport.is_connected() => WriteResult::Disconnected,
                 Err(_) => WriteResult::Failed,
             };
-        self.writing = None;
+        self.outstanding = None;
         let now = self.time.now();
-        self.protocol().on_write_result(write.write_id, result, now);
+        self.device.on_write_result(write.write_id, result, now);
         self.drain_events();
     }
-    fn read(&mut self) {
-        let result = self
-            .transport
-            .read_line_deadline(self.time.instant() + POLL);
+    /// One read, always reported. `None` once the handle is gone.
+    fn receive(&mut self) -> Option<()> {
+        let from = self.time.now();
+        let mut buffer = [0; 256];
+        let result = self.transport.read(&mut buffer, self.time.instant() + POLL);
         let now = self.time.now();
+        let link = self.link;
         match result {
-            Ok(line) => self.protocol().on_line(line, now),
-            Err(_) if !self.transport.is_connected() => self.protocol().disconnect(),
+            Ok(count) if count > 0 => self.device.on_bytes(link, &buffer[..count], from, now),
+            // Some drivers return nothing instead of failing.
+            _ if !self.transport.is_connected() => return None,
             Err(error)
                 if matches!(
                     error.kind(),
                     io::ErrorKind::TimedOut
                         | io::ErrorKind::WouldBlock
                         | io::ErrorKind::Interrupted
-                ) => {}
-            // Unreadable but still open: the release can be written even though
-            // replies are lost. Bytes that are not UTF-8 are a malformed reply.
-            Err(_) => self.protocol().on_line(ReceivedLine(vec![0xff]), now),
+                ) =>
+            {
+                self.device.on_bytes(link, &[], from, now)
+            }
+            // The end of the stream, or broken reads on an open port.
+            _ => self.device.read_failed(link, now),
+        }
+        Some(())
+    }
+    fn read(&mut self) {
+        if self.receive().is_none() {
+            self.device.disconnect(self.link)
         }
         self.drain_events();
     }
-    /// Called after every session step, so `state` still belongs to the event.
+    /// Called after every step, so the device's state still belongs to the event.
     fn drain_events(&mut self) {
-        while let Some((event, state)) = self
-            .sessions
-            .automation
-            .as_mut()
-            .and_then(|s| s.next_event().map(|event| (event, s.state())))
-        {
+        while let Some(event) = self.device.next_event() {
             match event {
                 Event::Ready => self.ready(),
                 Event::PointerMayBeAsleep => self.shared.pointer_may_be_asleep(),
-                Event::MoveAccepted(receipt) => self.finish(receipt, Outcome::MoveAccepted),
-                Event::Finished(receipt) => {
-                    let outcome = if state == State::Ready {
-                        Outcome::Completed
-                    } else {
-                        Outcome::Interrupted
-                    };
-                    self.finish(receipt, outcome)
-                }
-                Event::Invalid(fault) => self.fault = Some(fault),
-                Event::Stopped(result) => self.ended(result),
-            }
-        }
-        while let Some(event) = self.sessions.manual.as_mut().and_then(|s| s.next_event()) {
-            match event {
-                manual_session::Event::Ready => self.ready(),
-                manual_session::Event::OperationDone(result) => {
+                Event::Finished(receipt, outcome) => self.finish(receipt, outcome),
+                Event::OperationDone(result) => {
                     if let Some(reply) = self.operating.take() {
                         reply.send(result)
                     }
                 }
-                manual_session::Event::Invalid(fault) => self.fault = Some(fault),
-                manual_session::Event::Stopped(result) => self.ended(result),
+                Event::Invalid(fault) => self.fault = Some(fault),
+                Event::Stopped(result) => {
+                    self.release = Some(result);
+                    self.leased = false;
+                }
             }
         }
     }
     fn ready(&mut self) {
-        let report_period = match (self.active, &self.sessions.automation) {
-            (Side::Automation, Some(session)) => session.report_period(),
-            _ => None,
-        };
         self.shared.ready(Info {
             connection: self.connection,
-            route: self.sessions.route,
-            report_period,
+            capabilities: self.capabilities,
+            route: self.route,
+            report_period: self.device.report_period(),
             capability: DisconnectCapability::HostTimedOnly,
         });
         // A release the previous side could not confirm: starting up has.
         if let Some(reply) = self.operating.take() {
-            reply.send(Ok(()))
+            reply.send(if self.shared.stop_requested() {
+                Err(ActionError::Closed)
+            } else {
+                Ok(())
+            })
         }
         self.join();
     }
-    fn ended(&mut self, result: StopResult) {
-        self.release = Some(result);
-        self.lease = None;
-    }
     fn publish(&mut self) {
-        let ready = self.protocol().ready() && self.handover.is_none();
-        let manual = self.sessions.manual.as_ref();
-        let manual = manual.filter(|_| self.active == Side::Manual);
-        let owned = manual.is_some_and(ManualSession::is_owned);
+        let ready = self.device.ready() && self.handover.is_none();
+        let manual = self.device.manual();
+        let owned = manual.as_ref().is_some_and(|manual| manual.owned);
         self.shared.publish(Status {
             version: 0,
             connection: self.connection,
@@ -745,23 +609,23 @@ impl<T: SerialTransport> Worker<T> {
                 false if ready => LinkState::Ready,
                 false => LinkState::Switching,
             },
-            owner: match self.lease {
-                Some(_) => Owner::Automation,
-                None if owned => Owner::Manual,
-                None => Owner::None,
+            owner: match self.leased {
+                true => Owner::Automation,
+                false if owned => Owner::Manual,
+                false => Owner::None,
             },
-            manual: manual.map(|session| ManualStatus {
-                capabilities: self.desk.capabilities(),
-                mode: session.mode(),
-                host: session.host(),
-                held: session.written(),
+            manual: manual.map(|manual| ManualStatus {
+                capabilities: self.capabilities,
+                mode: manual.mode,
+                host: manual.host,
+                held: manual.held,
                 live: self.desk.is_live(),
                 locks: self.time.locks(&self.desk),
-                pointer_may_be_asleep: session.pointer_may_be_asleep(),
+                pointer_may_be_asleep: manual.pointer_may_be_asleep,
             }),
         });
     }
-    fn finish(&mut self, receipt: session::Receipt, outcome: Outcome) {
+    fn finish(&mut self, receipt: link::Receipt, outcome: Outcome) {
         if let Some(done) = self.action.take() {
             let first_active_frame_written_at = receipt
                 .first_active_frame_written_at
@@ -782,14 +646,15 @@ impl<T: SerialTransport> Worker<T> {
 mod tests {
     use super::*;
     use crate::{
+        device::TwinJoy,
         manual::Desk,
         policy::{Button, Limits, PlaceTap},
-        port::{Clock, Timebase},
+        port::Clock,
         sim::SimLink,
     };
     use std::{
         sync::{
-            Arc,
+            Arc, OnceLock,
             atomic::{AtomicBool, Ordering},
             mpsc,
         },
@@ -799,13 +664,15 @@ mod tests {
     #[derive(Clone)]
     struct StopOnClock {
         link: SimLink,
-        shared: Arc<Shared>,
+        shared: Arc<OnceLock<Arc<Shared>>>,
         armed: Arc<AtomicBool>,
     }
     impl Clock for StopOnClock {
         fn now(&self) -> Instant {
-            if self.armed.swap(false, Ordering::SeqCst) {
-                self.shared.request_stop();
+            if self.armed.swap(false, Ordering::SeqCst)
+                && let Some(shared) = self.shared.get()
+            {
+                shared.request_stop();
             }
             self.link.now()
         }
@@ -814,57 +681,48 @@ mod tests {
     #[test]
     fn start_pending_stop_during_clock_read_rejects_without_accepting() {
         let link = SimLink::manual(Duration::from_millis(15));
-        let shared = Arc::new(Shared::new());
+        let shared_slot = Arc::new(OnceLock::new());
         let armed = Arc::new(AtomicBool::new(false));
         let clock = StopOnClock {
             link: link.clone(),
-            shared: shared.clone(),
+            shared: shared_slot.clone(),
             armed: armed.clone(),
         };
-        let session = Session::new(
-            Route::Controller,
-            Limits {
-                place_button: Button::A,
-                place_hold: Duration::from_millis(45),
-                max_move: Duration::from_secs(1),
-                max_axis: 900,
-                max_nudge: 12000,
-                mouse_gain: 240,
-            },
-        )
-        .unwrap();
+        let time = Timebase::new(clock);
+        let shared = Arc::new(Shared::new(time.clone()));
+        shared_slot.set(shared.clone()).unwrap();
+        let limits = Limits {
+            place_button: Button::A,
+            place_hold: Duration::from_millis(45),
+            max_move: Duration::from_secs(1),
+            max_axis: 900,
+            max_nudge: 12000,
+            mouse_gain: 240,
+        };
+        let device = Box::new(TwinJoy::new(Some((Route::Controller, limits)), None).unwrap());
         let (_tx, rx) = mpsc::channel();
-        let desk = Arc::new(Desk::new(crate::manual_session::CAPABILITIES));
+        let desk = Arc::new(Desk::new(TwinJoy::CAPABILITIES, TwinJoy::stick));
         let mut worker = Worker::new(
-            Sessions {
-                automation: Some(session),
-                manual: None,
-                route: Some(Route::Controller),
-            },
+            device,
+            Some(Route::Controller),
             link.transport(),
-            Timebase::new(clock),
+            time,
             shared.clone(),
             desk,
             rx,
         );
-        worker.open("sim").unwrap();
-        while worker.sessions.automation.as_ref().unwrap().state() == State::Connecting {
+        worker.port = "sim".into();
+        assert!(worker.start(Side::Automation));
+        while !worker.device.ready() {
             let now = worker.time.now();
-            if let Some(write) = worker.protocol().next_write(now) {
-                worker.write(write);
-            } else {
-                worker.read();
+            match worker.device.next_io(now) {
+                Some(Io::Open(open)) => worker.open(open),
+                Some(Io::Write(write)) => worker.write(write),
+                None => worker.read(),
             }
         }
-        worker.lease = Some(
-            worker
-                .sessions
-                .automation
-                .as_mut()
-                .unwrap()
-                .acquire()
-                .unwrap(),
-        );
+        worker.device.acquire().unwrap();
+        worker.leased = true;
         let reply = Reply::new(&shared);
         let waiter = reply.waiter();
         worker.pending = Some(Pending {
@@ -875,17 +733,11 @@ mod tests {
         armed.store(true, Ordering::SeqCst);
         worker.start_pending();
         assert_eq!(waiter.wait(Duration::ZERO).unwrap(), Err(Error::Closed));
-        assert_eq!(
-            worker.sessions.automation.as_ref().unwrap().state(),
-            State::Stopping
-        );
-        let next = worker
-            .sessions
-            .automation
-            .as_mut()
-            .unwrap()
-            .next_write(worker.time.now())
-            .unwrap();
+        assert!(!worker.device.ready());
+        assert!(worker.action.is_none());
+        let Some(Io::Write(next)) = worker.device.next_io(worker.time.now()) else {
+            panic!("expected emergency-stop neutral frame");
+        };
         assert_eq!(next.frame.0, b"D 0 0 0 0 0 0\n");
     }
 }

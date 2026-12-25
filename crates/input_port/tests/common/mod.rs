@@ -1,6 +1,6 @@
 //! A simulated board behind a transport that fails on demand.
 #![allow(dead_code)] // Not every test binary needs every trap.
-use input_port::{Frame, ReceivedLine, port::Clock, serial::SerialTransport, sim::*};
+use input_port::{Frame, port::Clock, serial::SerialTransport, sim::*};
 use std::{
     io,
     sync::{
@@ -10,12 +10,12 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+type Gate = Arc<Mutex<Option<(Arc<std::sync::Barrier>, Arc<std::sync::Barrier>)>>>;
 
 pub fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
 }
 pub const PERIOD: Duration = Duration::from_millis(15);
-type Gate = Arc<Mutex<Option<(Arc<std::sync::Barrier>, Arc<std::sync::Barrier>)>>>;
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Trap {
@@ -26,11 +26,15 @@ pub enum Trap {
     Read,
     /// Reads fail while the port stays open.
     BrokenRead,
+    /// The read that finds the cable pulled returns nothing instead of failing.
+    QuietEnd,
     Open,
+    /// The port opens, then the thread panics.
+    AfterOpen,
     Hang,
     /// The driver gives up before the deadline; how much was sent is unknown.
     EarlyTimeout,
-    /// The driver reports a timeout after the link has already disconnected.
+    /// The link is unplugged before the driver reports a timeout.
     TimeoutUnplug,
 }
 #[derive(Clone, Default)]
@@ -51,11 +55,9 @@ impl Traps {
         let found = armed.iter().position(|t| *t == trap);
         found.map(|i| armed.remove(i)).is_some()
     }
-    /// Pause the worker at the submission commit boundary for stop-latch tests.
     pub fn arm_gate(&self, before: Arc<std::sync::Barrier>, after: Arc<std::sync::Barrier>) {
         *self.gate.lock().unwrap() = Some((before, after));
     }
-    /// Pause the transport immediately before its write loop.
     pub fn arm_transport_gate(
         &self,
         before: Arc<std::sync::Barrier>,
@@ -64,19 +66,21 @@ impl Traps {
         *self.transport_gate.lock().unwrap() = Some((before, after));
     }
 }
-pub struct Trapped(pub SimSerialTransport, pub Traps, pub SimLink);
-impl Trapped {
+pub struct Trapped<T = SimSerialTransport, C = SimLink>(pub T, pub Traps, pub C);
+impl<T, C> Trapped<T, C> {
     fn note(&self, call: &'static str) {
         self.1.calls.lock().unwrap().push(call)
     }
 }
-impl SerialTransport for Trapped {
+impl<T: SerialTransport, C: Clock> SerialTransport for Trapped<T, C> {
     fn open(&mut self, port: &str, baud: u32, deadline: Instant) -> io::Result<()> {
         self.note("open");
         if self.1.hit(Trap::Open) {
             return Err(io::ErrorKind::PermissionDenied.into());
         }
-        self.0.open(port, baud, deadline)
+        let result = self.0.open(port, baud, deadline);
+        assert!(!self.1.hit(Trap::AfterOpen), "injected panic");
+        result
     }
     fn write_all(&mut self, frame: Frame, deadline: Instant) -> io::Result<()> {
         self.note("write");
@@ -94,9 +98,11 @@ impl SerialTransport for Trapped {
             self.0.close();
             return Err(io::ErrorKind::TimedOut.into());
         }
-        if let Some((before, after)) = self.1.transport_gate.lock().unwrap().take() {
-            before.wait();
-            after.wait();
+        for gate in [&self.1.gate, &self.1.transport_gate] {
+            if let Some((before, after)) = gate.lock().unwrap().take() {
+                before.wait();
+                after.wait();
+            }
         }
         let result = self.0.write_all(frame, deadline);
         assert!(!self.1.hit(Trap::AfterWrite), "injected panic");
@@ -108,6 +114,9 @@ impl SerialTransport for Trapped {
         deadline: Instant,
         allow: &dyn Fn() -> bool,
     ) -> io::Result<input_port::serial::WriteCommit> {
+        if !allow() {
+            return Ok(input_port::serial::WriteCommit::Rejected);
+        }
         if let Some((before, after)) = self.1.gate.lock().unwrap().take() {
             before.wait();
             after.wait();
@@ -119,9 +128,6 @@ impl SerialTransport for Trapped {
             .map(|()| input_port::serial::WriteCommit::Submitted)
     }
     fn read(&mut self, buffer: &mut [u8], deadline: Instant) -> io::Result<usize> {
-        self.0.read(buffer, deadline)
-    }
-    fn read_line_deadline(&mut self, deadline: Instant) -> io::Result<ReceivedLine> {
         let budget = deadline.saturating_duration_since(self.2.now());
         let mut longest = self.1.longest_read.lock().unwrap();
         *longest = budget.max(*longest);
@@ -130,7 +136,10 @@ impl SerialTransport for Trapped {
         if self.1.hit(Trap::BrokenRead) {
             return Err(io::ErrorKind::InvalidData.into());
         }
-        self.0.read_line_deadline(deadline)
+        match self.0.read(buffer, deadline) {
+            Err(_) if !self.0.is_connected() && self.1.hit(Trap::QuietEnd) => Ok(0),
+            result => result,
+        }
     }
     fn clear_input(&mut self, deadline: Instant) -> io::Result<()> {
         self.note("clear");

@@ -21,6 +21,7 @@ const RESIDUE: Duration = Duration::from_millis(165);
 
 fn options(route: Route) -> ConnectOptions {
     ConnectOptions {
+        device: DeviceKind::TwinJoy,
         port: "sim".into(),
         route,
         limits: Limits {

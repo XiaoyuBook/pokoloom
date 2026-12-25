@@ -1,8 +1,10 @@
 //! Pure reducer. The owner supplies monotonic time and drains events and writes.
 //! A pulled write is in flight until its result (or deadline); never queue pulls.
-pub use crate::twinjoy::Fault;
+pub use crate::link::{
+    DisconnectCapability, Error, Fault, PendingWrite, Receipt, StopResult, WriteResult,
+};
 use crate::{
-    Frame, ReceivedLine,
+    ReceivedLine,
     policy::{Limits, PolicyError, Request, Route},
     twinjoy::{self, Command, Config, Motion, Reply, Side},
 };
@@ -19,16 +21,6 @@ const AUDIT: Duration = Duration::from_secs(1);
 const SLEEP_AFTER: Duration = Duration::from_secs(10);
 const POINTER_SETTLE: Duration = Duration::from_millis(200);
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum DisconnectCapability {
-    HostTimedOnly,
-}
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum StopResult {
-    FirmwareProcessed,
-    HostWritten,
-    Unconfirmed,
-}
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum State {
     Disconnected,
     Connecting,
@@ -36,20 +28,6 @@ pub enum State {
     Stopping,
     Stopped(StopResult),
     Invalid(Fault),
-}
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Error {
-    NotReady,
-    Busy,
-    StaleLease,
-    Policy(PolicyError),
-}
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub struct Receipt {
-    pub generation: u64,
-    pub action_id: u64,
-    pub first_active_frame_written_at: Option<Duration>,
-    pub release_result: StopResult,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Event {
@@ -70,20 +48,6 @@ impl Lease {
     pub fn generation(&self) -> u64 {
         self.generation
     }
-}
-pub struct PendingWrite {
-    pub write_id: u64,
-    pub generation: u64,
-    pub action_id: Option<u64>,
-    pub deadline: Duration,
-    pub frame: Frame,
-}
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum WriteResult {
-    Written,
-    Failed,
-    Disconnected,
-    TimedOut,
 }
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Step {
@@ -817,7 +781,10 @@ impl Session {
         ) {
             return;
         }
-        if let Err(fault) = twinjoy::parse(&line.0).and_then(|reply| self.consume(reply)) {
+        if let Err(fault) = twinjoy::parse(&line.0)
+            .map_err(Fault::from)
+            .and_then(|reply| self.consume(reply))
+        {
             self.ambiguous(fault)
         }
     }

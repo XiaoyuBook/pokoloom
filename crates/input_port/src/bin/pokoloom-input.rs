@@ -2,12 +2,14 @@
 //! deliberately no way to send a raw command or an arbitrary button.
 #![forbid(unsafe_code)]
 use input_port::{
-    policy::{Button, Limits, PlaceTap, Pointer, Route, Stick},
+    easycon::sim::SimEasyCon,
+    manual::LinkLoss,
+    policy::{Button, Limits, PlaceTap, Pointer, PolicyError, Route, Stick},
     port::{
-        Action, CloseReason, Closed, ConnectError, ConnectOptions, Error, InputPort, Lease,
-        Outcome, StopHandle,
+        Action, Clock, CloseReason, Closed, ConnectError, ConnectOptions, DeviceKind, Error,
+        InputPort, Lease, Outcome, StopHandle,
     },
-    serial::SystemSerialTransport,
+    serial::{SerialTransport, SystemSerialTransport},
     session::StopResult,
     sim::SimLink,
 };
@@ -36,14 +38,14 @@ macro_rules! complain {
 const FAILED: u8 = 1;
 const USAGE: u8 = 2;
 const UNCONFIRMED: u8 = 3;
-
 fn valid_port_name(name: &str) -> bool {
     fn digits(s: &str) -> bool {
-        !s.is_empty() && s.bytes().all(|byte| byte.is_ascii_digit())
+        !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
     }
     if cfg!(windows) {
-        let upper = name.to_ascii_uppercase();
-        upper.strip_prefix("COM").is_some_and(digits)
+        name.to_ascii_uppercase()
+            .strip_prefix("COM")
+            .is_some_and(digits)
     } else {
         name.strip_prefix("/dev/ttyUSB")
             .or_else(|| name.strip_prefix("/dev/ttyACM"))
@@ -75,12 +77,13 @@ const HELP: &str = "\
 连接选项（默认使用模拟器）：
   --sim                                使用模拟器
   --port <串口> --confirm-real-device  操作真实设备，两项缺一不可
+  --device <twinjoy|easycon>           开发板类型，默认 twinjoy；easycon 只支持 controller
 
 六项上限（全部必填，没有默认值）：
   --route <controller|mouse>    路线
   --place-button <A|R|L>        放置键：controller 用 A，mouse 用 R 或 L
-  --place-hold-ms <毫秒>        放置按住时长，最长 150
-  --max-move-ms <毫秒>          单次移动最长时间
+  --place-hold-ms <毫秒>        放置按住时长，最长 150，easycon 最短 45
+  --max-move-ms <毫秒>          单次移动最长时间，easycon 不能小于 45
   --max-axis <1..1500>          摇杆最大幅度
   --max-nudge <单位>            单次最大位移
   --mouse-gain <10..1000>       鼠标增益
@@ -98,6 +101,7 @@ const HELP: &str = "\
 退出码：0 正常，1 失败，2 用法错误，3 未确认松键";
 
 struct Setup {
+    device: DeviceKind,
     real: Option<String>,
     route: Route,
     limits: Limits,
@@ -144,7 +148,8 @@ fn parse_line(line: &str) -> Result<Line, String> {
     })
 }
 fn parse_setup(args: &[String]) -> Result<Setup, String> {
-    const VALUES: [&str; 8] = [
+    const VALUES: [&str; 9] = [
+        "--device",
         "--port",
         "--route",
         "--place-button",
@@ -184,6 +189,11 @@ fn parse_setup(args: &[String]) -> Result<Setup, String> {
         (None, _, true) => return Err("--confirm-real-device 须与 --port 同时使用".into()),
         _ => {}
     }
+    let device = match values.get("--device").copied() {
+        None | Some("twinjoy") => DeviceKind::TwinJoy,
+        Some("easycon") => DeviceKind::EasyCon,
+        Some(other) => return Err(format!("--device 无效：{other}")),
+    };
     let get = |name: &str| {
         values
             .get(name)
@@ -214,6 +224,7 @@ fn parse_setup(args: &[String]) -> Result<Setup, String> {
         line => Some(line),
     };
     Ok(Setup {
+        device,
         real,
         route,
         limits,
@@ -242,13 +253,13 @@ fn report(closed: Closed) -> u8 {
     }
     match closed {
         Closed {
+            reason: CloseReason::Stopped,
+            release: StopResult::HostWritten | StopResult::FirmwareProcessed,
+        } => 0,
+        Closed {
             release: StopResult::Unconfirmed,
             ..
         } => UNCONFIRMED,
-        Closed {
-            reason: CloseReason::Stopped,
-            ..
-        } => 0,
         _ => FAILED,
     }
 }
@@ -284,17 +295,21 @@ impl Interrupt {
     }
 }
 
-struct Console {
+struct Console<O = std::io::Stdout, E = std::io::Stderr> {
     port: InputPort,
     lease: Lease,
     attempts: u64,
+    out: O,
+    err: E,
 }
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Next {
     Continue,
     Rejected,
+    Failed,
     End,
 }
-impl Console {
+impl<O: Write, E: Write> Console<O, E> {
     fn run(&mut self, line: Line) -> Next {
         let action = match line {
             Line::Empty => return Next::Continue,
@@ -312,11 +327,18 @@ impl Console {
             }
             Line::Status => {
                 let info = self.port.info();
-                say!(
-                    "已就绪：固件 v1.7，路线 {}，报告周期 {} 微秒，断线能力 {:?}",
+                let period = info
+                    .report_period
+                    .map_or("未知".into(), |p| format!("{} 微秒", p.as_micros()));
+                let link_loss = match info.capabilities.link_loss {
+                    LinkLoss::ReleasesUnverified(_) => "由固件自动松键（待实机核实）",
+                    LinkLoss::HoldsLastState => "不会自动松键，须断开电源",
+                };
+                let _ = writeln!(
+                    self.out,
+                    "已就绪：{}，路线 {}，报告周期 {period}，断线后{link_loss}",
+                    info.capabilities.device,
                     info.route.map_or("无".into(), |route| format!("{route:?}")),
-                    info.report_period.unwrap_or_default().as_micros(),
-                    info.capability
                 );
                 return Next::Continue;
             }
@@ -331,19 +353,34 @@ impl Console {
             }
         };
         if let Ok(action) = &action {
-            say!("动作 {}：已受理，等待执行", action.id());
+            let _ = writeln!(self.out, "动作 {}：已受理，等待执行", action.id());
         }
         match action.map(Action::wait) {
             Ok(receipt) => {
                 let outcome = match receipt.outcome {
                     Outcome::Completed => "主机写入完成，设备未确认",
                     Outcome::MoveAccepted => "固件已接受位移",
+                    Outcome::Skipped => "剩余时间不足，未按下",
                     Outcome::Interrupted => "被中断，可能已生效，不会重发",
                 };
+                if receipt.outcome == Outcome::Skipped {
+                    let _ = writeln!(
+                        self.err,
+                        "动作 {}：剩余时间不足，已中止后续动作；未发送松键结果",
+                        receipt.action_id
+                    );
+                    self.port.stop_handle().stop();
+                    return next_for_outcome(receipt.outcome);
+                }
                 if receipt.outcome == Outcome::MoveAccepted {
-                    say!("动作 {}：{outcome}；请以画面核对", receipt.action_id);
+                    let _ = writeln!(
+                        self.out,
+                        "动作 {}：{outcome}；请以画面核对",
+                        receipt.action_id
+                    );
                 } else {
-                    say!(
+                    let _ = writeln!(
+                        self.out,
                         "动作 {}：{outcome}；{}；请以画面核对",
                         receipt.action_id,
                         release_text(receipt.release)
@@ -352,7 +389,7 @@ impl Console {
                 Next::Continue
             }
             Err(error) => {
-                say!("{}", error_text(error));
+                let _ = writeln!(self.out, "{}", error_text(error));
                 match error {
                     Error::Closed | Error::Unresponsive => Next::End,
                     _ => Next::Rejected,
@@ -368,22 +405,23 @@ impl Console {
                 return true;
             }
             if self.port.take_pointer_asleep_hint() {
-                say!("提示：指针可能已休眠，请先唤醒并在画面上重新定位");
+                let _ = writeln!(self.out, "提示：指针可能已休眠，请先唤醒并在画面上重新定位");
             }
             let line = match lines.recv_timeout(Duration::from_millis(50)) {
                 Ok(line) => line,
                 Err(RecvTimeoutError::Timeout) => continue,
                 Err(RecvTimeoutError::Disconnected) => return true,
             };
-            let next = parse_line(&line).map_or_else(
-                |message| {
-                    say!("{message}");
+            let next = match parse_line(&line) {
+                Ok(line) => self.run(line),
+                Err(message) => {
+                    let _ = writeln!(self.out, "{message}");
                     Next::Rejected
-                },
-                |line| self.run(line),
-            );
+                }
+            };
             match next {
                 Next::End => return true,
+                Next::Failed => return false,
                 Next::Rejected if !interactive => return false,
                 _ => {}
             }
@@ -472,25 +510,33 @@ fn run() -> u8 {
         complain!("无法接管 Ctrl+C，已放弃连接");
         return FAILED;
     }
-    let (route, limits) = (setup.route, setup.limits);
-    let connected = match setup.real {
-        Some(port) => {
+    let options = |port: &str| ConnectOptions {
+        device: setup.device,
+        port: port.into(),
+        route: setup.route,
+        limits: setup.limits,
+    };
+    fn simulate(
+        options: ConnectOptions,
+        transport: impl SerialTransport,
+        clock: impl Clock,
+    ) -> Result<InputPort, ConnectError> {
+        say!("正在连接模拟器，不会操作真实设备");
+        InputPort::connect_with(options, transport, clock)
+    }
+    let period = Duration::from_millis(15);
+    let connected = match (setup.real, setup.device) {
+        (Some(port), _) => {
             say!("正在连接真实设备 {}", port_short_name(&port));
-            InputPort::connect(ConnectOptions {
-                port: port_device_path(&port),
-                route,
-                limits,
-            })
+            InputPort::connect(options(&port_device_path(&port)))
         }
-        None => {
-            say!("正在连接模拟器，不会操作真实设备");
-            let link = SimLink::realtime(Duration::from_millis(15));
-            let options = ConnectOptions {
-                port: "sim".into(),
-                route,
-                limits,
-            };
-            InputPort::connect_with(options, link.transport(), link)
+        (None, DeviceKind::TwinJoy) => {
+            let link = SimLink::realtime(period);
+            simulate(options("sim"), link.transport(), link)
+        }
+        (None, DeviceKind::EasyCon) => {
+            let link = SimLink::realtime_with(SimEasyCon::new(115_200, period));
+            simulate(options("sim"), link.transport(), link)
         }
     };
     let port = match connected {
@@ -502,6 +548,11 @@ fn run() -> u8 {
         Err(ConnectError::Open(kind)) => {
             say!("无法打开串口（{kind}）");
             return FAILED;
+        }
+        Err(ConnectError::Policy(PolicyError::LimitTooShort { minimum })) => {
+            let minimum = minimum.as_millis();
+            say!("上限过小，未连接：--place-hold-ms 与 --max-move-ms 都不能小于 {minimum}");
+            return USAGE;
         }
         Err(ConnectError::Policy(policy)) => {
             say!("上限无效，未连接（{policy:?}）");
@@ -521,11 +572,13 @@ fn run() -> u8 {
         port,
         lease,
         attempts: 0,
+        out: std::io::stdout(),
+        err: std::io::stderr(),
     };
     console.run(Line::Status);
     let unreadable = Arc::new(AtomicBool::new(false));
     let accepted = match setup.command {
-        Some(line) => !matches!(console.run(line), Next::Rejected),
+        Some(line) => !matches!(console.run(line), Next::Rejected | Next::Failed),
         None => {
             let interactive = std::io::stdin().is_terminal();
             console.serve(read_lines(stop, unreadable.clone()), interactive)
@@ -542,10 +595,18 @@ fn run() -> u8 {
 fn main() -> ExitCode {
     ExitCode::from(run())
 }
+fn next_for_outcome(outcome: Outcome) -> Next {
+    if outcome == Outcome::Skipped {
+        Next::Failed
+    } else {
+        Next::Continue
+    }
+}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use input_port::easycon::sim::Observed as EasyObserved;
     use input_port::session::Fault;
     const LIMITS: &str = "--route mouse --place-button R --place-hold-ms 45 --max-move-ms 500 \
         --max-axis 900 --max-nudge 12000 --mouse-gain 240";
@@ -574,6 +635,13 @@ mod tests {
         let device = if cfg!(windows) { "COM42" } else { "ttyUSB42" };
         let real = setup(&format!("--port {device} --confirm-real-device {LIMITS}")).unwrap();
         assert_eq!(real.real.as_deref(), Some(device));
+        assert_eq!(real.device, DeviceKind::TwinJoy);
+        // Naming another board neither picks a port nor confirms one.
+        let other = setup(&format!("--device easycon {LIMITS}")).unwrap();
+        assert_eq!((other.device, other.real), (DeviceKind::EasyCon, None));
+        for refused in ["--device easycon --port X", "--device uno", "--device"] {
+            assert!(setup(&format!("{refused} {LIMITS}")).is_err());
+        }
     }
     #[test]
     fn no_raw_commands() {
@@ -627,5 +695,132 @@ mod tests {
             assert_eq!(code(StopResult::HostWritten), expected);
             assert_eq!(code(StopResult::FirmwareProcessed), expected);
         }
+    }
+    #[test]
+    fn skipped_boundary_30ms_vs_29ms_aborts_following_actions() {
+        use std::sync::atomic::AtomicUsize;
+        use std::time::Instant;
+
+        /// Advances time by `skew` right between `start_pending()` and `next_io()`.
+        #[derive(Clone)]
+        struct SkewClock {
+            link: SimLink<SimEasyCon>,
+            skew: Duration,
+            armed: Arc<AtomicBool>,
+            calls: Arc<AtomicUsize>,
+        }
+        impl Clock for SkewClock {
+            fn now(&self) -> Instant {
+                let offset = if self.armed.load(Ordering::SeqCst)
+                    && self.calls.fetch_add(1, Ordering::SeqCst) >= 2
+                {
+                    self.skew
+                } else {
+                    Duration::ZERO
+                };
+                self.link.now() + offset
+            }
+            fn waiting(&self, blocked: bool) {
+                self.link.waiting(blocked)
+            }
+        }
+
+        fn run_case(inject_ms: u64) -> (bool, String, Vec<EasyObserved>) {
+            let link =
+                SimLink::manual_with(SimEasyCon::new(115_200, Duration::from_millis(15))).in_step();
+            let armed = Arc::new(AtomicBool::new(false));
+            let clock = SkewClock {
+                link: link.clone(),
+                skew: Duration::from_millis(inject_ms),
+                armed: armed.clone(),
+                calls: Arc::new(AtomicUsize::new(0)),
+            };
+            let options = ConnectOptions {
+                device: DeviceKind::EasyCon,
+                port: "sim".into(),
+                route: Route::Controller,
+                limits: Limits {
+                    place_button: Button::A,
+                    place_hold: Duration::from_millis(45),
+                    max_move: Duration::from_millis(45),
+                    max_axis: 900,
+                    max_nudge: 12000,
+                    mouse_gain: 240,
+                },
+            };
+            let port = std::thread::scope(|scope| {
+                let l = link.clone();
+                let c = clock.clone();
+                let h = scope.spawn(move || InputPort::connect_with(options, l.transport(), c));
+                while !h.is_finished() {
+                    link.turn(Duration::from_millis(1));
+                }
+                h.join().unwrap().unwrap()
+            });
+            let lease = std::thread::scope(|scope| {
+                let p = &port;
+                let h = scope.spawn(move || p.acquire());
+                while !h.is_finished() {
+                    link.turn(Duration::from_millis(1));
+                }
+                h.join().unwrap().unwrap()
+            });
+            // Park the worker inside its idle read so the next Clock::now() sequence is exact.
+            link.advance(Duration::ZERO);
+            let (tx, rx) = mpsc::channel();
+            for line in "steer 50 0 30\ntap-place\n".lines() {
+                tx.send(line.to_owned()).unwrap();
+            }
+            drop(tx);
+            let (served, output) = std::thread::scope(|scope| {
+                let h = scope.spawn(move || {
+                    let mut console = Console {
+                        port,
+                        lease,
+                        attempts: 0,
+                        out: Vec::new(),
+                        err: Vec::new(),
+                    };
+                    let served = console.serve(rx, false);
+                    let _ = console.port.close();
+                    let mut text = String::from_utf8(console.out).unwrap();
+                    text.push_str(&String::from_utf8(console.err).unwrap());
+                    (served, text)
+                });
+                while !link.is_waiting(h.thread().id()) && !h.is_finished() {
+                    std::thread::yield_now();
+                }
+                armed.store(true, Ordering::SeqCst);
+                while !h.is_finished() {
+                    link.turn(Duration::from_millis(1));
+                }
+                h.join().unwrap()
+            });
+            let trace =
+                link.with_device(|d| d.trace().iter().map(|(_, observed)| *observed).collect());
+            (served, output, trace)
+        }
+
+        let (ok, _ok_out, ok_trace) = run_case(0);
+        assert!(ok);
+        assert!(
+            ok_trace
+                .iter()
+                .any(|op| matches!(op, EasyObserved::Applied(report) if report.buttons & 4 != 0)),
+            "0 ms case should press button A: {ok_trace:?}"
+        );
+
+        let (skipped_served, skipped_out, skipped_trace) = run_case(1);
+        assert!(!skipped_served, "1 ms skew must fail script: {skipped_out}");
+        assert!(
+            !skipped_trace
+                .iter()
+                .any(|op| matches!(op, EasyObserved::Applied(report) if report.buttons & 4 != 0)),
+            "1 ms skew must abort before pressing A: {skipped_trace:?}"
+        );
+        assert!(
+            !skipped_out.contains("松键已写入串口"),
+            "skipped action must not report host-written release: {skipped_out}"
+        );
     }
 }

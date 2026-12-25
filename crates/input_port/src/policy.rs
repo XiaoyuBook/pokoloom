@@ -46,6 +46,10 @@ pub enum Request {
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PolicyError {
     InvalidLimits,
+    /// `place_hold` or `max_move` leaves this device no time to act.
+    LimitTooShort {
+        minimum: Duration,
+    },
     UnsupportedButton,
     WrongRoute,
     TooShort,

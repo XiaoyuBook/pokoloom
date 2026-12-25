@@ -4,12 +4,13 @@
 //! or a pairing sequence is something to show rather than a reason to give up.
 use crate::{
     ReceivedLine,
+    device::{Event, Operation},
+    link::{Fault, PendingWrite, StopResult, WriteResult},
     manual::{
         ActionError, Buttons, Capabilities, ControlMode, Desk, Gate, Grip, HostAction, HostLink,
         LinkLoss, PadState, Refusal,
     },
     policy::Pointer,
-    session::{Fault, PendingWrite, StopResult, WriteResult},
     twinjoy::{self, BoardReply, Command, Motion},
 };
 use core::time::Duration;
@@ -31,6 +32,7 @@ const POINTER_WAKE_UNITS: u32 = 64;
 pub(crate) const CAPABILITIES: Capabilities = Capabilities {
     device: "TwinJoy",
     buttons: Buttons::ALL,
+    opposite_directions: true,
     modes: &[
         ControlMode::Gamepad,
         ControlMode::Pointer,
@@ -45,23 +47,10 @@ pub(crate) const CAPABILITIES: Capabilities = Capabilities {
         HostAction::Grip(Grip::Right),
         HostAction::Regroup,
     ],
+    host_status: true,
     link_loss: LinkLoss::ReleasesUnverified(Duration::from_millis(150)),
+    best_release: StopResult::FirmwareProcessed,
 };
-
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Operation {
-    /// Release and confirm, nothing else.
-    Neutralize,
-    Mode(ControlMode),
-    Host(HostAction),
-}
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub(crate) enum Event {
-    Ready,
-    OperationDone(Result<(), ActionError>),
-    Invalid(Fault),
-    Stopped(StopResult),
-}
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum State {
@@ -214,19 +203,6 @@ impl ManualSession {
     /// The state most recently written to the device.
     pub fn written(&self) -> PadState {
         self.written
-    }
-    pub(crate) fn is_stop_write(&self, id: u64) -> bool {
-        self.state == State::Stopping
-            && self.flight.is_some_and(|flight| {
-                flight.id == id && matches!(flight.step, Step::Sync | Step::Zero | Step::Center)
-            })
-    }
-    pub(crate) fn cancel_unsubmitted_write(&mut self, id: u64) -> bool {
-        if self.state != State::Stopping && self.flight.is_some_and(|flight| flight.id == id) {
-            self.flight = None;
-            return true;
-        }
-        false
     }
     pub fn pointer_may_be_asleep(&self) -> bool {
         self.travelled < POINTER_WAKE_UNITS
@@ -467,6 +443,19 @@ impl ManualSession {
             frame: command.encode(),
         })
     }
+    pub(crate) fn is_stop_write(&self, id: u64) -> bool {
+        self.state == State::Stopping
+            && self.flight.is_some_and(|flight| {
+                flight.id == id && matches!(flight.step, Step::Sync | Step::Zero | Step::Center)
+            })
+    }
+    pub(crate) fn cancel_unsubmitted_write(&mut self, id: u64) -> bool {
+        if self.state != State::Stopping && self.flight.is_some_and(|flight| flight.id == id) {
+            self.flight = None;
+            return true;
+        }
+        false
+    }
     pub fn on_write_result(&mut self, id: u64, result: WriteResult, now: Duration) {
         let Some(
             flight @ Flight {
@@ -481,9 +470,9 @@ impl ManualSession {
         if flight_id != id {
             self.flight = Some(flight);
             return;
-        };
-        let late = now >= flight.deadline;
+        }
         self.now = self.now.max(now);
+        let late = self.now >= flight.deadline;
         // The flight is removed before ticking so a late result cannot be
         // mistaken for the still-active write and then silently resurrected.
         let releasing = self.state == State::Stopping;
@@ -547,7 +536,9 @@ impl ManualSession {
         if self.state == State::Off {
             return;
         }
-        let result = twinjoy::parse_board(&line.0).and_then(|reply| self.consume(reply));
+        let result = twinjoy::parse_board(&line.0)
+            .map_err(Fault::from)
+            .and_then(|reply| self.consume(reply));
         if let Err(fault) = result {
             self.fail(fault)
         }
@@ -691,6 +682,156 @@ impl ManualSession {
                 }
             }
             State::Off => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manual::{PadButton, Snapshot};
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    fn feed_status(s: &mut ManualSession, now: Duration) {
+        for line in [
+            b"HOST paused=0 wake=0 timeout=0 bonds=3".as_slice(),
+            b"GRIP BOTH saved=BOTH state=idle",
+            b"MOTION mode=0 mouse=100 gyro=75 accel=1 ix=1 iy=1 swap=1 moves=0 pointer=0 rotation=0",
+            b"HID-K muted=1",
+            b"HID-M muted=1",
+            b"C3-L v1.7 enabled=1 enc=1 stream=1 sub=1 conn=1 us=15000 sent=1 drop=0",
+            b"C3-R v1.7 enabled=1 enc=1 stream=1 sub=1 conn=1 us=15000 sent=1 drop=0",
+        ] {
+            s.on_line(ReceivedLine(line.to_vec()), now);
+        }
+    }
+
+    fn ready_session() -> (ManualSession, Arc<Desk>) {
+        let desk = Arc::new(Desk::new(CAPABILITIES, |p| p));
+        let mut s = ManualSession::new(desk.clone());
+        s.start(ms(0));
+        while !s.is_ready() {
+            let write = s.next_write(ms(0)).expect("handshake write");
+            let step = s.flight.unwrap().step;
+            // Non-stopping writes must never pass `is_stop_write`.
+            assert!(!s.is_stop_write(write.write_id), "{step:?} during Starting");
+            s.on_write_result(write.write_id, WriteResult::Written, ms(0));
+            match step {
+                Step::Query => feed_status(&mut s, ms(0)),
+                Step::CheckMute => {
+                    s.on_line(ReceivedLine(b"HID-K muted=1".to_vec()), ms(0));
+                    s.on_line(ReceivedLine(b"HID-M muted=1".to_vec()), ms(0));
+                }
+                Step::Center => {
+                    s.on_line(
+                        ReceivedLine(
+                            b"MOTION mode=0 mouse=100 gyro=75 accel=1 ix=1 iy=1 swap=1 moves=0 pointer=0 rotation=0"
+                                .to_vec(),
+                        ),
+                        ms(0),
+                    );
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(s.next_event(), Some(Event::Ready));
+        assert!(s.acquire());
+        (s, desk)
+    }
+
+    #[test]
+    fn stop_write_and_cancel_gates_only_protect_stopping_sequence() {
+        let (mut s, desk) = ready_session();
+        desk.submit(
+            &Snapshot {
+                seq: 1,
+                buttons: Buttons::NONE.with(PadButton::A),
+                ..Default::default()
+            },
+            ms(10),
+        )
+        .unwrap();
+        let pad = s.next_write(ms(10)).unwrap();
+        assert!(!s.is_stop_write(pad.write_id));
+        assert!(s.cancel_unsubmitted_write(pad.write_id));
+        assert!(!s.cancel_unsubmitted_write(pad.write_id));
+
+        // Partial write triggers ShortWrite recovery: Sync, Zero, Center must all
+        // pass `is_stop_write` and reject `cancel_unsubmitted_write`.
+        let pad = s.next_write(ms(10)).unwrap();
+        s.on_write_result(pad.write_id, WriteResult::Failed, ms(10));
+        assert_eq!(s.state, State::Stopping);
+        for expected in [b"\n".as_slice(), b"D 0 0 0 0 0 0\n", b"CENTER\n"] {
+            let w = s.next_write(ms(10)).unwrap();
+            assert_eq!(w.frame.0, expected);
+            assert!(s.is_stop_write(w.write_id));
+            assert!(!s.cancel_unsubmitted_write(w.write_id));
+            s.on_write_result(w.write_id, WriteResult::Written, ms(10));
+        }
+        assert_eq!(s.next_event(), Some(Event::Invalid(Fault::Write)));
+        assert_eq!(
+            s.next_event(),
+            Some(Event::Stopped(StopResult::HostWritten))
+        );
+        // Idempotent stopped() must not emit duplicate events.
+        s.disconnect();
+        assert_eq!(s.next_event(), None);
+    }
+
+    #[test]
+    fn timeout_recovery_shares_io_budget_across_frames_and_ignores_noise() {
+        for via_stopping in [false, true] {
+            let (mut s, desk) = ready_session();
+            desk.submit(
+                &Snapshot {
+                    seq: 1,
+                    buttons: Buttons::NONE.with(PadButton::A),
+                    ..Default::default()
+                },
+                ms(10),
+            )
+            .unwrap();
+            let first = s.next_write(ms(10)).unwrap();
+            if via_stopping {
+                s.on_write_result(first.write_id, WriteResult::Written, ms(10));
+                s.stop(ms(20));
+                let zero = s.next_write(ms(20)).unwrap();
+                s.on_write_result(zero.write_id, WriteResult::TimedOut, ms(20));
+            } else {
+                s.on_write_result(first.write_id, WriteResult::Written, ms(220));
+            }
+            let base = s.now;
+            let shared_deadline = base + IO_BUDGET;
+            let sync = s.next_write(base).unwrap();
+            assert_eq!(sync.frame.0, b"\n");
+            assert_eq!(sync.deadline, shared_deadline);
+            assert!(s.is_stop_write(sync.write_id));
+            // Malformed line during timeout recovery must not abort recovery or claim HostWritten.
+            s.on_line(ReceivedLine(vec![0xff]), base + ms(50));
+            assert_eq!(s.state, State::Stopping);
+            s.on_write_result(sync.write_id, WriteResult::Written, base + ms(60));
+            let zero = s.next_write(base + ms(60)).unwrap();
+            assert_eq!(zero.frame.0, b"D 0 0 0 0 0 0\n");
+            // Remaining frame deadlines are capped by the shared 200 ms budget, not 500 ms.
+            assert_eq!(zero.deadline, shared_deadline);
+            s.on_write_result(zero.write_id, WriteResult::Written, base + ms(120));
+            let center = s.next_write(base + ms(120)).unwrap();
+            assert_eq!(center.frame.0, b"CENTER\n");
+            assert_eq!(center.deadline, shared_deadline);
+            // Exhausting the shared 200 ms budget ends Unconfirmed immediately.
+            s.on_write_result(center.write_id, WriteResult::Written, shared_deadline);
+            assert_eq!(s.state, State::Off);
+            let mut events = Vec::new();
+            while let Some(ev) = s.next_event() {
+                events.push(ev);
+            }
+            assert_eq!(
+                events.last(),
+                Some(&Event::Stopped(StopResult::Unconfirmed))
+            );
         }
     }
 }

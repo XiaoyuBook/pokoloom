@@ -1,18 +1,22 @@
 //! Public entry point: one connection, one exclusive lease, any number of stop handles.
 //! Nothing here touches the serial port; only the worker thread does.
 use crate::{
-    manual::{ActionError, ControlMode, Desk, HostAction, ResumePoint, Snapshot, SubmitError},
-    manual_session::{self, ManualSession, Operation},
+    device::{Device, Operation, TwinJoy},
+    easycon::EasyCon,
+    manual::{
+        ActionError, Capabilities, ControlMode, Desk, HostAction, ResumePoint, Snapshot,
+        SubmitError,
+    },
     policy::{Limits, Pointer, PolicyError, Request, Route, Stick},
     serial::{SerialTransport, SystemSerialTransport},
-    session::{self, DisconnectCapability, Fault, Session, StopResult},
+    session::{self, DisconnectCapability, Fault, StopResult},
     status::{Cause, LinkState, LockStatus, Owner, Status},
-    worker::{Command, Sessions, Worker},
+    worker::{Command, Worker},
 };
 use std::{
     io,
     sync::{
-        Arc, Condvar, Mutex, MutexGuard, PoisonError,
+        Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
         mpsc::{self, Sender},
     },
@@ -20,20 +24,26 @@ use std::{
     time::{Duration, Instant},
 };
 
-/// A stop needs at most five bounded exchanges of 200 ms. Past this the worker
+/// A stop needs at most five bounded exchanges of 200 ms on TwinJoy, and at most
+/// 1.6 s on EasyCon: one call in flight, then three times two writes of 200 ms
+/// that must first fail, or 50 ms of listening. Past this the worker
 /// is stuck inside the operating system and nothing can be confirmed any more.
 const GUARD: Duration = Duration::from_secs(2);
 const CONNECT_GUARD: Duration = Duration::from_secs(10);
 static CONNECTIONS: AtomicU64 = AtomicU64::new(0);
-static STOP_CLOCK: std::sync::OnceLock<Instant> = std::sync::OnceLock::new();
+static STOP_EPOCH: OnceLock<Instant> = OnceLock::new();
 fn stop_stamp() -> u64 {
-    let base = *STOP_CLOCK.get_or_init(Instant::now);
-    Instant::now().duration_since(base).as_nanos().max(1) as u64
+    let epoch = STOP_EPOCH.get_or_init(Instant::now);
+    epoch.elapsed().as_nanos().min(u64::MAX as u128) as u64
 }
 
 /// Monotonic time used for transport deadlines and receipts.
 pub trait Clock: Send + Sync + 'static {
     fn now(&self) -> Instant;
+    /// The calling thread is about to block until the worker has news (`true`),
+    /// or there is news for everyone who does (`false`). Only a simulated clock
+    /// needs to know: its time must not pass while the two still talk.
+    fn waiting(&self, _blocked: bool) {}
 }
 pub struct SystemClock;
 impl Clock for SystemClock {
@@ -77,14 +87,25 @@ impl std::fmt::Debug for Timebase {
     }
 }
 
+/// The board at the other end. Everything else is the same for all of them;
+/// what differs is described by [`Capabilities`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DeviceKind {
+    /// Official TwinJoy v1.7.
+    TwinJoy,
+    /// EasyCon (伊机控) firmware. Automation takes the controller route only.
+    EasyCon,
+}
 #[derive(Clone, Debug)]
 pub struct SharedOptions {
+    pub device: DeviceKind,
     pub port: String,
     /// `None` allows manual control only.
     pub automation: Option<(Route, Limits)>,
 }
 #[derive(Clone, Debug)]
 pub struct ConnectOptions {
+    pub device: DeviceKind,
     pub port: String,
     pub route: Route,
     pub limits: Limits,
@@ -134,9 +155,11 @@ pub struct Closed {
 pub struct Info {
     /// Unique within this process; never reused by a later connection.
     pub connection: u64,
+    pub capabilities: Capabilities,
     /// The automation route, if configured.
     pub route: Option<Route>,
-    /// Known once automation has been verified while connecting.
+    /// Known once automation has been verified while connecting, if the device
+    /// tells at all.
     pub report_period: Option<Duration>,
     pub capability: DisconnectCapability,
 }
@@ -146,6 +169,9 @@ pub enum Outcome {
     Completed,
     /// The firmware counted the displacement. The screen must still be checked.
     MoveAccepted,
+    /// Too little of the hold was left for the game to notice a press, so none
+    /// was written. The input is as neutral as before.
+    Skipped,
     /// Cut short by a stop or a fault. It may have had an effect; never resent.
     Interrupted,
 }
@@ -179,9 +205,10 @@ pub(crate) struct Shared {
     pointer_asleep: AtomicBool,
     progress: Mutex<Progress>,
     changed: Condvar,
+    time: Timebase,
 }
 impl Shared {
-    pub(crate) fn new() -> Self {
+    pub(crate) fn new(time: Timebase) -> Self {
         let status = Status {
             version: 0,
             connection: CONNECTIONS.fetch_add(1, Ordering::Relaxed) + 1,
@@ -197,10 +224,16 @@ impl Shared {
                 status,
             }),
             changed: Condvar::new(),
+            time,
         }
     }
     fn progress(&self) -> MutexGuard<'_, Progress> {
         self.progress.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    /// Wakes everyone who waits; what they wait for is behind the lock.
+    fn notify(&self, _progress: &MutexGuard<'_, Progress>) {
+        self.time.clock.waiting(false);
+        self.changed.notify_all();
     }
     pub fn connection(&self) -> u64 {
         self.progress().status.connection
@@ -209,13 +242,14 @@ impl Shared {
         matches!(self.progress().phase, Phase::Connecting)
     }
     pub fn stop_requested(&self) -> bool {
-        self.stop_latch.load(Ordering::SeqCst) != 0
+        self.stop_latch.load(Ordering::Acquire) != 0
     }
     pub(crate) fn request_stop(&self) {
-        let stamp = stop_stamp();
+        let stamp = stop_stamp().max(1);
         let _ = self
             .stop_latch
-            .compare_exchange(0, stamp, Ordering::SeqCst, Ordering::SeqCst);
+            .compare_exchange(0, stamp, Ordering::AcqRel, Ordering::Acquire);
+        self.time.clock.waiting(false);
         self.changed.notify_all();
     }
     pub fn pointer_may_be_asleep(&self) {
@@ -225,7 +259,7 @@ impl Shared {
         let mut progress = self.progress();
         if matches!(progress.phase, Phase::Connecting) {
             progress.phase = Phase::Ready(info);
-            self.changed.notify_all();
+            self.notify(&progress);
         }
     }
     /// Publish if anything but the version differs. Nothing follows the end.
@@ -237,7 +271,7 @@ impl Shared {
         }
         status.version += 1;
         progress.status = status;
-        self.changed.notify_all();
+        self.notify(&progress);
     }
     /// The first report wins, so repeated stops always see the same result.
     pub fn close(&self, closed: Closed) -> Closed {
@@ -253,7 +287,7 @@ impl Shared {
             owner: Owner::None,
             manual: None,
         };
-        self.changed.notify_all();
+        self.notify(&progress);
         closed
     }
     /// Wait until `poll` answers. Returns `None` after `timeout`. Once a stop
@@ -266,11 +300,18 @@ impl Shared {
                 return Some(answer);
             }
             let mut left = timeout.saturating_sub(started.elapsed());
-            let stopped_at = self.stop_latch.load(Ordering::SeqCst);
-            if stopped_at != 0 && !matches!(progress.phase, Phase::Closed(_)) {
-                let patience = GUARD.saturating_sub(Duration::from_nanos(
-                    stop_stamp().saturating_sub(stopped_at),
-                ));
+            if !matches!(progress.phase, Phase::Closed(_)) {
+                // A worker may be delayed in a blocking serial call.  Never
+                // let an ordinary waiter outlive the bounded stop guard.
+                left = left.min(GUARD);
+            }
+            if self.stop_latch.load(Ordering::Acquire) != 0
+                && !matches!(progress.phase, Phase::Closed(_))
+            {
+                let elapsed = Duration::from_nanos(
+                    stop_stamp().saturating_sub(self.stop_latch.load(Ordering::Acquire)),
+                );
+                let patience = GUARD.saturating_sub(elapsed);
                 if patience.is_zero() {
                     drop(progress);
                     self.give_up();
@@ -279,12 +320,10 @@ impl Shared {
                 }
                 left = left.min(patience);
             }
-            if !matches!(progress.phase, Phase::Closed(_)) {
-                left = left.min(GUARD);
-            }
             if started.elapsed() >= timeout {
                 return None;
             }
+            self.time.clock.waiting(true);
             progress = self
                 .changed
                 .wait_timeout(progress, left)
@@ -335,9 +374,9 @@ impl<T> Reply<T> {
     }
     pub fn send(self, answer: T) {
         // Under the same lock as the waiters, so none can miss it.
-        let _progress = self.shared.progress();
+        let progress = self.shared.progress();
         *self.slot() = Some(answer);
-        self.shared.changed.notify_all();
+        self.shared.notify(&progress);
     }
     /// `Err(true)` after a timeout, `Err(false)` if the connection ended first.
     pub(crate) fn wait(self, timeout: Duration) -> Result<T, bool> {
@@ -387,7 +426,14 @@ impl InputPort {
         clock: impl Clock,
     ) -> Result<Self, ConnectError> {
         let automation = Some((options.route, options.limits));
-        Self::launch(options.port, automation, false, transport, clock)
+        Self::launch(
+            options.device,
+            options.port,
+            automation,
+            false,
+            transport,
+            clock,
+        )
     }
     /// One connection for both a person and automation, never at the same time.
     /// Starts on the manual side, so the console need not be connected yet.
@@ -401,11 +447,17 @@ impl InputPort {
         transport: impl SerialTransport,
         clock: impl Clock,
     ) -> Result<(Self, ManualGrant), ConnectError> {
-        let port = Self::launch(options.port, options.automation, true, transport, clock)?;
+        let SharedOptions {
+            device,
+            port,
+            automation,
+        } = options;
+        let port = Self::launch(device, port, automation, true, transport, clock)?;
         let grant = ManualGrant(port.shared.clone());
         Ok((port, grant))
     }
     fn launch(
+        device: DeviceKind,
         name: String,
         automation: Option<(Route, Limits)>,
         manual: bool,
@@ -413,21 +465,25 @@ impl InputPort {
         clock: impl Clock,
     ) -> Result<Self, ConnectError> {
         let route = automation.map(|(route, _)| route);
-        let session = automation
-            .map(|(route, limits)| Session::new(route, limits))
-            .transpose()
-            .map_err(ConnectError::Policy)?;
-        let desk = Arc::new(Desk::new(manual_session::CAPABILITIES));
-        let manual = manual.then(|| ManualSession::new(desk.clone()));
-        let shared = Arc::new(Shared::new());
+        let desk = Arc::new(match device {
+            DeviceKind::TwinJoy => Desk::new(TwinJoy::CAPABILITIES, TwinJoy::stick),
+            DeviceKind::EasyCon => Desk::new(EasyCon::CAPABILITIES, EasyCon::stick),
+        });
+        let manual = manual.then(|| desk.clone());
+        let device: Box<dyn Device> = match device {
+            DeviceKind::TwinJoy => {
+                Box::new(TwinJoy::new(automation, manual).map_err(ConnectError::Policy)?)
+            }
+            DeviceKind::EasyCon => {
+                Box::new(EasyCon::new(automation, manual).map_err(ConnectError::Policy)?)
+            }
+        };
         let time = Timebase::new(clock);
+        let shared = Arc::new(Shared::new(time.clone()));
         let (commands, receiver) = mpsc::channel();
         let worker = Worker::new(
-            Sessions {
-                automation: session,
-                manual,
-                route,
-            },
+            device,
+            route,
             transport,
             time.clone(),
             shared.clone(),
@@ -436,7 +492,7 @@ impl InputPort {
         );
         thread::Builder::new()
             .name("input-port".into())
-            .spawn(move || worker.run(&name))
+            .spawn(move || worker.run(name))
             .map_err(|_| ConnectError::Thread)?;
         let settled = shared.wait(CONNECT_GUARD, |progress| match progress.phase {
             Phase::Connecting => None,
@@ -639,13 +695,8 @@ impl ManualLease {
         }
         self.desk.submit(snapshot, self.time.now())
     }
-    /// Clear all manual buttons, sticks and queued pointer movement without
-    /// changing the sequence or resume point. This is the explicit, safe
-    /// replacement for callers that used to submit a malformed neutral frame
-    /// to trigger a side effect. Ok(()) is only the A2 Accepted fact: it does
-    /// not claim that the clear was host-written, firmware-processed, or
-    /// reflected in the game world. It is idempotent while the gate is open
-    /// or busy; a closed gate/stop returns SubmitError::Closed.
+    /// Clear all currently held buttons, locks and queued pointer motion while
+    /// preserving the monotonic resume point. The worker will emit neutral.
     pub fn clear_input(&self) -> Result<(), SubmitError> {
         if self.shared.stop_requested() {
             return Err(SubmitError::Closed);
@@ -685,7 +736,8 @@ impl ManualLease {
     pub fn poll(&self) {
         let _ = self.commands.send(Command::Poll);
     }
-    /// Release all input. Success means the firmware has confirmed it.
+    /// Release all input. Success means it got as far as the device can tell,
+    /// see [`Capabilities::best_release`].
     pub fn release(mut self) -> Result<(), ActionError> {
         self.held = false;
         call(&self.shared, &self.commands, CONNECT_GUARD, |reply| {
@@ -739,7 +791,6 @@ fn call<T, E: From<Error>>(
         Err(Error::Closed.into())
     })
 }
-
 impl From<Error> for ActionError {
     fn from(error: Error) -> Self {
         match error {
@@ -762,11 +813,10 @@ impl From<session::Error> for Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::{sync::Arc, thread, time::Instant};
-
+    use std::sync::Arc;
     #[test]
     fn stop_request_is_lock_free_and_first_timestamp_wins() {
-        let shared = Arc::new(Shared::new());
+        let shared = Arc::new(Shared::new(Timebase::new(SystemClock)));
         let held = shared.progress();
         let clone = shared.clone();
         let started = Instant::now();
@@ -774,21 +824,27 @@ mod tests {
         join.join().unwrap();
         assert!(started.elapsed() < Duration::from_millis(100));
         drop(held);
-        shared.request_stop();
-        let first = shared.stop_latch.load(Ordering::SeqCst);
+        let first = shared.stop_latch.load(Ordering::Acquire);
         assert_ne!(first, 0);
         shared.request_stop();
-        assert_eq!(shared.stop_latch.load(Ordering::SeqCst), first);
+        assert_eq!(shared.stop_latch.load(Ordering::Acquire), first);
     }
-
     #[test]
     fn lost_stop_notification_is_still_bounded_by_guard() {
-        let shared = Shared::new();
-        shared.request_stop();
+        let shared = Arc::new(Shared::new(Timebase::new(SystemClock)));
+        let waiter = Arc::clone(&shared);
         let started = Instant::now();
-        shared.wait(Duration::from_secs(5), |progress| {
-            matches!(progress.phase, Phase::Closed(_)).then_some(())
+        let handle = std::thread::spawn(move || {
+            waiter.wait(Duration::from_secs(9), |p| {
+                matches!(p.phase, Phase::Closed(_)).then_some(())
+            })
         });
-        assert!(started.elapsed() <= GUARD + Duration::from_millis(500));
+        std::thread::sleep(Duration::from_millis(20));
+        let old = stop_stamp()
+            .saturating_sub(GUARD.as_nanos() as u64 + 1)
+            .max(1);
+        shared.stop_latch.store(old, Ordering::Release);
+        let _ = handle.join();
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }
