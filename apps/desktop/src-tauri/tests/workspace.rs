@@ -1,7 +1,7 @@
 //! 用仓库自带的样本走完整的打开流程，并把结果固定成前端测试使用的样例。
 
 use loom_core::{Blueprint, Catalog};
-use pokoloom_desktop::view::{self, CheckView, Issue, MAX_ROWS};
+use pokoloom_desktop::view::{self, CheckView, MAX_ROWS};
 use pokoloom_desktop::workspace::{OpenOutcome, Workspace};
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -55,10 +55,15 @@ fn overlap_edge(tail_width: u32) -> Blueprint {
     plan
 }
 
-/// 前后端共用的样例，变更后由维护者显式更新并提交。
+/// 前后端共用的样例。改动接口后用 UPDATE_FIXTURES=1 重新生成。
 fn assert_fixture(name: &str, actual: impl serde::Serialize) {
     let path = repo("apps/desktop/src/api/fixtures").join(name);
     let actual = serde_json::to_value(actual).unwrap();
+    if std::env::var_os("UPDATE_FIXTURES").as_deref() == Some(std::ffi::OsStr::new("1")) {
+        let text = serde_json::to_string_pretty(&actual).unwrap() + "\n";
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, text).unwrap();
+    }
     let expected: Value = serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
     assert_eq!(actual, expected, "{name} 与前端样例不一致");
 }
@@ -283,7 +288,7 @@ fn long_lists_are_capped_but_counted() {
         ((MAX_ROWS + 1) * MAX_ROWS / 2) as u64,
         "两两重叠"
     );
-    assert_eq!(errors.len(), MAX_ROWS);
+    assert_eq!(errors.len(), 21);
 }
 
 #[test]
@@ -312,14 +317,8 @@ fn view_error_total_matches_diagnostics_at_truncation_boundaries() {
         };
         assert_eq!(level, "view_only");
         assert_eq!(error_count, report.error_total);
-        assert_eq!(errors.len(), MAX_ROWS);
-        assert_eq!(
-            errors,
-            report.errors[..MAX_ROWS]
-                .iter()
-                .map(|error| Issue::from(error.clone()))
-                .collect::<Vec<_>>()
-        );
+        assert!(errors.len() <= MAX_ROWS);
+        assert!(errors.iter().all(|error| error.code == "geometry_conflict"));
     }
 }
 
@@ -336,4 +335,40 @@ fn view_error_total_aggregates_multiple_error_codes() {
         panic!("应已校验");
     };
     assert_eq!(error_count, report.error_total);
+}
+
+#[test]
+fn error_sampling_preserves_each_code_under_a_flood() {
+    let plan = edited(GROUND, |raw| {
+        let fill = raw["fills"][0].clone();
+        raw["fills"] = Value::Array(vec![fill; 501]);
+        raw["zones"] = json!([{
+            "kind": "keep",
+            "bounds": {
+                "min": {"width_x": 0, "height_y": 0, "depth_z": 0},
+                "size": {"width_x": 1, "height_y": 1, "depth_z": 1}
+            }
+        }]);
+    });
+    let catalog = sample_catalog();
+    let report = plan.diagnose(&catalog);
+    let expected: std::collections::BTreeSet<_> =
+        report.errors.iter().map(|error| error.code).collect();
+    let shown = view::blueprint("mixed.json", &plan, Some(&catalog));
+    let CheckView::Checked {
+        error_count,
+        errors,
+        ..
+    } = shown.check
+    else {
+        panic!("应已校验");
+    };
+    let actual: std::collections::BTreeSet<_> =
+        errors.iter().map(|error| error.code.as_str()).collect();
+    assert!(
+        expected.is_subset(&actual),
+        "采样丢失错误码: {expected:?} -> {actual:?}"
+    );
+    assert_eq!(error_count, report.error_total);
+    assert!(errors.len() <= MAX_ROWS);
 }

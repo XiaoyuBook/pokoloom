@@ -31,7 +31,7 @@ export function CheckReport({ plan, catalog }: { plan: BlueprintView; catalog: C
         </p>
       )}
       {check.errorCount === 0 && check.catalogMatches && <p>{levelMessage(check.level)}</p>}
-      <IssueList issues={check.errors} />
+      <IssueList issues={check.errors} truncated={check.errorCount > check.errors.length} />
       {check.errorCount > check.errors.length && (
         <p className="pl-app-hint">
           只列出前 {count(check.errors.length)} 处，共 {count(check.errorCount)} 处。
@@ -65,7 +65,7 @@ function Verdict({ check }: { check: Extract<Check, { state: "checked" }> }) {
   );
 }
 
-function IssueList({ issues }: { issues: Issue[] }) {
+function IssueList({ issues, truncated }: { issues: Issue[]; truncated: boolean }) {
   const groups = Map.groupBy(issues, (issue) => issue.code);
   return [...groups].map(([code, group]) => {
     const message = issueMessage(code);
@@ -89,7 +89,11 @@ function IssueList({ issues }: { issues: Issue[] }) {
           ))}
         </ul>
         {group.length > SHOWN_PER_CODE && (
-          <p className="pl-app-hint">另有 {count(group.length - SHOWN_PER_CODE)} 处同类错误。</p>
+          <p className="pl-app-hint">
+            {truncated
+              ? "另有更多同类错误。"
+              : `另有 ${count(group.length - SHOWN_PER_CODE)} 处同类错误。`}
+          </p>
         )}
       </div>
     );

@@ -156,12 +156,34 @@ describe("校验结果", () => {
     desktop(withPlan(plan));
     await show("blueprints");
     expect(screen.getByText("只列出前 500 处，共 1,001 处。")).toBeTruthy();
+    expect(screen.queryByText(/480/)).toBeNull();
 
     plan.check.errorCount = 5_000_000_000;
     desktop(withPlan(plan));
     cleanup();
     await show("blueprints");
     expect(screen.getAllByText(/5,000,000,000/).length).toBeGreaterThanOrEqual(2);
+  });
+
+  it("混合错误码时保留单条错误并只给超限组通用提示", async () => {
+    const plan = structuredClone(ground.blueprint) as unknown as BlueprintView;
+    plan.check = {
+      state: "checked",
+      catalogMatches: true,
+      level: "view_only",
+      reasons: ["invalid_blueprint"],
+      errorCount: 22,
+      errors: [
+        ...Array.from({ length: 21 }, (_, i) => ({ code: "geometry_conflict", path: "fills[" + i + "]", detail: "bad" })),
+        { code: "keep_overlap", path: "zones[0]", detail: "bad" },
+      ],
+    };
+    desktop(withPlan(plan));
+    await show("blueprints");
+    expect(screen.getByText("两处占用同一格")).toBeTruthy();
+    expect(screen.getByText("计划占用了保留区")).toBeTruthy();
+    expect(screen.getByText("另有 1 处同类错误。")).toBeTruthy();
+    expect(screen.queryByText("另有更多同类错误。")).toBeNull();
   });
 
   it("列出全部错误的中文说明和位置", async () => {

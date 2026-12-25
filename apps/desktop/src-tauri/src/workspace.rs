@@ -49,13 +49,7 @@ impl Workspace {
     pub fn open_blueprint(&mut self, path: &Path) -> Result<(), Failure> {
         self.blueprint = Some(open(path, |bytes| {
             let text = std::str::from_utf8(bytes).map_err(|e| ("invalid_json", e.to_string()))?;
-            Blueprint::from_json_str(text).map_err(|e| {
-                if e.code == "invalid_json" {
-                    ("invalid_json", "invalid blueprint JSON".to_owned())
-                } else {
-                    (e.code, e.message)
-                }
-            })
+            Blueprint::from_json_str(text).map_err(|e| (e.code, e.message))
         })?);
         Ok(())
     }

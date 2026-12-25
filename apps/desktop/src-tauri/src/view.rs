@@ -3,10 +3,11 @@
 
 use loom_core::{Blueprint, BlueprintError, CapabilityLevel, Catalog, EntryCapability, Placeable};
 use serde::Serialize;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// 单次最多发给界面的明细条数。总数另行给出，不会静默截断。
 pub const MAX_ROWS: usize = 500;
+const MAX_SAMPLED_PER_CODE: usize = 21;
 
 #[derive(Debug, Clone, Default, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -264,13 +265,36 @@ fn check(plan: &Blueprint, catalog: &Catalog, catalog_matches: bool) -> CheckVie
         },
         reasons: limits(&report.entries, report.capability.reasons, &report.errors),
         error_count: report.error_total,
-        errors: report
-            .errors
-            .into_iter()
-            .take(MAX_ROWS)
-            .map(Issue::from)
-            .collect(),
+        errors: sample_errors(report.errors),
     }
+}
+
+/// Preserve every diagnostic code while keeping the payload bounded. The
+/// twenty-first item is a sentinel so the UI can say that a code continues.
+fn sample_errors(errors: Vec<BlueprintError>) -> Vec<Issue> {
+    let mut selected = HashSet::new();
+    let mut seen_codes = HashSet::new();
+    let mut per_code = HashMap::new();
+    for (index, error) in errors.iter().enumerate() {
+        if seen_codes.insert(error.code) && selected.len() < MAX_ROWS {
+            selected.insert(index);
+            per_code.insert(error.code, 1usize);
+        }
+    }
+    for (index, error) in errors.iter().enumerate() {
+        if selected.len() >= MAX_ROWS {
+            break;
+        }
+        let count = per_code.entry(error.code).or_insert(0usize);
+        if *count < MAX_SAMPLED_PER_CODE && selected.insert(index) {
+            *count += 1;
+        }
+    }
+    errors
+        .into_iter()
+        .enumerate()
+        .filter_map(|(index, error)| selected.contains(&index).then(|| Issue::from(error)))
+        .collect()
 }
 
 /// 能力限制去重，并去掉已经作为错误列出的原因。
