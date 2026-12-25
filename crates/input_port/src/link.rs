@@ -48,6 +48,26 @@ pub enum Fault {
     /// The board refuses reports because it is running its own script.
     Refused,
 }
+
+impl From<crate::twinjoy::Fault> for Fault {
+    fn from(fault: crate::twinjoy::Fault) -> Self {
+        use crate::twinjoy::Fault as F;
+        match fault {
+            F::Version => Self::Version,
+            F::NotReady => Self::NotReady,
+            F::Grip => Self::Grip,
+            F::Malformed => Self::Malformed,
+            F::Configuration => Self::Configuration,
+            F::CounterRollback => Self::CounterRollback,
+            F::MoveCount => Self::MoveCount,
+            F::Limits => Self::Limits,
+            F::Write => Self::Write,
+            F::Disconnected => Self::Disconnected,
+            F::Timeout => Self::Timeout,
+            F::UnexpectedReply => Self::UnexpectedReply,
+        }
+    }
+}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Error {
     NotReady,

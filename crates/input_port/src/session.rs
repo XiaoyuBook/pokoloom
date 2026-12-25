@@ -288,6 +288,7 @@ impl Session {
     }
 
     /// Remove a pulled frame that has not entered the OS write call.
+    #[allow(dead_code)]
     pub(crate) fn cancel_unsubmitted_write(&mut self, generation: u64, write_id: u64) -> bool {
         if generation == self.generation
             && self.flight.is_some_and(|flight| {
@@ -305,9 +306,11 @@ impl Session {
             false
         }
     }
+    #[allow(dead_code)]
     pub(crate) fn has_owner(&self) -> bool {
         self.owner.is_some()
     }
+    #[allow(dead_code)]
     pub(crate) fn begin_release(&mut self, lease: &Lease) -> Result<bool, Error> {
         if self.release(lease).is_ok() {
             return Ok(true);
@@ -325,6 +328,7 @@ impl Session {
         }
         Ok(false)
     }
+    #[allow(dead_code)]
     pub(crate) fn is_stop_write(&self, write_id: u64) -> bool {
         self.flight.is_some_and(|flight| {
             flight.id == write_id
@@ -781,7 +785,10 @@ impl Session {
         ) {
             return;
         }
-        if let Err(fault) = twinjoy::parse(&line.0).and_then(|reply| self.consume(reply)) {
+        if let Err(fault) = twinjoy::parse(&line.0)
+            .map_err(Fault::from)
+            .and_then(|reply| self.consume(reply))
+        {
             self.ambiguous(fault)
         }
     }

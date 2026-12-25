@@ -99,6 +99,7 @@ enum Step {
     Settle,
     Press,
     Manual,
+    ManualAgain,
     Release,
     ReleaseAgain,
     StopFlush,
@@ -131,6 +132,9 @@ struct Manual {
     owned: bool,
     /// Last state written.
     written: manual::PadState,
+    /// Needs a second packet because the first release may be spoiled.
+    repeat: manual::PadState,
+    repeat_pending: bool,
     refresh_at: Duration,
     /// Release everything, then listen for complaints.
     settling: bool,
@@ -204,6 +208,8 @@ impl Session {
                 written: manual::PadState::default(),
                 refresh_at: Duration::ZERO,
                 settling: false,
+                repeat: manual::PadState::default(),
+                repeat_pending: false,
             }),
             state: State::Disconnected,
             invalidating: None,
@@ -266,7 +272,9 @@ impl Session {
         self.next = Some(Step::Open);
         self.wire_free_at = self.now;
         if let Some(manual) = &self.manual {
-            manual.desk.set_min_hold(REPORT_PERIOD * 2)
+            // Keep the board's minimum hold above two report periods. Release
+            // transitions are sent again on the 50 ms refresh cadence below.
+            manual.desk.set_min_hold(Duration::from_millis(35))
         }
         Ok(self.generation)
     }
@@ -568,22 +576,36 @@ impl Session {
         }
     }
     /// The next change to the manual state, or a repetition that is due.
-    fn manual_step(&self) -> Option<(Step, manual::PadState)> {
-        let manual = self.manual.as_ref()?;
+    fn manual_step(&mut self) -> Option<(Step, manual::PadState)> {
+        let manual = self.manual.as_mut()?;
         // At 9600 baud a packet takes 8 ms. Writing ahead of the wire would only
         // put old states between a stop and the board.
         let free = self.state == State::Ready && self.now >= self.wire_free_at;
         if !free || !manual.owned || manual.settling {
             return None;
         }
-        let state = pad::expressible(manual.desk.output(self.now).0);
+        let desired = pad::expressible(
+            manual.desk.output(manual.written, self.now).0,
+            manual.written,
+        );
+        let releasing = lets_go(&manual.written, &desired);
+        let state = if releasing {
+            manual.repeat = desired;
+            manual.repeat_pending = true;
+            desired
+        } else {
+            desired
+        };
         let pad = PadState::from(&state);
         let refresh = pad != PadState::NEUTRAL && self.now >= manual.refresh_at;
-        let step = match pad == PadState::NEUTRAL {
-            true => Step::Release,
-            false => Step::Manual,
+        let step = if releasing {
+            Step::Manual
+        } else if pad == PadState::NEUTRAL {
+            Step::Release
+        } else {
+            Step::Manual
         };
-        (state != manual.written || refresh).then_some((step, state))
+        (state != manual.written || refresh || releasing).then_some((step, state))
     }
     /// At most one operation is outstanding. Call again after reporting its result.
     pub fn next_io(&mut self, now: Duration) -> Option<Io> {
@@ -598,6 +620,10 @@ impl Session {
             deadline = deadline.min(action.deadline)
         }
         let (step, state) = match self.next.take() {
+            Some(Step::ManualAgain) => {
+                let manual = self.manual.as_ref();
+                (Step::ManualAgain, manual.map(|m| m.repeat)?)
+            }
             Some(step) => (step, manual::PadState::default()),
             None => self.manual_step()?,
         };
@@ -621,7 +647,7 @@ impl Session {
                 }));
             }
             Step::Press => self.action.as_ref().map(|a| a.pad),
-            Step::Manual => Some(PadState::from(&state)),
+            Step::Manual | Step::ManualAgain => Some(PadState::from(&state)),
             _ => None,
         };
         let frame = if step == Step::Hello {
@@ -684,9 +710,20 @@ impl Session {
             action.receipt.first_active_frame_written_at = Some(self.now);
         }
         if written && let Some(manual) = &mut self.manual {
-            manual.written = state;
+            if step == Step::Manual && (manual.repeat_pending || lets_go(&manual.written, &state)) {
+                if !manual.repeat_pending {
+                    manual.repeat = state;
+                }
+                if self.state == State::Ready {
+                    self.next = Some(Step::ManualAgain)
+                }
+            } else if !matches!(step, Step::Release | Step::StopFlush | Step::ManualAgain) {
+                manual.written = state
+            } else if step == Step::ManualAgain {
+                manual.written = manual.repeat;
+                manual.repeat_pending = false;
+            }
             manual.refresh_at = self.now.saturating_add(REFRESH);
-            manual.desk.note_written(state, self.now);
         }
         let fault = match result {
             WriteResult::Written => Fault::Timeout,
@@ -799,6 +836,17 @@ fn automation_pad(request: Request) -> Result<PadState, PolicyError> {
         pad.left = protocol::stick(s).ok_or(PolicyError::OutOfRange)?;
     }
     Ok(pad)
+}
+
+/// Whether the board has to release anything to get from one state to the other.
+fn lets_go(from: &manual::PadState, to: &manual::PadState) -> bool {
+    let center = manual::StickPosition::default();
+    let stick = |before, after| before != center && after == center;
+    from.buttons
+        .iter()
+        .any(|button| !to.buttons.contains(button))
+        || stick(from.left, to.left)
+        || stick(from.right, to.right)
 }
 
 #[cfg(test)]

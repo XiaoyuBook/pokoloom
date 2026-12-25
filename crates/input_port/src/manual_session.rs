@@ -447,7 +447,9 @@ impl ManualSession {
         if self.state == State::Off {
             return;
         }
-        let result = twinjoy::parse_board(&line.0).and_then(|reply| self.consume(reply));
+        let result = twinjoy::parse_board(&line.0)
+            .map_err(Fault::from)
+            .and_then(|reply| self.consume(reply));
         if let Err(fault) = result {
             self.fail(fault)
         }

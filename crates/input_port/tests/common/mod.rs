@@ -10,6 +10,7 @@ use std::{
     thread,
     time::{Duration, Instant},
 };
+type Gate = Arc<Mutex<Option<(Arc<std::sync::Barrier>, Arc<std::sync::Barrier>)>>>;
 
 pub fn ms(n: u64) -> Duration {
     Duration::from_millis(n)
@@ -33,6 +34,8 @@ pub enum Trap {
     Hang,
     /// The driver gives up before the deadline; how much was sent is unknown.
     EarlyTimeout,
+    /// The link is unplugged before the driver reports a timeout.
+    TimeoutUnplug,
 }
 #[derive(Clone, Default)]
 pub struct Traps {
@@ -40,6 +43,8 @@ pub struct Traps {
     pub released: Arc<AtomicBool>,
     pub calls: Arc<Mutex<Vec<&'static str>>>,
     pub longest_read: Arc<Mutex<Duration>>,
+    gate: Gate,
+    transport_gate: Gate,
 }
 impl Traps {
     pub fn arm(&self, trap: Trap) {
@@ -49,6 +54,16 @@ impl Traps {
         let mut armed = self.armed.lock().unwrap();
         let found = armed.iter().position(|t| *t == trap);
         found.map(|i| armed.remove(i)).is_some()
+    }
+    pub fn arm_gate(&self, before: Arc<std::sync::Barrier>, after: Arc<std::sync::Barrier>) {
+        *self.gate.lock().unwrap() = Some((before, after));
+    }
+    pub fn arm_transport_gate(
+        &self,
+        before: Arc<std::sync::Barrier>,
+        after: Arc<std::sync::Barrier>,
+    ) {
+        *self.transport_gate.lock().unwrap() = Some((before, after));
     }
 }
 pub struct Trapped<T = SimSerialTransport, C = SimLink>(pub T, pub Traps, pub C);
@@ -78,6 +93,16 @@ impl<T: SerialTransport, C: Clock> SerialTransport for Trapped<T, C> {
         }
         if self.1.hit(Trap::EarlyTimeout) {
             return Err(io::ErrorKind::TimedOut.into());
+        }
+        if self.1.hit(Trap::TimeoutUnplug) {
+            self.0.close();
+            return Err(io::ErrorKind::TimedOut.into());
+        }
+        for gate in [&self.1.gate, &self.1.transport_gate] {
+            if let Some((before, after)) = gate.lock().unwrap().take() {
+                before.wait();
+                after.wait();
+            }
         }
         let result = self.0.write_all(frame, deadline);
         assert!(!self.1.hit(Trap::AfterWrite), "injected panic");

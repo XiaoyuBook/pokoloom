@@ -268,6 +268,7 @@ struct Console {
 enum Next {
     Continue,
     Rejected,
+    Failed,
     End,
 }
 impl Console {
@@ -323,6 +324,14 @@ impl Console {
                     Outcome::Skipped => "剩余时间不足，未按下",
                     Outcome::Interrupted => "被中断，可能已生效，不会重发",
                 };
+                if receipt.outcome == Outcome::Skipped {
+                    complain!(
+                        "动作 {}：剩余时间不足，已中止后续动作；未发送松键结果",
+                        receipt.action_id
+                    );
+                    self.port.stop_handle().stop();
+                    return Next::Failed;
+                }
                 if receipt.outcome == Outcome::MoveAccepted {
                     say!("动作 {}：{outcome}；请以画面核对", receipt.action_id);
                 } else {
@@ -366,7 +375,7 @@ impl Console {
                 |line| self.run(line),
             );
             match next {
-                Next::End => return true,
+                Next::End | Next::Failed => return true,
                 Next::Rejected if !interactive => return false,
                 _ => {}
             }
@@ -505,7 +514,7 @@ fn run() -> u8 {
     console.run(Line::Status);
     let unreadable = Arc::new(AtomicBool::new(false));
     let accepted = match setup.command {
-        Some(line) => !matches!(console.run(line), Next::Rejected),
+        Some(line) => !matches!(console.run(line), Next::Rejected | Next::Failed),
         None => {
             let interactive = std::io::stdin().is_terminal();
             console.serve(read_lines(stop, unreadable.clone()), interactive)
