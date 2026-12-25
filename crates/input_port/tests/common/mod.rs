@@ -1,13 +1,13 @@
 //! A simulated board behind a transport that fails on demand.
 #![allow(dead_code)] // Not every test binary needs every trap.
-use input_port::{Frame, port::Clock, serial::SerialTransport, sim::*};
+use input_port::{Frame, easycon::sim::SimEasyCon, port::Clock, serial::SerialTransport, sim::*};
 use std::{
     io,
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    thread,
+    thread::{self, ScopedJoinHandle, ThreadId},
     time::{Duration, Instant},
 };
 type Gate = Arc<Mutex<Option<(Arc<std::sync::Barrier>, Arc<std::sync::Barrier>)>>>;
@@ -151,6 +151,53 @@ impl<T: SerialTransport, C: Clock> SerialTransport for Trapped<T, C> {
     fn close(&mut self) {
         self.0.close()
     }
+}
+
+/// A board made with `SimLink::in_step`, of either kind.
+pub trait InStep {
+    /// Lets the worker run once, and time move by up to `by` if it is idle.
+    fn turn(&self, by: Duration);
+    fn is_waiting(&self, thread: ThreadId) -> bool;
+}
+impl InStep for SimLink {
+    fn turn(&self, by: Duration) {
+        self.turn(by)
+    }
+    fn is_waiting(&self, thread: ThreadId) -> bool {
+        self.is_waiting(thread)
+    }
+}
+impl InStep for SimLink<SimEasyCon> {
+    fn turn(&self, by: Duration) {
+        self.turn(by)
+    }
+    fn is_waiting(&self, thread: ThreadId) -> bool {
+        self.is_waiting(thread)
+    }
+}
+
+/// Returns once `call` can do nothing more before the worker's next turn. True
+/// if that is because it has finished.
+pub fn settled<T>(link: &impl InStep, call: &ScopedJoinHandle<T>) -> bool {
+    loop {
+        if call.is_finished() {
+            return true;
+        }
+        if link.is_waiting(call.thread().id()) {
+            return false;
+        }
+        thread::yield_now()
+    }
+}
+/// Runs a blocking call while virtual time moves on, if it needs that.
+pub fn during<T: Send>(link: &impl InStep, call: impl FnOnce() -> T + Send) -> T {
+    thread::scope(|scope| {
+        let call = scope.spawn(call);
+        while !settled(link, &call) {
+            link.turn(ms(1))
+        }
+        call.join().unwrap()
+    })
 }
 
 pub struct Random(pub u64);

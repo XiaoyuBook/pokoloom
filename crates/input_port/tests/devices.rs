@@ -3,7 +3,7 @@
 //! a run depends on nothing but its seed. Replay a property failure with
 //! INPUT_SEED=<decimal>; INPUT_SEEDS=<decimal> runs more of them.
 mod common;
-use common::{PERIOD, Random, Trap, Trapped, Traps, ms};
+use common::{InStep, PERIOD, Random, Trap, Trapped, Traps, during, ms, settled};
 use input_port::{
     easycon::sim::{Injection as EasyFault, Observed as EasyObserved, Report, SimEasyCon},
     manual::*,
@@ -14,12 +14,7 @@ use input_port::{
     sim::{Injection, SimDevice, SimLink},
     status::*,
 };
-use std::{
-    collections::BTreeMap,
-    io,
-    thread::{self, ScopedJoinHandle, ThreadId},
-    time::Duration,
-};
+use std::{collections::BTreeMap, io, thread, time::Duration};
 
 /// Shortest hold and shortest gap, which start with the first write.
 const SHORTEST: Duration = Duration::from_millis(32);
@@ -47,7 +42,7 @@ enum Trouble {
     LostReply,
 }
 /// The only place that knows which board it is.
-trait Board: Clock + Clone {
+trait Board: InStep + Clock + Clone {
     const KIND: DeviceKind;
     const BEST: StopResult;
     /// How long after the last write something may still be pressed, if ever.
@@ -59,9 +54,6 @@ trait Board: Clock + Clone {
     }
     fn transport(&self) -> impl SerialTransport;
     fn advance(&self, by: Duration);
-    /// Lets the worker run once, and time move by up to `by` if it is idle.
-    fn turn(&self, by: Duration);
-    fn is_waiting(&self, thread: ThreadId) -> bool;
     fn is_open(&self) -> bool;
     fn time(&self) -> Duration;
     fn trouble(&self, trouble: Trouble);
@@ -82,12 +74,6 @@ impl Board for SimLink {
     }
     fn advance(&self, by: Duration) {
         self.advance(by)
-    }
-    fn turn(&self, by: Duration) {
-        self.turn(by)
-    }
-    fn is_waiting(&self, thread: ThreadId) -> bool {
-        self.is_waiting(thread)
     }
     fn is_open(&self) -> bool {
         self.is_open()
@@ -146,12 +132,6 @@ impl Board for EasyLink {
     fn advance(&self, by: Duration) {
         self.advance(by)
     }
-    fn turn(&self, by: Duration) {
-        self.turn(by)
-    }
-    fn is_waiting(&self, thread: ThreadId) -> bool {
-        self.is_waiting(thread)
-    }
     fn is_open(&self) -> bool {
         self.is_open()
     }
@@ -193,29 +173,6 @@ impl Board for EasyLink {
     }
 }
 
-/// Returns once `call` can do nothing more before the worker's next turn. True
-/// if that is because it has finished.
-fn settled<T>(link: &impl Board, call: &ScopedJoinHandle<T>) -> bool {
-    loop {
-        if link.is_waiting(call.thread().id()) {
-            return false;
-        }
-        if call.is_finished() {
-            return true;
-        }
-        thread::yield_now()
-    }
-}
-/// Runs a blocking call while virtual time moves on, if it needs that.
-fn during<T: Send>(link: &impl Board, call: impl FnOnce() -> T + Send) -> T {
-    thread::scope(|scope| {
-        let call = scope.spawn(call);
-        while !settled(link, &call) {
-            link.turn(ms(1))
-        }
-        call.join().unwrap()
-    })
-}
 fn limits() -> Limits {
     Limits {
         place_button: Button::A,

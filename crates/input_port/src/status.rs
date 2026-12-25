@@ -106,7 +106,8 @@ pub struct ManualStatus {
     pub mode: ControlMode,
     pub host: HostLink,
     /// Last state written to the device, locks included. Not proof that the
-    /// game has seen it.
+    /// game has seen it. Sticks are at the position the device can express,
+    /// which may differ slightly from the one submitted.
     pub held: PadState,
     /// Whether snapshots are arriving in time.
     pub live: bool,

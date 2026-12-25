@@ -127,6 +127,9 @@ struct State<B> {
     /// `None` follows the system clock. Otherwise time never passes this point.
     limit: Option<Duration>,
     open: bool,
+    /// Live transports attached to this link; a closed port still has its final
+    /// status to publish before its transport drops.
+    transports: usize,
     /// Transport calls that found nothing to do at `limit`.
     idle: u64,
     /// `None` lets the worker poll at `limit` in real time.
@@ -174,6 +177,7 @@ impl<B: Board> SimLink<B> {
                 device,
                 limit,
                 open: false,
+                transports: 0,
                 idle: 0,
                 turn: None,
                 waiting: Vec::new(),
@@ -193,9 +197,12 @@ impl<B: Board> SimLink<B> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
     pub fn transport(&self) -> SimSerialTransport<B> {
-        if let Some(turn) = &mut self.lock().turn {
+        let mut state = self.lock();
+        state.transports += 1;
+        if let Some(turn) = &mut state.turn {
             *turn = Turn::Running
         }
+        drop(state);
         SimSerialTransport {
             link: self.clone(),
             pending: VecDeque::new(),
@@ -227,8 +234,9 @@ impl<B: Board> SimLink<B> {
         let mut settled = None;
         loop {
             let mut state = self.quiet();
-            // In step, a closed port still has its result to be published.
-            if !state.open && !matches!(state.turn, Some(Turn::Parked)) {
+            // A closed port still has its result to be published before its
+            // transport drops.
+            if !state.open && state.transports == 0 {
                 let now = state.device.now();
                 state.device.advance_to(target.max(now));
                 return;
@@ -322,9 +330,18 @@ impl<B: Board> Clock for SimLink<B> {
     fn waiting(&self, blocked: bool) {
         let waiting = &mut self.lock().waiting;
         match blocked {
-            true => waiting.push(thread::current().id()),
+            true => {
+                let id = thread::current().id();
+                if !waiting.contains(&id) {
+                    waiting.push(id);
+                }
+            }
             false => waiting.clear(),
         }
+    }
+    fn wait_ended(&self) {
+        let id = thread::current().id();
+        self.lock().waiting.retain(|waiting| *waiting != id);
     }
 }
 
@@ -366,9 +383,12 @@ impl<B: Board> SimSerialTransport<B> {
 }
 impl<B: Board> Drop for SimSerialTransport<B> {
     fn drop(&mut self) {
-        if let Some(turn) = &mut self.link.lock().turn {
+        let mut state = self.link.lock();
+        state.transports = state.transports.saturating_sub(1);
+        if let Some(turn) = &mut state.turn {
             *turn = Turn::Over
         }
+        drop(state);
         self.link.changed.notify_all();
     }
 }
@@ -434,8 +454,40 @@ impl<B: Board> SerialTransport for SimSerialTransport<B> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
     fn ms(n: u64) -> Duration {
         Duration::from_millis(n)
+    }
+    #[test]
+    fn advance_waits_for_closed_transport_to_drop() {
+        for reopens in 0..=2 {
+            let link = SimLink::manual(ms(15));
+            let mut transport = link.transport();
+            let end = link.now() + ms(200);
+            for _ in 0..=reopens {
+                transport.open("sim", 115200, end).unwrap();
+            }
+            // Simulate Worker::run: transport.close() runs before shared.close()
+            // and before the transport drops on worker exit.
+            transport.close();
+            let published = Arc::new(AtomicBool::new(false));
+            let seen = thread::scope(|scope| {
+                let link_clone = link.clone();
+                let published_clone = Arc::clone(&published);
+                let advancer = scope.spawn(move || {
+                    link_clone.advance(ms(10));
+                    published_clone.load(Ordering::SeqCst)
+                });
+                thread::sleep(ms(10));
+                published.store(true, Ordering::SeqCst);
+                drop(transport);
+                advancer.join().unwrap()
+            });
+            assert!(
+                seen,
+                "advance returned before transport dropped (reopens={reopens})"
+            );
+        }
     }
     #[test]
     fn budgets_and_disconnect() {
