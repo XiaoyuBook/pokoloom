@@ -31,7 +31,7 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetAsyncKeyState, GetLastInputInfo, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT,
     KEYEVENTF_KEYUP, LASTINPUTINFO, MAPVK_VK_TO_VSC_EX, MOUSEEVENTF_MOVE, MOUSEINPUT,
-    MapVirtualKeyW, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN,
+    MapVirtualKeyW, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_PACKET, VK_RWIN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetCursorPos,
@@ -480,8 +480,10 @@ fn key_input(event: &KBDLLHOOKSTRUCT) -> Input {
     };
     let extended = event.flags.contains(LLKHF_EXTENDED) || code >> 8 == 0xE0;
     let down = !event.flags.contains(LLKHF_UP);
+    // 语音输入、表情面板等直接送来的是文字，扫描码里放的是字符，不是哪个键。
+    let is_text = event.vkCode == VK_PACKET.0.into();
     Input::Key {
-        key: Key::scanned(code, extended),
+        key: Key::scanned(code, extended).filter(|_| !is_text),
         down,
         held_by_pc: down && pressed(VIRTUAL_KEY(event.vkCode as u16)),
         shortcut: [VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN]
@@ -645,6 +647,32 @@ mod tests {
         // SAFETY: 只传数值。
         let state = unsafe { GetAsyncKeyState(vk.into()) };
         state < 0
+    }
+
+    /// 语音输入、表情面板和文本扩展工具直接送来文字，扫描码里放的是字符。空格是 0x20，
+    /// 正好是 D 键的扫描码，以前会在主机上把左摇杆向右推，字也打不出来。
+    #[test]
+    fn typed_text_is_never_a_key() {
+        let key = |vk: VIRTUAL_KEY, code, flags| {
+            let event = KBDLLHOOKSTRUCT {
+                vkCode: vk.0.into(),
+                scanCode: code,
+                flags,
+                ..KBDLLHOOKSTRUCT::default()
+            };
+            match key_input(&event) {
+                Input::Key { key, .. } => key,
+                other => panic!("{other:?}"),
+            }
+        };
+        assert_eq!(key(VK_PACKET, 0x20, Default::default()), None);
+        let d = VIRTUAL_KEY(b'D'.into());
+        assert_eq!(key(d, 0x20, Default::default()), Key::named("KeyD"));
+        for code in 0..=0xFFFF {
+            for flags in [Default::default(), LLKHF_UP] {
+                assert_eq!(key(VK_PACKET, code, flags), None, "{code:#x}");
+            }
+        }
     }
 
     /// 锁屏时先出现的画面还在原来的桌面上，钩子和自检都照常，所以要认系统的通知。
