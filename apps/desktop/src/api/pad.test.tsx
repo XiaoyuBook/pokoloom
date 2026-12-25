@@ -45,10 +45,11 @@ it("生成后端测试使用的默认键位", () => {
 
 describe("主窗口", () => {
   let pad: PadController;
-  const show = async (view: GamepadView = READY) => {
+  const show = async (view: GamepadView = READY, page = "gamepad", replies: FakeBackend["replies"] = {}) => {
     backend = new FakeBackend();
     backend.setGamepad(view);
-    location.hash = "#/gamepad";
+    Object.assign(backend.replies, replies);
+    location.hash = `#/${page}`;
     const devices = new DeviceController();
     session = new GamepadSession(devices);
     pad = new PadController();
@@ -138,6 +139,26 @@ describe("主窗口", () => {
     await backend.pushPad({ open: true, grab: "keys" });
     await click(/^B：/);
     expect(backend.calls).toEqual([["pad_pause", { notice: "typing" }]]);
+  });
+
+  it("要在输入框里打字时先取回键盘，输入框本来就有焦点也一样", async () => {
+    const catalog = { fileName: "a.json", catalogId: "a", catalogVersion: "1", recipeCount: 0, entries: [] };
+    const files = { workspace: { catalog, blueprint: null }, editor: { catalog: null, blueprint: null } };
+    await show(READY, "materials", { get_snapshot: () => files });
+    const field = await screen.findByRole("searchbox");
+    const pausedBy = async (target: Element) => {
+      await backend.pushPad({ open: true, grab: "keys", notice: null });
+      backend.calls.length = 0;
+      await userEvent.click(target);
+      return new Set(backend.calls.map((call) => JSON.stringify(call)));
+    };
+    const typing = new Set([JSON.stringify(["pad_pause", { notice: "typing" }])]);
+    expect(await pausedBy(field)).toEqual(typing);
+    // 单击悬浮窗继续不会拿走主窗口的焦点，再单击这个输入框也不会再触发 focus。
+    expect(document.activeElement).toBe(field);
+    expect(await pausedBy(field)).toEqual(typing);
+    expect(await pausedBy(screen.getByRole("checkbox"))).toEqual(new Set());
+    expect(await pausedBy(screen.getByRole("heading", { level: 1 }))).toEqual(new Set());
   });
 
   it("鼠标归主机时每秒几十次的移动不惊动主窗口", async () => {

@@ -1,9 +1,10 @@
 import type { GamepadSession } from "@pokoloom/virtual-gamepad";
 import { useEffect, useRef } from "react";
-import type { ReactNode } from "react";
+import type { ReactNode, SyntheticEvent } from "react";
 import type { CaptureController, DeviceController, PadController } from "./api";
 import { StatusBar, StopResultBanner } from "./components/StatusBar";
 import { UnsavedDialog } from "./components/UnsavedDialog";
+import { isTextField } from "./contextMenu";
 import { BlueprintsPage } from "./pages/BlueprintsPage";
 import { BuildPage } from "./pages/BuildPage";
 import { GamepadPage } from "./pages/GamepadPage";
@@ -50,8 +51,13 @@ export function App({ gamepad, devices, pad, capture }: Props) {
     settings: <SettingsPage theme={theme} onTheme={setTheme} capture={capture} />,
   };
 
+  // 键盘正归主机时，字打不进来。输入框本来就有焦点时，再单击它不会触发 focus，所以按下鼠标也算。
+  const pauseToType = ({ target }: SyntheticEvent) => {
+    if (isTextField(target)) pad.typing();
+  };
+
   return (
-    <div className="pl-app" data-page={route}>
+    <div className="pl-app" data-page={route} onFocusCapture={pauseToType} onPointerDownCapture={pauseToType}>
       <StatusBar gamepad={gamepad} syncUncertain={files.syncUncertain} capture={capture} />
       <StopResultBanner gamepad={gamepad} devices={devices} />
       <nav className="pl-app-nav" aria-label="页面" inert={files.question !== null}>
