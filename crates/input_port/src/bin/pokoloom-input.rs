@@ -631,9 +631,10 @@ mod tests {
         for refused in ["--port X", "--confirm-real-device", "--sim --port X"] {
             assert!(setup(&format!("{refused} {LIMITS}")).is_err());
         }
-        assert!(setup(&format!("--sim --port COM3 --confirm-real-device {LIMITS}")).is_err());
-        let real = setup(&format!("--port COM3 --confirm-real-device {LIMITS}")).unwrap();
-        assert_eq!(real.real.as_deref(), Some("COM3"));
+        assert!(setup(&format!("--sim --port X --confirm-real-device {LIMITS}")).is_err());
+        let device = if cfg!(windows) { "COM42" } else { "ttyUSB42" };
+        let real = setup(&format!("--port {device} --confirm-real-device {LIMITS}")).unwrap();
+        assert_eq!(real.real.as_deref(), Some(device));
         assert_eq!(real.device, DeviceKind::TwinJoy);
         // Naming another board neither picks a port nor confirms one.
         let other = setup(&format!("--device easycon {LIMITS}")).unwrap();

@@ -124,24 +124,9 @@ impl PadState {
     };
 }
 
-/// The hat has no value for opposite directions, which only meet while one is
-/// still owed its shortest hold. The one already `written` stays, the other
-/// waits; what is missing in the result was not pressed.
-pub(super) fn expressible(
-    mut state: manual::PadState,
-    written: manual::PadState,
-) -> manual::PadState {
-    use manual::PadButton::*;
-    for (a, b) in [(Up, Down), (Left, Right)] {
-        if state.buttons.contains(a) && state.buttons.contains(b) {
-            let waits = if written.buttons.contains(b) { a } else { b };
-            state.buttons = state.buttons.iter().filter(|x| *x != waits).collect()
-        }
-    }
-    state
-}
 impl From<&manual::PadState> for PadState {
-    /// Expects an [`expressible`] state within [`CAPABILITIES`].
+    /// Expects a state within [`CAPABILITIES`] without opposite directions
+    /// (already enforced by [`crate::manual::Desk::output`]).
     fn from(state: &manual::PadState) -> Self {
         use manual::PadButton as Key;
         let on = |button| state.buttons.contains(button);
@@ -224,7 +209,7 @@ mod tests {
     }
 
     #[test]
-    fn every_supported_button_has_its_own_place_and_opposites_take_turns() {
+    fn every_supported_button_and_hat_diagonal_has_its_own_place() {
         let one = |key| {
             PadState::from(&manual::PadState {
                 buttons: manual::Buttons::NONE.with(key),
@@ -242,27 +227,22 @@ mod tests {
             let supported = CAPABILITIES.buttons.contains(key);
             assert_eq!(one(key) == PadState::NEUTRAL, !supported, "{key:?}");
         }
-        for (keys, before, hat) in [
-            (vec![Key::Up, Key::Left], None, Hat::UpLeft),
-            (vec![Key::Up, Key::Right], None, Hat::UpRight),
-            (vec![Key::Down, Key::Left], None, Hat::DownLeft),
-            (vec![Key::Down, Key::Right], None, Hat::DownRight),
-            (vec![Key::Up, Key::Down], None, Hat::Up),
-            (vec![Key::Up, Key::Down], Some(Key::Up), Hat::Up),
-            (vec![Key::Up, Key::Down], Some(Key::Down), Hat::Down),
-            (vec![Key::Left, Key::Right], Some(Key::Right), Hat::Right),
-            (vec![Key::Left, Key::Right, Key::Down], None, Hat::DownLeft),
+        for (keys, hat) in [
+            (vec![], Hat::Center),
+            (vec![Key::Up], Hat::Up),
+            (vec![Key::Down], Hat::Down),
+            (vec![Key::Left], Hat::Left),
+            (vec![Key::Right], Hat::Right),
+            (vec![Key::Up, Key::Left], Hat::UpLeft),
+            (vec![Key::Up, Key::Right], Hat::UpRight),
+            (vec![Key::Down, Key::Left], Hat::DownLeft),
+            (vec![Key::Down, Key::Right], Hat::DownRight),
         ] {
-            let state = |keys: Vec<Key>| manual::PadState {
+            let state = manual::PadState {
                 buttons: keys.into_iter().collect(),
                 ..Default::default()
             };
-            let shown = expressible(state(keys), state(before.into_iter().collect()));
-            assert_eq!(PadState::from(&shown).hat, hat);
-            // The result admits what is missing.
-            let shown = shown.buttons;
-            assert!(!(shown.contains(Key::Up) && shown.contains(Key::Down)));
-            assert!(!(shown.contains(Key::Left) && shown.contains(Key::Right)));
+            assert_eq!(PadState::from(&state).hat, hat);
         }
     }
 }

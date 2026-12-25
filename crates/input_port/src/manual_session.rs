@@ -86,8 +86,10 @@ struct Flight {
     step: Step,
     deadline: Duration,
 }
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum Recovery {
+    None,
+    ShortWrite,
     WriteTimeout { deadline: Duration },
 }
 #[derive(Default)]
@@ -117,6 +119,7 @@ pub(crate) struct ManualSession {
     owed_motion: u32,
     /// Replies can no longer be matched, so nothing may be called confirmed.
     ambiguous: bool,
+    recovery: Recovery,
     invalidating: Option<Fault>,
     operation: Option<Operation>,
     refused: Option<Refusal>,
@@ -128,7 +131,6 @@ pub(crate) struct ManualSession {
     poll_at: Duration,
     moved_at: Duration,
     travelled: u32,
-    recovery: Option<Recovery>,
 }
 impl ManualSession {
     pub fn new(desk: Arc<Desk>) -> Self {
@@ -148,6 +150,7 @@ impl ManualSession {
             seen: Seen::default(),
             owed_motion: 0,
             ambiguous: false,
+            recovery: Recovery::None,
             invalidating: None,
             operation: None,
             refused: None,
@@ -158,7 +161,6 @@ impl ManualSession {
             poll_at: Duration::ZERO,
             moved_at: Duration::ZERO,
             travelled: 0,
-            recovery: None,
         }
     }
     /// Requires a transport without replies in transit.
@@ -286,10 +288,13 @@ impl ManualSession {
         }
     }
     fn stopped(&mut self, result: StopResult) {
+        if self.state == State::Off {
+            return;
+        }
         self.state = State::Off;
+        self.recovery = Recovery::None;
         self.script.clear();
         self.flight = None;
-        self.recovery = None;
         self.waiting = None;
         if let Some(operation) = self.operation.take() {
             // The stop releases just as well as a release would have. If it is
@@ -322,23 +327,46 @@ impl ManualSession {
         match self.state {
             State::Off => {}
             State::Stopping => {
-                if matches!(self.waiting, Some((Step::Center, _))) {
+                if matches!(self.recovery, Recovery::WriteTimeout { .. }) {
+                    // Noise during bounded recovery cannot cancel the
+                    // Sync/Zero/Center release attempt.
+                } else if matches!(self.waiting, Some((Step::Center, _))) {
                     self.stopped(StopResult::HostWritten)
                 }
             }
             _ => self.begin_stop(Some(fault)),
         }
     }
+    fn begin_timeout_recovery(&mut self) {
+        if matches!(self.recovery, Recovery::WriteTimeout { .. }) {
+            self.stopped(StopResult::Unconfirmed);
+            return;
+        }
+        self.ambiguous = true;
+        if self.state != State::Stopping {
+            self.begin_stop(Some(Fault::Timeout));
+        }
+        self.recovery = Recovery::WriteTimeout {
+            deadline: self.now.saturating_add(IO_BUDGET),
+        };
+        self.flight = None;
+        self.waiting = None;
+        self.script = [Step::Sync, Step::Zero, Step::Center].into();
+    }
     pub fn tick(&mut self, now: Duration) {
         self.now = self.now.max(now);
-        if self
-            .recovery
-            .is_some_and(|Recovery::WriteTimeout { deadline }| self.now >= deadline)
+        if self.state == State::Stopping
+            && let Recovery::WriteTimeout { deadline } = self.recovery
+            && self.now >= deadline
         {
-            return self.abort(Fault::Timeout);
+            return self.stopped(StopResult::Unconfirmed);
         }
         if self.flight.is_some_and(|w| self.now >= w.deadline) {
-            return self.abort(Fault::Timeout);
+            // A write timeout is recoverable only through the bounded
+            // Sync -> Zero -> Center release path. It is never evidence that
+            // firmware processed the release.
+            self.begin_timeout_recovery();
+            return;
         }
         if self.waiting.is_some_and(|(_, at)| self.now >= at) {
             return self.fail(Fault::Timeout);
@@ -398,7 +426,10 @@ impl ManualSession {
             self.poll_at = self.now.saturating_add(POLL)
         }
         self.write_seq += 1;
-        let deadline = self.now.saturating_add(IO_BUDGET);
+        let deadline = match self.recovery {
+            Recovery::WriteTimeout { deadline } => deadline.min(self.now.saturating_add(IO_BUDGET)),
+            _ => self.now.saturating_add(IO_BUDGET),
+        };
         self.flight = Some(Flight {
             id: self.write_seq,
             step,
@@ -412,56 +443,64 @@ impl ManualSession {
             frame: command.encode(),
         })
     }
-    pub fn is_stop_write(&self, id: u64) -> bool {
-        self.flight.as_ref().is_some_and(|flight| {
-            flight.id == id && matches!(flight.step, Step::Zero | Step::Center)
-        })
+    pub(crate) fn is_stop_write(&self, id: u64) -> bool {
+        self.state == State::Stopping
+            && self.flight.is_some_and(|flight| {
+                flight.id == id && matches!(flight.step, Step::Sync | Step::Zero | Step::Center)
+            })
     }
-    pub fn cancel_unsubmitted_write(&mut self, id: u64) -> bool {
-        if self.flight.as_ref().is_some_and(|flight| flight.id == id) {
+    pub(crate) fn cancel_unsubmitted_write(&mut self, id: u64) -> bool {
+        if self.state != State::Stopping && self.flight.is_some_and(|flight| flight.id == id) {
             self.flight = None;
-            true
-        } else {
-            false
+            return true;
         }
+        false
     }
     pub fn on_write_result(&mut self, id: u64, result: WriteResult, now: Duration) {
-        if self.flight.is_none_or(|w| w.id != id) {
-            return;
-        }
-        // A transport timeout is the event that consumes the flight; ticking
-        // first would see the deadline and abort before recovery can schedule
-        // SYNC -> ZERO -> CENTER.
-        if !matches!(result, WriteResult::TimedOut) {
-            self.tick(now);
-        } else {
-            self.now = self.now.max(now);
-        }
-        let Some(Flight { step, .. }) = self.flight.take() else {
+        let Some(
+            flight @ Flight {
+                id: flight_id,
+                step,
+                ..
+            },
+        ) = self.flight.take()
+        else {
             return;
         };
+        if flight_id != id {
+            self.flight = Some(flight);
+            return;
+        }
+        self.now = self.now.max(now);
+        let late = self.now >= flight.deadline;
+        // The flight is removed before ticking so a late result cannot be
+        // mistaken for the still-active write and then silently resurrected.
         let releasing = self.state == State::Stopping;
         match result {
-            WriteResult::Written => {}
-            // A timeout may have committed a prefix; enter the bounded recovery
-            // sequence (SYNC -> ZERO -> CENTER) rather than abandoning the
-            // neutralizing writes.
+            WriteResult::Disconnected => return self.abort(Fault::Disconnected),
             WriteResult::TimedOut => {
-                if self.state == State::Stopping || self.recovery.is_some() {
-                    return self.abort(Fault::Timeout);
+                if matches!(self.recovery, Recovery::WriteTimeout { .. }) {
+                    return self.stopped(StopResult::Unconfirmed);
                 }
-                let deadline = self.now.saturating_add(REPLY_BUDGET);
-                self.recovery = Some(Recovery::WriteTimeout { deadline });
-                self.fail(Fault::Timeout);
-                self.script.push_front(Step::Sync);
+                self.begin_timeout_recovery();
+                self.tick(now);
                 return;
             }
-            WriteResult::Disconnected => return self.abort(Fault::Disconnected),
+            WriteResult::Written if late => {
+                if matches!(self.recovery, Recovery::WriteTimeout { .. }) {
+                    return self.stopped(StopResult::Unconfirmed);
+                }
+                self.begin_timeout_recovery();
+                self.tick(now);
+                return;
+            }
+            WriteResult::Written => {}
             WriteResult::Failed if releasing => return self.abort(Fault::Write),
             WriteResult::Failed => {
                 // Half a line may be left in the device; end it before releasing.
+                self.recovery = Recovery::ShortWrite;
                 self.fail(Fault::Write);
-                self.script.push_front(Step::Sync);
+                self.script = [Step::Sync, Step::Zero, Step::Center].into();
                 return;
             }
         }
@@ -476,10 +515,11 @@ impl ManualSession {
             _ => {}
         }
         if releasing && step == Step::Center && self.ambiguous {
-            if matches!(self.recovery, Some(Recovery::WriteTimeout { .. })) {
-                return self.stopped(StopResult::Unconfirmed);
-            }
-            return self.stopped(StopResult::HostWritten);
+            return self.stopped(if matches!(self.recovery, Recovery::WriteTimeout { .. }) {
+                StopResult::Unconfirmed
+            } else {
+                StopResult::HostWritten
+            });
         }
         // Regroup answers nothing if a sequence is already running.
         let silent =
@@ -489,6 +529,7 @@ impl ManualSession {
             self.waiting = Some((step, self.now.saturating_add(REPLY_BUDGET)));
         }
         self.advance();
+        self.tick(now);
     }
     pub fn on_line(&mut self, line: ReceivedLine, now: Duration) {
         self.tick(now);
@@ -641,6 +682,156 @@ impl ManualSession {
                 }
             }
             State::Off => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::manual::{PadButton, Snapshot};
+
+    fn ms(n: u64) -> Duration {
+        Duration::from_millis(n)
+    }
+
+    fn feed_status(s: &mut ManualSession, now: Duration) {
+        for line in [
+            b"HOST paused=0 wake=0 timeout=0 bonds=3".as_slice(),
+            b"GRIP BOTH saved=BOTH state=idle",
+            b"MOTION mode=0 mouse=100 gyro=75 accel=1 ix=1 iy=1 swap=1 moves=0 pointer=0 rotation=0",
+            b"HID-K muted=1",
+            b"HID-M muted=1",
+            b"C3-L v1.7 enabled=1 enc=1 stream=1 sub=1 conn=1 us=15000 sent=1 drop=0",
+            b"C3-R v1.7 enabled=1 enc=1 stream=1 sub=1 conn=1 us=15000 sent=1 drop=0",
+        ] {
+            s.on_line(ReceivedLine(line.to_vec()), now);
+        }
+    }
+
+    fn ready_session() -> (ManualSession, Arc<Desk>) {
+        let desk = Arc::new(Desk::new(CAPABILITIES, |p| p));
+        let mut s = ManualSession::new(desk.clone());
+        s.start(ms(0));
+        while !s.is_ready() {
+            let write = s.next_write(ms(0)).expect("handshake write");
+            let step = s.flight.unwrap().step;
+            // Non-stopping writes must never pass `is_stop_write`.
+            assert!(!s.is_stop_write(write.write_id), "{step:?} during Starting");
+            s.on_write_result(write.write_id, WriteResult::Written, ms(0));
+            match step {
+                Step::Query => feed_status(&mut s, ms(0)),
+                Step::CheckMute => {
+                    s.on_line(ReceivedLine(b"HID-K muted=1".to_vec()), ms(0));
+                    s.on_line(ReceivedLine(b"HID-M muted=1".to_vec()), ms(0));
+                }
+                Step::Center => {
+                    s.on_line(
+                        ReceivedLine(
+                            b"MOTION mode=0 mouse=100 gyro=75 accel=1 ix=1 iy=1 swap=1 moves=0 pointer=0 rotation=0"
+                                .to_vec(),
+                        ),
+                        ms(0),
+                    );
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(s.next_event(), Some(Event::Ready));
+        assert!(s.acquire());
+        (s, desk)
+    }
+
+    #[test]
+    fn stop_write_and_cancel_gates_only_protect_stopping_sequence() {
+        let (mut s, desk) = ready_session();
+        desk.submit(
+            &Snapshot {
+                seq: 1,
+                buttons: Buttons::NONE.with(PadButton::A),
+                ..Default::default()
+            },
+            ms(10),
+        )
+        .unwrap();
+        let pad = s.next_write(ms(10)).unwrap();
+        assert!(!s.is_stop_write(pad.write_id));
+        assert!(s.cancel_unsubmitted_write(pad.write_id));
+        assert!(!s.cancel_unsubmitted_write(pad.write_id));
+
+        // Partial write triggers ShortWrite recovery: Sync, Zero, Center must all
+        // pass `is_stop_write` and reject `cancel_unsubmitted_write`.
+        let pad = s.next_write(ms(10)).unwrap();
+        s.on_write_result(pad.write_id, WriteResult::Failed, ms(10));
+        assert_eq!(s.state, State::Stopping);
+        for expected in [b"\n".as_slice(), b"D 0 0 0 0 0 0\n", b"CENTER\n"] {
+            let w = s.next_write(ms(10)).unwrap();
+            assert_eq!(w.frame.0, expected);
+            assert!(s.is_stop_write(w.write_id));
+            assert!(!s.cancel_unsubmitted_write(w.write_id));
+            s.on_write_result(w.write_id, WriteResult::Written, ms(10));
+        }
+        assert_eq!(s.next_event(), Some(Event::Invalid(Fault::Write)));
+        assert_eq!(
+            s.next_event(),
+            Some(Event::Stopped(StopResult::HostWritten))
+        );
+        // Idempotent stopped() must not emit duplicate events.
+        s.disconnect();
+        assert_eq!(s.next_event(), None);
+    }
+
+    #[test]
+    fn timeout_recovery_shares_io_budget_across_frames_and_ignores_noise() {
+        for via_stopping in [false, true] {
+            let (mut s, desk) = ready_session();
+            desk.submit(
+                &Snapshot {
+                    seq: 1,
+                    buttons: Buttons::NONE.with(PadButton::A),
+                    ..Default::default()
+                },
+                ms(10),
+            )
+            .unwrap();
+            let first = s.next_write(ms(10)).unwrap();
+            if via_stopping {
+                s.on_write_result(first.write_id, WriteResult::Written, ms(10));
+                s.stop(ms(20));
+                let zero = s.next_write(ms(20)).unwrap();
+                s.on_write_result(zero.write_id, WriteResult::TimedOut, ms(20));
+            } else {
+                s.on_write_result(first.write_id, WriteResult::Written, ms(220));
+            }
+            let base = s.now;
+            let shared_deadline = base + IO_BUDGET;
+            let sync = s.next_write(base).unwrap();
+            assert_eq!(sync.frame.0, b"\n");
+            assert_eq!(sync.deadline, shared_deadline);
+            assert!(s.is_stop_write(sync.write_id));
+            // Malformed line during timeout recovery must not abort recovery or claim HostWritten.
+            s.on_line(ReceivedLine(vec![0xff]), base + ms(50));
+            assert_eq!(s.state, State::Stopping);
+            s.on_write_result(sync.write_id, WriteResult::Written, base + ms(60));
+            let zero = s.next_write(base + ms(60)).unwrap();
+            assert_eq!(zero.frame.0, b"D 0 0 0 0 0 0\n");
+            // Remaining frame deadlines are capped by the shared 200 ms budget, not 500 ms.
+            assert_eq!(zero.deadline, shared_deadline);
+            s.on_write_result(zero.write_id, WriteResult::Written, base + ms(120));
+            let center = s.next_write(base + ms(120)).unwrap();
+            assert_eq!(center.frame.0, b"CENTER\n");
+            assert_eq!(center.deadline, shared_deadline);
+            // Exhausting the shared 200 ms budget ends Unconfirmed immediately.
+            s.on_write_result(center.write_id, WriteResult::Written, shared_deadline);
+            assert_eq!(s.state, State::Off);
+            let mut events = Vec::new();
+            while let Some(ev) = s.next_event() {
+                events.push(ev);
+            }
+            assert_eq!(
+                events.last(),
+                Some(&Event::Stopped(StopResult::Unconfirmed))
+            );
         }
     }
 }

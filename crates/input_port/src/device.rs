@@ -64,14 +64,8 @@ pub(crate) trait Device: Send {
     fn side(&self) -> Side;
 
     fn next_io(&mut self, now: Duration) -> Option<Io>;
-    fn is_stop_write(&self, id: u64) -> bool {
-        let _ = id;
-        false
-    }
-    fn cancel_unsubmitted_write(&mut self, id: u64) -> bool {
-        let _ = id;
-        false
-    }
+    fn is_stop_write(&self, id: u64) -> bool;
+    fn cancel_unsubmitted_write(&mut self, id: u64) -> bool;
     fn on_open_result(&mut self, id: u64, opened: bool, now: Duration);
     fn on_write_result(&mut self, id: u64, result: WriteResult, now: Duration);
     /// Everything one read returned, possibly nothing. `from` is when it began.

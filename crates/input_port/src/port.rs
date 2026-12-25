@@ -633,7 +633,9 @@ impl Lease {
 impl Drop for Lease {
     fn drop(&mut self) {
         if self.held {
-            let _ = self.commands.send(Command::Release(None));
+            let _ = call(&self.shared, &self.commands, GUARD, |reply| {
+                Command::Release(Some(reply))
+            });
         }
     }
 }
@@ -814,12 +816,17 @@ mod tests {
     use std::sync::Arc;
     #[test]
     fn stop_request_is_lock_free_and_first_timestamp_wins() {
-        assert_eq!(std::mem::size_of::<AtomicU64>(), 8);
         let shared = Arc::new(Shared::new(Timebase::new(SystemClock)));
-        shared.request_stop();
+        let held = shared.progress();
+        let clone = shared.clone();
+        let started = Instant::now();
+        let join = thread::spawn(move || clone.request_stop());
+        join.join().unwrap();
+        assert!(started.elapsed() < Duration::from_millis(100));
+        drop(held);
         let first = shared.stop_latch.load(Ordering::Acquire);
-        shared.request_stop();
         assert_ne!(first, 0);
+        shared.request_stop();
         assert_eq!(shared.stop_latch.load(Ordering::Acquire), first);
     }
     #[test]

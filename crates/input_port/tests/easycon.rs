@@ -1,7 +1,6 @@
 //! EasyCon end-to-end software checks on virtual time. Replay a failing
 //! property with EASYCON_SEED=<decimal> and its test name.
 use input_port::{
-    StopResult,
     easycon::{session::*, sim::*},
     policy::*,
     sim::Failure,
@@ -50,6 +49,8 @@ struct Rig {
     read_first: bool,
     /// A read failed since the port was last opened.
     read_failed: bool,
+    /// Write identity for every physical A press observed on the board.
+    applied_writes: Vec<(u64, Option<u64>)>,
 }
 impl Rig {
     fn new(baud: u32) -> Self {
@@ -61,6 +62,7 @@ impl Rig {
             link: 0,
             read_first: false,
             read_failed: false,
+            applied_writes: Vec::new(),
         }
     }
     fn ready() -> (Self, Lease) {
@@ -97,6 +99,13 @@ impl Rig {
                     self.assert_neutral_since(first);
                 }
                 self.s.on_write_result(w.write_id, result, self.d.now());
+                for (_, observed) in self.d.trace().iter().skip(first) {
+                    if let Observed::Applied(p) = observed
+                        && p.buttons == A
+                    {
+                        self.applied_writes.push((w.generation, w.action_id));
+                    }
+                }
             }
         }
         true
@@ -156,13 +165,8 @@ impl Rig {
     fn request(&mut self, lease: &Lease, request: Request) -> Result<u64, Error> {
         self.s.request(lease, request, self.d.now())
     }
-    fn stop(&mut self) -> Option<StopResult> {
-        self.s
-            .stop(self.s.generation(), self.d.now())
-            .map(|r| match r {
-                ReleaseResult::HostWritten => StopResult::HostWritten,
-                ReleaseResult::Unconfirmed => StopResult::Unconfirmed,
-            })
+    fn stop(&mut self) -> Option<ReleaseResult> {
+        self.s.stop(self.s.generation(), self.d.now())
     }
     fn events(&mut self) -> Vec<Event> {
         std::iter::from_fn(|| self.s.next_event()).collect()
@@ -209,14 +213,18 @@ fn regression_lost_release_byte_keeps_control_unresolved_until_reply_read() {
     r.run(ms(44));
     r.d.inject(Injection::LoseByte(7));
     r.d.advance_to(start + ms(45));
-    assert!(r.step());
+    assert!(r.step(), "first neutral write");
     assert_eq!(r.s.state(), State::Releasing);
     assert_eq!(r.request(&lease, steer(40)), Err(Error::Busy));
-    assert!(r.step());
+    assert!(r.step(), "second neutral write");
+
     assert_eq!(r.s.state(), State::Releasing);
+    assert_eq!(r.events(), []);
+    assert_eq!(r.request(&lease, steer(40)), Err(Error::Busy));
     assert!(r.s.next_io(start + ms(100)).is_none());
     let read_from = r.d.now();
     let bytes = r.d.read_at(read_from).unwrap();
+    assert_eq!(bytes, [15]);
     r.s.on_bytes(r.link, &bytes, read_from);
     assert_eq!(r.s.state(), State::Stopping);
     r.run(ms(200));
@@ -234,18 +242,29 @@ fn property_lost_release_bytes_block_automation_and_manual_interleavings() {
             r.run(ms(hold - 1));
             r.d.inject(Injection::LoseByte(lost));
             r.d.advance_to(start + ms(hold));
-            assert!(r.step());
-            assert_eq!(r.s.state(), State::Releasing);
-            assert_eq!(r.request(&lease, steer(40)), Err(Error::Busy));
-            assert!(r.step());
+            assert!(r.step(), "first neutral write, byte {lost}");
+            assert_eq!(r.s.state(), State::Releasing, "byte {lost}");
+            assert_eq!(
+                r.request(&lease, steer(40)),
+                Err(Error::Busy),
+                "byte {lost}"
+            );
+            assert!(r.step(), "second neutral write, byte {lost}");
+            assert_eq!(r.s.state(), State::Releasing, "byte {lost}");
             assert!(r.s.next_io(start + ms(hold + 80)).is_none());
+
             let read_from = r.d.now();
             let bytes = r.d.read_at(read_from).unwrap();
+            assert_ne!(bytes.first(), Some(&0xFF), "byte {lost}: {bytes:?}");
             r.s.on_bytes(r.link, &bytes, read_from);
-            assert_eq!(r.s.state(), State::Stopping);
+            assert_eq!(r.s.state(), State::Stopping, "byte {lost}");
             r.run(ms(200));
-            assert_eq!(r.s.state(), State::Invalid(Fault::UnexpectedReply));
-            assert_eq!(r.d.report(), Report::NEUTRAL);
+            assert_eq!(
+                r.s.state(),
+                State::Invalid(Fault::UnexpectedReply),
+                "byte {lost}"
+            );
+            assert_eq!(r.d.report(), Report::NEUTRAL, "byte {lost}");
         }
     }
 }
@@ -255,16 +274,50 @@ fn release_window_requires_real_late_read_and_preserves_lease_contract() {
     let (mut r, lease) = pending_automatic_release();
     let release_at = r.d.now();
     assert_eq!(r.request(&lease, steer(40)), Err(Error::Busy));
-    let first = r.d.read_at(release_at).unwrap();
-    r.s.on_bytes(r.link, &first, release_at);
+    assert_eq!(r.s.release(&lease), Err(Error::Busy));
+    assert_eq!(r.s.acquire().unwrap_err(), Error::NotReady);
+
+    let first_read = r.d.read_at(release_at).unwrap();
+    assert_eq!(first_read, [0xFF, 0xFF]);
+    r.s.on_bytes(r.link, &first_read, release_at);
     assert_eq!(r.s.state(), State::Releasing);
+
     r.d.advance_to(release_at + ms(49));
+    assert!(matches!(
+        r.d.read_at(release_at + ms(49)),
+        Err(ReadFailure::Timeout)
+    ));
     r.s.on_bytes(r.link, &[], release_at + ms(49));
+    r.s.tick(release_at + ms(80));
     assert_eq!(r.s.state(), State::Releasing);
+
     r.d.advance_to(release_at + ms(50));
+    assert!(matches!(
+        r.d.read_at(release_at + ms(50)),
+        Err(ReadFailure::Timeout)
+    ));
     r.s.on_bytes(r.link, &[], release_at + ms(50));
     assert_eq!(r.s.state(), State::Ready);
-    assert!(r.request(&lease, place(1)).is_ok());
+    r.s.release(&lease).unwrap();
+    let new_lease = r.s.acquire().unwrap();
+    assert!(r.request(&new_lease, place(1)).is_ok());
+}
+
+#[test]
+fn reply_batches_fault_a_pending_release_without_reentering_ready() {
+    for reply in [[0xFF, 15], [15, 0xFF], [0xFE, 0xFF]] {
+        let (mut r, _lease) = pending_automatic_release();
+        let release_at = r.d.now();
+        assert_eq!(r.events(), []);
+        r.s.tick(release_at + ms(80));
+        assert_eq!(r.s.state(), State::Releasing, "reply batch {reply:?}");
+        r.s.on_bytes(r.link, &reply, release_at + ms(50));
+        assert_eq!(r.s.state(), State::Stopping, "reply batch {reply:?}");
+        assert_eq!(r.events(), []);
+        r.run(ms(200));
+        assert!(!matches!(r.s.state(), State::Ready | State::Releasing));
+        assert_eq!(r.d.report(), Report::NEUTRAL, "reply batch {reply:?}");
+    }
 }
 
 #[test]
@@ -279,10 +332,15 @@ fn late_refusal_after_release_window_never_claims_host_written() {
     assert!(r.step());
     let release_at = r.d.now();
     assert_eq!(r.s.state(), State::Releasing);
+    assert_eq!(r.events(), []);
+
     r.d.advance_to(release_at + ms(60));
     let bytes = r.d.read_at(release_at + ms(60)).unwrap();
+    assert_eq!(bytes, [0xFE, 0xFE]);
     r.s.on_bytes(r.link, &bytes, release_at + ms(60));
     assert_eq!(r.s.state(), State::Stopping);
+    assert_eq!(r.events(), []);
+
     r.run(ms(200));
     assert_eq!(r.s.state(), State::Invalid(Fault::Refused));
     let events = r.events();
@@ -300,6 +358,52 @@ fn late_refusal_after_release_window_never_claims_host_written() {
             ..
         })
     )));
+    assert!(events.contains(&Event::Stopped(ReleaseResult::Unconfirmed)));
+    assert_eq!(r.d.report().buttons, A);
+}
+
+#[test]
+fn stale_lease_remains_stale_during_a_release_window() {
+    let (mut r, old) = Rig::ready();
+    r.s.release(&old).unwrap();
+    let current = r.s.acquire().unwrap();
+    r.request(&current, steer(40)).unwrap();
+    let start = r.d.now();
+    r.run(ms(39));
+    r.d.advance_to(start + ms(40));
+    assert!(r.step());
+    assert!(r.step());
+    assert_eq!(r.s.state(), State::Releasing);
+    assert_eq!(r.request(&old, steer(40)), Err(Error::StaleLease));
+    assert_eq!(r.s.release(&old), Err(Error::StaleLease));
+    assert_eq!(r.request(&current, steer(40)), Err(Error::Busy));
+}
+
+#[test]
+fn stop_read_failure_and_disconnect_handle_a_pending_release_without_ready() {
+    let (mut r, _lease) = pending_automatic_release();
+    assert_eq!(r.stop(), None);
+    assert_eq!(r.s.state(), State::Stopping);
+    r.run(ms(200));
+    assert_eq!(r.s.state(), State::Stopped(ReleaseResult::HostWritten));
+    assert_eq!(r.d.report(), Report::NEUTRAL);
+
+    let (mut r, _lease) = pending_automatic_release();
+    r.s.read_failed(r.link, r.d.now());
+    assert_eq!(r.s.state(), State::Stopping);
+    r.run(ms(200));
+    assert_eq!(r.s.state(), State::Invalid(Fault::Read));
+    assert_eq!(r.stop(), Some(ReleaseResult::Unconfirmed));
+
+    let (mut r, _lease) = pending_automatic_release();
+    r.s.disconnect(r.link);
+    assert_eq!(r.s.state(), State::Invalid(Fault::Disconnected));
+    assert_eq!(r.stop(), Some(ReleaseResult::Unconfirmed));
+    r.d.replug();
+    r.s.connect(r.d.now()).unwrap();
+    r.run(ms(100));
+    assert_eq!(r.s.state(), State::Ready);
+    assert_eq!(r.d.report(), Report::NEUTRAL);
 }
 
 #[test]
@@ -378,7 +482,7 @@ fn regression_reconnect_releases_a_key_held_since_the_cable_was_pulled() {
     r.run(ms(500));
     assert_eq!(r.s.state(), State::Invalid(Fault::Disconnected));
     assert_eq!(r.d.report().buttons, A, "no watchdog on the board");
-    assert_eq!(r.stop(), Some(StopResult::Unconfirmed));
+    assert_eq!(r.stop(), Some(ReleaseResult::Unconfirmed));
 
     r.d.replug();
     let n = r.d.trace().len();
@@ -482,7 +586,7 @@ fn a_very_late_write_result_still_leads_to_neutral() {
     assert!(r.s.next_io(t + ms(200)).is_none());
     r.s.tick(t + ms(500));
     assert_eq!(r.s.state(), State::Invalid(Fault::Timeout));
-    assert_eq!(r.stop(), Some(StopResult::Unconfirmed));
+    assert_eq!(r.stop(), Some(ReleaseResult::Unconfirmed));
 }
 
 #[test]
@@ -498,9 +602,9 @@ fn stop_retries_neutral_a_bounded_number_of_times() {
         }
         r.run(ms(100));
         let expected = if failures <= 2 {
-            StopResult::HostWritten
+            ReleaseResult::HostWritten
         } else {
-            StopResult::Unconfirmed
+            ReleaseResult::Unconfirmed
         };
         assert_eq!(r.stop(), Some(expected), "{failures}");
         assert_eq!(r.d.report() == Report::NEUTRAL, failures <= 2);
@@ -518,7 +622,7 @@ fn stop_overtakes_a_queued_press_and_is_idempotent() {
     let old = r.s.generation();
     r.run(ms(100));
     assert_eq!(r.observed()[n..], [ZERO, ZERO]);
-    assert_eq!(r.stop(), Some(StopResult::HostWritten));
+    assert_eq!(r.stop(), Some(ReleaseResult::HostWritten));
     assert!(matches!(
         r.events()[..],
         [
@@ -544,7 +648,7 @@ fn stop_during_every_handshake_step_never_claims_success_early() {
         }
         r.stop();
         r.run(ms(100));
-        assert_eq!(r.stop(), Some(StopResult::Unconfirmed), "{steps}");
+        assert_eq!(r.stop(), Some(ReleaseResult::Unconfirmed), "{steps}");
         assert_eq!(r.d.report(), Report::NEUTRAL);
     }
 }
@@ -570,7 +674,7 @@ fn refusal_by_an_on_board_script_blocks_ready_and_downgrades_release() {
     r.stop();
     r.run(ms(300));
     assert_eq!(r.d.report().buttons, A);
-    assert_eq!(r.stop(), Some(StopResult::Unconfirmed));
+    assert_eq!(r.stop(), Some(ReleaseResult::Unconfirmed));
 }
 
 #[test]
@@ -744,7 +848,7 @@ fn regression_a_refusal_read_after_the_window_still_downgrades() {
         assert_eq!(r.stop(), None, "{late}");
         r.run(ms(60));
         assert_eq!(r.d.report().buttons, A);
-        assert_eq!(r.stop(), Some(StopResult::Unconfirmed), "{late}");
+        assert_eq!(r.stop(), Some(ReleaseResult::Unconfirmed), "{late}");
     }
 }
 
@@ -811,7 +915,7 @@ fn windows_leave_room_for_a_slow_refusal() {
     r.d.inject(Injection::DelayReply(ms(40)));
     r.stop();
     r.run(ms(200));
-    assert_eq!(r.stop(), Some(StopResult::Unconfirmed));
+    assert_eq!(r.stop(), Some(ReleaseResult::Unconfirmed));
 }
 
 #[test]
@@ -875,7 +979,7 @@ fn regression_a_failed_read_still_releases() {
         r.run(ms(100));
         r.stop();
         r.run(ms(100));
-        assert_eq!(r.stop(), Some(StopResult::HostWritten));
+        assert_eq!(r.stop(), Some(ReleaseResult::HostWritten));
     }
 }
 
@@ -892,7 +996,7 @@ fn a_failed_read_at_any_moment_ends_unconfirmed_without_more_reads() {
         }
         r.s.read_failed(r.link, r.d.now());
         while r.step() {}
-        assert_eq!(r.stop(), Some(StopResult::Unconfirmed), "{steps}");
+        assert_eq!(r.stop(), Some(ReleaseResult::Unconfirmed), "{steps}");
         assert_eq!(r.d.report(), Report::NEUTRAL);
     }
     // While connecting, including before anything was written.
@@ -923,7 +1027,7 @@ fn stop_notices_that_its_neutral_was_spoiled() {
         r.d.inject(Injection::LoseByte(lost));
         r.stop();
         r.run(ms(200));
-        assert_eq!(r.stop(), Some(StopResult::HostWritten));
+        assert_eq!(r.stop(), Some(ReleaseResult::HostWritten));
         assert_eq!(r.d.report(), Report::NEUTRAL, "byte {lost}");
     }
 }
@@ -936,13 +1040,13 @@ fn reconnecting_forgets_an_earlier_refusal() {
     r.d.inject(Injection::Script(true));
     r.stop();
     r.run(ms(100));
-    assert_eq!(r.stop(), Some(StopResult::Unconfirmed));
+    assert_eq!(r.stop(), Some(ReleaseResult::Unconfirmed));
     r.d.inject(Injection::Script(false));
     r.s.connect(r.d.now()).unwrap();
     r.run(ms(100));
     r.stop();
     r.run(ms(100));
-    assert_eq!(r.stop(), Some(StopResult::HostWritten));
+    assert_eq!(r.stop(), Some(ReleaseResult::HostWritten));
 }
 
 struct SplitMix64(u64);
@@ -957,6 +1061,33 @@ impl SplitMix64 {
     fn pick(&mut self, n: u64) -> u64 {
         self.next() % n
     }
+}
+
+fn physical_a_counts_by_attempt(
+    applied_writes: &[(u64, Option<u64>)],
+    accepted_places: &HashMap<(u64, u64), u64>,
+) -> HashMap<u64, u32> {
+    let mut counts = HashMap::new();
+    for (generation, action_id) in applied_writes {
+        let action_id = action_id.expect("physical A press must have an action identity");
+        let attempt_id = accepted_places
+            .get(&(*generation, action_id))
+            .unwrap_or_else(|| panic!("unmatched physical A press for {generation}:{action_id}"));
+        *counts.entry(*attempt_id).or_default() += 1;
+    }
+    counts
+}
+
+#[test]
+fn attempt_id_physical_press_accounting_keeps_zero_and_duplicate_cases_distinct() {
+    let accepted = HashMap::from([((1, 10), 1), ((1, 11), 2)]);
+    let healthy = physical_a_counts_by_attempt(&[(1, Some(10)), (1, Some(11))], &accepted);
+    assert_eq!(healthy.get(&1), Some(&1));
+    assert_eq!(healthy.get(&2), Some(&1));
+
+    let duplicate = physical_a_counts_by_attempt(&[(1, Some(11)), (1, Some(11))], &accepted);
+    assert_eq!(duplicate.get(&1).copied().unwrap_or(0), 0);
+    assert_eq!(duplicate.get(&2), Some(&2));
 }
 
 fn check(first: u64, scenario: fn(&mut SplitMix64, &mut Vec<String>)) {
@@ -1015,8 +1146,8 @@ fn automation(rng: &mut SplitMix64, history: &mut Vec<String>) {
     let mut script_ran = false;
     let mut lease: Option<Lease> = None;
     let mut old: Vec<Lease> = vec![];
-    let mut presses = 0;
     let mut placed: HashMap<u64, u32> = HashMap::new();
+    let mut accepted_places: HashMap<(u64, u64), u64> = HashMap::new();
     // Set while a hold may be active: when it must be over on a working link.
     let mut due = Duration::ZERO;
     for _ in 0..60 {
@@ -1040,13 +1171,16 @@ fn automation(rng: &mut SplitMix64, history: &mut Vec<String>) {
                     _ => place(id),
                 };
                 if let Some(l) = &lease
-                    && r.request(l, request).is_ok()
+                    && let Ok(action_id) = r.request(l, request)
                 {
                     due = r.d.now()
                         + match request {
                             Request::Steer(s) | Request::Pan(s) => s.hold,
                             _ => {
                                 *placed.entry(id).or_default() += 1;
+                                let prev =
+                                    accepted_places.insert((r.s.generation(), action_id), id);
+                                assert_eq!(prev, None, "action id reused");
                                 limits().place_hold
                             }
                         };
@@ -1114,7 +1248,6 @@ fn automation(rng: &mut SplitMix64, history: &mut Vec<String>) {
             if let Observed::Applied(p) = o
                 && *p != Report::NEUTRAL
             {
-                presses += u32::from(p.buttons == A);
                 if lost_byte && r.d.spliced(i) && p.buttons == 0 {
                     // A neutral cut short can line up with leftovers and tilt a
                     // stick for one packet. That is the wire, not the driver.
@@ -1134,21 +1267,33 @@ fn automation(rng: &mut SplitMix64, history: &mut Vec<String>) {
         let complaint_lost = (late_reply && (lost_byte || script_ran)) || (lost_reply && lost_byte);
         // While the link works, no hold outlives its deadline. After it is
         // lost nothing can be promised, except that we never claim otherwise.
-        if r.s.state() == State::Ready && r.d.now() > due {
+        if matches!(r.s.state(), State::Ready | State::Releasing) && r.d.now() > due {
             r.pump();
-            if r.s.state() == State::Ready && !complaint_lost {
+            if matches!(r.s.state(), State::Ready | State::Releasing) && !complaint_lost {
                 assert_eq!(r.d.report(), Report::NEUTRAL, "held past its deadline");
             }
         }
         for event in r.events() {
             assert!(!(r.read_failed && event == Event::Stopped(ReleaseResult::HostWritten)));
-            if event == Event::Stopped(ReleaseResult::HostWritten) && !complaint_lost {
+            if !complaint_lost
+                && matches!(
+                    event,
+                    Event::Finished(Receipt {
+                        release_result: ReleaseResult::HostWritten,
+                        ..
+                    }) | Event::Stopped(ReleaseResult::HostWritten)
+                )
+            {
                 assert_eq!(r.d.report(), Report::NEUTRAL, "false release claim");
             }
         }
     }
     assert!(placed.values().all(|n| *n == 1), "attempt accepted twice");
-    assert!(presses as usize <= placed.len(), "press repeated");
+    let presses_by_attempt = physical_a_counts_by_attempt(&r.applied_writes, &accepted_places);
+    assert!(
+        presses_by_attempt.values().all(|n| *n == 1),
+        "attempt physically pressed more than once: {presses_by_attempt:?}"
+    );
 }
 #[test]
 fn property_automation_under_faults() {

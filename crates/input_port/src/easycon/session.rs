@@ -30,7 +30,7 @@
 //!   ignored here. A port that opened late but was reported in time may be
 //!   superseded by another [`Io::Open`]; close it before opening again.
 use super::{
-    pad::{self, Buttons, PadButton, PadState},
+    pad::{Buttons, PadButton, PadState},
     protocol::{self, BAUD_RATES, REPLY_ACK, REPLY_BUSY, REPLY_HELLO},
 };
 pub use crate::link::{
@@ -614,10 +614,7 @@ impl Session {
         if !free || !manual.owned || manual.settling {
             return None;
         }
-        let desired = pad::expressible(
-            manual.desk.output(manual.written, self.now).0,
-            manual.written,
-        );
+        let desired = manual.desk.output(manual.written, self.now).0;
         let releasing = lets_go(&manual.written, &desired);
         let state = if releasing {
             manual.repeat = desired;
@@ -656,10 +653,7 @@ impl Session {
                     manual.repeat_pending = false;
                     (Step::Release, manual::PadState::default())
                 } else {
-                    let current = pad::expressible(
-                        manual.desk.output(manual.written, self.now).0,
-                        manual.written,
-                    );
+                    let current = manual.desk.output(manual.written, self.now).0;
                     if manual.repeat_pending && current == manual.repeat {
                         (Step::ManualAgain, current)
                     } else if current.is_neutral() {
@@ -923,6 +917,7 @@ fn lets_go(from: &manual::PadState, to: &manual::PadState) -> bool {
 
 #[cfg(test)]
 mod tests {
+    use super::super::pad;
     use super::*;
     use crate::manual::{PadButton as Key, Snapshot, StickPosition};
 
@@ -1021,5 +1016,51 @@ mod tests {
             assert_eq!(s.state(), State::Stopping);
             assert!(!s.is_owned_manually());
         }
+    }
+
+    #[test]
+    fn release_window_blocks_manual_acquisition_until_late_read() {
+        let desk = Arc::new(Desk::new(pad::CAPABILITIES, pad::nearest));
+        let limits = Limits {
+            place_button: crate::policy::Button::A,
+            place_hold: ms(45),
+            max_move: ms(500),
+            max_axis: 1500,
+            max_nudge: 1,
+            mouse_gain: 100,
+        };
+        let mut s = Session::build(Some(limits), Some(desk)).unwrap();
+        s.connect(ms(0)).unwrap();
+        let Some(Io::Open(open)) = s.next_io(ms(0)) else {
+            panic!()
+        };
+        s.on_open_result(open.open_id, true, ms(0));
+        write(&mut s, ms(0));
+        write(&mut s, ms(0));
+        s.on_bytes(LINK, &[REPLY_HELLO], ms(0));
+        write(&mut s, ms(0));
+        s.on_bytes(LINK, &[], ms(50));
+        let lease = s.acquire().unwrap();
+        s.request(
+            &lease,
+            Request::Place(crate::policy::PlaceTap { attempt_id: 1 }),
+            ms(60),
+        )
+        .unwrap();
+        write(&mut s, ms(60));
+        write(&mut s, ms(105));
+        write(&mut s, ms(105));
+        assert_eq!(s.state(), State::Releasing);
+        assert!(!s.acquire_manual());
+        assert_eq!(s.settle(false), Err(ActionError::Closed));
+        assert_eq!(s.release(&lease), Err(Error::Busy));
+        assert_eq!(s.acquire().unwrap_err(), Error::NotReady);
+        s.on_bytes(LINK, &[], ms(154));
+        assert_eq!(s.state(), State::Releasing);
+        assert!(!s.acquire_manual());
+        s.on_bytes(LINK, &[], ms(155));
+        assert_eq!(s.state(), State::Ready);
+        s.release(&lease).unwrap();
+        assert!(s.acquire_manual());
     }
 }

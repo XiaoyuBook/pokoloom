@@ -544,7 +544,7 @@ fn a_release_overtaken_by_automation_succeeds<B: Board>() {
     r.advance(20);
     assert!(r.last().is_neutral());
     assert_eq!(r.state().owner, Owner::Automation);
-    drop(automation);
+    during(&r.link, || drop(automation));
     assert_eq!(r.stop().release, B::BEST);
 }
 
@@ -1323,24 +1323,89 @@ fn easycon_manual_again_drops_stale_b_after_unsupported_button_clear() {
 
 #[test]
 fn easycon_manual_full_release_lost_byte_stops_unexpected_and_centers() {
+    // 48 combinations: 8 lost-byte positions × 2 reply delays × 3 re-press timings.
+    for lost in 0..8 {
+        for delay_ms in [0u64, 40] {
+            for repress_ms in [None, Some(1u64), Some(15)] {
+                let (r, lease) = easycon();
+                lease
+                    .submit(&hold(1, &[PadButton::A, PadButton::B]))
+                    .unwrap();
+                r.advance(60);
+                r.link.inject(EasyFault::LoseByte(lost));
+                if delay_ms > 0 {
+                    r.link.inject(EasyFault::DelayReply(ms(delay_ms)));
+                }
+                lease.submit(&hold(2, &[])).unwrap();
+                if let Some(after) = repress_ms {
+                    r.advance(after);
+                    let _ = lease.submit(&hold(3, &[PadButton::A]));
+                }
+                r.advance(300);
+                assert_eq!(
+                    r.report(),
+                    Report::NEUTRAL,
+                    "lost={lost} delay={delay_ms} repress={repress_ms:?}"
+                );
+                assert!(
+                    matches!(
+                        r.port.status().get().link,
+                        LinkState::Ended {
+                            cause: Cause::Protocol,
+                            ..
+                        }
+                    ),
+                    "lost={lost} delay={delay_ms} repress={repress_ms:?}: {:?}",
+                    r.port.status().get().link
+                );
+            }
+        }
+    }
+
+    // Manual INPUT_TTL (500 ms) expiry losing any release byte also stops and centers.
     for lost in 0..8 {
         let (r, lease) = easycon();
         lease
             .submit(&hold(1, &[PadButton::A, PadButton::B]))
             .unwrap();
-        r.advance(60);
+        r.advance(495);
+        assert_eq!(r.report().buttons, 6, "expiry byte {lost}");
         r.link.inject(EasyFault::LoseByte(lost));
-        lease.submit(&hold(2, &[])).unwrap();
-        r.advance(200);
-        assert_eq!(r.report(), Report::NEUTRAL, "byte {lost}");
-        assert!(matches!(
-            r.port.status().get().link,
-            LinkState::Ended {
-                cause: Cause::Protocol,
-                ..
-            }
-        ));
+        r.advance(250);
+        assert_eq!(r.report(), Report::NEUTRAL, "expiry byte {lost}");
+        assert!(
+            matches!(
+                r.port.status().get().link,
+                LinkState::Ended {
+                    cause: Cause::Protocol,
+                    ..
+                }
+            ),
+            "expiry byte {lost}: {:?}",
+            r.port.status().get().link
+        );
+        assert_eq!(
+            lease.submit(&hold(2, &[PadButton::A])),
+            Err(SubmitError::Closed),
+            "expiry byte {lost}"
+        );
     }
+}
+
+#[test]
+fn easycon_dropping_automation_lease_waits_for_release_and_blocks_during_window() {
+    let (r, manual) = easycon();
+    during(&r.link, || manual.release()).unwrap();
+    let auto = r.automate().unwrap();
+    let action = during(&r.link, || auto.place(PlaceTap { attempt_id: 1 })).unwrap();
+    // Hold ends at 45 ms and enters the 50 ms Releasing window; manual cannot preempt it.
+    r.advance(55);
+    assert_eq!(r.take().unwrap_err(), Error::Busy);
+    let receipt = during(&r.link, || action.wait());
+    assert_eq!(receipt.outcome, Outcome::Completed);
+    during(&r.link, || drop(auto));
+    let manual = r.take().expect("drop(auto) synchronously released lease");
+    during(&r.link, || manual.release()).unwrap();
 }
 
 /// Both wait for the board's silence, which only time can prove.
