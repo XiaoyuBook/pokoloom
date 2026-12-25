@@ -1,0 +1,722 @@
+#![forbid(unsafe_code)]
+
+use pokoloom_record::{
+    AnchorSource, Gap, MAX_EXPORT_BYTES, assert_sanitized, assert_sanitized_jsonl, export_action,
+    export_window, recover_prefix, safe_command_label, sanitize_manifest_error,
+};
+use serde_json::{Value, json};
+use std::{
+    fs::{self, File},
+    io::{self, Write},
+    path::{Path, PathBuf},
+    sync::{
+        Arc,
+        atomic::{AtomicU64, Ordering},
+    },
+};
+use video_hub::{
+    InputRoute, PixelFormat, PlaneLayout, RawFrame, RecordedFrame, RecordedPayload,
+    RecordingManifest, RecordingReader, SessionStatus, SuiteTier,
+    recording::{write_frame_record, write_stream_header},
+};
+
+static COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn temp_dir(name: &str) -> PathBuf {
+    let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "pokoloom_record_exp_{name}_{}_{n}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    dir
+}
+
+struct FrameSpec {
+    generation: u64,
+    seq: u64,
+    at_ms: u64,
+}
+
+fn write_rgba_recording(dir: &Path, specs: &[FrameSpec], complete: bool, events: &[Value]) {
+    let mut frames = File::create(dir.join("frames.bin")).unwrap();
+    write_stream_header(&mut frames).unwrap();
+    let mut pack = Vec::new();
+    for spec in specs {
+        let raw = RawFrame {
+            source_id: "synthetic".into(),
+            frame_id: spec.seq,
+            frame_seq: spec.seq,
+            video_generation: spec.generation,
+            captured_at_ms: spec.at_ms,
+            width: 4,
+            height: 4,
+            pixel_format: PixelFormat::Rgba8,
+            planes: vec![PlaneLayout {
+                offset: 0,
+                stride: 16,
+            }],
+            bytes: Arc::new(vec![(spec.seq % 251) as u8; 4 * 4 * 4]),
+        };
+        write_frame_record(
+            &mut frames,
+            &RecordedFrame {
+                source_id: "synthetic".into(),
+                video_generation: spec.generation,
+                frame_id: spec.seq,
+                frame_seq: spec.seq,
+                captured_at_ms: spec.at_ms,
+                width: 4,
+                height: 4,
+                payload: RecordedPayload::Raw(Arc::new(raw)),
+            },
+            &mut pack,
+        )
+        .unwrap();
+    }
+    frames.flush().unwrap();
+    let bytes = fs::metadata(dir.join("frames.bin")).unwrap().len();
+    let mut manifest = RecordingManifest::new(
+        "test",
+        "synthetic",
+        InputRoute::Gamepad,
+        SuiteTier::MustPass,
+    );
+    manifest.status = if complete {
+        SessionStatus::Complete
+    } else {
+        SessionStatus::Recording
+    };
+    manifest.written_frames = specs.len() as u64;
+    manifest.frames_file_bytes = bytes;
+    manifest.events_file = Some("events.jsonl".into());
+    fs::write(
+        dir.join("manifest.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    let mut ev_file = File::create(dir.join("events.jsonl")).unwrap();
+    for ev in events {
+        writeln!(ev_file, "{}", serde_json::to_string(ev).unwrap()).unwrap();
+    }
+    ev_file.flush().unwrap();
+}
+
+fn read_timeline(out: &Path) -> Vec<Value> {
+    fs::read_to_string(out.join("timeline.jsonl"))
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .collect()
+}
+
+/// Property (P1 #7): For every exported frame under any `(anchor, before_ms,
+/// after_ms)` window, `timeline.jsonl`'s `image_file` MUST exist on disk,
+/// decode as a valid image, carry the exact signed `captured_at_ms - anchor`
+/// offset in both filename and `relative_ms`, and sort in ascending `frame_seq`
+/// order lexicographically.
+#[test]
+fn property_export_action_image_files_relative_ms_and_sorting_match_disk() {
+    // Minimal counterexample from P1 #7: anchor (500) != window start (300).
+    let cases = [
+        (500_u64, 540_u64, 200_u64, 200_u64),
+        (100_u64, 150_u64, 100_u64, 100_u64),
+        (1000_u64, 1000_u64, 500_u64, 500_u64),
+        (250_u64, 300_u64, 0_u64, 0_u64),
+    ];
+    for (idx, (active_at, release_at, before_ms, after_ms)) in cases.into_iter().enumerate() {
+        let dir = temp_dir(&format!("anchor_prop_{idx}"));
+        let out = temp_dir(&format!("anchor_prop_out_{idx}"));
+        fs::remove_dir_all(&out).unwrap();
+        let specs: Vec<FrameSpec> = (1..=120u64)
+            .map(|seq| FrameSpec {
+                generation: 1,
+                seq,
+                at_ms: seq * 15,
+            })
+            .collect();
+        let events = vec![
+            json!({"schema_version":1,"seq":1,"at_ms":active_at.saturating_sub(5),"kind":"action_accepted","action_id":1,"command":"steer","params":{"x":50,"y":0,"hold_ms":40}}),
+            json!({"schema_version":1,"seq":2,"at_ms":release_at,"kind":"action_receipt","action_id":1,"command":"steer","params":{"x":50,"y":0,"hold_ms":40},"outcome":"completed","release":"firmware_processed","active_at_ms":active_at,"release_at_ms":release_at}),
+        ];
+        write_rgba_recording(&dir, &specs, true, &events);
+
+        export_action(&dir, 1, before_ms, after_ms, &out).unwrap();
+
+        let rows = read_timeline(&out);
+        let frame_rows: Vec<&Value> = rows
+            .iter()
+            .filter(|r| r.get("timeline_kind").and_then(Value::as_str) == Some("frame"))
+            .collect();
+        assert!(!frame_rows.is_empty(), "case {idx} must export frames");
+
+        let mut disk_names: Vec<String> = fs::read_dir(out.join("frames"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().to_string())
+            .collect();
+        disk_names.sort();
+
+        let mut timeline_names = Vec::new();
+        let mut seqs = Vec::new();
+        for row in &frame_rows {
+            let seq = row["frame_seq"].as_u64().unwrap();
+            let captured = row["captured_at_ms"].as_u64().unwrap();
+            let rel = row["relative_ms"].as_i64().unwrap();
+            let image_file = row["image_file"].as_str().unwrap();
+
+            let expected_rel = captured as i64 - active_at as i64;
+            assert_eq!(rel, expected_rel, "relative_ms mismatch in case {idx}");
+
+            let sign = if expected_rel < 0 { '-' } else { '+' };
+            let expected_name = format!(
+                "frame-{seq:06}-t{}{:05}ms.png",
+                sign,
+                expected_rel.unsigned_abs()
+            );
+            assert_eq!(image_file, format!("frames/{expected_name}"));
+
+            let disk_path = out.join(image_file);
+            assert!(
+                disk_path.is_file(),
+                "timeline referenced missing file: {image_file}"
+            );
+            let decoded = image::open(&disk_path).expect("exported frame must decode as valid PNG");
+            assert_eq!(decoded.width(), 4);
+            assert_eq!(decoded.height(), 4);
+
+            timeline_names.push(expected_name);
+            seqs.push(seq);
+        }
+
+        // Lexicographical sort of filenames MUST match ascending frame_seq order.
+        let mut sorted_names = timeline_names.clone();
+        sorted_names.sort();
+        assert_eq!(sorted_names, timeline_names);
+        assert_eq!(disk_names, timeline_names);
+        assert!(seqs.windows(2).all(|w| w[0] < w[1]));
+
+        let manifest: Value =
+            serde_json::from_str(&fs::read_to_string(out.join("manifest.json")).unwrap()).unwrap();
+        assert_eq!(manifest["anchor_ms"], active_at);
+        assert_eq!(manifest["anchor_source"], "active_written");
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&out);
+    }
+}
+
+/// Property (P1 #7): In any recording with arbitrary drop patterns and any
+/// export window `[from, to]` (including non-zero starting windows like frame
+/// 180), `gap_before` on every exported frame MUST equal the true number of
+/// missing sequence numbers immediately preceding that frame in `frames.bin`,
+/// and `gaps` MUST list those exact gaps with zero false positives.
+#[test]
+fn property_nonzero_window_gap_detection_has_no_false_positives_and_exact_missing_counts() {
+    // Minimal counterexample from P1 #7: continuous 1..=200 exported from 180..=200.
+    // Plus varied drop patterns and generation changes.
+    type GapScenario = (&'static str, Vec<(u64, u64)>, u64, u64);
+    let scenarios: Vec<GapScenario> = vec![
+        (
+            "continuous_from_180",
+            (1..=200).map(|s| (1, s)).collect(),
+            1800,
+            2000,
+        ),
+        (
+            "drop_outside_window_only",
+            (1..=200)
+                .filter(|&s| s != 5 && s != 6)
+                .map(|s| (1, s))
+                .collect(),
+            1800,
+            2000,
+        ),
+        (
+            "drop_right_before_first_window_frame",
+            (1..=200).filter(|&s| s != 179).map(|s| (1, s)).collect(),
+            1800,
+            2000,
+        ),
+        (
+            "multiple_drops_inside_nonzero_window",
+            (1..=200)
+                .filter(|&s| ![182, 183, 190].contains(&s))
+                .map(|s| (1, s))
+                .collect(),
+            1800,
+            2000,
+        ),
+        (
+            "generation_switch_mid_window",
+            (1..=10)
+                .map(|s| (1, s))
+                .chain([1, 2, 5].into_iter().map(|s| (2, s)))
+                .collect(),
+            50,
+            200,
+        ),
+    ];
+
+    for (name, seq_pairs, from_ms, to_ms) in scenarios {
+        let dir = temp_dir(&format!("gap_prop_{name}"));
+        let out = temp_dir(&format!("gap_prop_out_{name}"));
+        fs::remove_dir_all(&out).unwrap();
+
+        let specs: Vec<FrameSpec> = seq_pairs
+            .iter()
+            .enumerate()
+            .map(|(idx, &(generation, seq))| FrameSpec {
+                generation,
+                seq,
+                at_ms: if generation == 1 {
+                    seq * 10
+                } else {
+                    110 + (idx as u64) * 5
+                },
+            })
+            .collect();
+        write_rgba_recording(&dir, &specs, true, &[]);
+
+        // Independent oracle for true preceding gaps and window-intersecting gaps.
+        let mut expected_window_gaps = Vec::new();
+        let mut expected_gap_before = Vec::new();
+        let mut prev: Option<(u64, u64, u64)> = None;
+        for spec in &specs {
+            let gap = match prev {
+                Some((pg, ps, _)) if pg == spec.generation => (spec.seq > ps + 1).then_some(Gap {
+                    video_generation: spec.generation,
+                    start_seq: ps + 1,
+                    end_seq: spec.seq - 1,
+                    missing_count: spec.seq - ps - 1,
+                }),
+                _ => (spec.seq > 1).then_some(Gap {
+                    video_generation: spec.generation,
+                    start_seq: 1,
+                    end_seq: spec.seq - 1,
+                    missing_count: spec.seq - 1,
+                }),
+            };
+            let prev_ms = prev.map(|(_, _, ms)| ms);
+            prev = Some((spec.generation, spec.seq, spec.at_ms));
+            let in_window = (from_ms..=to_ms).contains(&spec.at_ms);
+            if let Some(g) = &gap {
+                let intersects =
+                    in_window || prev_ms.is_some_and(|p| p < to_ms && spec.at_ms > from_ms);
+                if intersects {
+                    expected_window_gaps.push(g.clone());
+                }
+            }
+            if in_window {
+                expected_gap_before.push((
+                    spec.generation,
+                    spec.seq,
+                    gap.as_ref().map_or(0, |g| g.missing_count),
+                ));
+            }
+        }
+
+        let recovery = export_window(&dir, from_ms, to_ms, &out).unwrap();
+        assert_eq!(recovery.gaps, expected_window_gaps, "scenario {name}");
+
+        let rows = read_timeline(&out);
+        let actual_gap_before: Vec<(u64, u64, u64)> = rows
+            .iter()
+            .filter(|r| r["timeline_kind"] == "frame")
+            .map(|r| {
+                (
+                    r["video_generation"].as_u64().unwrap(),
+                    r["frame_seq"].as_u64().unwrap(),
+                    r["gap_before"].as_u64().unwrap(),
+                )
+            })
+            .collect();
+        assert_eq!(actual_gap_before, expected_gap_before, "scenario {name}");
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&out);
+    }
+}
+
+/// P2 #1: Short relative output names such as `out`, `action`, `frame` MUST
+/// NOT trigger false-positive sanitization failures against JSON schema keys.
+#[test]
+fn short_relative_output_names_do_not_break_export_sanitization() {
+    let dir = temp_dir("rel_out_src");
+    let specs: Vec<FrameSpec> = (1..=5)
+        .map(|s| FrameSpec {
+            generation: 1,
+            seq: s,
+            at_ms: s * 20,
+        })
+        .collect();
+    let events = vec![
+        json!({"schema_version":1,"seq":1,"at_ms":40,"kind":"action_accepted","action_id":1,"command":"tap-place","params":{"attempt_id":1}}),
+        json!({"schema_version":1,"seq":2,"at_ms":85,"kind":"action_receipt","action_id":1,"command":"tap-place","params":{"attempt_id":1},"outcome":"completed","release":"host_written","active_at_ms":45,"release_at_ms":85}),
+    ];
+    write_rgba_recording(&dir, &specs, true, &events);
+
+    let scratch = temp_dir("rel_out_cwd");
+    for rel_name in ["out", "action", "frame"] {
+        let target = scratch.join(rel_name);
+        // Simulate a short relative path by checking `forbidden_host_paths`
+        // directly AND verifying export_action succeeds on short names.
+        let forbidden = pokoloom_record::forbidden_host_paths(&[Path::new(rel_name)]);
+        assert!(
+            !forbidden.iter().any(|item| item == rel_name),
+            "bare word {rel_name} must not be matched as raw substring: {forbidden:?}"
+        );
+        export_action(&dir, 1, 100, 100, &target).unwrap();
+        assert!(target.join("timeline.jsonl").is_file());
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&scratch);
+}
+
+/// P2 #6: Export byte budget tracks compressed output bytes (not raw NV12
+/// payload), so >86 frames of 1080p NV12 (~280 MB raw > 256 MB) export cleanly.
+#[test]
+fn export_90_frames_of_1080p_nv12_succeeds_under_compressed_byte_budget() {
+    let dir = temp_dir("nv12_1080p");
+    let out = temp_dir("nv12_1080p_out");
+    fs::remove_dir_all(&out).unwrap();
+
+    let w = 1920u32;
+    let h = 1080u32;
+    let y_len = (w * h) as usize;
+    let uv_len = (w * h / 2) as usize;
+    let mut nv12_bytes = vec![16u8; y_len + uv_len];
+    nv12_bytes[y_len..].fill(128u8);
+    let shared_bytes = Arc::new(nv12_bytes);
+    let raw_per_frame = shared_bytes.len() as u64;
+    let frame_count = 90u64;
+    assert!(
+        raw_per_frame * frame_count > MAX_EXPORT_BYTES,
+        "counterexample must exceed 256 MiB in raw NV12 payload"
+    );
+
+    let mut frames = File::create(dir.join("frames.bin")).unwrap();
+    write_stream_header(&mut frames).unwrap();
+    let mut pack = Vec::new();
+    for seq in 1..=frame_count {
+        let raw = RawFrame {
+            source_id: "synthetic".into(),
+            frame_id: seq,
+            frame_seq: seq,
+            video_generation: 1,
+            captured_at_ms: seq * 16,
+            width: w,
+            height: h,
+            pixel_format: PixelFormat::Nv12,
+            planes: vec![
+                PlaneLayout {
+                    offset: 0,
+                    stride: w as usize,
+                },
+                PlaneLayout {
+                    offset: y_len,
+                    stride: w as usize,
+                },
+            ],
+            bytes: shared_bytes.clone(),
+        };
+        write_frame_record(
+            &mut frames,
+            &RecordedFrame {
+                source_id: "synthetic".into(),
+                video_generation: 1,
+                frame_id: seq,
+                frame_seq: seq,
+                captured_at_ms: seq * 16,
+                width: w,
+                height: h,
+                payload: RecordedPayload::Raw(Arc::new(raw)),
+            },
+            &mut pack,
+        )
+        .unwrap();
+    }
+    frames.flush().unwrap();
+    let file_bytes = fs::metadata(dir.join("frames.bin")).unwrap().len();
+    let mut manifest = RecordingManifest::new(
+        "nv12",
+        "synthetic",
+        InputRoute::Gamepad,
+        SuiteTier::MustPass,
+    );
+    manifest.status = SessionStatus::Complete;
+    manifest.written_frames = frame_count;
+    manifest.frames_file_bytes = file_bytes;
+    fs::write(
+        dir.join("manifest.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+
+    let recovery = export_window(&dir, 0, frame_count * 20, &out).unwrap();
+    assert!(!recovery.incomplete);
+    assert_eq!(recovery.frames.len() as u64, frame_count);
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&out);
+}
+
+/// P2 #6 & P2 #7: When a window has zero video frames (e.g. video dropout or
+/// crash-truncated frames.bin) or an action has no `active_at_ms`, export MUST
+/// still succeed, export the timeline events, and explicitly declare the
+/// fallback `anchor_source`.
+#[test]
+fn export_zero_frames_window_and_accepted_fallback_anchor_source() {
+    let dir = temp_dir("zero_frames_and_fallback");
+    let out = temp_dir("zero_frames_and_fallback_out");
+    fs::remove_dir_all(&out).unwrap();
+
+    // Frames only cover 10..30 ms, while action 1 occurred during video dropout at 5000 ms
+    // with no active_at_ms (interrupted before write).
+    let specs = [
+        FrameSpec {
+            generation: 1,
+            seq: 1,
+            at_ms: 10,
+        },
+        FrameSpec {
+            generation: 1,
+            seq: 2,
+            at_ms: 30,
+        },
+    ];
+    let events = vec![
+        json!({"schema_version":1,"seq":1,"at_ms":5000,"kind":"action_accepted","action_id":1,"command":"steer","params":{"x":50,"y":0,"hold_ms":200}}),
+        json!({"schema_version":1,"seq":2,"at_ms":5010,"kind":"action_receipt","action_id":1,"command":"steer","params":{"x":50,"y":0,"hold_ms":200},"outcome":"interrupted","release":"unconfirmed","active_at_ms":null,"release_at_ms":null}),
+    ];
+    write_rgba_recording(&dir, &specs, false, &events);
+
+    let recovery = export_action(&dir, 1, 200, 200, &out).unwrap();
+    assert!(recovery.incomplete);
+    let rows = read_timeline(&out);
+    assert_eq!(rows.len(), 2);
+    assert!(rows.iter().all(|r| r["timeline_kind"] == "event"));
+
+    let summary = fs::read_to_string(out.join("summary.txt")).unwrap();
+    assert!(summary.contains("STATUS: INCOMPLETE"));
+    assert!(summary.contains("FRAMES: 0"));
+    assert!(summary.contains("ANCHOR_SOURCE: accepted_fallback"));
+
+    let manifest: Value =
+        serde_json::from_str(&fs::read_to_string(out.join("manifest.json")).unwrap()).unwrap();
+    assert_eq!(manifest["frames"], 0);
+    assert_eq!(manifest["events"], 2);
+    assert_eq!(
+        serde_json::from_value::<AnchorSource>(manifest["anchor_source"].clone()).unwrap(),
+        AnchorSource::AcceptedFallback
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&out);
+}
+
+/// #49 crash recovery: A truncated recording (mid-frame crash + status=recording)
+/// can still be recovered and exported as INCOMPLETE while `video_hub` strict
+/// evaluation (`RecordingReader::open_dir`) continues to reject it.
+#[test]
+fn truncated_recording_recovers_prefix_while_eval_reader_still_rejects() {
+    let dir = temp_dir("crash_truncated");
+    let out = temp_dir("crash_truncated_out");
+    fs::remove_dir_all(&out).unwrap();
+
+    let specs: Vec<FrameSpec> = (1..=5)
+        .map(|s| FrameSpec {
+            generation: 1,
+            seq: s,
+            at_ms: s * 20,
+        })
+        .collect();
+    write_rgba_recording(&dir, &specs, false, &[]);
+
+    // Chop the last 10 bytes to simulate SIGKILL mid-frame write.
+    let frames_path = dir.join("frames.bin");
+    let mut raw = fs::read(&frames_path).unwrap();
+    raw.truncate(raw.len() - 10);
+    fs::write(&frames_path, raw).unwrap();
+
+    // Official evaluation reader MUST reject incomplete recording.
+    assert!(RecordingReader::open_dir(&dir).is_err());
+
+    // Prefix recovery and export MUST succeed with 4 valid frames and INCOMPLETE.
+    let prefix = recover_prefix(&dir).unwrap();
+    assert!(prefix.incomplete);
+    assert_eq!(prefix.frames.len(), 4);
+    assert_eq!(prefix.reason.as_deref(), Some("FRAMES_TRUNCATED"));
+
+    let exported = export_window(&dir, 0, 200, &out).unwrap();
+    assert!(exported.incomplete);
+    let summary = fs::read_to_string(out.join("summary.txt")).unwrap();
+    assert!(summary.contains("STATUS: INCOMPLETE"));
+    assert!(summary.contains("FRAMES: 4"));
+    assert!(summary.contains("REASON_CODE: FRAMES_TRUNCATED"));
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&out);
+}
+
+#[test]
+fn oversized_event_line_is_skipped_and_marks_export_incomplete() {
+    let dir = temp_dir("oversized_event");
+    let out = temp_dir("oversized_event_out");
+    fs::remove_dir_all(&out).unwrap();
+
+    write_rgba_recording(
+        &dir,
+        &[FrameSpec {
+            generation: 1,
+            seq: 1,
+            at_ms: 10,
+        }],
+        true,
+        &[],
+    );
+    fs::write(
+        dir.join("events.jsonl"),
+        format!(
+            "{}\n{{\"at_ms\":10,\"kind\":\"session_start\"}}\n",
+            "x".repeat(20_000)
+        ),
+    )
+    .unwrap();
+
+    let recovery = export_window(&dir, 0, 50, &out).unwrap();
+    assert!(recovery.incomplete);
+    let summary = fs::read_to_string(out.join("summary.txt")).unwrap();
+    assert!(summary.contains("EVENTS_TRUNCATED: true"));
+    assert!(summary.contains("STATUS: INCOMPLETE"));
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&out);
+}
+
+#[test]
+fn export_refuses_existing_directory_without_modifying_files() {
+    let dir = temp_dir("existing_src");
+    let out = temp_dir("existing_out");
+    fs::write(out.join("keep"), b"unchanged").unwrap();
+    let err = export_window(&dir, 0, 10, &out).unwrap_err();
+    assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+    assert_eq!(fs::read(out.join("keep")).unwrap(), b"unchanged");
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&out);
+}
+
+#[test]
+fn sanitization_and_command_whitelisting_block_paths_ports_and_control_chars() {
+    for bad in [
+        "COM7",
+        r"\\.\COM7",
+        r"\\?\COM7",
+        r"\\server\share",
+        "C:\\secret\\path",
+        "/users/alice/file",
+        "/home/bob/rec",
+        "/var/log/device",
+        "/dev/ttyUSB0",
+        "ttyUSB0",
+        "ttyACM1",
+        "USB#VID_1234",
+        "bad\x07bell",
+    ] {
+        assert!(assert_sanitized(bad, &[]).is_err(), "{bad}");
+    }
+    assert!(assert_sanitized("safe\ntext component1", &[]).is_ok());
+    assert!(assert_sanitized_jsonl("line1\nline2", &[]).is_err());
+
+    assert_eq!(safe_command_label("COM7"), "unknown");
+    assert_eq!(safe_command_label("steer COM7 0 100"), "steer");
+    assert_eq!(safe_command_label("tap-place"), "tap-place");
+    assert_eq!(
+        sanitize_manifest_error(Some("C:\\Users\\alice\\COM7 failed")),
+        Some("WRITE_FAILED".to_owned())
+    );
+    assert_eq!(
+        sanitize_manifest_error(Some("RECORDER_SLOW_DISK")),
+        Some("RECORDER_SLOW_DISK".to_owned())
+    );
+    assert_eq!(
+        sanitize_manifest_error(Some("ACTION_SKIPPED")),
+        Some("ACTION_SKIPPED".to_owned())
+    );
+}
+
+/// P2 #1: A gap straddling the end of an export window (whose closing frame
+/// lies past `to`) MUST still be reported in the exported gaps, and an export
+/// window containing zero frames MUST NEVER be marked `COMPLETE`.
+#[test]
+fn p2_1_trailing_window_gap_and_empty_window_are_reported_accurately() {
+    let dir = temp_dir("p2_1_trailing_gap");
+    let specs: Vec<FrameSpec> = (1..=20u64)
+        .chain(60..=62u64)
+        .map(|seq| FrameSpec {
+            generation: 1,
+            seq,
+            at_ms: seq * 10,
+        })
+        .collect();
+    write_rgba_recording(&dir, &specs, true, &[]);
+
+    // Minimal counterexample: frames 1..=20 (10..=200ms) + 60..=62 (600..=620ms),
+    // export 100..=400ms -> gap 21..=59 (39 frames) MUST be reported!
+    let out_tail = temp_dir("p2_1_tail_out");
+    fs::remove_dir_all(&out_tail).unwrap();
+    let rec_tail = export_window(&dir, 100, 400, &out_tail).unwrap();
+    assert_eq!(
+        rec_tail.gaps,
+        vec![Gap {
+            video_generation: 1,
+            start_seq: 21,
+            end_seq: 59,
+            missing_count: 39,
+        }]
+    );
+    let summary_tail = fs::read_to_string(out_tail.join("summary.txt")).unwrap();
+    assert!(
+        summary_tail.contains("GAP: gen=1 21..59 (39)"),
+        "{summary_tail}"
+    );
+
+    // Empty window inside the gap (250..=450ms -> 0 frames in window):
+    // MUST NOT report COMPLETE and MUST include gap 21..=59.
+    let out_empty = temp_dir("p2_1_empty_out");
+    fs::remove_dir_all(&out_empty).unwrap();
+    let rec_empty = export_window(&dir, 250, 450, &out_empty).unwrap();
+    assert!(
+        rec_empty.incomplete,
+        "empty export window must be incomplete"
+    );
+    assert_eq!(rec_empty.reason.as_deref(), Some("NO_FRAMES_IN_WINDOW"));
+    assert_eq!(
+        rec_empty.gaps,
+        vec![Gap {
+            video_generation: 1,
+            start_seq: 21,
+            end_seq: 59,
+            missing_count: 39,
+        }]
+    );
+    let summary_empty = fs::read_to_string(out_empty.join("summary.txt")).unwrap();
+    assert!(
+        summary_empty.contains("STATUS: INCOMPLETE"),
+        "{summary_empty}"
+    );
+    assert!(
+        summary_empty.contains("REASON_CODE: NO_FRAMES_IN_WINDOW"),
+        "{summary_empty}"
+    );
+    assert!(
+        summary_empty.contains("GAP: gen=1 21..59 (39)"),
+        "{summary_empty}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&out_tail);
+    let _ = fs::remove_dir_all(&out_empty);
+}

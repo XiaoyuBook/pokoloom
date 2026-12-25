@@ -22,6 +22,9 @@ pub struct Receipt {
     pub action_id: u64,
     /// `None` is not proof that nothing was pressed: a failed write may have arrived.
     pub first_active_frame_written_at: Option<Duration>,
+    /// Timestamp of the first successfully written release/stop-zero frame.
+    /// `None` means no release frame was confirmed on the wire.
+    pub release_frame_written_at: Option<Duration>,
     pub release_result: StopResult,
 }
 /// Why a session gave up. Not every device can raise every one of these.

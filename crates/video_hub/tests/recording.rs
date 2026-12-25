@@ -736,4 +736,113 @@ fn failed_manifest_commit_leaves_incomplete_package() {
         read_manifest(&dir).unwrap().status,
         video_hub::SessionStatus::Recording
     );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn finish_preserves_specific_error_reason_for_vision_callers() {
+    let dir = temp_dir("preserve_reason");
+    let recorder = BoundedRecorder::open_dir(
+        &dir,
+        RecordingManifest::new("r", "test", InputRoute::Mouse, SuiteTier::MustPass),
+        RecordingLimits::default(),
+        None,
+    )
+    .unwrap();
+    recorder.mark_failed("采集故障: SourceLost");
+    let stats = recorder.finish().unwrap();
+    let manifest = read_manifest(&dir).unwrap();
+    assert_eq!(manifest.status, video_hub::SessionStatus::Failed);
+    assert_eq!(manifest.error.as_deref(), Some("采集故障: SourceLost"));
+    assert_eq!(stats.last_error.as_deref(), Some("采集故障: SourceLost"));
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn monitor_stats_and_observed_video_remain_responsive_while_writer_stalls() {
+    struct BlockingWriter {
+        inner: std::fs::File,
+        writes: usize,
+        release: Arc<(Mutex<bool>, std::sync::Condvar)>,
+    }
+    impl Write for BlockingWriter {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.writes += 1;
+            if self.writes == 2 {
+                let (lock, cv) = &*self.release;
+                let mut done = lock.lock().unwrap();
+                while !*done {
+                    done = cv.wait(done).unwrap();
+                }
+            }
+            self.inner.write(buf)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    let dir = temp_dir("stalled_monitor");
+    let release = Arc::new((Mutex::new(false), std::sync::Condvar::new()));
+    let writer_release = release.clone();
+    let recorder = BoundedRecorder::open_dir_with_writer(
+        &dir,
+        RecordingManifest::new("stall", "test", InputRoute::Gamepad, SuiteTier::MustPass),
+        RecordingLimits {
+            max_buffered_frames: 2,
+            max_buffered_bytes: 1024 * 1024,
+        },
+        None,
+        move |file| {
+            Box::new(BlockingWriter {
+                inner: file,
+                writes: 0,
+                release: writer_release,
+            })
+        },
+    )
+    .unwrap();
+    let monitor = recorder.monitor();
+    let hub = LatestFrameHub::new(NonZeroUsize::new(2).unwrap());
+    let guard = hub.attach_recorder(1, &recorder).unwrap();
+
+    for seq in 1..=20u64 {
+        hub.publish(raw_rgba_frame(1, seq, 1000 + (seq - 1) * 20, seq as u8))
+            .unwrap();
+    }
+
+    // Writer is completely blocked inside write(), yet monitor.stats() must
+    // immediately observe backpressure drops without blocking.
+    let stats = monitor.stats();
+    assert!(
+        stats.dropped_backpressure >= 10,
+        "expected backpressure drops while stalled, got {stats:?}"
+    );
+    let observed = monitor.observed_video();
+    assert_eq!(observed.observed_frames, 20);
+    assert_eq!(observed.frame_width, Some(16));
+    assert_eq!(observed.frame_height, Some(12));
+    assert_eq!(observed.observed_fps_x100, Some(5000)); // 50.00 fps (20 ms period)
+
+    drop(guard);
+    // Bounded finalize must time out promptly while writer is still blocked.
+    let started = Instant::now();
+    let finish_stats = recorder
+        .finish_bounded(Duration::from_millis(120), |_| {})
+        .unwrap();
+    assert!(started.elapsed() < Duration::from_secs(2));
+    assert_eq!(finish_stats.last_error.as_deref(), Some("FINALIZE_TIMEOUT"));
+    assert_eq!(
+        read_manifest(&dir).unwrap().status,
+        video_hub::SessionStatus::Failed
+    );
+
+    // Unblock detached writer thread before cleaning up temp directory.
+    {
+        let (lock, cv) = &*release;
+        *lock.lock().unwrap() = true;
+        cv.notify_all();
+    }
+    thread::sleep(Duration::from_millis(50));
+    let _ = std::fs::remove_dir_all(&dir);
 }

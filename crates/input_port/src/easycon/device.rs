@@ -55,6 +55,7 @@ impl EasyCon {
             generation: receipt.generation,
             action_id: receipt.action_id,
             first_active_frame_written_at: receipt.first_active_frame_written_at,
+            release_frame_written_at: receipt.release_frame_written_at,
             release_result: match receipt.release_result {
                 ReleaseResult::HostWritten => crate::link::StopResult::HostWritten,
                 ReleaseResult::Unconfirmed => crate::link::StopResult::Unconfirmed,

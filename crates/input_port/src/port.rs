@@ -182,6 +182,7 @@ pub struct Receipt {
     /// `None` means no completed write was seen. It does **not** prove that
     /// nothing was pressed, so it never justifies repeating an action.
     pub first_active_frame_written_at: Option<Instant>,
+    pub release_frame_written_at: Option<Instant>,
     pub outcome: Outcome,
     /// For a nudge that was accepted this says nothing about the pointer: the
     /// device may still be moving it, and only a stop cancels the rest.
@@ -664,6 +665,7 @@ impl Action {
                 connection: self.connection,
                 action_id: self.id,
                 first_active_frame_written_at: None,
+                release_frame_written_at: None,
                 outcome: Outcome::Interrupted,
                 release: StopResult::Unconfirmed,
             }

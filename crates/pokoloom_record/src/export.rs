@@ -1,0 +1,612 @@
+#![forbid(unsafe_code)]
+
+use crate::sanitize::{assert_sanitized, assert_sanitized_jsonl, forbidden_host_paths};
+use serde::{Deserialize, Serialize};
+use std::{
+    fs::{self, File, OpenOptions},
+    io::{self, BufRead, BufReader, Write},
+    path::Path,
+    sync::atomic::{AtomicU64, Ordering},
+};
+use video_hub::{PixelFormat, RecordingReader, StreamFrame};
+use vision_ops::pixel::{ImageView, PixelFormat as VisionPixelFormat, Plane as VisionPlane, Rect};
+
+pub const MAX_EXPORT_WINDOW_MS: u64 = 30_000;
+pub const MAX_EXPORT_FRAMES: usize = 300;
+pub const MAX_EXPORT_BYTES: u64 = 256 * 1024 * 1024;
+pub const MAX_EVENT_LINE_BYTES: usize = 16 * 1024;
+
+static EXPORT_NONCE: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Gap {
+    pub video_generation: u64,
+    pub start_seq: u64,
+    pub end_seq: u64,
+    pub missing_count: u64,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum AnchorSource {
+    ActiveWritten,
+    AcceptedFallback,
+    WindowStart,
+}
+
+impl AnchorSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::ActiveWritten => "active_written",
+            Self::AcceptedFallback => "accepted_fallback",
+            Self::WindowStart => "window_start",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Recovery {
+    pub frames: Vec<FrameInfo>,
+    pub gaps: Vec<Gap>,
+    pub incomplete: bool,
+    pub reason: Option<String>,
+    pub manifest_complete: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FrameInfo {
+    pub video_generation: u64,
+    pub frame_seq: u64,
+    pub captured_at_ms: u64,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EventLine {
+    pub value: serde_json::Value,
+    pub at_ms: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct ManifestStatus {
+    status: Option<String>,
+    #[serde(default)]
+    written_frames: u64,
+    #[serde(default)]
+    frames_file_bytes: u64,
+}
+
+pub(crate) fn frame_filename(frame: &StreamFrame, anchor: u64) -> String {
+    let rel = i128::from(frame.captured_at_ms) - i128::from(anchor);
+    let sign = if rel < 0 { '-' } else { '+' };
+    let abs = rel.unsigned_abs();
+    let ext = if matches!(frame.encoding, video_hub::FrameEncoding::Mjpg) {
+        "jpg"
+    } else {
+        "png"
+    };
+    format!("frame-{:06}-t{}{abs:05}ms.{ext}", frame.frame_seq, sign)
+}
+
+pub(crate) fn detect_gap(
+    previous: Option<(u64, u64)>,
+    video_generation: u64,
+    frame_seq: u64,
+) -> Option<Gap> {
+    match previous {
+        Some((prev_gen, prev_seq)) if prev_gen == video_generation => {
+            if frame_seq > prev_seq + 1 {
+                Some(Gap {
+                    video_generation,
+                    start_seq: prev_seq + 1,
+                    end_seq: frame_seq - 1,
+                    missing_count: frame_seq - prev_seq - 1,
+                })
+            } else {
+                None
+            }
+        }
+        _ => {
+            if frame_seq > 1 {
+                Some(Gap {
+                    video_generation,
+                    start_seq: 1,
+                    end_seq: frame_seq - 1,
+                    missing_count: frame_seq - 1,
+                })
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// Single shared scanner for both `recover_prefix` and `export_window`.
+/// Computes gaps and stream completeness in one place, passing each valid frame,
+/// the previous frame's capture timestamp (when any), and its true immediately-
+/// preceding gap to `on_frame`.
+fn scan_recording_frames<F>(dir: &Path, mut on_frame: F) -> io::Result<Recovery>
+where
+    F: FnMut(&StreamFrame, Option<u64>, Option<&Gap>) -> io::Result<()>,
+{
+    let manifest = fs::read_to_string(dir.join("manifest.json"))
+        .ok()
+        .and_then(|s| serde_json::from_str::<ManifestStatus>(&s).ok());
+    let manifest_complete = manifest.as_ref().and_then(|m| m.status.as_deref()) == Some("complete");
+    let mut reader = match RecordingReader::open_file(dir.join("frames.bin")) {
+        Ok(r) => r,
+        Err(e) => {
+            return Ok(Recovery {
+                frames: Vec::new(),
+                gaps: Vec::new(),
+                incomplete: true,
+                reason: Some(stable_error_code(&e.to_string()).into()),
+                manifest_complete,
+            });
+        }
+    };
+    let mut frames = Vec::new();
+    let mut gaps = Vec::new();
+    let mut previous: Option<(u64, u64, u64)> = None;
+    let mut reason = None;
+    while let Some(item) = reader.next_frame() {
+        match item {
+            Ok(frame) => {
+                let prev_gen_seq = previous.map(|(g, s, _)| (g, s));
+                let prev_ms = previous.map(|(_, _, ms)| ms);
+                let gap = detect_gap(prev_gen_seq, frame.video_generation, frame.frame_seq);
+                if let Some(g) = &gap {
+                    gaps.push(g.clone());
+                }
+                previous = Some((
+                    frame.video_generation,
+                    frame.frame_seq,
+                    frame.captured_at_ms,
+                ));
+                frames.push(FrameInfo {
+                    video_generation: frame.video_generation,
+                    frame_seq: frame.frame_seq,
+                    captured_at_ms: frame.captured_at_ms,
+                    width: frame.width,
+                    height: frame.height,
+                });
+                on_frame(&frame, prev_ms, gap.as_ref())?;
+            }
+            Err(e) => {
+                reason = Some(stable_error_code(&e.to_string()).into());
+                break;
+            }
+        }
+    }
+    let counts_match = manifest.as_ref().is_none_or(|m| {
+        m.written_frames == frames.len() as u64 && m.frames_file_bytes == reader.bytes_read()
+    });
+    if !counts_match && reason.is_none() {
+        reason = Some("FRAME_COUNT_MISMATCH".into());
+    }
+    Ok(Recovery {
+        frames,
+        gaps,
+        incomplete: !manifest_complete || reason.is_some() || !counts_match,
+        reason,
+        manifest_complete,
+    })
+}
+
+pub(crate) fn read_events(dir: &Path) -> io::Result<(Vec<EventLine>, bool)> {
+    let path = dir.join("events.jsonl");
+    if !path.exists() {
+        return Ok((Vec::new(), false));
+    }
+    let mut out = Vec::new();
+    let mut truncated = false;
+    let mut reader = BufReader::new(File::open(path)?);
+    loop {
+        let (line, oversized, eof) = read_bounded_line(&mut reader)?;
+        if eof && line.is_empty() {
+            break;
+        }
+        if oversized || line.len() > MAX_EVENT_LINE_BYTES {
+            truncated = true;
+            continue;
+        }
+        let line = String::from_utf8_lossy(&line);
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+            truncated = true;
+            continue;
+        };
+        let at_ms = value.get("at_ms").and_then(serde_json::Value::as_u64);
+        out.push(EventLine { value, at_ms });
+    }
+    Ok((out, truncated))
+}
+
+/// Reads one JSONL line without ever allocating more than `MAX_EVENT_LINE_BYTES`.
+fn read_bounded_line<R: BufRead>(reader: &mut R) -> io::Result<(Vec<u8>, bool, bool)> {
+    let mut line = Vec::with_capacity(MAX_EVENT_LINE_BYTES.min(1024));
+    let mut oversized = false;
+    loop {
+        let chunk = reader.fill_buf()?;
+        if chunk.is_empty() {
+            return Ok((line, oversized, true));
+        }
+        let take = chunk
+            .iter()
+            .position(|byte| *byte == b'\n')
+            .map_or(chunk.len(), |pos| pos + 1);
+        if !oversized {
+            if line.len().saturating_add(take) > MAX_EVENT_LINE_BYTES {
+                oversized = true;
+            } else {
+                line.extend_from_slice(&chunk[..take]);
+            }
+        }
+        let ended = chunk[take - 1] == b'\n';
+        reader.consume(take);
+        if ended {
+            return Ok((line, oversized, false));
+        }
+    }
+}
+
+pub fn recover_prefix(recording: impl AsRef<Path>) -> io::Result<Recovery> {
+    scan_recording_frames(recording.as_ref(), |_, _, _| Ok(()))
+}
+
+pub fn export_window(
+    recording: impl AsRef<Path>,
+    from: u64,
+    to: u64,
+    output: impl AsRef<Path>,
+) -> io::Result<Recovery> {
+    if from >= to {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid export window",
+        ));
+    }
+    export_window_with_anchor(
+        recording.as_ref(),
+        from,
+        to,
+        from,
+        AnchorSource::WindowStart,
+        output.as_ref(),
+    )
+}
+
+pub fn export_action(
+    recording: impl AsRef<Path>,
+    action_id: u64,
+    before_ms: u64,
+    after_ms: u64,
+    output: impl AsRef<Path>,
+) -> io::Result<Recovery> {
+    let dir = recording.as_ref();
+    let (events, _) = read_events(dir)?;
+    let mut accepted_at = None;
+    let mut active_at = None;
+    let mut release_at = None;
+    for event in &events {
+        let id = event
+            .value
+            .get("action_id")
+            .and_then(serde_json::Value::as_u64);
+        if id != Some(action_id) {
+            continue;
+        }
+        match event.value.get("kind").and_then(serde_json::Value::as_str) {
+            Some("action_accepted") => accepted_at = event.at_ms,
+            Some("action_receipt") => {
+                active_at = event
+                    .value
+                    .get("active_at_ms")
+                    .and_then(serde_json::Value::as_u64);
+                release_at = event
+                    .value
+                    .get("release_at_ms")
+                    .and_then(serde_json::Value::as_u64);
+                accepted_at = accepted_at.or(event.at_ms);
+            }
+            _ => {}
+        }
+    }
+    let (anchor, anchor_source) = match (active_at, accepted_at) {
+        (Some(active), _) => (active, AnchorSource::ActiveWritten),
+        (None, Some(accepted)) => (accepted, AnchorSource::AcceptedFallback),
+        (None, None) => {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "action id not found",
+            ));
+        }
+    };
+    let from = anchor.saturating_sub(before_ms);
+    let to = release_at.unwrap_or(anchor).saturating_add(after_ms);
+    export_window_with_anchor(dir, from, to, anchor, anchor_source, output.as_ref())
+}
+
+fn export_window_with_anchor(
+    dir: &Path,
+    from: u64,
+    to: u64,
+    anchor: u64,
+    anchor_source: AnchorSource,
+    target: &Path,
+) -> io::Result<Recovery> {
+    if to < from || to - from > MAX_EXPORT_WINDOW_MS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "invalid export window",
+        ));
+    }
+    if target.exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "output already exists",
+        ));
+    }
+    let nonce = EXPORT_NONCE.fetch_add(1, Ordering::Relaxed);
+    let partial = target.with_file_name(format!(
+        ".{}-partial-{}-{nonce}",
+        target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("export"),
+        std::process::id(),
+    ));
+    if partial.exists() {
+        return Err(io::Error::new(
+            io::ErrorKind::AlreadyExists,
+            "temporary output exists",
+        ));
+    }
+    fs::create_dir_all(partial.join("frames"))?;
+    let result = (|| {
+        let mut timeline = File::create(partial.join("timeline.jsonl"))?;
+        let (events, events_truncated) = read_events(dir)?;
+        let forbidden_paths = forbidden_host_paths(&[dir, target]);
+        let forbidden_refs: Vec<&str> = forbidden_paths.iter().map(String::as_str).collect();
+
+        let mut selected_events: Vec<EventLine> = events
+            .iter()
+            .filter(|event| event.at_ms.is_some_and(|at| (from..=to).contains(&at)))
+            .cloned()
+            .collect();
+        selected_events.sort_by_key(|event| event.at_ms.unwrap_or(u64::MAX));
+        let mut event_index = 0usize;
+
+        let emit_event = |event: &EventLine, timeline: &mut File| -> io::Result<()> {
+            let at_ms = event.at_ms.unwrap_or(anchor);
+            let mut row = event.value.clone();
+            if let Some(object) = row.as_object_mut() {
+                object.insert(
+                    "timeline_kind".into(),
+                    serde_json::Value::String("event".into()),
+                );
+                object.insert(
+                    "relative_ms".into(),
+                    serde_json::json!(i128::from(at_ms) - i128::from(anchor)),
+                );
+            }
+            let line = serde_json::to_string(&row).map_err(io::Error::other)?;
+            if line.len() > MAX_EVENT_LINE_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "timeline line too large",
+                ));
+            }
+            assert_sanitized_jsonl(&line, &forbidden_refs)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "unsanitized timeline"))?;
+            writeln!(timeline, "{line}")?;
+            Ok(())
+        };
+
+        let mut count = 0usize;
+        let mut written_bytes = 0u64;
+        let mut window_gaps = Vec::new();
+        let mut recovery = scan_recording_frames(dir, |frame, prev_ms, gap| {
+            let in_window = (from..=to).contains(&frame.captured_at_ms);
+            if let Some(g) = gap {
+                let intersects =
+                    in_window || prev_ms.is_some_and(|p| p < to && frame.captured_at_ms > from);
+                if intersects {
+                    window_gaps.push(g.clone());
+                }
+            }
+            if !in_window {
+                return Ok(());
+            }
+            count += 1;
+            if count > MAX_EXPORT_FRAMES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "too many frames",
+                ));
+            }
+            let file_name = frame_filename(frame, anchor);
+            let image_bytes = write_frame(&partial, frame, &file_name)?;
+            written_bytes = written_bytes.saturating_add(image_bytes);
+            if written_bytes > MAX_EXPORT_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "export too large",
+                ));
+            }
+            let gap_before = gap.map_or(0, |g| g.missing_count);
+            while event_index < selected_events.len()
+                && selected_events[event_index]
+                    .at_ms
+                    .is_some_and(|at| at <= frame.captured_at_ms)
+            {
+                emit_event(&selected_events[event_index], &mut timeline)?;
+                event_index += 1;
+            }
+            let image_file = format!("frames/{file_name}");
+            let row = serde_json::json!({
+                "timeline_kind": "frame",
+                "frame_seq": frame.frame_seq,
+                "video_generation": frame.video_generation,
+                "captured_at_ms": frame.captured_at_ms,
+                "relative_ms": i128::from(frame.captured_at_ms) - i128::from(anchor),
+                "image_file": image_file,
+                "gap_before": gap_before,
+            });
+            let line = serde_json::to_string(&row).map_err(io::Error::other)?;
+            if line.len() > MAX_EVENT_LINE_BYTES {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "timeline line too large",
+                ));
+            }
+            assert_sanitized_jsonl(&line, &forbidden_refs)
+                .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "unsanitized timeline"))?;
+            writeln!(timeline, "{line}")?;
+            Ok(())
+        })?;
+
+        while event_index < selected_events.len() {
+            emit_event(&selected_events[event_index], &mut timeline)?;
+            event_index += 1;
+        }
+        if count == 0 {
+            recovery.incomplete = true;
+            if recovery.reason.is_none() {
+                recovery.reason = Some("NO_FRAMES_IN_WINDOW".into());
+            }
+        }
+        if events_truncated {
+            recovery.incomplete = true;
+            if recovery.reason.is_none() {
+                recovery.reason = Some("EVENTS_TRUNCATED".into());
+            }
+        }
+        recovery.gaps = window_gaps;
+
+        let mut summary = File::create(partial.join("summary.txt"))?;
+        writeln!(
+            summary,
+            "STATUS: {}",
+            if recovery.incomplete {
+                "INCOMPLETE"
+            } else {
+                "COMPLETE"
+            }
+        )?;
+        writeln!(summary, "WINDOW: {from}..{to} ms")?;
+        writeln!(summary, "FRAMES: {count}")?;
+        writeln!(summary, "EVENTS: {}", selected_events.len())?;
+        writeln!(summary, "ANCHOR_MS: {anchor}")?;
+        writeln!(summary, "ANCHOR_SOURCE: {}", anchor_source.as_str())?;
+        writeln!(summary, "EVENTS_TRUNCATED: {events_truncated}")?;
+        writeln!(
+            summary,
+            "REASON_CODE: {}",
+            recovery.reason.as_deref().unwrap_or("NONE")
+        )?;
+        for g in &recovery.gaps {
+            writeln!(
+                summary,
+                "GAP: gen={} {}..{} ({})",
+                g.video_generation, g.start_seq, g.end_seq, g.missing_count
+            )?;
+        }
+        summary.flush()?;
+        drop(summary);
+        drop(timeline);
+
+        let summary_text = fs::read_to_string(partial.join("summary.txt"))?;
+        assert_sanitized(&summary_text, &forbidden_refs)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "unsanitized summary"))?;
+
+        let manifest = serde_json::json!({
+            "status": if recovery.incomplete { "INCOMPLETE" } else { "COMPLETE" },
+            "frames": count,
+            "events": selected_events.len(),
+            "from_ms": from,
+            "to_ms": to,
+            "anchor_ms": anchor,
+            "anchor_source": anchor_source,
+            "events_truncated": events_truncated,
+            "reason_code": recovery.reason.as_deref().unwrap_or("NONE"),
+            "gaps": recovery.gaps,
+        });
+        let manifest_text = serde_json::to_string_pretty(&manifest).map_err(io::Error::other)?;
+        assert_sanitized(&manifest_text, &forbidden_refs)
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidData, "unsanitized manifest"))?;
+        fs::write(partial.join("manifest.json"), manifest_text)?;
+        fs::rename(&partial, target)?;
+        Ok(recovery)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&partial);
+    }
+    result
+}
+
+fn write_frame(dir: &Path, frame: &StreamFrame, file_name: &str) -> io::Result<u64> {
+    let path = dir.join("frames").join(file_name);
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)?;
+    if matches!(frame.encoding, video_hub::FrameEncoding::Mjpg) {
+        frame
+            .decode_raw("export")
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+        file.write_all(&frame.payload)?;
+        file.flush()?;
+        return Ok(frame.payload.len() as u64);
+    }
+    let raw = frame
+        .decode_raw("export")
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
+    let format = match raw.pixel_format {
+        PixelFormat::Rgba8 => VisionPixelFormat::Rgba8,
+        PixelFormat::Bgra8 => VisionPixelFormat::Bgra8,
+        PixelFormat::Gray8 => VisionPixelFormat::Gray8,
+        PixelFormat::Yuy2 => VisionPixelFormat::Yuy2,
+        PixelFormat::Nv12 => VisionPixelFormat::Nv12,
+    };
+    let first = VisionPlane {
+        offset: raw.planes[0].offset,
+        stride: raw.planes[0].stride,
+    };
+    let uv = raw.planes.get(1).map(|p| VisionPlane {
+        offset: p.offset,
+        stride: p.stride,
+    });
+    let rgba = ImageView::new(raw.bytes.as_ref(), raw.width, raw.height, format, first, uv)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?
+        .crop_rgba(Rect::full(raw.width, raw.height))
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?
+        .into_bytes();
+    let mut encoded = Vec::new();
+    let encoder = image::codecs::png::PngEncoder::new_with_quality(
+        &mut encoded,
+        image::codecs::png::CompressionType::Fast,
+        image::codecs::png::FilterType::NoFilter,
+    );
+    image::ImageEncoder::write_image(
+        encoder,
+        &rgba,
+        raw.width,
+        raw.height,
+        image::ExtendedColorType::Rgba8,
+    )
+    .map_err(io::Error::other)?;
+    file.write_all(&encoded)?;
+    file.flush()?;
+    Ok(encoded.len() as u64)
+}
+
+fn stable_error_code(s: &str) -> &str {
+    if s.contains("truncated") || s.contains("截断") || s.contains("长度不足") {
+        "FRAMES_TRUNCATED"
+    } else if s.contains("CRC") || s.contains("校验") {
+        "FRAME_CORRUPT"
+    } else {
+        "FRAMES_INVALID"
+    }
+}
