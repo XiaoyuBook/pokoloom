@@ -155,7 +155,9 @@ function paint(value: unknown, path: string): Paint[] {
 
 /** 检查文件结构。占格、越界和目录匹配由 `Plan.fromBlueprint` 检查。 */
 export function parseBlueprint(source: string): BlueprintJson {
-  const raw = parseStrictJson(source, (message) => new BlueprintError("$", message));
+  const raw = parseStrictJson(source, (message) => new BlueprintError("$", message), {
+    strictIntegers: true,
+  });
   const root = object(
     raw,
     "$",

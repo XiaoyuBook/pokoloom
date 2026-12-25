@@ -197,6 +197,48 @@ describe("区域铺设", () => {
 });
 
 describe("蓝图文件", () => {
+  it("固化导入规则的最小反例", () => {
+    const entity = (uid: string, links: object = {}) => ({
+      uid,
+      placeable_id: "furn_bench_2x1x1",
+      at: xyz(0, 0, 0),
+      rotation_deg: 0,
+      ...links,
+    });
+    const cases = [
+      { entities: [entity("a", { attach: { entity_uid: "missing", socket: "top" } })] },
+      { entities: [entity("a", { attach: { entity_uid: "a", socket: "top" } })] },
+      { entities: [entity("a", { support_entity_uid: "missing" })] },
+      { entities: [entity("a", { support_entity_uid: "a" })] },
+      { entities: [entity("a"), entity("a")] },
+      {
+        fills: [
+          {
+            placeable_id: "blk_paint_tile",
+            bounds: { min: xyz(0, 0, 0), size: xyz(1, 1, 1) },
+            paint: [{ part: 1, color: "#112233" }, { part: 1, color: "#445566" }],
+          },
+        ],
+      },
+      {
+        fills: [
+          {
+            placeable_id: "blk_paint_tile",
+            bounds: { min: xyz(0, 0, 0), size: xyz(1, 1, 1) },
+            paint: [{ part: 1 }],
+          },
+        ],
+      },
+      {
+        bounds: { min: xyz(0xffff_ffff, 0, 0), size: xyz(1, 1, 1) },
+      },
+      { fills: [{ placeable_id: "\uD800", bounds: { min: xyz(0, 0, 0), size: xyz(1, 1, 1) } }] },
+    ];
+    for (const patch of cases) {
+      expect(() => Plan.fromBlueprint(parseBlueprint(JSON.stringify({ ...emptyFile, ...patch })), sampleCatalog)).toThrow();
+    }
+  });
+
   it("完整保留区域、定位点、涂装和扩展字段", () => {
     const file: BlueprintJson = {
       ...emptyFile,

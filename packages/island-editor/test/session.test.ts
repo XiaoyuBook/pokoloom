@@ -89,6 +89,19 @@ describe("编辑会话", () => {
     expect(session.state.selection.size).toBe(1);
   });
 
+  it("移动中取消后再提交不改变计划", () => {
+    place("furn_bench_2x1x1", 2, 2);
+    const piece = pieces()[0]!;
+    const before = session.exportBlueprint();
+    session.setTool("select");
+    session.select([piece.id]);
+    session.startMove(piece.at);
+    session.hover(vec(5, 0, 5));
+    session.cancel();
+    expect(session.apply()).toBe(false);
+    expect(session.exportBlueprint()).toBe(before);
+  });
+
   it("成组旋转四次回到原样，中间占格不重叠", () => {
     place("furn_bench_2x1x1", 2, 2);
     place("furn_bench_2x1x1", 4, 2, 1);
@@ -106,6 +119,38 @@ describe("编辑会话", () => {
     session.rotate();
     session.rotate(-1);
     expect(session.exportBlueprint()).toBe(before);
+  });
+
+  it("单向砖块和四向物件混合成组旋转不会误拒绝", () => {
+    place("blk_brick", 1, 1);
+    place("furn_bench_2x1x1", 4, 1);
+    session.selectVisible();
+    const before = session.exportBlueprint();
+    for (let i = 0; i < 4; i++) {
+      session.rotate();
+      expect(session.state.notice).toBeNull();
+      expect([...session.state.plan.pieces.values()].find((p) => p.placeableId === "blk_brick")?.rotation).toBe(0);
+    }
+    expect(session.exportBlueprint()).toBe(before);
+  });
+
+  it("属性：混合单向与四向物件连续四次成组旋转恒等复原", async () => {
+    await fc.assert(
+      fc.property(fc.integer({ min: 0, max: 5 }), (offset) => {
+        const current = EditorSession.empty(sampleCatalog, vec(20, 2, 20));
+        const put = (id: string, x: number, z: number) => {
+          current.choose(id);
+          current.hover(vec(x, 0, z));
+          expect(current.apply()).toBe(true);
+        };
+        put("blk_brick", 1 + offset, 1);
+        put("furn_bench_2x1x1", 6 + offset, 1);
+        current.selectVisible();
+        const before = current.exportBlueprint();
+        for (let i = 0; i < 4; i++) current.rotate();
+        expect(current.exportBlueprint()).toBe(before);
+      }),
+    );
   });
 
   it("只有一个朝向的物件不能旋转，两向物件只在两个朝向间切换", () => {
@@ -143,6 +188,24 @@ describe("编辑会话", () => {
     expect(session.exportBlueprint()).toBe(before);
     expect(session.state.dirty).toBe(true);
     expect(session.canUndo).toBe(true);
+  });
+
+  it("非规范整数导入失败且不改变 revision、历史和 dirty", () => {
+    place("blk_brick", 1, 1);
+    const before = session.exportBlueprint();
+    const revision = session.state.revision;
+    const canUndo = session.canUndo;
+    const canRedo = session.canRedo;
+    const dirty = session.state.dirty;
+    for (const number of ["3.0", "3e0", "-0"]) {
+      const invalid = before.replace('"width_x": 10', `"width_x": ${number}`);
+      expect(() => session.importBlueprint(invalid)).toThrow("规范整数");
+      expect(session.exportBlueprint()).toBe(before);
+      expect(session.state.revision).toBe(revision);
+      expect(session.canUndo).toBe(canUndo);
+      expect(session.canRedo).toBe(canRedo);
+      expect(session.state.dirty).toBe(dirty);
+    }
   });
 
   it("属性：保存完成只会清除仍对应当前 revision 的脏标记", async () => {

@@ -20,7 +20,7 @@ const session = EditorSession.empty(readCatalog(catalogJson), vec(24, 8, 24));
 ```
 
 - `host` 提供打开、保存和选择素材包文件夹，默认使用浏览器文件框。桌面软件可换成系统对话框。
-- `session.setSite({ confirmed, empty })` 传入现场核对结果。没有列出的格子一律按未知显示，不会当成空地或已完成。
+- `session.setSite({ confirmed, empty })` 传入现场核对结果。没有列出的格子一律按未知显示，不会当成空地或已完成；`confirmed` 只表示采集时确认该格已有方块。更换或导入新计划后，宿主应重新提供匹配现场数据或调用 `setSite(null)` 清除旧数据。
 - 只需要规则、不需要画面时，从 `@pokoloom/island-editor/core` 导入，它不依赖 React 和 Three.js。
 - 本组件的检查用于即时提示。施工前仍须用 `loom_core` 校验蓝图和目录。
 

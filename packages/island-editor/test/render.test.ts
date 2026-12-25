@@ -1,10 +1,11 @@
 import { readFile } from "node:fs/promises";
 import * as fc from "fast-check";
-import { Box3, BufferGeometry, Material, Texture, Vector3 } from "three";
+import { Box3, BoxGeometry, BufferGeometry, Material, MeshBasicMaterial, Texture, Vector3 } from "three";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { PACK_MANIFEST, Plan, ROTATIONS, add, cellsOf, rotateCell, vec } from "../src/core";
 import { boxMatrix, pieceMatrix } from "../src/render/orientation";
 import { disposePack, type AssetPackSource, fitModel, loadAssetPack } from "../src/render/packLoader";
+import { writeZoneCells } from "../src/render/IslandView";
 import { MAX_FENCE_POSTS, buildShape, shapeKind } from "../src/render/shapes";
 import { footprintThumbnail } from "../src/ui/Palette";
 import { sampleCatalog, syntheticCatalog } from "./helpers";
@@ -118,11 +119,36 @@ describe("默认外观", () => {
     );
   });
 
+  it("分层区域写入保持首个区域优先且不扫描无关层", () => {
+    const data = new Uint8Array(3 * 2 * 4);
+    writeZoneCells(
+      data,
+      { x: 3, z: 2 },
+      vec(0, 0, 0),
+      0,
+      [
+        { kind: 1, box: { min: vec(0, 0, 0), size: vec(2, 1, 2) } },
+        { kind: 2, box: { min: vec(1, 0, 0), size: vec(2, 1, 2) } },
+        { kind: 3, box: { min: vec(0, 1, 0), size: vec(3, 1, 2) } },
+      ],
+    );
+    expect([0, 1, 2, 3, 4, 5].map((i) => data[i * 4 + 1])).toEqual([1, 1, 2, 1, 1, 2]);
+    writeZoneCells(data, { x: 3, z: 2 }, vec(0, 0, 0), 1, [
+      { kind: 3, box: { min: vec(0, 1, 0), size: vec(3, 1, 2) } },
+    ]);
+    expect([0, 1, 2, 3, 4, 5].map((i) => data[i * 4 + 1])).toEqual([3, 3, 3, 3, 3, 3]);
+  });
+
   it("释放素材包时关闭 glTF 和贴图的 ImageBitmap", () => {
     const close = vi.fn();
-    const image = { close } as unknown as ImageBitmap;
-    const texture = new Texture(image);
-    disposePack({ name: "test", assets: new Map([["test:a", { texture }]]), issues: [] });
+    const modelTexture = new Texture({ close } as unknown as ImageBitmap);
+    const material = new MeshBasicMaterial({ map: modelTexture });
+    const geometry = new BoxGeometry();
+    disposePack({
+      name: "test",
+      assets: new Map([["test:a", { model: [{ geometry, material }] }]]),
+      issues: [],
+    });
     expect(close).toHaveBeenCalledOnce();
   });
 
@@ -157,6 +183,20 @@ describe("载入素材包", () => {
       return new Blob([JSON.stringify(value)]);
     },
   });
+  const glb = (json: object): ArrayBuffer => {
+    const body = new TextEncoder().encode(JSON.stringify(json));
+    const length = (body.length + 3) & ~3;
+    const bytes = new Uint8Array(20 + length);
+    const view = new DataView(bytes.buffer);
+    view.setUint32(0, 0x46546c67, true);
+    view.setUint32(4, 2, true);
+    view.setUint32(8, bytes.byteLength, true);
+    view.setUint32(12, length, true);
+    view.setUint32(16, 0x4e4f534a, true);
+    bytes.set(body, 20);
+    bytes.fill(0x20, 20 + body.length);
+    return bytes.buffer;
+  };
   const pack = (assets: object) => ({
     format: "pokoloom-asset-pack",
     format_version: "0.1",
@@ -243,5 +283,58 @@ describe("载入素材包", () => {
     expect(issues).toHaveLength(1);
     expect(geometryDispose).toHaveBeenCalled();
     expect(materialDispose).toHaveBeenCalled();
+  });
+
+  it("GLB 外部 URI、超大文件和超三角模型都退回为素材问题", async () => {
+    const tooMany = 50_001 * 3;
+    const bytes = new Uint8Array(tooMany * 4 + 36);
+    const view = new DataView(bytes.buffer);
+    for (let i = 0; i < tooMany; i += 3) {
+      view.setUint32(i * 4, 0, true);
+      view.setUint32((i + 1) * 4, 1, true);
+      view.setUint32((i + 2) * 4, 2, true);
+    }
+    view.setFloat32(tooMany * 4, 0, true);
+    view.setFloat32(tooMany * 4 + 4, 0, true);
+    view.setFloat32(tooMany * 4 + 8, 0, true);
+    view.setFloat32(tooMany * 4 + 12, 1, true);
+    view.setFloat32(tooMany * 4 + 16, 0, true);
+    view.setFloat32(tooMany * 4 + 20, 0, true);
+    view.setFloat32(tooMany * 4 + 24, 0, true);
+    view.setFloat32(tooMany * 4 + 28, 1, true);
+    view.setFloat32(tooMany * 4 + 32, 0, true);
+    const data = `data:application/octet-stream;base64,${Buffer.from(bytes).toString("base64")}`;
+    const hugeModel = {
+      asset: { version: "2.0" },
+      scene: 0,
+      scenes: [{ nodes: [0] }],
+      nodes: [{ mesh: 0 }],
+      meshes: [{ primitives: [{ attributes: { POSITION: 1 }, indices: 0 }] }],
+      buffers: [{ uri: data, byteLength: bytes.byteLength }],
+      bufferViews: [
+        { buffer: 0, byteOffset: 0, byteLength: tooMany * 4 },
+        { buffer: 0, byteOffset: tooMany * 4, byteLength: 36 },
+      ],
+      accessors: [
+        { bufferView: 0, componentType: 5125, count: tooMany, type: "SCALAR" },
+        { bufferView: 1, componentType: 5126, count: 3, type: "VEC3" },
+      ],
+    };
+    const source = files({
+      [PACK_MANIFEST]: pack({
+        "t:glb": { model: "model.glb" },
+        "t:large": { texture: "large.png" },
+        "t:triangles": { model: "huge.gltf" },
+      }),
+      "model.glb": glb({ asset: { version: "2.0" }, buffers: [{ uri: "external.bin" }] }),
+      "large.png": new ArrayBuffer(32 * 1024 * 1024 + 1),
+      "huge.gltf": JSON.stringify(hugeModel),
+    });
+    const { assets, issues } = await loadAssetPack(
+      source,
+      new Set(["t:glb", "t:large", "t:triangles"]),
+    );
+    expect(assets.size).toBe(0);
+    expect(issues.map((issue) => issue.message).join("\n")).toMatch(/外部文件|文件过大|50,000/);
   });
 });

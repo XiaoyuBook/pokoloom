@@ -6,6 +6,7 @@
 export function parseStrictJson<T = unknown>(
   source: string,
   fail: (message: string) => Error,
+  options: { strictIntegers?: boolean } = {},
 ): T {
   const text = source.replace(/^\uFEFF/, "");
   let value: unknown;
@@ -60,7 +61,12 @@ export function parseStrictJson<T = unknown>(
       complete();
       return;
     }
+    const start = index;
     while (index < text.length && !/[\s,\]}]/u.test(text[index]!)) index++;
+    const token = text.slice(start, index);
+    if (options.strictIntegers && (token[0] === "-" || /[0-9]/u.test(token[0] ?? ""))) {
+      if (!/^(?:0|-?[1-9]\d*)$/u.test(token)) throw fail("蓝图数字必须是规范整数");
+    }
     complete();
   };
 

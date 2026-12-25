@@ -25,6 +25,20 @@ describe("与 loom_core 对照", () => {
     expect(() => parseBlueprint(prefix + String.raw`,"zones":[],"":1}`)).toThrow(/对象键不能为空/);
   });
 
+  it.each([
+    ['3.0', "浮点写法"],
+    ['3e0', "指数写法"],
+    ['-0', "负零写法"],
+  ])("拒绝蓝图数值的非规范整数：%s（%s）", (number, _label) => {
+    const source = String.raw`{"schema_version":"1.0.0","catalog_ref":{"catalog_id":"synthetic-sizes","catalog_version":"1"},"bounds":{"min":{"width_x":0,"height_y":0,"depth_z":0},"size":{"width_x":${number},"height_y":1,"depth_z":1}},"fills":[],"entities":[],"zones":[]}`;
+    expect(() => parseBlueprint(source)).toThrow("规范整数");
+  });
+
+  it("拒绝 rotation_deg 的浮点写法", () => {
+    const source = String.raw`{"schema_version":"1.0.0","catalog_ref":{"catalog_id":"synthetic-sizes","catalog_version":"1"},"bounds":{"min":{"width_x":0,"height_y":0,"depth_z":0},"size":{"width_x":1,"height_y":1,"depth_z":1}},"fills":[{"placeable_id":"none_1x1x1","bounds":{"min":{"width_x":0,"height_y":0,"depth_z":0},"size":{"width_x":1,"height_y":1,"depth_z":1}},"rotation_deg":0.0}],"entities":[],"zones":[]}`;
+    expect(() => parseBlueprint(source)).toThrow("规范整数");
+  });
+
   it.each(loomCore.occupancy)("$id 转到 $rotation° 时占格一致", ({ id, rotation, at, cells }) => {
     const placeable = catalog.placeables.get(id)!;
     const origin = vec(at[0]!, at[1]!, at[2]!);

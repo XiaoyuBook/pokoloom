@@ -32,6 +32,7 @@ import {
 } from "three";
 import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import {
+  type Box,
   type Change,
   type EditorSession,
   type Piece,
@@ -41,7 +42,6 @@ import {
   type Vec3,
   add,
   fromBox,
-  contains,
   inBounds,
   raycastCells,
   vec,
@@ -257,6 +257,7 @@ export class IslandView {
     const was = this.#seen;
     const now = this.#session.state;
     this.#seen = now;
+    if ((was.corner && !now.corner) || (was.grab && !now.grab)) this.#clearPress();
     if (now.plan !== was.plan) return; // 随后的计划事件会整体重建。
     if (now.layer !== was.layer || now.view !== was.view) this.#syncVisible();
     if (now.layer !== was.layer || now.site !== was.site) this.#syncGrid();
@@ -531,11 +532,10 @@ export class IslandView {
     for (let z = 0; z < size.z; z++) {
       for (let x = 0; x < size.x; x++) {
         const cell = vec(min.x + x, layer, min.z + z);
-        const at = (z * size.x + x) * 4;
-        data[at] = site ? CELL[site.at(cell)] : CELL.none;
-        data[at + 1] = zones.find((q) => contains(q.box, { min: cell, size: ONE }))?.kind ?? 0;
+        data[(z * size.x + x) * 4] = site ? CELL[site.at(cell)] : CELL.none;
       }
     }
+    writeZoneCells(data, size, min, layer, zones);
     grid.cells.needsUpdate = true;
     this.invalidate();
   }
@@ -771,10 +771,16 @@ export class IslandView {
     if (this.#press?.id === e.pointerId) this.#abort();
   };
   #abort(): void {
-    this.#press = null;
-    this.#controls.enabled = true;
+    this.#clearPress();
     const { corner, grab } = this.#seen;
     if (corner || grab) this.#session.cancel();
+  }
+  #clearPress(): void {
+    const id = this.#press?.id;
+    const canvas = this.#renderer.domElement;
+    if (id !== undefined && canvas.hasPointerCapture?.(id)) canvas.releasePointerCapture?.(id);
+    this.#press = null;
+    this.#controls.enabled = true;
   }
 
   #keep<T extends { dispose(): void }>(o: T): T {
@@ -792,6 +798,32 @@ export class IslandView {
   ): void {
     el.addEventListener(type, handler);
     this.#cleanup.push(() => el.removeEventListener(type, handler));
+  }
+}
+
+export function writeZoneCells(
+  data: Uint8Array,
+  size: Pick<Vec3, "x" | "z">,
+  min: Vec3,
+  layer: number,
+  zones: readonly { kind: number; box: Box }[],
+): void {
+  for (let z = 0; z < size.z; z++) {
+    for (let x = 0; x < size.x; x++) data[(z * size.x + x) * 4 + 1] = 0;
+  }
+  for (const zone of zones) {
+    const { box } = zone;
+    if (layer < box.min.y || layer >= box.min.y + box.size.y) continue;
+    const x0 = Math.max(min.x, box.min.x);
+    const x1 = Math.min(min.x + size.x, box.min.x + box.size.x);
+    const z0 = Math.max(min.z, box.min.z);
+    const z1 = Math.min(min.z + size.z, box.min.z + box.size.z);
+    for (let z = z0; z < z1; z++) {
+      for (let x = x0; x < x1; x++) {
+        const at = ((z - min.z) * size.x + (x - min.x)) * 4 + 1;
+        if (data[at] === 0) data[at] = zone.kind;
+      }
+    }
   }
 }
 

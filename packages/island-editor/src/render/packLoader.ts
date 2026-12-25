@@ -191,13 +191,14 @@ async function parseGltf(data: ArrayBuffer | string): Promise<MeshPart[]> {
       const mesh = node as Mesh;
       if (!mesh.isMesh) return;
       const original = mesh.geometry;
+      triangles += (original.index ?? original.getAttribute("position")).count / 3;
+      if (triangles > MAX_TRIANGLES) throw new PackError(`模型超过 ${MAX_TRIANGLES} 个三角形`);
       const geometry = original.clone().applyMatrix4(mesh.matrixWorld);
       if (!originals.has(original)) {
         originals.add(original);
         disposeGeometry(original);
       }
       if (!geometry.getAttribute("normal")) geometry.computeVertexNormals();
-      triangles += (geometry.index ?? geometry.getAttribute("position")).count / 3;
       parts.push({ geometry, material: mesh.material as Material });
     });
     if (parts.length === 0) throw new PackError("模型里没有可显示的网格");

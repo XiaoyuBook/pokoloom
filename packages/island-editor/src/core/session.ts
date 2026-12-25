@@ -1,5 +1,5 @@
 import { parseBlueprint, writeBlueprint } from "./blueprint";
-import { type Catalog, type Placeable, nextRotation } from "./catalog";
+import { type Catalog, type Placeable, nextRotation, rotationAllowed } from "./catalog";
 import {
   type Box,
   type Rotation,
@@ -11,6 +11,7 @@ import {
   overlaps,
   rotateBoxInside,
   sub,
+  same,
   turn,
   vec,
 } from "./geometry";
@@ -299,11 +300,18 @@ export class EditorSession {
       size = vec(size.z, size.y, size.x);
     }
     this.#replaceSelection(
-      drafts.map(({ piece, box }) => ({
-        ...piece,
-        at: add(group.min, box.min),
-        rotation: turn(piece.rotation, direction),
-      })),
+      drafts.map(({ piece, box }) => {
+        const placeable = plan.catalog.placeables.get(piece.placeableId)!;
+        const next = turn(piece.rotation, direction);
+        const keepOrientation =
+          !rotationAllowed(placeable, next) &&
+          same(placeable.boundsByRotation[piece.rotation], placeable.boundsByRotation[next]);
+        return {
+          ...piece,
+          at: add(group.min, box.min),
+          rotation: keepOrientation ? piece.rotation : next,
+        };
+      }),
     );
   }
 

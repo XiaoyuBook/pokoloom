@@ -47,6 +47,7 @@ afterEach(() => {
 
 describe("Palette 限制与缩略图", () => {
   it("用真实 DOM 禁用所有旋转都超限的物件，保留合法的大物件", async () => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
     const session = EditorSession.empty(
       readCatalog(catalogJson),
       vec(2, 1, 2),

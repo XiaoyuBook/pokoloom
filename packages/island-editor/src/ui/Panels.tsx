@@ -29,7 +29,7 @@ export function SelectionPanel({ session }: { session: EditorSession }) {
           <dt>朝向</dt>
           <dd>{only.rotation}°</dd>
           <dt>状态</dt>
-          <dd>{site?.confirmed(box) ? "现场已确认" : site ? "计划，现场未确认" : "计划"}</dd>
+          <dd>{site?.confirmed(box) ? "此处已确认有方块" : site ? "计划，现场未确认" : "计划"}</dd>
         </dl>
       )}
       <p className="pl-muted">删除只改规划，不会拆除现场的建筑。</p>
@@ -84,7 +84,7 @@ export function StatusBar({ session }: { session: EditorSession }) {
         {hasSite ? (
           <>
             <i className="pl-key pl-key-confirmed" />
-            现场已确认
+            此处已确认有方块
             <i className="pl-key pl-key-unknown" />
             未知
           </>
