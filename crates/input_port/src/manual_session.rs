@@ -191,6 +191,10 @@ impl ManualSession {
     pub fn is_ready(&self) -> bool {
         self.state == State::Ready
     }
+    /// True when no release or other manual operation is still in flight.
+    pub fn is_settled(&self) -> bool {
+        self.state == State::Ready && self.operation.is_none()
+    }
     pub fn is_owned(&self) -> bool {
         self.owned
     }
@@ -212,7 +216,7 @@ impl ManualSession {
     }
     /// False if somebody else holds it, or the session is not up.
     pub fn acquire(&mut self) -> bool {
-        if self.state != State::Ready || self.owned {
+        if !self.is_settled() || self.owned {
             return false;
         }
         self.owned = true;

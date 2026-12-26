@@ -2239,3 +2239,34 @@ fn regression_dropping_nudge_lease_waits_for_handoff_before_acquire_manual() {
         r.release(manual).unwrap();
     }
 }
+
+#[test]
+fn regression_manual_reacquire_is_busy_until_neutralize_ready() {
+    let (r, lease) = Rig::new();
+    // Delay the first release reply so the neutralize barrier remains active
+    // while both callers race to reacquire the manual side.
+    r.link.inject(Injection::Delay(ms(300)));
+    drop(lease);
+
+    thread::scope(|scope| {
+        let first = scope.spawn(|| r.port.acquire_manual(&r.grant));
+        r.advance(0);
+        thread::sleep(ms(2));
+        assert!(!first.is_finished(), "reacquire bypassed neutralize");
+
+        let second = scope.spawn(|| r.port.acquire_manual(&r.grant));
+        while !second.is_finished() {
+            r.advance(5);
+            thread::sleep(Duration::from_micros(200));
+        }
+        assert_eq!(second.join().unwrap().unwrap_err(), Error::Busy);
+
+        while !first.is_finished() {
+            r.advance(5);
+            thread::sleep(Duration::from_micros(200));
+        }
+        let manual = first.join().unwrap().unwrap();
+        assert!(manual.submit(&hold(1, &[])).is_ok());
+        drop(manual);
+    });
+}

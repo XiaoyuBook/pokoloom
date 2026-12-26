@@ -126,6 +126,8 @@ pub(crate) struct TwinJoy {
     /// Start of a line whose end has not arrived yet.
     line: Vec<u8>,
     events: VecDeque<Event>,
+    /// A manual lease waits for an in-flight neutralize to settle.
+    switching: bool,
 }
 impl TwinJoy {
     pub const CAPABILITIES: Capabilities = manual_session::CAPABILITIES;
@@ -147,6 +149,7 @@ impl TwinJoy {
             port: Port::Wanted,
             line: Vec::new(),
             events: VecDeque::new(),
+            switching: false,
         })
     }
     fn begin(&mut self, now: Duration) -> Result<(), Error> {
@@ -198,6 +201,7 @@ impl Device for TwinJoy {
     }
     fn start(&mut self, side: Side, now: Duration) -> Result<(), Error> {
         self.side = side;
+        self.switching = false;
         if self.port == Port::Open {
             return self.begin(now);
         }
@@ -302,7 +306,10 @@ impl Device for TwinJoy {
             Side::Automation => {
                 (self.automation.as_ref()).is_some_and(|s| s.state() == State::Ready)
             }
-            Side::Manual => self.manual.as_ref().is_some_and(ManualSession::is_ready),
+            Side::Manual => self
+                .manual
+                .as_ref()
+                .is_some_and(|s| s.is_ready() && !self.switching),
         }
     }
     fn finished(&self) -> bool {
@@ -343,7 +350,15 @@ impl Device for TwinJoy {
                 }
             });
         }
-        self.manual.as_mut()?.next_event()
+        if let Some(event) = self.manual.as_mut()?.next_event() {
+            if matches!(event, Event::Stopped(_)) {
+                self.switching = false;
+            }
+            return Some(event);
+        }
+        let arrived = self.switching && self.manual.as_ref().is_some_and(ManualSession::is_settled);
+        self.switching &= !arrived;
+        arrived.then_some(Event::Ready)
     }
     fn report_period(&self) -> Option<Duration> {
         match self.side {
@@ -396,7 +411,14 @@ impl Device for TwinJoy {
         })
     }
     fn acquire_manual(&mut self) -> bool {
-        self.manual.as_mut().is_some_and(ManualSession::acquire)
+        let Some(session) = self.manual.as_mut() else {
+            return false;
+        };
+        if session.is_ready() && !session.is_settled() {
+            self.switching = true;
+            return false;
+        }
+        session.acquire()
     }
     fn operate(&mut self, operation: Operation, now: Duration) -> Result<(), ActionError> {
         match &mut self.manual {
