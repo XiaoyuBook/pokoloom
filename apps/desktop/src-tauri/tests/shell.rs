@@ -855,6 +855,8 @@ fn closing_while_capture_releases_blocks_reopen_and_recovers_on_failed_destroy()
         1,
         "关闭释放期间不得重新打开采集设备"
     );
+    // 采样只在模拟时间前进时产生，先推进，避免读到松键前的旧采样。
+    rig.advance(LAG);
     assert!(rig.is_neutral());
     assert!(!rig.link().is_open());
 
