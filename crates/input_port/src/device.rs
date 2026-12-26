@@ -483,4 +483,104 @@ mod tests {
             Some(Event::Stopped(StopResult::HostWritten))
         );
     }
+
+    fn ready_manual_twinjoy() -> TwinJoy {
+        let ms = Duration::from_millis;
+        let desk = Arc::new(Desk::new(TwinJoy::CAPABILITIES, TwinJoy::stick));
+        let mut device = TwinJoy::new(None, Some(desk)).unwrap();
+        device.start(Side::Manual, ms(0)).unwrap();
+        assert!(matches!(device.next_io(ms(0)), Some(Io::Open(_))));
+        device.on_open_result(OPEN_ID, true, ms(0));
+        let status = concat!(
+            "HOST paused=0 wake=0 timeout=0 bonds=3\n",
+            "GRIP BOTH saved=BOTH state=idle\n",
+            "MOTION mode=0 mouse=100 gyro=75 accel=1 ix=1 iy=1 swap=1 moves=0 pointer=0 rotation=0\n",
+            "HID-K muted=1\n",
+            "HID-M muted=1\n",
+            "C3-L v1.7 enabled=1 enc=1 stream=1 sub=1 conn=1 us=15000 sent=1 drop=0\n",
+            "C3-R v1.7 enabled=1 enc=1 stream=1 sub=1 conn=1 us=15000 sent=1 drop=0\n",
+        );
+        let mute = b"HID-K muted=1\nHID-M muted=1\n";
+        let motion = b"MOTION mode=0 mouse=100 gyro=75 accel=1 ix=1 iy=1 swap=1 moves=0 pointer=0 rotation=0\n";
+        let query_cmd = twinjoy::Command::Query.encode().0;
+        let hid_cmd = twinjoy::Command::Hid.encode().0;
+        let center_cmd = twinjoy::Command::Center.encode().0;
+        while !device.ready() {
+            let Some(Io::Write(w)) = device.next_io(ms(0)) else {
+                panic!("expected handshake write");
+            };
+            let bytes = w.frame.0.clone();
+            device.on_write_result(w.write_id, WriteResult::Written, ms(0));
+            if bytes == query_cmd {
+                device.on_bytes(LINK, status.as_bytes(), ms(0), ms(0));
+            } else if bytes == hid_cmd {
+                device.on_bytes(LINK, mute, ms(0), ms(0));
+            } else if bytes == center_cmd {
+                device.on_bytes(LINK, motion, ms(0), ms(0));
+            }
+        }
+        assert_eq!(device.next_event(), Some(Event::Ready));
+        assert!(device.acquire_manual());
+        device
+    }
+
+    #[test]
+    fn twinjoy_manual_reacquire_waits_for_neutralize_and_emits_ready() {
+        let ms = Duration::from_millis;
+        let mut device = ready_manual_twinjoy();
+        assert_eq!(device.operate(Operation::Neutralize, ms(0)), Ok(()));
+        assert!(!device.acquire_manual(), "must block while neutralizing");
+        assert!(device.switching);
+        assert!(!device.ready());
+        assert_eq!(device.next_event(), None);
+
+        let motion = b"MOTION mode=0 mouse=100 gyro=75 accel=1 ix=1 iy=1 swap=1 moves=0 pointer=0 rotation=0\n";
+        let center_cmd = twinjoy::Command::Center.encode().0;
+        while let Some(Io::Write(w)) = device.next_io(ms(0)) {
+            let is_center = w.frame.0 == center_cmd;
+            device.on_write_result(w.write_id, WriteResult::Written, ms(0));
+            if is_center {
+                device.on_bytes(LINK, motion, ms(0), ms(0));
+            }
+        }
+        assert_eq!(device.next_event(), Some(Event::OperationDone(Ok(()))));
+        assert_eq!(device.next_event(), Some(Event::Ready));
+        assert_eq!(device.next_event(), None);
+        assert!(!device.switching);
+        assert!(device.ready());
+        assert!(device.acquire_manual());
+    }
+
+    #[test]
+    fn twinjoy_stop_while_switching_never_emits_spurious_ready() {
+        let ms = Duration::from_millis;
+        let mut device = ready_manual_twinjoy();
+        assert_eq!(device.operate(Operation::Neutralize, ms(0)), Ok(()));
+        assert!(!device.acquire_manual());
+        assert!(device.switching);
+
+        device.stop(ms(0));
+        let motion = b"MOTION mode=0 mouse=100 gyro=75 accel=1 ix=1 iy=1 swap=1 moves=0 pointer=0 rotation=0\n";
+        let center_cmd = twinjoy::Command::Center.encode().0;
+        while let Some(Io::Write(w)) = device.next_io(ms(0)) {
+            let is_center = w.frame.0 == center_cmd;
+            device.on_write_result(w.write_id, WriteResult::Written, ms(0));
+            if is_center {
+                device.on_bytes(LINK, motion, ms(0), ms(0));
+            }
+        }
+        let mut events = Vec::new();
+        while let Some(ev) = device.next_event() {
+            events.push(ev);
+        }
+        assert!(
+            events.contains(&Event::Stopped(StopResult::FirmwareProcessed)),
+            "{events:?}"
+        );
+        assert!(
+            !events.contains(&Event::Ready),
+            "spurious Ready: {events:?}"
+        );
+        assert!(!device.switching);
+    }
 }
