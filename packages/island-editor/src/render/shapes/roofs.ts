@@ -139,7 +139,7 @@ export function gable(size: Size, y: number, wall: Finish, roofing: Exclude<Roof
     [under[1], under[2], over[2], over[1]], [under[2], under[5], over[5], over[2]],
     [under[3], under[0], over[0], over[3]], [under[4], under[3], over[3], over[4]],
   ]), trim);
-  const pace = Math.min(1.5, 9 / w);
+  const pace = Math.min(1.5, 7 / Math.max(w, d));
   const slope = tiled({ w, d: d / 2 }, lift, roofing, pace);
   m.add(slope.clone().translate(0, 0, d / 4)).add(slope.rotateY(Math.PI).translate(0, 0, -d / 4));
   const r = 0.1;

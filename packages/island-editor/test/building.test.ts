@@ -247,6 +247,27 @@ describe("俯瞰与地块", () => {
     );
     expect(placed).toBeGreaterThan(200);
   });
+
+  it("拖动搬运移到地块外后松手或取消，光标不再停在地块外", () => {
+    const session = onMeadow();
+    session.choose("blk_brick");
+    session.hover(vec(90, MEADOW, 80));
+    expect(session.apply()).toBe(true);
+    const plot = session.state.plot!;
+
+    // 最小反例：选中后开始搬动，把光标移出地块再 apply 或 cancel，结束后光标必须留在 null 或地块内。
+    for (const end of ["apply", "cancel"] as const) {
+      session.selectVisible();
+      session.hover(vec(90, MEADOW, 80));
+      session.startMove(vec(90, MEADOW, 80));
+      session.hover(vec(plot.x + plot.width + 2, MEADOW, plot.z + plot.depth + 2));
+      if (end === "apply") session.apply();
+      else session.cancel();
+      const { cursor, grab } = session.state;
+      expect(grab).toBeNull();
+      if (cursor) expect(inPlot(plot, cursor.x, cursor.z)).toBe(true);
+    }
+  });
 });
 
 describe("按住拖动", () => {

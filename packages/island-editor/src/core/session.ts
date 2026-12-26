@@ -648,6 +648,10 @@ export class EditorSession {
   #set(patch: Partial<SessionState>): void {
     const before = this.#state;
     let next = { ...before, ...patch };
+    // 搬动结束或取消后，停在地块外的光标必须收口，避免违背“非搬动时光标在地块内”。
+    if (next.cursor && next.plot && !next.grab && !inPlot(next.plot, next.cursor.x, next.cursor.z)) {
+      next = { ...next, cursor: null };
+    }
     if (PREVIEW_INPUTS.some((k) => next[k] !== before[k])) {
       this.#state = next;
       next = { ...next, preview: this.#buildPreview(next) };

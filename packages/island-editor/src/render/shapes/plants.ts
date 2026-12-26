@@ -116,8 +116,8 @@ export const PLANTS = {
       [0, -0.04, 0.98, 0.17, 0.02], [0.2, 0.08, 0.72, 0.14, 0.26], [-0.21, 0.04, 0.78, 0.14, 0.24], [0.02, 0.24, 0.5, 0.12, 0.3],
       [0.17, -0.2, 0.56, 0.12, 0.3], [-0.17, -0.18, 0.5, 0.12, 0.32], [-0.3, 0.22, 0.3, 0.09, 0.36], [0.32, 0.24, 0.32, 0.09, 0.34],
     ] as const) {
-      // 越高越直，顶端才不会伸出占地。
-      const out = (lean * Math.min(1, s / h)) / (Math.hypot(x, z) || 1);
+      // 越高或越扁越直，顶端和棱肩才不会伸出占地。
+      const out = (lean * Math.min(1, s / h, h / s)) / (Math.hypot(x, z) || 1);
       const axis = new Vector3(x * out, 1, z * out).normalize();
       shard(m, new Vector3(x * s, 0, z * s), axis, h * tall * axis.y, r * s);
     }
