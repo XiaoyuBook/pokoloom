@@ -63,6 +63,11 @@ const HELP: &str = "\
   --to-ms <MS>        结束单调毫秒
   --out <DIR>         导出目录（拒绝覆盖已有目录）
 
+停止与关闭窗口：
+  stop、Ctrl+C、关闭窗口、注销或关机都会先松键并归中，再收尾录像。
+  看到“正在保存录像，请勿关闭窗口”时请等待保存完成；关闭窗口时总等待有上限，
+  时间不足会优先保证松键并将录像标为失败，切勿强制结束进程。
+
 退出码：0 正常，1 失败，2 用法错误，3 未确认松键";
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -479,10 +484,15 @@ fn open_video_source(
 }
 
 fn cmd_record(args: RecordArgs) -> u8 {
-    let interrupt = Interrupt::default();
-    let handler = interrupt.clone();
-    if ctrlc::set_handler(move || handler.raise()).is_err() {
-        let _ = writeln!(io::stderr(), "无法接管 Ctrl+C，已放弃连接");
+    let (interrupt, _shutdown_guard) = match Interrupt::install() {
+        Ok(pair) => pair,
+        Err(_) => {
+            let _ = writeln!(io::stderr(), "无法接管 Ctrl+C，已放弃连接");
+            let _ = io::stderr().flush();
+            return FAILED;
+        }
+    };
+    if interrupt.is_raised() {
         return FAILED;
     }
 
@@ -574,14 +584,17 @@ fn cmd_record(args: RecordArgs) -> u8 {
         CommandSource::Commands(args.commands)
     };
 
-    run_session(
+    let code = run_session(
         config,
         open_video,
         connect_input,
         open_recorder,
         commands,
         interrupt,
-    )
+    );
+    let _ = io::stdout().flush();
+    let _ = io::stderr().flush();
+    code
 }
 
 fn cmd_export(args: ExportArgs) -> u8 {

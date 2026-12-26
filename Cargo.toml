@@ -1,6 +1,7 @@
 [workspace]
 resolver = "3"
 members = [
+    "crates/console_shutdown",
     "crates/input_port",
     "crates/pc_input",
     "crates/video_hub",

@@ -41,6 +41,60 @@ use video_hub::{
 pub const FIRST_FRAME_TIMEOUT_MS: u64 = 5_000;
 pub const SLOW_DISK_DROP_THRESHOLD: u64 = 30;
 pub const FINALIZE_TIMEOUT_MS: u64 = 2_000;
+/// Normal capture stop timeout (unchanged on normal exit and Ctrl+C).
+pub const CAPTURE_STOP_TIMEOUT_MS: u64 = 2_000;
+/// Close-window teardown target budget from the instant `CTRL_CLOSE_EVENT` /
+/// `CTRL_LOGOFF_EVENT` / `CTRL_SHUTDOWN_EVENT` arrives:
+/// `4,200 ms < 4,500 ms` close-handler wait cap `< 5,000 ms` Windows OS limit.
+pub const CLOSE_TEARDOWN_BUDGET_MS: u64 = 4_200;
+/// Per-stage cap for `capture.stop` ONLY on the console-close path.
+pub const CLOSE_CAPTURE_STOP_CAP_MS: u64 = 500;
+/// Per-stage cap for `events.finish` ONLY on the console-close path.
+pub const CLOSE_EVENT_LOG_CAP_MS: u64 = 500;
+/// Time reserved inside `CLOSE_TEARDOWN_BUDGET_MS` for atomic manifest commit
+/// and transient Windows rename retries (`[10, 20, 40, 80, 150] = 300 ms`).
+pub const CLOSE_MANIFEST_RESERVE_MS: u64 = 300;
+
+fn close_pre_manifest_remaining(close_at: Instant, now: Instant) -> Duration {
+    let budget = CLOSE_TEARDOWN_BUDGET_MS.saturating_sub(CLOSE_MANIFEST_RESERVE_MS);
+    Duration::from_millis(budget).saturating_sub(now.saturating_duration_since(close_at))
+}
+
+fn capture_stop_timeout_ms(close_started_at: Option<Instant>, now: Instant) -> u64 {
+    let Some(close_at) = close_started_at else {
+        return CAPTURE_STOP_TIMEOUT_MS;
+    };
+    close_pre_manifest_remaining(close_at, now)
+        .min(Duration::from_millis(CLOSE_CAPTURE_STOP_CAP_MS))
+        .as_millis()
+        .min(u128::from(u64::MAX)) as u64
+}
+
+fn event_log_timeout(
+    close_started_at: Option<Instant>,
+    normal: Duration,
+    now: Instant,
+) -> Duration {
+    let Some(close_at) = close_started_at else {
+        return normal;
+    };
+    normal
+        .min(Duration::from_millis(CLOSE_EVENT_LOG_CAP_MS))
+        .min(close_pre_manifest_remaining(close_at, now))
+}
+
+fn recorder_finalize_budgets(
+    close_started_at: Option<Instant>,
+    normal_drain: Duration,
+    now: Instant,
+) -> (Duration, Option<Instant>) {
+    let Some(close_at) = close_started_at else {
+        return (normal_drain, None);
+    };
+    let drain = normal_drain.min(close_pre_manifest_remaining(close_at, now));
+    let manifest_deadline = close_at + Duration::from_millis(CLOSE_TEARDOWN_BUDGET_MS);
+    (drain, Some(manifest_deadline))
+}
 
 #[derive(Clone, Debug)]
 pub struct SessionConfig {
@@ -495,15 +549,35 @@ fn recording_error_label(err: &RecordingError) -> &'static str {
 fn finalize_recording(
     recorder: BoundedRecorder,
     timeout: Duration,
+    manifest_retry_deadline: Option<Instant>,
     fault_code: Option<&'static str>,
     forbidden: &[&str],
 ) -> bool {
-    finalize_recording_with(recorder, timeout, fault_code, forbidden, &mut io::stderr())
+    finalize_recording_with_deadline(
+        recorder,
+        timeout,
+        manifest_retry_deadline,
+        fault_code,
+        forbidden,
+        &mut io::stderr(),
+    )
 }
 
+#[cfg(test)]
 fn finalize_recording_with(
     recorder: BoundedRecorder,
     timeout: Duration,
+    fault_code: Option<&'static str>,
+    forbidden: &[&str],
+    err_out: &mut impl Write,
+) -> bool {
+    finalize_recording_with_deadline(recorder, timeout, None, fault_code, forbidden, err_out)
+}
+
+fn finalize_recording_with_deadline(
+    recorder: BoundedRecorder,
+    timeout: Duration,
+    manifest_retry_deadline: Option<Instant>,
     fault_code: Option<&'static str>,
     forbidden: &[&str],
     err_out: &mut impl Write,
@@ -512,7 +586,7 @@ fn finalize_recording_with(
     let mut manifest_invalid = false;
     let mut final_status = SessionStatus::Recording;
     let mut final_error: Option<String> = None;
-    let res = recorder.finish_bounded(timeout, |manifest| {
+    let res = recorder.finish_bounded_with_deadline(timeout, manifest_retry_deadline, |manifest| {
         if let Some(conditions) = manifest.conditions.as_mut() {
             conditions.frame_width = observed.frame_width;
             conditions.frame_height = observed.frame_height;
@@ -700,9 +774,15 @@ where
         Ok(events) => events,
         Err(_) => {
             let _ = writeln!(io::stderr(), "无法创建事件日志");
+            let (drain, deadline) = recorder_finalize_budgets(
+                interrupt.close_started_at(),
+                config.finalize_timeout,
+                Instant::now(),
+            );
             let _ = finalize_recording(
                 recorder,
-                config.finalize_timeout,
+                drain,
+                deadline,
                 Some("EVENT_LOG_FAULT"),
                 &forbidden_refs,
             );
@@ -719,17 +799,38 @@ where
         session_started_at_ms,
     );
 
+    let finish_early = |mut capture: Option<VideoCapture>,
+                        tap: Option<video_hub::RecordingTapGuard>,
+                        events: EventLog,
+                        recorder: BoundedRecorder,
+                        code: &'static str| {
+        if let Some(cap) = capture.as_mut() {
+            let _ = cap.stop(capture_stop_timeout_ms(
+                interrupt.close_started_at(),
+                Instant::now(),
+            ));
+        }
+        drop(tap);
+        let _ = events.finish(event_log_timeout(
+            interrupt.close_started_at(),
+            config.finalize_timeout,
+            Instant::now(),
+        ));
+        let (drain, deadline) = recorder_finalize_budgets(
+            interrupt.close_started_at(),
+            config.finalize_timeout,
+            Instant::now(),
+        );
+        let _ = finalize_recording(recorder, drain, deadline, Some(code), &forbidden_refs);
+        let _ = io::stdout().flush();
+        let _ = io::stderr().flush();
+    };
+
     let mut capture = match VideoCapture::new(NonZeroUsize::new(2).unwrap(), 60, 80) {
         Ok(capture) => capture,
         Err(_) => {
             let _ = writeln!(io::stderr(), "无法初始化视频采集");
-            let _ = events.finish(config.finalize_timeout);
-            let _ = finalize_recording(
-                recorder,
-                config.finalize_timeout,
-                Some("SOURCE_LOST"),
-                &forbidden_refs,
-            );
+            finish_early(None, None, events, recorder, "SOURCE_LOST");
             return FAILED;
         }
     };
@@ -739,13 +840,7 @@ where
         Ok(source) => source,
         Err(message) => {
             let _ = writeln!(io::stderr(), "无法打开视频源：{message}");
-            let _ = events.finish(config.finalize_timeout);
-            let _ = finalize_recording(
-                recorder,
-                config.finalize_timeout,
-                Some("SOURCE_LOST"),
-                &forbidden_refs,
-            );
+            finish_early(Some(capture), None, events, recorder, "SOURCE_LOST");
             return FAILED;
         }
     };
@@ -753,13 +848,7 @@ where
         Ok(tap) => tap,
         Err(_) => {
             let _ = writeln!(io::stderr(), "无法挂载视频录制出口");
-            let _ = events.finish(config.finalize_timeout);
-            let _ = finalize_recording(
-                recorder,
-                config.finalize_timeout,
-                Some("SOURCE_LOST"),
-                &forbidden_refs,
-            );
+            finish_early(Some(capture), None, events, recorder, "SOURCE_LOST");
             return FAILED;
         }
     };
@@ -769,14 +858,7 @@ where
         .min(u128::from(u64::MAX)) as u64;
     if capture.start(source, first_frame_timeout_ms).is_err() {
         let _ = writeln!(io::stderr(), "无法启动视频采集");
-        drop(tap);
-        let _ = events.finish(config.finalize_timeout);
-        let _ = finalize_recording(
-            recorder,
-            config.finalize_timeout,
-            Some("SOURCE_LOST"),
-            &forbidden_refs,
-        );
+        finish_early(Some(capture), Some(tap), events, recorder, "SOURCE_LOST");
         return FAILED;
     }
 
@@ -831,28 +913,12 @@ where
     if !got_first_frame {
         let code = first_frame_fault.unwrap_or("NO_FRAMES");
         let _ = writeln!(io::stderr(), "未收到视频首帧，未连接输入设备（{code}）");
-        let _ = capture.stop(2000);
-        drop(tap);
-        let _ = events.finish(config.finalize_timeout);
-        let _ = finalize_recording(
-            recorder,
-            config.finalize_timeout,
-            Some(code),
-            &forbidden_refs,
-        );
+        finish_early(Some(capture), Some(tap), events, recorder, code);
         return FAILED;
     }
 
     if interrupt.is_raised() {
-        let _ = capture.stop(2000);
-        drop(tap);
-        let _ = events.finish(config.finalize_timeout);
-        let _ = finalize_recording(
-            recorder,
-            config.finalize_timeout,
-            Some("INTERRUPTED"),
-            &forbidden_refs,
-        );
+        finish_early(Some(capture), Some(tap), events, recorder, "INTERRUPTED");
         return FAILED;
     }
 
@@ -861,6 +927,8 @@ where
         Err(ConnectError::Closed(closed)) => {
             let _ = writeln!(io::stdout(), "连接失败");
             let code = report(closed).max(FAILED);
+            let _ = writeln!(io::stdout(), "正在保存录像，请勿关闭窗口");
+            let _ = io::stdout().flush();
             events.append(
                 json!({
                     "kind": "connection_closed",
@@ -869,58 +937,44 @@ where
                 }),
                 monotonic_ms(),
             );
-            let _ = capture.stop(2000);
-            drop(tap);
-            let _ = events.finish(config.finalize_timeout);
             let fault_code = if closed.release == StopResult::Unconfirmed {
                 "UNCONFIRMED_RELEASE"
             } else {
                 "INPUT_CONNECT_FAILED"
             };
-            let _ = finalize_recording(
-                recorder,
-                config.finalize_timeout,
-                Some(fault_code),
-                &forbidden_refs,
-            );
+            finish_early(Some(capture), Some(tap), events, recorder, fault_code);
             return code;
         }
         Err(ConnectError::Open(kind)) => {
             let _ = writeln!(io::stderr(), "无法打开串口（{kind}）");
-            let _ = capture.stop(2000);
-            drop(tap);
-            let _ = events.finish(config.finalize_timeout);
-            let _ = finalize_recording(
+            finish_early(
+                Some(capture),
+                Some(tap),
+                events,
                 recorder,
-                config.finalize_timeout,
-                Some("INPUT_CONNECT_FAILED"),
-                &forbidden_refs,
+                "INPUT_CONNECT_FAILED",
             );
             return FAILED;
         }
         Err(ConnectError::Policy(policy)) => {
             let _ = writeln!(io::stderr(), "{}", policy_error_text(policy));
-            let _ = capture.stop(2000);
-            drop(tap);
-            let _ = events.finish(config.finalize_timeout);
-            let _ = finalize_recording(
+            finish_early(
+                Some(capture),
+                Some(tap),
+                events,
                 recorder,
-                config.finalize_timeout,
-                Some("INPUT_CONNECT_FAILED"),
-                &forbidden_refs,
+                "INPUT_CONNECT_FAILED",
             );
             return USAGE;
         }
         Err(ConnectError::Thread) => {
             let _ = writeln!(io::stderr(), "无法启动串口线程，未连接");
-            let _ = capture.stop(2000);
-            drop(tap);
-            let _ = events.finish(config.finalize_timeout);
-            let _ = finalize_recording(
+            finish_early(
+                Some(capture),
+                Some(tap),
+                events,
                 recorder,
-                config.finalize_timeout,
-                Some("INPUT_CONNECT_FAILED"),
-                &forbidden_refs,
+                "INPUT_CONNECT_FAILED",
             );
             return FAILED;
         }
@@ -933,6 +987,8 @@ where
         Err(_) => {
             let closed = port.close();
             let code = report(closed).max(FAILED);
+            let _ = writeln!(io::stdout(), "正在保存录像，请勿关闭窗口");
+            let _ = io::stdout().flush();
             events.append(
                 json!({
                     "kind": "connection_closed",
@@ -941,20 +997,14 @@ where
                 }),
                 monotonic_ms(),
             );
-            let _ = capture.stop(2000);
-            drop(tap);
-            let _ = events.finish(config.finalize_timeout);
             let fault_code = if closed.release == StopResult::Unconfirmed {
                 "UNCONFIRMED_RELEASE"
+            } else if interrupt.is_raised() {
+                "INTERRUPTED"
             } else {
                 "INPUT_CONNECT_FAILED"
             };
-            let _ = finalize_recording(
-                recorder,
-                config.finalize_timeout,
-                Some(fault_code),
-                &forbidden_refs,
-            );
+            finish_early(Some(capture), Some(tap), events, recorder, fault_code);
             return code;
         }
     };
@@ -1069,7 +1119,7 @@ where
         events.append_at_exact(
             json!({
                 "kind": "emergency_stop",
-                "source": "ctrl_c",
+                "source": interrupt.trigger_source(),
                 "triggered_at_ms": at_ms,
             }),
             at_ms,
@@ -1097,10 +1147,13 @@ where
         record_first_fault(&fault, "COMMAND_REJECTED", monotonic_ms());
     }
 
-    // Mandatory teardown order: close input port first, then stop capture,
-    // detach tap, flush event log, and finally commit the manifest.
+    // Mandatory teardown order: close input port first (never waiting on disk
+    // or recording finalization), report release, warn user while saving, then
+    // stop capture, detach tap, flush event log, and finally commit manifest.
     let closed = console.close();
     let _ = report(closed);
+    let _ = writeln!(io::stdout(), "正在保存录像，请勿关闭窗口");
+    let _ = io::stdout().flush();
     events.append(
         json!({
             "kind": "connection_closed",
@@ -1119,23 +1172,44 @@ where
         record_first_fault(&fault, "INTERRUPTED", monotonic_ms());
     }
 
-    if capture.stop(2000).is_err() {
+    if capture
+        .stop(capture_stop_timeout_ms(
+            interrupt.close_started_at(),
+            Instant::now(),
+        ))
+        .is_err()
+    {
         record_first_fault(&fault, "SOURCE_LOST", monotonic_ms());
     }
     drop(tap);
 
-    let event_ok = events.finish(config.finalize_timeout);
+    let event_ok = events.finish(event_log_timeout(
+        interrupt.close_started_at(),
+        config.finalize_timeout,
+        Instant::now(),
+    ));
     if !event_ok {
         record_first_fault(&fault, "EVENT_LOG_FAULT", monotonic_ms());
     }
 
+    let (drain_timeout, manifest_deadline) = recorder_finalize_budgets(
+        interrupt.close_started_at(),
+        config.finalize_timeout,
+        Instant::now(),
+    );
     let final_fault = current_fault(&fault).map(|(code, _)| code);
     let finalize_ok = finalize_recording(
         recorder,
-        config.finalize_timeout,
+        drain_timeout,
+        manifest_deadline,
         final_fault,
         &forbidden_refs,
     );
+    if finalize_ok && event_ok && final_fault.is_none() {
+        let _ = writeln!(io::stdout(), "录像已保存");
+    }
+    let _ = io::stdout().flush();
+    let _ = io::stderr().flush();
 
     if closed.release == StopResult::Unconfirmed {
         UNCONFIRMED
@@ -1242,7 +1316,7 @@ mod tests {
         // Write a real frame so `stats.last_error` is `None`; otherwise `!ok`
         // would hold trivially from the zero-frame error even without `!manifest_invalid`.
         write_one_frame(&recorder);
-        let ok = finalize_recording(recorder, Duration::from_secs(2), None, &[]);
+        let ok = finalize_recording(recorder, Duration::from_secs(2), None, None, &[]);
         assert!(
             !ok,
             "tainted manifest must make finalize_recording return false even with valid frames"
@@ -1329,6 +1403,7 @@ mod tests {
             let ok = finalize_recording(
                 recorder,
                 Duration::from_secs(2),
+                None,
                 Some("UNCONFIRMED_RELEASE"),
                 &[],
             );
@@ -1592,5 +1667,70 @@ mod tests {
             assert_eq!(parsed.status, SessionStatus::Complete);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn close_path_budgets_fit_inside_windows_limit_without_shortening_normal_or_ctrl_c() {
+        const INPUT_RELEASE_GUARD_MS: u64 = 2_000;
+        let normal_finalize = Duration::from_millis(FINALIZE_TIMEOUT_MS);
+        let t0 = Instant::now();
+
+        // Normal & Ctrl+C paths (close_started_at == None) keep full unshortened budgets.
+        assert_eq!(capture_stop_timeout_ms(None, t0), CAPTURE_STOP_TIMEOUT_MS);
+        assert_eq!(
+            event_log_timeout(None, normal_finalize, t0),
+            normal_finalize
+        );
+        assert_eq!(
+            recorder_finalize_budgets(None, normal_finalize, t0),
+            (normal_finalize, None)
+        );
+
+        // Worst-case close-window budget chain fits strictly under handler wait limit < 5 s OS limit.
+        assert!(
+            CLOSE_TEARDOWN_BUDGET_MS < input_port::cli::DEFAULT_CLOSE_WAIT_LIMIT.as_millis() as u64
+        );
+        assert!(
+            (input_port::cli::DEFAULT_CLOSE_WAIT_LIMIT.as_millis() as u64) < 5_000,
+            "close handler wait limit must be strictly below Windows 5s CTRL_CLOSE_EVENT limit"
+        );
+
+        // Simulate worst-case serial sequence starting at close_at = t0:
+        // 1) Release takes full 2,000 ms (never shortened).
+        let after_release = t0 + Duration::from_millis(INPUT_RELEASE_GUARD_MS);
+        // 2) Capture stop capped at 500 ms.
+        let stop_ms = capture_stop_timeout_ms(Some(t0), after_release);
+        assert_eq!(stop_ms, CLOSE_CAPTURE_STOP_CAP_MS);
+        let after_stop = after_release + Duration::from_millis(stop_ms);
+        // 3) Event log finish capped at 500 ms.
+        let ev_ms = event_log_timeout(Some(t0), normal_finalize, after_stop);
+        assert_eq!(ev_ms, Duration::from_millis(CLOSE_EVENT_LOG_CAP_MS));
+        let after_events = after_stop + ev_ms;
+        // 4) Recorder drain gets remaining pre-manifest budget (900 ms) + 300 ms manifest reserve.
+        let (drain, deadline) = recorder_finalize_budgets(Some(t0), normal_finalize, after_events);
+        assert_eq!(drain, Duration::from_millis(900));
+        let deadline = deadline.unwrap();
+        assert_eq!(
+            deadline.duration_since(t0),
+            Duration::from_millis(CLOSE_TEARDOWN_BUDGET_MS)
+        );
+        let after_drain = after_events + drain;
+        assert_eq!(
+            deadline.duration_since(after_drain),
+            Duration::from_millis(CLOSE_MANIFEST_RESERVE_MS)
+        );
+
+        // When close already exhausted pre-manifest budget, drain collapses to 0 ms
+        // so manifest commit still gets its chance without exceeding deadline.
+        let exhausted = t0 + Duration::from_millis(CLOSE_TEARDOWN_BUDGET_MS);
+        assert_eq!(capture_stop_timeout_ms(Some(t0), exhausted), 0);
+        assert_eq!(
+            event_log_timeout(Some(t0), normal_finalize, exhausted),
+            Duration::ZERO
+        );
+        assert_eq!(
+            recorder_finalize_budgets(Some(t0), normal_finalize, exhausted).0,
+            Duration::ZERO
+        );
     }
 }

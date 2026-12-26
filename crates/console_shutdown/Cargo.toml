@@ -1,0 +1,21 @@
+[package]
+name = "console_shutdown"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish.workspace = true
+
+[features]
+# Test-only isolated headless ConPTY spawner for integration tests on Windows.
+test-conpty = [
+    "windows-sys/Win32_Security",
+    "windows-sys/Win32_System_Pipes",
+    "windows-sys/Win32_System_Threading",
+]
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_System_Console"] }
+
+[target.'cfg(not(windows))'.dependencies]
+ctrlc = { version = "3.5", features = ["termination"] }

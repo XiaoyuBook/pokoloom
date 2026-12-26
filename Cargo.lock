@@ -75,6 +75,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f079e83a288787bcd14a6aea84cee5c87a67c5a3e660c30f557a3d24761b3527"
 
 [[package]]
+name = "console_shutdown"
+version = "0.1.0"
+dependencies = [
+ "ctrlc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "core-foundation"
 version = "0.10.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -182,7 +190,7 @@ dependencies = [
 name = "input_port"
 version = "0.1.0"
 dependencies = [
- "ctrlc",
+ "console_shutdown",
  "serialport",
 ]
 
@@ -357,7 +365,7 @@ dependencies = [
 name = "pokoloom_record"
 version = "0.1.0"
 dependencies = [
- "ctrlc",
+ "console_shutdown",
  "image",
  "input_port",
  "serde",
@@ -629,6 +637,7 @@ dependencies = [
 name = "vision_eval"
 version = "0.1.0"
 dependencies = [
+ "console_shutdown",
  "serde",
  "serde_json",
  "video_hub",

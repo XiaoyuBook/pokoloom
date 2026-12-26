@@ -16,7 +16,7 @@ use std::{
         mpsc::{self, SyncSender, TrySendError},
     },
     thread::{self, JoinHandle},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use serde::{Deserialize, Serialize};
@@ -969,15 +969,30 @@ impl BoundedRecorder {
             self.mark_failed("录制写盘线程异常退出");
         }
         self.flush_action_log();
-        self.commit_manifest::<fn(&mut RecordingManifest)>(None)
+        self.commit_manifest::<fn(&mut RecordingManifest)>(None, None)
     }
 
-    /// Finalize a directory recording within a bounded timeout and apply a
-    /// caller-owned patch to its manifest before the single atomic commit.
-    /// A timed-out call commits the durable prefix as `Failed`.
+    /// Finalize a directory recording by waiting up to `timeout` for
+    /// `action_log` flush and the frame writer thread to drain, then committing
+    /// `manifest.json` atomically (with caller patch). `sync_all` is unbounded
+    /// by `timeout`, and transient Windows rename retries add up to ~300 ms
+    /// unless bounded via [`Self::finish_bounded_with_deadline`].
+    /// A timed-out drain marks `io_faulted` and commits the durable prefix as `Failed`.
     pub fn finish_bounded(
+        self,
+        timeout: Duration,
+        patch: impl FnOnce(&mut RecordingManifest),
+    ) -> Result<RecorderStats, RecordingError> {
+        self.finish_bounded_with_deadline(timeout, None, patch)
+    }
+
+    /// Same as [`Self::finish_bounded`], with an optional wall-clock deadline
+    /// that caps transient Windows `manifest.json` rename retry sleeps (for
+    /// tight shutdown budgets such as `CTRL_CLOSE_EVENT`).
+    pub fn finish_bounded_with_deadline(
         mut self,
         timeout: Duration,
+        manifest_retry_deadline: Option<Instant>,
         patch: impl FnOnce(&mut RecordingManifest),
     ) -> Result<RecorderStats, RecordingError> {
         self.tap.take();
@@ -1012,7 +1027,7 @@ impl BoundedRecorder {
                 self.mark_failed("FINALIZE_TIMEOUT");
             }
         }
-        self.commit_manifest(Some(patch))
+        self.commit_manifest(Some(patch), manifest_retry_deadline)
     }
 
     fn flush_action_log(&mut self) {
@@ -1028,7 +1043,11 @@ impl BoundedRecorder {
         }
     }
 
-    fn commit_manifest<F>(mut self, patch: Option<F>) -> Result<RecorderStats, RecordingError>
+    fn commit_manifest<F>(
+        mut self,
+        patch: Option<F>,
+        manifest_retry_deadline: Option<Instant>,
+    ) -> Result<RecorderStats, RecordingError>
     where
         F: FnOnce(&mut RecordingManifest),
     {
@@ -1051,7 +1070,7 @@ impl BoundedRecorder {
             if let Some(patch) = patch {
                 patch(&mut manifest);
             }
-            write_manifest_file(&dir, &manifest)?;
+            write_manifest_file(&dir, &manifest, manifest_retry_deadline)?;
         }
         Ok(stats)
     }
@@ -1085,18 +1104,36 @@ fn is_transient_rename_error(err: &io::Error) -> bool {
     )
 }
 
-fn write_manifest_file(dir: &Path, manifest: &RecordingManifest) -> Result<(), RecordingError> {
-    write_manifest_file_with(
+fn write_manifest_file(
+    dir: &Path,
+    manifest: &RecordingManifest,
+    retry_deadline: Option<Instant>,
+) -> Result<(), RecordingError> {
+    write_manifest_file_with_clock(
         dir,
         manifest,
+        retry_deadline,
+        Instant::now,
         |tmp, path| fs::rename(tmp, path),
         thread::sleep,
     )
 }
 
+#[cfg(test)]
 fn write_manifest_file_with(
     dir: &Path,
     manifest: &RecordingManifest,
+    rename_fn: impl FnMut(&Path, &Path) -> io::Result<()>,
+    sleep_fn: impl FnMut(Duration),
+) -> Result<(), RecordingError> {
+    write_manifest_file_with_clock(dir, manifest, None, Instant::now, rename_fn, sleep_fn)
+}
+
+fn write_manifest_file_with_clock(
+    dir: &Path,
+    manifest: &RecordingManifest,
+    retry_deadline: Option<Instant>,
+    mut now_fn: impl FnMut() -> Instant,
     mut rename_fn: impl FnMut(&Path, &Path) -> io::Result<()>,
     mut sleep_fn: impl FnMut(Duration),
 ) -> Result<(), RecordingError> {
@@ -1126,7 +1163,16 @@ fn write_manifest_file_with(
         match rename_fn(&tmp, &path) {
             Ok(()) => return Ok(()),
             Err(err) if is_transient_rename_error(&err) && attempt < MANIFEST_RENAME_RETRIES => {
-                sleep_fn(Duration::from_millis(MANIFEST_RENAME_BACKOFF_MS[attempt]));
+                let mut backoff = Duration::from_millis(MANIFEST_RENAME_BACKOFF_MS[attempt]);
+                if let Some(deadline) = retry_deadline {
+                    let remaining = deadline.saturating_duration_since(now_fn());
+                    if remaining.is_zero() {
+                        let _ = fs::remove_file(&tmp);
+                        return Err(RecordingError::Io(err));
+                    }
+                    backoff = backoff.min(remaining);
+                }
+                sleep_fn(backoff);
                 attempt += 1;
             }
             Err(err) => {
@@ -2050,5 +2096,73 @@ mod tests {
             );
             let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn write_manifest_file_respects_retry_deadline_with_virtual_clock() {
+        let dir = unit_temp_dir("manifest_retry_deadline");
+        let initial = RecordingManifest::new("d", "src", InputRoute::Gamepad, SuiteTier::MustPass);
+        fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&initial).unwrap(),
+        )
+        .unwrap();
+        let mut final_m = initial.clone();
+        final_m.status = SessionStatus::Failed;
+
+        // Controllable virtual clock: 25 ms remaining before deadline.
+        // Backoffs are [10, 20, 40, ...]; total sleep must be capped at 25 ms
+        // (10 ms then clamped 15 ms), then stop without sleeping 40+80+150 ms.
+        let now = std::cell::Cell::new(Instant::now());
+        let deadline = now.get() + Duration::from_millis(25);
+        let mut slept = Vec::new();
+        let mut calls = 0usize;
+        let err = write_manifest_file_with_clock(
+            &dir,
+            &final_m,
+            Some(deadline),
+            || now.get(),
+            |_, _| {
+                calls += 1;
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, "locked"))
+            },
+            |step| {
+                slept.push(step);
+                now.set(now.get() + step);
+            },
+        )
+        .unwrap_err();
+        assert!(matches!(err, RecordingError::Io(_)));
+        assert_eq!(
+            slept,
+            vec![Duration::from_millis(10), Duration::from_millis(15)]
+        );
+        assert_eq!(calls, 3);
+        assert!(!dir.join("manifest.json.tmp").exists());
+        assert_eq!(
+            read_manifest(&dir).unwrap().status,
+            SessionStatus::Recording
+        );
+
+        // Already-expired deadline still tries rename once immediately and sleeps 0 ms.
+        let mut slept_zero = Vec::new();
+        let mut calls_zero = 0usize;
+        let err = write_manifest_file_with_clock(
+            &dir,
+            &final_m,
+            Some(now.get()),
+            || now.get(),
+            |_, _| {
+                calls_zero += 1;
+                Err(io::Error::new(io::ErrorKind::PermissionDenied, "locked"))
+            },
+            |step| slept_zero.push(step),
+        )
+        .unwrap_err();
+        assert!(matches!(err, RecordingError::Io(_)));
+        assert_eq!(calls_zero, 1);
+        assert!(slept_zero.is_empty());
+        assert!(!dir.join("manifest.json.tmp").exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }
