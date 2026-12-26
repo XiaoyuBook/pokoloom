@@ -1,4 +1,4 @@
-import { type BufferGeometry, Vector3 } from "three";
+import { BoxGeometry, type BufferGeometry, Vector3 } from "three";
 import { tube } from "../world/sculpt";
 import type { Tile } from "../world/tiles";
 import {
@@ -14,6 +14,7 @@ import {
   cells,
   corners,
   fixed,
+  isSimpleBoxes,
   main,
   split,
 } from "./model";
@@ -71,10 +72,18 @@ export const BUILDING = {
     new Model().box([w, h, d], [0, 0, 0], { ...main(1, tile), skinned: true }, 0.075).build(),
   /** 草皮盖在土上，边缘略微垂下。 */
   turf: ({ w, h, d }) =>
-    new Model()
-      .box([w - 0.05, h - 0.12, d - 0.05], [0, 0, 0], fixed("#dfb27e", "soil"), 0.06)
-      .box([w, 0.32, d], [0, h - 0.32, 0], main(1, "turf"), 0.085)
-      .build(),
+    isSimpleBoxes()
+      ? new Model()
+          .add(
+            new BoxGeometry(w - 0.05, h - 0.12, d - 0.05).translate(0, (h - 0.12) / 2, 0),
+            fixed("#dfb27e", "soil"),
+          )
+          .add(new BoxGeometry(w, 0.32, d).translate(0, h - 0.16, 0), main(1, "turf"))
+          .build()
+      : new Model()
+          .box([w - 0.05, h - 0.12, d - 0.05], [0, 0, 0], fixed("#dfb27e", "soil"), 0.06)
+          .box([w, 0.32, d], [0, h - 0.32, 0], main(1, "turf"), 0.085)
+          .build(),
   mat: ({ w, d }, tile) =>
     new Model()
       .box([w - 0.06, 0.07, d - 0.06], [0, 0, 0], main(0.84, tile), 0.03)

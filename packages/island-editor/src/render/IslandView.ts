@@ -60,6 +60,12 @@ const REST_AFTER = 45;
 const HEADROOM = 5;
 /** 一张阴影图最多照顾多大的范围（半径，格）。 */
 const SHADOW_REACH = 130;
+/** 画面里的物件达到此数量时改为 12 面方块，降回滞回阈值以下再恢复圆角倒角。 */
+const SIMPLE_AT = 2000;
+const DETAIL_AT = 1600;
+/** 镜头离目标超过此距离时改为 12 面方块（滞回防止临界抖动）。 */
+const FAR_AT = 75;
+const NEAR_AT = 65;
 
 /** 一块地的起伏，坐标相对规划的最小角。 */
 interface Relief {
@@ -528,6 +534,7 @@ export class IslandView {
       this.#followSun();
       for (const watch of this.#watchers) watch(this.#rig.azimuth);
     }
+    this.#syncDetail();
     if ((flying || this.#pointerMoved) && !this.#gestures.busy) this.#hover();
     const easing = this.#ease(dt);
     const { clock, time } = this.#stage;
@@ -605,7 +612,21 @@ export class IslandView {
       this.#renderer.shadowMap.needsUpdate = true;
     }
     this.#stage.breeze.value = this.#lively ? 1 : 0;
+    this.#syncDetail();
     this.invalidate();
+  }
+  #wantSimple(count = this.#pieces.size): boolean {
+    if (!this.#quality.tier.bevel) return true;
+    const was = this.#looks.simple;
+    if (count >= (was ? DETAIL_AT : SIMPLE_AT)) return true;
+    if (this.#seen.plot === null) return true;
+    return this.#rig.pose.radius >= (was ? NEAR_AT : FAR_AT);
+  }
+  #syncDetail(count = this.#pieces.size): void {
+    if (!this.#looks.setSimple(this.#wantSimple(count))) return;
+    this.#overlay.clear();
+    this.#resetPieces();
+    this.#overlay.update(this.#seen);
   }
   #resize(): void {
     const { clientWidth: width, clientHeight: height } = this.#host;
@@ -679,6 +700,7 @@ export class IslandView {
       if (this.#session.visible(p)) this.#pieces.show(p, plan, now);
     }
     if (change.added.length > 0) this.#settledAt = now + POP_SECONDS;
+    this.#syncDetail();
     this.#crowded = true;
     this.#shadowsChanged();
   }
@@ -697,11 +719,14 @@ export class IslandView {
       this.#scene.add(this.#world.group);
       this.#outline = this.#coast();
     }
-    this.#syncVisible();
+    this.#settle();
+    const { plan, view, layer } = this.#seen;
+    const cut = view === "all" ? null : layer - plan.bounds.min.y + 1;
+    this.#stage.ceiling.value = cut ?? 1e4;
+    this.#world.cut(cut);
     this.#resetPieces();
     this.#overlay.update(this.#seen);
     this.#plane.update(this.#seen);
-    this.#settle();
   }
   /** 直接到位，不飞过去。 */
   #settle(): void {
@@ -741,9 +766,14 @@ export class IslandView {
   #resetPieces(): void {
     this.#pieces.clear();
     const { plan } = this.#seen;
+    const visible: Piece[] = [];
     for (const piece of plan.pieces.values()) {
-      if (this.#session.visible(piece)) this.#pieces.show(piece, plan);
+      if (this.#session.visible(piece)) visible.push(piece);
     }
+    if (this.#looks.setSimple(this.#wantSimple(visible.length))) {
+      this.#overlay.clear();
+    }
+    for (const piece of visible) this.#pieces.show(piece, plan);
     this.#crowded = true;
     this.#shadowsChanged();
   }
@@ -758,6 +788,7 @@ export class IslandView {
       if (visible) this.#pieces.show(piece, plan);
       else this.#pieces.hide(piece.id);
     }
+    this.#syncDetail();
     this.#crowded = true;
     this.#shadowsChanged();
   }

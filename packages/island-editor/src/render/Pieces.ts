@@ -25,6 +25,9 @@ export class Pieces {
   has(id: number): boolean {
     return this.#placed.has(id);
   }
+  get size(): number {
+    return this.#placed.size;
+  }
   get ids(): Iterable<number> {
     return this.#placed.keys();
   }

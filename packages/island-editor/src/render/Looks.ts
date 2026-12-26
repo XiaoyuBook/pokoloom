@@ -43,6 +43,8 @@ export interface Look {
   readonly skin: number;
   /** 涂装能不能盖住贴图。立牌的图案不能盖。 */
   readonly paintable: boolean;
+  /** 是否依赖默认形体缓存（可在低面数/高面数模式之间切换）。 */
+  readonly simplifiable?: boolean;
 }
 
 interface Tools {
@@ -64,7 +66,10 @@ export class Looks {
   readonly #shapes = new Map<string, BufferGeometry>();
   readonly #icons: Arrivals<{ pixels: Pixels; color: Color | null }>;
   readonly #placeables = new Map<string, Placeable>();
+  /** 当前素材包里已写入贴图阵列的方块图标层号，切换高低面数时复用而不重复占槽。 */
+  readonly #skinLayers = new Map<string, number>();
   #pack: AssetPack | null = null;
+  #simple = false;
   /** 为当前素材包建的几何体与材质，换包时释放。 */
   #owned: { dispose(): void }[] = [];
 
@@ -106,6 +111,20 @@ export class Looks {
     return look;
   }
 
+  get simple(): boolean {
+    return this.#simple;
+  }
+
+  /** 切换默认形体的高低面数模式。仅清掉可简化的外观条目，保留图标贴图与素材包资源。 */
+  setSimple(simple: boolean): boolean {
+    if (this.#simple === simple) return false;
+    this.#simple = simple;
+    for (const [id, look] of this.#looks) {
+      if (look.simplifiable) this.#looks.delete(id);
+    }
+    return true;
+  }
+
   dispose(): void {
     this.#icons.use(null);
     this.#release();
@@ -115,6 +134,7 @@ export class Looks {
   #release(): void {
     this.#looks.clear();
     this.#placeables.clear();
+    this.#skinLayers.clear();
     this.#tools.skins.clear();
     for (const o of this.#owned) o.dispose();
     this.#owned = [];
@@ -149,7 +169,11 @@ export class Looks {
     }
     const faces = isUnit(p) || p.category === "方块" ? cubeFaces(pixels, SKIN_SIDE) : null;
     if (faces) {
-      const layer = this.#tools.skins.add([faces.side, faces.top]);
+      let layer: number | null = this.#skinLayers.get(p.assetKey) ?? null;
+      if (layer === null) {
+        layer = this.#tools.skins.add([faces.side, faces.top]);
+        if (layer !== null) this.#skinLayers.set(p.assetKey, layer);
+      }
       if (layer !== null) {
         const block = this.#plain(p, { ...shape, kind: "block", tile: "plain" }, WHITE);
         return { ...block, skin: layer + 1 };
@@ -170,13 +194,13 @@ export class Looks {
 
   #plain(p: Placeable, shape: Shape, color = defaultColor(p), accent = defaultAccent(p)): Look {
     const body = solid(shape, color);
-    const key = shapeKey(body, p.size);
+    const key = shapeKey(body, p.size, this.#simple);
     let geometry = this.#shapes.get(key);
     if (!geometry) {
-      geometry = buildShape(body, p.size);
+      geometry = buildShape(body, p.size, this.#simple);
       this.#shapes.set(key, geometry);
     }
-    return this.#shaped(key, geometry, color, accent);
+    return { ...this.#shaped(key, geometry, color, accent), simplifiable: true };
   }
   #shaped(key: string, geometry: BufferGeometry, color: Color, accent: Color): Look {
     const { prop, ghostProp } = this.#tools;

@@ -329,6 +329,31 @@ describe("默认外观", () => {
       { numRuns: 300 },
     );
   }, 60_000);
+
+  it("简洁模式把 1×1×1 默认方块从 108 面降到 12 面，草皮降到 24 面，且所有形体仍在占格内", () => {
+    const tris = (g: BufferGeometry) => (g.index?.count ?? g.getAttribute("position").count) / 3;
+    const detailed = buildShape(plain("block"), vec(1, 1, 1), false);
+    const simple = buildShape(plain("block"), vec(1, 1, 1), true);
+    expect(tris(detailed)).toBe(108);
+    expect(tris(simple)).toBe(12);
+    detailed.dispose();
+    simple.dispose();
+
+    const turfDetailed = buildShape(plain("turf"), vec(1, 1, 1), false);
+    const turfSimple = buildShape(plain("turf"), vec(1, 1, 1), true);
+    expect(tris(turfDetailed)).toBe(216);
+    expect(tris(turfSimple)).toBe(24);
+    turfDetailed.dispose();
+    turfSimple.dispose();
+
+    for (const kind of KINDS) {
+      const g = buildShape(plain(kind), vec(1, 1, 1), true);
+      g.computeBoundingBox();
+      const over = OVERHANGING.has(kind) ? 1.2 : 0;
+      expect(inside(g.boundingBox!, { x: 1 + over, y: 1, z: 1 + over }), kind).toBe(true);
+      g.dispose();
+    }
+  });
   // 曾经超出占地、或者面数过多的形体和尺寸。
   it.each<[ShapeKind, [number, number, number], Roofing?]>([
     ["cabinet", [1, 1, 1]],

@@ -1,4 +1,4 @@
-import { type BufferGeometry, Color, CylinderGeometry, Vector3 } from "three";
+import { BoxGeometry, type BufferGeometry, Color, CylinderGeometry, Vector3 } from "three";
 import { type Finish, combine, facets, finish, lump, roundBox, tube } from "../world/sculpt";
 import type { Tile } from "../world/tiles";
 
@@ -42,13 +42,33 @@ export const GLASS = fixed("#c3d9ea", "glass");
 export const PALE: Finish = { ...main(), tint: 0.14, color: "#f6eedd" };
 export const WATER = fixed("#7fdbe2", "glass", 0.5);
 
+let simpleBoxes = false;
+
+/** 当前是否处于低面数模式（远处、大量物件或低画质档位）。 */
+export const isSimpleBoxes = (): boolean => simpleBoxes;
+
+/** 仅在 `buildShape(..., true)` 同步构建期间把三边不小于 0.9 格的圆角盒替换为 12 面盒子。 */
+export function withSimpleBoxes<T>(simple: boolean, run: () => T): T {
+  const previous = simpleBoxes;
+  simpleBoxes = simple;
+  try {
+    return run();
+  } finally {
+    simpleBoxes = previous;
+  }
+}
+
 /** 由几种基本体拼成一件东西。 */
 export class Model {
   readonly #parts: BufferGeometry[] = [];
 
   /** `at` 是底面中心。 */
   box(size: Triple, at: Triple, how: Finish = main(), radius = 0.05): this {
-    return this.add(roundBox(size, [at[0], at[1] + size[1] / 2, at[2]], radius), how);
+    const g =
+      simpleBoxes && size[0] >= 0.9 && size[1] >= 0.9 && size[2] >= 0.9
+        ? new BoxGeometry(size[0], size[1], size[2]).translate(at[0], at[1] + size[1] / 2, at[2])
+        : roundBox(size, [at[0], at[1] + size[1] / 2, at[2]], radius);
+    return this.add(g, how);
   }
   /** 竖直的圆柱，`at` 是底面中心。 */
   drum(top: number, bottom: number, height: number, at: Triple, how: Finish = main(), sides = 14): this {

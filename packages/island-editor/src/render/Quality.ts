@@ -6,14 +6,16 @@ export interface Tier {
   readonly shadows: number;
   /** 水、云和草木会不会动。 */
   readonly lively: boolean;
+  /** 方块等大尺寸盒体是否保留圆角倒角（108 面）；关闭时改用 12 面方块。 */
+  readonly bevel: boolean;
 }
 
 const TIERS: readonly Tier[] = [
-  { ratio: 2, shadows: 4096, lively: true },
-  { ratio: 1.5, shadows: 4096, lively: true },
-  { ratio: 1, shadows: 2048, lively: true },
-  { ratio: 1, shadows: 2048, lively: false },
-  { ratio: 0.75, shadows: 1024, lively: false },
+  { ratio: 2, shadows: 4096, lively: true, bevel: true },
+  { ratio: 1.5, shadows: 4096, lively: true, bevel: true },
+  { ratio: 1, shadows: 2048, lively: true, bevel: false },
+  { ratio: 1, shadows: 2048, lively: false, bevel: false },
+  { ratio: 0.75, shadows: 1024, lively: false, bevel: false },
 ];
 /** 动画累计这么久看一次，单位为秒。帧数太少时多等几帧。 */
 const WINDOW = 1.5;

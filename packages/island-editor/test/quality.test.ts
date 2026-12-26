@@ -1,14 +1,28 @@
 // @vitest-environment jsdom
 import * as fc from "fast-check";
+import { InstancedMesh } from "three";
 import { afterEach, describe, expect, it } from "vitest";
-import { vec } from "../src/core";
+import { EditorSession, Plan, vec } from "../src/core";
 import { Quality } from "../src/render/Quality";
+import { sampleCatalog } from "./helpers";
 import { type Island, closeAll, open, slowDown } from "./openIsland";
 
 afterEach(closeAll);
 
 const LOWEST = 0.75;
 const SHARP = { density: 2 };
+
+/** 当前画面里提交给显卡的物件三角面总数。 */
+function pieceTriangles({ scene }: Island): number {
+  let total = 0;
+  scene.traverseVisible((o) => {
+    if (!(o instanceof InstancedMesh) || !o.geometry.hasAttribute("info") || !o.castShadow) return;
+    const g = o.geometry;
+    const tris = (g.index ? g.index.count : g.getAttribute("position").count) / 3;
+    total += tris * o.count;
+  });
+  return total;
+}
 
 /** 不停转动镜头。 */
 function spin({ view, run }: Island, seconds: number) {
@@ -127,5 +141,82 @@ describe("画质", () => {
       }),
       { numRuns: 60 },
     );
+  });
+
+  it("近处少量方块保持 108 面倒角；俯瞰远处与降画质档位会切到 12 面，顺畅后恢复", () => {
+    const island = open(undefined, SHARP);
+    const { session, run } = island;
+    session.enterPlot(98, 86);
+    run(1.5);
+    session.choose("blk_brick");
+    const count = 20;
+    for (let i = 0; i < count; i++) {
+      session.hover(vec(86 + i, 6, 86));
+      expect(session.apply()).toBe(true);
+    }
+    run(0.1);
+    // 近处、少量方块、最高画质：保留 108 面圆角倒角。
+    expect(pieceTriangles(island)).toBe(count * 108);
+
+    // 回到全岛俯瞰（远处）：自动切到 12 面。
+    session.leavePlot();
+    run(1.5);
+    expect(pieceTriangles(island)).toBe(count * 12);
+
+    // 再次飞回地块近处：恢复 108 面。
+    session.enterPlot(98, 86);
+    run(1.5);
+    expect(pieceTriangles(island)).toBe(count * 108);
+
+    // 掉帧触发降画质档位：面数随之下降到 12 面。
+    slowDown(() => 80);
+    spin(island, 10);
+    expect(pieceTriangles(island)).toBe(count * 12);
+
+    // 帧率恢复顺畅、画质回升后：近处少量方块恢复 108 面。
+    slowDown(() => 16);
+    spin(island, 90);
+    expect(pieceTriangles(island)).toBe(count * 108);
+
+    // 无显卡加速时一开局就在最低档，近处也直接用 12 面。
+    closeAll();
+    const sw = open(EditorSession.empty(sampleCatalog, vec(16, 4, 16)), {
+      ...SHARP,
+      renderer: "ANGLE (Google, Vulkan 1.3.0 (SwiftShader Device))",
+    });
+    sw.session.choose("blk_brick");
+    for (let i = 0; i < count; i++) {
+      sw.session.hover(vec(i % 16, 0, Math.floor(i / 16)));
+      expect(sw.session.apply()).toBe(true);
+    }
+    sw.run(0.1);
+    expect(pieceTriangles(sw)).toBe(count * 12);
+  });
+
+  it("20,000 个方块时提交的三角面总数受上限约束（全景与进入地块均使用 12 面）", () => {
+    const plan = new Plan(sampleCatalog, { min: vec(0, 0, 0), size: vec(100, 4, 100) });
+    const drafts = [];
+    for (let y = 0; y < 2; y++) {
+      for (let z = 0; z < 100; z++) {
+        for (let x = 0; x < 100; x++) {
+          drafts.push({ placeableId: "blk_brick", at: vec(x, y, z), rotation: 0 as const });
+        }
+      }
+    }
+    expect(plan.commit([], drafts).problems).toEqual([]);
+    const session = new EditorSession(plan);
+    const island = open(session, SHARP);
+    island.run(0.2);
+
+    // 20,000 个 1×1×1 方块：12 面版为 240,000（原 108 面为 2,160,000）。
+    expect(session.state.plan.pieces.size).toBe(20_000);
+    expect(pieceTriangles(island)).toBe(20_000 * 12);
+    expect(pieceTriangles(island)).toBeLessThanOrEqual(300_000);
+
+    // 进入地块近看时，因为总数仍达 20,000，依然受面数上限约束。
+    session.enterPlot(50, 50);
+    island.run(1.5);
+    expect(pieceTriangles(island)).toBe(20_000 * 12);
+    expect(pieceTriangles(island)).toBeLessThanOrEqual(300_000);
   });
 });
