@@ -371,16 +371,19 @@ pub fn install_with_wait_limit(
 
 #[cfg(windows)]
 fn register_os_handler() -> io::Result<()> {
-    // SAFETY: `windows_ctrl_handler` has the required `extern "system"` ABI,
-    // catches unwinds, and never returns pointers or borrows local stack state.
-    let ok = unsafe {
-        windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(windows_ctrl_handler), 1)
-    };
-    if ok == 0 {
-        Err(io::Error::last_os_error())
-    } else {
-        Ok(())
+    // SAFETY: Clearing an inherited ignore-CTRL_C attribute (for example when
+    // launched from a `CREATE_NEW_PROCESS_GROUP` parent or CI runner) only
+    // affects this process, and `windows_ctrl_handler` has the required
+    // `extern "system"` ABI with unwind protection.
+    unsafe {
+        let _ = windows_sys::Win32::System::Console::SetConsoleCtrlHandler(None, 0);
+        if windows_sys::Win32::System::Console::SetConsoleCtrlHandler(Some(windows_ctrl_handler), 1)
+            == 0
+        {
+            return Err(io::Error::last_os_error());
+        }
     }
+    Ok(())
 }
 
 #[cfg(not(windows))]

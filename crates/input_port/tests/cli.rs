@@ -171,17 +171,8 @@ fn console_close_and_ctrl_c_release_both_boards_in_hidden_console() {
     use console_shutdown::test_conpty::ConPtyChild;
     use std::{path::Path, thread};
 
+    const TIMEOUT: Duration = Duration::from_secs(6);
     let bin = Path::new(env!("CARGO_BIN_EXE_pokoloom-input"));
-
-    fn wait_marker(reader: &mut BufReader<std::fs::File>, marker: &str) -> String {
-        let mut text = String::new();
-        while !text.contains(marker) {
-            let mut line = String::new();
-            assert_ne!(reader.read_line(&mut line).unwrap(), 0, "{text}");
-            text.push_str(&line);
-        }
-        text
-    }
 
     // 1) CTRL_CLOSE_EVENT during held action on TwinJoy and EasyCon.
     for (device, expected_release) in [
@@ -208,37 +199,38 @@ fn console_close_and_ctrl_c_release_both_boards_in_hidden_console() {
             "240",
         ];
         let mut child = ConPtyChild::spawn(bin, &args, &[]).unwrap();
-        let mut stdin = child.stdin.take().unwrap();
-        let mut stdout = BufReader::new(child.stdout.take().unwrap());
-        stdin.write_all(b"steer 500 0 60000\n").unwrap();
-        stdin.flush().unwrap();
-        let mut text = wait_marker(&mut stdout, "动作 1：已受理，等待执行");
+        child.write_stdin(b"steer 500 0 60000\n").unwrap();
+        child
+            .wait_stdout_contains("动作 1：已受理，等待执行", TIMEOUT)
+            .unwrap();
         thread::sleep(Duration::from_millis(40));
         let closed_at = Instant::now();
         child.trigger_console_close();
-        stdout.read_to_string(&mut text).unwrap();
-        assert!(
-            child.wait_exit(Duration::from_secs(6)).is_some(),
-            "{device}: {text}"
-        );
+        let (code, text, err_text) = child.wait_exit_and_collect(TIMEOUT);
+        assert!(code.is_some(), "{device}: stdout={text}\nstderr={err_text}");
         assert!(closed_at.elapsed() < Duration::from_secs(5), "{device}");
         assert!(text.contains("动作 1：被中断"), "{device}: {text}");
         assert!(text.contains(expected_release), "{device}: {text}");
     }
 
-    // 2) CTRL_C_EVENT preserves existing behavior and exit code 0.
-    {
+    // 2) CTRL_C_EVENT preserves existing behavior and exit code 0, including
+    //    when launched under `CREATE_NEW_PROCESS_GROUP` (inherited ignore-Ctrl+C).
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    for extra_flags in [0u32, CREATE_NEW_PROCESS_GROUP] {
         let args: Vec<&str> = LIMITS.split_whitespace().collect();
-        let mut child = ConPtyChild::spawn(bin, &args, &[]).unwrap();
-        let mut stdin = child.stdin.take().unwrap();
-        let mut stdout = BufReader::new(child.stdout.take().unwrap());
-        stdin.write_all(b"steer 50 0 60000\n").unwrap();
-        stdin.flush().unwrap();
-        let mut text = wait_marker(&mut stdout, "动作 1：已受理，等待执行");
+        let mut child = ConPtyChild::spawn_with_flags(bin, &args, &[], extra_flags).unwrap();
+        child.write_stdin(b"steer 50 0 60000\n").unwrap();
+        child
+            .wait_stdout_contains("动作 1：已受理，等待执行", TIMEOUT)
+            .unwrap();
         thread::sleep(Duration::from_millis(40));
         child.send_ctrl_c().unwrap();
-        stdout.read_to_string(&mut text).unwrap();
-        assert_eq!(child.wait_exit(Duration::from_secs(6)), Some(0), "{text}");
+        let (code, text, err_text) = child.wait_exit_and_collect(TIMEOUT);
+        assert_eq!(
+            code,
+            Some(0),
+            "flags={extra_flags:#x} stdout={text}\nstderr={err_text}"
+        );
         assert!(text.contains("动作 1：被中断"), "{text}");
         assert!(text.contains("线程已停止发令；固件已处理松键"), "{text}");
     }
@@ -247,17 +239,16 @@ fn console_close_and_ctrl_c_release_both_boards_in_hidden_console() {
     {
         let args: Vec<&str> = LIMITS.split_whitespace().collect();
         let mut child = ConPtyChild::spawn(bin, &args, &[]).unwrap();
-        let mut stdin = child.stdin.take().unwrap();
-        let mut stdout = BufReader::new(child.stdout.take().unwrap());
-        stdin.write_all(b"steer 50 0 60000\n").unwrap();
-        stdin.flush().unwrap();
-        let mut text = wait_marker(&mut stdout, "动作 1：已受理，等待执行");
+        child.write_stdin(b"steer 50 0 60000\n").unwrap();
+        child
+            .wait_stdout_contains("动作 1：已受理，等待执行", TIMEOUT)
+            .unwrap();
         thread::sleep(Duration::from_millis(40));
         child.send_ctrl_c().unwrap();
         thread::sleep(Duration::from_millis(10));
         child.trigger_console_close();
-        stdout.read_to_string(&mut text).unwrap();
-        assert!(child.wait_exit(Duration::from_secs(6)).is_some(), "{text}");
+        let (code, text, err_text) = child.wait_exit_and_collect(TIMEOUT);
+        assert!(code.is_some(), "stdout={text}\nstderr={err_text}");
         assert!(text.contains("线程已停止发令；固件已处理松键"), "{text}");
     }
 }

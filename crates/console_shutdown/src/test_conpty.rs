@@ -4,6 +4,9 @@
 //! stdio pipes restricted via `PROC_THREAD_ATTRIBUTE_HANDLE_LIST`. No visible
 //! window is ever shown, foreground focus is never taken, keyboard input is
 //! never synthesized, and the test runner's own console is never touched.
+//!
+//! Both `stdout` and `stderr` are drained asynchronously so callers always wait
+//! with strict timeouts and never deadlock on a full pipe or silent child.
 
 use std::{
     env,
@@ -13,8 +16,10 @@ use std::{
     mem::{size_of, zeroed},
     os::windows::{ffi::OsStrExt, io::FromRawHandle},
     path::Path,
-    ptr, thread,
-    time::Duration,
+    ptr,
+    sync::{Arc, Condvar, Mutex, PoisonError},
+    thread,
+    time::{Duration, Instant},
 };
 use windows_sys::Win32::{
     Foundation::{
@@ -35,6 +40,121 @@ use windows_sys::Win32::{
     },
 };
 
+struct PipeCapture {
+    buf: Arc<(Mutex<(String, bool)>, Condvar)>,
+    reader: Option<thread::JoinHandle<()>>,
+}
+
+impl PipeCapture {
+    fn spawn(mut file: File) -> Self {
+        let buf = Arc::new((Mutex::new((String::new(), false)), Condvar::new()));
+        let shared = buf.clone();
+        let reader = thread::spawn(move || {
+            let mut raw = [0u8; 4096];
+            let mut pending = Vec::new();
+            loop {
+                match file.read(&mut raw) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        pending.extend_from_slice(&raw[..n]);
+                        let valid_up_to = match std::str::from_utf8(&pending) {
+                            Ok(_) => pending.len(),
+                            Err(err) => err.valid_up_to(),
+                        };
+                        if valid_up_to > 0 {
+                            let text = std::str::from_utf8(&pending[..valid_up_to])
+                                .unwrap()
+                                .to_owned();
+                            pending.drain(..valid_up_to);
+                            let (lock, cv) = &*shared;
+                            let mut st = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                            st.0.push_str(&text);
+                            cv.notify_all();
+                        }
+                    }
+                }
+            }
+            if !pending.is_empty() {
+                let tail = String::from_utf8_lossy(&pending).into_owned();
+                let (lock, _) = &*shared;
+                let mut st = lock.lock().unwrap_or_else(PoisonError::into_inner);
+                st.0.push_str(&tail);
+            }
+            let (lock, cv) = &*shared;
+            let mut st = lock.lock().unwrap_or_else(PoisonError::into_inner);
+            st.1 = true;
+            cv.notify_all();
+        });
+        Self {
+            buf,
+            reader: Some(reader),
+        }
+    }
+
+    fn wait_contains(&self, marker: &str, timeout: Duration) -> Result<String, String> {
+        let deadline = Instant::now() + timeout;
+        let (lock, cv) = &*self.buf;
+        let mut st = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if st.0.contains(marker) {
+                return Ok(st.0.clone());
+            }
+            if st.1 {
+                return Err(format!("pipe closed before `{marker}`; got:\n{}", st.0));
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                return Err(format!(
+                    "timed out after {timeout:?} waiting for `{marker}`; got:\n{}",
+                    st.0
+                ));
+            };
+            if remaining.is_zero() {
+                return Err(format!(
+                    "timed out after {timeout:?} waiting for `{marker}`; got:\n{}",
+                    st.0
+                ));
+            }
+            st = cv
+                .wait_timeout(st, remaining)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+
+    fn snapshot(&self) -> String {
+        let (lock, _) = &*self.buf;
+        lock.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .0
+            .clone()
+    }
+
+    fn finish(&mut self, timeout: Duration) -> String {
+        let deadline = Instant::now() + timeout;
+        let (lock, cv) = &*self.buf;
+        let mut st = lock.lock().unwrap_or_else(PoisonError::into_inner);
+        while !st.1 {
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break;
+            };
+            if remaining.is_zero() {
+                break;
+            }
+            st = cv
+                .wait_timeout(st, remaining)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+        let text = st.0.clone();
+        let eof = st.1;
+        drop(st);
+        if eof && let Some(handle) = self.reader.take() {
+            let _ = handle.join();
+        }
+        text
+    }
+}
+
 pub struct ConPtyChild {
     process: HANDLE,
     hpc: Option<HPCON>,
@@ -42,12 +162,21 @@ pub struct ConPtyChild {
     pty_drain: Option<thread::JoinHandle<()>>,
     close_thread: Option<thread::JoinHandle<()>>,
     pub stdin: Option<File>,
-    pub stdout: Option<File>,
-    pub stderr: Option<File>,
+    stdout: PipeCapture,
+    stderr: PipeCapture,
 }
 
 impl ConPtyChild {
     pub fn spawn(exe: &Path, args: &[&str], envs: &[(&str, &str)]) -> io::Result<Self> {
+        Self::spawn_with_flags(exe, args, envs, 0)
+    }
+
+    pub fn spawn_with_flags(
+        exe: &Path,
+        args: &[&str],
+        envs: &[(&str, &str)],
+        extra_creation_flags: u32,
+    ) -> io::Result<Self> {
         // SAFETY: All handles are checked on creation and closed on both error
         // and drop paths; `attr_buf` outlives `CreateProcessW` and
         // `DeleteProcThreadAttributeList`.
@@ -176,7 +305,7 @@ impl ConPtyChild {
                 ptr::null(),
                 ptr::null(),
                 1,
-                EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT,
+                EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT | extra_creation_flags,
                 env_wide.as_ptr().cast(),
                 ptr::null(),
                 &si.StartupInfo,
@@ -207,10 +336,34 @@ impl ConPtyChild {
                 pty_drain: Some(pty_drain),
                 close_thread: None,
                 stdin: Some(File::from_raw_handle(stdin_w)),
-                stdout: Some(File::from_raw_handle(stdout_r)),
-                stderr: Some(File::from_raw_handle(stderr_r)),
+                stdout: PipeCapture::spawn(File::from_raw_handle(stdout_r)),
+                stderr: PipeCapture::spawn(File::from_raw_handle(stderr_r)),
             })
         }
+    }
+
+    pub fn write_stdin(&mut self, data: &[u8]) -> io::Result<()> {
+        if let Some(stdin) = self.stdin.as_mut() {
+            stdin.write_all(data)?;
+            stdin.flush()?;
+        }
+        Ok(())
+    }
+
+    pub fn wait_stdout_contains(&self, marker: &str, timeout: Duration) -> Result<String, String> {
+        self.stdout.wait_contains(marker, timeout)
+    }
+
+    pub fn wait_stderr_contains(&self, marker: &str, timeout: Duration) -> Result<String, String> {
+        self.stderr.wait_contains(marker, timeout)
+    }
+
+    pub fn stdout_snapshot(&self) -> String {
+        self.stdout.snapshot()
+    }
+
+    pub fn stderr_snapshot(&self) -> String {
+        self.stderr.snapshot()
     }
 
     /// Sends a real `CTRL_C_EVENT` to only the process(es) inside this ConPTY
@@ -243,6 +396,20 @@ impl ConPtyChild {
             None
         }
     }
+
+    /// Waits for process exit within `timeout`, then drains buffered stdout and
+    /// stderr (bounded) and returns `(exit_code, stdout, stderr)`.
+    pub fn wait_exit_and_collect(&mut self, timeout: Duration) -> (Option<u32>, String, String) {
+        let code = self.wait_exit(timeout);
+        let drain_budget = if code.is_some() {
+            Duration::from_secs(2)
+        } else {
+            Duration::ZERO
+        };
+        let out = self.stdout.finish(drain_budget);
+        let err = self.stderr.finish(drain_budget);
+        (code, out, err)
+    }
 }
 
 impl Drop for ConPtyChild {
@@ -254,8 +421,8 @@ impl Drop for ConPtyChild {
             }
         }
         drop(self.stdin.take());
-        drop(self.stdout.take());
-        drop(self.stderr.take());
+        let _ = self.stdout.finish(Duration::from_secs(1));
+        let _ = self.stderr.finish(Duration::from_secs(1));
         if let Some(hpc) = self.hpc.take() {
             unsafe { ClosePseudoConsole(hpc) };
         }

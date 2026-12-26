@@ -21,7 +21,7 @@ use serde_json::Value;
 use std::{
     env,
     fs::{self, File},
-    io::{self, BufRead, BufReader, Read, Write},
+    io::{self, Write},
     path::{Path, PathBuf},
     sync::{
         Arc, Condvar, Mutex,
@@ -65,19 +65,7 @@ fn controller_limits() -> Limits {
     }
 }
 
-fn wait_for_stdout_marker(stdout: &mut BufReader<File>, marker: &str) -> String {
-    let mut all = String::new();
-    while !all.contains(marker) {
-        let mut line = String::new();
-        let n = stdout.read_line(&mut line).unwrap();
-        assert_ne!(
-            n, 0,
-            "child stdout closed before marker `{marker}`; got:\n{all}"
-        );
-        all.push_str(&line);
-    }
-    all
-}
+const PIPE_TIMEOUT: Duration = Duration::from_secs(6);
 
 /// Child entry point invoked inside an isolated hidden ConPTY console when
 /// `POKO_TEST_CLOSE_CASE` is set. Does nothing during normal test discovery.
@@ -647,17 +635,18 @@ fn repro_a_console_close_during_held_action_neutralizes_twinjoy_and_easycon() {
         let out = root.join("rec");
         let report_path = root.join("report.json");
         let mut child = spawn_self_case(case, &out, &report_path);
-        let mut stdout = BufReader::new(child.stdout.take().unwrap());
 
-        let seen = wait_for_stdout_marker(&mut stdout, "READY_ACTIVE");
+        let seen = child
+            .wait_stdout_contains("READY_ACTIVE", PIPE_TIMEOUT)
+            .unwrap_or_else(|e| panic!("{case}: {e}"));
         let closed_at = Instant::now();
         child.trigger_console_close();
 
-        let exit_code = child.wait_exit(Duration::from_secs(6));
+        let (exit_code, full_out, full_err) = child.wait_exit_and_collect(PIPE_TIMEOUT);
         let elapsed = closed_at.elapsed();
         assert!(
             exit_code.is_some(),
-            "{case}: child did not exit after CTRL_CLOSE_EVENT; stdout:\n{seen}"
+            "{case}: child did not exit after CTRL_CLOSE_EVENT;\nseen={seen}\nout={full_out}\nerr={full_err}"
         );
         assert!(
             elapsed < Duration::from_secs(5),
@@ -700,17 +689,18 @@ fn repro_b_console_close_during_finalize_reaches_terminal_manifest() {
     let out = root.join("rec");
     let report_path = root.join("report.json");
     let mut child = spawn_self_case("b_finalize", &out, &report_path);
-    let mut stdout = BufReader::new(child.stdout.take().unwrap());
 
-    let seen = wait_for_stdout_marker(&mut stdout, "READY_FINALIZING");
+    let seen = child
+        .wait_stdout_contains("READY_FINALIZING", PIPE_TIMEOUT)
+        .unwrap_or_else(|e| panic!("b_finalize: {e}"));
     let closed_at = Instant::now();
     child.trigger_console_close();
 
-    let exit_code = child.wait_exit(Duration::from_secs(6));
+    let (exit_code, full_out, full_err) = child.wait_exit_and_collect(PIPE_TIMEOUT);
     let elapsed = closed_at.elapsed();
     assert!(
         exit_code.is_some(),
-        "b_finalize: child did not exit after CTRL_CLOSE_EVENT; stdout:\n{seen}"
+        "b_finalize: child did not exit after CTRL_CLOSE_EVENT;\nseen={seen}\nout={full_out}\nerr={full_err}"
     );
     assert!(
         elapsed < Duration::from_secs(5),
@@ -737,22 +727,25 @@ fn repro_c_console_close_with_stalled_disk_releases_first_and_marks_incomplete()
         let out = root.join("rec");
         let report_path = root.join("report.json");
         let mut child = spawn_self_case(case, &out, &report_path);
-        let mut stdout = BufReader::new(child.stdout.take().unwrap());
 
-        let seen = wait_for_stdout_marker(&mut stdout, "READY_STALLED_ACTIVE");
+        let seen = child
+            .wait_stdout_contains("READY_STALLED_ACTIVE", PIPE_TIMEOUT)
+            .unwrap_or_else(|e| panic!("{case}: {e}"));
         let closed_at = Instant::now();
         child.trigger_console_close();
 
         // Wait for the release report line BEFORE finalize finishes: moving
         // `console.close()` after disk finalize would delay this past `finalize_ms`.
-        let post_close_out = wait_for_stdout_marker(&mut stdout, "线程已停止发令");
+        let post_close_out = child
+            .wait_stdout_contains("线程已停止发令", PIPE_TIMEOUT)
+            .unwrap_or_else(|e| panic!("{case}: {e}"));
         let report_elapsed = closed_at.elapsed();
 
-        let exit_code = child.wait_exit(Duration::from_secs(6));
+        let (exit_code, full_out, full_err) = child.wait_exit_and_collect(PIPE_TIMEOUT);
         let elapsed = closed_at.elapsed();
         assert!(
             exit_code.is_some(),
-            "{case}: child did not exit within 6s; stdout:\n{seen}{post_close_out}"
+            "{case}: child did not exit within 6s;\nseen={seen}\npost={post_close_out}\nout={full_out}\nerr={full_err}"
         );
         assert!(
             elapsed < Duration::from_secs(5),
@@ -802,19 +795,20 @@ fn close_handler_wait_cap_bounds_stuck_child_process() {
     let out = root.join("rec");
     let report_path = root.join("report.json");
     let mut child = spawn_self_case("d_wait_cap", &out, &report_path);
-    let mut stdout = BufReader::new(child.stdout.take().unwrap());
 
-    let _ = wait_for_stdout_marker(&mut stdout, "READY_WAIT_CAP");
+    child
+        .wait_stdout_contains("READY_WAIT_CAP", PIPE_TIMEOUT)
+        .unwrap();
     let closed_at = Instant::now();
     child.trigger_console_close();
 
     // With a 120 ms wait limit on a permanently stuck child, the close handler
     // must return promptly (well under Windows's 5 s OS kill timeout).
-    let exit_code = child.wait_exit(Duration::from_secs(3));
+    let (exit_code, out_text, err_text) = child.wait_exit_and_collect(Duration::from_secs(3));
     let elapsed = closed_at.elapsed();
     assert!(
         exit_code.is_some(),
-        "stuck child did not exit within wait cap ({elapsed:?})"
+        "stuck child did not exit within wait cap ({elapsed:?}); out={out_text} err={err_text}"
     );
     assert!(
         elapsed >= Duration::from_millis(80),
@@ -855,10 +849,8 @@ fn real_pokoloom_record_cli_handles_close_ctrl_c_and_save_prompts() {
         args.extend(limits_args);
         args.extend(["--command", "steer 100 0 80", "--command", "quit"]);
         let mut child = ConPtyChild::spawn(Path::new(BIN), &args, &[]).unwrap();
-        let mut stdout = child.stdout.take().unwrap();
-        let mut text = String::new();
-        stdout.read_to_string(&mut text).unwrap();
-        assert_eq!(child.wait_exit(Duration::from_secs(6)), Some(0), "{text}");
+        let (code, text, err_text) = child.wait_exit_and_collect(PIPE_TIMEOUT);
+        assert_eq!(code, Some(0), "stdout={text}\nstderr={err_text}");
         let idx_release = text
             .find("线程已停止发令；固件已处理松键")
             .unwrap_or_else(|| panic!("missing release line: {text}"));
@@ -880,22 +872,14 @@ fn real_pokoloom_record_cli_handles_close_ctrl_c_and_save_prompts() {
         let mut args = vec!["record", "--out", out.to_str().unwrap()];
         args.extend(limits_args);
         let mut child = ConPtyChild::spawn(Path::new(BIN), &args, &[]).unwrap();
-        let mut stdin = child.stdin.take().unwrap();
-        let mut stdout = BufReader::new(child.stdout.take().unwrap());
-        let mut stderr = child.stderr.take().unwrap();
-        stdin.write_all(b"steer 100 0 60000\n").unwrap();
-        stdin.flush().unwrap();
-        let mut text = wait_for_stdout_marker(&mut stdout, "动作 1：已受理，等待执行");
+        child.write_stdin(b"steer 100 0 60000\n").unwrap();
+        child
+            .wait_stdout_contains("动作 1：已受理，等待执行", PIPE_TIMEOUT)
+            .unwrap();
         thread::sleep(Duration::from_millis(40));
         child.send_ctrl_c().unwrap();
-        stdout.read_to_string(&mut text).unwrap();
-        let mut err_text = String::new();
-        stderr.read_to_string(&mut err_text).unwrap();
-        assert_eq!(
-            child.wait_exit(Duration::from_secs(6)),
-            Some(1),
-            "stdout={text}\nstderr={err_text}"
-        );
+        let (code, text, err_text) = child.wait_exit_and_collect(PIPE_TIMEOUT);
+        assert_eq!(code, Some(1), "stdout={text}\nstderr={err_text}");
         assert!(text.contains("动作 1：被中断"), "{text}");
         assert!(text.contains("线程已停止发令；固件已处理松键"), "{text}");
         assert!(text.contains("正在保存录像，请勿关闭窗口"), "{text}");
@@ -915,17 +899,16 @@ fn real_pokoloom_record_cli_handles_close_ctrl_c_and_save_prompts() {
         let mut args = vec!["record", "--out", out.to_str().unwrap()];
         args.extend(limits_args);
         let mut child = ConPtyChild::spawn(Path::new(BIN), &args, &[]).unwrap();
-        let mut stdin = child.stdin.take().unwrap();
-        let mut stdout = BufReader::new(child.stdout.take().unwrap());
-        stdin.write_all(b"steer 100 0 60000\n").unwrap();
-        stdin.flush().unwrap();
-        let mut text = wait_for_stdout_marker(&mut stdout, "动作 1：已受理，等待执行");
+        child.write_stdin(b"steer 100 0 60000\n").unwrap();
+        child
+            .wait_stdout_contains("动作 1：已受理，等待执行", PIPE_TIMEOUT)
+            .unwrap();
         thread::sleep(Duration::from_millis(40));
         child.send_ctrl_c().unwrap();
         thread::sleep(Duration::from_millis(10));
         child.trigger_console_close();
-        stdout.read_to_string(&mut text).unwrap();
-        assert!(child.wait_exit(Duration::from_secs(6)).is_some(), "{text}");
+        let (code, text, err_text) = child.wait_exit_and_collect(PIPE_TIMEOUT);
+        assert!(code.is_some(), "stdout={text}\nstderr={err_text}");
         let manifest = read_manifest(&out).unwrap();
         assert_eq!(manifest.status, SessionStatus::Failed);
         assert_eq!(manifest.error.as_deref(), Some("INTERRUPTED"));
@@ -942,19 +925,15 @@ fn real_pokoloom_record_cli_handles_close_ctrl_c_and_save_prompts() {
         let mut args = vec!["record", "--out", out.to_str().unwrap(), "--device", device];
         args.extend(limits_args);
         let mut child = ConPtyChild::spawn(Path::new(BIN), &args, &[]).unwrap();
-        let mut stdin = child.stdin.take().unwrap();
-        let mut stdout = BufReader::new(child.stdout.take().unwrap());
-        stdin.write_all(b"steer 500 0 60000\n").unwrap();
-        stdin.flush().unwrap();
-        let mut text = wait_for_stdout_marker(&mut stdout, "动作 1：已受理，等待执行");
+        child.write_stdin(b"steer 500 0 60000\n").unwrap();
+        child
+            .wait_stdout_contains("动作 1：已受理，等待执行", PIPE_TIMEOUT)
+            .unwrap();
         thread::sleep(Duration::from_millis(40));
         let closed_at = Instant::now();
         child.trigger_console_close();
-        stdout.read_to_string(&mut text).unwrap();
-        assert!(
-            child.wait_exit(Duration::from_secs(6)).is_some(),
-            "{device}: {text}"
-        );
+        let (code, text, err_text) = child.wait_exit_and_collect(PIPE_TIMEOUT);
+        assert!(code.is_some(), "{device}: stdout={text}\nstderr={err_text}");
         assert!(
             closed_at.elapsed() < Duration::from_secs(5),
             "{device}: close exceeded 5s"
@@ -978,16 +957,15 @@ fn real_pokoloom_record_cli_handles_close_ctrl_c_and_save_prompts() {
         let mut args = vec!["record", "--out", out.to_str().unwrap()];
         args.extend(limits_args);
         let mut child = ConPtyChild::spawn(Path::new(BIN), &args, &[]).unwrap();
-        let mut stdin = child.stdin.take().unwrap();
-        let mut stdout = BufReader::new(child.stdout.take().unwrap());
-        stdin.write_all(b"steer 100 0 60000\n").unwrap();
-        stdin.flush().unwrap();
-        let mut text = wait_for_stdout_marker(&mut stdout, "动作 1：已受理，等待执行");
+        child.write_stdin(b"steer 100 0 60000\n").unwrap();
+        child
+            .wait_stdout_contains("动作 1：已受理，等待执行", PIPE_TIMEOUT)
+            .unwrap();
         thread::sleep(Duration::from_millis(40));
         child.send_ctrl_c().unwrap();
         child.send_ctrl_c().unwrap();
-        stdout.read_to_string(&mut text).unwrap();
-        assert_eq!(child.wait_exit(Duration::from_secs(6)), Some(1), "{text}");
+        let (code, text, err_text) = child.wait_exit_and_collect(PIPE_TIMEOUT);
+        assert_eq!(code, Some(1), "stdout={text}\nstderr={err_text}");
         let manifest = read_manifest(&out).unwrap();
         assert_eq!(manifest.status, SessionStatus::Failed);
         assert_eq!(manifest.error.as_deref(), Some("INTERRUPTED"));

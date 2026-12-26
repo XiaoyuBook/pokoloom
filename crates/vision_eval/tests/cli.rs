@@ -905,11 +905,11 @@ fn zero_recorded_frames_exit_nonzero() {
 fn vision_record_handles_ctrl_c_and_console_close_in_timed_and_interactive_modes() {
     use console_shutdown::test_conpty::ConPtyChild;
     use std::{
-        io::{BufRead, BufReader},
         thread,
         time::{Duration, Instant},
     };
 
+    const TIMEOUT: Duration = Duration::from_secs(6);
     let bin = Path::new(CLI_BIN);
 
     for (mode, interactive) in [("timed", false), ("interactive", true)] {
@@ -935,23 +935,14 @@ fn vision_record_handles_ctrl_c_and_console_close_in_timed_and_interactive_modes
             let mut child = ConPtyChild::spawn(bin, &args, &[]).unwrap();
             // Keep stdin open for interactive mode to prove Ctrl+C / close
             // unblocks main without waiting for stdin EOF.
-            let _stdin_keepalive = child.stdin.take().unwrap();
-            let mut stderr = BufReader::new(child.stderr.take().unwrap());
             let marker = if interactive {
                 "交互标注已就绪"
             } else {
                 "准备录制"
             };
-            let mut err_buf = String::new();
-            while !err_buf.contains(marker) {
-                let mut line = String::new();
-                assert_ne!(
-                    stderr.read_line(&mut line).unwrap(),
-                    0,
-                    "{mode}/{trigger}: stderr closed early: {err_buf}"
-                );
-                err_buf.push_str(&line);
-            }
+            child
+                .wait_stderr_contains(marker, TIMEOUT)
+                .unwrap_or_else(|e| panic!("{mode}/{trigger}: {e}"));
             // Wait until frames.bin has received actual frames so recording is Live.
             let frames_path = rec.join("frames.bin");
             let wait_start = Instant::now();
@@ -973,11 +964,11 @@ fn vision_record_handles_ctrl_c_and_console_close_in_timed_and_interactive_modes
                 child.trigger_console_close();
             }
 
-            let exit = child.wait_exit(Duration::from_secs(6));
+            let (exit, out_text, err_text) = child.wait_exit_and_collect(TIMEOUT);
             let elapsed = triggered_at.elapsed();
             assert!(
                 exit.is_some(),
-                "{mode}/{trigger}: pokoloom-vision did not stop within 6s"
+                "{mode}/{trigger}: pokoloom-vision did not stop within 6s;\nout={out_text}\nerr={err_text}"
             );
             assert!(
                 elapsed < Duration::from_secs(5),
