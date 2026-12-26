@@ -360,6 +360,18 @@ fn request_during_status_check_is_deferred_not_refused() {
         r.advance(200);
         let receipt = action.wait();
         assert_eq!(receipt.outcome, Outcome::Completed);
+        let trace = r.trace();
+        let after = &trace[before..];
+        let first_neutral = after
+            .iter()
+            .position(|op| *op == ZERO)
+            .unwrap_or_else(|| panic!("expected neutral release frame in {after:?}"));
+        assert!(
+            after[first_neutral + 1..]
+                .iter()
+                .all(|op| !matches!(op, Observed::Dual(c) if *c != Controls::default())),
+            "non-neutral frame after release: {after:?}"
+        );
         let first = receipt
             .first_active_frame_written_at
             .expect("first active frame written");

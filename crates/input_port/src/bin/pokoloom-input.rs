@@ -356,6 +356,9 @@ mod tests {
             fn waiting(&self, blocked: bool) {
                 self.link.waiting(blocked)
             }
+            fn wait_ended(&self) {
+                self.link.wait_ended()
+            }
         }
 
         fn run_case(inject_ms: u64) -> (bool, String, Vec<EasyObserved>) {

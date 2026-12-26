@@ -680,6 +680,12 @@ mod tests {
             }
             self.link.now()
         }
+        fn waiting(&self, blocked: bool) {
+            self.link.waiting(blocked)
+        }
+        fn wait_ended(&self) {
+            self.link.wait_ended()
+        }
     }
 
     #[test]

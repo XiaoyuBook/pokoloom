@@ -988,6 +988,9 @@ fn recording_outcome_skipped_aborts_following_actions_and_does_not_fabricate_tim
         fn waiting(&self, blocked: bool) {
             self.link.waiting(blocked)
         }
+        fn wait_ended(&self) {
+            self.link.wait_ended()
+        }
     }
 
     let out = temp_out("easycon_skipped");
