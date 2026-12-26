@@ -33,6 +33,6 @@ pub use digest::ContentDigest;
 pub use inventory::{InventoryError, InventorySnapshot, ItemStock, StockCheck};
 pub use island::{
     CellState, ConfirmedPlacement, ConfirmedPlacementEvidence, IslandError, IslandPoint,
-    IslandState, KnownEntity, LandmarkAnchor, PlacementVerification, VisionCellState,
-    VisionEvidence, VisionObservation,
+    IslandState, KnownEntity, LandmarkAnchor, PlacementOutcome, PlacementVerification,
+    VisionCellState, VisionEvidence, VisionObservation,
 };

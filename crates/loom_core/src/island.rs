@@ -223,6 +223,32 @@ impl ConfirmedPlacementEvidence {
     }
 }
 
+/// Outcome of `IslandState::record_confirmed_placement`.
+///
+/// Both variants represent a validated `Ok` result so callers can distinguish normal
+/// entity registration from a stale confirmation that downgraded non-newer footprint
+/// cells to `Unknown`. Error (`Err`) paths never modify `IslandState`.
+#[must_use = "check whether the placement was Recorded or StaleDowngraded"]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum PlacementOutcome {
+    /// Entity was registered as `OccupiedKnown` across its entire footprint.
+    Recorded { revision: u64 },
+    /// Confirmation timestamp preceded at least one footprint cell's latest evidence.
+    /// Entity was not registered; footprint cells with evidence timestamp <= `confirmed_at`
+    /// were downgraded to `Unknown` with watermark `confirmed_at`, while strictly newer
+    /// cells remained unchanged.
+    StaleDowngraded { revision: u64 },
+}
+
+impl PlacementOutcome {
+    pub const fn revision(self) -> u64 {
+        match self {
+            Self::Recorded { revision } | Self::StaleDowngraded { revision } => revision,
+        }
+    }
+}
+
 /// Input payload to atomically record a confirmed placement into `IslandState`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConfirmedPlacement {
@@ -282,8 +308,9 @@ pub struct IslandState {
     cells: BTreeMap<IslandPoint, StoredCell>,
     entities: BTreeMap<String, KnownEntity>,
     /// Per-cell highest logical evidence timestamp ever observed or confirmed on that cell.
-    /// Retained across skipped newer observations on `OccupiedKnown` and across entity invalidation
-    /// so delayed older `Empty` observations can never downgrade a cell to a more permissive state.
+    /// Retained across skipped newer observations on `OccupiedKnown`, entity invalidation,
+    /// and stale placement downgrades so delayed older `Empty` observations can never
+    /// downgrade a cell to a more permissive state.
     latest_evidence_at: BTreeMap<IslandPoint, u64>,
 }
 
@@ -342,7 +369,7 @@ impl IslandState {
     }
 
     /// Highest logical evidence timestamp recorded for `at` (including skipped newer
-    /// observations on `OccupiedKnown` and cells whose known entity was invalidated).
+    /// observations on `OccupiedKnown`, invalidated entities, and stale placement downgrades).
     pub fn latest_evidence_at(&self, at: IslandPoint) -> Option<u64> {
         self.latest_evidence_at.get(&at).copied()
     }
@@ -677,11 +704,22 @@ impl IslandState {
 
     /// Atomically record a software-placed, post-place `Confirmed` entity across its
     /// entire catalog-defined rotated footprint.
+    ///
+    /// - If every footprint cell has `latest_evidence_at <= confirmed_at` (or none) and none
+    ///   is already `OccupiedKnown`, registers the entity and returns `Ok(PlacementOutcome::Recorded)`.
+    /// - If at least one footprint cell has `latest_evidence_at > confirmed_at` (and no cell
+    ///   with `latest_evidence_at <= confirmed_at` is `OccupiedKnown`), does NOT register the
+    ///   entity; downgrades every footprint cell whose evidence timestamp is not later than
+    ///   `confirmed_at` to `Unknown { evidence: None }` with `latest_evidence_at = confirmed_at`,
+    ///   leaves strictly newer cells untouched, increments `revision` iff any cell or watermark
+    ///   changed, and returns `Ok(PlacementOutcome::StaleDowngraded)`.
+    /// - On any validation, occupancy, coordinate overflow, or revision overflow error, returns
+    ///   `Err` and leaves `IslandState` completely unchanged.
     pub fn record_confirmed_placement(
         &mut self,
         catalog: &Catalog,
         placement: ConfirmedPlacement,
-    ) -> Result<u64, IslandError> {
+    ) -> Result<PlacementOutcome, IslandError> {
         if json::forbidden(&placement.entity_id) {
             return Err(IslandError::new(
                 StateCode::RedlineUrlMedia,
@@ -738,24 +776,51 @@ impl IslandState {
         };
         let cells = expand_footprint(placement.at, &size)?;
         let confirmed_at = placement.evidence.confirmed_at();
+        let mut is_stale = false;
         for &pt in &cells {
-            if matches!(self.cells.get(&pt), Some(StoredCell::OccupiedKnown { .. })) {
+            let watermark = self.cell_watermark(pt);
+            if watermark.is_some_and(|w| confirmed_at < w) {
+                is_stale = true;
+            } else if matches!(self.cells.get(&pt), Some(StoredCell::OccupiedKnown { .. })) {
                 return Err(IslandError::new(
                     StateCode::CellAlreadyOccupied,
                     format!("cell {pt:?} is already OccupiedKnown"),
                 ));
             }
-            if let Some(watermark) = self.cell_watermark(pt)
-                && confirmed_at < watermark
-            {
-                return Err(IslandError::new(
-                    StateCode::StaleEvidence,
-                    format!(
-                        "placement confirmed_at {confirmed_at} precedes latest cell evidence {watermark} at {pt:?}"
-                    ),
-                ));
-            }
         }
+
+        if is_stale {
+            let mut changed = false;
+            for &pt in &cells {
+                let watermark = self.cell_watermark(pt);
+                if watermark.is_some_and(|w| w > confirmed_at) {
+                    continue;
+                }
+                if self.cells.contains_key(&pt) || watermark != Some(confirmed_at) {
+                    changed = true;
+                    break;
+                }
+            }
+            if !changed {
+                return Ok(PlacementOutcome::StaleDowngraded {
+                    revision: self.revision,
+                });
+            }
+            let next_revision = self.next_revision()?;
+            for pt in cells {
+                if self.cell_watermark(pt).is_some_and(|w| w > confirmed_at) {
+                    continue;
+                }
+                self.cells.remove(&pt);
+                self.latest_evidence_at.insert(pt, confirmed_at);
+            }
+            self.revision = next_revision;
+            debug_assert!(self.invariants_hold());
+            return Ok(PlacementOutcome::StaleDowngraded {
+                revision: self.revision,
+            });
+        }
+
         let next_revision = self.next_revision()?;
 
         let entity_id = placement.entity_id;
@@ -781,7 +846,9 @@ impl IslandState {
         }
         self.revision = next_revision;
         debug_assert!(self.invariants_hold());
-        Ok(self.revision)
+        Ok(PlacementOutcome::Recorded {
+            revision: self.revision,
+        })
     }
 
     /// Invalidate a known entity and clear all of its footprint cells back to `Unknown`,
@@ -1050,26 +1117,44 @@ mod tests {
         ))
         .unwrap();
         let mut island = IslandState::new("island-max-rev").unwrap();
+        assert_eq!(
+            island
+                .record_confirmed_placement(
+                    &catalog,
+                    ConfirmedPlacement {
+                        entity_id: "e0".into(),
+                        placeable_id: "blk_brick".into(),
+                        at: IslandPoint::new(0, 0, 0),
+                        rotation_deg: RotationDeg::D0,
+                        paint: vec![],
+                        evidence: ConfirmedPlacementEvidence::from_post_place(
+                            true,
+                            PlacementVerification::Confirmed,
+                            1,
+                            "test",
+                            10,
+                            Some(100),
+                        )
+                        .unwrap(),
+                    },
+                )
+                .unwrap(),
+            PlacementOutcome::Recorded { revision: 1 }
+        );
+        // Set up a stale multi-cell downgrade target at (2, 0, 0) & (3, 0, 0) before capping revision.
         island
-            .record_confirmed_placement(
-                &catalog,
-                ConfirmedPlacement {
-                    entity_id: "e0".into(),
-                    placeable_id: "blk_brick".into(),
-                    at: IslandPoint::new(0, 0, 0),
-                    rotation_deg: RotationDeg::D0,
-                    paint: vec![],
-                    evidence: ConfirmedPlacementEvidence::from_post_place(
-                        true,
-                        PlacementVerification::Confirmed,
-                        1,
-                        "test",
-                        10,
-                        Some(100),
-                    )
-                    .unwrap(),
+            .apply_vision_batch(&[
+                VisionObservation {
+                    at: IslandPoint::new(2, 0, 0),
+                    state: VisionCellState::Empty,
+                    evidence: VisionEvidence::new("cam", Some(1), 25, Some(200)).unwrap(),
                 },
-            )
+                VisionObservation {
+                    at: IslandPoint::new(3, 0, 0),
+                    state: VisionCellState::Empty,
+                    evidence: VisionEvidence::new("cam", Some(1), 10, Some(200)).unwrap(),
+                },
+            ])
             .unwrap();
         island.revision = u64::MAX;
         let snapshot = island.clone();
@@ -1108,6 +1193,30 @@ mod tests {
                         true,
                         PlacementVerification::Confirmed,
                         2,
+                        "test",
+                        20,
+                        Some(100),
+                    )
+                    .unwrap(),
+                },
+            )
+            .unwrap_err();
+        assert_eq!(err.code, StateCode::RevisionOverflow.as_str());
+        assert_eq!(island, snapshot);
+
+        let err = island
+            .record_confirmed_placement(
+                &catalog,
+                ConfirmedPlacement {
+                    entity_id: "stale-bench".into(),
+                    placeable_id: "furn_bench_2x1x1".into(),
+                    at: IslandPoint::new(2, 0, 0),
+                    rotation_deg: RotationDeg::D0,
+                    paint: vec![],
+                    evidence: ConfirmedPlacementEvidence::from_post_place(
+                        true,
+                        PlacementVerification::Confirmed,
+                        3,
                         "test",
                         20,
                         Some(100),

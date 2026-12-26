@@ -5,9 +5,9 @@ use loom_core::codes::{ProjectionReasonCode, StateCode};
 use loom_core::{
     Blueprint, CapabilityLevel, Catalog, CellClassification, CellState, ConfirmedPlacement,
     ConfirmedPlacementEvidence, ExecutionContext, ExecutionTarget, GridBox, InventorySnapshot,
-    IslandPoint, IslandState, ItemStock, LandmarkAnchor, OperationCandidate, PlacementVerification,
-    Point, ProjectionLimits, RotationDeg, StockCheck, TargetSource, VisionCellState,
-    VisionEvidence, VisionObservation,
+    IslandPoint, IslandState, ItemStock, LandmarkAnchor, OperationCandidate, PlacementOutcome,
+    PlacementVerification, Point, ProjectionLimits, RotationDeg, StockCheck, TargetSource,
+    VisionCellState, VisionEvidence, VisionObservation,
 };
 use serde_json::{Value, json};
 use std::collections::BTreeSet;
@@ -45,6 +45,13 @@ fn hardware_catalog() -> Catalog {
         }
     }
     Catalog::from_json_str(&raw.to_string()).unwrap()
+}
+
+fn assert_recorded(outcome: PlacementOutcome) {
+    assert!(
+        matches!(outcome, PlacementOutcome::Recorded { .. }),
+        "expected PlacementOutcome::Recorded, got {outcome:?}"
+    );
 }
 
 fn confirmed_evidence(
@@ -121,19 +128,21 @@ fn ground_10x10_resume_after_36_cells_and_vision_rescan_preserves_known() {
 
     for (idx, p) in all_bp_cells.iter().take(36).enumerate() {
         let at = IslandPoint::project_blueprint_point(anchor, p, bp.effective_anchor()).unwrap();
-        island
-            .record_confirmed_placement(
-                &cat,
-                ConfirmedPlacement {
-                    entity_id: format!("brick-{idx}"),
-                    placeable_id: "blk_brick".into(),
-                    at,
-                    rotation_deg: RotationDeg::D0,
-                    paint: vec![],
-                    evidence: confirmed_evidence((idx + 1) as u64, 100, Some(150)),
-                },
-            )
-            .unwrap();
+        assert_recorded(
+            island
+                .record_confirmed_placement(
+                    &cat,
+                    ConfirmedPlacement {
+                        entity_id: format!("brick-{idx}"),
+                        placeable_id: "blk_brick".into(),
+                        at,
+                        rotation_deg: RotationDeg::D0,
+                        paint: vec![],
+                        evidence: confirmed_evidence((idx + 1) as u64, 100, Some(150)),
+                    },
+                )
+                .unwrap(),
+        );
     }
 
     // Re-project at t=120: 36 satisfied, 64 buildable.
@@ -319,24 +328,26 @@ fn multi_cell_entity_atomic_write_invalidation_and_attribute_conflicts() {
     let cell_b = IslandPoint::new(1, 0, 0);
 
     // Record bench-0 atomically.
-    island
-        .record_confirmed_placement(
-            &cat,
-            ConfirmedPlacement {
-                entity_id: "placed-bench-0".into(),
-                placeable_id: "furn_bench_2x1x1".into(),
-                at: cell_a,
-                rotation_deg: RotationDeg::D0,
-                // Case-insensitive hex color matches #266C68.
-                paint: vec![Paint {
-                    part: 1,
-                    color: Some("#266c68".into()),
-                    pattern: None,
-                }],
-                evidence: confirmed_evidence(1, 10, Some(100)),
-            },
-        )
-        .unwrap();
+    assert_recorded(
+        island
+            .record_confirmed_placement(
+                &cat,
+                ConfirmedPlacement {
+                    entity_id: "placed-bench-0".into(),
+                    placeable_id: "furn_bench_2x1x1".into(),
+                    at: cell_a,
+                    rotation_deg: RotationDeg::D0,
+                    // Case-insensitive hex color matches #266C68.
+                    paint: vec![Paint {
+                        part: 1,
+                        color: Some("#266c68".into()),
+                        pattern: None,
+                    }],
+                    evidence: confirmed_evidence(1, 10, Some(100)),
+                },
+            )
+            .unwrap(),
+    );
 
     match (island.cell(cell_a), island.cell(cell_b)) {
         (CellState::OccupiedKnown(a), CellState::OccupiedKnown(b)) => {
@@ -396,22 +407,24 @@ fn multi_cell_entity_atomic_write_invalidation_and_attribute_conflicts() {
     // A delayed Empty at or before confirmed_at cannot revoke OccupiedKnown.
     for observed_at in [15, 20] {
         let mut late = IslandState::new("late-known").unwrap();
-        late.record_confirmed_placement(
-            &cat,
-            ConfirmedPlacement {
-                entity_id: "late-bench".into(),
-                placeable_id: "furn_bench_2x1x1".into(),
-                at: cell_a,
-                rotation_deg: RotationDeg::D0,
-                paint: vec![Paint {
-                    part: 1,
-                    color: Some("#266c68".into()),
-                    pattern: None,
-                }],
-                evidence: confirmed_evidence(1, 20, Some(100)),
-            },
-        )
-        .unwrap();
+        assert_recorded(
+            late.record_confirmed_placement(
+                &cat,
+                ConfirmedPlacement {
+                    entity_id: "late-bench".into(),
+                    placeable_id: "furn_bench_2x1x1".into(),
+                    at: cell_a,
+                    rotation_deg: RotationDeg::D0,
+                    paint: vec![Paint {
+                        part: 1,
+                        color: Some("#266c68".into()),
+                        pattern: None,
+                    }],
+                    evidence: confirmed_evidence(1, 20, Some(100)),
+                },
+            )
+            .unwrap(),
+        );
         let revision = late.revision();
         late.apply_vision_observation(vision_obs(
             cell_a,
@@ -439,19 +452,21 @@ fn multi_cell_entity_atomic_write_invalidation_and_attribute_conflicts() {
     let mut order_1 = IslandState::new("order-check").unwrap();
     let mut order_2 = IslandState::new("order-check").unwrap();
     for state in [&mut order_1, &mut order_2] {
-        state
-            .record_confirmed_placement(
-                &cat,
-                ConfirmedPlacement {
-                    entity_id: "b0".into(),
-                    placeable_id: "furn_bench_2x1x1".into(),
-                    at: cell_a,
-                    rotation_deg: RotationDeg::D0,
-                    paint: vec![],
-                    evidence: confirmed_evidence(1, 10, Some(100)),
-                },
-            )
-            .unwrap();
+        assert_recorded(
+            state
+                .record_confirmed_placement(
+                    &cat,
+                    ConfirmedPlacement {
+                        entity_id: "b0".into(),
+                        placeable_id: "furn_bench_2x1x1".into(),
+                        at: cell_a,
+                        rotation_deg: RotationDeg::D0,
+                        paint: vec![],
+                        evidence: confirmed_evidence(1, 10, Some(100)),
+                    },
+                )
+                .unwrap(),
+        );
     }
     let obs_empty = vision_obs(cell_a, VisionCellState::Empty, 20, Some(100));
     let obs_occ = vision_obs(cell_b, VisionCellState::Occupied, 20, Some(100));
@@ -473,19 +488,21 @@ fn multi_cell_entity_atomic_write_invalidation_and_attribute_conflicts() {
         (VisionCellState::Occupied, 20),
     ] {
         let mut batch_state = IslandState::new("batch-companion").unwrap();
-        batch_state
-            .record_confirmed_placement(
-                &cat,
-                ConfirmedPlacement {
-                    entity_id: "b0".into(),
-                    placeable_id: "furn_bench_2x1x1".into(),
-                    at: cell_a,
-                    rotation_deg: RotationDeg::D0,
-                    paint: vec![],
-                    evidence: confirmed_evidence(1, 20, Some(100)),
-                },
-            )
-            .unwrap();
+        assert_recorded(
+            batch_state
+                .record_confirmed_placement(
+                    &cat,
+                    ConfirmedPlacement {
+                        entity_id: "b0".into(),
+                        placeable_id: "furn_bench_2x1x1".into(),
+                        at: cell_a,
+                        rotation_deg: RotationDeg::D0,
+                        paint: vec![],
+                        evidence: confirmed_evidence(1, 20, Some(100)),
+                    },
+                )
+                .unwrap(),
+        );
         batch_state
             .apply_vision_batch(&[
                 vision_obs(cell_a, VisionCellState::Empty, 25, Some(100)),
@@ -565,73 +582,81 @@ fn multi_cell_entity_atomic_write_invalidation_and_attribute_conflicts() {
     // Conflict causes: wrong placeable, wrong rotation, wrong paint, shifted anchor, must_be_empty.
     let mut conflict_island = IslandState::new("conflicts").unwrap();
     // bench-0 at (0,0,0) D0 paint #266C68 -> place wrong placeable at (0,0,0)
-    conflict_island
-        .record_confirmed_placement(
-            &cat,
-            ConfirmedPlacement {
-                entity_id: "wrong-mat".into(),
-                placeable_id: "blk_brick".into(),
-                at: cell_a,
-                rotation_deg: RotationDeg::D0,
-                paint: vec![],
-                evidence: confirmed_evidence(1, 10, Some(100)),
-            },
-        )
-        .unwrap();
+    assert_recorded(
+        conflict_island
+            .record_confirmed_placement(
+                &cat,
+                ConfirmedPlacement {
+                    entity_id: "wrong-mat".into(),
+                    placeable_id: "blk_brick".into(),
+                    at: cell_a,
+                    rotation_deg: RotationDeg::D0,
+                    paint: vec![],
+                    evidence: confirmed_evidence(1, 10, Some(100)),
+                },
+            )
+            .unwrap(),
+    );
     // bench-1 in example is at bp (3,0,1) -> projected (2,0,0) D90 paint #DF913C -> place D270 (same 1x1x2 footprint, wrong rotation!)
-    conflict_island
-        .record_confirmed_placement(
-            &cat,
-            ConfirmedPlacement {
-                entity_id: "wrong-rot".into(),
-                placeable_id: "furn_bench_2x1x1".into(),
-                at: IslandPoint::new(2, 0, 0),
-                rotation_deg: RotationDeg::D270,
-                paint: vec![Paint {
-                    part: 1,
-                    color: Some("#DF913C".into()),
-                    pattern: None,
-                }],
-                evidence: confirmed_evidence(2, 10, Some(100)),
-            },
-        )
-        .unwrap();
+    assert_recorded(
+        conflict_island
+            .record_confirmed_placement(
+                &cat,
+                ConfirmedPlacement {
+                    entity_id: "wrong-rot".into(),
+                    placeable_id: "furn_bench_2x1x1".into(),
+                    at: IslandPoint::new(2, 0, 0),
+                    rotation_deg: RotationDeg::D270,
+                    paint: vec![Paint {
+                        part: 1,
+                        color: Some("#DF913C".into()),
+                        pattern: None,
+                    }],
+                    evidence: confirmed_evidence(2, 10, Some(100)),
+                },
+            )
+            .unwrap(),
+    );
     // bench-2 at bp (1,0,3) -> projected (0,0,2) D180 paint #463874 -> place wrong paint #000000
-    conflict_island
-        .record_confirmed_placement(
-            &cat,
-            ConfirmedPlacement {
-                entity_id: "wrong-paint".into(),
-                placeable_id: "furn_bench_2x1x1".into(),
-                at: IslandPoint::new(0, 0, 2),
-                rotation_deg: RotationDeg::D180,
-                paint: vec![Paint {
-                    part: 1,
-                    color: Some("#000000".into()),
-                    pattern: None,
-                }],
-                evidence: confirmed_evidence(3, 10, Some(100)),
-            },
-        )
-        .unwrap();
+    assert_recorded(
+        conflict_island
+            .record_confirmed_placement(
+                &cat,
+                ConfirmedPlacement {
+                    entity_id: "wrong-paint".into(),
+                    placeable_id: "furn_bench_2x1x1".into(),
+                    at: IslandPoint::new(0, 0, 2),
+                    rotation_deg: RotationDeg::D180,
+                    paint: vec![Paint {
+                        part: 1,
+                        color: Some("#000000".into()),
+                        pattern: None,
+                    }],
+                    evidence: confirmed_evidence(3, 10, Some(100)),
+                },
+            )
+            .unwrap(),
+    );
     // bench-3 at bp (3,0,3) -> projected (2,0,2) D270 paint #AB4E41 -> place shifted at (2,0,3) D270
-    conflict_island
-        .record_confirmed_placement(
-            &cat,
-            ConfirmedPlacement {
-                entity_id: "shifted-bench".into(),
-                placeable_id: "furn_bench_2x1x1".into(),
-                at: IslandPoint::new(2, 0, 3),
-                rotation_deg: RotationDeg::D270,
-                paint: vec![Paint {
-                    part: 1,
-                    color: Some("#AB4E41".into()),
-                    pattern: None,
-                }],
-                evidence: confirmed_evidence(4, 10, Some(100)),
-            },
-        )
-        .unwrap();
+    assert_recorded(
+        conflict_island
+            .record_confirmed_placement(
+                &cat,
+                ConfirmedPlacement {
+                    entity_id: "shifted-bench".into(),
+                    placeable_id: "furn_bench_2x1x1".into(),
+                    at: IslandPoint::new(2, 0, 3),
+                    rotation_deg: RotationDeg::D270,
+                    paint: vec![Paint {
+                        part: 1,
+                        color: Some("#AB4E41".into()),
+                        pattern: None,
+                    }],
+                    evidence: confirmed_evidence(4, 10, Some(100)),
+                },
+            )
+            .unwrap(),
+    );
     // must_be_empty zone in benches example is bp x=5, z=0..6 -> projected x=4, z=-1..5
     conflict_island
         .apply_vision_batch(&[
@@ -655,19 +680,21 @@ fn multi_cell_entity_atomic_write_invalidation_and_attribute_conflicts() {
             ),
         ])
         .unwrap();
-    conflict_island
-        .record_confirmed_placement(
-            &cat,
-            ConfirmedPlacement {
-                entity_id: "in-empty-zone".into(),
-                placeable_id: "blk_brick".into(),
-                at: IslandPoint::new(4, 0, 2),
-                rotation_deg: RotationDeg::D0,
-                paint: vec![],
-                evidence: confirmed_evidence(5, 10, Some(100)),
-            },
-        )
-        .unwrap();
+    assert_recorded(
+        conflict_island
+            .record_confirmed_placement(
+                &cat,
+                ConfirmedPlacement {
+                    entity_id: "in-empty-zone".into(),
+                    placeable_id: "blk_brick".into(),
+                    at: IslandPoint::new(4, 0, 2),
+                    rotation_deg: RotationDeg::D0,
+                    paint: vec![],
+                    evidence: confirmed_evidence(5, 10, Some(100)),
+                },
+            )
+            .unwrap(),
+    );
 
     let report = OperationCandidate::project(&bp, &cat, &conflict_island, anchor, 50).unwrap();
     let by_pt = |p: IslandPoint| report.cells().iter().find(|c| c.at == p).unwrap();
@@ -959,23 +986,25 @@ fn seeded_vision_delivery_order_is_conservative_and_commutative() {
         let mut left = IslandState::new(format!("vision-left-{seed}")).unwrap();
         let mut right = IslandState::new(format!("vision-right-{seed}")).unwrap();
         for state in [&mut left, &mut right] {
-            state
-                .record_confirmed_placement(
-                    &cat,
-                    ConfirmedPlacement {
-                        entity_id: "entity".into(),
-                        placeable_id: "furn_bench_2x1x1".into(),
-                        at: a,
-                        rotation_deg: RotationDeg::D0,
-                        paint: vec![Paint {
-                            part: 1,
-                            color: Some("#266c68".into()),
-                            pattern: None,
-                        }],
-                        evidence: confirmed_evidence(1, confirmed_at, Some(100)),
-                    },
-                )
-                .unwrap();
+            assert_recorded(
+                state
+                    .record_confirmed_placement(
+                        &cat,
+                        ConfirmedPlacement {
+                            entity_id: "entity".into(),
+                            placeable_id: "furn_bench_2x1x1".into(),
+                            at: a,
+                            rotation_deg: RotationDeg::D0,
+                            paint: vec![Paint {
+                                part: 1,
+                                color: Some("#266c68".into()),
+                                pattern: None,
+                            }],
+                            evidence: confirmed_evidence(1, confirmed_at, Some(100)),
+                        },
+                    )
+                    .unwrap(),
+            );
             state
                 .apply_vision_observation(vision_obs(c, VisionCellState::Empty, 30, Some(100)))
                 .unwrap();
@@ -1542,19 +1571,21 @@ fn successful_landmark_removal_and_entity_invalidation_are_monotonic() {
         .unwrap();
     let removed = island.remove_landmark("anchor").unwrap();
     assert_eq!(removed, first + 1);
-    island
-        .record_confirmed_placement(
-            &cat,
-            ConfirmedPlacement {
-                entity_id: "bench".into(),
-                placeable_id: "furn_bench_2x1x1".into(),
-                at: IslandPoint::new(3, 0, 3),
-                rotation_deg: RotationDeg::D0,
-                paint: vec![],
-                evidence: confirmed_evidence(1, 10, Some(100)),
-            },
-        )
-        .unwrap();
+    assert_recorded(
+        island
+            .record_confirmed_placement(
+                &cat,
+                ConfirmedPlacement {
+                    entity_id: "bench".into(),
+                    placeable_id: "furn_bench_2x1x1".into(),
+                    at: IslandPoint::new(3, 0, 3),
+                    rotation_deg: RotationDeg::D0,
+                    paint: vec![],
+                    evidence: confirmed_evidence(1, 10, Some(100)),
+                },
+            )
+            .unwrap(),
+    );
     let before = island.revision();
     island.invalidate_entity("bench").unwrap();
     assert_eq!(island.revision(), before + 1);
@@ -1716,23 +1747,25 @@ fn multi_cell_authorization_must_be_empty_blockers_and_paint_order() {
     assert_eq!(exec.operations().len(), 4);
 
     // Place bench-0 -> 3 remaining PlaceOperations.
-    island
-        .record_confirmed_placement(
-            &cat,
-            ConfirmedPlacement {
-                entity_id: "bench-0-placed".into(),
-                placeable_id: "furn_bench_2x1x1".into(),
-                at: IslandPoint::new(0, 0, 0),
-                rotation_deg: RotationDeg::D0,
-                paint: vec![Paint {
-                    part: 1,
-                    color: Some("#266C68".into()),
-                    pattern: None,
-                }],
-                evidence: confirmed_evidence(1, 20, Some(200)),
-            },
-        )
-        .unwrap();
+    assert_recorded(
+        island
+            .record_confirmed_placement(
+                &cat,
+                ConfirmedPlacement {
+                    entity_id: "bench-0-placed".into(),
+                    placeable_id: "furn_bench_2x1x1".into(),
+                    at: IslandPoint::new(0, 0, 0),
+                    rotation_deg: RotationDeg::D0,
+                    paint: vec![Paint {
+                        part: 1,
+                        color: Some("#266C68".into()),
+                        pattern: None,
+                    }],
+                    evidence: confirmed_evidence(1, 20, Some(200)),
+                },
+            )
+            .unwrap(),
+    );
     let cand2 = OperationCandidate::project(&bp, &cat, &island, anchor, 50).unwrap();
     assert_eq!(cand2.summary().satisfied, 8);
     assert_eq!(cand2.summary().buildable, 6);
@@ -1851,30 +1884,32 @@ fn multi_cell_authorization_must_be_empty_blockers_and_paint_order() {
         },
     ];
     let mut paint_island = IslandState::new("paint-order").unwrap();
-    paint_island
-        .record_confirmed_placement(
-            &cat,
-            ConfirmedPlacement {
-                entity_id: "tile-0".into(),
-                placeable_id: "blk_paint_tile".into(),
-                at: IslandPoint::new(0, 0, 0),
-                rotation_deg: RotationDeg::D0,
-                paint: vec![
-                    Paint {
-                        part: 1,
-                        color: Some("#112233".into()),
-                        pattern: Some("stripe".into()),
-                    },
-                    Paint {
-                        part: 2,
-                        color: Some("#aabbcc".into()),
-                        pattern: None,
-                    },
-                ],
-                evidence: confirmed_evidence(1, 10, Some(100)),
-            },
-        )
-        .unwrap();
+    assert_recorded(
+        paint_island
+            .record_confirmed_placement(
+                &cat,
+                ConfirmedPlacement {
+                    entity_id: "tile-0".into(),
+                    placeable_id: "blk_paint_tile".into(),
+                    at: IslandPoint::new(0, 0, 0),
+                    rotation_deg: RotationDeg::D0,
+                    paint: vec![
+                        Paint {
+                            part: 1,
+                            color: Some("#112233".into()),
+                            pattern: Some("stripe".into()),
+                        },
+                        Paint {
+                            part: 2,
+                            color: Some("#aabbcc".into()),
+                            pattern: None,
+                        },
+                    ],
+                    evidence: confirmed_evidence(1, 10, Some(100)),
+                },
+            )
+            .unwrap(),
+    );
     let matched =
         OperationCandidate::project(&painted_bp, &cat, &paint_island, anchor, 50).unwrap();
     assert_eq!(matched.summary().satisfied, 1);
@@ -2107,8 +2142,8 @@ fn seeded_property_projection_invariants_and_unknown_default() {
                     let t = u64::from(r.below(100));
                     let exp = Some(t + u64::from(r.below(80)));
                     let id = format!("p-{action_seq}");
-                    if island
-                        .record_confirmed_placement(
+                    if matches!(
+                        island.record_confirmed_placement(
                             &cat,
                             ConfirmedPlacement {
                                 entity_id: id,
@@ -2118,9 +2153,9 @@ fn seeded_property_projection_invariants_and_unknown_default() {
                                 paint: vec![],
                                 evidence: confirmed_evidence(action_seq, t, exp),
                             },
-                        )
-                        .is_ok()
-                    {
+                        ),
+                        Ok(PlacementOutcome::Recorded { .. })
+                    ) {
                         action_seq += 1;
                         written_points.insert(target);
                     }
@@ -2131,8 +2166,8 @@ fn seeded_property_projection_invariants_and_unknown_default() {
                     let exp = Some(t + u64::from(r.below(80)));
                     let rot = RotationDeg::try_from(r.below(4) as u16 * 90).unwrap();
                     let id = format!("m-{action_seq}");
-                    if island
-                        .record_confirmed_placement(
+                    if matches!(
+                        island.record_confirmed_placement(
                             &cat,
                             ConfirmedPlacement {
                                 entity_id: id.clone(),
@@ -2142,9 +2177,9 @@ fn seeded_property_projection_invariants_and_unknown_default() {
                                 paint: vec![],
                                 evidence: confirmed_evidence(action_seq, t, exp),
                             },
-                        )
-                        .is_ok()
-                    {
+                        ),
+                        Ok(PlacementOutcome::Recorded { .. })
+                    ) {
                         action_seq += 1;
                         for &c in &island.entity(&id).unwrap().cells {
                             written_points.insert(c);
@@ -2390,19 +2425,21 @@ fn independent_reference_model_covers_all_four_projection_classes() {
                 }
             }
             _ => {
-                island
-                    .record_confirmed_placement(
-                        &cat,
-                        ConfirmedPlacement {
-                            entity_id: "ref-known".into(),
-                            placeable_id: "blk_brick".into(),
-                            at: anchor,
-                            rotation_deg: RotationDeg::D0,
-                            paint: vec![],
-                            evidence: confirmed_evidence(1, 10, Some(100)),
-                        },
-                    )
-                    .unwrap();
+                assert_recorded(
+                    island
+                        .record_confirmed_placement(
+                            &cat,
+                            ConfirmedPlacement {
+                                entity_id: "ref-known".into(),
+                                placeable_id: "blk_brick".into(),
+                                at: anchor,
+                                rotation_deg: RotationDeg::D0,
+                                paint: vec![],
+                                evidence: confirmed_evidence(1, 10, Some(100)),
+                            },
+                        )
+                        .unwrap(),
+                );
                 island.cell(anchor)
             }
         };
@@ -2460,19 +2497,21 @@ fn p1_counterexample_skipped_newer_vision_blocks_older_empty() {
             .map(|&pt| vision_obs(pt, VisionCellState::Empty, 10, Some(200)))
             .collect();
         island.apply_vision_batch(&init_empty).unwrap();
-        island
-            .record_confirmed_placement(
-                &hw_cat,
-                ConfirmedPlacement {
-                    entity_id: "brick-0".into(),
-                    placeable_id: "blk_brick".into(),
-                    at: cell0,
-                    rotation_deg: RotationDeg::D0,
-                    paint: vec![],
-                    evidence: confirmed_evidence(1, 20, Some(150)),
-                },
-            )
-            .unwrap();
+        assert_recorded(
+            island
+                .record_confirmed_placement(
+                    &hw_cat,
+                    ConfirmedPlacement {
+                        entity_id: "brick-0".into(),
+                        placeable_id: "blk_brick".into(),
+                        at: cell0,
+                        rotation_deg: RotationDeg::D0,
+                        paint: vec![],
+                        evidence: confirmed_evidence(1, 20, Some(150)),
+                    },
+                )
+                .unwrap(),
+        );
 
         // Newer Occupied/Unknown at t=30 must advance watermark without extending placement valid_until.
         let digest_before = island.content_digest();
@@ -2546,19 +2585,21 @@ fn p1_counterexample_invalidated_entity_rejects_older_empty() {
         .map(|&pt| vision_obs(pt, VisionCellState::Empty, 10, Some(200)))
         .collect();
     island.apply_vision_batch(&init_empty).unwrap();
-    island
-        .record_confirmed_placement(
-            &hw_cat,
-            ConfirmedPlacement {
-                entity_id: "brick-0".into(),
-                placeable_id: "blk_brick".into(),
-                at: cell0,
-                rotation_deg: RotationDeg::D0,
-                paint: vec![],
-                evidence: confirmed_evidence(1, 20, Some(150)),
-            },
-        )
-        .unwrap();
+    assert_recorded(
+        island
+            .record_confirmed_placement(
+                &hw_cat,
+                ConfirmedPlacement {
+                    entity_id: "brick-0".into(),
+                    placeable_id: "blk_brick".into(),
+                    at: cell0,
+                    rotation_deg: RotationDeg::D0,
+                    paint: vec![],
+                    evidence: confirmed_evidence(1, 20, Some(150)),
+                },
+            )
+            .unwrap(),
+    );
 
     island.invalidate_entity("brick-0").unwrap();
     assert_eq!(island.cell(cell0), CellState::Unknown { evidence: None });
@@ -2605,19 +2646,21 @@ fn p1_counterexample_multi_cell_invalidation_preserves_sibling_watermark() {
     let a = IslandPoint::new(0, 0, 0);
     let b = IslandPoint::new(1, 0, 0);
     let mut island = IslandState::new("p1-multi-sibling").unwrap();
-    island
-        .record_confirmed_placement(
-            &cat,
-            ConfirmedPlacement {
-                entity_id: "bench-0".into(),
-                placeable_id: "furn_bench_2x1x1".into(),
-                at: a,
-                rotation_deg: RotationDeg::D0,
-                paint: vec![],
-                evidence: confirmed_evidence(1, 20, Some(150)),
-            },
-        )
-        .unwrap();
+    assert_recorded(
+        island
+            .record_confirmed_placement(
+                &cat,
+                ConfirmedPlacement {
+                    entity_id: "bench-0".into(),
+                    placeable_id: "furn_bench_2x1x1".into(),
+                    at: a,
+                    rotation_deg: RotationDeg::D0,
+                    paint: vec![],
+                    evidence: confirmed_evidence(1, 20, Some(150)),
+                },
+            )
+            .unwrap(),
+    );
 
     // Batch 1: t=25 Empty on A invalidates the whole multi-cell entity.
     island
@@ -2643,7 +2686,7 @@ fn p1_counterexample_multi_cell_invalidation_preserves_sibling_watermark() {
 }
 
 #[test]
-fn p3_counterexample_stale_confirmed_placement_rejected_after_newer_empty() {
+fn p3_counterexample_stale_confirmed_placement_downgraded_after_newer_empty() {
     let cat = catalog();
     let p = IslandPoint::new(0, 0, 0);
     let mut island = IslandState::new("p3-stale-confirm").unwrap();
@@ -2652,7 +2695,7 @@ fn p3_counterexample_stale_confirmed_placement_rejected_after_newer_empty() {
         .unwrap();
     let snapshot = island.clone();
 
-    let err = island
+    let outcome = island
         .record_confirmed_placement(
             &cat,
             ConfirmedPlacement {
@@ -2664,8 +2707,14 @@ fn p3_counterexample_stale_confirmed_placement_rejected_after_newer_empty() {
                 evidence: confirmed_evidence(1, 20, Some(150)),
             },
         )
-        .unwrap_err();
-    assert_eq!(err.code, StateCode::StaleEvidence.as_str());
+        .unwrap();
+    assert_eq!(
+        outcome,
+        PlacementOutcome::StaleDowngraded {
+            revision: snapshot.revision()
+        }
+    );
+    assert!(island.entity("stale-brick").is_none());
     assert_eq!(island, snapshot);
     assert!(matches!(island.cell(p), CellState::Empty { .. }));
 }
@@ -2818,8 +2867,8 @@ fn seeded_cross_batch_out_of_order_never_more_permissive_than_chronological() {
     }
 
     // Part B: Single-cell full arbitrary cross-batch permutation (including future vision
-    // observations arriving before stale PlaceSingle -> Err(StaleEvidence)): ooo must
-    // NEVER become Empty when chronological delivery is non-Empty.
+    // observations arriving before stale PlaceSingle -> Ok(PlacementOutcome::StaleDowngraded)):
+    // ooo must NEVER become Empty when chronological delivery is non-Empty.
     for seed in 0..500u64 {
         let mut r = Rng::new(seed + 0xF00D);
         let mut events = Vec::new();
@@ -2996,25 +3045,45 @@ fn seeded_cross_batch_out_of_order_never_more_permissive_than_chronological() {
             apply_step(&mut chron_island, step, &mut seq);
         }
 
-        // Cross-batch delayed/reordered delivery: assign each vision event a delivery time
-        // >= its capture timestamp (simulating arbitrary network/pipeline delay), while
-        // keeping placements/invalidations at their true logical execution time.
-        let mut delivered: Vec<(u64, u32, Step)> = chrono
+        // Cross-batch unrestricted vision delivery: vision observations at any timestamp
+        // (including strictly newer frames ts > place_ts arriving before a placement) may
+        // arrive in any order before, between, or after placements and invalidations.
+        let non_vision: Vec<Step> = chrono
             .iter()
-            .enumerate()
-            .map(|(idx, step)| {
-                let deliver_at = match step {
-                    Step::Vision { ts, .. } => ts + u64::from(r.below(120)),
-                    _ => step.ts(),
-                };
-                (deliver_at, r.below(10_000) ^ (idx as u32), step.clone())
-            })
+            .filter(|s| !matches!(s, Step::Vision { .. }))
+            .cloned()
             .collect();
-        delivered.sort_by_key(|(deliver_at, tie, step)| (*deliver_at, step.kind_order(), *tie));
+        let mut visions: Vec<Step> = chrono
+            .iter()
+            .filter(|s| matches!(s, Step::Vision { .. }))
+            .cloned()
+            .collect();
+        for i in (1..visions.len()).rev() {
+            let j = r.below((i + 1) as u32) as usize;
+            visions.swap(i, j);
+        }
+        let mut delivered = Vec::with_capacity(non_vision.len() + visions.len());
+        let (mut nv_idx, mut v_idx) = (0usize, 0usize);
+        while nv_idx < non_vision.len() || v_idx < visions.len() {
+            let take_nv = if nv_idx == non_vision.len() {
+                false
+            } else if v_idx == visions.len() {
+                true
+            } else {
+                r.below(2) == 0
+            };
+            if take_nv {
+                delivered.push(non_vision[nv_idx].clone());
+                nv_idx += 1;
+            } else {
+                delivered.push(visions[v_idx].clone());
+                v_idx += 1;
+            }
+        }
 
         let mut ooo_island = IslandState::new(format!("ooo-{seed}")).unwrap();
         let mut ooo_seq = 0u64;
-        for (_, _, step) in &delivered {
+        for step in &delivered {
             apply_step(&mut ooo_island, step, &mut ooo_seq);
         }
 
@@ -3029,6 +3098,72 @@ fn seeded_cross_batch_out_of_order_never_more_permissive_than_chronological() {
             }
         }
     }
+
+    // Part D: Full arbitrary Fisher-Yates permutation of ALL events (multi-cell PlaceBench,
+    // single-cell PlaceSingle, and Vision observations on a/b/c without any delivery order
+    // restriction between placements and vision).
+    for seed in 0..1_000u64 {
+        let mut r = Rng::new(seed + 0xDEAD);
+        let mut events = Vec::new();
+        let bench_ts = 20 + u64::from(r.below(8)) * 5;
+        events.push(Step::PlaceBench {
+            id: "m0".into(),
+            at: a,
+            ts: bench_ts,
+        });
+        if r.below(2) == 0 {
+            let single_ts = 20 + u64::from(r.below(8)) * 5;
+            let single_at = if r.below(2) == 0 { c } else { b };
+            events.push(Step::PlaceSingle {
+                id: "s0".into(),
+                at: single_at,
+                ts: single_ts,
+            });
+        }
+        for _ in 0..(4 + r.below(10)) {
+            let ts = 10 + u64::from(r.below(14)) * 5;
+            let state = match r.below(5) {
+                0..=1 => VisionCellState::Empty,
+                2..=3 => VisionCellState::Unknown,
+                _ => VisionCellState::Occupied,
+            };
+            events.push(Step::Vision {
+                at: [a, b, c][r.below(3) as usize],
+                state,
+                ts,
+            });
+        }
+
+        let mut chrono = events.clone();
+        chrono.sort_by_key(|s| (s.ts(), s.kind_order()));
+        let mut chron_island = IslandState::new(format!("full-chron-{seed}")).unwrap();
+        let mut seq = 0u64;
+        for step in &chrono {
+            apply_step(&mut chron_island, step, &mut seq);
+        }
+
+        let mut shuffled = events;
+        for i in (1..shuffled.len()).rev() {
+            let j = r.below((i + 1) as u32) as usize;
+            shuffled.swap(i, j);
+        }
+        let mut ooo_island = IslandState::new(format!("full-ooo-{seed}")).unwrap();
+        let mut ooo_seq = 0u64;
+        for step in &shuffled {
+            apply_step(&mut ooo_island, step, &mut ooo_seq);
+        }
+
+        for pt in [a, b, c] {
+            let chron_cell = chron_island.cell(pt);
+            let ooo_cell = ooo_island.cell(pt);
+            if !matches!(chron_cell, CellState::Empty { .. }) {
+                assert!(
+                    !matches!(ooo_cell, CellState::Empty { .. }),
+                    "seed {seed}: full-permutation out-of-order became Empty at {pt:?} (chron={chron_cell:?}, ooo={ooo_cell:?})\nchrono={chrono:?}\nshuffled={shuffled:?}"
+                );
+            }
+        }
+    }
 }
 
 #[test]
@@ -3039,18 +3174,20 @@ fn island_digest_covers_entity_attributes_and_watermarks() {
     let make =
         |placeable_id: &str, rot: RotationDeg, paint: Vec<Paint>, valid_until: Option<u64>| {
             let mut s = IslandState::new("digest-entity-check").unwrap();
-            s.record_confirmed_placement(
-                &cat,
-                ConfirmedPlacement {
-                    entity_id: "e0".into(),
-                    placeable_id: placeable_id.into(),
-                    at: p,
-                    rotation_deg: rot,
-                    paint,
-                    evidence: confirmed_evidence(1, 20, valid_until),
-                },
-            )
-            .unwrap();
+            assert_recorded(
+                s.record_confirmed_placement(
+                    &cat,
+                    ConfirmedPlacement {
+                        entity_id: "e0".into(),
+                        placeable_id: placeable_id.into(),
+                        at: p,
+                        rotation_deg: rot,
+                        paint,
+                        evidence: confirmed_evidence(1, 20, valid_until),
+                    },
+                )
+                .unwrap(),
+            );
             s
         };
 
@@ -3203,19 +3340,21 @@ fn placement_evidence_exact_expiry_boundary_in_project_and_authorize() {
     assert!(ev.is_fresh_at(100));
     assert!(!ev.is_fresh_at(101));
 
-    island
-        .record_confirmed_placement(
-            &cat,
-            ConfirmedPlacement {
-                entity_id: "brick-exact".into(),
-                placeable_id: "blk_brick".into(),
-                at: anchor,
-                rotation_deg: RotationDeg::D0,
-                paint: vec![],
-                evidence: ev,
-            },
-        )
-        .unwrap();
+    assert_recorded(
+        island
+            .record_confirmed_placement(
+                &cat,
+                ConfirmedPlacement {
+                    entity_id: "brick-exact".into(),
+                    placeable_id: "blk_brick".into(),
+                    at: anchor,
+                    rotation_deg: RotationDeg::D0,
+                    paint: vec![],
+                    evidence: ev,
+                },
+            )
+            .unwrap(),
+    );
 
     // Exact valid_until (t=100): Satisfied & authorized.
     let cand_at_edge = OperationCandidate::project(&bp, &cat, &island, anchor, 100).unwrap();
@@ -3253,4 +3392,475 @@ fn placement_evidence_exact_expiry_boundary_in_project_and_authorize() {
         cand_expired.cells()[0].reason,
         ProjectionReasonCode::EvidenceExpired
     );
+}
+
+#[test]
+fn p2_counterexample_stale_multi_cell_placement_downgrades_non_newer_cells() {
+    let cat = catalog();
+    let a = IslandPoint::new(0, 0, 0);
+    let b = IslandPoint::new(1, 0, 0);
+    let mut bp = ground();
+    bp.fills.clear();
+    bp.bounds = GridBox {
+        min: pt(0, 0, 0),
+        size: dims(2, 1, 1),
+    };
+    bp.entities.push(Entity {
+        uid: "bench-0".into(),
+        placeable_id: "furn_bench_2x1x1".into(),
+        at: pt(0, 0, 0),
+        rotation_deg: RotationDeg::D0,
+        paint: vec![],
+        attach: None,
+        fine_offset: None,
+        support_entity_uid: None,
+    });
+
+    for newer_state in [VisionCellState::Empty, VisionCellState::Occupied] {
+        let mut island = IslandState::new("p2-stale-bench").unwrap();
+        // t=10: both A and B observed Empty.
+        island
+            .apply_vision_batch(&[
+                vision_obs(a, VisionCellState::Empty, 10, Some(200)),
+                vision_obs(b, VisionCellState::Empty, 10, Some(200)),
+            ])
+            .unwrap();
+        // t=25: vision on A arrives before t=20 confirmed placement of bench (A, B).
+        island
+            .apply_vision_observation(vision_obs(a, newer_state, 25, Some(200)))
+            .unwrap();
+
+        let rev_before = island.revision();
+        let outcome = island
+            .record_confirmed_placement(
+                &cat,
+                ConfirmedPlacement {
+                    entity_id: "bench-0".into(),
+                    placeable_id: "furn_bench_2x1x1".into(),
+                    at: a,
+                    rotation_deg: RotationDeg::D0,
+                    paint: vec![],
+                    evidence: confirmed_evidence(1, 20, Some(150)),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            outcome,
+            PlacementOutcome::StaleDowngraded {
+                revision: rev_before + 1
+            },
+            "{newer_state:?}: stale multi-cell confirmation must return StaleDowngraded and bump revision"
+        );
+        assert_eq!(island.revision(), rev_before + 1);
+
+        assert!(
+            island.entity("bench-0").is_none(),
+            "{newer_state:?}: stale confirmation must not register KnownEntity"
+        );
+        // Cell A had t=25 > 20, so A must stay untouched.
+        assert_eq!(island.latest_evidence_at(a), Some(25));
+        match newer_state {
+            VisionCellState::Empty => {
+                assert!(matches!(island.cell(a), CellState::Empty { .. }));
+            }
+            VisionCellState::Occupied => {
+                assert!(matches!(island.cell(a), CellState::OccupiedUnknown { .. }));
+            }
+            VisionCellState::Unknown => unreachable!(),
+        }
+        // Cell B had t=10 <= 20, so B must be downgraded to Unknown at t=20.
+        assert_eq!(
+            island.cell(b),
+            CellState::Unknown { evidence: None },
+            "{newer_state:?}: cell B must be downgraded to Unknown instead of remaining Empty"
+        );
+        assert_eq!(island.latest_evidence_at(b), Some(20));
+
+        // Bench must NOT be authorized for re-placement.
+        let cand = OperationCandidate::project(&bp, &cat, &island, a, 30).unwrap();
+        let ctx = ExecutionContext {
+            blueprint: &bp,
+            catalog: &cat,
+            island: &island,
+            placement_anchor: a,
+            logical_time: 30,
+        };
+        let auth_err = cand
+            .authorize(ExecutionTarget::OfflineSimulation, &ctx)
+            .unwrap_err();
+        let expected_code = match newer_state {
+            VisionCellState::Empty => StateCode::CandidateNeedsVerification.as_str(),
+            VisionCellState::Occupied => StateCode::CandidateHasConflicts.as_str(),
+            VisionCellState::Unknown => unreachable!(),
+        };
+        assert_eq!(
+            auth_err.code, expected_code,
+            "{newer_state:?}: stale bench must not remain buildable"
+        );
+
+        // Delayed Empty at t=15 or t=20 on B must remain blocked by the t=20 watermark;
+        // strictly newer t=21 Empty on B recovers cleanly.
+        for delayed_t in [15u64, 20u64] {
+            island
+                .apply_vision_observation(vision_obs(
+                    b,
+                    VisionCellState::Empty,
+                    delayed_t,
+                    Some(200),
+                ))
+                .unwrap();
+            assert_eq!(island.cell(b), CellState::Unknown { evidence: None });
+            assert_eq!(island.latest_evidence_at(b), Some(20));
+        }
+        island
+            .apply_vision_observation(vision_obs(b, VisionCellState::Empty, 21, Some(200)))
+            .unwrap();
+        assert!(matches!(island.cell(b), CellState::Empty { .. }));
+        assert_eq!(island.latest_evidence_at(b), Some(21));
+    }
+}
+
+#[test]
+fn same_timestamp_confirmed_placement_is_recorded() {
+    let cat = catalog();
+    let a = IslandPoint::new(0, 0, 0);
+    let b = IslandPoint::new(1, 0, 0);
+    let c = IslandPoint::new(5, 0, 0);
+
+    // Single-cell: confirmed_at == latest_evidence_at must succeed as Recorded.
+    let mut single = IslandState::new("same-ts-single").unwrap();
+    single
+        .apply_vision_observation(vision_obs(c, VisionCellState::Empty, 20, Some(200)))
+        .unwrap();
+    let rev = single.revision();
+    let outcome = single
+        .record_confirmed_placement(
+            &cat,
+            ConfirmedPlacement {
+                entity_id: "brick-eq".into(),
+                placeable_id: "blk_brick".into(),
+                at: c,
+                rotation_deg: RotationDeg::D0,
+                paint: vec![],
+                evidence: confirmed_evidence(1, 20, Some(150)),
+            },
+        )
+        .unwrap();
+    assert_eq!(outcome, PlacementOutcome::Recorded { revision: rev + 1 });
+    assert!(single.entity("brick-eq").is_some());
+    assert!(matches!(single.cell(c), CellState::OccupiedKnown(_)));
+    assert_eq!(single.latest_evidence_at(c), Some(20));
+
+    // Multi-cell: anchor at t=10, non-anchor at t=20, confirmed_at == 20 must succeed as Recorded.
+    let mut multi = IslandState::new("same-ts-multi").unwrap();
+    multi
+        .apply_vision_batch(&[
+            vision_obs(a, VisionCellState::Empty, 10, Some(200)),
+            vision_obs(b, VisionCellState::Empty, 20, Some(200)),
+        ])
+        .unwrap();
+    let rev = multi.revision();
+    let outcome = multi
+        .record_confirmed_placement(
+            &cat,
+            ConfirmedPlacement {
+                entity_id: "bench-eq".into(),
+                placeable_id: "furn_bench_2x1x1".into(),
+                at: a,
+                rotation_deg: RotationDeg::D0,
+                paint: vec![],
+                evidence: confirmed_evidence(2, 20, Some(150)),
+            },
+        )
+        .unwrap();
+    assert_eq!(outcome, PlacementOutcome::Recorded { revision: rev + 1 });
+    assert!(multi.entity("bench-eq").is_some());
+    assert!(matches!(multi.cell(a), CellState::OccupiedKnown(_)));
+    assert!(matches!(multi.cell(b), CellState::OccupiedKnown(_)));
+    assert_eq!(multi.latest_evidence_at(a), Some(20));
+    assert_eq!(multi.latest_evidence_at(b), Some(20));
+}
+
+#[test]
+fn stale_check_inspects_non_anchor_footprint_cells() {
+    let cat = catalog();
+    let a = IslandPoint::new(0, 0, 0);
+    let b = IslandPoint::new(1, 0, 0);
+
+    for newer_state in [VisionCellState::Empty, VisionCellState::Occupied] {
+        let mut island = IslandState::new("stale-non-anchor").unwrap();
+        // Anchor A has older evidence (t=10 <= 20), while non-anchor B has strictly newer evidence (t=25 > 20).
+        island
+            .apply_vision_batch(&[
+                vision_obs(a, VisionCellState::Empty, 10, Some(200)),
+                vision_obs(b, newer_state, 25, Some(200)),
+            ])
+            .unwrap();
+        let rev_before = island.revision();
+
+        let outcome = island
+            .record_confirmed_placement(
+                &cat,
+                ConfirmedPlacement {
+                    entity_id: "bench-non-anchor".into(),
+                    placeable_id: "furn_bench_2x1x1".into(),
+                    at: a,
+                    rotation_deg: RotationDeg::D0,
+                    paint: vec![],
+                    evidence: confirmed_evidence(1, 20, Some(150)),
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            outcome,
+            PlacementOutcome::StaleDowngraded {
+                revision: rev_before + 1
+            },
+            "{newer_state:?}: newer evidence on non-anchor cell B must mark placement stale"
+        );
+        assert!(island.entity("bench-non-anchor").is_none());
+        // Anchor A (t=10 <= 20) is downgraded to Unknown at t=20; non-anchor B (t=25 > 20) stays unchanged.
+        assert_eq!(island.cell(a), CellState::Unknown { evidence: None });
+        assert_eq!(island.latest_evidence_at(a), Some(20));
+        assert_eq!(island.latest_evidence_at(b), Some(25));
+        match newer_state {
+            VisionCellState::Empty => {
+                assert!(matches!(island.cell(b), CellState::Empty { .. }));
+            }
+            VisionCellState::Occupied => {
+                assert!(matches!(island.cell(b), CellState::OccupiedUnknown { .. }));
+            }
+            VisionCellState::Unknown => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn stale_multi_cell_placement_edge_cases_and_error_atomicity() {
+    let cat = catalog();
+    let a = IslandPoint::new(0, 0, 0);
+    let b = IslandPoint::new(1, 0, 0);
+
+    // 1. Sibling B has NO prior evidence: stale downgrade still records watermark t=20 on B
+    //    and bumps revision so a later delayed Empty(10) or Empty(20) on B is blocked.
+    let mut unseen_sibling = IslandState::new("stale-unseen-sibling").unwrap();
+    unseen_sibling
+        .apply_vision_observation(vision_obs(a, VisionCellState::Empty, 25, Some(200)))
+        .unwrap();
+    let rev0 = unseen_sibling.revision();
+    let outcome = unseen_sibling
+        .record_confirmed_placement(
+            &cat,
+            ConfirmedPlacement {
+                entity_id: "bench-unseen".into(),
+                placeable_id: "furn_bench_2x1x1".into(),
+                at: a,
+                rotation_deg: RotationDeg::D0,
+                paint: vec![],
+                evidence: confirmed_evidence(1, 20, Some(150)),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        outcome,
+        PlacementOutcome::StaleDowngraded { revision: rev0 + 1 }
+    );
+    assert_eq!(
+        unseen_sibling.cell(b),
+        CellState::Unknown { evidence: None }
+    );
+    assert_eq!(unseen_sibling.latest_evidence_at(b), Some(20));
+
+    // Repeating the same stale confirmation when B is already Unknown at t=20 is a revision no-op.
+    let before_repeat = unseen_sibling.clone();
+    let repeat = unseen_sibling
+        .record_confirmed_placement(
+            &cat,
+            ConfirmedPlacement {
+                entity_id: "bench-unseen".into(),
+                placeable_id: "furn_bench_2x1x1".into(),
+                at: a,
+                rotation_deg: RotationDeg::D0,
+                paint: vec![],
+                evidence: confirmed_evidence(2, 20, Some(150)),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        repeat,
+        PlacementOutcome::StaleDowngraded {
+            revision: before_repeat.revision()
+        }
+    );
+    assert_eq!(unseen_sibling, before_repeat);
+
+    // Delayed Empty(10) on B is rejected because B now carries watermark t=20.
+    unseen_sibling
+        .apply_vision_observation(vision_obs(b, VisionCellState::Empty, 10, Some(200)))
+        .unwrap();
+    assert_eq!(
+        unseen_sibling.cell(b),
+        CellState::Unknown { evidence: None }
+    );
+
+    // 2. Sibling B has equal-timestamp Empty(20): stale downgrade still downgrades B to Unknown(20).
+    let mut eq_sibling = IslandState::new("stale-eq-sibling").unwrap();
+    eq_sibling
+        .apply_vision_batch(&[
+            vision_obs(a, VisionCellState::Empty, 25, Some(200)),
+            vision_obs(b, VisionCellState::Empty, 20, Some(200)),
+        ])
+        .unwrap();
+    let rev0 = eq_sibling.revision();
+    let outcome = eq_sibling
+        .record_confirmed_placement(
+            &cat,
+            ConfirmedPlacement {
+                entity_id: "bench-eq-sib".into(),
+                placeable_id: "furn_bench_2x1x1".into(),
+                at: a,
+                rotation_deg: RotationDeg::D0,
+                paint: vec![],
+                evidence: confirmed_evidence(1, 20, Some(150)),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        outcome,
+        PlacementOutcome::StaleDowngraded { revision: rev0 + 1 }
+    );
+    assert_eq!(eq_sibling.cell(b), CellState::Unknown { evidence: None });
+    assert_eq!(eq_sibling.latest_evidence_at(b), Some(20));
+
+    // 3. Input errors (disallowed rotation, invalid paint, duplicate entity_id, or OccupiedKnown
+    //    at watermark <= confirmed_at) must return Err and leave IslandState completely unchanged,
+    //    even when another footprint cell has strictly newer evidence.
+    let mut err_island = IslandState::new("stale-error-atomic").unwrap();
+    err_island
+        .apply_vision_batch(&[
+            vision_obs(a, VisionCellState::Empty, 25, Some(200)),
+            vision_obs(b, VisionCellState::Empty, 10, Some(200)),
+        ])
+        .unwrap();
+    let placed = err_island
+        .record_confirmed_placement(
+            &cat,
+            ConfirmedPlacement {
+                entity_id: "existing-at-b".into(),
+                placeable_id: "blk_brick".into(),
+                at: b,
+                rotation_deg: RotationDeg::D0,
+                paint: vec![],
+                evidence: confirmed_evidence(1, 15, Some(150)),
+            },
+        )
+        .unwrap();
+    assert!(matches!(placed, PlacementOutcome::Recorded { .. }));
+    let snapshot = err_island.clone();
+
+    // Cell A is stale (25 > 20), cell B is OccupiedKnown at t=15 <= 20 -> CellAlreadyOccupied, unchanged.
+    let err = err_island
+        .record_confirmed_placement(
+            &cat,
+            ConfirmedPlacement {
+                entity_id: "overlap-stale".into(),
+                placeable_id: "furn_bench_2x1x1".into(),
+                at: a,
+                rotation_deg: RotationDeg::D0,
+                paint: vec![],
+                evidence: confirmed_evidence(2, 20, Some(150)),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code, StateCode::CellAlreadyOccupied.as_str());
+    assert_eq!(err_island, snapshot);
+
+    // Duplicate entity_id alongside stale footprint -> DuplicateEntityId, unchanged.
+    let err = err_island
+        .record_confirmed_placement(
+            &cat,
+            ConfirmedPlacement {
+                entity_id: "existing-at-b".into(),
+                placeable_id: "furn_bench_2x1x1".into(),
+                at: a,
+                rotation_deg: RotationDeg::D0,
+                paint: vec![],
+                evidence: confirmed_evidence(3, 20, Some(150)),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code, StateCode::DuplicateEntityId.as_str());
+    assert_eq!(err_island, snapshot);
+
+    // Invalid paint alongside stale footprint -> InvalidPaint, unchanged.
+    let err = err_island
+        .record_confirmed_placement(
+            &cat,
+            ConfirmedPlacement {
+                entity_id: "bad-paint-stale".into(),
+                placeable_id: "furn_bench_2x1x1".into(),
+                at: a,
+                rotation_deg: RotationDeg::D0,
+                paint: vec![Paint {
+                    part: 99,
+                    color: Some("#112233".into()),
+                    pattern: None,
+                }],
+                evidence: confirmed_evidence(4, 20, Some(150)),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code, StateCode::InvalidPaint.as_str());
+    assert_eq!(err_island, snapshot);
+
+    // 4. Stale confirmation overlapping a NEWER OccupiedKnown (t=30 > 20) at B returns
+    //    StaleDowngraded, keeps B's OccupiedKnown intact, and downgrades A (t=10 <= 20) to Unknown(20).
+    let mut newer_known = IslandState::new("stale-over-newer-known").unwrap();
+    newer_known
+        .apply_vision_batch(&[
+            vision_obs(a, VisionCellState::Empty, 10, Some(200)),
+            vision_obs(b, VisionCellState::Empty, 10, Some(200)),
+        ])
+        .unwrap();
+    let placed_b = newer_known
+        .record_confirmed_placement(
+            &cat,
+            ConfirmedPlacement {
+                entity_id: "newer-brick".into(),
+                placeable_id: "blk_brick".into(),
+                at: b,
+                rotation_deg: RotationDeg::D0,
+                paint: vec![],
+                evidence: confirmed_evidence(1, 30, Some(200)),
+            },
+        )
+        .unwrap();
+    assert!(matches!(placed_b, PlacementOutcome::Recorded { .. }));
+    let rev_before = newer_known.revision();
+
+    let outcome = newer_known
+        .record_confirmed_placement(
+            &cat,
+            ConfirmedPlacement {
+                entity_id: "old-bench".into(),
+                placeable_id: "furn_bench_2x1x1".into(),
+                at: a,
+                rotation_deg: RotationDeg::D0,
+                paint: vec![],
+                evidence: confirmed_evidence(2, 20, Some(150)),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        outcome,
+        PlacementOutcome::StaleDowngraded {
+            revision: rev_before + 1
+        }
+    );
+    assert!(newer_known.entity("old-bench").is_none());
+    assert!(newer_known.entity("newer-brick").is_some());
+    assert!(matches!(newer_known.cell(b), CellState::OccupiedKnown(_)));
+    assert_eq!(newer_known.latest_evidence_at(b), Some(30));
+    assert_eq!(newer_known.cell(a), CellState::Unknown { evidence: None });
+    assert_eq!(newer_known.latest_evidence_at(a), Some(20));
 }
