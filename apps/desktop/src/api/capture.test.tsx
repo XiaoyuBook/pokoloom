@@ -250,22 +250,53 @@ it("画面一直解不开时说明，不会一直显示正在载入，顶栏也�
   await waitFor(() => expect(within(screen.getByLabelText("设备状态")).queryByText("正在采集")).toBeNull());
 }, 8000);
 
+it("打开和等首帧用了很久，刚出画面时不说显示不出来", async () => {
+  await show();
+  await backend.push({ phase: "opening", source: "mediaFoundation", generation: 1 });
+  await pause(4000);
+  await backend.push({ phase: "live" });
+  for (let i = 0; i < 10; i++) {
+    expect(screen.queryByText("画面没能显示出来")).toBeNull();
+    expect(within(screen.getByLabelText("设备状态")).queryByText("画面已停")).toBeNull();
+    await pause(100);
+  }
+}, 10_000);
+
+it("离开画面所在的页面后，顶栏不再沿用页面看到的情况", async () => {
+  await show();
+  await backend.live();
+  await waitFor(() => expect(requests()).toBe(1));
+  await answer(frame(1));
+  const bar = () => within(screen.getByLabelText("设备状态"));
+  await waitFor(() => expect(bar().getByText("画面已停")).toBeTruthy(), { timeout: 2500 });
+  await act(async () => {
+    location.hash = "#/settings";
+  });
+  await waitFor(() => expect(screen.queryByLabelText("主机画面")).toBeNull());
+  expect(bar().getByText("正在采集")).toBeTruthy();
+});
+
 it("设备没有释放时，和故障原因一起说明；没有故障时单独说明", async () => {
   await show();
   await backend.live("mediaFoundation");
   await backend.push({ phase: "failed", error: "frames_stopped" });
-  expect(screen.queryByText(/没有及时释放/)).toBeNull();
+  expect(screen.queryByText(/没能确认.*已释放/)).toBeNull();
   await backend.push({ unreleased: true });
   expect(screen.getAllByText(/超过 5 秒没有新画面/).length).toBeGreaterThan(0);
-  expect(screen.getByText(/没有及时释放/).parentElement!.textContent).toMatch(/可能仍被 PokoLoom 占用.*重启 PokoLoom/);
+  expect(screen.getByText(/没能确认.*已释放/).parentElement!.textContent).toMatch(/能正常打开就不用处理.*打不开.*重启 PokoLoom/);
   await backend.push({ phase: "idle", error: null });
-  expect(screen.getByText(/没有及时释放/)).toBeTruthy();
+  expect(screen.getByText(/没能确认.*已释放/)).toBeTruthy();
 });
 
 it("查不到投影窗口属于哪个程序时，说明要用相同权限运行", async () => {
-  backend.groups = [{ kind: "obsWindow", items: [], failed: true }, ...GROUPS.slice(1)];
+  backend.groups = [{ kind: "obsWindow", items: [], failed: true }, ...GROUPS.slice(1).map((group) => ({ ...group, failed: false }))];
   await show();
-  expect(await screen.findByText(/以相同权限运行/)).toBeTruthy();
+  const hint = await screen.findByText(/以相同权限运行/);
+  expect(hint.textContent).not.toMatch(/没能列出/);
+  // 采集卡也没列出时，两件事都要说。
+  backend.groups = [backend.groups[0]!, { kind: "mediaFoundation", items: [], failed: true }];
+  await userEvent.click(screen.getByRole("button", { name: "刷新来源" }));
+  await waitFor(() => expect(hint.textContent).toMatch(/以相同权限运行.*没能列出采集卡（Media Foundation）/));
 });
 
 it("没有画面时鼠标模式仍有位移区，采集开始后改在画面上拖", async () => {
@@ -489,14 +520,14 @@ it("来源 A 释放超时后切到来源 B，虚拟手柄页、设置页和顶�
   await show();
   await backend.live("mediaFoundation");
   await backend.push({ phase: "failed", error: "frames_stopped", unreleased: true });
-  expect(screen.getByText(/没有及时释放/)).toBeTruthy();
+  expect(screen.getByText(/没能确认.*已释放/)).toBeTruthy();
 
   // 切换到来源 B（OBS 窗口）正常出图，unreleased 仍为 true。
   await backend.live("obsWindow");
   await waitFor(() => expect(requests()).toBe(2));
   await answer(frame(1));
   await waitFor(() => expect(screen.getByText(/帧\/秒/)).toBeTruthy());
-  expect(screen.getByText(/没有及时释放/)).toBeTruthy();
+  expect(screen.getByText(/没能确认.*已释放/)).toBeTruthy();
   const statusBar = screen.getByLabelText("设备状态");
   expect(statusBar.textContent).toContain("未释放");
   expect(statusBar.textContent).not.toContain("秘密");
@@ -505,7 +536,7 @@ it("来源 A 释放超时后切到来源 B，虚拟手柄页、设置页和顶�
   // 切到设置页，运行态下同样可见未释放提醒。
   location.hash = "#/settings";
   await screen.findByRole("heading", { level: 1, name: "设备与设置" });
-  expect(screen.getByText(/没有及时释放/)).toBeTruthy();
+  expect(screen.getByText(/没能确认.*已释放/)).toBeTruthy();
   expect(screen.getByLabelText("设备状态").textContent).not.toContain("秘密");
 });
 

@@ -114,6 +114,13 @@ impl DeviceKind {
             Self::EasyCon => EasyCon::check_automation(route, limits),
         }
     }
+    /// What a connection to this board will report in [`Info`].
+    pub fn capabilities(self) -> Capabilities {
+        match self {
+            Self::TwinJoy => TwinJoy::CAPABILITIES,
+            Self::EasyCon => EasyCon::CAPABILITIES,
+        }
+    }
 }
 #[derive(Clone, Debug)]
 pub struct SharedOptions {

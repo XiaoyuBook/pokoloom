@@ -43,6 +43,15 @@ pub enum SourceKind {
     /// 彩条，不是真实画面。
     TestPattern,
 }
+impl SourceKind {
+    /// 占用后别的程序就打不开。窗口可以同时被多个程序采集，没释放也不影响下一次。
+    pub fn is_exclusive(self) -> bool {
+        match self {
+            Self::MediaFoundation | Self::DirectShow => true,
+            Self::ObsWindow | Self::TestPattern => false,
+        }
+    }
+}
 /// 可以打开的来源。标识只留在 Rust 端，不交给界面。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Target {
@@ -183,7 +192,7 @@ pub struct View {
     pub phase: Phase,
     pub source: Option<SourceKind>,
     pub error: Option<&'static str>,
-    /// 有设备没有及时释放，可能仍被本软件占用。与 `error` 无关，换来源后仍保留，
+    /// 有独占的设备没能确认释放，可能仍被本软件占用。与 `error` 无关，换来源后仍保留，
     /// 直到同一台设备重新出画面。
     pub unreleased: bool,
 }
@@ -426,7 +435,7 @@ impl Capture {
         let source = match self.0.backend.open(target) {
             Ok(source) => source,
             // 只能从用掉的时间看出是超时。打开它的线程可能还在驱动里。
-            Err(_) if asked.elapsed() >= Duration::from_millis(OPEN_MS) => {
+            Err(_) if kind.is_exclusive() && asked.elapsed() >= Duration::from_millis(OPEN_MS) => {
                 self.hold(target);
                 return Some("capture_open_timeout");
             }
@@ -451,7 +460,11 @@ impl Capture {
         }
         fault
     }
+    /// 记下没能确认释放的设备。放弃等待之后，驱动线程可能又自己放开了，这里无从得知。
     fn hold(&self, target: &Target) {
+        if !target.kind().is_exclusive() {
+            return;
+        }
         self.update_slot(|slot| {
             if !slot.held.contains(target) {
                 slot.held.push(target.clone());

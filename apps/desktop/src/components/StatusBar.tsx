@@ -1,7 +1,8 @@
-import { describeConnection, describeStop, describeStopButton } from "@pokoloom/virtual-gamepad";
-import type { GamepadSession } from "@pokoloom/virtual-gamepad";
+import { describeConnection, describeRelease, describeStop, describeStopButton } from "@pokoloom/virtual-gamepad";
+import type { GamepadSession, SessionView } from "@pokoloom/virtual-gamepad";
 import { useSyncExternalStore } from "react";
-import type { CaptureController } from "../api";
+import { DEVICES } from "../api";
+import type { CaptureController, DeviceController, DeviceState, GamepadView } from "../api";
 import { describeCapture } from "./CapturePicker";
 
 interface Props {
@@ -56,17 +57,84 @@ export function StatusBar({ gamepad, capture, syncUncertain = false }: Props) {
   );
 }
 
+interface BannerProps {
+  gamepad: GamepadSession;
+  devices?: DeviceController | undefined;
+}
+
+const NOOP_SUBSCRIBE = () => () => {};
+const EMPTY_DEVICES: DeviceState = { available: false, choice: null, view: null };
+const getEmptyDevices = () => EMPTY_DEVICES;
+type UnreleasedBoard = GamepadView["unreleased"][number];
+
+/** 主横幅已经明确涵盖同一块真板（且附带其端口名）时返回该条，避免下方重复显示。 */
+function matchPrimaryUnreleased(
+  view: SessionView,
+  report: ReturnType<typeof describeStop>,
+  raw: GamepadView | null,
+): UnreleasedBoard | null {
+  if (report === null || report.result === "pending") return null;
+  if (view.stop?.phase !== "done" || view.controller.connection === "connecting") return null;
+  const release = raw?.release ?? null;
+  if (release === null || view.controller.release !== release) return null;
+  if (release.generation !== view.controller.generation) return null;
+  if (view.stop.cause !== release.cause || view.stop.result !== release.result) return null;
+  return (
+    raw?.unreleased.find(
+      (one) =>
+        one.latest &&
+        one.device === release.device &&
+        one.cause === release.cause &&
+        one.result === release.result &&
+        one.holdsOnLinkLoss === release.holdsOnLinkLoss,
+    ) ?? null
+  );
+}
+
 /** 急停、断线之后的结果，在任何页面都能看到。 */
-export function StopResultBanner({ gamepad }: { gamepad: GamepadSession }) {
-  const report = describeStop(useSyncExternalStore(gamepad.subscribe, gamepad.getView));
+export function StopResultBanner({ gamepad, devices }: BannerProps) {
+  const view = useSyncExternalStore(gamepad.subscribe, gamepad.getView);
+  const deviceState = useSyncExternalStore(
+    devices ? devices.subscribe : NOOP_SUBSCRIBE,
+    devices ? devices.getDevices : getEmptyDevices,
+  );
+  const report = describeStop(view);
+  const primaryBoard = matchPrimaryUnreleased(view, report, deviceState.view);
   return (
     <div className="pl-app-stop-result" role="alert">
       {report && (
         <p data-result={report.result}>
-          <strong>{report.title}</strong>
+          <strong>
+            {primaryBoard && `「${DEVICES[primaryBoard.device].name}」（${primaryBoard.port}）`}
+            {report.title}
+          </strong>
           {report.next}
         </p>
       )}
+      {deviceState.view && <Unreleased unreleased={deviceState.view.unreleased} covered={primaryBoard} />}
     </div>
   );
+}
+
+/** 之前用过、没有回报过松键的开发板。换了设备也留着。`covered`：已在主横幅带端口显示过。 */
+function Unreleased({
+  unreleased,
+  covered,
+}: {
+  unreleased: readonly UnreleasedBoard[];
+  covered: UnreleasedBoard | null;
+}) {
+  return unreleased
+    .filter((one) => one !== covered)
+    .map((release) => {
+      const { title, next } = describeRelease(release);
+      return (
+        <p key={`${release.device}:${release.port}`} data-result={release.result}>
+          <strong>
+            之前用的「{DEVICES[release.device].name}」（{release.port}），{title}
+          </strong>
+          {next}这块开发板重新连上后不再提醒。
+        </p>
+      );
+    });
 }

@@ -55,6 +55,11 @@ pub const GAMEPAD_ISSUE_CODES: &[&str] = &[
     "device_limits",
     "device_protocol",
     "device_timeout",
+    "device_no_answer",
+    "device_script_running",
+    "device_read_failed",
+    "port_reopen_failed",
+    "limit_too_short",
     "device_stopped",
     "device_internal",
     "link_lost",
@@ -69,6 +74,10 @@ pub const GAMEPAD_ISSUE_CODES: &[&str] = &[
     "input_not_released",
     "closing",
     "page_reloaded",
+    "action_completed",
+    "move_accepted",
+    "action_skipped",
+    "action_interrupted",
 ];
 
 /// 采集画面产生的错误码，与前端 `messages.ts` 严格对齐。

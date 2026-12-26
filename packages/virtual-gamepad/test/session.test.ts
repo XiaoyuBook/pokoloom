@@ -9,7 +9,8 @@ import {
   type StopResult,
 } from "../src/client.ts";
 import { isNeutral } from "../src/input-hub.ts";
-import { MOCK_EASYCON, MockControllerClient, type MockFaults } from "../src/mock-client.ts";
+import { describeStop } from "../src/labels.ts";
+import { MOCK_EASYCON, MOCK_TWINJOY, MockControllerClient, type MockFaults } from "../src/mock-client.ts";
 import {
   DEFAULT_LOCK_MS,
   GamepadSession,
@@ -17,7 +18,6 @@ import {
   STOP_TIMEOUT_MS,
   SUBMIT_TIMEOUT_MS,
 } from "../src/session.ts";
-import { describeStop } from "../src/labels.ts";
 import { fc } from "./replay.ts";
 
 const wait = (ms: number) => vi.advanceTimersByTimeAsync(ms);
@@ -766,6 +766,19 @@ describe("失败与恢复", () => {
     expect(outputIsNeutral(client)).toBe(true);
   });
 
+  it.each([
+    ["invalid", "submitFailed"],
+    ["oppositeDirections", "oppositeDirections"],
+    ["operating", null],
+  ] as const)("提交因 %s 被拒时清空输入并等待中立确认", async (reason, notice) => {
+    const { client, session } = await connected();
+    vi.spyOn(client, "submit").mockResolvedValueOnce({ status: "rejected", reason });
+    session.press("pointer:1", "a");
+    await wait(0);
+    expect(session.getView()).toMatchObject({ ready: false, releasePending: true, notice });
+    expect(isNeutral(session.getView().input)).toBe(true);
+  });
+
   it("凭据被作废后停止提交且不自动抢回控制权", async () => {
     const { client, session } = await connected();
     const reattach = vi.spyOn(client, "reattach");
@@ -776,6 +789,15 @@ describe("失败与恢复", () => {
     await wait(500);
     expect(reattach).not.toHaveBeenCalled();
     expect(session.getView().ready).toBe(false);
+  });
+
+  it("换了设备之后，上一台的急停结果不再显示", async () => {
+    const { client, session } = await connected();
+    await session.emergencyStop();
+    client.setDevice(MOCK_TWINJOY);
+    expect(session.getView().stop).not.toBeNull();
+    client.setDevice(MOCK_EASYCON);
+    expect(session.getView().stop).toBeNull();
   });
 
   it("自动施工占用时清空输入并说明", async () => {
@@ -992,6 +1014,20 @@ describe("急停", () => {
     await session.connect("gamepad");
     await wait(0);
     expect(session.getView()).toMatchObject({ ready: true, stop: null, locks: [] });
+  });
+
+  it.each([
+    [MOCK_EASYCON, true],
+    [MOCK_TWINJOY, false],
+  ])("超过时限没有结果时，按设备断线后会不会松键给出警告（%#）", async (device, holds) => {
+    const client = new RecordingClient(device);
+    const { session } = await connected(client);
+    client.faults.stop = "hang";
+    void session.emergencyStop();
+    await wait(STOP_TIMEOUT_MS);
+    const report = describeStop(session.getView())!;
+    expect(report.result).toBe("unconfirmed");
+    expect(/不会自己松键.*拔掉开发板的电/.test(report.next)).toBe(holds);
   });
 
   it("等待结果时重复按下不会再发一次", async () => {

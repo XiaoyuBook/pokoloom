@@ -38,7 +38,7 @@ export function CaptureScreen({ capture, emphasis, onEmphasis }: Props) {
   const { view } = useSyncExternalStore(capture.subscribe, capture.getState);
   const canvas = useRef<HTMLCanvasElement>(null);
   const capturing = isCapturing(view);
-  const meter = useFrames(capture, canvas, view.generation, capturing);
+  const meter = useFrames(capture, canvas, view.generation, capturing, view.phase === "live");
   const failed = view.phase === "failed";
   // 停止后不留旧画面。出错时留着最后一帧，压暗并说明。
   const shown = capturing || (failed && meter.drawn);
@@ -124,9 +124,15 @@ function useFrames(
   canvas: RefObject<HTMLCanvasElement | null>,
   generation: number,
   capturing: boolean,
+  receiving: boolean,
 ): Meter {
   const [meter, setMeter] = useState(BLANK);
   const visible = useVisible();
+  /** 后端从什么时候起一直说正常。打开设备和等首帧的时间不能算进来。 */
+  const receivingSince = useRef<number | null>(null);
+  useEffect(() => {
+    receivingSince.current = receiving && visible ? performance.now() : null;
+  }, [receiving, visible, generation]);
 
   // 换来源后，旧来源的画面不能留着。
   useEffect(() => {
@@ -145,7 +151,6 @@ function useFrames(
     /** 最新画面不会比这更早采集，本页的时钟。从请求发出时算起，因为不知道路上用了多久。 */
     let takenAt = -Infinity;
     let drawFailed = false;
-    const started = performance.now();
     const arrivals: number[] = [];
 
     const pull = async () => {
@@ -194,6 +199,7 @@ function useFrames(
     // 新鲜程度由页面自己判断，后端或传输卡住时也能发现。
     const timer = setInterval(() => {
       const now = performance.now();
+      const since = receivingSince.current;
       while (arrivals.length > 1 && arrivals[1]! < now - 1000) arrivals.shift();
       const gaps = arrivals.slice(1).map((at, index) => at - arrivals[index]!);
       const span = arrivals.length > 1 ? arrivals.at(-1)! - arrivals[0]! : 0;
@@ -201,7 +207,7 @@ function useFrames(
         const next: Meter = {
           drawn: old.drawn || takenAt > -Infinity,
           fresh: now - takenAt < STALE_MS,
-          blank: takenAt === -Infinity && now - started >= LOADING_MS,
+          blank: takenAt === -Infinity && since !== null && now - since >= LOADING_MS,
           failed: drawFailed,
           fps: span > 0 ? Math.round((gaps.length * 1000) / span) : 0,
           gap: Math.round(Math.max(0, ...gaps)),

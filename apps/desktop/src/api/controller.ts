@@ -8,36 +8,84 @@ import type {
   StopResult,
   SubmitResult,
 } from "@pokoloom/virtual-gamepad";
-import { CONTROLLER_BUTTONS } from "@pokoloom/virtual-gamepad";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { issueMessage } from "../messages";
-import type { Attached, DeviceKind, GamepadView } from "./types";
+// 由 Rust 测试从真实连接里取出，见 src-tauri/tests/gamepad.rs。
+import reported from "./capabilities.json";
+import type { Attached, Capabilities, DeviceKind, GamepadView } from "./types";
 
+const KNOWN = reported as Record<"twinjoy" | "easycon", Capabilities>;
+
+export interface DeviceInfo {
+  readonly label: string;
+  readonly needsPort: boolean;
+  readonly name: string;
+  readonly detail: string;
+  /** 连接前先按这份显示，连接后以设备报告的为准。 */
+  readonly capabilities: Capabilities;
+}
 /** 可以选择的设备。接入新设备时在这里和 Rust 端的 `DeviceKind` 各加一项。 */
-export const DEVICES: Record<DeviceKind, { label: string; needsPort: boolean; device: ControllerDevice }> = {
+export const DEVICES: Record<DeviceKind, DeviceInfo> = {
   twinjoy: {
     label: "TwinJoy 开发板",
     needsPort: true,
-    device: {
-      name: "TwinJoy",
-      detail: "一对 Joy-Con 2",
-      simulated: false,
-      // 连接后以设备报告的能力为准。
-      capabilities: { buttons: CONTROLLER_BUTTONS, modes: ["gamepad", "pointer"] },
-    },
+    name: "TwinJoy",
+    detail: "一对 Joy-Con 2",
+    capabilities: KNOWN.twinjoy,
   },
-  simulated: {
-    label: "模拟设备（不连接硬件）",
+  easycon: {
+    label: "伊机控开发板（EasyCon）",
+    needsPort: true,
+    name: "伊机控",
+    detail: "普通手柄",
+    capabilities: KNOWN.easycon,
+  },
+  simulatedTwinjoy: {
+    label: "模拟 TwinJoy（不连接硬件）",
     needsPort: false,
-    device: {
-      name: "模拟 TwinJoy",
-      detail: "按键不会发到任何主机",
-      simulated: true,
-      capabilities: { buttons: CONTROLLER_BUTTONS, modes: ["gamepad", "pointer"] },
-    },
+    name: "模拟 TwinJoy",
+    detail: "按键不会发到任何主机",
+    capabilities: KNOWN.twinjoy,
+  },
+  simulatedEasycon: {
+    label: "模拟伊机控（不连接硬件）",
+    needsPort: false,
+    name: "模拟伊机控",
+    detail: "按键不会发到任何主机",
+    capabilities: KNOWN.easycon,
   },
 };
+
+const KIND_KEY = "pokoloom.gamepad.device";
+/** 只记设备类型。端口名每次都要重新选，也不保存。 */
+function loadChoice(): DeviceChoice | null {
+  try {
+    const kind = localStorage.getItem(KIND_KEY);
+    return kind !== null && Object.hasOwn(DEVICES, kind) ? { kind: kind as DeviceKind, port: null } : null;
+  } catch {
+    return null;
+  }
+}
+function saveChoice(choice: DeviceChoice | null): void {
+  try {
+    if (choice) localStorage.setItem(KIND_KEY, choice.kind);
+    else localStorage.removeItem(KIND_KEY);
+  } catch {
+    // 存不下时只在本次运行中生效。
+  }
+}
+
+function describeDevice(kind: DeviceKind, capabilities: Capabilities): ControllerDevice {
+  const { name, detail, needsPort } = DEVICES[kind];
+  const { unsupportedReason, buttons, modes, holdsOnLinkLoss } = capabilities;
+  return {
+    name,
+    detail,
+    simulated: !needsPort,
+    capabilities: { buttons, modes, holdsOnLinkLoss, ...(unsupportedReason && { unsupportedReason }) },
+  };
+}
 
 export interface DeviceChoice {
   readonly kind: DeviceKind;
@@ -66,7 +114,7 @@ const describe = (code: string): string => {
 
 /**
  * 手动控制通道的桌面实现。连接由 Rust 端持有，这里只转发命令、整理状态。
- * 从不自动连接：选好设备后由用户点「连接」。端口名只留在内存里，不保存。
+ * 从不自动连接：选好设备后由用户点「连接」。
  */
 export class DeviceController implements ControllerClient {
   readonly #available = isTauri();
@@ -80,7 +128,7 @@ export class DeviceController implements ControllerClient {
   /** 已为哪一代连接重新取过状态。 */
   #refetched = 0;
   #pendingConnect: PendingConnect | null = null;
-  #choice: DeviceChoice | null = null;
+  #choice = loadChoice();
   #broken = false;
   #state: ControllerState;
   #devices: DeviceState;
@@ -102,6 +150,7 @@ export class DeviceController implements ControllerClient {
   select(choice: DeviceChoice | null): void {
     if (this.#isLive()) return;
     this.#choice = choice;
+    saveChoice(choice);
     this.#emit();
   }
 
@@ -118,7 +167,7 @@ export class DeviceController implements ControllerClient {
 
   /** 仅本次调用成功建立并发布新代 `connected` 后才 resolve；失败、取消或被覆盖必须 reject。 */
   async connect(mode: ControlMode): Promise<void> {
-    if (!this.#choice || !this.#chosenDevice()) throw new Error("没有选择设备");
+    if (!this.#choice || !this.#isChosen()) throw new Error("没有选择设备");
     this.#rejectPending("连接已被新的尝试覆盖");
     const { kind, port } = this.#choice;
     const baseGen = this.#view?.generation ?? 0;
@@ -148,7 +197,7 @@ export class DeviceController implements ControllerClient {
     await this.#end(false);
   }
 
-  emergencyStop(): Promise<StopResult> {
+  emergencyStop(): Promise<StopResult | null> {
     return this.#end(true);
   }
 
@@ -171,9 +220,9 @@ export class DeviceController implements ControllerClient {
   }
 
   /** 先发出、再取结果：发出这一步不等待设备，也不会排在后面的命令之后。 */
-  async #end(emergency: boolean): Promise<StopResult> {
+  async #end(emergency: boolean): Promise<StopResult | null> {
     await invoke("gamepad_end", { emergency });
-    return invoke<StopResult>("gamepad_ended");
+    return invoke<StopResult | null>("gamepad_ended");
   }
 
   async #start(): Promise<void> {
@@ -260,33 +309,35 @@ export class DeviceController implements ControllerClient {
     return this.#view?.connection === "connecting" || this.#view?.connection === "connected";
   }
 
-  /** 已选好、可以连接的设备。 */
-  #chosenDevice(): ControllerDevice | null {
-    if (!this.#choice) return null;
-    const { needsPort, device } = DEVICES[this.#choice.kind];
-    return needsPort && this.#choice.port === null ? null : device;
+  /** 已选好、可以连接。 */
+  #isChosen(): boolean {
+    return this.#choice !== null && (this.#choice.port !== null || !DEVICES[this.#choice.kind].needsPort);
+  }
+
+  /** 正在说的是哪种设备：有连接时是连着的那个，没有时是选中的那个。 */
+  #kind(): DeviceKind | null {
+    const used = this.#view?.device ?? null;
+    return this.#isLive() ? used : (this.#choice?.kind ?? used);
   }
 
   #buildState(): ControllerState {
     const view = this.#view;
-    let device = this.#chosenDevice();
-    if (view?.device && this.#isLive()) {
-      const known = DEVICES[view.device].device;
-      const { unsupportedReason, ...reported } = view.capabilities ?? {
-        ...known.capabilities,
-        unsupportedReason: null,
-      };
-      device = { ...known, capabilities: { ...reported, ...(unsupportedReason && { unsupportedReason }) } };
-    }
-    const code = view?.error ?? null;
+    const kind = this.#kind();
+    const live = this.#isLive();
+    const usable = kind !== null && (live || this.#isChosen());
+    // 换了设备类型，上一种的状态、结果和错误都不再显示。关窗时的提醒由 Rust 端负责，不受影响。
+    const same = view?.device === kind;
+    const release = view?.release?.device === kind ? view.release : null;
+    const code = (same && view?.error) || null;
     return {
       ...(view ? { connection: view.connection, generation: view.generation, mode: view.mode } : IDLE),
+      ...(!same && { connection: "disconnected" }),
       attachment: this.#attachment,
       operating: view?.operating ?? false,
       occupied: view?.occupied ?? false,
       locks: view?.locks ?? [],
-      device,
-      release: view?.release ?? null,
+      device: usable ? describeDevice(kind, (live && view?.capabilities) || DEVICES[kind].capabilities) : null,
+      release,
       error: !this.#available
         ? "浏览器里只能看界面，连接设备需要桌面软件。"
         : this.#broken

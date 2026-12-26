@@ -324,6 +324,25 @@ describe("状态显示", () => {
     expect(screen.getByRole("region", { name: "本地输入" })).toBeDefined();
   });
 
+  it("oppositeDirections 被拒期间只说明本地清空并等待中立确认，接受中立后撤下等待句且不宣告已松开", async () => {
+    await open(MOCK_EASYCON);
+    vi.spyOn(client, "submit")
+      .mockResolvedValueOnce({ status: "rejected", reason: "oppositeDirections" })
+      .mockResolvedValue({ status: "accepted" });
+    down("KeyO");
+    await settle();
+    const pendingText = document.body.textContent ?? "";
+    expect(pendingText).toContain("这个设备不能同时按住相反的方向");
+    expect(pendingText).toContain("已清除本地输入，正在等待设备确认（仅指控制端接收中立快照）");
+    expect(pendingText).not.toContain("已松开");
+    expect(pendingText.match(/已清除本地输入/g)).toHaveLength(1);
+    await settle(100);
+    const settledText = document.body.textContent ?? "";
+    expect(settledText).toContain("这个设备不能同时按住相反的方向，已清除本地输入和锁定。");
+    expect(settledText).not.toContain("正在等待设备确认");
+    expect(settledText).not.toContain("已松开");
+  });
+
   it("未连接时急停禁用并写明原因", () => {
     const { container } = render(<VirtualGamepad session={session} />);
     expect((key("急停未连接") as HTMLButtonElement).disabled).toBe(true);
@@ -370,12 +389,18 @@ describe("状态显示", () => {
 
   it("断线后会一直按着键的设备，事先提醒，断线时给出更重的警告", async () => {
     await open(MOCK_EASYCON);
-    expect(screen.getByText(/断线后不会自己松键/)).toBeTruthy();
+    expect(screen.getByText(/断线后会一直按着最后的键/)).toBeTruthy();
     act(() => client.dropLink());
-    expect(screen.getByRole("alert").textContent).toContain("连接中断：按键很可能还按着");
+    expect(screen.getByRole("alert").textContent).toMatch(/连接中断：按键很可能还按着.*拔掉开发板的电/);
+    cleanup();
+    await open(MOCK_EASYCON);
+    client.faults.stop = "hostWritten";
+    await act(async () => void (await session.emergencyStop()));
+    expect(screen.getByRole("alert").textContent).toMatch(/松键指令已写出.*不会自己松键/);
+    expect(screen.getByRole("alert").textContent).not.toMatch(/已确认/);
     cleanup();
     await open(MOCK_TWINJOY);
-    expect(screen.queryByText(/断线后不会自己松键/)).toBeNull();
+    expect(screen.queryByText(/断线后会一直按着/)).toBeNull();
     act(() => client.dropLink());
     expect(screen.getByRole("alert").textContent).toContain("连接中断：无法确认是否松键");
   });
@@ -388,7 +413,11 @@ describe("状态显示", () => {
     expect(text).not.toContain("已松开");
   });
 
-  it("连接中急停失败仍在 connecting 时仍显示无法确认告警与断电指引", async () => {
+  it.each([
+    [MOCK_TWINJOY, "急停：无法确认是否松键", "请立即断开设备电源"],
+    [MOCK_EASYCON, "急停：按键很可能还按着", "请立即拔掉开发板的电"],
+  ])("连接中急停失败仍在 connecting 时仍显示无法确认告警与断电指引（%#）", async (device, title, advice) => {
+    client.setDevice(device);
     client.faults.latencyMs = 500;
     client.faults.stop = "error";
     render(<VirtualGamepad session={session} />);
@@ -396,8 +425,8 @@ describe("状态显示", () => {
     fireEvent.click(key("急停松键并停用"));
     await settle(250);
     const alert = screen.getByRole("alert");
-    expect(alert.textContent).toContain("急停：无法确认是否松键");
-    expect(alert.textContent).toContain("请立即断开设备电源");
+    expect(alert.textContent).toContain(title);
+    expect(alert.textContent).toContain(advice);
   });
 
   it("设备不支持的按键与模式禁用并说明原因", async () => {

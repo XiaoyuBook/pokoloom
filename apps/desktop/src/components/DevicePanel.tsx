@@ -24,7 +24,9 @@ export function DevicePanel({ devices }: { devices: DeviceController }) {
   return (
     <section className="pl-app-device" aria-label="设备选择">
       {!live && <DevicePicker devices={devices} />}
-      {view?.connection === "connected" && view.host && <p>主机：{describeHost(view.host)}</p>}
+      {view?.connection === "connected" && (
+        <p>主机：{view.host ? describeHost(view.host) : "这个设备不报告主机状态，按键有没有生效要看游戏画面"}</p>
+      )}
       {view?.connection === "connected" && view.capabilities && (
         <HostActions
           devices={devices}
@@ -117,6 +119,12 @@ function DevicePicker({ devices }: { devices: DeviceController }) {
           </button>
         </>
       )}
+      {choice && DEVICES[choice.kind].capabilities.holdsOnLinkLoss && (
+        <p className="pl-app-device-warning">
+          <strong>断线后会一直按着最后的键。</strong>
+          结束时先按「断开」或「急停」，再拔线。意外断线时，立即拔掉开发板的电。松键只能确认指令已写出，请以游戏画面为准。
+        </p>
+      )}
       <p className="pl-app-hint" role="status">
         {!choice
           ? "选好设备后点「连接」。软件不会自动连接任何设备。"
@@ -138,10 +146,11 @@ interface HostActionsProps {
   disabled: boolean;
 }
 
-/** 都会影响与主机的连接，先说明后果再执行。不用模态框，急停始终按得到。 */
+/** 设备没有的操作也列出来，但不能点。都会影响与主机的连接，先说明后果再执行。不用模态框，急停始终按得到。 */
 function HostActions({ devices, actions, disabled }: HostActionsProps) {
   const [asking, setAsking] = useState<string | null>(null);
   const [result, setResult] = useState<string | null>(null);
+  const missing = Object.keys(HOST_ACTIONS).some((action) => !actions.includes(action));
   const run = async (action: string) => {
     setAsking(null);
     setResult(null);
@@ -157,21 +166,20 @@ function HostActions({ devices, actions, disabled }: HostActionsProps) {
     <details>
       <summary>设备操作</summary>
       <div className="pl-app-answers">
-        {actions
-          .filter((action) => Object.hasOwn(HOST_ACTIONS, action))
-          .map((action) => (
-            <button
-              key={action}
-              type="button"
-              className="pl-app-button pl-app-secondary"
-              disabled={disabled}
-              aria-pressed={asking === action}
-              onClick={() => setAsking(asking === action ? null : action)}
-            >
-              {HOST_ACTIONS[action]!.label}
-            </button>
-          ))}
+        {Object.entries(HOST_ACTIONS).map(([action, { label }]) => (
+          <button
+            key={action}
+            type="button"
+            className="pl-app-button pl-app-secondary"
+            disabled={disabled || !actions.includes(action)}
+            aria-pressed={asking === action}
+            onClick={() => setAsking(asking === action ? null : action)}
+          >
+            {label}
+          </button>
+        ))}
       </div>
+      {missing && <p>灰色的操作这个设备不支持，请在主机或开发板上完成。</p>}
       {asking && (
         <div className="pl-app-device-ask" role="group" aria-label={`确认${HOST_ACTIONS[asking]!.label}`}>
           <p>{HOST_ACTIONS[asking]!.effect}执行前会先尝试松开全部按键和锁定，并等待固件确认。</p>

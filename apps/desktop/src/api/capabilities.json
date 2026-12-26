@@ -1,0 +1,74 @@
+{
+  "easycon": {
+    "bestRelease": "hostWritten",
+    "buttons": [
+      "up",
+      "down",
+      "left",
+      "right",
+      "a",
+      "b",
+      "x",
+      "y",
+      "l",
+      "r",
+      "zl",
+      "zr",
+      "minus",
+      "plus",
+      "home",
+      "capture",
+      "ls",
+      "rs"
+    ],
+    "holdsOnLinkLoss": true,
+    "hostActions": [],
+    "modes": [
+      "gamepad"
+    ],
+    "unsupportedReason": "EasyCon 没有这些按键，没有鼠标模式，没有体感"
+  },
+  "twinjoy": {
+    "bestRelease": "firmwareProcessed",
+    "buttons": [
+      "up",
+      "down",
+      "left",
+      "right",
+      "a",
+      "b",
+      "x",
+      "y",
+      "l",
+      "r",
+      "zl",
+      "zr",
+      "minus",
+      "plus",
+      "home",
+      "capture",
+      "c",
+      "ls",
+      "rs",
+      "leftSl",
+      "leftSr",
+      "rightSl",
+      "rightSr"
+    ],
+    "holdsOnLinkLoss": false,
+    "hostActions": [
+      "wake",
+      "pause",
+      "connect",
+      "gripLeft",
+      "gripBoth",
+      "gripRight",
+      "regroup"
+    ],
+    "modes": [
+      "gamepad",
+      "pointer"
+    ],
+    "unsupportedReason": null
+  }
+}

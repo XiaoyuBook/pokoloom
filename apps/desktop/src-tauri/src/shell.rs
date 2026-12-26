@@ -10,9 +10,7 @@ use crate::asset_pack::AssetPack;
 use crate::capture::{self, Capture, SourceGroup, Wanted};
 use crate::close::{CloseGuard, CloseRequest};
 use crate::error_codes::DesktopIssueCode;
-use crate::gamepad::{
-    Attached, DeviceKind, Gamepad, Mode, Release, ReleaseReport, Submitted, View,
-};
+use crate::gamepad::{Attached, DeviceKind, Gamepad, Mode, Release, Submitted, Unreleased, View};
 use crate::workspace::{Failure, OpenOutcome, SaveOutcome, Workspace};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -34,12 +32,89 @@ pub trait Closing: Send + Sync + 'static {
     fn emit_close_check(&self, token: u64);
     /// 有没保存的改动或状态不明时询问，返回选中按钮的文字，直接关掉提示时为空。
     fn ask_discard(&self, description: &str) -> Option<String>;
-    /// 没能确认松键，提醒断电。
-    fn warn_not_released(&self);
+    /// 不能确定按键已松开，提醒用户看画面或断电。
+    fn warn_not_released(&self, warning: &Warning);
     /// 真正关掉窗口，没关成时返回 false。
     fn destroy(&self) -> bool;
 }
 
+/// 关窗时的提醒。窗口一关就再也没有别的提示了，所以要说清楚是哪一台、怎么办。
+#[derive(Debug, PartialEq, Eq)]
+pub struct Warning {
+    pub title: &'static str,
+    pub text: String,
+    pub button: &'static str,
+}
+/// 提醒关闭后的去向：退出窗口，或中止本次关闭并留在窗口。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseAction {
+    Exit,
+    Stay,
+}
+
+/// 每台固件没有回报过松键的设备一份提醒，最要紧的在前。断线后不会自己松键的设备说得更重。
+pub fn close_warnings(mut devices: Vec<Unreleased>) -> Vec<Warning> {
+    devices.retain(|device| device.report.result != Release::FirmwareProcessed);
+    devices.sort_by_key(|Unreleased { report, .. }| {
+        (
+            report.result == Release::HostWritten,
+            !report.holds_on_link_loss,
+        )
+    });
+    devices
+        .iter()
+        .map(|device| close_warning_for(device, CloseAction::Exit))
+        .collect()
+}
+fn close_warning_for(Unreleased { port, report }: &Unreleased, action: CloseAction) -> Warning {
+    let (title, advice, exit_button, stay_button) = match (report.result, report.holds_on_link_loss)
+    {
+        (Release::HostWritten, false) => (
+            "不能确定按键已松开",
+            "松键指令已写出，但固件没有回应。请看游戏画面，如果还在动，断开设备电源，再关闭这个提示。",
+            "看过了，退出",
+            "看过了，返回",
+        ),
+        (Release::HostWritten, true) => (
+            "请看一眼游戏画面",
+            "松键指令已写出，但这种开发板不会回报有没有执行，断开后也不会自己松键。如果画面还在动，\
+             请拔掉开发板的电，再关闭这个提示。",
+            "看过了，退出",
+            "看过了，返回",
+        ),
+        (Release::Unconfirmed | Release::FirmwareProcessed, false) => (
+            "无法确认是否松键",
+            "设备可能仍按着键。请立即断开设备电源，再关闭这个提示。",
+            "已断电，退出",
+            "已断电，返回",
+        ),
+        (Release::Unconfirmed | Release::FirmwareProcessed, true) => (
+            "按键很可能还按着",
+            "这种开发板断开后不会自己松键，会一直按下去。请立即拔掉开发板的电，再关闭这个提示。",
+            "已拔电，退出",
+            "已拔电，返回",
+        ),
+    };
+    let name = match report.device {
+        DeviceKind::Twinjoy => " TwinJoy",
+        DeviceKind::Easycon => "伊机控开发板",
+        DeviceKind::SimulatedTwinjoy | DeviceKind::SimulatedEasycon => "模拟设备",
+    };
+    let (button, tail) = match action {
+        CloseAction::Exit => (exit_button, ""),
+        CloseAction::Stay => (stay_button, "本次未关闭窗口。"),
+    };
+    let subject = if port.is_empty() {
+        name.trim_start().to_owned()
+    } else {
+        format!("{port} 上的{name}")
+    };
+    Warning {
+        title,
+        text: format!("{subject}：{advice}{tail}"),
+        button,
+    }
+}
 /// 当前素材包。每次选择都换一个编号，界面拿旧编号读不到新文件夹。
 #[derive(Default)]
 struct PackSlot {
@@ -51,7 +126,7 @@ struct CloseState {
     guard: CloseGuard,
     pending_window: Option<Arc<dyn Closing>>,
     cancel_timeout: Option<mpsc::Sender<()>>,
-    warned_release: Option<ReleaseReport>,
+    warned_unreleased: Vec<Unreleased>,
     check_timeout: Duration,
 }
 impl CloseState {
@@ -60,7 +135,7 @@ impl CloseState {
             guard: CloseGuard::default(),
             pending_window: None,
             cancel_timeout: None,
-            warned_release: None,
+            warned_unreleased: Vec::new(),
             check_timeout,
         }
     }
@@ -88,6 +163,35 @@ fn not_released(code: &str) -> Failure {
         file_name: String::new(),
         code: code.to_owned(),
         detail: String::new(),
+    }
+}
+
+fn release_severity(result: Release) -> u8 {
+    match result {
+        Release::FirmwareProcessed => 0,
+        Release::HostWritten => 1,
+        Release::Unconfirmed => 2,
+    }
+}
+fn already_warned(warned: &[Unreleased], candidate: &Unreleased) -> bool {
+    warned.iter().any(|prev| {
+        prev.port == candidate.port
+            && prev.report.device == candidate.report.device
+            && prev.report.generation == candidate.report.generation
+            && release_severity(prev.report.result) >= release_severity(candidate.report.result)
+    })
+}
+
+/// 关闭流程异常退出时放开，否则窗口再也关不掉。
+struct ReopenOnPanic<'a>(&'a Shell);
+impl Drop for ReopenOnPanic<'_> {
+    fn drop(&mut self) {
+        if thread::panicking() {
+            let mut state = lock(&self.0.close);
+            state.guard.reopen();
+            state.pending_window = None;
+            self.0.sync_gate(&state);
+        }
     }
 }
 
@@ -204,6 +308,10 @@ impl Shell {
     pub fn gamepad_attach(&self) -> Attached {
         self.gamepad.attach()
     }
+    /// 窗口重新获得焦点。
+    pub fn focused(&self) {
+        self.gamepad.shown();
+    }
     pub fn gamepad_submit(&self, snapshot: serde_json::Value) -> Submitted {
         self.gamepad.submit(snapshot)
     }
@@ -231,7 +339,7 @@ impl Shell {
     pub fn gamepad_end(&self, emergency: bool) {
         self.gamepad.end(emergency);
     }
-    pub fn gamepad_ended(&self) -> Release {
+    pub fn gamepad_ended(&self) -> Option<Release> {
         self.gamepad.ended()
     }
     pub fn gamepad_ports(&self) -> Result<Vec<String>, &'static str> {
@@ -380,13 +488,22 @@ impl Shell {
     /// 先停止自动施工（若正在占用）或暂停手动输入，再完成未保存确认，最后松键并断开设备。
     /// 用户选「返回」时保留改动；普通手动连接会保持连接，自动施工则保持停用不自动恢复。
     fn run_ask_and_close(&self, window: Arc<dyn Closing>, description: &'static str) {
+        let _reopen = ReopenOnPanic(self);
         // 弹窗期间暂停手动输入并清空按键，但不断开连接，也不阻塞串口；
         // 若自动施工正在占用设备，弹系统提示前先停止施工并确认松键，绝不在施工进行中遮挡急停。
         let hold = self.gamepad.suspend_input();
-        if let Some(release) = self.gamepad.stop_automation_if_occupied()
-            && release != Release::FirmwareProcessed
+        if let Some(stopped) = self.gamepad.stop_automation_if_occupied()
+            && !stopped.reached_best
         {
-            window.warn_not_released();
+            let seen = already_warned(&lock(&self.close).warned_unreleased, &stopped.unreleased);
+            if !seen {
+                let warning = close_warning_for(&stopped.unreleased, CloseAction::Stay);
+                window.warn_not_released(&warning);
+                let mut state = lock(&self.close);
+                if !already_warned(&state.warned_unreleased, &stopped.unreleased) {
+                    state.warned_unreleased.push(stopped.unreleased);
+                }
+            }
             let mut state = lock(&self.close);
             state.guard.reopen();
             state.pending_window = None;
@@ -415,12 +532,13 @@ impl Shell {
         drop(hold);
     }
     fn finish_closing(&self, window: Arc<dyn Closing>) {
-        let release = self.gamepad.shut_down();
-        if !matches!(release, None | Some(Release::FirmwareProcessed)) {
-            let report = self.gamepad.last_release();
-            window.warn_not_released();
-            if let Some(report) = report {
-                lock(&self.close).warned_release = Some(report);
+        let _reopen = ReopenOnPanic(self);
+        let unreleased = self.gamepad.shut_down();
+        for (device, warning) in self.unwarned_close_warnings(unreleased) {
+            window.warn_not_released(&warning);
+            let mut state = lock(&self.close);
+            if !already_warned(&state.warned_unreleased, &device) {
+                state.warned_unreleased.push(device);
             }
         }
         // 松键优先于释放采集设备。
@@ -432,29 +550,40 @@ impl Shell {
             self.sync_gate(&state);
         }
     }
+    fn unwarned_close_warnings(&self, mut devices: Vec<Unreleased>) -> Vec<(Unreleased, Warning)> {
+        let warned = lock(&self.close).warned_unreleased.clone();
+        devices.retain(|device| {
+            device.report.result != Release::FirmwareProcessed && !already_warned(&warned, device)
+        });
+        devices.sort_by_key(|Unreleased { report, .. }| {
+            (
+                report.result == Release::HostWritten,
+                !report.holds_on_link_loss,
+            )
+        });
+        devices
+            .into_iter()
+            .map(|device| {
+                let warning = close_warning_for(&device, CloseAction::Exit);
+                (device, warning)
+            })
+            .collect()
+    }
     /// 不经过窗口关闭的退出也要先松键，且不丢弃未确认松键的结果。
-    pub fn exit(&self) -> Option<Release> {
+    pub fn exit(&self) -> Vec<Unreleased> {
         self.exit_with(|_| {})
     }
-    /// 退出并在存在未曾提醒过的未确认松键结果时调用 `warn`。
-    pub fn exit_with(&self, warn: impl FnOnce(Release)) -> Option<Release> {
-        let release = self.gamepad.shut_down();
-        if let Some(result) = release
-            && result != Release::FirmwareProcessed
-        {
-            let report = self.gamepad.last_release();
-            let already_warned = {
-                let state = lock(&self.close);
-                report.is_some() && state.warned_release == report
-            };
-            if !already_warned {
-                warn(result);
-                if let Some(report) = report {
-                    lock(&self.close).warned_release = Some(report);
-                }
+    /// 退出并在存在未曾提醒过的未确认松键结果时逐台调用 `warn`。
+    pub fn exit_with(&self, mut warn: impl FnMut(&Warning)) -> Vec<Unreleased> {
+        let unreleased = self.gamepad.shut_down();
+        for (device, warning) in self.unwarned_close_warnings(unreleased.clone()) {
+            warn(&warning);
+            let mut state = lock(&self.close);
+            if !already_warned(&state.warned_unreleased, &device) {
+                state.warned_unreleased.push(device);
             }
         }
         self.capture.shut_down();
-        release
+        unreleased
     }
 }

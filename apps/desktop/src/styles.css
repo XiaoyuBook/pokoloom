@@ -258,6 +258,7 @@ summary { width: max-content; cursor: pointer; }
 }
 .pl-app-device-picker .pl-app-button { align-self: end; }
 .pl-app-device-picker .pl-app-hint { flex-basis: 100%; }
+.pl-app-device-warning,
 .pl-app-capture-held {
   flex-basis: 100%;
   padding: 8px 12px;

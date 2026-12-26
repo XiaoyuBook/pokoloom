@@ -38,6 +38,26 @@ const ISSUES: Record<string, Message> = {
   device_limits: { title: "设备不支持当前的上限设置", fix: "请反馈此问题，并附上设备固件版本。" },
   device_protocol: { title: "设备的回应无法识别", fix: "确认选对了端口。选对了仍出现时，重启开发板再连接。" },
   device_timeout: { title: "设备没有及时回应", fix: "检查连接线，或重启开发板后再连接。" },
+  device_no_answer: {
+    title: "这个端口上没有设备回应",
+    fix: "已试过全部通信速率。确认设备类型和端口都选对了，开发板已通电并刷好固件，再重新连接。游戏画面若在动，请立即拔掉开发板的电。",
+  },
+  device_script_running: {
+    title: "开发板正在运行自己的脚本，不接受任何输入",
+    fix: "松键也不会执行。先停掉板载脚本或重启开发板，再重新连接。游戏画面若在动，请立即拔掉开发板的电。",
+  },
+  device_read_failed: {
+    title: "读不到设备的回应",
+    fix: "已停止控制并尝试松键。检查连接线或换一个 USB 口，再重新连接。",
+  },
+  port_reopen_failed: {
+    title: "换通信速率时没能重新打开串口",
+    fix: "检查连接线，确认没有其他程序占用这个串口，再重新连接。",
+  },
+  limit_too_short: {
+    title: "动作时长上限太短，这个设备来不及按下",
+    fix: "调大放置时的按住时长和单次移动时长上限，再重新连接。",
+  },
   device_stopped: { title: "设备已停止控制", fix: "需要继续时重新连接。" },
   device_internal: { title: "控制程序出错", fix: "已停止控制。看游戏画面确认没有按键按着，再重新连接。" },
   link_lost: { title: "与设备的连接中断", fix: "检查连接线，刷新后重选端口再连接。" },
@@ -58,6 +78,11 @@ const ISSUES: Record<string, Message> = {
   },
   closing: { title: "窗口正在关闭", fix: "完成或取消关闭提示后再操作。" },
   page_reloaded: { title: "页面已重新载入", fix: "刚才的操作已取消，请在新页面重新发起。" },
+  // 自动施工一次动作的结果
+  action_completed: { title: "动作已做完，松键指令已写出", fix: "看画面确认结果。" },
+  move_accepted: { title: "设备已接受指针位移", fix: "看画面确认指针的位置。" },
+  action_skipped: { title: "剩余时间不足，这次没有按下", fix: "看画面确认位置没有变，再重新执行这一步。" },
+  action_interrupted: { title: "动作中途停止", fix: "不能确定有没有生效。看画面核对这一格，再决定是否继续。" },
   // 采集画面
   window_minimized: { title: "OBS 窗口已最小化", fix: "最小化时没有画面。还原窗口后重新开始，窗口可以被其他窗口挡住。" },
   window_closed: { title: "OBS 窗口已关闭", fix: "在 OBS 里重新打开窗口投影，刷新来源后再开始。" },
@@ -70,8 +95,8 @@ const ISSUES: Record<string, Message> = {
   frames_stopped: { title: "超过 5 秒没有新画面，已停止采集", fix: "确认主机没有休眠、OBS 仍在运行，再重新开始。" },
   source_outdated: { title: "来源列表已经变化", fix: "刷新来源后重选。" },
   capture_not_released: {
-    title: "采集设备没有及时释放",
-    fix: "它可能仍被 PokoLoom 占用，再打开会失败，也会影响 OBS。遇到时请重启 PokoLoom。",
+    title: "没能确认采集设备是否已释放",
+    fix: "能正常打开就不用处理；PokoLoom 或 OBS 打不开它时，再重启 PokoLoom。",
   },
   capture_open_timeout: { title: "打开设备超过 5 秒没有回应", fix: "检查采集卡的连接线，或改用 OBS 窗口。" },
   capture_internal: { title: "采集画面出错", fix: "重新开始。反复出现时请反馈。" },

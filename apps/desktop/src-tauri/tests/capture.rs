@@ -1,8 +1,7 @@
 //! 用彩条和注入的故障驱动真实的采集线程，不接触本机设备。
 
-use input_port::port::{
-    ConnectError, DeviceKind as PortDevice, InputPort, ManualGrant, SharedOptions,
-};
+use input_port::easycon::sim::{Injection as EasyFault, SimEasyCon};
+use input_port::port::{ConnectError, InputPort, ManualGrant, SharedOptions};
 use input_port::sim::{Injection, SimLink};
 use pokoloom_desktop::capture::{
     Backend, Capture, Listing, Phase, SourceKind, SystemBackend, Target, View, Wanted,
@@ -146,11 +145,19 @@ impl Rig {
         }
     }
     fn start(&self) -> u64 {
+        self.start_from(1, 0)
+    }
+    fn start_from(&self, group: usize, item: usize) -> u64 {
         let groups = self.capture.sources();
-        self.capture
-            .start(groups[1].items[0].id)
-            .unwrap()
-            .generation
+        let id = groups[group].items[item].id;
+        self.capture.start(id).unwrap().generation
+    }
+    fn until_unreleased(&self) {
+        let start = Instant::now();
+        while !self.capture.state().unreleased {
+            assert!(start.elapsed() < ms(3000), "没有提醒设备没释放");
+            thread::sleep(ms(2));
+        }
     }
     fn until(&self, phase: Phase) -> View {
         let start = Instant::now();
@@ -305,11 +312,7 @@ fn a_device_that_is_not_released_is_always_reported() {
             assert_eq!(rig.until(Phase::Failed).error, Some("frames_stopped"));
             Some("frames_stopped")
         };
-        let start = Instant::now();
-        while !rig.capture.state().unreleased {
-            assert!(start.elapsed() < ms(3000), "没有提醒设备没释放");
-            thread::sleep(ms(2));
-        }
+        rig.until_unreleased();
         let view = rig.capture.state();
         let phase = if stop_first {
             Phase::Idle
@@ -336,6 +339,45 @@ fn a_device_that_is_not_released_is_always_reported() {
         assert!(!rig.until(Phase::Live).unreleased);
         assert!(rig.capture.shut_down());
     }
+}
+
+/// 只有同一台设备重新出画面才算放开了：换别的设备、重新打开但没有画面都不算。
+#[test]
+fn only_a_picture_from_the_same_device_clears_the_reminder() {
+    let rig = Rig::new();
+    rig.bench.stubborn.store(true, SeqCst);
+    rig.start_from(1, 0);
+    rig.until(Phase::Live);
+    rig.capture.stop();
+    rig.until_unreleased();
+    rig.bench.stubborn.store(false, SeqCst);
+    // 另一台正常出画面。
+    rig.start_from(1, 1);
+    assert!(rig.until(Phase::Live).unreleased);
+    // 原来那台打开了，但一直没有画面。
+    *rig.bench.fault.lock().unwrap() = Fault::NoFramesAfter(0);
+    rig.start_from(1, 0);
+    assert!(rig.until(Phase::Waiting).unreleased);
+    assert!(rig.until(Phase::Stalled).unreleased);
+    *rig.bench.fault.lock().unwrap() = Fault::None;
+    rig.start_from(1, 0);
+    assert!(!rig.until(Phase::Live).unreleased);
+}
+
+/// 窗口可以同时被多个程序采集，测试画面不占设备，没释放都不必提醒。
+#[test]
+fn only_exclusive_devices_are_worth_a_reminder() {
+    use SourceKind::{DirectShow, MediaFoundation, ObsWindow, TestPattern};
+    let exclusive = [ObsWindow, MediaFoundation, DirectShow, TestPattern].map(|k| k.is_exclusive());
+    assert_eq!(exclusive, [false, true, true, false]);
+    let rig = Rig::new();
+    rig.bench.stubborn.store(true, SeqCst);
+    rig.start_from(2, 0);
+    rig.until(Phase::Live);
+    rig.capture.stop();
+    rig.until(Phase::Idle);
+    assert!(!rig.capture.state().unreleased);
+    rig.bench.stubborn.store(false, SeqCst);
 }
 
 /// 打开设备超时后，打开它的线程还在驱动里，设备同样可能被本软件占着。
@@ -522,60 +564,94 @@ fn sources_must_come_from_the_latest_listing() {
     assert_eq!(rig.capture.state().phase, Phase::Idle);
 }
 
-struct Board(SimLink);
+enum Board {
+    Twinjoy(SimLink),
+    Easycon(SimLink<SimEasyCon>),
+}
 impl gamepad::Backend for Board {
     fn ports(&self) -> io::Result<Vec<String>> {
         Ok(Vec::new())
     }
-    fn open(&self, _: DeviceKind, _: &str) -> Result<(InputPort, ManualGrant), ConnectError> {
+    fn open(&self, kind: DeviceKind, _: &str) -> Result<(InputPort, ManualGrant), ConnectError> {
         let options = SharedOptions {
-            device: PortDevice::TwinJoy,
+            device: kind.board(),
             port: String::new(),
             automation: None,
         };
-        InputPort::connect_shared_with(options, self.0.transport(), self.0.clone())
+        match self {
+            Self::Twinjoy(link) => {
+                InputPort::connect_shared_with(options, link.transport(), link.clone())
+            }
+            Self::Easycon(link) => {
+                InputPort::connect_shared_with(options, link.transport(), link.clone())
+            }
+        }
     }
 }
-/// 采集驱动卡死、打开设备卡死、界面不停地取画面时，急停都在平时的时限内完成。
+/// 采集驱动卡死、打开设备卡死、界面不停地取画面时，TwinJoy 与伊机控（9600 慢速）急停都在时限内完成。
 #[test]
 fn a_blocked_picture_never_delays_the_emergency_stop() {
-    for hang_while_opening in [false, true] {
-        let rig = Rig::new();
-        *rig.bench.fault.lock().unwrap() = Fault::StallAfter(5);
-        rig.bench.hold.store(hang_while_opening, SeqCst);
-        let generation = rig.start();
-        if !hang_while_opening {
-            rig.until(Phase::Stalled);
-        }
-        let link = SimLink::realtime(ms(15));
-        let pad = Gamepad::new(Board(link.clone()), |_| {});
-        pad.connect(DeviceKind::Twinjoy, String::new(), Mode::Gamepad)
-            .unwrap();
-        while pad.state().connection == gamepad::Phase::Connecting {
-            thread::sleep(ms(1));
-        }
-        let done = AtomicBool::new(false);
-        thread::scope(|scope| {
-            for _ in 0..4 {
-                scope.spawn(|| {
-                    while !done.load(SeqCst) {
-                        drop(rig.ask(generation, 5));
-                    }
-                });
+    for easycon in [false, true] {
+        for hang_while_opening in [false, true] {
+            let rig = Rig::new();
+            *rig.bench.fault.lock().unwrap() = Fault::StallAfter(5);
+            rig.bench.hold.store(hang_while_opening, SeqCst);
+            let generation = rig.start();
+            if !hang_while_opening {
+                rig.until(Phase::Stalled);
             }
-            thread::sleep(ms(50));
-            let start = Instant::now();
-            pad.request_end(EndCause::EmergencyStop);
-            let sent = start.elapsed();
-            let result = pad.ended();
-            let took = start.elapsed();
-            done.store(true, SeqCst);
-            assert_eq!(result, Release::FirmwareProcessed);
-            assert!(sent < ms(20) && took < ms(500), "{sent:?} {took:?}");
-        });
-        link.inject(Injection::Unplug);
-        rig.bench.hold.store(false, SeqCst);
-        assert!(rig.capture.shut_down());
+            let (kind, expected, limit, pad, cleanup): (_, _, _, _, Box<dyn FnOnce()>) = if easycon
+            {
+                let link = SimLink::realtime_with(SimEasyCon::new(9_600, ms(15)));
+                let pad = Gamepad::new(Board::Easycon(link.clone()), |_| {});
+                (
+                    DeviceKind::Easycon,
+                    Release::HostWritten,
+                    ms(1500),
+                    pad,
+                    Box::new(move || link.inject(EasyFault::Unplug)),
+                )
+            } else {
+                let link = SimLink::realtime(ms(15));
+                let pad = Gamepad::new(Board::Twinjoy(link.clone()), |_| {});
+                (
+                    DeviceKind::Twinjoy,
+                    Release::FirmwareProcessed,
+                    ms(500),
+                    pad,
+                    Box::new(move || link.inject(Injection::Unplug)),
+                )
+            };
+            pad.connect(kind, String::new(), Mode::Gamepad).unwrap();
+            while pad.state().connection == gamepad::Phase::Connecting {
+                thread::sleep(ms(1));
+            }
+            let done = AtomicBool::new(false);
+            thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(|| {
+                        while !done.load(SeqCst) {
+                            drop(rig.ask(generation, 5));
+                        }
+                    });
+                }
+                thread::sleep(ms(50));
+                let start = Instant::now();
+                pad.request_end(EndCause::EmergencyStop);
+                let sent = start.elapsed();
+                let result = pad.ended();
+                let took = start.elapsed();
+                done.store(true, SeqCst);
+                assert_eq!(result, Some(expected), "easycon={easycon}");
+                assert!(
+                    sent < ms(20) && took < limit,
+                    "easycon={easycon} sent={sent:?} took={took:?}"
+                );
+            });
+            cleanup();
+            rig.bench.hold.store(false, SeqCst);
+            assert!(rig.capture.shut_down());
+        }
     }
 }
 
