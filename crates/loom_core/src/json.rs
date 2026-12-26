@@ -135,7 +135,7 @@ impl<'de> Visitor<'de> for Strict<'_> {
 }
 
 // Same word boundary as the Catalog tool: e.g. .svg? is forbidden, .svg_name is not.
-fn forbidden(text: &str) -> bool {
+pub(crate) fn forbidden(text: &str) -> bool {
     const MEDIA: &[&str] = &[
         "png", "jpg", "jpeg", "webp", "gif", "svg", "bmp", "ico", "glb", "gltf", "obj", "fbx",
         "dae", "mp4", "webm", "wav", "mp3", "ogg",

@@ -40,6 +40,8 @@ jobs:
           key: cargo-workspace-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-workspace-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-
       - run: cargo fmt --all --check
+      - if: ${{ !cancelled() }}
+        run: cargo build --locked --release -p loom_core
       # Report clippy and test results even when an earlier check fails; the job still fails.
       - if: ${{ !cancelled() }}
         run: cargo clippy --workspace --all-targets --locked -- -D warnings

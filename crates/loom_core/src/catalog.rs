@@ -43,13 +43,22 @@ fn required_nullable<'de, D: serde::Deserializer<'de>, T: Deserialize<'de>>(
 }
 
 /// Only the strict loader can construct this immutable, validated snapshot.
-#[derive(Debug, Clone, PartialEq, Serialize)]
-#[serde(transparent)]
-pub struct Catalog(CatalogData);
+#[derive(Debug, Clone, PartialEq)]
+pub struct Catalog {
+    data: CatalogData,
+    content_digest: crate::digest::ContentDigest,
+}
+
+impl Serialize for Catalog {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        self.data.serialize(serializer)
+    }
+}
+
 impl std::ops::Deref for Catalog {
     type Target = CatalogData;
     fn deref(&self) -> &Self::Target {
-        &self.0
+        &self.data
     }
 }
 
@@ -226,7 +235,7 @@ fn require(ok: bool, code: IssueCode, context: &str) -> Check {
 fn schema(ok: bool, context: &str) -> Check {
     require(ok, IssueCode::SchemaKeyMismatch, context)
 }
-fn blank(s: &str) -> bool {
+pub(crate) fn blank(s: &str) -> bool {
     s.trim().is_empty()
 }
 pub(crate) fn valid_id(id: &str) -> bool {
@@ -425,14 +434,20 @@ impl Catalog {
                 }
             }
         }
-        let data = serde_json::from_value(raw)
+        let data: CatalogData = serde_json::from_value(raw)
             .map_err(|e| CatalogError::format(IssueCode::SchemaKeyMismatch, e.to_string()))?;
-        let catalog = Catalog(data);
+        let catalog = Catalog {
+            content_digest: crate::digest::digest_catalog_data(&data),
+            data,
+        };
         catalog.validate()?;
         Ok(catalog)
     }
     pub fn placeable(&self, id: &str) -> Option<&Placeable> {
         self.placeables.iter().find(|p| p.id == id)
+    }
+    pub fn content_digest(&self) -> crate::digest::ContentDigest {
+        self.content_digest
     }
     pub fn validate(&self) -> Check {
         schema(

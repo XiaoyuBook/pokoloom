@@ -305,6 +305,12 @@ impl Blueprint {
         out.push('\n');
         Ok(out)
     }
+    pub fn effective_anchor(&self) -> &Point {
+        self.anchor.as_ref().unwrap_or(&self.bounds.min)
+    }
+    pub fn content_digest(&self) -> crate::digest::ContentDigest {
+        crate::digest::digest_blueprint(self)
+    }
     /// If some errors are not listed, the last one has the code `errors_truncated`.
     pub fn validate(&self, catalog: &Catalog) -> Result<Vec<EntryCapability>, Vec<BlueprintError>> {
         let report = self.diagnose(catalog);
@@ -400,14 +406,7 @@ impl Blueprint {
             // Never echo user-controlled identifiers in an error path: a huge
             // uid must not amplify the diagnostic payload.
             let path = format!("entities[{i}]");
-            if e.uid.is_empty()
-                || e.uid.len() > MAX_UID_BYTES
-                || !e
-                    .uid
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
-                || !seen.insert(&e.uid)
-            {
+            if !is_valid_uid(&e.uid) || !seen.insert(&e.uid) {
                 errors.push(BlueprintError::new(
                     IssueCode::InvalidUid,
                     format!("{path}.uid"),
@@ -684,32 +683,47 @@ fn entry_capability(
         reasons,
     }
 }
+pub(crate) fn is_valid_uid(uid: &str) -> bool {
+    !uid.is_empty()
+        && uid.len() <= MAX_UID_BYTES
+        && uid
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'_' | b'-'))
+}
+
+pub(crate) fn check_paint_entry(
+    x: &Paint,
+    p: Option<&Placeable>,
+    seen: &mut BTreeSet<u32>,
+) -> Option<(IssueCode, &'static str)> {
+    if x.part == 0 || !seen.insert(x.part) {
+        Some((
+            IssueCode::PaintPartInvalid,
+            "invalid or duplicate paint part",
+        ))
+    } else if x.color.is_none() && x.pattern.is_none() {
+        Some((IssueCode::PaintEmpty, "color or pattern is required"))
+    } else if x.color.as_ref().is_some_and(|s| !is_hex_color(s)) {
+        Some((IssueCode::PaintColorInvalid, "color must be #RRGGBB"))
+    } else if x.pattern.as_ref().is_some_and(String::is_empty) {
+        Some((IssueCode::PaintPatternInvalid, "pattern must not be empty"))
+    } else if p.is_some_and(|p| {
+        (x.color.is_some() && !p.paint_parts.contains(&x.part))
+            || (x.pattern.is_some() && !p.pattern_parts.contains(&x.part))
+    }) {
+        Some((
+            IssueCode::PaintSlotInvalid,
+            "part does not support the requested color or pattern",
+        ))
+    } else {
+        None
+    }
+}
+
 fn validate_paint(paint: &[Paint], p: Option<&Placeable>, path: &str, errors: &mut Errors) {
     let mut seen = BTreeSet::new();
     for (i, x) in paint.iter().enumerate() {
-        let reason = if x.part == 0 || !seen.insert(x.part) {
-            Some((
-                IssueCode::PaintPartInvalid,
-                "invalid or duplicate paint part",
-            ))
-        } else if x.color.is_none() && x.pattern.is_none() {
-            Some((IssueCode::PaintEmpty, "color or pattern is required"))
-        } else if x.color.as_ref().is_some_and(|s| !is_hex_color(s)) {
-            Some((IssueCode::PaintColorInvalid, "color must be #RRGGBB"))
-        } else if x.pattern.as_ref().is_some_and(String::is_empty) {
-            Some((IssueCode::PaintPatternInvalid, "pattern must not be empty"))
-        } else if p.is_some_and(|p| {
-            (x.color.is_some() && !p.paint_parts.contains(&x.part))
-                || (x.pattern.is_some() && !p.pattern_parts.contains(&x.part))
-        }) {
-            Some((
-                IssueCode::PaintSlotInvalid,
-                "part does not support the requested color or pattern",
-            ))
-        } else {
-            None
-        };
-        if let Some((code, message)) = reason {
+        if let Some((code, message)) = check_paint_entry(x, p, &mut seen) {
             errors.push(BlueprintError::new(
                 code,
                 format!("{path}.paint[{i}]"),
