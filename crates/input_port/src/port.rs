@@ -43,7 +43,17 @@ pub trait Clock: Send + Sync + 'static {
     /// The calling thread is about to block until the worker has news (`true`),
     /// or there is news for everyone who does (`false`). Only a simulated clock
     /// needs to know: its time must not pass while the two still talk.
+    ///
+    /// Called with an internal lock held. It must return at once and must not
+    /// call back into this port, its leases or its handles.
     fn waiting(&self, _blocked: bool) {}
+    /// The calling thread left its wait without necessarily waking other
+    /// waiters (for example, after a wait timed out). Only a simulated clock
+    /// needs to clear that thread's registration.
+    ///
+    /// Called with an internal lock held. It must return at once and must not
+    /// call back into this port, its leases or its handles.
+    fn wait_ended(&self) {}
 }
 pub struct SystemClock;
 impl Clock for SystemClock {
@@ -339,6 +349,7 @@ impl Shared {
                 .wait_timeout(progress, left)
                 .unwrap_or_else(PoisonError::into_inner)
                 .0;
+            self.time.clock.wait_ended();
         }
     }
     fn wait_closed(&self, timeout: Duration) -> Option<Closed> {

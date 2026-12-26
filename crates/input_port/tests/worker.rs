@@ -1,8 +1,9 @@
 //! Real worker thread, simulated board, virtual time. Nothing here waits for a
-//! guessed duration: `advance` returns when the worker is quiescent.
+//! guessed duration: `advance` returns when the worker is quiescent. Where a
+//! second caller is involved, `settled` tells that its request is on the way.
 //! Replay a property failure with INPUT_SEED=<decimal>.
 mod common;
-use common::{PERIOD, Random, Trap, Trapped, Traps, ms};
+use common::{PERIOD, Random, Trap, Trapped, Traps, during, ms, settled};
 use input_port::{
     policy::*,
     port::*,
@@ -72,6 +73,14 @@ impl Rig {
         let traps = Traps::default();
         let port = connect(&link, &traps, route).unwrap();
         let lease = port.acquire().unwrap();
+        (Self { link, traps, port }, lease)
+    }
+    /// The worker stands still unless `during`, `advance` or `turn` runs it.
+    fn in_step(route: Route) -> (Self, Lease) {
+        let link = SimLink::manual(PERIOD).in_step();
+        let traps = Traps::default();
+        let port = during(&link, || connect(&link, &traps, route)).unwrap();
+        let lease = during(&link, || port.acquire()).unwrap();
         (Self { link, traps, port }, lease)
     }
     fn advance(&self, n: u64) {
@@ -207,41 +216,40 @@ fn release_during_settled_audit_does_not_center() {
 
 #[test]
 fn nudge_release_during_delayed_audit_clears_residual_motion() {
-    let (r, lease) = Rig::new(Route::Mouse);
+    let (r, lease) = Rig::in_step(Route::Mouse);
     let _ = r.port.take_pointer_asleep_hint();
     r.advance(990);
     assert_eq!(
-        lease.nudge(NUDGE).unwrap().wait().outcome,
+        during(&r.link, || lease.nudge(NUDGE).unwrap().wait()).outcome,
         Outcome::MoveAccepted
     );
     r.link.inject(Injection::Delay(ms(100)));
     r.advance(12);
     assert_eq!(r.trace().last(), Some(&Observed::Query));
-    let ready = Arc::new(Barrier::new(2));
     thread::scope(|scope| {
-        let waiter = ready.clone();
-        let h = scope.spawn(move || {
-            waiter.wait();
-            lease.release()
-        });
-        ready.wait();
+        let h = scope.spawn(move || lease.release());
+        assert!(!settled(&r.link, &h));
         for _ in 0..5 {
             r.advance(10);
+            assert!(!settled(&r.link, &h));
         }
-        assert_eq!(r.port.acquire().unwrap_err(), Error::Busy);
+        assert_eq!(
+            during(&r.link, || r.port.acquire()).unwrap_err(),
+            Error::Busy
+        );
         r.advance(60);
         assert_eq!(h.join().unwrap(), Ok(()));
     });
     assert!(r.port.take_pointer_asleep_hint());
     let mark = r.link.with_device(|d| d.samples().len());
-    let next = r.port.acquire().unwrap();
+    let next = during(&r.link, || r.port.acquire()).unwrap();
     r.advance(300);
     r.link.with_device(|d| {
         assert!(!d.samples()[mark..].is_empty());
         assert!(d.samples()[mark..].iter().all(|s| s.displacement == (0, 0)));
     });
-    next.release().unwrap();
-    let _ = r.port.close();
+    during(&r.link, || next.release()).unwrap();
+    let _ = during(&r.link, || r.port.close());
 }
 
 #[test]
@@ -319,36 +327,183 @@ fn steering_ends_by_itself_when_the_caller_never_returns() {
 }
 #[test]
 fn request_during_status_check_is_deferred_not_refused() {
-    let (r, lease) = Rig::new(Route::Controller);
+    let (r, lease) = Rig::in_step(Route::Controller);
     r.link.inject(Injection::Delay(ms(100)));
     r.advance(1000);
     assert_eq!(r.trace().last(), Some(&Observed::Query));
+    let before = r.trace().len();
+    let reply_at = r.link.now() + ms(100);
+    let reply_due = r.link.with_device(SimDevice::now) + ms(100);
     thread::scope(|scope| {
         let waiting = scope.spawn(|| lease.steer(stick(100)));
+        assert!(!settled(&r.link, &waiting));
         // The reply is still withheld, so the request cannot have been sent.
         r.advance(50);
+        assert!(!settled(&r.link, &waiting));
+        assert_eq!(r.trace().len(), before);
         assert_eq!(r.trace().last(), Some(&Observed::Query));
         r.advance(60);
         let action = waiting.join().unwrap().unwrap();
+        let after_reply = r.trace()[before..].to_vec();
+        let non_neutral = after_reply
+            .iter()
+            .filter(|op| matches!(op, Observed::Dual(c) if *c != Controls::default()))
+            .count();
+        assert_eq!(non_neutral, 1, "{after_reply:?}");
+        assert_eq!(
+            after_reply,
+            [Observed::Dual(Controls {
+                key: None,
+                stick: (55, -10),
+            })]
+        );
         r.advance(200);
-        assert_eq!(action.wait().outcome, Outcome::Completed);
+        let receipt = action.wait();
+        assert_eq!(receipt.outcome, Outcome::Completed);
+        let trace = r.trace();
+        let after = &trace[before..];
+        let first_neutral = after
+            .iter()
+            .position(|op| *op == ZERO)
+            .unwrap_or_else(|| panic!("expected neutral release frame in {after:?}"));
+        assert!(
+            after[first_neutral + 1..]
+                .iter()
+                .all(|op| !matches!(op, Observed::Dual(c) if *c != Controls::default())),
+            "non-neutral frame after release: {after:?}"
+        );
+        let first = receipt
+            .first_active_frame_written_at
+            .expect("first active frame written");
+        assert!(
+            first >= reply_at,
+            "first active frame {first:?} preceded status check reply {reply_at:?}"
+        );
+        r.link.with_device(|d| {
+            assert!(
+                d.samples()
+                    .iter()
+                    .filter(|s| s.at < reply_due)
+                    .all(|s| s.controls == Controls::default())
+            );
+        });
     });
+    during(&r.link, || drop(r.port));
 }
 #[test]
 fn stop_drops_a_deferred_request() {
-    let (r, lease) = Rig::new(Route::Controller);
+    let (r, lease) = Rig::in_step(Route::Controller);
     r.link.inject(Injection::Delay(ms(100)));
     r.advance(1000);
     let before = r.trace().len();
     thread::scope(|scope| {
         let waiting = scope.spawn(|| lease.steer(stick(100)));
+        assert!(!settled(&r.link, &waiting));
         r.advance(10);
+        assert!(!settled(&r.link, &waiting));
         r.port.stop_handle().request();
         r.advance(500);
         assert_eq!(waiting.join().unwrap().unwrap_err(), Error::Closed);
     });
     assert_eq!(r.trace()[before..], [ZERO, Observed::Center]);
     assert_eq!(r.closed().reason, CloseReason::Stopped);
+}
+#[test]
+fn stop_after_status_check_before_first_frame_commit_writes_no_non_neutral_frame() {
+    let (r, lease) = Rig::in_step(Route::Controller);
+    r.link.inject(Injection::Delay(ms(100)));
+    r.advance(1000);
+    assert_eq!(r.trace().last(), Some(&Observed::Query));
+    let before_trace = r.trace().len();
+    let before = Arc::new(Barrier::new(2));
+    let after = Arc::new(Barrier::new(2));
+    r.traps.arm_gate(before.clone(), after.clone());
+    let started = thread::scope(|scope| {
+        let waiting = scope.spawn(|| lease.steer(stick(100)));
+        assert!(!settled(&r.link, &waiting));
+        // Still waiting for the status check reply; the commit barrier must not fire yet.
+        r.advance(50);
+        assert!(!settled(&r.link, &waiting));
+        assert_eq!(r.trace().len(), before_trace);
+        let link = r.link.clone();
+        let advancer = scope.spawn(move || link.advance(ms(60)));
+        before.wait();
+        r.port.stop_handle().request();
+        after.wait();
+        advancer.join().unwrap();
+        waiting.join().unwrap()
+    });
+    let action = started.expect("deferred request was accepted once audit finished");
+    r.advance(200);
+    let receipt = action.wait();
+    assert_eq!(receipt.outcome, Outcome::Interrupted);
+    assert_eq!(receipt.first_active_frame_written_at, None);
+    assert_eq!(receipt.release, StopResult::FirmwareProcessed);
+    let tail = r.trace()[before_trace..].to_vec();
+    let active = tail
+        .iter()
+        .filter(|op| matches!(op, Observed::Dual(c) if *c != Controls::default()))
+        .count();
+    assert_eq!(active, 0, "{tail:?}");
+    assert_eq!(tail, [ZERO, Observed::Center]);
+    assert_eq!(r.closed().reason, CloseReason::Stopped);
+    assert_eq!(r.closed().release, StopResult::FirmwareProcessed);
+    r.assert_silent();
+}
+#[test]
+fn wait_closed_timeout_clears_waiting_registration() {
+    let (r, lease) = Rig::in_step(Route::Controller);
+    // Minimal counterexample: a timed wait expiring naturally while the worker
+    // is parked must not leave `is_waiting` stuck true.
+    let tid = thread::scope(|scope| {
+        let waiting = scope.spawn(|| r.port.wait_closed(ms(5)));
+        let id = waiting.thread().id();
+        assert_eq!(waiting.join().unwrap(), None);
+        id
+    });
+    assert!(!r.link.is_waiting(tid));
+
+    // Property across boundary durations (0 ms poll and short real timeouts).
+    for timeout_ms in [0, 1, 5, 10] {
+        let tid = thread::scope(|scope| {
+            let waiting = scope.spawn(|| r.port.wait_closed(ms(timeout_ms)));
+            let id = waiting.thread().id();
+            assert_eq!(waiting.join().unwrap(), None);
+            id
+        });
+        assert!(!r.link.is_waiting(tid), "timeout_ms={timeout_ms}");
+    }
+
+    // `during()`/`settled()` must terminate cleanly when a timed wait expires.
+    assert_eq!(during(&r.link, || r.port.wait_closed(ms(5))), None);
+
+    // Expiring one timed wait must clear only its own thread registration and
+    // must not clobber another thread that is still blocked waiting.
+    let (r2, lease2) = Rig::in_step(Route::Controller);
+    r2.link.inject(Injection::Delay(ms(100)));
+    r2.advance(1000);
+    thread::scope(|scope| {
+        let deferred = scope.spawn(|| lease2.steer(stick(100)));
+        let deferred_tid = deferred.thread().id();
+        assert!(!settled(&r2.link, &deferred));
+        assert!(r2.link.is_waiting(deferred_tid));
+
+        let short = scope.spawn(|| r2.port.wait_closed(ms(5)));
+        let short_tid = short.thread().id();
+        assert_eq!(short.join().unwrap(), None);
+
+        assert!(!r2.link.is_waiting(short_tid));
+        assert!(r2.link.is_waiting(deferred_tid));
+
+        r2.advance(110);
+        let action = deferred.join().unwrap().unwrap();
+        r2.advance(200);
+        assert_eq!(action.wait().outcome, Outcome::Completed);
+    });
+    during(&r2.link, || drop(r2.port));
+    drop(lease2);
+    during(&r.link, || drop(r.port));
+    drop(lease);
 }
 #[test]
 fn stop_interrupts_and_is_idempotent() {

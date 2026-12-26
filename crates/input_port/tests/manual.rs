@@ -1,7 +1,8 @@
 //! Manual control through the real worker thread, on a simulated board in
-//! virtual time. Replay a property failure with INPUT_SEED=<decimal>.
+//! virtual time. The two threads take turns, except where a test is about real
+//! time. Replay a property failure with INPUT_SEED=<decimal>.
 mod common;
-use common::{PERIOD, Random, Trap, Trapped, Traps, ms};
+use common::{PERIOD, Random, Trap, Trapped, Traps, during, ms, settled};
 use input_port::{
     manual::*,
     policy::{Button, Limits, Route, Stick},
@@ -30,33 +31,6 @@ struct Rig {
     port: InputPort,
     grant: ManualGrant,
 }
-/// Runs a blocking call while virtual time moves on, if it needs that.
-fn during<T: Send>(link: &SimLink, call: impl FnOnce() -> T + Send) -> T {
-    thread::scope(|scope| {
-        let ready = Arc::new(Barrier::new(2));
-        let child_ready = Arc::clone(&ready);
-        let call = scope.spawn(move || {
-            child_ready.wait();
-            call()
-        });
-        ready.wait();
-        // Let the worker observe the command at the current virtual instant
-        // before advancing time; this avoids startup-dependent jitter.
-        link.advance(Duration::ZERO);
-        let watchdog = Instant::now() + Duration::from_secs(10);
-        loop {
-            let patience = Instant::now() + ms(20);
-            while !call.is_finished() && Instant::now() < patience {
-                thread::sleep(Duration::from_micros(200))
-            }
-            if call.is_finished() {
-                return call.join().unwrap();
-            }
-            assert!(Instant::now() < watchdog, "manual call watchdog expired");
-            link.advance(ms(5));
-        }
-    })
-}
 fn limits() -> Limits {
     Limits {
         place_button: Button::R,
@@ -67,17 +41,40 @@ fn limits() -> Limits {
         mouse_gain: 240,
     }
 }
+/// A stop may need virtual time, which nobody would move during the drop.
+impl Drop for Rig {
+    fn drop(&mut self) {
+        if !thread::panicking() {
+            self.port.stop_handle().request();
+            self.advance(1700);
+        }
+    }
+}
 impl Rig {
+    /// `link` has to be in step.
     fn on(link: SimLink) -> Self {
         let traps = Traps::default();
+        let connected = during(&link, || Self::connect(&link, &traps));
+        Self::with(link, traps, connected)
+    }
+    /// The worker runs on its own, for a test that is about real time.
+    fn unsynchronized() -> (Self, ManualLease) {
+        let (link, traps) = (SimLink::manual(PERIOD), Traps::default());
+        let connected = Self::connect(&link, &traps);
+        let r = Self::with(link, traps, connected);
+        let lease = r.port.acquire_manual(&r.grant).unwrap();
+        (r, lease)
+    }
+    fn connect(link: &SimLink, traps: &Traps) -> (InputPort, ManualGrant) {
         let transport = Trapped(link.transport(), traps.clone(), link.clone());
         let options = SharedOptions {
             device: DeviceKind::TwinJoy,
             port: "sim".into(),
             automation: Some((Route::Mouse, limits())),
         };
-        let (port, grant) =
-            InputPort::connect_shared_with(options, transport, link.clone()).unwrap();
+        InputPort::connect_shared_with(options, transport, link.clone()).unwrap()
+    }
+    fn with(link: SimLink, traps: Traps, (port, grant): (InputPort, ManualGrant)) -> Self {
         Self {
             link,
             traps,
@@ -86,7 +83,7 @@ impl Rig {
         }
     }
     fn new() -> (Self, ManualLease) {
-        let r = Self::on(SimLink::manual(PERIOD));
+        let r = Self::on(SimLink::manual(PERIOD).in_step());
         let lease = r.take();
         (r, lease)
     }
@@ -95,6 +92,15 @@ impl Rig {
     }
     fn mode(&self, lease: &ManualLease, mode: ControlMode) {
         during(&self.link, || lease.set_mode(mode)).unwrap()
+    }
+    fn host(&self, lease: &ManualLease, action: HostAction) -> Result<(), ActionError> {
+        during(&self.link, || lease.host(action))
+    }
+    fn release(&self, lease: ManualLease) -> Result<(), ActionError> {
+        during(&self.link, || lease.release())
+    }
+    fn automate(&self) -> Result<Lease, Error> {
+        during(&self.link, || self.port.acquire())
     }
     fn advance(&self, n: u64) {
         self.link.advance(ms(n))
@@ -196,21 +202,21 @@ const B: PadReport = PadReport {
 
 #[test]
 fn an_absent_console_can_be_woken() {
-    let link = SimLink::manual(PERIOD);
+    let link = SimLink::manual(PERIOD).in_step();
     link.inject(Injection::SilentLoseLeft);
     link.inject(Injection::SilentLoseRight);
     let r = Rig::on(link);
     let host = r.status().host;
     assert_eq!((host.left_ready, host.right_ready), (false, false));
     let lease = r.take();
-    lease.host(HostAction::Wake).unwrap();
+    r.host(&lease, HostAction::Wake).unwrap();
     assert!(r.status().host.waking);
     r.advance(1600);
     let host = r.status().host;
     assert_eq!((host.left_ready, host.right_ready), (true, true));
     assert!(!host.waking);
     let refused = Err(ActionError::Refused(Refusal::Online));
-    assert_eq!(lease.host(HostAction::Wake), refused);
+    assert_eq!(r.host(&lease, HostAction::Wake), refused);
     // A refusal does not cost the connection or the lease.
     lease.submit(&hold(1, &[PadButton::A])).unwrap();
     r.advance(30);
@@ -487,7 +493,7 @@ fn a_waiting_press_is_dropped_with_everything_else() {
 fn a_waiting_press_does_not_outlive_the_interface() {
     // A period so long that the second press would be due only after the lapse.
     let period = ms(300);
-    let r = Rig::on(SimLink::manual(period));
+    let r = Rig::on(SimLink::manual(period).in_step());
     let lease = r.take();
     r.advance(1100);
     for seq in 1..=3 {
@@ -570,7 +576,7 @@ fn a_stop_cuts_a_short_tap() {
     lease.submit(&hold(1, &[PadButton::A])).unwrap();
     r.advance(0);
     assert_eq!(
-        r.port.stop_handle().stop().release,
+        during(&r.link, || r.port.stop_handle().stop()).release,
         StopResult::FirmwareProcessed
     );
     assert!(r.trace().ends_with(&[ZERO, Observed::Center]));
@@ -703,7 +709,7 @@ fn a_stop_drops_movement_that_was_not_sent() {
     r.advance(45);
     let sent = r.travelled();
     assert_eq!(sent, (6000, 0));
-    r.port.stop_handle().stop();
+    during(&r.link, || r.port.stop_handle().stop());
     r.advance(300);
     assert_eq!(r.travelled(), sent);
     r.assert_silent();
@@ -803,7 +809,7 @@ fn operations_release_everything_first() {
         (ControlMode::Pointer, 1),
         (ControlMode::Motion, 2),
     ];
-    type Operate<'a> = Box<dyn Fn(&ManualLease) -> Result<(), ActionError> + 'a>;
+    type Operate<'a> = Box<dyn Fn(&ManualLease) -> Result<(), ActionError> + Sync + 'a>;
     let mut cases: Vec<(Operate, Observed)> = Vec::new();
     for (action, observed) in operations {
         cases.push((Box::new(move |l| l.host(action)), observed));
@@ -826,7 +832,11 @@ fn operations_release_everything_first() {
         } else {
             Ok(())
         };
-        assert_eq!(operate(&lease), expected, "{observed:?}");
+        assert_eq!(
+            during(&r.link, || operate(&lease)),
+            expected,
+            "{observed:?}"
+        );
         let sent = [ZERO, Observed::Center, observed, Observed::Query];
         assert_eq!(r.trace()[mark..], sent);
         // Neither the lock nor the button returns without a new snapshot.
@@ -845,17 +855,17 @@ fn the_status_follows_mode_grip_and_pause() {
     let (r, lease) = Rig::new();
     r.mode(&lease, ControlMode::Motion);
     assert_eq!(r.status().mode, ControlMode::Motion);
-    lease.host(HostAction::Grip(Grip::Left)).unwrap();
+    r.host(&lease, HostAction::Grip(Grip::Left)).unwrap();
     assert_eq!(r.status().host.grip, Some(Grip::Left));
     assert!(r.status().host.pairing);
     r.advance(2500);
     let host = r.status().host;
     assert!(host.left_ready && !host.right_ready && !host.pairing);
-    lease.host(HostAction::Pause).unwrap();
+    r.host(&lease, HostAction::Pause).unwrap();
     assert!(r.status().host.paused);
     r.advance(3000);
     assert!(!r.status().host.left_ready);
-    lease.host(HostAction::Connect).unwrap();
+    r.host(&lease, HostAction::Connect).unwrap();
     r.advance(1600);
     let host = r.status().host;
     assert!(host.left_ready && !host.paused);
@@ -870,15 +880,13 @@ fn a_running_operation_refuses_input_and_other_operations() {
     thread::scope(|scope| {
         let operation = scope.spawn(|| lease.set_mode(ControlMode::Pointer));
         // Until the worker has taken it, the old input is simply current.
-        let started = Instant::now();
-        while !r.trace().ends_with(&[Observed::Center]) {
-            assert!(started.elapsed() < ms(5000));
-            thread::sleep(ms(1));
-        }
+        assert!(!settled(&r.link, &operation));
+        r.advance(0);
+        assert!(r.trace().ends_with(&[Observed::Center]));
         let mut late = moved(2, 500, 0);
         late.buttons = Buttons::NONE.with(PadButton::B);
         assert_eq!(lease.submit(&late), Err(SubmitError::Busy));
-        assert_eq!(lease.host(HostAction::Regroup), Err(ActionError::Busy));
+        assert_eq!(r.host(&lease, HostAction::Regroup), Err(ActionError::Busy));
         r.advance(600);
         assert_eq!(operation.join().unwrap(), Ok(()));
     });
@@ -896,30 +904,30 @@ fn a_person_and_automation_exclude_each_other() {
     let (other, _lease) = Rig::new();
     let wrong = r.port.acquire_manual(&other.grant);
     assert_eq!(wrong.unwrap_err(), Error::WrongGrant);
-    assert_eq!(r.port.acquire().unwrap_err(), Error::Busy);
-    let second = r.port.acquire_manual(&r.grant);
+    assert_eq!(r.automate().unwrap_err(), Error::Busy);
+    let second = during(&r.link, || r.port.acquire_manual(&r.grant));
     assert_eq!(second.unwrap_err(), Error::Busy);
 
     lease
         .submit(&locked(1, &[lock(1, PadButton::A, 60_000)]))
         .unwrap();
     r.advance(100);
-    lease.release().unwrap();
+    r.release(lease).unwrap();
     assert_eq!(r.state().owner, Owner::None);
     let mark = r.trace().len();
-    let automation = during(&r.link, || r.port.acquire()).unwrap();
+    let automation = r.automate().unwrap();
     let status = r.state();
     assert_eq!((status.owner, status.manual), (Owner::Automation, None));
-    let refused = r.port.acquire_manual(&r.grant);
+    let refused = during(&r.link, || r.port.acquire_manual(&r.grant));
     assert_eq!(refused.unwrap_err(), Error::Busy);
     let stick = Stick {
         x: 55,
         y: 0,
         hold: ms(100),
     };
-    automation.steer(stick).unwrap();
+    during(&r.link, || automation.steer(stick)).unwrap();
     r.advance(200);
-    automation.release().unwrap();
+    during(&r.link, || automation.release()).unwrap();
     // The lock of the person did not survive into, or return after, automation.
     let lease = r.take();
     r.advance(200);
@@ -939,19 +947,20 @@ fn a_person_and_automation_exclude_each_other() {
 #[test]
 fn automation_that_does_not_qualify_returns_to_the_person() {
     let (r, lease) = Rig::new();
-    lease.host(HostAction::Pause).unwrap();
+    r.host(&lease, HostAction::Pause).unwrap();
     drop(lease);
-    let refused = during(&r.link, || r.port.acquire());
+    let refused = r.automate();
     assert_eq!(
         refused.unwrap_err(),
         Error::NotReady(Cause::ConsoleNotReady)
     );
     assert!(r.link.is_open());
     let lease = r.take();
-    during(&r.link, || lease.host(HostAction::Connect)).unwrap();
+    r.host(&lease, HostAction::Connect).unwrap();
     r.advance(1600);
-    lease.release().unwrap();
-    during(&r.link, || r.port.acquire()).unwrap();
+    r.release(lease).unwrap();
+    let automation = r.automate().unwrap();
+    during(&r.link, || drop(automation));
 }
 
 #[test]
@@ -1053,7 +1062,7 @@ fn every_fault_releases_or_says_it_could_not() {
             assert!(r.trace().ends_with(&[ZERO, Observed::Center]), "{name}");
         }
         assert_eq!(lease.submit(&hold(2, &[])), Err(SubmitError::Closed));
-        assert_eq!(lease.host(HostAction::Pause), Err(ActionError::Closed));
+        assert_eq!(r.host(&lease, HostAction::Pause), Err(ActionError::Closed));
         r.assert_silent();
     }
 }
@@ -1104,22 +1113,22 @@ fn nothing_survives_a_refusal_for_even_one_report() {
 #[test]
 fn a_handover_ends_with_the_stop_or_an_unknown_release() {
     let (r, lease) = Rig::new();
-    lease.release().unwrap();
+    r.release(lease).unwrap();
     r.traps.arm(Trap::EarlyTimeout);
-    let refused = during(&r.link, || r.port.acquire());
+    let refused = r.automate();
     assert_eq!(refused.unwrap_err(), Error::Closed);
     assert_eq!(r.closed().release, StopResult::Unconfirmed);
     r.assert_silent();
 
     let (r, lease) = Rig::new();
-    lease.release().unwrap();
+    r.release(lease).unwrap();
     r.link.inject(Injection::Delay(ms(300)));
     thread::scope(|scope| {
         let mark = r.trace().len();
         let automation = scope.spawn(|| r.port.acquire());
-        while r.trace().len() < mark + 2 {
-            thread::sleep(ms(1))
-        }
+        assert!(!settled(&r.link, &automation));
+        r.advance(0);
+        assert_eq!(r.trace().len(), mark + 2);
         r.port.stop_handle().request();
         r.advance(1000);
         assert_eq!(automation.join().unwrap().unwrap_err(), Error::Closed);
@@ -1131,7 +1140,7 @@ fn a_handover_ends_with_the_stop_or_an_unknown_release() {
 
 #[test]
 fn a_hung_driver_blocks_neither_input_nor_the_stop() {
-    let (r, lease) = Rig::new();
+    let (r, lease) = Rig::unsynchronized();
     r.traps.arm(Trap::Hang);
     let started = Instant::now();
     for seq in 1..100 {
@@ -1151,9 +1160,9 @@ fn a_hung_driver_blocks_neither_input_nor_the_stop() {
 #[test]
 fn a_lock_made_while_the_console_is_away_never_presses() {
     let (r, lease) = Rig::new();
-    lease.host(HostAction::Pause).unwrap();
+    r.host(&lease, HostAction::Pause).unwrap();
     r.advance(1100);
-    lease.host(HostAction::Wake).unwrap();
+    r.host(&lease, HostAction::Wake).unwrap();
     let start = r.now();
     let mut snapshot = locked(1, &[lock(1, PadButton::A, 60_000)]);
     snapshot.buttons = Buttons::NONE.with(PadButton::B);
@@ -1179,16 +1188,19 @@ fn a_release_overtaken_by_automation_still_succeeds() {
     thread::scope(|scope| {
         let mark = r.trace().len();
         let release = scope.spawn(|| lease.release());
-        while r.trace().len() < mark + 2 {
-            thread::sleep(ms(1))
-        }
+        assert!(!settled(&r.link, &release));
+        r.advance(0);
+        assert_eq!(r.trace().len(), mark + 2);
         let automation = scope.spawn(|| r.port.acquire());
-        thread::sleep(ms(30));
-        while !(release.is_finished() && automation.is_finished()) {
-            r.advance(5);
+        assert!(!settled(&r.link, &automation));
+        r.advance(0);
+        assert!(!settled(&r.link, &release));
+        while !(settled(&r.link, &release) & settled(&r.link, &automation)) {
+            r.link.turn(ms(1))
         }
         assert_eq!(release.join().unwrap(), Ok(()));
-        automation.join().unwrap().unwrap();
+        let automation = automation.join().unwrap().unwrap();
+        during(&r.link, || drop(automation));
     });
     assert!(r.link.is_open());
 }
@@ -1201,19 +1213,20 @@ fn a_release_succeeds_if_the_side_taking_over_confirms_it() {
     thread::scope(|scope| {
         let mark = r.trace().len();
         let release = scope.spawn(|| lease.release());
-        while r.trace().len() < mark + 2 {
-            thread::sleep(ms(1))
-        }
+        assert!(!settled(&r.link, &release));
+        r.advance(0);
+        assert_eq!(r.trace().len(), mark + 2);
         let automation = scope.spawn(|| r.port.acquire());
-        while r.trace().len() < mark + 4 {
-            thread::sleep(ms(1))
-        }
+        assert!(!settled(&r.link, &automation));
+        r.advance(0);
+        assert!(r.trace().len() >= mark + 4);
         // Only the confirmation of the second release has arrived so far.
-        assert!(!release.is_finished());
-        while !(release.is_finished() && automation.is_finished()) {
-            r.advance(5);
+        assert!(!settled(&r.link, &release));
+        while !(settled(&r.link, &release) & settled(&r.link, &automation)) {
+            r.link.turn(ms(1))
         }
-        automation.join().unwrap().unwrap();
+        let automation = automation.join().unwrap().unwrap();
+        during(&r.link, || drop(automation));
         assert_eq!(release.join().unwrap(), Ok(()));
     });
     assert!(r.link.is_open());
@@ -1221,7 +1234,7 @@ fn a_release_succeeds_if_the_side_taking_over_confirms_it() {
     // With nobody taking over, the same loss ends the connection.
     let (r, lease) = Rig::new();
     r.link.inject(Injection::DropReply);
-    let released = during(&r.link, || lease.release());
+    let released = r.release(lease);
     assert_eq!(released, Err(ActionError::Closed));
     r.advance(100);
     assert_eq!(r.closed().release, StopResult::HostWritten);
@@ -1241,7 +1254,7 @@ fn input_does_not_reappear_with_a_returning_side() {
         assert_eq!(r.status().held, PadState::default());
         let host = r.status().host;
         assert!(host.left_ready != host.right_ready);
-        lease.host(HostAction::Connect).unwrap();
+        r.host(&lease, HostAction::Connect).unwrap();
         r.advance(2000);
         assert_eq!(r.pad(), NEUTRAL);
     }
@@ -1249,7 +1262,7 @@ fn input_does_not_reappear_with_a_returning_side() {
 
 #[test]
 fn a_watcher_sees_every_kind_of_change() {
-    let (r, lease) = Rig::new();
+    let (r, lease) = Rig::unsynchronized();
     let watch = r.port.status();
     let mut last = watch.get();
     let mut wait_for = |wanted: fn(&Status) -> bool| {
@@ -1548,13 +1561,13 @@ fn scenario(seed: u64) {
                 if random.pick(2) == 0 {
                     drop(lease)
                 } else {
-                    let released = during(&r.link, || lease.release());
+                    let released = r.release(lease);
                     assert!(released.is_ok() || fault_at.is_some());
                 }
                 r.advance(0);
                 wish.clear(now, r.travelled());
                 if random.pick(2) == 0
-                    && let Ok(lease) = during(&r.link, || r.port.acquire())
+                    && let Ok(lease) = r.automate()
                 {
                     let stick = Stick {
                         x: 60,
@@ -1562,12 +1575,12 @@ fn scenario(seed: u64) {
                         hold: ms(80),
                     };
                     let from = r.now();
-                    if lease.steer(stick).is_ok() {
+                    if during(&r.link, || lease.steer(stick)).is_ok() {
                         let index = wish.open(Held::Left(60, 6), from, ms(80));
                         wish.end(index, from + ms(80));
                     }
                     r.advance(150);
-                    drop(lease);
+                    during(&r.link, || drop(lease));
                     r.advance(0);
                 }
             }
@@ -2158,7 +2171,7 @@ fn regression_c_late_successful_write_runs_bounded_recovery() {
     }
 
     for delay_ms in [200u64, 210, 250] {
-        let link = SimLink::manual(PERIOD);
+        let link = SimLink::manual(PERIOD).in_step();
         let delay = Arc::new(std::sync::Mutex::new(None));
         let transport = LateWriteTransport {
             inner: link.transport(),
@@ -2170,8 +2183,10 @@ fn regression_c_late_successful_write_runs_bounded_recovery() {
             port: "sim".into(),
             automation: Some((Route::Mouse, limits())),
         };
-        let (port, grant) =
-            InputPort::connect_shared_with(options, transport, link.clone()).unwrap();
+        let (port, grant) = during(&link, || {
+            InputPort::connect_shared_with(options, transport, link.clone())
+        })
+        .unwrap();
         let lease = during(&link, || port.acquire_manual(&grant)).unwrap();
         let before_trace = link.with_device(|d| d.trace().len());
         *delay.lock().unwrap() = Some(ms(delay_ms));
@@ -2207,18 +2222,20 @@ fn regression_c_late_successful_write_runs_bounded_recovery() {
 fn regression_dropping_nudge_lease_waits_for_handoff_before_acquire_manual() {
     use input_port::policy::Pointer;
 
-    let r = Rig::on(SimLink::manual(PERIOD));
+    let r = Rig::on(SimLink::manual(PERIOD).in_step());
     for round in 0..3 {
-        let auto = during(&r.link, || r.port.acquire()).unwrap();
-        let receipt = auto.nudge(Pointer { dx: 120, dy: 0 }).unwrap().wait();
+        let auto = r.automate().unwrap();
+        let receipt = during(&r.link, || {
+            auto.nudge(Pointer { dx: 120, dy: 0 }).unwrap().wait()
+        });
         assert_eq!(receipt.outcome, Outcome::MoveAccepted, "round={round}");
-        drop(auto);
-        let manual = r.port.acquire_manual(&r.grant);
+        during(&r.link, || drop(auto));
+        let manual = during(&r.link, || r.port.acquire_manual(&r.grant));
         assert!(
             manual.is_ok(),
             "round={round}: acquire_manual right after drop(lease) failed: {manual:?}"
         );
         let manual = manual.unwrap();
-        during(&r.link, || manual.release()).unwrap();
+        r.release(manual).unwrap();
     }
 }
