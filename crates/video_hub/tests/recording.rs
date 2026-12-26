@@ -59,12 +59,14 @@ fn raw_rgba_frame(generation: u64, seq: u64, at_ms: u64, fill: u8) -> Arc<RawFra
 #[test]
 fn hundred_pending_mjpg_frames_persist_in_short_window_with_zero_decodes() {
     let dir = temp_dir("mjpg_100_zero_decode");
-    // 预先生成 100 帧合成 MJPG，确保发布循环本身严格落在 < 250ms 的短窗内（不触及 SPEC-06 存活探查周期）。
     let expected_jpegs: Vec<Arc<[u8]>> = (1..=100u64)
         .map(|seq| LatestFrameHub::encode_test_jpeg(64, 48, seq as u8))
         .collect();
 
-    let hub = LatestFrameHub::new(NonZeroUsize::new(4).unwrap());
+    // 使用可控单调时刻锚定总线起点与每帧接收时刻：100 帧逻辑跨度固定为 200ms (< 250ms SPEC-06 探查周期)，
+    // 不依赖真实墙钟耗时，避免高负载下因调度抖动误触发存活探查解码。
+    let start = Instant::now();
+    let hub = LatestFrameHub::new_at_for_test(NonZeroUsize::new(4).unwrap(), start);
     let generation = hub.generation();
 
     // 显式给足 100 帧以上缓冲预算，确保无背压且零队列锁争用。
@@ -84,9 +86,12 @@ fn hundred_pending_mjpg_frames_persist_in_short_window_with_zero_decodes() {
     let decode_counter = Arc::new(AtomicU64::new(0));
     for (idx, jpeg) in expected_jpegs.iter().enumerate() {
         let seq = (idx + 1) as u64;
-        hub.publish_pending_jpeg_for_test(
+        let offset_ms = seq * 2;
+        hub.publish_pending_jpeg_at_for_test(
             generation,
             seq,
+            1000 + offset_ms,
+            start + Duration::from_millis(offset_ms),
             64,
             48,
             jpeg.clone(),
@@ -134,6 +139,54 @@ fn hundred_pending_mjpg_frames_persist_in_short_window_with_zero_decodes() {
     }
     assert_eq!(count, 100);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pending_mjpg_liveness_probe_respects_controlled_250ms_boundary() {
+    let start = Instant::now();
+    let hub = LatestFrameHub::new_at_for_test(NonZeroUsize::new(2).unwrap(), start);
+    let generation = hub.generation();
+    let decode_counter = Arc::new(AtomicU64::new(0));
+    let jpeg = LatestFrameHub::encode_test_jpeg(32, 24, 7);
+
+    // 249ms 仍在短窗内：不触发存活探查解码。
+    hub.publish_pending_jpeg_at_for_test(
+        generation,
+        1,
+        1000,
+        start + Duration::from_millis(100),
+        32,
+        24,
+        jpeg.clone(),
+        Some(decode_counter.clone()),
+    )
+    .unwrap();
+    hub.publish_pending_jpeg_at_for_test(
+        generation,
+        2,
+        1249,
+        start + Duration::from_millis(249),
+        32,
+        24,
+        jpeg.clone(),
+        Some(decode_counter.clone()),
+    )
+    .unwrap();
+    assert_eq!(decode_counter.load(Ordering::Acquire), 0);
+
+    // 到达 250ms 边界：触发一次 SPEC-06 存活探查解码（证明受控时钟走真实探查逻辑）。
+    hub.publish_pending_jpeg_at_for_test(
+        generation,
+        3,
+        1250,
+        start + Duration::from_millis(250),
+        32,
+        24,
+        jpeg,
+        Some(decode_counter.clone()),
+    )
+    .unwrap();
+    assert_eq!(decode_counter.load(Ordering::Acquire), 1);
 }
 
 #[test]
