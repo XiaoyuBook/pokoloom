@@ -479,14 +479,39 @@ fn check_health_fault(
     }
 }
 
+fn recording_error_label(err: &RecordingError) -> &'static str {
+    match err {
+        RecordingError::Io(io_err) => match io_err.kind() {
+            io::ErrorKind::AlreadyExists => "临时清单文件冲突",
+            io::ErrorKind::PermissionDenied => "文件被占用或无写入权限",
+            io::ErrorKind::NotFound => "录制目录不存在",
+            _ => "磁盘写入或替换失败",
+        },
+        RecordingError::Json(_) => "清单序列化失败",
+        _ => "清单提交失败",
+    }
+}
+
 fn finalize_recording(
     recorder: BoundedRecorder,
     timeout: Duration,
     fault_code: Option<&'static str>,
     forbidden: &[&str],
 ) -> bool {
+    finalize_recording_with(recorder, timeout, fault_code, forbidden, &mut io::stderr())
+}
+
+fn finalize_recording_with(
+    recorder: BoundedRecorder,
+    timeout: Duration,
+    fault_code: Option<&'static str>,
+    forbidden: &[&str],
+    err_out: &mut impl Write,
+) -> bool {
     let observed = recorder.observed_video();
     let mut manifest_invalid = false;
+    let mut final_status = SessionStatus::Recording;
+    let mut final_error: Option<String> = None;
     let res = recorder.finish_bounded(timeout, |manifest| {
         if let Some(conditions) = manifest.conditions.as_mut() {
             conditions.frame_width = observed.frame_width;
@@ -555,11 +580,30 @@ fn finalize_recording(
             }
             manifest.status = SessionStatus::Failed;
         }
+        final_status = manifest.status;
+        final_error = manifest.error.clone();
     });
     match res {
-        Ok(stats) => !manifest_invalid && stats.last_error.is_none(),
-        Err(_) => {
-            let _ = writeln!(io::stderr(), "录制收尾失败：无法提交录制清单");
+        Ok(stats) => {
+            let ok = !manifest_invalid
+                && fault_code.is_none()
+                && stats.last_error.is_none()
+                && final_status == SessionStatus::Complete;
+            if !ok {
+                let reason = final_error
+                    .as_deref()
+                    .or(fault_code)
+                    .unwrap_or("SESSION_FAILED");
+                let _ = writeln!(err_out, "录制未正常完成，录像不完整（原因：{reason}）");
+            }
+            ok
+        }
+        Err(err) => {
+            let _ = writeln!(
+                err_out,
+                "录制收尾失败，录像不完整：无法写入最终录制清单（{}）",
+                recording_error_label(&err)
+            );
             false
         }
     }
@@ -1312,6 +1356,240 @@ mod tests {
                 Some("UNCONFIRMED_RELEASE"),
                 "{name}: must not overwrite UNCONFIRMED_RELEASE"
             );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// Property (#49 Defect 2): For every finalize failure mode (stalled writer
+    /// timeout, write I/O failure, manifest commit failure, zero frames, or
+    /// upstream session fault), `finalize_recording_with` MUST return `false`,
+    /// write a sanitized terminal warning stating the recording is incomplete,
+    /// and leave `manifest.json` as `Failed` whenever writable (never silently
+    /// succeeding). On clean completion it MUST return `true`, write `Complete`,
+    /// and emit no failure warning.
+    #[test]
+    fn property_finalize_recording_reports_incomplete_on_every_failure_mode() {
+        use std::sync::Condvar;
+
+        // 1) Stalled writer -> FINALIZE_TIMEOUT -> Failed manifest + stderr warning
+        {
+            struct StallWriter {
+                inner: std::fs::File,
+                writes: usize,
+                entered: mpsc::Sender<()>,
+                release: Arc<(Mutex<bool>, Condvar)>,
+            }
+            impl Write for StallWriter {
+                fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                    self.writes += 1;
+                    if self.writes == 2 {
+                        let _ = self.entered.send(());
+                        let (lock, cv) = &*self.release;
+                        let mut done = lock.lock().unwrap();
+                        while !*done {
+                            done = cv.wait(done).unwrap();
+                        }
+                    }
+                    self.inner.write(buf)
+                }
+                fn flush(&mut self) -> io::Result<()> {
+                    self.inner.flush()
+                }
+            }
+            let dir = std::env::temp_dir().join(format!(
+                "pokoloom_record_fin_timeout_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let (tx, rx) = mpsc::channel();
+            let release = Arc::new((Mutex::new(false), Condvar::new()));
+            let wr = release.clone();
+            let recorder = BoundedRecorder::open_dir_with_writer(
+                &dir,
+                RecordingManifest::new("t", "synthetic", InputRoute::Gamepad, SuiteTier::MustPass),
+                RecordingLimits::default(),
+                None,
+                move |file| {
+                    Box::new(StallWriter {
+                        inner: file,
+                        writes: 0,
+                        entered: tx,
+                        release: wr,
+                    })
+                },
+            )
+            .unwrap();
+            write_one_frame(&recorder);
+            rx.recv_timeout(Duration::from_secs(2)).unwrap();
+            let mut err_buf = Vec::new();
+            let ok = finalize_recording_with(
+                recorder,
+                Duration::from_millis(30),
+                None,
+                &[],
+                &mut err_buf,
+            );
+            {
+                let (lock, cv) = &*release;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+            }
+            thread::sleep(Duration::from_millis(20));
+
+            let err_text = String::from_utf8(err_buf).unwrap();
+            assert!(!ok);
+            assert!(err_text.contains("录像不完整"), "{err_text}");
+            assert!(err_text.contains("FINALIZE_TIMEOUT"), "{err_text}");
+            assert!(assert_sanitized(&err_text, &[]).is_ok(), "{err_text}");
+            let parsed: RecordingManifest =
+                serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json")).unwrap())
+                    .unwrap();
+            assert_eq!(parsed.status, SessionStatus::Failed);
+            assert_eq!(parsed.error.as_deref(), Some("FINALIZE_TIMEOUT"));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // 2) Write failure -> Failed manifest + stderr warning
+        {
+            struct FailWrite {
+                inner: std::fs::File,
+                ok_left: usize,
+            }
+            impl Write for FailWrite {
+                fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                    if self.ok_left > 0 {
+                        self.ok_left -= 1;
+                        self.inner.write(buf)
+                    } else {
+                        Err(io::Error::other("simulated write fail"))
+                    }
+                }
+                fn flush(&mut self) -> io::Result<()> {
+                    self.inner.flush()
+                }
+            }
+            let dir = std::env::temp_dir()
+                .join(format!("pokoloom_record_fin_iofail_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let recorder = BoundedRecorder::open_dir_with_writer(
+                &dir,
+                RecordingManifest::new("w", "synthetic", InputRoute::Gamepad, SuiteTier::MustPass),
+                RecordingLimits::default(),
+                None,
+                |file| {
+                    Box::new(FailWrite {
+                        inner: file,
+                        ok_left: 1,
+                    })
+                },
+            )
+            .unwrap();
+            write_one_frame(&recorder);
+            let mut err_buf = Vec::new();
+            let ok =
+                finalize_recording_with(recorder, Duration::from_secs(2), None, &[], &mut err_buf);
+            let err_text = String::from_utf8(err_buf).unwrap();
+            assert!(!ok);
+            assert!(err_text.contains("录像不完整"), "{err_text}");
+            assert!(assert_sanitized(&err_text, &[]).is_ok(), "{err_text}");
+            let parsed: RecordingManifest =
+                serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json")).unwrap())
+                    .unwrap();
+            assert_eq!(parsed.status, SessionStatus::Failed);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // 3) Manifest commit impossible (directory collision on manifest.json.tmp) -> stderr warning + false
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "pokoloom_record_fin_commitfail_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let recorder = BoundedRecorder::open_dir(
+                &dir,
+                RecordingManifest::new("c", "synthetic", InputRoute::Gamepad, SuiteTier::MustPass),
+                RecordingLimits::default(),
+                None,
+            )
+            .unwrap();
+            write_one_frame(&recorder);
+            std::fs::create_dir(dir.join("manifest.json.tmp")).unwrap();
+            let mut err_buf = Vec::new();
+            let ok =
+                finalize_recording_with(recorder, Duration::from_secs(2), None, &[], &mut err_buf);
+            let err_text = String::from_utf8(err_buf).unwrap();
+            assert!(!ok);
+            assert!(err_text.contains("录像不完整"), "{err_text}");
+            assert!(err_text.contains("无法写入最终录制清单"), "{err_text}");
+            assert!(assert_sanitized(&err_text, &[]).is_ok(), "{err_text}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // 4) Zero frames / upstream fault codes -> Failed manifest + stderr warning
+        for (label, fault, add_frame) in [
+            ("zero_frames", None, false),
+            ("slow_disk", Some("RECORDER_SLOW_DISK"), true),
+            ("source_lost", Some("SOURCE_LOST"), true),
+        ] {
+            let dir = std::env::temp_dir().join(format!(
+                "pokoloom_record_fin_{label}_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let recorder = BoundedRecorder::open_dir(
+                &dir,
+                RecordingManifest::new(
+                    label,
+                    "synthetic",
+                    InputRoute::Gamepad,
+                    SuiteTier::MustPass,
+                ),
+                RecordingLimits::default(),
+                None,
+            )
+            .unwrap();
+            if add_frame {
+                write_one_frame(&recorder);
+            }
+            let mut err_buf = Vec::new();
+            let ok =
+                finalize_recording_with(recorder, Duration::from_secs(2), fault, &[], &mut err_buf);
+            let err_text = String::from_utf8(err_buf).unwrap();
+            assert!(!ok, "{label}");
+            assert!(err_text.contains("录像不完整"), "{label}: {err_text}");
+            if let Some(code) = fault {
+                assert!(err_text.contains(code), "{label}: {err_text}");
+            }
+            let parsed: RecordingManifest =
+                serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json")).unwrap())
+                    .unwrap();
+            assert_eq!(parsed.status, SessionStatus::Failed, "{label}");
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // 5) Clean completion -> true, Complete, empty stderr
+        {
+            let dir =
+                std::env::temp_dir().join(format!("pokoloom_record_fin_ok_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&dir);
+            let recorder = BoundedRecorder::open_dir(
+                &dir,
+                RecordingManifest::new("ok", "synthetic", InputRoute::Gamepad, SuiteTier::MustPass),
+                RecordingLimits::default(),
+                None,
+            )
+            .unwrap();
+            write_one_frame(&recorder);
+            let mut err_buf = Vec::new();
+            let ok =
+                finalize_recording_with(recorder, Duration::from_secs(2), None, &[], &mut err_buf);
+            assert!(ok);
+            assert!(err_buf.is_empty());
+            let parsed: RecordingManifest =
+                serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json")).unwrap())
+                    .unwrap();
+            assert_eq!(parsed.status, SessionStatus::Complete);
             let _ = std::fs::remove_dir_all(&dir);
         }
     }

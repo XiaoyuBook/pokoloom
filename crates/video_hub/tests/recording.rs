@@ -846,3 +846,84 @@ fn monitor_stats_and_observed_video_remain_responsive_while_writer_stalls() {
     thread::sleep(Duration::from_millis(50));
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Minimal counterexample for #49 Defect 2:
+/// 1) A leftover regular `manifest.json.tmp` file must not prevent committing
+///    the final manifest state (`Complete`/`Failed`).
+/// 2) When manifest commit fails permanently (e.g. target locked on Windows
+///    without `FILE_SHARE_DELETE`), `manifest.json.tmp` must be cleaned up
+///    instead of being leaked on disk.
+#[test]
+fn repro_defect2_stale_tmp_file_recovers_and_failed_rename_cleans_tmp() {
+    // Part 1: leftover regular `manifest.json.tmp` must not leave manifest stuck at `Recording`.
+    {
+        let dir = temp_dir("defect2_stale_tmp");
+        let recorder = BoundedRecorder::open_dir(
+            &dir,
+            RecordingManifest::new("stale", "test", InputRoute::Gamepad, SuiteTier::MustPass),
+            RecordingLimits::default(),
+            None,
+        )
+        .unwrap();
+        let hub = LatestFrameHub::new(NonZeroUsize::new(1).unwrap());
+        let guard = hub.attach_recorder(1, &recorder).unwrap();
+        hub.publish(raw_rgba_frame(1, 1, 10, 1)).unwrap();
+        drop(guard);
+
+        // Simulate a leftover temp file from an earlier aborted commit.
+        std::fs::write(dir.join("manifest.json.tmp"), b"stale partial").unwrap();
+
+        let stats = recorder
+            .finish_bounded(Duration::from_secs(2), |_| {})
+            .expect("stale regular manifest.json.tmp must not block commit");
+        assert_eq!(stats.written_frames, 1);
+        assert_eq!(
+            read_manifest(&dir).unwrap().status,
+            video_hub::SessionStatus::Complete
+        );
+        assert!(!dir.join("manifest.json.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Part 2 (Windows): holding `manifest.json` open without `FILE_SHARE_DELETE`
+    // (like AV/indexer/non-delete-sharing readers) blocks `MoveFileExW`.
+    // Permanent lock must return Err AND clean up `manifest.json.tmp`.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+
+        let dir = temp_dir("defect2_win_lock");
+        let recorder = BoundedRecorder::open_dir(
+            &dir,
+            RecordingManifest::new("winlock", "test", InputRoute::Gamepad, SuiteTier::MustPass),
+            RecordingLimits::default(),
+            None,
+        )
+        .unwrap();
+        let hub = LatestFrameHub::new(NonZeroUsize::new(1).unwrap());
+        let guard = hub.attach_recorder(1, &recorder).unwrap();
+        hub.publish(raw_rgba_frame(1, 1, 10, 1)).unwrap();
+        drop(guard);
+
+        // Hold manifest.json open without FILE_SHARE_DELETE.
+        let lock_handle = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(dir.join("manifest.json"))
+            .unwrap();
+
+        let res = recorder.finish_bounded(Duration::from_secs(2), |_| {});
+        drop(lock_handle);
+
+        assert!(
+            res.is_err(),
+            "permanent Windows lock on manifest.json must return Err"
+        );
+        assert!(
+            !dir.join("manifest.json.tmp").exists(),
+            "failed rename must clean up manifest.json.tmp"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

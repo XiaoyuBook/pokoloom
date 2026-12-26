@@ -719,7 +719,7 @@ impl RecordingTap for BoundedRecorderTap {
 
 struct ActionLogState {
     next_event_id: u64,
-    writer: BufWriter<File>,
+    writer: Box<dyn Write + Send>,
 }
 
 /// 异步有界采集录制器：采集线程通过 `tap()` 非阻塞入队，后台写盘线程顺序落盘。
@@ -812,7 +812,7 @@ impl BoundedRecorder {
         recorder.dir_state = Some((dir, manifest));
         recorder.action_log = Some(Mutex::new(ActionLogState {
             next_event_id: 1,
-            writer: BufWriter::new(actions_file),
+            writer: Box::new(BufWriter::new(actions_file)),
         }));
         Ok(recorder)
     }
@@ -981,19 +981,35 @@ impl BoundedRecorder {
         patch: impl FnOnce(&mut RecordingManifest),
     ) -> Result<RecorderStats, RecordingError> {
         self.tap.take();
-        self.flush_action_log();
-        if let Some(worker) = self.worker.take() {
+        let action_log = self.action_log.take();
+        let worker = self.worker.take();
+        if action_log.is_some() || worker.is_some() {
+            let shared = self.shared.clone();
             let (done_tx, done_rx) = mpsc::sync_channel(0);
-            // A permanently blocked Write cannot be cancelled safely. The
-            // bounded wait may therefore leave this helper detached.
+            // A permanently blocked Write on frames.bin or actions.jsonl cannot
+            // be cancelled safely. The bounded wait may therefore leave this
+            // helper detached so manifest commit still completes within timeout.
             thread::spawn(move || {
-                let ok = worker.join().is_ok();
-                let _ = done_tx.send(ok);
+                if let Some(log) = action_log {
+                    match log.into_inner() {
+                        Ok(mut log) => {
+                            if let Err(err) = log.writer.flush() {
+                                shared.fail(err.to_string());
+                            }
+                        }
+                        Err(_) => shared.fail("动作写入线程异常退出".into()),
+                    }
+                }
+                if let Some(worker) = worker
+                    && worker.join().is_err()
+                {
+                    shared.fail("录制写盘线程异常退出".into());
+                }
+                let _ = done_tx.send(());
             });
-            match done_rx.recv_timeout(timeout) {
-                Ok(true) => {}
-                Ok(false) => self.mark_failed("录制写盘线程异常退出"),
-                Err(_) => self.mark_failed("FINALIZE_TIMEOUT"),
+            if done_rx.recv_timeout(timeout).is_err() {
+                self.shared.io_faulted.store(true, Ordering::Release);
+                self.mark_failed("FINALIZE_TIMEOUT");
             }
         }
         self.commit_manifest(Some(patch))
@@ -1050,16 +1066,75 @@ impl Drop for BoundedRecorder {
     }
 }
 
+const MANIFEST_RENAME_RETRIES: usize = 5;
+const MANIFEST_RENAME_BACKOFF_MS: [u64; MANIFEST_RENAME_RETRIES] = [10, 20, 40, 80, 150];
+
+fn is_transient_rename_error(err: &io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        // Windows MoveFileExW transiently returns ACCESS_DENIED (5),
+        // SHARING_VIOLATION (32), or LOCK_VIOLATION (33) while AV/indexer
+        // or another reader holds manifest.json without FILE_SHARE_DELETE.
+        if matches!(err.raw_os_error(), Some(5 | 32 | 33)) {
+            return true;
+        }
+    }
+    matches!(
+        err.kind(),
+        io::ErrorKind::PermissionDenied | io::ErrorKind::WouldBlock
+    )
+}
+
 fn write_manifest_file(dir: &Path, manifest: &RecordingManifest) -> Result<(), RecordingError> {
+    write_manifest_file_with(
+        dir,
+        manifest,
+        |tmp, path| fs::rename(tmp, path),
+        thread::sleep,
+    )
+}
+
+fn write_manifest_file_with(
+    dir: &Path,
+    manifest: &RecordingManifest,
+    mut rename_fn: impl FnMut(&Path, &Path) -> io::Result<()>,
+    mut sleep_fn: impl FnMut(Duration),
+) -> Result<(), RecordingError> {
     let path = dir.join("manifest.json");
     let data = serde_json::to_vec_pretty(manifest)?;
     let tmp = dir.join("manifest.json.tmp");
+    // Remove a leftover regular temp file from a prior aborted commit,
+    // without removing directories or symlinks.
+    if let Ok(meta) = fs::symlink_metadata(&tmp)
+        && meta.file_type().is_file()
+    {
+        let _ = fs::remove_file(&tmp);
+    }
     let mut file = File::create_new(&tmp)?;
-    file.write_all(&data)?;
-    file.sync_all()?;
+    let write_res = (|| -> io::Result<()> {
+        file.write_all(&data)?;
+        file.sync_all()?;
+        Ok(())
+    })();
     drop(file);
-    fs::rename(tmp, path)?;
-    Ok(())
+    if let Err(err) = write_res {
+        let _ = fs::remove_file(&tmp);
+        return Err(RecordingError::Io(err));
+    }
+    let mut attempt = 0usize;
+    loop {
+        match rename_fn(&tmp, &path) {
+            Ok(()) => return Ok(()),
+            Err(err) if is_transient_rename_error(&err) && attempt < MANIFEST_RENAME_RETRIES => {
+                sleep_fn(Duration::from_millis(MANIFEST_RENAME_BACKOFF_MS[attempt]));
+                attempt += 1;
+            }
+            Err(err) => {
+                let _ = fs::remove_file(&tmp);
+                return Err(RecordingError::Io(err));
+            }
+        }
+    }
 }
 
 /// 读取录制包目录中的 `manifest.json`。
@@ -1695,4 +1770,285 @@ fn crc32_update(mut crc: u32, bytes: &[u8]) -> u32 {
 fn crc32_two(a: &[u8], b: &[u8]) -> u32 {
     let crc = crc32_update(0xFFFF_FFFF, a);
     !crc32_update(crc, b)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{sync::Condvar, time::Instant};
+
+    fn unit_temp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "pokoloom_video_hub_unit_{name}_{}_{}",
+            std::process::id(),
+            crate::monotonic_us()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn tiny_raw_frame(seq: u64) -> RecordedFrame {
+        let raw = Arc::new(RawFrame {
+            source_id: "unit".into(),
+            frame_id: seq,
+            frame_seq: seq,
+            video_generation: 1,
+            captured_at_ms: seq * 16,
+            width: 2,
+            height: 2,
+            pixel_format: PixelFormat::Rgba8,
+            planes: vec![PlaneLayout {
+                offset: 0,
+                stride: 8,
+            }],
+            bytes: Arc::new(vec![seq as u8; 16]),
+        });
+        RecordedFrame::from_raw(raw)
+    }
+
+    /// Property (#49 Defect 2): Transient rename failures (such as Windows AV/indexer
+    /// sharing violations) up to `MANIFEST_RENAME_RETRIES` MUST converge to the
+    /// final manifest state with no leftover `.tmp` file; permanent or non-transient
+    /// rename failures MUST return `Err`, keep the previous `manifest.json` intact,
+    /// and clean up `manifest.json.tmp` — verified without real sleeping.
+    #[test]
+    fn property_write_manifest_transient_rename_retries_and_cleans_up() {
+        for fail_count in 0..=MANIFEST_RENAME_RETRIES + 2 {
+            let dir = unit_temp_dir(&format!("rename_prop_{fail_count}"));
+            let mut initial =
+                RecordingManifest::new("r", "src", InputRoute::Gamepad, SuiteTier::MustPass);
+            initial.status = SessionStatus::Recording;
+            fs::write(
+                dir.join("manifest.json"),
+                serde_json::to_vec_pretty(&initial).unwrap(),
+            )
+            .unwrap();
+
+            let mut final_m = initial.clone();
+            final_m.status = SessionStatus::Complete;
+            final_m.written_frames = 3;
+
+            let mut calls = 0usize;
+            let mut sleeps = Vec::new();
+            let res = write_manifest_file_with(
+                &dir,
+                &final_m,
+                |tmp, dst| {
+                    calls += 1;
+                    if calls <= fail_count {
+                        Err(io::Error::new(
+                            io::ErrorKind::PermissionDenied,
+                            "simulated transient lock",
+                        ))
+                    } else {
+                        fs::rename(tmp, dst)
+                    }
+                },
+                |d| sleeps.push(d),
+            );
+
+            if fail_count <= MANIFEST_RENAME_RETRIES {
+                res.unwrap_or_else(|e| panic!("fail_count={fail_count} should succeed: {e}"));
+                assert_eq!(calls, fail_count + 1);
+                assert_eq!(sleeps.len(), fail_count);
+                assert_eq!(read_manifest(&dir).unwrap().status, SessionStatus::Complete);
+            } else {
+                assert!(
+                    res.is_err(),
+                    "fail_count={fail_count} exceeding retry budget must fail"
+                );
+                assert_eq!(calls, MANIFEST_RENAME_RETRIES + 1);
+                assert_eq!(sleeps.len(), MANIFEST_RENAME_RETRIES);
+                assert_eq!(
+                    read_manifest(&dir).unwrap().status,
+                    SessionStatus::Recording
+                );
+            }
+            assert!(
+                !dir.join("manifest.json.tmp").exists(),
+                "fail_count={fail_count}: manifest.json.tmp must never remain"
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // Non-transient rename error must fail immediately without retrying and clean up tmp.
+        let dir = unit_temp_dir("rename_non_transient");
+        let mut m = RecordingManifest::new("r", "src", InputRoute::Gamepad, SuiteTier::MustPass);
+        m.status = SessionStatus::Complete;
+        let mut calls = 0usize;
+        let mut sleeps = 0usize;
+        let err = write_manifest_file_with(
+            &dir,
+            &m,
+            |_, _| {
+                calls += 1;
+                Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "simulated missing dir",
+                ))
+            },
+            |_| sleeps += 1,
+        )
+        .unwrap_err();
+        assert!(matches!(err, RecordingError::Io(_)));
+        assert_eq!(calls, 1);
+        assert_eq!(sleeps, 0);
+        assert!(!dir.join("manifest.json.tmp").exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// Property (#49 Defect 2): `finish_bounded` MUST bound a stalled `actions.jsonl`
+    /// flush within `timeout`, commit `manifest.status = Failed` with `FINALIZE_TIMEOUT`,
+    /// and on a stalled frame writer MUST set `io_faulted` so releasing the writer
+    /// afterwards does not append additional queued frames after manifest commit.
+    #[test]
+    fn finish_bounded_bounds_stalled_action_log_flush_and_stops_writer_on_timeout() {
+        struct GateFlushWriter {
+            entered: mpsc::Sender<()>,
+            release: Arc<(Mutex<bool>, Condvar)>,
+        }
+        impl Write for GateFlushWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                Ok(buf.len())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                let _ = self.entered.send(());
+                let (lock, cv) = &*self.release;
+                let mut done = lock.lock().unwrap();
+                while !*done {
+                    done = cv.wait(done).unwrap();
+                }
+                Ok(())
+            }
+        }
+
+        // 1) Stalled action_log flush must NOT hang finish_bounded past timeout.
+        {
+            let dir = unit_temp_dir("stalled_action_flush");
+            let mut recorder = BoundedRecorder::open_dir(
+                &dir,
+                RecordingManifest::new("act", "src", InputRoute::Gamepad, SuiteTier::MustPass),
+                RecordingLimits::default(),
+                None,
+            )
+            .unwrap();
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let release = Arc::new((Mutex::new(false), Condvar::new()));
+            recorder.action_log = Some(Mutex::new(ActionLogState {
+                next_event_id: 1,
+                writer: Box::new(GateFlushWriter {
+                    entered: entered_tx,
+                    release: release.clone(),
+                }),
+            }));
+            recorder.tap().on_frame(tiny_raw_frame(1));
+
+            let started = Instant::now();
+            let stats = recorder
+                .finish_bounded(Duration::from_millis(40), |_| {})
+                .unwrap();
+            let elapsed = started.elapsed();
+
+            assert!(entered_rx.recv_timeout(Duration::from_secs(1)).is_ok());
+            assert!(
+                elapsed < Duration::from_secs(1),
+                "finish_bounded hung on stalled action_log flush: {elapsed:?}"
+            );
+            assert_eq!(stats.last_error.as_deref(), Some("FINALIZE_TIMEOUT"));
+            let m = read_manifest(&dir).unwrap();
+            assert_eq!(m.status, SessionStatus::Failed);
+            assert_eq!(m.error.as_deref(), Some("FINALIZE_TIMEOUT"));
+
+            {
+                let (lock, cv) = &*release;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+            }
+            thread::sleep(Duration::from_millis(20));
+            let _ = fs::remove_dir_all(&dir);
+        }
+
+        // 2) Stalled frame writer: after FINALIZE_TIMEOUT, releasing writer must
+        //    not write remaining queued frames to disk.
+        struct BlockSecondFrameWriter {
+            inner: File,
+            writes: usize,
+            entered: mpsc::Sender<()>,
+            release: Arc<(Mutex<bool>, Condvar)>,
+        }
+        impl Write for BlockSecondFrameWriter {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                self.writes += 1;
+                if self.writes == 4 {
+                    let _ = self.entered.send(());
+                    let (lock, cv) = &*self.release;
+                    let mut done = lock.lock().unwrap();
+                    while !*done {
+                        done = cv.wait(done).unwrap();
+                    }
+                }
+                self.inner.write(buf)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                self.inner.flush()
+            }
+        }
+        {
+            let dir = unit_temp_dir("timeout_stops_writer");
+            let (entered_tx, entered_rx) = mpsc::channel();
+            let release = Arc::new((Mutex::new(false), Condvar::new()));
+            let writer_release = release.clone();
+            let recorder = BoundedRecorder::open_dir_with_writer(
+                &dir,
+                RecordingManifest::new("stopw", "src", InputRoute::Gamepad, SuiteTier::MustPass),
+                RecordingLimits {
+                    max_buffered_frames: 16,
+                    max_buffered_bytes: 1024 * 1024,
+                },
+                None,
+                move |file| {
+                    Box::new(BlockSecondFrameWriter {
+                        inner: file,
+                        writes: 0,
+                        entered: entered_tx,
+                        release: writer_release,
+                    })
+                },
+            )
+            .unwrap();
+            let monitor = recorder.monitor();
+            for seq in 1..=6u64 {
+                recorder.tap().on_frame(tiny_raw_frame(seq));
+            }
+            entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+
+            let stats = recorder
+                .finish_bounded(Duration::from_millis(40), |_| {})
+                .unwrap();
+            assert_eq!(stats.last_error.as_deref(), Some("FINALIZE_TIMEOUT"));
+            let m = read_manifest(&dir).unwrap();
+            assert_eq!(m.status, SessionStatus::Failed);
+            assert_eq!(m.written_frames, 1);
+
+            {
+                let (lock, cv) = &*release;
+                *lock.lock().unwrap() = true;
+                cv.notify_all();
+            }
+            thread::sleep(Duration::from_millis(50));
+            // Frame 2 was already mid-write when timed out, so at most frame 2 could
+            // finish its in-flight write, while frames 3..=6 must be dropped by io_faulted.
+            let after = monitor.stats();
+            assert!(
+                after.written_frames <= 2,
+                "detached writer must stop draining after FINALIZE_TIMEOUT, got {after:?}"
+            );
+            assert!(
+                after.dropped_io_error >= 4,
+                "remaining queued frames must be dropped via io_faulted, got {after:?}"
+            );
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
 }
