@@ -15,6 +15,7 @@ pub const MAX_EXPORT_WINDOW_MS: u64 = 30_000;
 pub const MAX_EXPORT_FRAMES: usize = 300;
 pub const MAX_EXPORT_BYTES: u64 = 256 * 1024 * 1024;
 pub const MAX_EVENT_LINE_BYTES: usize = 16 * 1024;
+type FieldRule = (&'static str, fn(&serde_json::Value) -> bool);
 
 static EXPORT_NONCE: AtomicU64 = AtomicU64::new(1);
 
@@ -204,15 +205,25 @@ pub(crate) fn read_events(dir: &Path) -> io::Result<(Vec<EventLine>, bool)> {
     let mut reader = BufReader::new(File::open(path)?);
     loop {
         let (line, oversized, eof) = read_bounded_line(&mut reader)?;
+        if oversized || line.len() > MAX_EVENT_LINE_BYTES {
+            truncated = true;
+            if eof {
+                break;
+            }
+            continue;
+        }
         if eof && line.is_empty() {
             break;
         }
-        if oversized || line.len() > MAX_EVENT_LINE_BYTES {
+        let Ok(line) = std::str::from_utf8(&line) else {
             truncated = true;
             continue;
-        }
-        let line = String::from_utf8_lossy(&line);
-        let Ok(value) = serde_json::from_str::<serde_json::Value>(&line) else {
+        };
+        let Ok(value) = serde_json::from_str::<serde_json::Value>(line) else {
+            truncated = true;
+            continue;
+        };
+        let Some(value) = sanitize_event(value, &mut truncated) else {
             truncated = true;
             continue;
         };
@@ -220,6 +231,241 @@ pub(crate) fn read_events(dir: &Path) -> io::Result<(Vec<EventLine>, bool)> {
         out.push(EventLine { value, at_ms });
     }
     Ok((out, truncated))
+}
+
+fn sanitize_event(mut value: serde_json::Value, truncated: &mut bool) -> Option<serde_json::Value> {
+    let object = value.as_object_mut()?;
+    let kind = object.get("kind")?.as_str()?.to_owned();
+    if object
+        .get("schema_version")
+        .and_then(serde_json::Value::as_u64)
+        != Some(1)
+        || !object.get("seq").is_some_and(is_u64)
+        || !object.get("at_ms").is_some_and(is_u64)
+    {
+        return None;
+    }
+    let allowed: &[FieldRule] = match kind.as_str() {
+        "session_start" => &[
+            ("input_route", is_string),
+            ("input_backend", is_string),
+            ("video_backend", is_string),
+        ],
+        "first_frame" => &[("frame_seq", is_u64), ("width", is_u64), ("height", is_u64)],
+        "connection_closed" => &[("reason", is_string), ("release", is_string)],
+        "action_accepted" => &[
+            ("action_id", is_u64),
+            ("command", is_string),
+            ("params", is_object),
+        ],
+        "action_rejected" => &[
+            ("command", is_string),
+            ("reason", is_string),
+            ("params", is_object),
+        ],
+        "action_receipt" => &[
+            ("action_id", is_u64),
+            ("command", is_string),
+            ("params", is_object),
+            ("outcome", is_string),
+            ("release", |v| v.is_null() || is_string(v)),
+            ("active_at_ms", |v| v.is_null() || is_u64(v)),
+            ("release_at_ms", |v| v.is_null() || is_u64(v)),
+        ],
+        "emergency_stop" => &[("source", is_string), ("triggered_at_ms", is_u64)],
+        "pointer_asleep_hint" => &[],
+        _ => return None,
+    };
+    let required: &[&str] = match kind.as_str() {
+        "session_start" => &["input_route", "input_backend", "video_backend"],
+        "first_frame" => &["frame_seq", "width", "height"],
+        "connection_closed" => &["reason", "release"],
+        "action_accepted" => &["action_id", "command", "params"],
+        "action_rejected" => &["command", "reason"],
+        "action_receipt" => &[
+            "action_id",
+            "command",
+            "params",
+            "outcome",
+            "release",
+            "active_at_ms",
+            "release_at_ms",
+        ],
+        "emergency_stop" => &["source", "triggered_at_ms"],
+        "pointer_asleep_hint" => &[],
+        _ => return None,
+    };
+    if required.iter().any(|key| !object.contains_key(*key)) {
+        return None;
+    }
+    for (key, value) in object.iter() {
+        let common = matches!(key.as_str(), "kind" | "schema_version" | "seq" | "at_ms");
+        if common {
+            if (key == "kind" && !is_string(value)) || (key != "kind" && !is_u64(value)) {
+                return None;
+            }
+            continue;
+        }
+        let Some((_, check)) = allowed.iter().find(|(name, _)| *name == key) else {
+            *truncated = true;
+            continue;
+        };
+        if !check(value) {
+            return None;
+        }
+    }
+    let command = object
+        .get("command")
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("")
+        .to_owned();
+    if let Some(params) = object.get_mut("params")
+        && !sanitize_params(params, &command, truncated)
+    {
+        return None;
+    }
+    if kind == "session_start"
+        && (!matches!(
+            object
+                .get("input_route")
+                .and_then(serde_json::Value::as_str),
+            Some("controller" | "mouse")
+        ) || !matches!(
+            object
+                .get("input_backend")
+                .and_then(serde_json::Value::as_str),
+            Some("twinjoy" | "easycon" | "sim-twinjoy" | "sim-easycon")
+        ) || object
+            .get("video_backend")
+            .and_then(serde_json::Value::as_str)
+            .is_none_or(str::is_empty))
+    {
+        return None;
+    }
+    if kind == "connection_closed"
+        && (object
+            .get("reason")
+            .and_then(serde_json::Value::as_str)
+            .is_none_or(str::is_empty)
+            || !matches!(
+                object.get("release").and_then(serde_json::Value::as_str),
+                Some("firmware_processed" | "host_written" | "unconfirmed")
+            ))
+    {
+        return None;
+    }
+    if kind == "emergency_stop"
+        && object
+            .get("source")
+            .and_then(serde_json::Value::as_str)
+            .is_none_or(str::is_empty)
+    {
+        return None;
+    }
+    if kind == "action_rejected"
+        && object
+            .get("reason")
+            .and_then(serde_json::Value::as_str)
+            .is_none_or(str::is_empty)
+    {
+        return None;
+    }
+    if kind == "action_accepted" || kind == "action_rejected" || kind == "action_receipt" {
+        let command = object
+            .get("command")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        let valid_command = match kind.as_str() {
+            "action_rejected" => matches!(
+                command,
+                "status"
+                    | "steer"
+                    | "pan"
+                    | "nudge"
+                    | "tap-place"
+                    | "wait"
+                    | "stop"
+                    | "quit"
+                    | "empty"
+                    | "unknown"
+            ),
+            _ => matches!(
+                command,
+                "status"
+                    | "steer"
+                    | "pan"
+                    | "nudge"
+                    | "tap-place"
+                    | "wait"
+                    | "stop"
+                    | "quit"
+                    | "empty"
+            ),
+        };
+        if !valid_command {
+            return None;
+        }
+    }
+    if kind == "action_receipt"
+        && (!matches!(
+            object.get("outcome").and_then(serde_json::Value::as_str),
+            Some("completed" | "move_accepted" | "skipped" | "interrupted")
+        ) || !object.get("release").is_some_and(|v| {
+            v.is_null()
+                || matches!(
+                    v.as_str(),
+                    Some("firmware_processed" | "host_written" | "unconfirmed")
+                )
+        }))
+    {
+        return None;
+    }
+    object.retain(|key, _| {
+        matches!(key.as_str(), "kind" | "schema_version" | "seq" | "at_ms")
+            || allowed.iter().any(|(name, _)| *name == key)
+    });
+    Some(value)
+}
+
+fn sanitize_params(value: &mut serde_json::Value, command: &str, truncated: &mut bool) -> bool {
+    let Some(object) = value.as_object_mut() else {
+        return false;
+    };
+    let allowed: &[FieldRule] = match command {
+        "steer" | "pan" => &[("x", is_i64), ("y", is_i64), ("hold_ms", is_u64)],
+        "nudge" => &[("dx", is_i64), ("dy", is_i64)],
+        "tap-place" => &[("attempt_id", is_u64)],
+        "wait" => &[("duration_ms", is_u64)],
+        "status" | "stop" | "quit" | "empty" | "unknown" => &[],
+        _ => return false,
+    };
+    if allowed.iter().any(|(name, _)| !object.contains_key(*name)) {
+        return false;
+    }
+    for (key, item) in object.iter() {
+        let Some((_, check)) = allowed.iter().find(|(name, _)| *name == key) else {
+            *truncated = true;
+            continue;
+        };
+        if !check(item) {
+            return false;
+        }
+    }
+    object.retain(|key, _| allowed.iter().any(|(name, _)| *name == key));
+    true
+}
+
+fn is_string(value: &serde_json::Value) -> bool {
+    value.is_string()
+}
+fn is_object(value: &serde_json::Value) -> bool {
+    value.is_object()
+}
+fn is_u64(value: &serde_json::Value) -> bool {
+    value.as_u64().is_some()
+}
+fn is_i64(value: &serde_json::Value) -> bool {
+    value.as_i64().is_some()
 }
 
 /// Reads one JSONL line without ever allocating more than `MAX_EVENT_LINE_BYTES`.
@@ -608,5 +854,27 @@ fn stable_error_code(s: &str) -> &str {
         "FRAME_CORRUPT"
     } else {
         "FRAMES_INVALID"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn large_bufreader_oversized_eof_line_returns_oversized_with_empty_buffer() {
+        let payload = vec![b'x'; MAX_EVENT_LINE_BYTES + 128];
+        let mut reader = BufReader::with_capacity(MAX_EVENT_LINE_BYTES * 2, Cursor::new(payload));
+        let (line, oversized, eof) = read_bounded_line(&mut reader).unwrap();
+        assert!(
+            oversized,
+            "oversized flag must be set even when EOF has no newline"
+        );
+        assert!(eof);
+        assert!(
+            line.is_empty(),
+            "first chunk > MAX_EVENT_LINE_BYTES leaves line empty, requiring oversized check before eof && line.is_empty()"
+        );
     }
 }

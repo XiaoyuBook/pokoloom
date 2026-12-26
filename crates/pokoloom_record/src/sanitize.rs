@@ -125,7 +125,177 @@ pub fn assert_sanitized(text: &str, forbidden: &[&str]) -> Result<(), &'static s
     if contains_serial_marker(&lower) {
         return Err("serial marker");
     }
+    if contains_private_ipv4(&lower) || contains_private_ipv6(&lower) {
+        return Err("private network address");
+    }
+    for marker in [
+        "authorization:",
+        "cu.usb",
+        "tty.usb",
+        "cu.wchusbserial",
+        "tty.wchusbserial",
+        "cu.slab_usbtouart",
+        "tty.slab_usbtouart",
+    ] {
+        if lower.contains(marker) {
+            return Err("credential or device marker");
+        }
+    }
+    if contains_credential_kv(&lower) || contains_bearer_marker(&lower) {
+        return Err("credential or device marker");
+    }
     Ok(())
+}
+
+fn is_private_ipv4_prefix(a: u8, b: u8) -> bool {
+    a == 10
+        || (a == 172 && (16..=31).contains(&b))
+        || (a == 192 && b == 168)
+        || (a == 169 && b == 254)
+}
+
+fn contains_private_ipv4(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    for start in 0..bytes.len() {
+        if !bytes[start].is_ascii_digit() || (start > 0 && bytes[start - 1].is_ascii_alphanumeric())
+        {
+            continue;
+        }
+        let mut end = start;
+        while end < bytes.len() && (bytes[end].is_ascii_digit() || bytes[end] == b'.') {
+            end += 1;
+        }
+        let token = text[start..end].trim_end_matches('.');
+        let parts: Vec<_> = token.split('.').collect();
+        if parts.len() != 4
+            || parts
+                .iter()
+                .any(|part| part.is_empty() || part.len() > 3 || part.parse::<u8>().is_err())
+        {
+            continue;
+        }
+        let a = parts[0].parse::<u8>().unwrap();
+        let b = parts[1].parse::<u8>().unwrap();
+        if is_private_ipv4_prefix(a, b) {
+            return true;
+        }
+    }
+    false
+}
+
+fn contains_credential_kv(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    for key in ["token", "api_key", "apikey", "password", "secret"] {
+        let mut offset = 0;
+        while let Some(relative) = text[offset..].find(key) {
+            let idx = offset + relative;
+            let after_key = idx + key.len();
+            offset = after_key;
+            if bytes.get(after_key) == Some(&b'=') {
+                return true;
+            }
+            if idx > 0 && bytes[idx - 1].is_ascii_alphanumeric() {
+                continue;
+            }
+            let mut pos = after_key;
+            if bytes.get(pos).is_some_and(|b| *b == b'"' || *b == b'\'') {
+                pos += 1;
+            }
+            while bytes.get(pos).is_some_and(|b| *b == b' ' || *b == b'\t') {
+                pos += 1;
+            }
+            if bytes.get(pos).is_some_and(|b| *b == b':' || *b == b'=') {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn contains_bearer_marker(text: &str) -> bool {
+    let marker = "bearer ";
+    let mut offset = 0;
+    while let Some(relative) = text[offset..].find(marker) {
+        let index = offset + relative;
+        if index == 0 || !text.as_bytes()[index - 1].is_ascii_alphanumeric() {
+            return true;
+        }
+        offset = index + marker.len();
+    }
+    false
+}
+
+fn contains_private_ipv6(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    for i in 0..bytes.len().saturating_sub(5) {
+        if i > 0 && bytes[i - 1].is_ascii_alphanumeric() {
+            continue;
+        }
+        if !(bytes[i..].starts_with(b"fe")
+            || bytes[i..].starts_with(b"fc")
+            || bytes[i..].starts_with(b"fd"))
+            || bytes.get(i + 4) != Some(&b':')
+            || !bytes
+                .get(i + 5)
+                .is_some_and(|b| *b == b':' || b.is_ascii_hexdigit())
+            || !bytes[i..i + 4].iter().all(u8::is_ascii_hexdigit)
+        {
+            continue;
+        }
+        let Ok(hextet) = u16::from_str_radix(&text[i..i + 4], 16) else {
+            continue;
+        };
+        if (0xfe80..=0xfebf).contains(&hextet) || (0xfc00..=0xfdff).contains(&hextet) {
+            return true;
+        }
+    }
+    contains_private_ipv4_mapped_ipv6(text)
+}
+
+fn contains_private_ipv4_mapped_ipv6(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let marker = ":ffff:";
+    let mut offset = 0;
+    while let Some(relative) = text[offset..].find(marker) {
+        let idx = offset + relative;
+        offset = idx + marker.len();
+        if idx > 0 && !(bytes[idx - 1] == b':' || bytes[idx - 1].is_ascii_hexdigit()) {
+            continue;
+        }
+        let mut p = offset;
+        let hi_start = p;
+        while p < bytes.len() && bytes[p].is_ascii_hexdigit() {
+            p += 1;
+        }
+        let hi_len = p - hi_start;
+        if !(1..=4).contains(&hi_len) || bytes.get(p) != Some(&b':') {
+            continue;
+        }
+        p += 1;
+        let lo_start = p;
+        while p < bytes.len() && bytes[p].is_ascii_hexdigit() {
+            p += 1;
+        }
+        let lo_len = p - lo_start;
+        if !(1..=4).contains(&lo_len) {
+            continue;
+        }
+        if bytes
+            .get(p)
+            .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b':')
+        {
+            continue;
+        }
+        let Ok(hi) = u16::from_str_radix(&text[hi_start..hi_start + hi_len], 16) else {
+            continue;
+        };
+        let a = (hi >> 8) as u8;
+        let b = (hi & 0xff) as u8;
+        if is_private_ipv4_prefix(a, b) {
+            return true;
+        }
+    }
+    false
 }
 
 fn contains_serial_marker(text: &str) -> bool {

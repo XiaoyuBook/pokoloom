@@ -1,7 +1,11 @@
 use std::{fs, path::Path, process::Command};
 
-fn git_output(args: &[&str]) -> Option<String> {
-    let output = Command::new("git").args(args).output().ok()?;
+fn git_output_in(dir: Option<&Path>, args: &[&str]) -> Option<String> {
+    let mut cmd = Command::new("git");
+    if let Some(d) = dir {
+        cmd.current_dir(d);
+    }
+    let output = cmd.args(args).output().ok()?;
     if !output.status.success() {
         return None;
     }
@@ -12,6 +16,44 @@ fn git_output(args: &[&str]) -> Option<String> {
     } else {
         Some(trimmed.to_owned())
     }
+}
+
+fn git_output(args: &[&str]) -> Option<String> {
+    git_output_in(None, args)
+}
+
+pub(crate) fn is_git_dirty_in(dir: Option<&Path>) -> bool {
+    let mut cmd = Command::new("git");
+    if let Some(d) = dir {
+        cmd.current_dir(d);
+    }
+    let Ok(output) = cmd
+        .args([
+            "--no-optional-locks",
+            "status",
+            "--porcelain",
+            "--untracked-files=no",
+        ])
+        .output()
+    else {
+        return true;
+    };
+    if !output.status.success() {
+        return true;
+    }
+    match std::str::from_utf8(&output.stdout) {
+        Ok(text) => !text.trim().is_empty(),
+        Err(_) => true,
+    }
+}
+
+pub(crate) fn resolve_git_commit_in(dir: Option<&Path>) -> String {
+    let mut commit = git_output_in(dir, &["rev-parse", "--short=12", "HEAD"])
+        .unwrap_or_else(|| "unknown".into());
+    if commit != "unknown" && is_git_dirty_in(dir) {
+        commit.push_str("-dirty");
+    }
+    commit
 }
 
 fn watch_git_path(rel: &str) {
@@ -68,17 +110,6 @@ fn main() {
         }
     }
 
-    let mut commit =
-        git_output(&["rev-parse", "--short=12", "HEAD"]).unwrap_or_else(|| "unknown".into());
-    if commit != "unknown" {
-        let dirty = Command::new("git")
-            .args(["diff-index", "--quiet", "HEAD", "--"])
-            .status()
-            .ok()
-            .is_some_and(|status| !status.success());
-        if dirty {
-            commit.push_str("-dirty");
-        }
-    }
+    let commit = resolve_git_commit_in(None);
     println!("cargo:rustc-env=POKO_GIT_COMMIT={commit}");
 }

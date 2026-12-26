@@ -984,6 +984,8 @@ impl BoundedRecorder {
         self.flush_action_log();
         if let Some(worker) = self.worker.take() {
             let (done_tx, done_rx) = mpsc::sync_channel(0);
+            // A permanently blocked Write cannot be cancelled safely. The
+            // bounded wait may therefore leave this helper detached.
             thread::spawn(move || {
                 let ok = worker.join().is_ok();
                 let _ = done_tx.send(ok);
