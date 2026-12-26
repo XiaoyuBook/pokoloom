@@ -18,7 +18,6 @@ import {
   STOP_TIMEOUT_MS,
   SUBMIT_TIMEOUT_MS,
 } from "../src/session.ts";
-import { describeStop } from "../src/labels.ts";
 import { fc } from "./replay.ts";
 
 const wait = (ms: number) => vi.advanceTimersByTimeAsync(ms);

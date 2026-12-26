@@ -1,5 +1,6 @@
 {
   "easyconLost": {
+    "attempt": 1,
     "capabilities": null,
     "connection": "disconnected",
     "device": "easycon",
@@ -31,6 +32,7 @@
     "version": 0
   },
   "easyconReady": {
+    "attempt": 1,
     "capabilities": {
       "bestRelease": "hostWritten",
       "buttons": [

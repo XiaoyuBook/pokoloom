@@ -35,14 +35,14 @@ pub fn ms(n: u64) -> Duration {
 }
 
 pub fn automation_limits(kind: DeviceKind) -> (Route, Limits) {
-    let route = match kind {
-        DeviceKind::Twinjoy | DeviceKind::SimulatedTwinjoy => Route::Mouse,
-        DeviceKind::Easycon | DeviceKind::SimulatedEasycon => Route::Controller,
+    let (route, place_button) = match kind {
+        DeviceKind::Twinjoy | DeviceKind::SimulatedTwinjoy => (Route::Mouse, Button::R),
+        DeviceKind::Easycon | DeviceKind::SimulatedEasycon => (Route::Controller, Button::A),
     };
     (
         route,
         Limits {
-            place_button: Button::R,
+            place_button,
             place_hold: ms(60),
             max_move: ms(500),
             max_axis: 900,

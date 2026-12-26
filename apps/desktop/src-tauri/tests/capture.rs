@@ -1,8 +1,7 @@
 //! 用彩条和注入的故障驱动真实的采集线程，不接触本机设备。
 
-use input_port::port::{
-    ConnectError, DeviceKind as PortDevice, InputPort, ManualGrant, SharedOptions,
-};
+use input_port::easycon::sim::{Injection as EasyFault, SimEasyCon};
+use input_port::port::{ConnectError, InputPort, ManualGrant, SharedOptions};
 use input_port::sim::{Injection, SimLink};
 use pokoloom_desktop::capture::{
     Backend, Capture, Listing, Phase, SourceKind, SystemBackend, Target, View, Wanted,
@@ -565,7 +564,10 @@ fn sources_must_come_from_the_latest_listing() {
     assert_eq!(rig.capture.state().phase, Phase::Idle);
 }
 
-struct Board(SimLink);
+enum Board {
+    Twinjoy(SimLink),
+    Easycon(SimLink<SimEasyCon>),
+}
 impl gamepad::Backend for Board {
     fn ports(&self) -> io::Result<Vec<String>> {
         Ok(Vec::new())
@@ -576,49 +578,80 @@ impl gamepad::Backend for Board {
             port: String::new(),
             automation: None,
         };
-        InputPort::connect_shared_with(options, self.0.transport(), self.0.clone())
+        match self {
+            Self::Twinjoy(link) => {
+                InputPort::connect_shared_with(options, link.transport(), link.clone())
+            }
+            Self::Easycon(link) => {
+                InputPort::connect_shared_with(options, link.transport(), link.clone())
+            }
+        }
     }
 }
-/// 采集驱动卡死、打开设备卡死、界面不停地取画面时，急停都在平时的时限内完成。
+/// 采集驱动卡死、打开设备卡死、界面不停地取画面时，TwinJoy 与伊机控（9600 慢速）急停都在时限内完成。
 #[test]
 fn a_blocked_picture_never_delays_the_emergency_stop() {
-    for hang_while_opening in [false, true] {
-        let rig = Rig::new();
-        *rig.bench.fault.lock().unwrap() = Fault::StallAfter(5);
-        rig.bench.hold.store(hang_while_opening, SeqCst);
-        let generation = rig.start();
-        if !hang_while_opening {
-            rig.until(Phase::Stalled);
-        }
-        let link = SimLink::realtime(ms(15));
-        let pad = Gamepad::new(Board(link.clone()), |_| {});
-        pad.connect(DeviceKind::Twinjoy, String::new(), Mode::Gamepad)
-            .unwrap();
-        while pad.state().connection == gamepad::Phase::Connecting {
-            thread::sleep(ms(1));
-        }
-        let done = AtomicBool::new(false);
-        thread::scope(|scope| {
-            for _ in 0..4 {
-                scope.spawn(|| {
-                    while !done.load(SeqCst) {
-                        drop(rig.ask(generation, 5));
-                    }
-                });
+    for easycon in [false, true] {
+        for hang_while_opening in [false, true] {
+            let rig = Rig::new();
+            *rig.bench.fault.lock().unwrap() = Fault::StallAfter(5);
+            rig.bench.hold.store(hang_while_opening, SeqCst);
+            let generation = rig.start();
+            if !hang_while_opening {
+                rig.until(Phase::Stalled);
             }
-            thread::sleep(ms(50));
-            let start = Instant::now();
-            pad.request_end(EndCause::EmergencyStop);
-            let sent = start.elapsed();
-            let result = pad.ended();
-            let took = start.elapsed();
-            done.store(true, SeqCst);
-            assert_eq!(result, Some(Release::FirmwareProcessed));
-            assert!(sent < ms(20) && took < ms(500), "{sent:?} {took:?}");
-        });
-        link.inject(Injection::Unplug);
-        rig.bench.hold.store(false, SeqCst);
-        assert!(rig.capture.shut_down());
+            let (kind, expected, limit, pad, cleanup): (_, _, _, _, Box<dyn FnOnce()>) = if easycon
+            {
+                let link = SimLink::realtime_with(SimEasyCon::new(9_600, ms(15)));
+                let pad = Gamepad::new(Board::Easycon(link.clone()), |_| {});
+                (
+                    DeviceKind::Easycon,
+                    Release::HostWritten,
+                    ms(1500),
+                    pad,
+                    Box::new(move || link.inject(EasyFault::Unplug)),
+                )
+            } else {
+                let link = SimLink::realtime(ms(15));
+                let pad = Gamepad::new(Board::Twinjoy(link.clone()), |_| {});
+                (
+                    DeviceKind::Twinjoy,
+                    Release::FirmwareProcessed,
+                    ms(500),
+                    pad,
+                    Box::new(move || link.inject(Injection::Unplug)),
+                )
+            };
+            pad.connect(kind, String::new(), Mode::Gamepad).unwrap();
+            while pad.state().connection == gamepad::Phase::Connecting {
+                thread::sleep(ms(1));
+            }
+            let done = AtomicBool::new(false);
+            thread::scope(|scope| {
+                for _ in 0..4 {
+                    scope.spawn(|| {
+                        while !done.load(SeqCst) {
+                            drop(rig.ask(generation, 5));
+                        }
+                    });
+                }
+                thread::sleep(ms(50));
+                let start = Instant::now();
+                pad.request_end(EndCause::EmergencyStop);
+                let sent = start.elapsed();
+                let result = pad.ended();
+                let took = start.elapsed();
+                done.store(true, SeqCst);
+                assert_eq!(result, Some(expected), "easycon={easycon}");
+                assert!(
+                    sent < ms(20) && took < limit,
+                    "easycon={easycon} sent={sent:?} took={took:?}"
+                );
+            });
+            cleanup();
+            rig.bench.hold.store(false, SeqCst);
+            assert!(rig.capture.shut_down());
+        }
     }
 }
 

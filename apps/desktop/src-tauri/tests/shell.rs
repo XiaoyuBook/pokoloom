@@ -29,6 +29,10 @@ on_each_board! {
     closing_releases_the_capture_device_after_the_buttons
     leaving_without_a_window_releases_first
     the_stop_and_disconnect_buttons_are_not_swapped
+    closing_while_capture_releases_blocks_reopen_and_recovers_on_failed_destroy
+    aborted_close_warning_uses_non_exit_button_dedups_and_reopens_close_guard
+    automation_cannot_start_while_modal_dialog_holds_block
+    closing_during_manual_release_all_keeps_manual_connection_on_return
 }
 
 fn repo(path: &str) -> PathBuf {
@@ -309,6 +313,10 @@ struct FakeWindow {
     hold_ask: Arc<AtomicBool>,
     /// 依次弹出的提醒的标题。
     warned: Arc<Mutex<Vec<&'static str>>>,
+    /// 依次弹出的提醒按钮文字。
+    warn_buttons: Arc<Mutex<Vec<&'static str>>>,
+    /// 依次弹出的提醒正文。
+    warn_texts: Arc<Mutex<Vec<String>>>,
     /// 断电提醒停在屏幕上，等用户回答。
     unanswered: Arc<AtomicBool>,
     closes: Arc<AtomicBool>,
@@ -326,6 +334,8 @@ impl FakeWindow {
             answer,
             hold_ask: Arc::default(),
             warned: Arc::default(),
+            warn_buttons: Arc::default(),
+            warn_texts: Arc::default(),
             unanswered: Arc::default(),
             closes: Arc::new(AtomicBool::new(true)),
             on_ask: None,
@@ -373,6 +383,8 @@ impl Closing for FakeWindow {
     }
     fn warn_not_released(&self, warning: &Warning) {
         self.warned.lock().unwrap().push(warning.title);
+        self.warn_buttons.lock().unwrap().push(warning.button);
+        self.warn_texts.lock().unwrap().push(warning.text.clone());
         self.push("warn");
         while self.unanswered.load(Ordering::SeqCst) {
             thread::sleep(ms(1));
@@ -892,7 +904,10 @@ fn leaving_without_a_window_releases_first<B: Board>() {
     let warned = AtomicUsize::new(0);
     let unreleased = rig.during(|| shell.exit_with(|_| void_inc(&warned)));
     assert_eq!(
-        unreleased.iter().map(|u| u.report.result).collect::<Vec<_>>(),
+        unreleased
+            .iter()
+            .map(|u| u.report.result)
+            .collect::<Vec<_>>(),
         if B::BEST == Release::FirmwareProcessed {
             vec![]
         } else {
@@ -989,11 +1004,10 @@ fn the_window_keeps_browser_shortcuts_off() {
     }
 }
 
-/// PR #43 P1 最小反例：关窗完成松键后、等待采集释放期间，不得重新打开手柄或采集，
-/// 急停仍立即可用，且 destroy 失败后门禁恢复并允许重试关闭。
-#[test]
-fn closing_while_capture_releases_blocks_reopen_and_recovers_on_failed_destroy() {
-    let rig = Rig::<SimLink>::new();
+/// PR #43 P1 最小反例（TwinJoy 与伊机控双路径）：关窗完成松键后、等待采集释放期间，
+/// 不得重新打开手柄或采集（避免伊机控静默退出丢失提醒），急停仍立即可用，且 destroy 失败后门禁恢复并允许重试关闭。
+fn closing_while_capture_releases_blocks_reopen_and_recovers_on_failed_destroy<B: Board>() {
+    let rig = Rig::<B>::new();
     let backend = SlowReleaseBackend::default();
     let capture = Capture::new(backend.clone(), |_| {});
     let source = capture.sources()[0].items[0].id;
@@ -1013,7 +1027,7 @@ fn closing_while_capture_releases_blocks_reopen_and_recovers_on_failed_destroy()
         pokoloom_desktop::gamepad::Submitted::Accepted
     );
     rig.advance(LAG);
-    assert_eq!(rig.pad().keys, [0, 2]);
+    assert_eq!(rig.keys(), ["a"]);
 
     let epoch = shell.begin_close_session();
     shell.set_unsaved(epoch, 1, false);
@@ -1028,10 +1042,12 @@ fn closing_while_capture_releases_blocks_reopen_and_recovers_on_failed_destroy()
             && backend.releasing.load(Ordering::SeqCst)
     });
     assert!(!window.seen("destroy"));
+    // 伊机控在采集释放前须先弹出「请看一眼游戏画面」，绝不静默跳过。
+    assert_eq!(window.seen("warn"), B::HOLDS);
 
     // 并发注入 connect / attach / submit / capture_start：全部受关闭门禁拦截，无新设备打开。
     assert_eq!(
-        shell.gamepad_connect(DeviceKind::Twinjoy, "COM3".into(), Mode::Gamepad),
+        shell.gamepad_connect(B::KIND, "COM3".into(), Mode::Gamepad),
         Err("closing")
     );
     assert!(shell.gamepad_attach().attachment.is_none());
@@ -1241,4 +1257,197 @@ fn close_prompt_suspends_input_and_increments_epoch_on_return() {
         rig.advance(LAG);
         assert_eq!(rig.pad().keys, [0, 1]);
     }
+}
+
+/// PR #47 P1 最小反例：关窗时按设备能力判断松键结果。
+/// 伊机控最多只能确认到 `HostWritten`，自动施工中带未保存改动关窗：
+/// 正常松键后应继续弹出弃改提示并完成关窗（退出前给「请看一眼游戏画面」）；
+/// 写入卡住/断线返回 `Unconfirmed` 时仍须提醒拔电并中止关窗。
+#[test]
+fn closing_while_easycon_automation_occupied_respects_device_best_release() {
+    // 1. 伊机控正常松键（HostWritten == best_release）：继续关窗流程。
+    let rig = Rig::<EasyLink>::with_automation();
+    let capture = watching();
+    let shell = Arc::new(shell_with(&rig, &capture));
+    let _page = rig.connect(Mode::Gamepad);
+    let auto = rig.during(|| rig.gamepad.acquire_automation()).unwrap();
+    assert!(rig.gamepad.state().occupied);
+    let epoch = shell.begin_close_session();
+    shell.set_unsaved(epoch, 1, true);
+    let window = FakeWindow::responding(&shell, epoch, 2, true, Some("不保存并退出"));
+    shell.close_requested(window.clone());
+    wait(
+        &rig,
+        "伊机控自动施工正常停止后完成关窗",
+        || window.seen("destroy"),
+    );
+    assert_eq!(
+        *window.log.lock().unwrap(),
+        ["ask", "warn", "destroy"],
+        "伊机控正常松键应继续走弃改确认，退出前再提醒看画面"
+    );
+    assert_eq!(*window.warned.lock().unwrap(), ["请看一眼游戏画面"]);
+    assert_eq!(*window.warn_buttons.lock().unwrap(), ["看过了，退出"]);
+    assert_eq!(
+        auto.place(PlaceTap { attempt_id: 1 }).map(drop),
+        Err(PortError::Closed)
+    );
+    assert_eq!(capture.state().phase, capture::Phase::Idle);
+
+    // 2. 伊机控写入卡住（不推进模拟时间，确保写超时返回 Unconfirmed != best_release）：仍提醒拔电并中止关窗。
+    let rig = Rig::<EasyLink>::with_automation();
+    let shell = Arc::new(shell_with(&rig, &bars()));
+    let _page = rig.connect(Mode::Gamepad);
+    let _auto = rig.during(|| rig.gamepad.acquire_automation()).unwrap();
+    rig.link().block(ms(60_000));
+    let epoch = shell.begin_close_session();
+    shell.set_unsaved(epoch, 1, true);
+    let window = FakeWindow::responding(&shell, epoch, 2, true, Some("返回"));
+    shell.close_requested(window.clone());
+    let start = Instant::now();
+    while !window.seen("warn") || rig.gamepad.state().operating {
+        assert!(start.elapsed() < PATIENCE, "伊机控未确认松键未提醒或未复位");
+        thread::sleep(ms(5));
+    }
+    assert_eq!(*window.log.lock().unwrap(), ["warn"]);
+    assert_eq!(*window.warned.lock().unwrap(), ["按键很可能还按着"]);
+    assert_eq!(*window.warn_buttons.lock().unwrap(), ["已拔电，返回"]);
+    assert!(!rig.gamepad.state().occupied);
+    assert!(
+        rig.gamepad.state().connection != Phase::Connected || rig.gamepad.state().locks.is_empty()
+    );
+}
+
+/// PR #47 P3 最小反例（兼保护 `state.guard.reopen()`）：
+/// 中止关窗路径的断电提醒按钮不得写「退出」，并记下已提醒过；
+/// 提醒结束后必须 `reopen()` 允许再次关窗，且再次关窗时不再重复弹出同一提醒。
+fn aborted_close_warning_uses_non_exit_button_dedups_and_reopens_close_guard<B: Board>() {
+    let rig = Rig::<B>::with_automation();
+    let shell = Arc::new(shell_with(&rig, &bars()));
+    let _page = rig.connect(Mode::Gamepad);
+    let _auto = rig.during(|| rig.gamepad.acquire_automation()).unwrap();
+    rig.link().block(ms(60_000));
+    let epoch = shell.begin_close_session();
+    shell.set_unsaved(epoch, 1, true);
+
+    let first = FakeWindow::responding(&shell, epoch, 2, true, Some("返回"));
+    shell.close_requested(first.clone());
+    // 不推进模拟时间，让写入真正卡在传输层直到 `SETTLE` 返回 `Unconfirmed`。
+    let start = Instant::now();
+    while !first.seen("warn") || rig.gamepad.state().operating {
+        assert!(start.elapsed() < PATIENCE, "首次中止关窗未提醒或未复位");
+        thread::sleep(ms(5));
+    }
+    assert_eq!(*first.log.lock().unwrap(), ["warn"]);
+    let buttons = first.warn_buttons.lock().unwrap().clone();
+    assert_eq!(buttons.len(), 1);
+    assert!(
+        !buttons[0].contains("退出") && buttons[0].contains("返回"),
+        "中止关窗路径按钮不得写退出，实际为 {:?}",
+        buttons[0]
+    );
+
+    // 再次关窗：若去掉 `state.guard.reopen()`，本次关闭会被静默忽略而卡死；
+    // 同时同一块已提醒过的板子不得再次重复弹窗。
+    let second = FakeWindow::responding(&shell, epoch, 3, true, Some("不保存并退出"));
+    shell.close_requested(second.clone());
+    let start = Instant::now();
+    while !second.seen("destroy") {
+        assert!(start.elapsed() < PATIENCE, "再次关窗未完成销毁");
+        thread::sleep(ms(5));
+    }
+    assert_eq!(
+        *second.log.lock().unwrap(),
+        ["ask", "destroy"],
+        "同一份未确认结果在中止关窗时已提醒，不应再次重复弹窗"
+    );
+}
+
+/// PR #47 P3 最小反例（保护 `acquire_automation` 的 `slot.blocked > 0` 检查）：
+/// 系统文件框或前端模态框持有封锁期间（未关窗），不得启动自动施工；释放封锁后恢复正常。
+fn automation_cannot_start_while_modal_dialog_holds_block<B: Board>() {
+    let rig = Rig::<B>::with_automation();
+    let _page = rig.connect(Mode::Gamepad);
+
+    let rest = rig.during(|| rig.gamepad.rest()).unwrap();
+    assert!(rig.gamepad.state().operating);
+    assert_eq!(
+        rig.gamepad.acquire_automation().map(drop),
+        Err(PortError::Busy),
+        "系统文件框打开期间（slot.blocked > 0）必须拒绝启动自动施工"
+    );
+    assert!(!rig.gamepad.state().occupied);
+    drop(rest);
+
+    let hold = rig.during(|| rig.gamepad.acquire_modal_hold()).unwrap();
+    assert_eq!(
+        rig.gamepad.acquire_automation().map(drop),
+        Err(PortError::Busy),
+        "前端模态框封锁期间必须拒绝启动自动施工"
+    );
+    rig.gamepad.release_modal_hold(hold);
+
+    let auto = rig.during(|| rig.gamepad.acquire_automation()).unwrap();
+    assert!(rig.gamepad.state().occupied);
+    rig.during(|| drop(auto));
+    rig.during(|| rig.gamepad.reclaim_manual()).unwrap();
+}
+
+/// PR #47 P3 最小反例：普通手动连接在松键（`release_all` 临时取走 `slot.lease`）的瞬间关窗并选「返回」，
+/// 不得被 `stop_automation_if_occupied` 误当成自动施工而急停，连接须保持可用。
+fn closing_during_manual_release_all_keeps_manual_connection_on_return<B: Board>() {
+    let rig = Rig::<B>::new();
+    let shell = Arc::new(shell_with(&rig, &bars()));
+    let mut page = rig.connect(Mode::Gamepad);
+    assert_eq!(
+        rig.gamepad.submit(page.snapshot(&["a"], &[])),
+        pokoloom_desktop::gamepad::Submitted::Accepted
+    );
+    rig.advance(LAG);
+    assert!(!rig.is_neutral());
+
+    let epoch = shell.begin_close_session();
+    shell.set_unsaved(epoch, 1, true);
+    let window = FakeWindow::responding(&shell, epoch, 2, true, Some("返回"));
+
+    // 串口短暂卡住（在推进模拟时间前不会解除），让 `rest()` 里的 `release_all()` 稳稳停在
+    // 取走 `slot.lease` 之后的松键等待中。
+    rig.link().block(ms(80));
+    thread::scope(|scope| {
+        let releasing = scope.spawn(|| rig.gamepad.rest());
+        let start = Instant::now();
+        while !rig.gamepad.state().operating {
+            assert!(start.elapsed() < PATIENCE, "未进入 rest operating");
+            thread::sleep(ms(1));
+        }
+        // 等 `release_all()` 拿到 `ops` 锁并把 `slot.lease` 取走后，再触发关窗。
+        thread::sleep(ms(15));
+        shell.close_requested(window.clone());
+        wait(&rig, "关窗弃改提示弹出", || window.seen("ask"));
+        // 推进模拟时间让 `release_all()` 完成松键并归还手动租约。
+        while !releasing.is_finished() {
+            rig.step();
+        }
+        let rest_guard = releasing.join().unwrap();
+        drop(rest_guard);
+    });
+    wait(&rig, "返回后恢复操作", || {
+        !rig.gamepad.state().operating
+    });
+
+    assert_eq!(
+        *window.log.lock().unwrap(),
+        ["ask"],
+        "普通手动连接在松键瞬间关窗并选返回，不得触发断电提醒或关闭"
+    );
+    assert_eq!(
+        rig.gamepad.state().connection,
+        Phase::Connected,
+        "选返回后普通手动连接必须保持已连接，不能被误急停"
+    );
+    let mut resumed = rig.page();
+    assert_eq!(
+        shell.gamepad_submit(resumed.snapshot(&["b"], &[])),
+        pokoloom_desktop::gamepad::Submitted::Accepted
+    );
 }

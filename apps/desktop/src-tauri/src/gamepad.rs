@@ -192,6 +192,13 @@ pub struct Unreleased {
     pub port: String,
     pub report: ReleaseReport,
 }
+/// 关窗前尝试停止自动施工的结果。
+pub(crate) struct AutomationStop {
+    /// 松键是否已达到这台设备能做到的最高确认级别（`Capabilities::best_release`）。
+    pub reached_best: bool,
+    pub unreleased: Unreleased,
+}
+
 /// 推送给界面的部分。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -550,6 +557,8 @@ struct Slot {
     lease: Option<Arc<ManualLease>>,
     /// 左右两侧是否连着主机，用来发现通断。
     sides: [bool; 2],
+    /// 自动施工正在申请或持有端口控制权。与普通手动松键（`release_all` 临时取走租约）区分开。
+    automating: bool,
     /// 正在进行的设备操作、Rust 侧系统模态框和前端模态框封锁总数。
     blocked: u32,
     /// 页面重载代际：每次 `detach` 递增，用于作废重载前发起、松键后才返回的模态封锁请求。
@@ -712,6 +721,7 @@ impl Gamepad {
                 live: None,
                 lease: None,
                 sides: [false; 2],
+                automating: false,
                 blocked: 0,
                 page: 0,
                 modal_holds: BTreeSet::new(),
@@ -957,7 +967,13 @@ impl Gamepad {
         };
         if aborted_early {
             let closed = port.close();
-            return self.fail(attempt_id, kind, name, "device_stopped", Some(closed.release));
+            return self.fail(
+                attempt_id,
+                kind,
+                name,
+                "device_stopped",
+                Some(closed.release),
+            );
         }
         let watch = port.status();
         let ready = port
@@ -1000,6 +1016,7 @@ impl Gamepad {
                 slot.ui += 1;
                 slot.seen = Instant::now();
                 slot.release = None;
+                slot.automating = false;
                 slot.unreleased.retain(|old| !old.is(kind, name));
                 slot.sides = [host.left_ready, host.right_ready];
                 slot.lease = Some(Arc::new(lease));
@@ -1021,7 +1038,13 @@ impl Gamepad {
                 // 连接完成瞬间恰逢急停、取消或窗口关闭：安全归中并关闭端口，绝不发布 Connected。
                 drop(lease);
                 let closed = port.close();
-                return self.fail(attempt_id, kind, name, "device_stopped", Some(closed.release));
+                return self.fail(
+                    attempt_id,
+                    kind,
+                    name,
+                    "device_stopped",
+                    Some(closed.release),
+                );
             }
         };
         self.state();
@@ -1050,6 +1073,7 @@ impl Gamepad {
                 return;
             }
             let ending = std::mem::take(&mut *lock(&self.0.line)).ending;
+            slot.automating = false;
             slot.phase = Phase::Disconnected;
             match ending {
                 None | Some(EndCause::LinkLost) => {
@@ -1119,6 +1143,7 @@ impl Gamepad {
                 return;
             };
             let ending = std::mem::take(&mut *lock(&self.0.line)).ending;
+            slot.automating = false;
             slot.phase = Phase::Disconnected;
             if ending == Some(EndCause::EmergencyStop) {
                 slot.phase = Phase::Stopped;
@@ -1131,6 +1156,7 @@ impl Gamepad {
                 ending.unwrap_or(EndCause::LinkLost),
                 closed.release.into(),
             );
+            slot.automating = false;
             slot.record(&live.port_name, report);
             self.0.settled.notify_all();
             (slot.lease.take(), slot.live.take(), live)
@@ -1211,7 +1237,7 @@ impl Gamepad {
     /// 交出手动控制并申请自动化租约。调用方丢弃 `Lease` 后可再调 `reclaim_manual`。
     pub fn acquire_automation(&self) -> Result<Lease, PortError> {
         let _op = lock(&self.0.ops);
-        let (live, lease) = {
+        let (live, lease, generation) = {
             let mut slot = self.slot();
             if self.is_closing() || slot.blocked > 0 {
                 return Err(PortError::Busy);
@@ -1220,20 +1246,39 @@ impl Gamepad {
                 return Err(PortError::Closed);
             };
             slot.ui += 1;
-            (live, slot.lease.take())
+            slot.automating = true;
+            (live, slot.lease.take(), slot.generation)
         };
         if let Some(lease) = lease.and_then(Arc::into_inner) {
             let _ = lease.release();
         }
-        let auto = live.port.acquire()?;
+        let auto = match live.port.acquire() {
+            Ok(auto) => auto,
+            Err(error) => {
+                let manual = live.port.acquire_manual(&live.grant).ok();
+                let mut slot = self.slot();
+                if slot.generation == generation {
+                    slot.automating = false;
+                    if slot.live.is_some() && slot.lease.is_none() {
+                        slot.lease = manual.map(Arc::new);
+                    }
+                }
+                drop(slot);
+                self.state();
+                return Err(error);
+            }
+        };
         if self.is_closing() {
             drop(auto);
-            if let Ok(manual) = live.port.acquire_manual(&live.grant) {
-                let mut slot = self.slot();
+            let manual = live.port.acquire_manual(&live.grant).ok();
+            let mut slot = self.slot();
+            if slot.generation == generation {
+                slot.automating = false;
                 if slot.live.is_some() && slot.lease.is_none() {
-                    slot.lease = Some(Arc::new(manual));
+                    slot.lease = manual.map(Arc::new);
                 }
             }
+            drop(slot);
             self.state();
             return Err(PortError::Busy);
         }
@@ -1259,6 +1304,7 @@ impl Gamepad {
             let mut slot = self.slot();
             if slot.generation == generation && slot.live.is_some() {
                 slot.lease = Some(Arc::new(lease));
+                slot.automating = false;
                 slot.epoch += 1;
                 slot.ui += 1;
                 slot.seen = Instant::now();
@@ -1268,19 +1314,48 @@ impl Gamepad {
         Ok(())
     }
 
-    /// 自动施工占用设备（或租约尚未归还）时立即急停并等待松键结果；未占用时返回 `None`。
-    pub(crate) fn stop_automation_if_occupied(&self) -> Option<Release> {
+    /// 自动施工正在申请或占用设备时立即急停并等待松键结果；普通手动连接（含松键中）或已急停返回 `None`。
+    pub(crate) fn stop_automation_if_occupied(&self) -> Option<AutomationStop> {
         let occupied = {
             let slot = self.slot();
-            slot.live.as_ref().is_some_and(|live| {
-                live.watch.get().owner == Owner::Automation || slot.lease.is_none()
-            })
+            let already_stopping = lock(&self.0.line).ending == Some(EndCause::EmergencyStop);
+            (!already_stopping)
+                .then(|| {
+                    slot.live.as_ref().and_then(|live| {
+                        let active = slot.automating || live.watch.get().owner == Owner::Automation;
+                        active.then(|| {
+                            (
+                                slot.generation,
+                                live.kind,
+                                live.port_name.clone(),
+                                Release::from(live.capabilities.best_release),
+                                holds(&live.capabilities),
+                            )
+                        })
+                    })
+                })
+                .flatten()
         };
-        if !occupied {
-            return None;
-        }
+        let (generation, kind, port_name, best_release, holds_on_link_loss) = occupied?;
         self.request_end(EndCause::EmergencyStop);
-        Some(self.ended().unwrap_or(Release::Unconfirmed))
+        let result = self.ended().unwrap_or(Release::Unconfirmed);
+        let unreleased = self
+            .last_unreleased()
+            .filter(|one| one.report.device == kind && one.port == port_name)
+            .unwrap_or(Unreleased {
+                port: port_name,
+                report: ReleaseReport {
+                    generation,
+                    device: kind,
+                    cause: EndCause::EmergencyStop,
+                    result,
+                    holds_on_link_loss,
+                },
+            });
+        Some(AutomationStop {
+            reached_best: result == best_release,
+            unreleased,
+        })
     }
 
     // ---- 设备操作 ----

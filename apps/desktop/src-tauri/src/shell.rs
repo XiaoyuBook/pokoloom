@@ -10,9 +10,7 @@ use crate::asset_pack::AssetPack;
 use crate::capture::{self, Capture, SourceGroup, Wanted};
 use crate::close::{CloseGuard, CloseRequest};
 use crate::error_codes::DesktopIssueCode;
-use crate::gamepad::{
-    Attached, DeviceKind, Gamepad, Mode, Release, Submitted, Unreleased, View,
-};
+use crate::gamepad::{Attached, DeviceKind, Gamepad, Mode, Release, Submitted, Unreleased, View};
 use crate::workspace::{Failure, OpenOutcome, SaveOutcome, Workspace};
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
@@ -47,6 +45,13 @@ pub struct Warning {
     pub text: String,
     pub button: &'static str,
 }
+/// 提醒关闭后的去向：退出窗口，或中止本次关闭并留在窗口。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CloseAction {
+    Exit,
+    Stay,
+}
+
 /// 每台固件没有回报过松键的设备一份提醒，最要紧的在前。断线后不会自己松键的设备说得更重。
 pub fn close_warnings(mut devices: Vec<Unreleased>) -> Vec<Warning> {
     devices.retain(|device| device.report.result != Release::FirmwareProcessed);
@@ -56,30 +61,38 @@ pub fn close_warnings(mut devices: Vec<Unreleased>) -> Vec<Warning> {
             !report.holds_on_link_loss,
         )
     });
-    devices.iter().map(close_warning).collect()
+    devices
+        .iter()
+        .map(|device| close_warning_for(device, CloseAction::Exit))
+        .collect()
 }
-fn close_warning(Unreleased { port, report }: &Unreleased) -> Warning {
-    let (title, advice, button) = match (report.result, report.holds_on_link_loss) {
+fn close_warning_for(Unreleased { port, report }: &Unreleased, action: CloseAction) -> Warning {
+    let (title, advice, exit_button, stay_button) = match (report.result, report.holds_on_link_loss)
+    {
         (Release::HostWritten, false) => (
             "不能确定按键已松开",
             "松键指令已写出，但固件没有回应。请看游戏画面，如果还在动，断开设备电源，再关闭这个提示。",
             "看过了，退出",
+            "看过了，返回",
         ),
         (Release::HostWritten, true) => (
             "请看一眼游戏画面",
             "松键指令已写出，但这种开发板不会回报有没有执行，断开后也不会自己松键。如果画面还在动，\
              请拔掉开发板的电，再关闭这个提示。",
             "看过了，退出",
+            "看过了，返回",
         ),
         (Release::Unconfirmed | Release::FirmwareProcessed, false) => (
             "无法确认是否松键",
             "设备可能仍按着键。请立即断开设备电源，再关闭这个提示。",
             "已断电，退出",
+            "已断电，返回",
         ),
         (Release::Unconfirmed | Release::FirmwareProcessed, true) => (
             "按键很可能还按着",
             "这种开发板断开后不会自己松键，会一直按下去。请立即拔掉开发板的电，再关闭这个提示。",
             "已拔电，退出",
+            "已拔电，返回",
         ),
     };
     let name = match report.device {
@@ -87,9 +100,18 @@ fn close_warning(Unreleased { port, report }: &Unreleased) -> Warning {
         DeviceKind::Easycon => "伊机控开发板",
         DeviceKind::SimulatedTwinjoy | DeviceKind::SimulatedEasycon => "模拟设备",
     };
+    let (button, tail) = match action {
+        CloseAction::Exit => (exit_button, ""),
+        CloseAction::Stay => (stay_button, "本次未关闭窗口。"),
+    };
+    let subject = if port.is_empty() {
+        name.trim_start().to_owned()
+    } else {
+        format!("{port} 上的{name}")
+    };
     Warning {
         title,
-        text: format!("{port} 上的{name}：{advice}"),
+        text: format!("{subject}：{advice}{tail}"),
         button,
     }
 }
@@ -142,6 +164,22 @@ fn not_released(code: &str) -> Failure {
         code: code.to_owned(),
         detail: String::new(),
     }
+}
+
+fn release_severity(result: Release) -> u8 {
+    match result {
+        Release::FirmwareProcessed => 0,
+        Release::HostWritten => 1,
+        Release::Unconfirmed => 2,
+    }
+}
+fn already_warned(warned: &[Unreleased], candidate: &Unreleased) -> bool {
+    warned.iter().any(|prev| {
+        prev.port == candidate.port
+            && prev.report.device == candidate.report.device
+            && prev.report.generation == candidate.report.generation
+            && release_severity(prev.report.result) >= release_severity(candidate.report.result)
+    })
 }
 
 /// 关闭流程异常退出时放开，否则窗口再也关不掉。
@@ -454,19 +492,18 @@ impl Shell {
         // 弹窗期间暂停手动输入并清空按键，但不断开连接，也不阻塞串口；
         // 若自动施工正在占用设备，弹系统提示前先停止施工并确认松键，绝不在施工进行中遮挡急停。
         let hold = self.gamepad.suspend_input();
-        if let Some(release) = self.gamepad.stop_automation_if_occupied()
-            && release != Release::FirmwareProcessed
+        if let Some(stopped) = self.gamepad.stop_automation_if_occupied()
+            && !stopped.reached_best
         {
-            let warning = self
-                .gamepad
-                .last_unreleased()
-                .map(|device| close_warning(&device))
-                .unwrap_or_else(|| Warning {
-                    title: "无法确认是否松键",
-                    text: "设备可能仍按着键。请立即断开设备电源，再关闭这个提示。".into(),
-                    button: "已断电，退出",
-                });
-            window.warn_not_released(&warning);
+            let seen = already_warned(&lock(&self.close).warned_unreleased, &stopped.unreleased);
+            if !seen {
+                let warning = close_warning_for(&stopped.unreleased, CloseAction::Stay);
+                window.warn_not_released(&warning);
+                let mut state = lock(&self.close);
+                if !already_warned(&state.warned_unreleased, &stopped.unreleased) {
+                    state.warned_unreleased.push(stopped.unreleased);
+                }
+            }
             let mut state = lock(&self.close);
             state.guard.reopen();
             state.pending_window = None;
@@ -500,7 +537,7 @@ impl Shell {
         for (device, warning) in self.unwarned_close_warnings(unreleased) {
             window.warn_not_released(&warning);
             let mut state = lock(&self.close);
-            if !state.warned_unreleased.contains(&device) {
+            if !already_warned(&state.warned_unreleased, &device) {
                 state.warned_unreleased.push(device);
             }
         }
@@ -516,7 +553,7 @@ impl Shell {
     fn unwarned_close_warnings(&self, mut devices: Vec<Unreleased>) -> Vec<(Unreleased, Warning)> {
         let warned = lock(&self.close).warned_unreleased.clone();
         devices.retain(|device| {
-            device.report.result != Release::FirmwareProcessed && !warned.contains(device)
+            device.report.result != Release::FirmwareProcessed && !already_warned(&warned, device)
         });
         devices.sort_by_key(|Unreleased { report, .. }| {
             (
@@ -527,7 +564,7 @@ impl Shell {
         devices
             .into_iter()
             .map(|device| {
-                let warning = close_warning(&device);
+                let warning = close_warning_for(&device, CloseAction::Exit);
                 (device, warning)
             })
             .collect()
@@ -542,7 +579,7 @@ impl Shell {
         for (device, warning) in self.unwarned_close_warnings(unreleased.clone()) {
             warn(&warning);
             let mut state = lock(&self.close);
-            if !state.warned_unreleased.contains(&device) {
+            if !already_warned(&state.warned_unreleased, &device) {
                 state.warned_unreleased.push(device);
             }
         }
