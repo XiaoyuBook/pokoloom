@@ -4,8 +4,13 @@ import type { Notice } from "../useWorkspace";
 
 const CRASHED = { title: "桌面后端没有响应", fix: "再试一次。仍然失败时，重新启动 PokoLoom。" };
 
-export const noticeMessage = (notice: Exclude<Notice, { type: "cancelled" }>) =>
-  notice.type === "failed" ? issueMessage(notice.failure.code) : CRASHED;
+export const noticeMessage = (notice: Exclude<Notice, { type: "cancelled" }>) => {
+  if (notice.type === "failed") return issueMessage(notice.failure.code);
+  if (notice.type === "unusable") {
+    return { title: notice.reason, fix: "选择直接包含 pack.json 的那一层文件夹，或换一个素材包。" };
+  }
+  return CRASHED;
+};
 
 interface Props {
   notice: Exclude<Notice, { type: "cancelled" }>;
@@ -34,12 +39,14 @@ export function NoticeView({ notice, what, children }: Props) {
         。{fix}
         {children}
       </p>
-      <details>
-        <summary>技术信息</summary>
-        <code>
-          {notice.type === "failed" ? `${notice.failure.code}：${notice.failure.detail}` : notice.detail}
-        </code>
-      </details>
+      {notice.type !== "unusable" && (
+        <details>
+          <summary>技术信息</summary>
+          <code>
+            {notice.type === "failed" ? `${notice.failure.code}：${notice.failure.detail}` : notice.detail}
+          </code>
+        </details>
+      )}
     </div>
   );
 }

@@ -41,7 +41,8 @@ function desktop(start: Snapshot, replies: Record<string, Reply> = {}) {
   mockIPC((command, args) => {
     const known = args as Record<string, unknown>;
     calls.push([command, known]);
-    if (command === "get_snapshot") return start;
+    if (command === "get_snapshot" && !replies[command]) return start;
+    if (command === "restore_recent" && !replies[command]) return { catalog: false, pack: null, problems: [] };
     if (command === "begin_close_session") return replies[command]?.(known) ?? ++epoch;
     if (command === "set_unsaved") return replies[command]?.(known) ?? undefined;
     if (command === "gamepad_attach" && !replies[command]) return { state: gamepadViews.idle, attachment: null };
@@ -57,20 +58,10 @@ function desktop(start: Snapshot, replies: Record<string, Reply> = {}) {
     if (!reply) throw new Error(`没有预期的命令 ${command}`);
     return reply(known);
   }, { shouldMockEvents: true });
-  return {
-    calls,
-    names: () =>
-      calls
-        .map(([name]) => name)
-        .filter(
-          (n) =>
-            n !== "set_unsaved" &&
-            n !== "begin_close_session" &&
-            !n.startsWith("gamepad_") &&
-            !n.startsWith("capture_") &&
-            !n.startsWith("plugin:event"),
-        ),
-  };
+  const quiet = ["set_unsaved", "begin_close_session", "restore_recent"];
+  const files = (name: string) =>
+    !quiet.includes(name) && !/^(gamepad|capture)_/.test(name) && !name.startsWith("plugin:event");
+  return { calls, names: () => calls.map(([name]) => name).filter(files) };
 }
 
 let gamepad: GamepadSession;
@@ -261,7 +252,7 @@ describe("校验结果", () => {
   });
 });
 
-it("按名称或标识查找素材", async () => {
+it("按名称或编号查找素材", async () => {
   desktop(FURNITURE);
   await show("materials");
   const total = furniture.catalog.entries.length;
@@ -270,6 +261,237 @@ it("按名称或标识查找素材", async () => {
   expect(screen.getByText("1 个结果")).toBeTruthy();
   await userEvent.type(screen.getByRole("searchbox"), "不存在");
   expect(screen.getByText(/没有符合条件/)).toBeTruthy();
+});
+
+it("按分类筛选素材", async () => {
+  desktop(FURNITURE);
+  await show("materials");
+  const { entries } = furniture.catalog;
+  const wanted = entries.filter((e) => e.category === entries[0]!.category);
+  expect(wanted.length).toBeLessThan(entries.length);
+  await userEvent.selectOptions(screen.getByRole("combobox", { name: "分类" }), entries[0]!.category);
+  expect(screen.getByText(`${wanted.length} 个结果`)).toBeTruthy();
+});
+
+describe("素材包图标", () => {
+  const manifest = {
+    schema_version: "resourcepack/0.1",
+    name: "测试图标",
+    asset_key_pattern: "test:item/{id}",
+    icon_path_template: "icons/{id:04d}.png",
+  };
+  /** 只有文件头的 PNG：jsdom 不解码图片。 */
+  const png = Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 8, 0, 0, 0, 8);
+  const total = 3000;
+  const many = snapshot(
+    {
+      catalog: {
+        ...furniture.catalog,
+        entries: Array.from({ length: total }, (_, i) => ({
+          ...furniture.catalog.entries[0]!,
+          id: String(i + 1),
+          assetKey: `test:item/${i + 1}`,
+          name: `奖杯`,
+        })),
+      },
+      blueprint: null,
+    },
+    null,
+  );
+  const read = ({ path }: Record<string, unknown>) => {
+    if (path === "pack.json") return new TextEncoder().encode(JSON.stringify(manifest)).buffer;
+    if (path === "icons/0002.png") throw "file_not_found";
+    return png.buffer;
+  };
+  const live = new Set<string>();
+  beforeEach(() => {
+    live.clear();
+    let next = 0;
+    vi.stubGlobal(
+      "URL",
+      class extends URL {
+        static override createObjectURL = () => {
+          const url = `blob:test/${next++}`;
+          live.add(url);
+          return url;
+        };
+        static override revokeObjectURL = (url: string) => void live.delete(url);
+      },
+    );
+  });
+  const images = () => [...document.querySelectorAll<HTMLImageElement>(".pl-app-entries img")];
+  const region = () => screen.getByRole("region", { name: "素材条目" });
+
+  it("恢复上次的素材包，只读取看得见的图标，停用后全部释放", async () => {
+    const { calls, names } = desktop(many, {
+      restore_recent: () => ({ pack: 3, problems: [] }),
+      read_asset_pack_file: read,
+      close_asset_pack: () => undefined,
+    });
+    await show("materials");
+    await waitFor(() => expect(images().length).toBeGreaterThan(5));
+    expect(screen.getByText("测试图标")).toBeTruthy();
+    const reads = () => calls.filter(([name]) => name === "read_asset_pack_file");
+    expect(reads().every(([, args]) => args.pack === 3)).toBe(true);
+    expect(reads().length).toBeLessThan(30);
+    expect(screen.getAllByRole("row").length).toBeLessThan(40);
+
+    region().scrollTop = 53 * 2000;
+    fireEvent.scroll(region());
+    expect(screen.getByText("2001")).toBeTruthy();
+    await waitFor(() => expect(reads().some(([, args]) => args.path === "icons/2001.png")).toBe(true));
+    expect(reads().length).toBeLessThan(60);
+
+    await userEvent.click(screen.getByRole("button", { name: "停用素材包" }));
+    await waitFor(() => expect(images()).toHaveLength(0));
+    expect(live.size).toBe(0);
+    expect(names()).toContain("close_asset_pack");
+  });
+
+  const lost = { kind: "pack", failure: { fileName: "我的图标", code: "pack_not_readable", detail: "" } };
+  const chooser = () => screen.getByRole<HTMLButtonElement>("button", { name: "选择素材包文件夹" });
+  const bad = (text: string) => () => new TextEncoder().encode(text).buffer;
+
+  it("上次的素材包不在时，首页说明原因；取消选择后提示和入口还在；可以不再使用", async () => {
+    const { names } = desktop(FURNITURE, {
+      restore_recent: () => ({ pack: null, problems: [lost] }),
+      open_asset_pack: () => null,
+      close_asset_pack: () => undefined,
+    });
+    await show("home");
+    expect(await screen.findByText("素材包文件夹打不开")).toBeTruthy();
+    expect(screen.getByText("我的图标")).toBeTruthy();
+    await userEvent.click(chooser());
+    await waitFor(() => expect(names()).toContain("open_asset_pack"));
+    await waitFor(() => expect(chooser().disabled).toBe(false));
+    expect(screen.getByText("素材包文件夹打不开")).toBeTruthy();
+
+    await userEvent.click(screen.getByRole("button", { name: "不再使用上次的素材包" }));
+    await waitFor(() => expect(screen.queryByText("素材包文件夹打不开")).toBeNull());
+    expect(names()).toContain("close_asset_pack");
+    await goto("materials", "素材与背包");
+    expect(screen.queryByRole("button", { name: /不再使用|停用/ })).toBeNull();
+  });
+
+  it("首页上的操作命令本身失败时也有提示，入口还在", async () => {
+    const broken = () => {
+      throw new Error("内部错误");
+    };
+    desktop(FURNITURE, {
+      restore_recent: () => ({ pack: null, problems: [lost] }),
+      open_asset_pack: broken,
+      close_asset_pack: broken,
+    });
+    await show("home");
+    await userEvent.click(await screen.findByRole("button", { name: "选择素材包文件夹" }));
+    expect(await screen.findByText("桌面后端没有响应")).toBeTruthy();
+    await userEvent.click(screen.getByRole("button", { name: "不再使用上次的素材包" }));
+    await waitFor(() => expect(chooser().disabled).toBe(false));
+    expect(screen.getByText("桌面后端没有响应")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "不再使用上次的素材包" })).toBeTruthy();
+  });
+
+  it("恢复命令本身失败时照常启动，并在首页提示", async () => {
+    const { names } = desktop(FURNITURE, {
+      restore_recent: () => {
+        throw new Error("内部错误");
+      },
+      close_asset_pack: () => undefined,
+    });
+    await show("home");
+    expect(await screen.findByText(/没有恢复上次打开的内容/)).toBeTruthy();
+    expect(screen.getAllByText(furniture.catalog.fileName).length).toBeGreaterThan(0);
+    await userEvent.click(screen.getByRole("button", { name: "不再使用上次的素材包" }));
+    await waitFor(() => expect(screen.queryByText(/没有恢复上次打开的内容/)).toBeNull());
+    expect(names()).toContain("close_asset_pack");
+  });
+
+  it("上次的位置迟迟没有响应时，界面照常可用；手动选的不会被晚到的结果盖住", async () => {
+    let finish = (_: unknown) => {};
+    const { calls } = desktop(EMPTY, {
+      restore_recent: () => new Promise((done) => (finish = done)),
+      open_asset_pack: () => 9,
+      keep_asset_pack: () => undefined,
+      read_asset_pack_file: read,
+      open_catalog: () => ({ status: "opened", snapshot: many }),
+    });
+    await show("materials");
+    expect(screen.getByText(/正在打开上次的素材目录/)).toBeTruthy();
+    await userEvent.click(screen.getByRole("button", { name: "打开素材目录" }));
+    await userEvent.click(chooser());
+    await waitFor(() => expect(images().length).toBeGreaterThan(5));
+    finish({ pack: 3, problems: [{ ...lost, kind: "catalog" }, lost] });
+    await waitFor(() => expect(screen.queryByText(/正在打开上次/)).toBeNull());
+    expect(screen.queryByText("素材包文件夹打不开")).toBeNull();
+    expect(images().length).toBeGreaterThan(5);
+    const reads = calls.filter(([name]) => name === "read_asset_pack_file");
+    expect(reads.every(([, args]) => args.pack === 9)).toBe(true);
+  });
+
+  it("晚到的素材目录会显示出来", async () => {
+    let finish = (_: unknown) => {};
+    let now = EMPTY;
+    desktop(EMPTY, {
+      restore_recent: () => new Promise((done) => (finish = done)),
+      get_snapshot: () => now,
+    });
+    await show("materials");
+    now = FURNITURE;
+    finish({ catalog: true, pack: null, problems: [] });
+    expect(await screen.findByText(`${furniture.catalog.entries.length} 个结果`)).toBeTruthy();
+  });
+
+  it.each([
+    ["不是 JSON", "{", /不是有效的 JSON/],
+    ["版本不支持", JSON.stringify({ ...manifest, schema_version: "resourcepack/9" }), /版本不受支持/],
+    ["模板不合法", JSON.stringify({ ...manifest, icon_path_template: "../{id}.png" }), /或 \.\. 目录/],
+    ["没有清单", null, /文件夹里没有 pack\.json/],
+  ])("选中的文件夹%s时说明原因，保留并继续使用原来的素材包，不记住新的", async (_, text, reason) => {
+    const { calls, names } = desktop(many, {
+      restore_recent: () => ({ pack: 3, problems: [] }),
+      open_asset_pack: () => 4,
+      read_asset_pack_file: (args) => {
+        if (args.pack !== 4) return read(args);
+        if (text === null) throw "file_not_found";
+        return bad(text)();
+      },
+    });
+    await show("materials");
+    await waitFor(() => expect(images().length).toBeGreaterThan(5));
+    await userEvent.click(screen.getByRole("button", { name: "换一个素材包" }));
+    expect(await screen.findByText(reason)).toBeTruthy();
+    expect(screen.getByText(/仍使用原来的素材包/)).toBeTruthy();
+    expect(screen.getByText("测试图标")).toBeTruthy();
+    expect(images().length).toBeGreaterThan(5);
+    expect(names()).not.toContain("keep_asset_pack");
+    const used = calls.filter(([name, args]) => name === "read_asset_pack_file" && args.pack === 4);
+    expect(used.map(([, args]) => args.path)).toEqual(["pack.json"]);
+  });
+
+  it("选对之后才记住新的素材包", async () => {
+    const { calls } = desktop(many, {
+      open_asset_pack: () => 4,
+      keep_asset_pack: () => undefined,
+      read_asset_pack_file: read,
+    });
+    await show("materials");
+    await userEvent.click(chooser());
+    await waitFor(() => expect(images().length).toBeGreaterThan(5));
+    expect(calls).toContainEqual(["keep_asset_pack", { pack: 4 }]);
+  });
+
+  it("记住的素材包后来变坏时，启动后在首页说明，可以不再使用", async () => {
+    const { names } = desktop(FURNITURE, {
+      restore_recent: () => ({ pack: 3, problems: [] }),
+      read_asset_pack_file: bad("[]"),
+      close_asset_pack: () => undefined,
+    });
+    await show("home");
+    expect(await screen.findByText(/版本不受支持/)).toBeTruthy();
+    await userEvent.click(screen.getByRole("button", { name: "不再使用上次的素材包" }));
+    await waitFor(() => expect(screen.queryByText(/版本不受支持/)).toBeNull());
+    expect(names()).toContain("close_asset_pack");
+  });
 });
 
 describe("岛屿沙盘", () => {
@@ -578,21 +800,31 @@ describe("岛屿沙盘", () => {
   });
 
   it("素材包切页后仍在，读取时带上编号", async () => {
+    const looks = {
+      format: "pokoloom-asset-pack",
+      format_version: "0.1",
+      name: "贴图",
+      assets: { [furniture.catalog.entries[0]!.assetKey]: { texture: "缺的.png" } },
+    };
     const { calls } = desktop(FURNITURE, {
       open_asset_pack: () => 7,
-      read_asset_pack_file: () => {
+      keep_asset_pack: () => undefined,
+      read_asset_pack_file: ({ path }) => {
+        if (path === "pack.json") return new TextEncoder().encode(JSON.stringify(looks)).buffer;
         throw "file_not_found";
       },
     });
     await show("island");
     await waitFor(() => expect(editor()).toBeTruthy());
     await click("素材包");
-    expect(await screen.findByText(/文件夹里没有 pack\.json/)).toBeTruthy();
+    expect(await screen.findByText(/「贴图」有 1 项不可用/)).toBeTruthy();
     const reads = () => calls.filter(([name]) => name === "read_asset_pack_file");
-    expect(reads()).toEqual([["read_asset_pack_file", { pack: 7, path: "pack.json" }]]);
+    const before = reads().length;
+    expect(reads().every(([, args]) => args.pack === 7)).toBe(true);
     await goto("home", "首页");
     await goto("island", "岛屿沙盘");
-    await waitFor(() => expect(reads()).toHaveLength(2));
+    expect(await screen.findByText(/「贴图」有 1 项不可用/)).toBeTruthy();
+    expect(reads().length).toBeGreaterThan(before);
   });
 });
 

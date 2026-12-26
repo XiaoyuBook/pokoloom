@@ -1,6 +1,6 @@
 //! 素材包读取只能落在选定的文件夹内。
 
-use pokoloom_desktop::asset_pack::{AssetPack, LIMITS, Limits};
+use pokoloom_desktop::asset_pack::{AssetPack, LIMITS, Limits, Packs};
 use pokoloom_desktop::workspace::MAX_FILE_BYTES;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -30,6 +30,34 @@ fn reads_files_inside_the_pack() {
     assert_eq!(pack.read("folder.png"), Err("pack_path_forbidden"));
     assert!(AssetPack::open(&base.join("pack/pack.json")).is_err());
     assert!(AssetPack::open(&base.join("none")).is_err());
+}
+
+/// 刚选的素材包确认之前，原来的照常可读；确认、作废和停用之后，旧编号都读不到。
+#[test]
+fn a_new_pack_replaces_the_old_one_only_after_it_is_kept() {
+    let (base, pack) = fixture("pack-slots");
+    let folder = base.join("pack");
+    let mut packs = Packs::default();
+    assert_eq!((packs.current(), packs.keep(1)), (None, None));
+    packs.restore(pack.clone());
+    let old = packs.current().unwrap();
+
+    let bad = packs.offer(pack.clone(), base.join("bad"));
+    assert!(packs.get(bad).is_some() && packs.get(old).is_some());
+    assert_eq!(packs.current(), Some(old));
+    // 没有确认又重新选了一次。
+    let good = packs.offer(pack.clone(), folder.clone());
+    assert!(packs.get(bad).is_none() && packs.keep(bad).is_none());
+    assert_eq!(packs.current(), Some(old));
+
+    assert_eq!(packs.keep(good), Some(folder.clone()));
+    assert_eq!(packs.current(), Some(good));
+    assert!(packs.get(old).is_none() && packs.keep(good).is_none());
+
+    let late = packs.offer(pack, folder);
+    packs.close();
+    assert_eq!((packs.current(), packs.keep(late)), (None, None));
+    assert!(packs.get(good).is_none() && packs.get(late).is_none());
 }
 
 #[test]

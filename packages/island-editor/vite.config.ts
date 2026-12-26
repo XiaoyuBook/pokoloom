@@ -10,7 +10,12 @@ export default defineConfig(({ mode }) => ({
       ? { outDir: "dist-demo" }
       : {
           lib: {
-            entry: { index: "src/index.ts", "core/index": "src/core/index.ts" },
+            // 产物放在子目录内：若叫 core.js，类型文件里的 "./core" 会错误地指向它。
+            entry: {
+              index: "src/index.ts",
+              "core/index": "src/core/index.ts",
+              "icons/index": "src/icons/index.ts",
+            },
             formats: ["es"],
             cssFileName: "style",
           },

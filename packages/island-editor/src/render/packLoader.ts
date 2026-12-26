@@ -13,21 +13,18 @@ import {
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import {
   type AssetEntry,
-  PACK_MANIFEST,
+  type AssetPackSource,
+  IconStore,
   PackError,
   type PackIssue,
   type Vec3,
   messageOf,
-  parseManifest,
   readGlbJson,
+  readPack,
   rewriteGltfUris,
 } from "../core";
 import type { MeshPart } from "./Batch";
 
-/** 素材包的文件来源。`path` 已通过检查，是包内相对路径；找不到时返回 null。 */
-export interface AssetPackSource {
-  read(path: string): Promise<Blob | null>;
-}
 export interface LoadedAsset {
   readonly color?: string;
   readonly texture?: Texture;
@@ -38,6 +35,8 @@ export interface AssetPack {
   readonly assets: ReadonlyMap<string, LoadedAsset>;
   /** 每一条对应一个退回默认外观的物件。 */
   readonly issues: readonly PackIssue[];
+  /** 图标资源包按需读取的图标；贴图与模型的素材包没有。 */
+  readonly icons: IconStore | null;
 }
 
 const MAX_FILE_BYTES = 32 * 1024 * 1024;
@@ -63,9 +62,12 @@ export async function loadAssetPack(
   source: AssetPackSource,
   wanted: ReadonlySet<string>,
 ): Promise<AssetPack> {
-  const file = await source.read(PACK_MANIFEST);
-  if (!file) throw new PackError(`文件夹里没有 ${PACK_MANIFEST}`);
-  const { manifest, issues } = parseManifest(await file.text());
+  const pack = await readPack(source);
+  if (pack.kind === "icons") {
+    const icons = new IconStore(source, pack.manifest);
+    return { name: icons.name, assets: new Map(), issues: [], icons };
+  }
+  const { manifest, issues } = pack;
   const assets = new Map<string, LoadedAsset>();
   const queue = [...manifest.assets].filter(([key]) => wanted.has(key));
   const worker = async () => {
@@ -80,7 +82,7 @@ export async function loadAssetPack(
   };
   await Promise.all(Array.from({ length: CONCURRENCY }, worker));
   issues.sort((a, b) => (a.assetKey < b.assetKey ? -1 : 1));
-  return { name: manifest.name, assets, issues };
+  return { name: manifest.name, assets, issues, icons: null };
 }
 
 async function loadEntry(source: AssetPackSource, entry: AssetEntry): Promise<LoadedAsset> {
@@ -239,6 +241,7 @@ export function fitModel(parts: readonly MeshPart[], size: Vec3): MeshPart[] {
 }
 
 export function disposePack(pack: AssetPack): void {
+  pack.icons?.dispose();
   const textures = new Set<Texture>();
   const materials = new Set<Material>();
   const geometries = new Set<BufferGeometry>();

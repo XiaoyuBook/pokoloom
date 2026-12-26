@@ -162,6 +162,7 @@
     "entries": [
       {
         "acquisitionStatus": "craftable",
+        "assetKey": "pokopia:sample/blk_brick",
         "category": "方块",
         "disambiguation": null,
         "id": "blk_brick",
@@ -178,6 +179,7 @@
       },
       {
         "acquisitionStatus": "craftable",
+        "assetKey": "pokopia:sample/blk_paint_tile",
         "category": "方块",
         "disambiguation": null,
         "id": "blk_paint_tile",
@@ -194,6 +196,7 @@
       },
       {
         "acquisitionStatus": "craftable",
+        "assetKey": "pokopia:sample/decor_stone_dup",
         "category": "装饰",
         "disambiguation": "普通款",
         "id": "decor_stone_dup",
@@ -210,6 +213,7 @@
       },
       {
         "acquisitionStatus": "craftable",
+        "assetKey": "pokopia:sample/decor_stone_dup_2",
         "category": "装饰",
         "disambiguation": "青苔款",
         "id": "decor_stone_dup_2",
@@ -226,6 +230,7 @@
       },
       {
         "acquisitionStatus": "craftable",
+        "assetKey": "pokopia:sample/furn_bench_2x1x1",
         "category": "家具",
         "disambiguation": null,
         "id": "furn_bench_2x1x1",
@@ -242,6 +247,7 @@
       },
       {
         "acquisitionStatus": "craftable",
+        "assetKey": "pokopia:sample/furn_table_2x1x2",
         "category": "家具",
         "disambiguation": null,
         "id": "furn_table_2x1x2",
@@ -258,6 +264,7 @@
       },
       {
         "acquisitionStatus": "craftable",
+        "assetKey": "pokopia:sample/path_fence_link",
         "category": "栅栏",
         "disambiguation": null,
         "id": "path_fence_link",
@@ -274,6 +281,7 @@
       },
       {
         "acquisitionStatus": "external_or_unmapped",
+        "assetKey": "pokopia:sample/set_gazebo_01",
         "category": "套组",
         "disambiguation": null,
         "id": "set_gazebo_01",
@@ -290,6 +298,7 @@
       },
       {
         "acquisitionStatus": "external_or_unmapped",
+        "assetKey": "pokopia:sample/wall_lamp_01",
         "category": "照明",
         "disambiguation": null,
         "id": "wall_lamp_01",
@@ -306,6 +315,7 @@
       },
       {
         "acquisitionStatus": "craftable",
+        "assetKey": "pokopia:sample/dish_pure_cycle",
         "category": "料理",
         "disambiguation": null,
         "id": "dish_pure_cycle",
@@ -314,6 +324,7 @@
       },
       {
         "acquisitionStatus": "craftable",
+        "assetKey": "pokopia:sample/dish_soup",
         "category": "料理",
         "disambiguation": null,
         "id": "dish_soup",
@@ -322,6 +333,7 @@
       },
       {
         "acquisitionStatus": "craftable",
+        "assetKey": "pokopia:sample/dish_stew",
         "category": "料理",
         "disambiguation": null,
         "id": "dish_stew",
@@ -330,6 +342,7 @@
       },
       {
         "acquisitionStatus": "external_or_unmapped",
+        "assetKey": "pokopia:sample/item_unmapped_relic",
         "category": "杂项",
         "disambiguation": "仅示例",
         "id": "item_unmapped_relic",
@@ -338,6 +351,7 @@
       },
       {
         "acquisitionStatus": "base_material",
+        "assetKey": "pokopia:sample/mat_flour",
         "category": "食材",
         "disambiguation": null,
         "id": "mat_flour",
@@ -346,6 +360,7 @@
       },
       {
         "acquisitionStatus": "base_material",
+        "assetKey": "pokopia:sample/mat_herb",
         "category": "食材",
         "disambiguation": null,
         "id": "mat_herb",
@@ -354,6 +369,7 @@
       },
       {
         "acquisitionStatus": "craftable",
+        "assetKey": "pokopia:sample/mat_plank",
         "category": "材料",
         "disambiguation": null,
         "id": "mat_plank",
@@ -362,6 +378,7 @@
       },
       {
         "acquisitionStatus": "base_material",
+        "assetKey": "pokopia:sample/mat_resin",
         "category": "材料",
         "disambiguation": null,
         "id": "mat_resin",
@@ -370,6 +387,7 @@
       },
       {
         "acquisitionStatus": "base_material",
+        "assetKey": "pokopia:sample/mat_stone",
         "category": "材料",
         "disambiguation": null,
         "id": "mat_stone",
@@ -378,6 +396,7 @@
       },
       {
         "acquisitionStatus": "base_material",
+        "assetKey": "pokopia:sample/mat_wood",
         "category": "材料",
         "disambiguation": null,
         "id": "mat_wood",

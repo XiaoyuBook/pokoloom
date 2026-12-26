@@ -1,12 +1,14 @@
 import { type KeyboardEvent, useEffect, useRef, useState } from "react";
-import { type EditorSession, type Tool, messageOf, vec } from "../core";
-import { IslandView } from "../render/IslandView";
 import {
-  type AssetPack,
   type AssetPackSource,
-  disposePack,
-  loadAssetPack,
-} from "../render/packLoader";
+  type EditorSession,
+  type Tool,
+  messageOf,
+  readPack,
+  vec,
+} from "../core";
+import { IslandView } from "../render/IslandView";
+import { type AssetPack, disposePack, loadAssetPack } from "../render/packLoader";
 import { type EditorHost, browserHost } from "./host";
 import { Icon } from "./Icon";
 import { LayerStaff } from "./LayerStaff";
@@ -127,7 +129,10 @@ export function IslandEditor({ session, host = browserHost, assetPack = null }: 
   const choosePack = () =>
     run("选择素材包", async () => {
       const next = await host.openAssetPack();
-      if (next) setSource(next);
+      if (!next) return;
+      // 清单不能用时，原来的素材包继续使用。
+      await readPack(next);
+      setSource(next);
     });
 
   const onKeyDown = (e: KeyboardEvent) => {
@@ -337,7 +342,11 @@ export function IslandEditor({ session, host = browserHost, assetPack = null }: 
         </header>
 
         <div className="pl-side">
-          <Palette session={session} onChoose={() => setDrawer(false)} />
+          <Palette
+            session={session}
+            icons={pack?.icons ?? null}
+            onChoose={() => setDrawer(false)}
+          />
           <SelectionPanel session={session} />
         </div>
 

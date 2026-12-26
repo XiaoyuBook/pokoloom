@@ -1,8 +1,11 @@
-import { useMemo, useState } from "react";
-import { ROTATIONS, type EditorSession, type Limits, type Placeable } from "../core";
+import { type KeyboardEvent, useEffect, useMemo, useRef, useState } from "react";
+import { ROTATIONS, type EditorSession, type IconStore, type Limits, type Placeable } from "../core";
+import { AssetIcon, Footprint, footprintThumbnail, useVisibleRows } from "../icons";
 import { useSession } from "./useSession";
 
-const THUMBNAIL_SIZE = 22;
+export { footprintThumbnail };
+
+const ROW = 46;
 
 export function fitsLimits(p: Placeable, limits: Limits): boolean {
   const rotations = p.allowedRotations ?? ROTATIONS;
@@ -13,96 +16,153 @@ export function fitsLimits(p: Placeable, limits: Limits): boolean {
   });
 }
 
-export function footprintThumbnail(size: Pick<Placeable["size"], "x" | "z">): {
-  x: number;
-  y: number;
-  width: number;
-  depth: number;
-  grid: string;
-} {
-  const unit = THUMBNAIL_SIZE / Math.max(size.x, size.z, 2);
-  const width = Math.max(2, Math.min(THUMBNAIL_SIZE, size.x * unit));
-  const depth = Math.max(2, Math.min(THUMBNAIL_SIZE, size.z * unit));
-  const x = (28 - width) / 2;
-  const y = (28 - depth) / 2;
-  const grid =
-    unit >= 2
-      ? [
-          ...Array.from({ length: size.x - 1 }, (_, i) => `M${x + (i + 1) * unit} ${y}v${depth}`),
-          ...Array.from({ length: size.z - 1 }, (_, i) => `M${x} ${y + (i + 1) * unit}h${width}`),
-        ].join("")
-      : "";
-  return { x, y, width, depth, grid };
+interface Props {
+  session: EditorSession;
+  icons: IconStore | null;
+  onChoose: () => void;
 }
 
-/** 俯视占地的缩略图，比例取自目录尺寸，粗边表示正面。 */
-function Footprint({ placeable: { size } }: { placeable: Placeable }) {
-  const { x, y, width: w, depth: d, grid: inner } = footprintThumbnail(size);
-  return (
-    <svg className="pl-footprint" viewBox="0 0 28 28" aria-hidden="true">
-      <path className="pl-footprint-grid" d={inner} />
-      <rect x={x} y={y} width={w} height={d} />
-      <path className="pl-footprint-front" d={`M${x} ${y + d}h${w}`} />
-    </svg>
-  );
-}
-
-export function Palette({ session, onChoose }: { session: EditorSession; onChoose: () => void }) {
+export function Palette({ session, icons, onChoose }: Props) {
   const catalog = useSession(session, (s) => s.plan.catalog);
   const limits = useSession(session, (s) => s.plan.limits);
   const chosen = useSession(session, (s) => (s.tool === "select" ? null : s.placeableId));
   const [query, setQuery] = useState("");
-  const groups = useMemo(() => {
-    const text = query.trim().toLowerCase();
-    const found = [...catalog.placeables.values()].filter(
-      (p) => !text || p.name.toLowerCase().includes(text) || p.id.includes(text),
-    );
-    return [...Map.groupBy(found, (p) => p.category)];
-  }, [catalog, query]);
+  const [wanted, setCategory] = useState("");
+  const [cursor, setCursor] = useState(0);
+  const list = useRef<HTMLUListElement>(null);
+  /** 方向键移动后，等目标行渲染出来再聚焦。 */
+  const focusCursor = useRef(false);
+
+  const groups = useMemo(
+    () => Map.groupBy(catalog.placeables.values(), (p) => p.category),
+    [catalog],
+  );
+  // 换目录后，原来的分类可能已经不存在。
+  const category = groups.has(wanted) ? wanted : "";
+  const found = useMemo(() => {
+    const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+    const items = category ? groups.get(category)! : [...groups.values()].flat();
+    return items.filter((p) => {
+      const text = `${p.name} ${p.id} ${p.category}`.toLowerCase();
+      return words.every((word) => text.includes(word));
+    });
+  }, [groups, category, query]);
+
+  const rows = useVisibleRows(found.length, ROW);
+  const active = Math.min(cursor, Math.max(0, found.length - 1));
+  const shown = [];
+  // 键盘停在的那一行始终保留，滚走后焦点和 Tab 顺序不会丢。
+  if (active < rows.first) shown.push(active);
+  for (let i = rows.first; i < rows.end; i++) shown.push(i);
+  if (active >= rows.end && found.length > 0) shown.push(active);
+
+  const restart = () => {
+    setCursor(0);
+    rows.reveal(0);
+  };
+  useEffect(() => {
+    if (!focusCursor.current) return;
+    focusCursor.current = false;
+    list.current?.querySelector<HTMLElement>(`[data-row="${active}"]`)?.focus({
+      preventScroll: true,
+    });
+  });
+  const onKeyDown = (e: KeyboardEvent) => {
+    if (e.ctrlKey || e.metaKey || e.altKey || found.length === 0) return;
+    const step = { ArrowDown: 1, ArrowUp: -1, Home: -Infinity, End: Infinity }[e.key];
+    if (step === undefined) return;
+    // Home 和方向键在画面里另有用途。
+    e.preventDefault();
+    e.stopPropagation();
+    const next = Math.min(found.length - 1, Math.max(0, active + step));
+    focusCursor.current = true;
+    setCursor(next);
+    rows.reveal(next);
+  };
 
   return (
     <div className="pl-palette">
-      <input
-        type="search"
-        className="pl-input"
-        placeholder="查找物件"
-        aria-label="查找物件"
-        value={query}
-        onChange={(e) => setQuery(e.target.value)}
-      />
-      <div className="pl-palette-list">
-        {groups.length === 0 && <p className="pl-muted">没有找到「{query.trim()}」</p>}
-        {groups.map(([category, items]) => (
-          <section key={category} aria-label={category}>
-            <h3>{category}</h3>
-            {items.map((p) => {
-              const blocked = !fitsLimits(p, limits);
-              return (
+      <div className="pl-palette-find">
+        <input
+          type="search"
+          className="pl-input"
+          placeholder="名称、编号或分类"
+          aria-label="查找物件"
+          value={query}
+          onChange={(e) => {
+            setQuery(e.target.value);
+            restart();
+          }}
+        />
+        <select
+          className="pl-input"
+          aria-label="分类"
+          value={category}
+          onChange={(e) => {
+            setCategory(e.target.value);
+            restart();
+          }}
+        >
+          <option value="">全部分类（{catalog.placeables.size}）</option>
+          {[...groups].map(([name, items]) => (
+            <option key={name} value={name}>
+              {name}（{items.length}）
+            </option>
+          ))}
+        </select>
+        <p className="pl-muted" role="status">
+          {found.length > 0
+            ? `${found.length.toLocaleString("en")} 种物件`
+            : "没有找到，换个词试试"}
+        </p>
+      </div>
+      <div className="pl-palette-list" ref={rows.ref} onKeyDown={onKeyDown}>
+        <ul ref={list} aria-label="物件" style={{ height: found.length * ROW }}>
+          {shown.map((i) => {
+            const p = found[i]!;
+            const blocked = !fitsLimits(p, limits);
+            return (
+              <li
+                key={p.id}
+                aria-setsize={found.length}
+                aria-posinset={i + 1}
+                style={{ top: i * ROW, height: ROW }}
+              >
                 <button
-                  key={p.id}
                   type="button"
                   className="pl-item"
+                  data-row={i}
+                  tabIndex={i === active ? 0 : -1}
                   aria-pressed={p.id === chosen}
                   disabled={blocked}
                   data-unplaceable={blocked ? "true" : undefined}
-                  title={blocked ? "物件尺寸超过编辑器上限，不能放置" : undefined}
+                  title={blocked ? "物件尺寸超过编辑器上限，不能放置" : p.name}
+                  onFocus={() => setCursor(i)}
                   onClick={() => {
-                    if (!fitsLimits(p, limits)) return;
+                    if (blocked) return;
                     session.choose(p.id);
                     onChoose();
                   }}
                 >
-                  <Footprint placeable={p} />
-                  <span className="pl-item-name">{p.name}</span>
-                  {blocked && <span className="pl-muted">超过编辑器上限，不能放置</span>}
-                  <span className="pl-num" title="宽 × 高 × 深">
-                    {p.size.x}×{p.size.y}×{p.size.z}
+                  <AssetIcon icons={icons} assetKey={p.assetKey}>
+                    <Footprint size={p.size} />
+                  </AssetIcon>
+                  <span className="pl-item-text">
+                    <span className="pl-item-name">{p.name}</span>
+                    <span className="pl-item-info pl-num">
+                      <span>
+                        {blocked ? "超过编辑器上限，不能放置" : `${p.id} ${p.category}`}
+                      </span>
+                      <span title="宽 × 高 × 深">
+                        {p.size.x}×{p.size.y}×{p.size.z}
+                      </span>
+                    </span>
                   </span>
                 </button>
-              );
-            })}
-          </section>
-        ))}
+              </li>
+            );
+          })}
+        </ul>
       </div>
     </div>
   );

@@ -1,16 +1,18 @@
-import { EditorSession } from "@pokoloom/island-editor/core";
-import type { Plan } from "@pokoloom/island-editor/core";
-import type { AssetPackSource } from "@pokoloom/island-editor";
+import { EditorSession, messageOf, readPack } from "@pokoloom/island-editor/core";
+import type { AssetPackSource, Plan } from "@pokoloom/island-editor/core";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
   beginCloseSession,
+  closeAssetPack,
   closeBlueprint,
   getSnapshot,
   hasBackend,
+  keepAssetPack,
   openAssetPack,
   openFile,
   readAssetPackFile,
+  restoreRecent,
   saveBlueprint,
   markUnsavedSyncUnknown,
   confirmCloseState,
@@ -24,6 +26,8 @@ import type { EditorState } from "./plan";
 export type Notice =
   | { type: "cancelled" }
   | { type: "failed"; failure: Failure }
+  /** 文件夹读得到，但不是能用的素材包。 */
+  | { type: "unusable"; reason: string }
   /** 命令本身没有执行成功，与文件内容无关。 */
   | { type: "crashed"; detail: string };
 
@@ -41,23 +45,31 @@ export interface WorkspaceState extends EditorState {
   workspace: Workspace;
   /** 正在做的文件操作，期间编辑器和其他文件操作停用。`start` 表示启动时恢复内容。 */
   busy: FileKind | "start" | "save" | "new" | "pack" | null;
-  notices: Partial<Record<FileKind, Notice>>;
+  notices: Partial<Record<FileKind | "pack", Notice>>;
   /** 沙盘里有没写入文件的改动。 */
   unsaved: boolean;
   syncUncertain: boolean;
   question: UnsavedQuestion | null;
   assetPack: AssetPackSource | null;
+  /** 后端可能还记着一个素材包，即使它现在不能用。 */
+  packRemembered: boolean;
+  /** 正在读取上次的素材目录和素材包，期间其他操作照常可用。 */
+  restoring: boolean;
+  /** 恢复上次内容的命令没有执行成功。 */
+  restoreFailed: Extract<Notice, { type: "crashed" }> | null;
   /** 没有成功时返回原因；用户在提示里选择返回时算取消。 */
   open: (kind: FileKind) => Promise<Notice | undefined>;
   save: (input?: string | { text: string; revision: number }) => Promise<Notice | undefined>;
   /** 放下当前蓝图，改为编辑这份新规划。不传时用当前目录新建空白规划。 */
   newPlan: (plan?: Plan) => Promise<Notice | undefined>;
   chooseAssetPack: () => Promise<Notice | undefined>;
+  /** 换回默认外观，下次启动也不再读取。 */
+  dropAssetPack: () => Promise<Notice | undefined>;
 }
 
 const EMPTY: Workspace = { catalog: null, blueprint: null };
 const CANCELLED: Notice = { type: "cancelled" };
-const crashed = (error: unknown): Notice => ({ type: "crashed", detail: String(error) });
+const crashed = (error: unknown) => ({ type: "crashed", detail: String(error) }) satisfies Notice;
 const never = () => () => {};
 
 /**
@@ -72,6 +84,9 @@ export function useWorkspace(): WorkspaceState {
   const [notices, setNotices] = useState<WorkspaceState["notices"]>({});
   const [question, setQuestion] = useState<UnsavedQuestion | null>(null);
   const [assetPack, setAssetPack] = useState<AssetPackSource | null>(null);
+  const [packRemembered, setPackRemembered] = useState(false);
+  const [restoring, setRestoring] = useState(available);
+  const [restoreFailed, setRestoreFailed] = useState<WorkspaceState["restoreFailed"]>(null);
   const [syncUncertain, setSyncUncertain] = useState(false);
   const [syncEpoch, setSyncEpoch] = useState<number | null>(null);
 
@@ -87,6 +102,12 @@ export function useWorkspace(): WorkspaceState {
   const actions = useMemo(() => {
     // 状态更新前的连续点击也只执行一次。
     let running = false;
+    /** 显示过几次后端的内容。用来发现等待期间有没有别的操作改过。 */
+    let shows = 0;
+    /** 用户自己选过或停用过素材包，晚到的恢复结果不再生效。 */
+    let packChosen = false;
+    /** 界面上已经有素材目录。 */
+    let hasCatalog = false;
     const exclusive = async (work: () => Promise<Notice | undefined>): Promise<Notice | undefined> => {
       if (running) return CANCELLED;
       running = true;
@@ -100,6 +121,8 @@ export function useWorkspace(): WorkspaceState {
       }
     };
     const show = ({ workspace, editor }: Snapshot, state?: EditorState) => {
+      shows++;
+      hasCatalog = workspace.catalog !== null;
       setWorkspace(workspace);
       setEditor(state ?? startEditing(editor));
     };
@@ -134,6 +157,25 @@ export function useWorkspace(): WorkspaceState {
       return true;
     };
 
+    /** 换素材包，并留下结果说明。失败时原来的素材包不变。 */
+    const changePack = async (work: () => Promise<Notice | undefined>) => {
+      if (running) return CANCELLED;
+      const notice = await exclusive(() => {
+        setBusy("pack");
+        return work();
+      });
+      if (!notice) {
+        packChosen = true;
+        setRestoreFailed(null);
+      }
+      // 取消不解决原来的问题，说明要留着。
+      setNotices((all) => {
+        const unsolved = notice?.type === "cancelled" && all.pack && all.pack.type !== "cancelled";
+        return unsolved ? all : { ...all, pack: notice };
+      });
+      return notice;
+    };
+
     const open = async (kind: FileKind) => {
       // 被正在进行的操作挡住时什么都没发生，不能说成没有选择文件。
       if (running) return CANCELLED;
@@ -144,6 +186,7 @@ export function useWorkspace(): WorkspaceState {
         if (outcome.status === "failed") return { type: "failed", failure: outcome.failure };
         if (outcome.status === "cancelled") return CANCELLED;
         show(outcome.snapshot);
+        if (kind === "catalog") setRestoreFailed(null);
         return undefined;
       });
       setNotices((all) => ({ ...all, [kind]: notice }));
@@ -163,12 +206,16 @@ export function useWorkspace(): WorkspaceState {
           return undefined;
         }),
       chooseAssetPack: () =>
-        exclusive(async () => {
-          setBusy("pack");
+        changePack(async () => {
           try {
             const id = await openAssetPack();
             if (id === null) return CANCELLED;
-            setAssetPack(packSource(id));
+            const source = packSource(id);
+            const reason = await unusable(source);
+            if (reason) return reason;
+            await keepAssetPack(id);
+            setAssetPack(source);
+            setPackRemembered(true);
             return undefined;
           } catch (code) {
             // 后端以错误码拒绝，其余是命令本身没有执行成功。
@@ -176,6 +223,39 @@ export function useWorkspace(): WorkspaceState {
             return { type: "failed", failure: { fileName: "", code, detail: "" } };
           }
         }),
+      dropAssetPack: () =>
+        changePack(async () => {
+          await closeAssetPack();
+          setAssetPack(null);
+          setPackRemembered(false);
+          return undefined;
+        }),
+      /** 读取上次的内容可能很慢，放在界面可用之后进行。 */
+      restore: async (stale: () => boolean) => {
+        const recent = await restoreRecent();
+        // 后端已经换上目录，界面还是启动时的样子。等待期间又有变化时重新取一次。
+        while (recent.catalog && !stale() && !hasCatalog) {
+          const seen = shows;
+          const snapshot = await getSnapshot();
+          if (stale() || seen !== shows) continue;
+          show(snapshot);
+          break;
+        }
+        const problem = (kind: "catalog" | "pack"): Notice | undefined => {
+          const failure = recent.problems.find((p) => p.kind === kind)?.failure;
+          return failure && { type: "failed", failure };
+        };
+        const catalog = problem("catalog");
+        if (stale()) return;
+        if (catalog && !hasCatalog) setNotices((all) => ({ ...all, catalog }));
+        if (packChosen) return;
+        const source = recent.pack === null ? null : packSource(recent.pack);
+        const pack = source ? await unusable(source) : problem("pack");
+        if (stale() || packChosen) return;
+        setPackRemembered(source !== null || pack !== undefined);
+        if (pack) setNotices((all) => ({ ...all, pack }));
+        else setAssetPack(source);
+      },
     };
   }, []);
 
@@ -187,7 +267,15 @@ export function useWorkspace(): WorkspaceState {
       .catch((error: unknown) => {
         if (!stale) setNotices({ catalog: crashed(error) });
       })
-      .finally(() => !stale && setBusy(null));
+      .finally(() => !stale && setBusy(null))
+      .then(() => actions.restore(() => stale))
+      .catch((error: unknown) => {
+        if (stale) return;
+        setRestoreFailed(crashed(error));
+        // 不知道后端还记着什么，仍要给出停用的办法。
+        setPackRemembered(true);
+      })
+      .finally(() => !stale && setRestoring(false));
     return () => {
       stale = true;
     };
@@ -266,7 +354,7 @@ export function useWorkspace(): WorkspaceState {
     };
   }, [available]);
 
-  const { open, save, newPlan, chooseAssetPack } = actions;
+  const { open, save, newPlan, chooseAssetPack, dropAssetPack } = actions;
   return {
     ...editor,
     available,
@@ -277,11 +365,25 @@ export function useWorkspace(): WorkspaceState {
     syncUncertain,
     question,
     assetPack,
+    packRemembered,
+    restoring,
+    restoreFailed,
     open,
     save,
     newPlan,
     chooseAssetPack,
+    dropAssetPack,
   };
+}
+
+/** 清单不能用时返回原因。格式规则只在编辑器组件里有一份。 */
+async function unusable(source: AssetPackSource): Promise<Notice | undefined> {
+  try {
+    await readPack(source);
+    return undefined;
+  } catch (error) {
+    return { type: "unusable", reason: messageOf(error) };
+  }
 }
 
 function packSource(pack: number): AssetPackSource {

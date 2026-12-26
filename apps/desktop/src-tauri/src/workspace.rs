@@ -60,6 +60,16 @@ impl Workspace {
         Ok(())
     }
 
+    pub fn has_catalog(&self) -> bool {
+        self.catalog.is_some()
+    }
+
+    /// 换上另一份里已经打开的目录，蓝图不变。
+    pub(crate) fn adopt_catalog(&mut self, other: Self) {
+        self.catalog_gen = self.catalog_gen.wrapping_add(1);
+        self.catalog = other.catalog;
+    }
+
     pub fn open_blueprint(&mut self, path: &Path) -> Result<(), Failure> {
         self.blueprint = Some(open(path, |bytes| {
             let text = std::str::from_utf8(bytes).map_err(|e| ("invalid_json", e.to_string()))?;
@@ -191,7 +201,7 @@ pub struct Checked {
 }
 
 /// 先写同目录的临时文件并落盘，再整体替换。中途失败时临时文件自动删除。
-fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
+pub(crate) fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     let dir = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
     let mut temp = tempfile::NamedTempFile::new_in(dir)?;
     temp.write_all(bytes)?;
@@ -200,7 +210,7 @@ fn replace_file(path: &Path, bytes: &[u8]) -> io::Result<()> {
     Ok(())
 }
 
-fn file_name(path: &Path) -> String {
+pub(crate) fn file_name(path: &Path) -> String {
     path.file_name()
         .unwrap_or_default()
         .to_string_lossy()

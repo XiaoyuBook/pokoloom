@@ -10,12 +10,13 @@ use pokoloom_desktop::gamepad::{
     DeviceKind, EndCause, Mode, Phase, Rejection, Release, ReleaseReport, Silence, Unreleased,
 };
 use pokoloom_desktop::shell::{Closing, Dialogs, Shell, Warning, close_warnings};
-use pokoloom_desktop::workspace::Workspace;
 use rig::*;
 use serde_json::Value;
+use std::collections::BTreeSet;
+use std::panic::resume_unwind;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 use std::{fs, io, thread};
 use video_hub::synthetic::{Fault, SyntheticSource};
@@ -33,6 +34,7 @@ on_each_board! {
     aborted_close_warning_uses_non_exit_button_dedups_and_reopens_close_guard
     automation_cannot_start_while_modal_dialog_holds_block
     closing_during_manual_release_all_keeps_manual_connection_on_return
+    a_stuck_restore_never_delays_a_stop_or_closing
 }
 
 fn repo(path: &str) -> PathBuf {
@@ -183,12 +185,12 @@ fn every_dialog_waits_for_a_confirmed_release<B: Board>() {
     let folder = tempfile::tempdir().unwrap();
     let cases: [(Show<B>, PathBuf, &str); 4] = [
         (
-            |shell, d| shell.open(d, "", Workspace::open_catalog).map(json),
+            |shell, d| shell.open_catalog(d).map(json),
             repo(CATALOG),
             "opened",
         ),
         (
-            |shell, d| shell.open(d, "", Workspace::open_blueprint).map(json),
+            |shell, d| shell.open_blueprint(d).map(json),
             repo(BLUEPRINT),
             "opened",
         ),
@@ -267,11 +269,7 @@ fn automation_occupation_blocks_all_system_dialogs() {
     let _auto = rig.during(|| rig.gamepad.acquire_automation()).unwrap();
 
     let dialogs = FakeDialogs::new(&rig, Some(folder.path().join("saved.json")));
-    let opened = json(
-        shell
-            .open(&dialogs, "打开蓝图", Workspace::open_blueprint)
-            .unwrap(),
-    );
+    let opened = json(shell.open_blueprint(&dialogs).unwrap());
     assert_eq!(opened["failure"]["code"], "device_occupied");
     assert!(!dialogs.shown.load(Ordering::SeqCst));
 
@@ -293,12 +291,301 @@ fn an_old_pack_id_never_reaches_the_new_folder() {
     let dialogs = FakeDialogs::new(&rig, Some(folder.path().to_owned()));
     let first = shell.open_asset_pack(&dialogs).unwrap().unwrap();
     assert!(shell.asset_pack(first).is_some());
+    shell.keep_asset_pack(first).unwrap();
     let second = shell.open_asset_pack(&dialogs).unwrap().unwrap();
+    shell.keep_asset_pack(second).unwrap();
     assert!(shell.asset_pack(first).is_none());
     assert!(shell.asset_pack(second).is_some());
     let missing = FakeDialogs::new(&rig, Some(folder.path().join("missing")));
     let refused = shell.open_asset_pack(&missing);
     assert_eq!(refused, Err("pack_not_readable".into()));
+    assert!(shell.asset_pack(second).is_some(), "没选成时原来的还在用");
+}
+
+/// 本机的一套素材：目录、两个素材包，以及记录所在的文件夹。
+struct Files(tempfile::TempDir);
+impl Files {
+    fn new() -> Self {
+        let files = Self(tempfile::tempdir().unwrap());
+        for name in ["甲", "乙", "没有清单"] {
+            fs::create_dir(files.at(name)).unwrap();
+        }
+        fs::write(files.at("甲/pack.json"), "甲").unwrap();
+        fs::write(files.at("乙/pack.json"), "乙").unwrap();
+        for name in ["目录.json", "另一份.json"] {
+            fs::copy(repo(CATALOG), files.at(name)).unwrap();
+        }
+        files
+    }
+    fn at(&self, name: &str) -> PathBuf {
+        self.0.path().join(name)
+    }
+    /// 重新启动软件。
+    fn start<B: Board>(&self, rig: &Rig<B>) -> Shell {
+        let shell = shell_with(rig, &bars());
+        shell.remember_in(Some(self.at("data")));
+        shell
+    }
+}
+/// 每次都选同一个位置。没有连接设备时使用。
+struct Picks(PathBuf);
+impl Dialogs for Picks {
+    fn pick_json(&self, _: &str) -> Result<Option<PathBuf>, String> {
+        Ok(Some(self.0.clone()))
+    }
+    fn save_json(&self, _: &str, _: &str) -> Result<Option<PathBuf>, String> {
+        Ok(None)
+    }
+    fn pick_folder(&self, _: &str) -> Result<Option<PathBuf>, String> {
+        Ok(Some(self.0.clone()))
+    }
+}
+fn offer(shell: &Shell, folder: PathBuf) -> u32 {
+    shell.open_asset_pack(&Picks(folder)).unwrap().unwrap()
+}
+fn manifest(shell: &Shell, id: u32) -> Result<Vec<u8>, &'static str> {
+    shell.asset_pack(id).ok_or("gone")?.read("pack.json")
+}
+fn catalog(shell: &Shell) -> Option<String> {
+    shell.workspace().view().catalog.map(|c| c.file_name)
+}
+
+/// 界面没有认可的文件夹不会换掉原来的，也不会被记住；认可的才会。
+#[test]
+fn a_pack_is_replaced_and_remembered_only_after_it_is_kept() {
+    let (rig, files) = (Rig::<SimLink>::new(), Files::new());
+    let shell = files.start(&rig);
+    assert_eq!(shell.restore_recent().pack, None);
+    let first = offer(&shell, files.at("甲"));
+    assert_eq!(shell.restore_recent().pack, None, "核对之前还没有换上");
+    shell.keep_asset_pack(first).unwrap();
+
+    // 没有清单，或清单不被界面认可：都不会调用 keep。
+    let bare = offer(&shell, files.at("没有清单"));
+    assert_eq!(manifest(&shell, bare), Err("file_not_found"));
+    let invalid = offer(&shell, files.at("乙"));
+    assert_eq!(manifest(&shell, invalid).unwrap(), "乙".as_bytes());
+    assert_eq!(shell.restore_recent().pack, Some(first));
+    assert_eq!(manifest(&shell, first).unwrap(), "甲".as_bytes());
+    assert_eq!(shell.keep_asset_pack(bare), Err("pack_not_readable"));
+
+    let restarted = files.start(&rig);
+    let pack = restarted.restore_recent().pack.unwrap();
+    assert_eq!(manifest(&restarted, pack).unwrap(), "甲".as_bytes());
+}
+
+#[test]
+fn an_opened_catalog_is_remembered_and_a_blueprint_is_not() {
+    let (rig, files) = (Rig::<SimLink>::new(), Files::new());
+    let shell = files.start(&rig);
+    let opened = shell.open_catalog(&Picks(files.at("目录.json"))).unwrap();
+    assert_eq!(json(opened)["status"], "opened");
+    shell.open_blueprint(&Picks(repo(BLUEPRINT))).unwrap();
+    // 打不开的不会取代记住的那一份。
+    let failed = shell.open_catalog(&Picks(repo(BLUEPRINT))).unwrap();
+    assert_eq!(json(failed)["status"], "failed");
+
+    let restarted = files.start(&rig);
+    let restored = restarted.restore_recent();
+    assert!(restored.catalog && restored.problems.is_empty());
+    assert_eq!(catalog(&restarted).as_deref(), Some("目录.json"));
+    assert!(restarted.workspace().view().blueprint.is_none());
+}
+
+/// 停用后旧编号都读不到，之后的编号也不会与它们相同；下次启动不再读取。
+#[test]
+fn closing_a_pack_forgets_it_and_never_reuses_its_id() {
+    let (rig, files) = (Rig::<SimLink>::new(), Files::new());
+    let shell = files.start(&rig);
+    let used = offer(&shell, files.at("甲"));
+    shell.keep_asset_pack(used).unwrap();
+    let offered = offer(&shell, files.at("乙"));
+    shell.close_asset_pack();
+    for id in [used, offered] {
+        assert!(shell.asset_pack(id).is_none());
+        assert!(shell.keep_asset_pack(id).is_err());
+    }
+    assert_eq!(shell.restore_recent().pack, None);
+    assert_eq!(files.start(&rig).restore_recent().pack, None);
+    let next = offer(&shell, files.at("甲"));
+    assert!(next > used.max(offered));
+}
+
+/// 互相等死时按失败报告，不让整个测试一直卡住。
+fn or_deadlocked(work: impl FnOnce() + Send + 'static) {
+    let (done, finished) = mpsc::channel();
+    let worker = thread::spawn(move || {
+        work();
+        let _ = done.send(());
+    });
+    match finished.recv_timeout(ms(60_000)) {
+        Err(mpsc::RecvTimeoutError::Timeout) => panic!("互相等死"),
+        _ => worker.join().unwrap_or_else(|e| resume_unwind(e)),
+    }
+}
+
+/// 恢复读到一半时，用户打开目录、换包或停用：读完之后仍以用户选的为准。
+#[test]
+fn choices_made_during_a_slow_restore_win() {
+    or_deadlocked(choose_during_a_slow_restore);
+}
+fn choose_during_a_slow_restore() {
+    let rig = Rig::<SimLink>::new();
+    for (opens, pack) in [
+        (false, None),
+        (true, None),
+        (false, Some(true)),
+        (true, Some(true)),
+        (true, Some(false)),
+    ] {
+        let files = Files::new();
+        let before = files.start(&rig);
+        before.open_catalog(&Picks(files.at("目录.json"))).unwrap();
+        before
+            .keep_asset_pack(offer(&before, files.at("甲")))
+            .unwrap();
+
+        let shell = files.start(&rig);
+        let mut chosen = None;
+        let restored = shell.restore_with(|pending| {
+            let loaded = pending.load();
+            if opens {
+                shell.open_catalog(&Picks(files.at("另一份.json"))).unwrap();
+            }
+            match pack {
+                Some(true) => {
+                    let id = offer(&shell, files.at("乙"));
+                    shell.keep_asset_pack(id).unwrap();
+                    chosen = Some(id);
+                }
+                Some(false) => shell.close_asset_pack(),
+                None => {}
+            }
+            loaded
+        });
+        let expected = if opens {
+            "另一份.json"
+        } else {
+            "目录.json"
+        };
+        assert_eq!(catalog(&shell).as_deref(), Some(expected));
+        match pack {
+            Some(true) => {
+                assert_eq!(restored.pack, chosen);
+                let now = manifest(&shell, chosen.unwrap()).unwrap();
+                assert_eq!(now, "乙".as_bytes());
+            }
+            Some(false) => assert_eq!(restored.pack, None),
+            None => {
+                let now = manifest(&shell, restored.pack.unwrap()).unwrap();
+                assert_eq!(now, "甲".as_bytes());
+            }
+        }
+    }
+}
+
+/// 全部文件操作同时反复进行也不会互相等死。取锁顺序不一致时，这里会等不到结果。
+#[test]
+fn file_operations_never_deadlock() {
+    let (rig, files) = (Rig::<SimLink>::new(), Files::new());
+    let shell = files.start(&rig);
+    type Work = fn(&Shell, &Files);
+    let works: [Work; 6] = [
+        |shell, files| drop(shell.open_catalog(&Picks(files.at("目录.json")))),
+        |shell, _| drop(shell.open_blueprint(&Picks(repo(BLUEPRINT)))),
+        |shell, files| {
+            if let Ok(Some(id)) = shell.open_asset_pack(&Picks(files.at("甲"))) {
+                let _ = shell.keep_asset_pack(id);
+            }
+        },
+        |shell, _| shell.close_asset_pack(),
+        |shell, _| drop(shell.restore_recent()),
+        |shell, _| drop(shell.asset_pack(1)),
+    ];
+    or_deadlocked(move || {
+        thread::scope(|scope| {
+            for work in works {
+                let (shell, files) = (&shell, &files);
+                scope.spawn(move || (0..150).for_each(|_| work(shell, files)));
+            }
+        });
+    });
+}
+
+/// 读到一半时界面刷新：第二次询问等到这一次读完，得到同样的结果，不会误报没有内容。
+#[test]
+fn asking_again_during_a_restore_waits_for_its_result() {
+    or_deadlocked(|| {
+        let (rig, files) = (Rig::<SimLink>::new(), Files::new());
+        let before = files.start(&rig);
+        let used = offer(&before, files.at("甲"));
+        before.keep_asset_pack(used).unwrap();
+
+        let shell = files.start(&rig);
+        let (done, again) = mpsc::channel();
+        thread::scope(|scope| {
+            let first = shell.restore_with(|pending| {
+                scope.spawn(|| done.send(shell.restore_recent()).unwrap());
+                let early = again.recv_timeout(ms(300));
+                assert!(early.is_err(), "还没读完就有了结果");
+                pending.load()
+            });
+            assert!(first.pack.is_some());
+            assert_eq!(again.recv().unwrap(), first);
+        });
+    });
+}
+
+/// 上次的位置一直没有响应时，急停、松键、弹框、手动选择和关窗都照常完成。
+fn a_stuck_restore_never_delays_a_stop_or_closing<B: Board>() {
+    or_deadlocked(stop_and_close_during_a_stuck_restore::<B>);
+}
+fn stop_and_close_during_a_stuck_restore<B: Board>() {
+    let (rig, files) = (Rig::<B>::new(), Files::new());
+    let shell = Arc::new(files.start(&rig));
+    let (reached, stuck) = mpsc::channel();
+    let (release, blocked) = mpsc::channel::<()>();
+    let restoring = {
+        let shell = shell.clone();
+        thread::spawn(move || {
+            shell.restore_with(|pending| {
+                reached.send(()).unwrap();
+                blocked.recv().unwrap();
+                pending.load()
+            })
+        })
+    };
+    stuck.recv_timeout(PATIENCE).unwrap();
+
+    holding(&rig);
+    let dialogs = FakeDialogs::new(&rig, Some(files.at("目录.json")));
+    let opened = rig.during(|| shell.open_catalog(&dialogs)).unwrap();
+    assert_eq!(json(opened)["status"], "opened");
+    let dialogs = FakeDialogs::new(&rig, Some(files.at("甲")));
+    let id = rig.during(|| shell.open_asset_pack(&dialogs)).unwrap();
+    shell.keep_asset_pack(id.unwrap()).unwrap();
+    rig.end(EndCause::Disconnect);
+
+    holding(&rig);
+    assert_eq!(rig.end(EndCause::EmergencyStop), Some(B::BEST));
+    assert!(rig.is_neutral());
+
+    // 重新连上，按着键直接关窗。
+    holding(&rig);
+    shell.page_started();
+    rig.advance(LAG);
+    assert!(rig.is_neutral());
+    let epoch = shell.begin_close_session();
+    shell.set_unsaved(epoch, 1, true);
+    let window = FakeWindow::responding(&shell, epoch, 2, true, Some("不保存并退出"));
+    let start = Instant::now();
+    shell.close_requested(window.clone());
+    assert!(start.elapsed() < ms(500), "关闭请求不能卡住窗口");
+    wait(&rig, "关闭", || window.seen("destroy"));
+    assert!(!restoring.is_finished(), "恢复仍然卡着");
+
+    release.send(()).unwrap();
+    assert_eq!(restoring.join().unwrap().pack, id);
 }
 
 type AskObserver = Arc<dyn Fn() + Send + Sync>;
@@ -1450,4 +1737,103 @@ fn closing_during_manual_release_all_keeps_manual_connection_on_return<B: Board>
         shell.gamepad_submit(resumed.snapshot(&["b"], &[])),
         pokoloom_desktop::gamepad::Submitted::Accepted
     );
+}
+
+/// Windows 上检出的源码可能是 CRLF 换行，统一后再查找。
+fn source(path: &str) -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(path);
+    fs::read_to_string(path).unwrap().replace("\r\n", "\n")
+}
+
+/// 从源码里取出命令名，三处必须一致：写了命令却没有注册，或界面调用了不存在的命令，都会在这里发现。
+#[test]
+fn every_command_is_registered_and_used() {
+    let main = source("src/main.rs");
+    let names = |found: Vec<&str>| {
+        let count = found.len();
+        let set: BTreeSet<String> = found.into_iter().map(str::to_owned).collect();
+        assert_eq!(set.len(), count, "有重复的命令");
+        set
+    };
+    let is_name = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_';
+    let defined = names(
+        main.split("#[tauri::command]")
+            .skip(1)
+            .map(|rest| {
+                let rest = rest.split_once("fn ").unwrap().1;
+                &rest[..rest.find(|c| !is_name(c)).unwrap()]
+            })
+            .collect(),
+    );
+    let list = main.split_once("generate_handler![").unwrap().1;
+    let registered = names(
+        list[..list.find(']').unwrap()]
+            .split(',')
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+            .collect(),
+    );
+    assert_eq!(registered, defined, "写了的命令都要注册");
+
+    // 界面只在 api 目录里调用后端。取每次调用第一个参数里的全部名字。
+    let mut called = BTreeSet::new();
+    for file in fs::read_dir(repo("apps/desktop/src/api")).unwrap() {
+        let path = file.unwrap().path();
+        let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+        if !name.ends_with(".ts") || name.contains(".test.") {
+            continue;
+        }
+        let text = fs::read_to_string(&path).unwrap();
+        for call in text.split("invoke").skip(1) {
+            let Some(open) = call.find(['(', ',', ';', '}']) else {
+                continue;
+            };
+            let Some(call) = call[open..].strip_prefix('(') else {
+                continue;
+            };
+            let first = &call[..call.find([',', ')']).unwrap()];
+            // 有条件的写法里，问号之前是条件，不是命令名。
+            let first = first.split_once('?').map_or(first, |(_, names)| names);
+            let found: Vec<_> = first.split('"').skip(1).step_by(2).collect();
+            assert!(!found.is_empty(), "{name} 里有认不出命令名的调用：{first}");
+            called.extend(found.into_iter().map(str::to_owned));
+        }
+    }
+    // `get_error_codes` 由主线提供用于后端错误码自省，前端不直接调用。
+    let mut expected_called = registered;
+    expected_called.remove("get_error_codes");
+    assert_eq!(called, expected_called, "界面调用的与注册的命令要一致");
+}
+
+/// 系统文件对话框只能由 `Shell` 弹出，并且都先松键。
+#[test]
+fn file_dialogs_are_only_shown_through_modal() {
+    let shell = source("src/shell.rs");
+    let shown = shell.matches("dialogs.").count();
+    assert!(shown >= 3);
+    assert_eq!(shell.matches("self.modal(|| dialogs.").count(), shown);
+    let main = source("src/main.rs");
+    let (before, rest) = main.split_once("impl Dialogs for SystemDialogs {").unwrap();
+    let (_, after) = rest.split_once("\n}\n").unwrap();
+    for outside in [before, after] {
+        for shows in [".blocking_pick", ".blocking_save", ".pick_", ".save_file"] {
+            assert!(!outside.contains(shows), "绕过了 Shell 的对话框");
+        }
+    }
+}
+
+/// 只放行用得到的来源：图标是内存里的 `blob:`，没有任何外部地址。
+#[test]
+fn the_content_policy_stays_minimal() {
+    let config = Path::new(env!("CARGO_MANIFEST_DIR")).join("tauri.conf.json");
+    let config: Value = serde_json::from_str(&fs::read_to_string(config).unwrap()).unwrap();
+    let expected = serde_json::json!({
+        "default-src": "'self'",
+        "connect-src": "'self' ipc: http://ipc.localhost blob: data:",
+        "img-src": "'self' blob:",
+        "object-src": "'none'",
+        "base-uri": "'none'",
+        "form-action": "'none'",
+    });
+    assert_eq!(config["app"]["security"]["csp"], expected);
 }

@@ -121,6 +121,54 @@ impl AssetPack {
     }
 }
 
+/// 正在用的素材包，以及用户刚选、还没确认能用的那个。每个都有自己的编号，
+/// 界面拿旧编号读不到新文件夹。清单由界面核对，核对通过后才换上，在此之前原来的照常可读。
+#[derive(Debug, Default)]
+pub struct Packs {
+    last: u32,
+    current: Option<(u32, AssetPack)>,
+    offered: Option<(u32, AssetPack, PathBuf)>,
+}
+
+impl Packs {
+    pub fn offer(&mut self, pack: AssetPack, folder: PathBuf) -> u32 {
+        self.last += 1;
+        self.offered = Some((self.last, pack, folder));
+        self.last
+    }
+
+    /// 换上刚选的素材包，返回它的位置以便记住。编号不是最近一次选的时返回空。
+    pub fn keep(&mut self, id: u32) -> Option<PathBuf> {
+        let (id, pack, folder) = self.offered.take_if(|(offered, ..)| *offered == id)?;
+        self.current = Some((id, pack));
+        Some(folder)
+    }
+
+    /// 直接启用上次的素材包。
+    pub fn restore(&mut self, pack: AssetPack) {
+        self.last += 1;
+        self.current = Some((self.last, pack));
+    }
+
+    pub fn close(&mut self) {
+        self.current = None;
+        self.offered = None;
+    }
+
+    pub fn current(&self) -> Option<u32> {
+        self.current.as_ref().map(|(id, _)| *id)
+    }
+
+    pub fn get(&self, id: u32) -> Option<AssetPack> {
+        let current = self.current.iter().map(|(id, pack)| (id, pack));
+        let offered = self.offered.iter().map(|(id, pack, _)| (id, pack));
+        current
+            .chain(offered)
+            .find(|(known, _)| **known == id)
+            .map(|(_, pack)| pack.clone())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::allowed_extension;

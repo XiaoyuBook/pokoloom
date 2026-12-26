@@ -10,12 +10,12 @@ use pokoloom_desktop::error_codes::{self, DesktopIssueCode};
 use pokoloom_desktop::gamepad::{
     Attached, DeviceKind, Gamepad, Mode, Release, Submitted, SystemBackend, View,
 };
-use pokoloom_desktop::shell::{Closing, Dialogs, Shell, Warning};
+use pokoloom_desktop::shell::{Closing, Dialogs, Restored, Shell, Warning};
 use pokoloom_desktop::view::Snapshot;
-use pokoloom_desktop::workspace::{Failure, OpenOutcome, SaveOutcome, Workspace};
+use pokoloom_desktop::workspace::{OpenOutcome, SaveOutcome};
 use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
 use serde::Serialize;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use tauri::ipc::Response;
 use tauri::webview::PageLoadEvent;
@@ -78,14 +78,11 @@ impl Dialogs for SystemDialogs {
     }
 }
 
-async fn open(
-    window: WebviewWindow,
-    shell: State<'_, Shared>,
-    title: &'static str,
-    load: fn(&mut Workspace, &Path) -> Result<(), Failure>,
-) -> Result<OpenOutcome, String> {
+/// 恢复上次的素材目录和素材包，与 `get_snapshot` 分开，慢的时候不挡住界面。
+#[tauri::command]
+async fn restore_recent(shell: State<'_, Shared>) -> Result<Restored, String> {
     let shell = Shared::clone(&shell);
-    blocking(move || shell.open(&SystemDialogs(window), title, load)).await?
+    blocking(move || shell.restore_recent()).await
 }
 
 #[tauri::command]
@@ -104,7 +101,8 @@ async fn open_catalog(
     window: WebviewWindow,
     shell: State<'_, Shared>,
 ) -> Result<OpenOutcome, String> {
-    open(window, shell, "打开素材目录", Workspace::open_catalog).await
+    let shell = Shared::clone(&shell);
+    blocking(move || shell.open_catalog(&SystemDialogs(window))).await?
 }
 
 #[tauri::command]
@@ -112,7 +110,8 @@ async fn open_blueprint(
     window: WebviewWindow,
     shell: State<'_, Shared>,
 ) -> Result<OpenOutcome, String> {
-    open(window, shell, "打开蓝图", Workspace::open_blueprint).await
+    let shell = Shared::clone(&shell);
+    blocking(move || shell.open_blueprint(&SystemDialogs(window))).await?
 }
 
 #[tauri::command]
@@ -136,7 +135,8 @@ async fn save_blueprint(
     blocking(move || shell.save_blueprint(&SystemDialogs(window), &text)).await?
 }
 
-/// 选择素材包文件夹，返回之后读取要用的编号；取消时返回空，失败时返回错误码。
+/// 选择素材包文件夹，返回读取要用的编号；取消时返回空，失败时返回错误码。
+/// 原来的素材包继续使用，直到界面核对过清单并调用 `keep_asset_pack`。
 #[tauri::command]
 async fn open_asset_pack(
     window: WebviewWindow,
@@ -144,6 +144,20 @@ async fn open_asset_pack(
 ) -> Result<Option<u32>, String> {
     let shell = Shared::clone(&shell);
     blocking(move || shell.open_asset_pack(&SystemDialogs(window))).await?
+}
+
+/// 换上刚选的素材包，并在下次启动时恢复。
+#[tauri::command]
+async fn keep_asset_pack(shell: State<'_, Shared>, pack: u32) -> Result<(), String> {
+    let shell = Shared::clone(&shell);
+    Ok(blocking(move || shell.keep_asset_pack(pack)).await??)
+}
+
+/// 停用素材包，下次启动也不再读取。文件夹本身不受影响。
+#[tauri::command]
+async fn close_asset_pack(shell: State<'_, Shared>) -> Result<(), String> {
+    let shell = Shared::clone(&shell);
+    blocking(move || shell.close_asset_pack()).await
 }
 
 /// 失败时返回错误码。
@@ -355,6 +369,11 @@ fn main() {
     let built = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .manage(Shared::new(Shell::new(gamepad, capture)))
+        .setup(|app| {
+            let folder = app.path().app_local_data_dir().ok();
+            app.state::<Shared>().remember_in(folder);
+            Ok(())
+        })
         .on_page_load(|webview, page| {
             if page.event() == PageLoadEvent::Started {
                 webview.state::<Shared>().page_started();
@@ -372,6 +391,7 @@ fn main() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            restore_recent,
             get_snapshot,
             get_error_codes,
             open_catalog,
@@ -379,6 +399,8 @@ fn main() {
             close_blueprint,
             save_blueprint,
             open_asset_pack,
+            keep_asset_pack,
+            close_asset_pack,
             read_asset_pack_file,
             begin_close_session,
             set_unsaved,
