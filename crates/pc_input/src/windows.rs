@@ -224,7 +224,7 @@ fn run(listener: Arc<dyn Listener>, only: Option<usize>, ready: &mpsc::Sender<u3
         }
         match message.message {
             ASK => sync(),
-            LEFT => with(State::fail),
+            LEFT => with(|state| state.fail(Loss::Away)),
             WM_TIMER => check(),
             _ => {}
         }
@@ -252,7 +252,7 @@ fn sync() {
     with(|state| {
         let wants = state.listener.wants();
         if !state.apply(wants) {
-            state.fail();
+            state.fail(Loss::Unheard);
         }
     });
 }
@@ -269,8 +269,8 @@ fn check() {
             holding: state.listener.wants().check,
             last_input: last_input(),
         });
-        probes.unwrap_or_else(|| {
-            state.fail();
+        probes.unwrap_or_else(|reason| {
+            state.fail(reason);
             Pair::default()
         })
     });
@@ -391,10 +391,11 @@ impl State {
             let _ = unsafe { SetCursorPos(x, y) };
         }
     }
-    fn fail(&mut self) {
+    /// 前台窗口权限更高时，不管怎么发现的，原因都是它。
+    fn fail(&mut self, reason: Loss) {
         self.listener.lost(match front_is_elevated() {
             true => Loss::Elevated,
-            false => Loss::Unknown,
+            false => reason,
         });
         self.apply(self.listener.wants());
     }
@@ -550,7 +551,7 @@ mod tests {
 
     use super::*;
     use std::sync::Mutex;
-    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::atomic::{AtomicU32, Ordering};
     use std::time::Duration;
     use windows::Win32::Foundation::GENERIC_ALL;
     use windows::Win32::System::StationsAndDesktops::{
@@ -572,7 +573,7 @@ mod tests {
     struct Recorder {
         seen: Mutex<Vec<Input>>,
         lost: AtomicU32,
-        elevated: AtomicBool,
+        reason: Mutex<Option<Loss>>,
         /// 光标要停在哪里。
         cursor: Mutex<Option<(i32, i32)>>,
         /// 没有按着东西。
@@ -595,8 +596,7 @@ mod tests {
             }
         }
         fn lost(&self, reason: Loss) {
-            self.elevated
-                .store(reason == Loss::Elevated, Ordering::SeqCst);
+            *self.reason.lock().unwrap() = Some(reason);
             self.lost.fetch_add(1, Ordering::SeqCst);
         }
     }
@@ -732,6 +732,12 @@ mod tests {
             // 等线程处理完排在前面的消息才返回，多算的也会数进来。
             drop(hooks);
             assert_eq!(lost(), 1, "{left}");
+            let reason = *recorder.reason.lock().unwrap();
+            let expected = match front_is_elevated() {
+                true => Loss::Elevated,
+                false => Loss::Away,
+            };
+            assert_eq!(reason, Some(expected), "{left}");
         }
     }
 
@@ -768,7 +774,8 @@ mod tests {
             STATE.set(Some(State::new(recorder.clone(), Some(TAG))));
             let lost = [sync, check].map(|act| {
                 act();
-                recorder.lost.load(Ordering::SeqCst)
+                let reason = *recorder.reason.lock().unwrap();
+                (recorder.lost.load(Ordering::SeqCst), reason)
             });
             STATE.set(None);
             (desktop.0 as usize, lost)
@@ -776,7 +783,8 @@ mod tests {
         let (desktop, lost) = elsewhere.join().unwrap();
         // SAFETY: 用它的线程已经结束。
         unsafe { CloseDesktop(HDESK(desktop as _)).unwrap() };
-        assert_eq!(lost, [0, 1], "钩子装得上，但用户不在这里");
+        let away = (1, Some(Loss::Away));
+        assert_eq!(lost, [(0, None), away], "钩子装得上，但用户不在这里");
     }
 
     #[test]
@@ -960,7 +968,8 @@ mod tests {
         thread::sleep(Duration::from_millis(700));
         assert_eq!(front_is_elevated(), elevated, "测试期间换了窗口，要重跑");
         println!("前台窗口权限更高：{elevated}");
-        assert_eq!(recorder.elevated.load(Ordering::SeqCst), elevated);
+        let reason = *recorder.reason.lock().unwrap();
+        assert_eq!(reason, elevated.then_some(Loss::Elevated));
         assert_eq!(recorder.lost.load(Ordering::SeqCst), u32::from(elevated));
     }
 
@@ -1020,6 +1029,7 @@ mod tests {
             assert!(took < Duration::from_millis(800), "闲着={idle}：{took:?}");
             drop(hooks);
             assert_eq!(lost(), 1);
+            assert_eq!(*recorder.reason.lock().unwrap(), Some(Loss::Unheard));
         }
     }
 }

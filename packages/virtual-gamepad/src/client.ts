@@ -109,13 +109,14 @@ export type Grab = "paused" | "keys" | "all";
 /**
  * 不是用户自己要求的变化，要说明原因：
  * - `elevated`：前台窗口以管理员身份运行，Windows 不让别的程序看到它的输入。
- * - `lost`：锁屏、系统的权限提示，或系统不再把事件交给我们。
+ * - `away`：用户不在这个桌面：锁屏、断开远程桌面，或系统的权限提示等。
+ * - `lost`：系统不再把事件交给我们，或后端处理输入时出了错。
  * - `operating`：切换模式、主机操作，或弹出了对话框。
  * - `windowSilent`：悬浮窗没有回应。
  * - `mouseIdle`：鼠标很久没动，已经还给电脑，键盘仍归主机。
  */
 export type PadNotice =
-  | "elevated" | "lost" | "notConnected" | "operating" | "occupied" | "windowSilent" | "typing" | "mouseIdle";
+  | "elevated" | "away" | "lost" | "notConnected" | "operating" | "occupied" | "windowSilent" | "typing" | "mouseIdle";
 
 export interface PadState {
   readonly open: boolean;

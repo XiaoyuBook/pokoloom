@@ -56,7 +56,9 @@ impl From<Phase> for Grab {
 pub enum Notice {
     /// 前台窗口以管理员身份运行，Windows 不让我们看到它的输入。
     Elevated,
-    /// 锁屏、系统的权限提示，或系统不再把事件交给我们。
+    /// 用户不在这个桌面：锁屏、断开远程桌面，或系统的权限提示等。
+    Away,
+    /// 系统不再把事件交给我们，或处理输入时出了错。
     Lost,
     /// 没有连接，或连接已经结束，原因见 `View`。
     NotConnected,
@@ -75,7 +77,8 @@ impl From<Loss> for Notice {
     fn from(loss: Loss) -> Self {
         match loss {
             Loss::Elevated => Self::Elevated,
-            Loss::Unknown => Self::Lost,
+            Loss::Away => Self::Away,
+            Loss::Unheard => Self::Lost,
         }
     }
 }

@@ -20,6 +20,11 @@ name = "pokoloom"
 path = "src/main.rs"
 test = false
 
+# `tests/raw_input.rs` 用真实的事件循环核对登记情况。
+[target.'cfg(windows)'.dev-dependencies]
+tauri = { version = "2", features = ["test"] }
+windows = { version = "=0.62.2", features = ["Win32_UI_Input"] }
+
 [features]
 # 使用 dist 里的前端产物；不开启时窗口连接 Vite 开发服务器。
 custom-protocol = ["tauri/custom-protocol"]
