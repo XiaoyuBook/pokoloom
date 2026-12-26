@@ -191,6 +191,10 @@ impl ManualSession {
     pub fn is_ready(&self) -> bool {
         self.state == State::Ready
     }
+    /// True when no release or other manual operation is still in flight.
+    pub fn is_settled(&self) -> bool {
+        self.state == State::Ready && self.operation.is_none()
+    }
     pub fn is_owned(&self) -> bool {
         self.owned
     }
@@ -212,7 +216,7 @@ impl ManualSession {
     }
     /// False if somebody else holds it, or the session is not up.
     pub fn acquire(&mut self) -> bool {
-        if self.state != State::Ready || self.owned {
+        if !self.is_settled() || self.owned {
             return false;
         }
         self.owned = true;
@@ -740,6 +744,31 @@ mod tests {
         assert_eq!(s.next_event(), Some(Event::Ready));
         assert!(s.acquire());
         (s, desk)
+    }
+
+    #[test]
+    fn neutralize_blocks_reacquire_until_operation_done() {
+        let (mut s, _) = ready_session();
+        assert!(s.release(ms(0)));
+        assert!(!s.is_settled());
+        assert!(!s.acquire(), "a lease must not bypass neutralize");
+
+        while !s.is_settled() {
+            let write = s.next_write(ms(0)).expect("neutralize write");
+            let step = s.flight.expect("write in flight").step;
+            s.on_write_result(write.write_id, WriteResult::Written, ms(0));
+            if step == Step::Center {
+                s.on_line(
+                    ReceivedLine(
+                        b"MOTION mode=0 mouse=100 gyro=75 accel=1 ix=1 iy=1 swap=1 moves=0 pointer=0 rotation=0"
+                            .to_vec(),
+                    ),
+                    ms(0),
+                );
+            }
+        }
+        assert_eq!(s.next_event(), Some(Event::OperationDone(Ok(()))));
+        assert!(s.acquire());
     }
 
     #[test]

@@ -2239,3 +2239,215 @@ fn regression_dropping_nudge_lease_waits_for_handoff_before_acquire_manual() {
         r.release(manual).unwrap();
     }
 }
+
+/// Property (P1): Dropping or releasing a TwinJoy manual lease starts an
+/// asynchronous `Neutralize` (`ZERO` -> `Center`). Any subsequent
+/// `acquire_manual()` MUST wait until `Center` is confirmed before delivering a
+/// usable lease, reject concurrent second callers with `Error::Busy`, preserve
+/// `ResumePoint`, and execute the new lease's first `submit`/`set_mode`/`release`
+/// strictly after `Center`.
+#[test]
+fn regression_manual_drop_reacquire_waits_for_neutralize_and_rejects_concurrent_busy() {
+    for delay_ms in [0u64, 20, 100, 300] {
+        let link = SimLink::manual(PERIOD).in_step();
+        let options = SharedOptions {
+            device: DeviceKind::TwinJoy,
+            port: "sim".into(),
+            automation: Some((Route::Mouse, limits())),
+        };
+        let (port, grant) = during(&link, || {
+            InputPort::connect_shared_with(options, link.transport(), link.clone())
+        })
+        .unwrap();
+
+        for round in 0..2u64 {
+            let lease1 = during(&link, || port.acquire_manual(&grant)).unwrap();
+            let seq_base = lease1.resume_point().seq;
+            lease1.submit(&hold(seq_base + 1, &[PadButton::A])).unwrap();
+            link.advance(ms(30));
+            assert_eq!(
+                link.with_device(|d| d.samples().last().unwrap().pad),
+                A,
+                "delay={delay_ms} round={round}"
+            );
+            let resume_before = lease1.resume_point();
+            let mark = link.with_device(|d| d.trace().len());
+
+            if delay_ms > 0 {
+                link.inject(Injection::Delay(ms(delay_ms)));
+            }
+            drop(lease1);
+
+            let lease2 = if delay_ms > 0 {
+                while !link.with_device(|d| d.trace()[mark..].ends_with(&[ZERO, Observed::Center]))
+                {
+                    link.turn(ms(0));
+                }
+                let mut bypassed = false;
+                let mut switching_seen = false;
+                let mut second_result = None;
+                let mut first_finished_early = false;
+                let first_result = thread::scope(|scope| {
+                    let first = scope.spawn(|| port.acquire_manual(&grant));
+                    while !first.is_finished() && !link.is_waiting(first.thread().id()) {
+                        thread::yield_now();
+                    }
+                    // Step worker at T0+0ms so it serves AcquireManual and publishes Switching.
+                    for _ in 0..4 {
+                        if first.is_finished() || port.status().get().link == LinkState::Switching {
+                            break;
+                        }
+                        link.turn(ms(0));
+                    }
+                    if first.is_finished() {
+                        bypassed = true;
+                        return first.join().unwrap();
+                    }
+                    switching_seen = port.status().get().link == LinkState::Switching;
+
+                    let second = scope.spawn(|| port.acquire_manual(&grant));
+                    while !second.is_finished() {
+                        if link.is_waiting(second.thread().id()) {
+                            link.turn(ms(0));
+                        } else {
+                            thread::yield_now();
+                        }
+                    }
+                    second_result = Some(second.join().unwrap());
+                    first_finished_early = first.is_finished();
+
+                    while !first.is_finished() {
+                        link.turn(ms(5));
+                    }
+                    first.join().unwrap()
+                });
+                assert!(
+                    !bypassed,
+                    "delay={delay_ms} round={round}: acquire_manual bypassed neutralize"
+                );
+                assert!(
+                    switching_seen,
+                    "delay={delay_ms} round={round}: link did not enter Switching"
+                );
+                assert_eq!(
+                    second_result.unwrap().unwrap_err(),
+                    Error::Busy,
+                    "delay={delay_ms} round={round}: concurrent second acquire_manual must fail with Busy"
+                );
+                assert!(
+                    !first_finished_early,
+                    "delay={delay_ms} round={round}: first acquire_manual returned before Center reply"
+                );
+                first_result.unwrap()
+            } else {
+                during(&link, || port.acquire_manual(&grant)).unwrap()
+            };
+
+            assert_eq!(
+                lease2.resume_point(),
+                resume_before,
+                "delay={delay_ms} round={round}: acquire_manual must not advance ResumePoint"
+            );
+            lease2
+                .submit(&hold(resume_before.seq + 1, &[PadButton::B]))
+                .expect("first submit on reacquired lease must succeed");
+            link.advance(ms(30));
+            assert_eq!(
+                link.with_device(|d| d.samples().last().unwrap().pad),
+                B,
+                "delay={delay_ms} round={round}"
+            );
+
+            let tail = link.with_device(|d| d.trace()[mark..].to_vec());
+            assert!(
+                tail.len() >= 3 && tail[0] == ZERO && tail[1] == Observed::Center,
+                "delay={delay_ms} round={round}: expected [ZERO, Center, <new frame>], got {tail:?}"
+            );
+            assert!(
+                tail[2..]
+                    .iter()
+                    .any(|o| *o != ZERO && *o != Observed::Center),
+                "delay={delay_ms} round={round}: missing new lease frame after Center: {tail:?}"
+            );
+
+            during(&link, || lease2.set_mode(ControlMode::Pointer))
+                .expect("set_mode on reacquired lease must succeed");
+            during(&link, || lease2.release()).expect("release on reacquired lease must succeed");
+        }
+        during(&link, || port.close());
+    }
+}
+
+#[test]
+fn regression_concurrent_explicit_release_and_reacquire_both_succeed() {
+    let link = SimLink::manual(PERIOD).in_step();
+    let options = SharedOptions {
+        device: DeviceKind::TwinJoy,
+        port: "sim".into(),
+        automation: Some((Route::Mouse, limits())),
+    };
+    let (port, grant) = during(&link, || {
+        InputPort::connect_shared_with(options, link.transport(), link.clone())
+    })
+    .unwrap();
+    let lease1 = during(&link, || port.acquire_manual(&grant)).unwrap();
+    lease1.submit(&hold(1, &[PadButton::A])).unwrap();
+    link.advance(ms(30));
+    assert_eq!(link.with_device(|d| d.samples().last().unwrap().pad), A);
+    let resume_before = lease1.resume_point();
+    let mark = link.with_device(|d| d.trace().len());
+
+    link.inject(Injection::Delay(ms(100)));
+    let mut switching_seen = false;
+    let mut both_waiting = false;
+    let mut third_result = None;
+    let (release_res, reacquire_res) = thread::scope(|scope| {
+        let release = scope.spawn(move || lease1.release());
+        while !link.with_device(|d| d.trace()[mark..].ends_with(&[ZERO, Observed::Center])) {
+            if link.is_waiting(release.thread().id()) {
+                link.turn(ms(0));
+            } else {
+                thread::yield_now();
+            }
+        }
+        let reacquire = scope.spawn(|| port.acquire_manual(&grant));
+        while !reacquire.is_finished() && !link.is_waiting(reacquire.thread().id()) {
+            thread::yield_now();
+        }
+        for _ in 0..4 {
+            if reacquire.is_finished() || port.status().get().link == LinkState::Switching {
+                break;
+            }
+            link.turn(ms(0));
+        }
+        switching_seen = port.status().get().link == LinkState::Switching;
+        both_waiting = !release.is_finished() && !reacquire.is_finished();
+
+        let third = scope.spawn(|| port.acquire_manual(&grant));
+        while !third.is_finished() {
+            if link.is_waiting(third.thread().id()) {
+                link.turn(ms(0));
+            } else {
+                thread::yield_now();
+            }
+        }
+        third_result = Some(third.join().unwrap());
+
+        while !(release.is_finished() && reacquire.is_finished()) {
+            link.turn(ms(5));
+        }
+        (release.join().unwrap(), reacquire.join().unwrap())
+    });
+    assert!(switching_seen, "link did not enter Switching");
+    assert!(both_waiting, "release and reacquire must wait for Center");
+    assert_eq!(third_result.unwrap().unwrap_err(), Error::Busy);
+    assert_eq!(release_res, Ok(()));
+    let lease2 = reacquire_res.unwrap();
+    assert_eq!(lease2.resume_point(), resume_before);
+    lease2.submit(&hold(2, &[PadButton::B])).unwrap();
+    link.advance(ms(30));
+    assert_eq!(link.with_device(|d| d.samples().last().unwrap().pad), B);
+    during(&link, || lease2.set_mode(ControlMode::Pointer)).unwrap();
+    during(&link, || lease2.release()).unwrap();
+    during(&link, || port.close());
+}
