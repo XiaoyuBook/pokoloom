@@ -954,6 +954,8 @@ fn a_dialog_may_open_while_disconnecting<B: Board>() {
         rig.gamepad.request_end(EndCause::Disconnect);
         let rested = rig.during(|| rig.gamepad.rest().map(drop));
         assert_eq!(rested, Ok(()));
+        // 固件确认松键后，模拟主机要到下一次采样才读得到。
+        rig.advance(LAG);
         assert!(rig.is_neutral());
     }
 }
