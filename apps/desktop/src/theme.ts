@@ -12,9 +12,15 @@ function stored(): ThemeChoice {
   }
 }
 
-/** 主题写在根节点的 `data-theme` 上，变量见 `styles.css`。 */
+/** 主题写在根节点的 `data-theme` 上，变量见 `styles.css`。每个窗口各用一次，在一处更换，其他窗口跟着变。 */
 export function useTheme(): [ThemeChoice, (choice: ThemeChoice) => void] {
   const [choice, setChoice] = useState(stored);
+
+  useEffect(() => {
+    const follow = () => setChoice(stored());
+    addEventListener("storage", follow);
+    return () => removeEventListener("storage", follow);
+  }, []);
 
   useEffect(() => {
     const light = matchMedia("(prefers-color-scheme: light)");

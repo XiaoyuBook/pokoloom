@@ -3,13 +3,13 @@
 mod rig;
 
 use input_port::easycon::sim::{Injection as EasyFault, SimEasyCon};
-use input_port::manual::{Capabilities, ControlMode, LinkLoss, PadButton};
+use input_port::manual::{Capabilities, ControlMode, LinkLoss, PadButton, PadState, StickPosition};
 use input_port::port::{CloseReason, Closed, ConnectError, Outcome};
 use input_port::session::{Fault, StopResult};
-use input_port::sim::{Controls, Injection, Observed, PadReport, SimLink};
+use input_port::sim::{Controls, Injection, Observed, SimLink};
 use pokoloom_desktop::gamepad::{
-    Backend, CapabilityView, DeviceKind, EndCause, Gamepad, Mode, Phase, Rejection, Release,
-    Silence, Submitted, SystemBackend, UI_SILENCE, Unreleased, View, outcome_code,
+    Backend, CapabilityView, DeviceKind, EndCause, Gamepad, Mode, Phase, Refused, Release,
+    SystemBackend, Tilt, Unreleased, View, outcome_code,
 };
 use pokoloom_desktop::shell::close_warnings;
 use rig::*;
@@ -21,82 +21,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use std::{fs, io, thread};
 
-/// 前端测试生成的快照：先逐个按下全部按键，再推满两个摇杆并移动指针。
-#[test]
-fn frontend_snapshots_reach_the_board() {
-    let path =
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("../src/api/fixtures/gamepad-snapshots.json");
-    let snapshots: Vec<Value> = serde_json::from_str(&fs::read_to_string(path).unwrap()).unwrap();
-    // 协议里的位，左右两侧各一组。
-    let bits = [
-        ("up", 0x0008, 0),
-        ("down", 0x0001, 0),
-        ("left", 0x0004, 0),
-        ("right", 0x0002, 0),
-        ("a", 0, 0x0002),
-        ("b", 0, 0x0001),
-        ("x", 0, 0x0008),
-        ("y", 0, 0x0004),
-        ("l", 0x0010, 0),
-        ("r", 0, 0x0010),
-        ("zl", 0x0020, 0),
-        ("zr", 0, 0x0020),
-        ("minus", 0x0040, 0),
-        ("plus", 0, 0x0040),
-        ("home", 0, 0x0100),
-        ("capture", 0x0100, 0),
-        ("c", 0, 0x1000),
-        ("ls", 0x0080, 0),
-        ("rs", 0, 0x0080),
-        ("leftSl", 0x8000, 0),
-        ("leftSr", 0x4000, 0),
-        ("rightSl", 0, 0x8000),
-        ("rightSr", 0, 0x4000),
-    ];
-    let rig = Rig::<SimLink>::new();
-    let page = rig.connect(Mode::Pointer);
-    let mut pressed = BTreeSet::new();
-    for mut snapshot in snapshots {
-        snapshot["generation"] = json!(page.generation);
-        snapshot["attachment"] = json!(page.attachment);
-        assert_eq!(rig.gamepad.submit(snapshot.clone()), Submitted::Accepted);
-        rig.advance(ms(100));
-        let names = snapshot["buttons"].as_array().unwrap().iter();
-        let locks = snapshot["locks"].as_array().unwrap().iter();
-        let names: Vec<_> = names.chain(locks.map(|lock| &lock["button"])).collect();
-        let mut keys = [0; 2];
-        for (name, left, right) in bits {
-            if names.iter().any(|n| **n == name) {
-                keys[0] |= left;
-                keys[1] |= right;
-                pressed.insert(name);
-            }
-        }
-        let units = |side: &str| {
-            let axis = |axis: &str| {
-                (snapshot["sticks"][side][axis].as_f64().unwrap() * 1500.0).round() as i16
-            };
-            (axis("x"), axis("y"))
-        };
-        let sticks = [units("left"), units("right")];
-        assert_eq!(rig.pad(), PadReport { keys, sticks }, "{snapshot}");
-        let total = &snapshot["pointer"];
-        let total = (total["x"].as_i64().unwrap(), total["y"].as_i64().unwrap());
-        assert_eq!(rig.travelled(), total);
-    }
-    assert_eq!(pressed.len(), bits.len(), "样例须覆盖全部按键");
-}
-
 on_each_board! {
-    takeover_is_atomic_with_concurrent_submissions
-    snapshots_never_cross_connections
-    malformed_input_releases_everything
+    an_interruption_is_atomic_with_concurrent_input
+    input_never_crosses_connections
+    input_lasts_only_while_it_is_repeated
     modal_dialogs_open_only_after_a_confirmed_release
-    a_stuck_operation_blocks_neither_submissions_nor_the_stop
+    a_stuck_operation_blocks_neither_input_nor_the_stop
     a_refused_operation_releases_too
     stopping_while_connecting_cancels_it
     failures_are_reported_and_allow_another_try
-    locks_follow_whether_the_page_is_still_there
     shutting_down_releases_first
     an_unconfirmed_release_is_remembered_until_the_next_connection
     nothing_stays_pressed_and_nothing_comes_back
@@ -105,193 +38,147 @@ on_each_board! {
     a_stop_during_the_handshake_is_reported
     a_dialog_may_open_while_disconnecting
     each_board_is_remembered_until_it_returns
-    a_page_that_died_while_hidden_is_noticed_when_shown
-    focus_alone_never_renews_locks
 }
 
+/// 打断之后，指针从原来的位置继续，不会跳回去再来一次。
 #[test]
-fn a_reloaded_page_continues_and_the_old_one_is_out() {
+fn interruptions_never_move_the_pointer() {
     let rig = Rig::<SimLink>::new();
-    let mut old = rig.connect(Mode::Pointer);
-    old.pointer = (5000, -40);
-    let id = old.lock();
-    let sent = old.snapshot(&["a"], &[(id, "zl", 60_000)]);
-    assert_eq!(rig.gamepad.submit(sent), Submitted::Accepted);
+    let mut epoch = rig.connect(Mode::Pointer);
+    let slide = |epoch, by| rig.gamepad.drive(epoch, PadState::default(), by);
+    assert_eq!(slide(epoch, (5000, -40)), Ok(()));
     rig.advance(ms(300));
     assert_eq!(rig.travelled(), (5000, -40));
-    assert_eq!(rig.pad().keys, [0x20, 2]);
-
-    // 页面开始重新载入时就松开，不等新界面。
-    rig.gamepad.detach();
-    let late = old.snapshot(&["b"], &[(id, "zl", 60_000)]);
-    assert_eq!(refused(rig.gamepad.submit(late)), Rejection::Detached);
-    rig.advance(LAG);
-    assert!(rig.is_neutral());
-
-    let mut new = rig.page();
-    let late = old.snapshot(&["b"], &[]);
-    assert_eq!(refused(rig.gamepad.submit(late)), Rejection::Detached);
-    let neutral = new.snapshot(&[], &[]);
-    assert_eq!(rig.gamepad.submit(neutral), Submitted::Accepted);
-    let id = new.lock();
-    new.pointer.0 += 7;
-    let sent = new.snapshot(&[], &[(id, "a", 60_000)]);
-    assert_eq!(rig.gamepad.submit(sent), Submitted::Accepted);
+    drop(rig.during(|| rig.gamepad.rest()).unwrap());
+    assert_eq!(slide(epoch, (9, 9)), Err(Refused::Cleared(epoch + 1)));
+    epoch = rig.epoch();
+    assert_eq!(slide(epoch, (7, 0)), Ok(()));
     rig.advance(ms(300));
-    assert_eq!(rig.travelled(), (5007, -40), "指针不倒退");
-    assert_eq!(rig.pad().keys, [0, 2], "新锁定有效");
-    let view = rig.until("锁定生效", |view| !view.locks.is_empty());
-    assert_eq!(view.locks, [id]);
+    assert_eq!(rig.travelled(), (5007, -40));
 }
 
-fn takeover_is_atomic_with_concurrent_submissions<B: Board>() {
+/// 打断一旦开始，之后的旧输入一律不接受，与它同时进行的提交也不例外。
+fn an_interruption_is_atomic_with_concurrent_input<B: Board>() {
     let rig = Rig::<B>::new();
-    let mut page = rig.connect(Mode::Gamepad);
-    for _ in 0..100 {
-        let taken = AtomicBool::new(false);
+    let mut epoch = rig.connect(Mode::Gamepad);
+    for _ in 0..40 {
+        let resting = AtomicBool::new(false);
         let ready = Barrier::new(2);
-        let next = thread::scope(|scope| {
-            let old = scope.spawn(|| {
+        thread::scope(|scope| {
+            let hand = scope.spawn(|| {
                 ready.wait();
                 loop {
-                    let after = taken.load(Ordering::SeqCst);
-                    let sent = page.snapshot(&["a"], &[]);
-                    let result = rig.gamepad.submit(sent);
+                    let after = resting.load(Ordering::SeqCst);
+                    let pressed = rig.press(epoch, &["a"]);
                     if after {
-                        assert_eq!(refused(result), Rejection::Detached);
+                        assert_eq!(pressed, Err(Refused::Unavailable));
                         return;
                     }
                 }
             });
             ready.wait();
-            let next = rig.gamepad.attach();
-            taken.store(true, Ordering::SeqCst);
-            old.join().unwrap();
-            next
+            let rest = rig.during(|| rig.gamepad.rest()).unwrap();
+            resting.store(true, Ordering::SeqCst);
+            hand.join().unwrap();
+            assert!(rig.link().is_centered());
+            rig.advance(LAG);
+            assert!(rig.is_neutral());
+            drop(rest);
         });
-        // 显式 clear_input() 不消耗序号，且接管之后没有任何旧快照改变续接点。
-        let from = next.attachment.unwrap();
-        let again = rig.gamepad.attach().attachment.unwrap();
-        assert_eq!(
-            again.seq, from.seq,
-            "显式清键不消耗序号，且旧快照未改变续接点"
-        );
+        let now = rig.epoch();
+        assert_eq!(rig.press(epoch, &["a"]), Err(Refused::Cleared(now)));
         rig.advance(LAG);
         assert!(rig.is_neutral());
-        page = rig.page();
+        epoch = now;
     }
 }
 
-/// P1/A2：显式 `clear_input()` 清空全部输入但不消耗序号，也不篡改 `resume_point()`。
+/// 一侧断开时设备会松开全部。向界面推送卡住了，也不能让还按着的键随下一次提交又按下去。
 #[test]
-fn clear_input_releases_without_consuming_sequence() {
+fn a_side_leaving_is_noticed_even_when_pushing_is_stuck() {
     let rig = Rig::<SimLink>::new();
-    let mut page = rig.connect(Mode::Pointer);
-    let id = page.lock();
-    page.pointer = (120, -30);
-    let sent = page.snapshot(&["a"], &[(id, "zl", 60_000)]);
-    assert_eq!(rig.gamepad.submit(sent), Submitted::Accepted);
-    rig.advance(LAG);
-    assert_eq!(rig.pad().keys, [0x20, 2]);
-    let before = rig.gamepad.attach().attachment.unwrap();
-    assert_eq!(before.seq, page.seq);
-    assert_eq!((before.pointer.x, before.pointer.y), (120, -30));
-    rig.gamepad.detach();
-    let after = rig.gamepad.attach().attachment.unwrap();
-    assert_eq!(after.seq, before.seq);
-    assert_eq!(after.lock_id, before.lock_id);
-    assert_eq!(after.pointer, before.pointer);
-    rig.advance(LAG);
-    assert!(rig.is_neutral());
-}
-
-fn snapshots_never_cross_connections<B: Board>() {
-    let rig = Rig::<B>::new();
-    let mut old = rig.connect(Mode::Gamepad);
-    assert_eq!(rig.end(EndCause::Disconnect), Some(B::BEST));
-    let late = old.snapshot(&["a"], &[]);
-    let refusal = refused(rig.gamepad.submit(late.clone()));
-    assert_eq!(refusal, Rejection::NotConnected);
-    let new = rig.connect(Mode::Gamepad);
-    assert_eq!(new.generation, old.generation + 1);
-    assert_eq!(refused(rig.gamepad.submit(late)), Rejection::NotConnected);
-    // 只改代数也不行。
-    old.generation = new.generation;
-    let late = old.snapshot(&["a"], &[]);
-    assert_eq!(refused(rig.gamepad.submit(late)), Rejection::Detached);
-    rig.advance(LAG);
-    assert!(rig.is_neutral());
-}
-
-fn malformed_input_releases_everything<B: Board>() {
-    let break_it: [fn(&mut Value); 11] = [
-        |s| s["sticks"]["left"]["x"] = Value::Null, // JSON 里的 NaN
-        |s| s["sticks"]["left"]["x"] = json!(1.01),
-        |s| s["buttons"] = json!(["gl"]),
-        |s| s["locks"][0]["button"] = json!("gr"),
-        |s| s["pointer"]["x"] = json!(1),
-        |s| s["seq"] = json!(-1),
-        |s| s["extra"] = json!(0),
-        |s| s["pointer"]["extra"] = json!(0),
-        |s| s["hidden"] = Value::Null,
-        // 都是合法的名称，只是太多。
-        |s| s["buttons"] = json!(vec!["a"; 24]),
-        |s| s["locks"] = json!(vec![s["locks"][0].clone(); 24]),
-    ];
-    let rig = Rig::<B>::new();
-    let mut page = rig.connect(Mode::Gamepad);
-    for edit in break_it {
-        let id = page.lock();
-        let held = page.snapshot(&["a"], &[(id, "zl", 60_000)]);
-        assert_eq!(rig.gamepad.submit(held), Submitted::Accepted);
-        rig.advance(LAG);
-        assert_eq!(rig.keys(), ["a", "zl"]);
-        let mut bad = page.snapshot(&["a"], &[(id, "zl", 60_000)]);
-        edit(&mut bad);
-        assert_eq!(refused(rig.gamepad.submit(bad)), Rejection::Invalid);
-        rig.advance(LAG);
-        assert!(rig.is_neutral());
-        page = rig.page();
+    let epoch = rig.connect(Mode::Gamepad);
+    rig.pushing.stuck.store(true, Ordering::SeqCst);
+    // 按键状态的变化让推送卡住，之后只有提交时才看得到两侧的变化。
+    let press = || {
+        rig.link().advance(ms(10));
+        thread::sleep(ms(1));
+        rig.press(epoch, &["a"])
+    };
+    let start = Instant::now();
+    while !rig.pushing.waiting.load(Ordering::SeqCst) {
+        assert_eq!(press(), Ok(()));
+        assert!(start.elapsed() < PATIENCE, "没有推送");
     }
+    rig.link().inject(Injection::LoseLeft);
+    let refused = (0..1000).find_map(|_| press().err());
+    rig.pushing.stuck.store(false, Ordering::SeqCst);
+    assert_eq!(refused, Some(Refused::Cleared(epoch + 1)));
+}
+
+fn input_never_crosses_connections<B: Board>() {
+    let rig = Rig::<B>::new();
+    assert_eq!(rig.press(0, &["a"]), Err(Refused::Unavailable));
+    let old = rig.connect(Mode::Gamepad);
+    assert_eq!(rig.press(old, &["a"]), Ok(()));
+    assert_eq!(rig.end(EndCause::Disconnect), Some(B::BEST));
+    assert_eq!(rig.press(old, &["a"]), Err(Refused::Unavailable));
+    let new = rig.connect(Mode::Gamepad);
+    assert_eq!(rig.gamepad.state().generation, 2);
+    assert_eq!(rig.press(old, &["a"]), Err(Refused::Cleared(new)));
+    rig.advance(LAG);
+    assert!(rig.is_neutral());
+}
+
+/// 一直重复就一直按着；提交的一方出了问题，不再重复，很快就松开。
+fn input_lasts_only_while_it_is_repeated<B: Board>() {
+    let rig = Rig::<B>::new();
+    let epoch = rig.connect(Mode::Gamepad);
+    let mut since = None;
+    for _ in 0..30 {
+        assert_eq!(rig.press(epoch, &["a", "zl"]), Ok(()));
+        rig.advance(ms(100));
+        since = since.or(Some(rig.link().samples().len()));
+    }
+    let samples = rig.link().samples();
+    let held = &samples[since.unwrap()..];
+    assert!(held.len() > 100);
+    assert!(held.iter().all(|seen| seen.keys == ["a", "zl"]));
+    rig.advance(TTL + LAG);
+    assert!(rig.is_neutral());
+    let view = rig.gamepad.state();
+    assert_eq!(view.connection, Phase::Connected);
+    assert_eq!(view.held.unwrap().buttons, [""; 0]);
 }
 
 fn modal_dialogs_open_only_after_a_confirmed_release<B: Board>() {
     let rig = Rig::<B>::new();
-    let mut page = rig.connect(Mode::Gamepad);
-    let id = page.lock();
-    let held = page.snapshot(&["a"], &[(id, "zl", 60_000)]);
-    rig.gamepad.submit(held);
+    let epoch = rig.connect(Mode::Gamepad);
+    assert_eq!(rig.press(epoch, &["a", "zl"]), Ok(()));
     rig.advance(LAG);
-    assert!(!rig.is_neutral());
+    assert_eq!(rig.keys(), ["a", "zl"]);
 
     let rest = rig.during(|| rig.gamepad.rest()).unwrap();
     assert!(rig.link().is_centered(), "返回之前开发板已处理归中");
-    assert!(rig.gamepad.state().operating);
-    let during = page.snapshot(&["a"], &[(id, "zl", 60_000)]);
-    assert_eq!(refused(rig.gamepad.submit(during)), Rejection::Operating);
-    assert!(rig.gamepad.attach().attachment.is_none());
-    rig.advance(ms(300));
+    let during = rig.gamepad.state();
+    assert!(during.operating && during.epoch > epoch);
+    for epoch in [epoch, during.epoch] {
+        assert_eq!(rig.press(epoch, &["a"]), Err(Refused::Unavailable));
+    }
+    rig.advance(ms(1300));
     assert!(rig.is_neutral());
+    assert!(rig.link().is_centered(), "期间只查询过状态");
 
-    let epoch = rig.gamepad.state().epoch;
     drop(rest);
-    let view = rig.gamepad.state();
-    assert!(!view.operating && view.epoch > epoch);
-    // 对话框弹出前发出的快照，关闭后才到也不生效。
-    let late = page.snapshot(&["a"], &[(id, "zl", 60_000)]);
-    assert_eq!(refused(rig.gamepad.submit(late)), Rejection::Detached);
-    let mut page = rig.page();
-    let sent = page.snapshot(&["home"], &[]);
-    assert_eq!(rig.gamepad.submit(sent), Submitted::Accepted);
+    let after = rig.gamepad.state();
+    assert!(!after.operating);
+    // 对话框弹出前按着的键，关闭后也不生效。
+    assert_eq!(rig.press(epoch, &["a"]), Err(Refused::Cleared(after.epoch)));
+    rig.advance(LAG);
+    assert!(rig.is_neutral());
+    assert_eq!(rig.press(after.epoch, &["home"]), Ok(()));
     rig.advance(LAG);
     assert_eq!(rig.keys(), ["home"]);
-
-    // 对话框开关之间界面没有接管过，旧标识同样作废。
-    drop(rig.during(|| rig.gamepad.rest()).unwrap());
-    let late = page.snapshot(&["home"], &[]);
-    assert_eq!(refused(rig.gamepad.submit(late)), Rejection::Detached);
-    rig.advance(ms(300));
-    assert!(rig.is_neutral());
 
     // 没法确认松键时不许弹出。
     let refusal = rig.while_stuck(|| rig.gamepad.rest().err());
@@ -328,21 +215,18 @@ fn automation_occupation_rejects_rest_with_device_occupied() {
 #[test]
 fn modal_hold_persists_until_released_or_detached() {
     let rig = Rig::<SimLink>::new();
-    let mut page = rig.connect(Mode::Gamepad);
-    let sent = page.snapshot(&["a"], &[]);
-    assert_eq!(rig.gamepad.submit(sent), Submitted::Accepted);
+    let epoch = rig.connect(Mode::Gamepad);
+    assert_eq!(rig.press(epoch, &["a"]), Ok(()));
     rig.advance(LAG);
 
     let hold = rig.during(|| rig.gamepad.acquire_modal_hold()).unwrap();
     assert!(rig.gamepad.state().operating);
-    assert!(rig.gamepad.attach().attachment.is_none());
-    let blocked = page.snapshot(&["b"], &[]);
-    assert_eq!(refused(rig.gamepad.submit(blocked)), Rejection::Operating);
+    assert_eq!(rig.press(rig.epoch(), &["b"]), Err(Refused::Unavailable));
 
-    let epoch = rig.gamepad.state().epoch;
+    let epoch_before = rig.gamepad.state().epoch;
     rig.gamepad.release_modal_hold(hold);
     let view = rig.gamepad.state();
-    assert!(!view.operating && view.epoch > epoch);
+    assert!(!view.operating && view.epoch > epoch_before);
     // 重复释放幂等，不重复递增 epoch。
     rig.gamepad.release_modal_hold(hold);
     assert_eq!(rig.gamepad.state().epoch, view.epoch);
@@ -367,11 +251,8 @@ fn modal_hold_persists_until_released_or_detached() {
 #[test]
 fn modal_hold_abandoned_if_page_detaches_while_waiting_for_release() {
     let rig = Rig::<SimLink>::new();
-    let mut page = rig.connect(Mode::Gamepad);
-    assert_eq!(
-        rig.gamepad.submit(page.snapshot(&["a"], &[])),
-        Submitted::Accepted
-    );
+    let epoch = rig.connect(Mode::Gamepad);
+    assert_eq!(rig.press(epoch, &["a"]), Ok(()));
     rig.advance(LAG);
     assert!(!rig.is_neutral());
 
@@ -401,10 +282,7 @@ fn modal_hold_abandoned_if_page_detaches_while_waiting_for_release() {
         !rig.gamepad.state().operating,
         "松键完成后新页面 operating 须为 false"
     );
-    assert!(
-        rig.gamepad.attach().attachment.is_some(),
-        "新页面应可立即接管"
-    );
+    assert_eq!(rig.press(rig.epoch(), &["a"]), Ok(()), "新页面应可立即操作");
 }
 
 /// 属性测试：任意交错的 `acquire_modal_hold`（含阻塞等待中 `detach`）、重复/过旧释放与 Rust `rest`
@@ -505,7 +383,7 @@ fn modal_hold_and_detach_sequences_never_leak_operating() {
     }
     rust_rests.clear();
     assert!(!rig.gamepad.state().operating);
-    assert!(rig.gamepad.attach().attachment.is_some());
+    assert_eq!(rig.press(rig.epoch(), &["a"]), Ok(()));
 }
 
 /// P1-1 / P1-A2：`run_connect` 在切入 `Connected` 前与 `line.ending` 竞态时绝不发布 `Connected`。
@@ -565,9 +443,9 @@ fn attempt_id_increments_monotonically() {
 }
 
 /// 设备操作卡在串口写入里时，提交立即返回，急停照样发出并如实报告。
-fn a_stuck_operation_blocks_neither_submissions_nor_the_stop<B: Board>() {
+fn a_stuck_operation_blocks_neither_input_nor_the_stop<B: Board>() {
     let rig = Rig::<B>::new();
-    let mut page = rig.connect(Mode::Gamepad);
+    let epoch = rig.connect(Mode::Gamepad);
     rig.link().block(ms(60_000));
     thread::scope(|scope| {
         // 时间不前进，这次写入一直不返回。
@@ -576,8 +454,7 @@ fn a_stuck_operation_blocks_neither_submissions_nor_the_stop<B: Board>() {
             thread::sleep(ms(1));
         }
         let start = Instant::now();
-        let sent = page.snapshot(&["a"], &[]);
-        assert_eq!(refused(rig.gamepad.submit(sent)), Rejection::Operating);
+        assert_eq!(rig.press(epoch, &["a"]), Err(Refused::Unavailable));
         assert_eq!(rig.gamepad.host("wake"), Err("device_busy"));
         rig.gamepad.request_end(EndCause::EmergencyStop);
         // 之后的断开不会把急停改成普通断开。
@@ -594,42 +471,48 @@ fn a_stuck_operation_blocks_neither_submissions_nor_the_stop<B: Board>() {
     assert_eq!(report.result, Release::Unconfirmed);
 }
 
-/// 设备不支持的操作不经过驱动，但界面已经当作松开，锁定不能还按着。
+/// 设备不支持的操作不经过驱动，也要先松开。
 fn a_refused_operation_releases_too<B: Board>() {
     let rig = Rig::<B>::new();
-    let mut page = rig.connect(Mode::Gamepad);
-    let id = page.lock();
-    let held = page.snapshot(&["a"], &[(id, "zl", 600_000)]);
-    assert_eq!(rig.gamepad.submit(held), Submitted::Accepted);
+    let epoch = rig.connect(Mode::Gamepad);
+    assert_eq!(rig.press(epoch, &["a", "zl"]), Ok(()));
     rig.advance(LAG);
     assert_eq!(rig.keys(), ["a", "zl"]);
     assert!(rig.during(|| rig.gamepad.host("wake")).is_err());
     rig.advance(LAG);
     assert!(rig.is_neutral());
-    assert_eq!(rig.gamepad.state().connection, Phase::Connected);
+    let now = rig.gamepad.state();
+    assert_eq!(now.connection, Phase::Connected);
+    assert_eq!(rig.press(epoch, &["a"]), Err(Refused::Cleared(now.epoch)));
 }
 
-/// 摇杆在设备上只有有限的级数，取整由驱动负责：界面怎么推都接受，回中就是回中，
-/// 细微移动不会引起状态推送。
+/// 摇杆在设备上只有有限的级数，取整由驱动负责：怎么推都接受，回中就是回中，
+/// 不停地推也不会把界面淹没。
 fn sticks_are_accepted_as_they_are_and_never_flood_the_page<B: Board>() {
     let rig = Rig::<B>::new();
-    let mut page = rig.connect(Mode::Gamepad);
+    let epoch = rig.connect(Mode::Gamepad);
     rig.advance(ms(1500));
-    let before = rig.gamepad.state();
-    let pushed = rig.views.lock().unwrap().len();
+    let start = Instant::now();
+    let before = rig.views.lock().unwrap().len();
     let mut tilted = false;
     for x in -100..=100 {
-        let mut sent = page.snapshot(&[], &[]);
-        sent["sticks"]["left"]["x"] = json!(f64::from(x) / 100.0);
-        sent["sticks"]["right"]["y"] = json!(f64::from(x) / 1000.0);
-        assert_eq!(rig.gamepad.submit(sent), Submitted::Accepted);
+        let held = PadState {
+            left: StickPosition { x: x * 10, y: 0 },
+            right: StickPosition { x: 0, y: x },
+            ..PadState::default()
+        };
+        assert_eq!(rig.gamepad.drive(epoch, held, (0, 0)), Ok(()));
         rig.advance(LAG);
         assert_eq!(rig.is_neutral(), x == 0, "{x}");
         tilted |= !rig.is_neutral();
     }
     assert!(tilted);
-    assert_eq!(rig.gamepad.state(), before);
-    assert_eq!(rig.views.lock().unwrap().len(), pushed);
+    // 每两次之间至少隔 25 毫秒。
+    let pushed = rig.views.lock().unwrap().len() - before;
+    let most = start.elapsed().as_millis() / 25 + 2;
+    assert!(pushed as u128 <= most, "{pushed} 次，最多 {most} 次");
+    let held = rig.gamepad.state().held.unwrap();
+    assert_eq!(held.left, Tilt { x: 1000, y: 0 });
 }
 
 fn stopping_while_connecting_cancels_it<B: Board>() {
@@ -649,7 +532,7 @@ fn stopping_while_connecting_cancels_it<B: Board>() {
         assert_eq!((view.connection, view.generation), (phase, 0));
         assert_eq!(view.error, None, "主动取消不算故障");
         assert!(!rig.link().is_open());
-        assert!(rig.gamepad.attach().attachment.is_none());
+        assert_eq!(rig.press(view.epoch, &["a"]), Err(Refused::Unavailable));
     }
 }
 
@@ -709,91 +592,17 @@ fn each_kind_opens_its_own_device() {
     }
 }
 
-/// 界面崩溃后没有人续期：未锁定的按键很快松开，锁定也不会留到自己的时限。
-/// 隐藏的界面发得慢，多等一会儿。还在发送的界面不受影响。
-fn locks_follow_whether_the_page_is_still_there<B: Board>() {
-    assert_eq!(UI_SILENCE.visible, Duration::from_secs(3));
-    // 隐藏时浏览器每分钟才放行一次定时器。
-    assert_eq!(UI_SILENCE.hidden, Duration::from_secs(90));
-    let limits = Silence {
-        visible: ms(800),
-        hidden: ms(2500),
-    };
-    // 时限按真实时间计算。测试自己被打断过就不能作数，返回空。
-    let round = |hidden: bool| {
-        let rig = Rig::<B>::with_silence(limits);
-        let mut page = rig.connect(Mode::Gamepad);
-        let id = page.lock();
-        let mut smooth = true;
-        let mut before = Instant::now();
-        let mut step = |rig: &Rig<B>| {
-            rig.step();
-            smooth &= before.elapsed() < ms(400);
-            before = Instant::now();
-            smooth
-        };
-        let send = |page: &mut Page, hidden: bool| {
-            let mut sent = page.snapshot(&["a"], &[(id, "zl", 600_000)]);
-            sent["hidden"] = json!(hidden);
-            assert_eq!(rig.gamepad.submit(sent), Submitted::Accepted);
-        };
-        // 一直有消息，超过任何一个时限都不松开。
-        let start = Instant::now();
-        while start.elapsed() < limits.hidden + ms(600) {
-            send(&mut page, !hidden);
-            if !step(&rig) {
-                return None;
-            }
-        }
-        rig.advance(LAG);
-        let keys = rig.keys();
-        send(&mut page, hidden);
-        let last = Instant::now();
-        while !(rig.gamepad.state().locks.is_empty() && rig.is_neutral()) {
-            assert!(last.elapsed() < PATIENCE, "锁定一直没有松开");
-            if !step(&rig) {
-                return None;
-            }
-        }
-        assert_eq!(keys, ["a", "zl"], "还在发送就松开了");
-        assert_eq!(rig.gamepad.state().connection, Phase::Connected);
-        Some(last.elapsed())
-    };
-    for (hidden, limit) in [(false, limits.visible), (true, limits.hidden)] {
-        let waited = (0..8).find_map(|_| round(hidden));
-        let waited = waited.expect("机器太忙，八次都没能按时推进，换个时候再跑");
-        assert!(waited >= limit, "{hidden}：{waited:?}");
-        assert!(waited < limit + ms(1500), "{hidden}：{waited:?}");
-    }
-}
-
+/// 最小反例：按着对侧的键时任一侧断开、或重新连上，还没得知就照常重复提交，键不能重新按下。
 #[test]
-fn losing_the_console_ends_locks_visibly() {
-    let rig = Rig::<SimLink>::new();
-    let mut page = rig.connect(Mode::Gamepad);
-    let id = page.lock();
-    let sent = page.snapshot(&[], &[(id, "zl", 600_000)]);
-    rig.gamepad.submit(sent);
-    rig.until("锁定生效", |view| view.locks == [id]);
-    rig.link().inject(Injection::LoseLeft);
-    let view = rig.until("锁定消失", |view| view.locks.is_empty());
-    assert_eq!(view.connection, Phase::Connected);
-    assert!(!view.host.unwrap().left_ready);
-}
-
-/// 最小反例：按着对侧按键时任一侧断开、或掉线后快速重连，界面还没得知就照常续发，键不能重新按下。
-#[test]
-fn a_side_leaving_or_returning_invalidates_what_the_page_holds() {
+fn a_side_leaving_or_returning_invalidates_what_is_held() {
     let cases = [
-        (Injection::LoseLeft, "a", "zr", (false, true)),
-        (Injection::LoseRight, "up", "zl", (true, false)),
+        (Injection::LoseLeft, ["a", "zr"], (false, true)),
+        (Injection::LoseRight, ["up", "zl"], (true, false)),
     ];
-    for (fault, momentary, locked_btn, expected_sides) in cases {
+    for (fault, keys, expected_sides) in cases {
         let rig = Rig::<SimLink>::new();
-        let mut page = rig.connect(Mode::Gamepad);
-        let id = page.lock();
-        let sent = page.snapshot(&[momentary], &[(id, locked_btn, 600_000)]);
-        assert_eq!(rig.gamepad.submit(sent), Submitted::Accepted);
+        let mut epoch = rig.connect(Mode::Gamepad);
+        assert_eq!(rig.press(epoch, &keys), Ok(()));
         rig.advance(LAG);
         assert!(!rig.is_neutral());
 
@@ -801,21 +610,20 @@ fn a_side_leaving_or_returning_invalidates_what_the_page_holds() {
             let host = view.host.as_ref().unwrap();
             (host.left_ready, host.right_ready)
         };
-        let mut before = rig.gamepad.state();
         rig.link().inject(fault);
         let start = Instant::now();
-        loop {
-            // 只续发，不看状态：先发现通断的也可能是提交本身。
+        let now = loop {
+            // 只重复提交，不看状态：先发现通断的也可能是提交本身。
             rig.step();
-            let again = page.snapshot(&[momentary], &[(id, locked_btn, 600_000)]);
-            match rig.gamepad.submit(again) {
-                Submitted::Accepted => assert!(start.elapsed() < PATIENCE, "一直接受旧输入"),
-                other => break assert_eq!(refused(other), Rejection::Detached),
+            match rig.press(epoch, &keys) {
+                Ok(()) => assert!(start.elapsed() < PATIENCE, "一直接受旧输入"),
+                Err(Refused::Cleared(now)) => break now,
+                Err(other) => panic!("{other:?}"),
             }
-        }
+        };
         let lost = rig.gamepad.state();
         assert_eq!(sides(&lost), expected_sides);
-        assert!(lost.epoch > before.epoch && lost.locks.is_empty());
+        assert!(lost.epoch > epoch && now > epoch);
         // 少一侧时模拟主机不采样，改为核对开发板最后收到的报文。
         rig.advance(ms(300));
         let last = rig.link().with_device(|d| {
@@ -826,79 +634,30 @@ fn a_side_leaving_or_returning_invalidates_what_the_page_holds() {
         });
         assert_eq!(last, Some(Observed::Dual(Controls::default())));
 
-        // 掉线后不轮询中间态直接重连主机，延迟到达的旧快照仍须被拒绝且不重按。
-        let delayed_old = page.snapshot(&[momentary], &[(id, locked_btn, 600_000)]);
+        // 重连主机让断掉的一侧回来，同样要松开重按。
         rig.during(|| rig.gamepad.host("connect")).unwrap();
-        assert_eq!(
-            refused(rig.gamepad.submit(delayed_old)),
-            Rejection::Detached
-        );
-        before = rig.gamepad.state();
+        let before = rig.gamepad.state();
+        epoch = before.epoch;
         if sides(&before) != (true, true) {
-            page = rig.page();
             let back = rig.until("两侧重新连上", |view| sides(view) == (true, true));
-            assert!(back.epoch > before.epoch);
-            let old = page.snapshot(&[momentary], &[]);
-            assert_eq!(refused(rig.gamepad.submit(old)), Rejection::Detached);
+            assert!(back.epoch > epoch);
+            let cleared = Err(Refused::Cleared(back.epoch));
+            assert_eq!(rig.press(epoch, &["a"]), cleared);
+            epoch = back.epoch;
         }
         rig.advance(ms(300));
         assert!(rig.is_neutral());
-        page = rig.page();
-        let sent = page.snapshot(&["a"], &[]);
-        assert_eq!(rig.gamepad.submit(sent), Submitted::Accepted);
+        assert_eq!(rig.press(epoch, &["a"]), Ok(()));
         rig.advance(LAG);
-        assert_eq!(rig.pad().keys, [0, 2]);
+        assert_eq!(rig.report().keys, [0, 2]);
     }
-}
-
-/// 指针拖动后通过重新接管作废旧在途包：旧凭据位移被拒绝，新凭据中立快照不会引起光标回跳。
-#[test]
-fn reattach_invalidates_in_flight_pointer_and_prevents_backjump() {
-    let rig = Rig::<SimLink>::new();
-    let mut old = rig.connect(Mode::Pointer);
-    old.pointer = (100, 0);
-    assert_eq!(
-        rig.gamepad.submit(old.snapshot(&[], &[])),
-        Submitted::Accepted
-    );
-    rig.advance(ms(100));
-    assert_eq!(rig.travelled(), (100, 0));
-
-    // 旧凭据发出的在途包先于 reattach 到达：一份已写出到 200，一份仍排队到 250；再备一份迟到的旧包 (300)。
-    old.pointer = (200, 0);
-    assert_eq!(
-        rig.gamepad.submit(old.snapshot(&[], &[])),
-        Submitted::Accepted
-    );
-    rig.advance(ms(100));
-    assert_eq!(rig.travelled(), (200, 0));
-    old.pointer = (250, 0);
-    assert_eq!(
-        rig.gamepad.submit(old.snapshot(&[], &[])),
-        Submitted::Accepted
-    );
-    old.pointer = (300, 0);
-    let late_old = old.snapshot(&[], &[]);
-
-    // 恢复时重新接管：拿到精确续接点 (250, 0)，清掉未写出的积压位移并作废旧凭据。
-    let mut fresh = rig.page();
-    assert_eq!(fresh.pointer, (250, 0));
-    assert_eq!(refused(rig.gamepad.submit(late_old)), Rejection::Detached);
-    assert_eq!(
-        rig.gamepad.submit(fresh.snapshot(&[], &[])),
-        Submitted::Accepted
-    );
-    rig.advance(ms(200));
-    assert_eq!(rig.travelled(), (200, 0));
 }
 
 fn shutting_down_releases_first<B: Board>() {
     let rig = Rig::<B>::new();
     assert_eq!(rig.gamepad.shut_down(), []);
-    let mut page = rig.connect(Mode::Gamepad);
-    let id = page.lock();
-    let sent = page.snapshot(&["a"], &[(id, "zl", 600_000)]);
-    rig.gamepad.submit(sent);
+    let epoch = rig.connect(Mode::Gamepad);
+    assert_eq!(rig.press(epoch, &["a", "zl"]), Ok(()));
     rig.advance(LAG);
     let left = rig.during(|| rig.gamepad.shut_down());
     assert_eq!(rig.gamepad.state().release.unwrap().result, B::BEST);
@@ -926,9 +685,9 @@ fn an_unconfirmed_release_is_remembered_until_the_next_connection<B: Board>() {
         report.result
     };
     for stop_first in [false, true] {
-        let mut page = rig.connect(Mode::Gamepad);
+        let epoch = rig.connect(Mode::Gamepad);
         assert_eq!(rig.gamepad.state().release, None);
-        rig.gamepad.submit(page.snapshot(&["a"], &[]));
+        assert_eq!(rig.press(epoch, &["a"]), Ok(()));
         rig.advance(LAG);
         if stop_first {
             rig.stop_unanswered();
@@ -1005,22 +764,42 @@ fn device_limits_are_described() {
     }
 }
 
-/// 界面从不发送相反的方向，但驱动拒绝时要说得准，也要真的松开。
+/// 悬浮手柄从不提交这些，但驱动拒绝时要真的松开，之后还能接着用。
 #[test]
-fn opposite_directions_are_refused_where_the_board_cannot_hold_them() {
-    fn submit<B: Board>() -> (Submitted, bool) {
+fn what_the_board_cannot_do_releases_everything() {
+    fn check<B: Board>(held: &[&str], motion: (i32, i32), accepted: bool) {
         let rig = Rig::<B>::new();
-        let mut page = rig.connect(Mode::Gamepad);
-        rig.gamepad.submit(page.snapshot(&["a"], &[]));
+        let epoch = rig.connect(Mode::Gamepad);
+        assert_eq!(rig.press(epoch, &["a"]), Ok(()));
         rig.advance(LAG);
-        let result = rig.gamepad.submit(page.snapshot(&["up", "down"], &[]));
+        assert_eq!(rig.keys(), ["a"]);
+        let buttons = held
+            .iter()
+            .map(|name| pokoloom_desktop::gamepad::button(name).unwrap());
+        let held = PadState {
+            buttons: buttons.collect(),
+            ..PadState::default()
+        };
+        let expected = match accepted {
+            true => Ok(()),
+            false => Err(Refused::Cleared(epoch + 1)),
+        };
+        assert_eq!(rig.gamepad.drive(epoch, held, motion), expected);
         rig.advance(LAG);
-        (result, rig.is_neutral())
+        assert_eq!(rig.is_neutral(), !accepted);
+        if !accepted {
+            assert_eq!(rig.press(epoch, &["a"]), expected);
+            assert_eq!(rig.press(epoch + 1, &["a"]), Ok(()));
+            rig.advance(LAG);
+            assert_eq!(rig.keys(), ["a"]);
+        }
     }
-    assert_eq!(submit::<SimLink>(), (Submitted::Accepted, false));
-    let (result, released) = submit::<EasyLink>();
-    assert_eq!(refused(result), Rejection::OppositeDirections);
-    assert!(released);
+    check::<SimLink>(&["up", "down"], (0, 0), true);
+    check::<EasyLink>(&["a", "up", "down"], (0, 0), false);
+    check::<EasyLink>(&["a", "leftSl"], (0, 0), false);
+    // 不在鼠标模式。
+    check::<SimLink>(&["a"], (1, 0), false);
+    check::<EasyLink>(&["a"], (0, 1), false);
 }
 
 /// 伊机控连不上或中途出故障时，各说各的原因。
@@ -1052,8 +831,7 @@ fn easycon_faults_have_their_own_messages() {
         (EasyFault::Script(true), "device_script_running", false),
     ] {
         let (rig, _) = connect(board(115_200));
-        let mut page = rig.page();
-        rig.gamepad.submit(page.snapshot(&["a"], &[]));
+        assert_eq!(rig.press(rig.epoch(), &["a"]), Ok(()));
         rig.advance(LAG);
         rig.link().inject(fault);
         let view = rig.until("故障", |v| v.connection == Phase::Disconnected);
@@ -1170,12 +948,14 @@ fn a_stop_during_the_handshake_is_reported<B: Board>() {
 fn a_dialog_may_open_while_disconnecting<B: Board>() {
     for _ in 0..5 {
         let rig = Rig::<B>::new();
-        let mut page = rig.connect(Mode::Gamepad);
-        rig.gamepad.submit(page.snapshot(&["a"], &[]));
+        let epoch = rig.connect(Mode::Gamepad);
+        assert_eq!(rig.press(epoch, &["a"]), Ok(()));
         rig.advance(LAG);
         rig.gamepad.request_end(EndCause::Disconnect);
         let rested = rig.during(|| rig.gamepad.rest().map(drop));
         assert_eq!(rested, Ok(()));
+        // 固件确认松键后，模拟主机要到下一次采样才读得到。
+        rig.advance(LAG);
         assert!(rig.is_neutral());
     }
 }
@@ -1184,8 +964,8 @@ fn a_dialog_may_open_while_disconnecting<B: Board>() {
 #[test]
 fn a_dialog_stays_closed_when_a_board_that_reports_did_not() {
     let rig = Rig::<SimLink>::new();
-    let mut page = rig.connect(Mode::Gamepad);
-    rig.gamepad.submit(page.snapshot(&["a"], &[]));
+    let epoch = rig.connect(Mode::Gamepad);
+    assert_eq!(rig.press(epoch, &["a"]), Ok(()));
     rig.advance(LAG);
     rig.link().lose_reply();
     rig.gamepad.request_end(EndCause::Disconnect);
@@ -1224,49 +1004,6 @@ fn each_board_is_remembered_until_it_returns<B: Board>() {
     assert_eq!(latest, [false, true]);
 }
 
-/// 隐藏期间界面崩溃：窗口回到前台后按短时限松开锁定，但先给还活着的界面留出时间。
-fn a_page_that_died_while_hidden_is_noticed_when_shown<B: Board>() {
-    let visible = ms(1500);
-    let rig = Rig::<B>::with_silence(Silence {
-        visible,
-        hidden: Duration::from_secs(3600),
-    });
-    let mut page = rig.connect(Mode::Gamepad);
-    let id = page.lock();
-    let mut sent = page.snapshot(&[], &[(id, "zl", 600_000)]);
-    sent["hidden"] = json!(true);
-    assert_eq!(rig.gamepad.submit(sent), Submitted::Accepted);
-    rig.until("锁定", |v| !v.locks.is_empty());
-    // 隐藏得比短时限久。
-    let start = Instant::now();
-    while start.elapsed() < visible + ms(700) {
-        rig.step();
-    }
-    assert!(!rig.gamepad.state().locks.is_empty());
-    let shown = Instant::now();
-    rig.gamepad.shown();
-    rig.until("松开", |v| v.locks.is_empty());
-    assert!(shown.elapsed() >= visible, "{:?}", shown.elapsed());
-}
-
-/// 反复获得焦点不能给锁定续期，界面崩溃后照样松开。
-fn focus_alone_never_renews_locks<B: Board>() {
-    let rig = Rig::<B>::with_silence(Silence {
-        visible: ms(1500),
-        hidden: Duration::from_secs(3600),
-    });
-    let mut page = rig.connect(Mode::Gamepad);
-    let id = page.lock();
-    let mut sent = page.snapshot(&[], &[(id, "zl", 600_000)]);
-    sent["hidden"] = json!(true);
-    assert_eq!(rig.gamepad.submit(sent), Submitted::Accepted);
-    rig.until("锁定", |v| !v.locks.is_empty());
-    rig.until("松开", |v| {
-        rig.gamepad.shown();
-        v.locks.is_empty()
-    });
-}
-
 /// 自动施工的结果和上限错误还没有界面，先保证每种都有各自的说法。
 #[test]
 fn outcomes_have_distinct_codes() {
@@ -1290,11 +1027,17 @@ fn the_simulated_devices_work_end_to_end() {
             assert!(start.elapsed() < PATIENCE);
             thread::sleep(ms(5));
         }
-        let attached = gamepad.attach();
-        assert_eq!(attached.state.device, Some(kind));
-        let mut page = Page::new(attached.state.generation, attached.attachment.unwrap());
-        let sent = page.snapshot(&["a"], &[]);
-        assert_eq!(gamepad.submit(sent), Submitted::Accepted);
+        let view = gamepad.state();
+        assert_eq!(view.device, Some(kind));
+        let held = PadState {
+            buttons: [PadButton::A].into_iter().collect(),
+            ..PadState::default()
+        };
+        assert_eq!(gamepad.drive(view.epoch, held, (0, 0)), Ok(()));
+        while gamepad.state().held.unwrap().buttons != ["a"] {
+            assert!(start.elapsed() < PATIENCE);
+            thread::sleep(ms(5));
+        }
         gamepad.request_end(EndCause::EmergencyStop);
         assert_eq!(gamepad.ended(), Some(result));
         assert_eq!(gamepad.state().connection, Phase::Stopped);
@@ -1371,7 +1114,7 @@ struct Wanted {
     until: [Duration; 4],
     /// 断线时按着的键最多还会留多久，空表示一直留着。
     residue: Option<Duration>,
-    /// 仍由最近一份快照要求按住的键。
+    /// 仍由最近一次提交要求按住的键。
     held: Vec<(&'static str, Duration)>,
 }
 impl Wanted {
@@ -1409,162 +1152,138 @@ impl Wanted {
     }
 }
 
-/// 随机交错提交、重放旧快照、切页（只松开未锁定的）、重载、断线、急停、弹框、切换模式、
-/// 主机操作、断开和退出。开发板采样到的每个按键都必须是当时仍被要求的，反过来，
+/// 随机交错提交、用旧的 `epoch` 提交、停止重复、断线、急停、弹框、切换模式、主机操作、
+/// 断开和退出。开发板采样到的每个按键都必须是当时仍被要求的，反过来，
 /// 平静时被要求的键也必须真的按着。
 fn nothing_stays_pressed_and_nothing_comes_back<B: Board>() {
     let fixed = std::env::var("GAMEPAD_SEED")
         .ok()
         .map(|s| s.parse().unwrap());
     let seeds: Vec<u64> = fixed.map_or_else(|| (1..=60).collect(), |seed| vec![seed]);
-    for seed in seeds {
-        let mut random = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
-        let rig = Rig::<B>::new();
-        let mut page = rig.connect(Mode::Gamepad);
-        let mut wanted = Wanted::new::<B>();
-        let mut locks: Vec<(u64, &'static str, Duration)> = Vec::new();
-        let mut late: Vec<Value> = Vec::new();
-        let mut checked = 0;
-        let mut trace: Vec<String> = Vec::new();
-        for _ in 0..40 {
-            let now = rig.now();
-            let connected = rig.gamepad.state().connection == Phase::Connected;
-            let op = if connected { random.pick(20) } else { 99 };
-            trace.push(format!("{op}@{now:?}"));
-            let mut lost_control = true;
-            match op {
-                0..=7 => {
-                    lost_control = false;
-                    let buttons = if op == 0 {
-                        Vec::new()
-                    } else {
-                        random.some(B::KEYS)
-                    };
-                    locks.retain(|(_, _, end)| *end > now + ms(1));
-                    if random.pick(4) == 0 {
-                        locks.clear();
-                    }
-                    if random.pick(3) == 0 {
-                        let name = B::KEYS[random.pick(4) as usize];
-                        locks.retain(|(_, other, _)| *other != name);
-                        locks.push((page.lock(), name, now + ms(random.pick(3000) + 50)));
-                    }
-                    let listed: Vec<_> = locks
-                        .iter()
-                        .map(|(id, name, end)| (*id, *name, (*end - now).as_millis() as u64))
-                        .collect();
-                    let sent = page.snapshot(&buttons, &listed);
-                    late.push(sent.clone());
-                    assert_eq!(rig.gamepad.submit(sent), Submitted::Accepted);
-                    let mut held: Vec<_> = buttons.iter().map(|b| (*b, now + TTL)).collect();
-                    held.extend(locks.iter().map(|(_, name, end)| (*name, *end)));
-                    wanted.accept(now, held);
+    // 各个种子互不相干，分几份同时跑。
+    let part = seeds.len().div_ceil(4);
+    thread::scope(|scope| {
+        for part in seeds.chunks(part) {
+            scope.spawn(|| part.iter().for_each(|seed| play::<B>(*seed)));
+        }
+    });
+}
+fn play<B: Board>(seed: u64) {
+    let mut random = Random(seed.wrapping_mul(0x9e37_79b9_7f4a_7c15));
+    let rig = Rig::<B>::new();
+    let mut epoch = rig.connect(Mode::Gamepad);
+    let mut wanted = Wanted::new::<B>();
+    let mut checked = 0;
+    let mut trace: Vec<String> = Vec::new();
+    for _ in 0..40 {
+        let now = rig.now();
+        let connected = rig.gamepad.state().connection == Phase::Connected;
+        let op = if connected { random.pick(20) } else { 99 };
+        trace.push(format!("{op}@{now:?}"));
+        match op {
+            0..=7 => {
+                let held = if op == 0 {
+                    Vec::new()
+                } else {
+                    random.some(B::KEYS)
+                };
+                assert_eq!(rig.press(epoch, &held), Ok(()));
+                let until = now + TTL;
+                wanted.accept(now, held.iter().map(|name| (*name, until)).collect());
+            }
+            8..=10 => {
+                let old = random.pick(epoch);
+                let refused = rig.press(old, &random.some(B::KEYS));
+                assert_eq!(refused, Err(Refused::Cleared(epoch)));
+            }
+            // 什么也不提交。
+            11 | 12 => {}
+            13 => {
+                wanted.cut_off(now);
+                rig.link().unplug();
+                rig.until("断线", |v| v.connection == Phase::Disconnected);
+            }
+            14 => {
+                wanted.clear(now, LAG);
+                assert_eq!(rig.end(EndCause::EmergencyStop), Some(B::BEST));
+            }
+            15 => {
+                wanted.clear(now, LAG);
+                assert_eq!(rig.end(EndCause::Disconnect), Some(B::BEST));
+            }
+            16 | 17 => {
+                let rest = rig.during(|| rig.gamepad.rest()).unwrap();
+                wanted.clear(rig.now(), Duration::ZERO);
+                for epoch in [epoch, rig.epoch()] {
+                    assert_eq!(rig.press(epoch, &["a"]), Err(Refused::Unavailable));
                 }
-                8..=10 => {
-                    lost_control = false;
-                    if !late.is_empty() {
-                        let old = late[random.pick(late.len() as u64) as usize].clone();
-                        refused(rig.gamepad.submit(old));
-                    }
-                }
-                11 | 12 => {
-                    if op == 11 {
-                        rig.gamepad.detach();
-                    }
+                rig.advance(ms(random.pick(200)));
+                drop(rest);
+            }
+            18 => {
+                let mode = [Mode::Gamepad, B::OTHER_MODE][random.pick(2) as usize];
+                rig.during(|| rig.gamepad.set_mode(mode)).unwrap();
+                wanted.clear(rig.now(), Duration::ZERO);
+            }
+            19 => {
+                let refusal = rig.during(|| rig.gamepad.host("wake"));
+                if B::HOLDS {
+                    // 设备没有这项功能，直接拒绝，但同样要松开。
                     wanted.clear(now, LAG);
-                    page = rig.page();
-                }
-                13 => {
-                    wanted.cut_off(now);
-                    rig.link().unplug();
-                    rig.until("断线", |v| v.connection == Phase::Disconnected);
-                }
-                14 => {
-                    wanted.clear(now, LAG);
-                    assert_eq!(rig.end(EndCause::EmergencyStop), Some(B::BEST));
-                }
-                15 => {
-                    wanted.clear(now, LAG);
-                    assert_eq!(rig.end(EndCause::Disconnect), Some(B::BEST));
-                }
-                16 | 17 => {
-                    let rest = rig.during(|| rig.gamepad.rest()).unwrap();
+                    assert_eq!(refusal, Err("action_unsupported"));
+                    rig.advance(LAG);
+                } else {
                     wanted.clear(rig.now(), Duration::ZERO);
-                    let sent = page.snapshot(&["a"], &[]);
-                    late.push(sent.clone());
-                    assert_eq!(refused(rig.gamepad.submit(sent)), Rejection::Operating);
-                    rig.advance(ms(random.pick(200)));
-                    drop(rest);
-                    page = rig.page();
-                }
-                18 => {
-                    let mode = [Mode::Gamepad, B::OTHER_MODE][random.pick(2) as usize];
-                    rig.during(|| rig.gamepad.set_mode(mode)).unwrap();
-                    wanted.clear(rig.now(), Duration::ZERO);
-                    page = rig.page();
-                }
-                19 => {
-                    let refusal = rig.during(|| rig.gamepad.host("wake"));
-                    if B::HOLDS {
-                        // 设备没有这项功能，直接拒绝，但同样要松开。
-                        wanted.clear(now, LAG);
-                        assert_eq!(refusal, Err("action_unsupported"));
-                        rig.advance(LAG);
-                    } else {
-                        wanted.clear(rig.now(), Duration::ZERO);
-                        assert_eq!(refusal, Err("host_online"));
-                    }
-                    page = rig.page();
-                }
-                _ => {
-                    page = rig.connect(Mode::Gamepad);
-                    wanted = Wanted::new::<B>();
-                    checked = 0;
+                    assert_eq!(refusal, Err("host_online"));
                 }
             }
-            if lost_control {
-                locks.clear();
-            }
-            rig.advance(ms([0, 5, 40, 200, 700][random.pick(5) as usize]));
-            let (samples, end) = (rig.link().samples(), rig.now());
-            for sample in &samples[checked..] {
-                for (i, name) in B::KEYS.iter().enumerate() {
-                    assert!(
-                        !sample.keys.contains(name) || sample.at <= wanted.until[i],
-                        "种子 {seed}：{name} 在 {:?} 仍按着，最晚应到 {:?}\n{trace:?}",
-                        sample.at,
-                        wanted.until[i]
-                    );
-                }
-            }
-            checked = samples.len();
-            if end > now + LAG
-                && let Some(last) = samples.last()
-            {
-                for (name, until) in &wanted.held {
-                    assert!(
-                        last.keys.contains(name) || *until <= end + LAG,
-                        "种子 {seed}：{name} 应当按着\n{trace:?}"
-                    );
-                }
+            _ => {
+                rig.connect(Mode::Gamepad);
+                wanted = Wanted::new::<B>();
+                checked = 0;
             }
         }
-        let warnings = close_warnings(rig.during(|| rig.gamepad.shut_down()));
-        rig.advance(BOARD_EXPIRY);
-        // 断线后会一直按着的，就是要提醒用户拔电的。
-        assert!(
-            rig.is_neutral() || B::HOLDS && !warnings.is_empty(),
-            "种子 {seed}"
-        );
+        let before = std::mem::replace(&mut epoch, rig.epoch());
+        let cleared = (16..=19).contains(&op) || op == 99;
+        assert_eq!(epoch > before, cleared, "种子 {seed}\n{trace:?}");
+        rig.advance(ms([0, 5, 40, 200, 700][random.pick(5) as usize]));
+        let (samples, end) = (rig.link().samples(), rig.now());
+        for sample in &samples[checked..] {
+            for (i, name) in B::KEYS.iter().enumerate() {
+                assert!(
+                    !sample.keys.contains(name) || sample.at <= wanted.until[i],
+                    "种子 {seed}：{name} 在 {:?} 仍按着，最晚应到 {:?}\n{trace:?}",
+                    sample.at,
+                    wanted.until[i]
+                );
+            }
+        }
+        checked = samples.len();
+        if end > now + LAG
+            && let Some(last) = samples.last()
+        {
+            for (name, until) in &wanted.held {
+                assert!(
+                    last.keys.contains(name) || *until <= end + LAG,
+                    "种子 {seed}：{name} 应当按着\n{trace:?}"
+                );
+            }
+        }
     }
+    let warnings = close_warnings(rig.during(|| rig.gamepad.shut_down()));
+    rig.advance(BOARD_EXPIRY);
+    // 断线后会一直按着的，就是要提醒用户拔电的。
+    assert!(
+        rig.is_neutral() || B::HOLDS && !warnings.is_empty(),
+        "种子 {seed}"
+    );
 }
 
 fn views_are_pushed_in_order_and_hide_the_port<B: Board>() {
     let rig = Rig::<B>::new();
-    let mut page = rig.connect(Mode::Gamepad);
+    let epoch = rig.connect(Mode::Gamepad);
     for _ in 0..5 {
-        let sent = page.snapshot(&["a"], &[]);
-        rig.gamepad.submit(sent);
+        assert_eq!(rig.press(epoch, &["a"]), Ok(()));
         rig.advance(ms(50));
     }
     rig.end(EndCause::Disconnect);
@@ -1573,7 +1292,7 @@ fn views_are_pushed_in_order_and_hide_the_port<B: Board>() {
     versions.sort_unstable();
     versions.dedup();
     assert_eq!(versions.len(), views.len(), "每次推送的版本都不同");
-    assert!(views.len() < 20, "按键变化不必逐次推送：{}", views.len());
+    assert!(views.len() < 20, "没有变化就不推送：{}", views.len());
     for view in views.iter() {
         // 端口名只用来说明是哪一块开发板没松键。
         let mut view = view.clone();

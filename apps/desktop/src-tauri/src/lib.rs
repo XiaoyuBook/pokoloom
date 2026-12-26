@@ -7,6 +7,8 @@ pub mod capture;
 pub mod close;
 pub mod error_codes;
 pub mod gamepad;
+pub mod pad;
+pub mod placement;
 pub mod recent;
 pub mod shell;
 pub mod view;

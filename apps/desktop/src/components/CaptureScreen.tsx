@@ -12,11 +12,10 @@ const RETRY_MS = 500;
 /** 后端说正常，页面却这么久没能显示出任何画面，就要说明。 */
 const LOADING_MS = 3000;
 
-export type Emphasis = "screen" | "gamepad";
 interface Props {
   capture: CaptureController;
-  emphasis: Emphasis;
-  onEmphasis: (emphasis: Emphasis) => void;
+  /** 单击画面时做什么，`hint` 写在画面下方。 */
+  click: { readonly hint: string; readonly run: () => void } | null;
 }
 
 interface Meter {
@@ -34,7 +33,7 @@ interface Meter {
 const BLANK: Meter = { drawn: false, fresh: false, blank: false, failed: false, fps: 0, gap: 0 };
 
 /** 主机画面。没有采集时显示来源选择。 */
-export function CaptureScreen({ capture, emphasis, onEmphasis }: Props) {
+export function CaptureScreen({ capture, click }: Props) {
   const { view } = useSyncExternalStore(capture.subscribe, capture.getState);
   const canvas = useRef<HTMLCanvasElement>(null);
   const capturing = isCapturing(view);
@@ -71,7 +70,12 @@ export function CaptureScreen({ capture, emphasis, onEmphasis }: Props) {
   return (
     <div className="pl-app-capture">
       {shown && (
-        <div className="pl-app-capture-frame" data-stale={cover !== null || undefined}>
+        <div
+          className="pl-app-capture-frame"
+          data-stale={cover !== null || undefined}
+          data-click={click !== null || undefined}
+          onClick={click?.run}
+        >
           <canvas ref={canvas} role="img" aria-label="主机画面" />
           {view.source === "testPattern" && <span className="pl-app-capture-tag">测试画面，不是主机画面</span>}
           <div className="pl-app-capture-cover" role="status">
@@ -93,21 +97,13 @@ export function CaptureScreen({ capture, emphasis, onEmphasis }: Props) {
                 {meter.fps} 帧/秒，最长间隔 {meter.gap} 毫秒
               </span>
             )}
+            {click && <span>{click.hint}</span>}
             <button type="button" className="pl-app-button pl-app-secondary" onClick={() => void capture.stop()}>
               停止采集
             </button>
           </>
         ) : (
           <CapturePicker capture={capture} />
-        )}
-        {shown && (
-          <div className="pl-app-capture-emphasis" role="group" aria-label="布局">
-            {(["screen", "gamepad"] as const).map((value) => (
-              <button key={value} type="button" aria-pressed={emphasis === value} onClick={() => onEmphasis(value)}>
-                {value === "screen" ? "画面优先" : "手柄优先"}
-              </button>
-            ))}
-          </div>
         )}
       </div>
       {capturing && view.unreleased && <CaptureUnreleasedNotice />}

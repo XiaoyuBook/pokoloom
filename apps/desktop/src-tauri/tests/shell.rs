@@ -7,8 +7,9 @@ use input_port::port::Error as PortError;
 use input_port::sim::{Injection, SimLink};
 use pokoloom_desktop::capture::{self, Capture};
 use pokoloom_desktop::gamepad::{
-    DeviceKind, EndCause, Mode, Phase, Rejection, Release, ReleaseReport, Silence, Unreleased,
+    DeviceKind, EndCause, Mode, Phase, Refused, Release, ReleaseReport, Unreleased,
 };
+use pokoloom_desktop::pad::Grab;
 use pokoloom_desktop::shell::{Closing, Dialogs, Shell, Warning, close_warnings};
 use rig::*;
 use serde_json::Value;
@@ -26,7 +27,7 @@ on_each_board! {
     every_dialog_waits_for_a_confirmed_release
     closing_warns_exactly_when_a_release_is_unconfirmed
     closing_while_connecting_asks_at_once
-    a_page_load_releases_everything
+    closing_hands_the_keyboard_and_mouse_back_before_asking
     closing_releases_the_capture_device_after_the_buttons
     leaving_without_a_window_releases_first
     the_stop_and_disconnect_buttons_are_not_swapped
@@ -37,11 +38,6 @@ on_each_board! {
     a_stuck_restore_never_delays_a_stop_or_closing
 }
 
-fn repo(path: &str) -> PathBuf {
-    Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("../../..")
-        .join(path)
-}
 const CATALOG: &str = "tools/catalog/samples/catalog.sample.json";
 const BLUEPRINT: &str = "examples/blueprint_m1_ground_10x10.json";
 
@@ -62,10 +58,15 @@ fn bars() -> Capture {
     Capture::new(Bars, |_| {})
 }
 fn shell_with<B: Board>(rig: &Rig<B>, capture: &Capture) -> Shell {
-    Shell::new(rig.gamepad.clone(), capture.clone())
+    Shell::new(rig.gamepad.clone(), rig.pad.clone(), capture.clone())
 }
 fn shell_with_timeout<B: Board>(rig: &Rig<B>, capture: &Capture, timeout: Duration) -> Shell {
-    Shell::with_close_check_timeout(rig.gamepad.clone(), capture.clone(), timeout)
+    Shell::with_close_check_timeout(
+        rig.gamepad.clone(),
+        rig.pad.clone(),
+        capture.clone(),
+        timeout,
+    )
 }
 /// 可阻塞释放的模拟采集后端，用来在「手柄已停止、采集尚未释放」窗口内注入并发操作。
 struct SlowReleaseSource {
@@ -125,12 +126,10 @@ fn watching() -> Capture {
     capture
 }
 
-/// 连上设备，按住一个键并锁定另一个。
+/// 连上设备，按住两个键。
 fn holding<B: Board>(rig: &Rig<B>) {
-    let mut page = rig.connect(Mode::Gamepad);
-    let id = page.lock();
-    let held = page.snapshot(&["a"], &[(id, "zl", 600_000)]);
-    rig.gamepad.submit(held);
+    let epoch = rig.connect(Mode::Gamepad);
+    assert_eq!(rig.press(epoch, &["a", "zl"]), Ok(()));
     rig.advance(LAG);
     assert_eq!(rig.keys(), ["a", "zl"]);
 }
@@ -269,6 +268,10 @@ fn automation_occupation_blocks_all_system_dialogs() {
     let _auto = rig.during(|| rig.gamepad.acquire_automation()).unwrap();
 
     let dialogs = FakeDialogs::new(&rig, Some(folder.path().join("saved.json")));
+    let catalog = json(shell.open_catalog(&dialogs).unwrap());
+    assert_eq!(catalog["failure"]["code"], "device_occupied");
+    assert!(!dialogs.shown.load(Ordering::SeqCst));
+
     let opened = json(shell.open_blueprint(&dialogs).unwrap());
     assert_eq!(opened["failure"]["code"], "device_occupied");
     assert!(!dialogs.shown.load(Ordering::SeqCst));
@@ -987,14 +990,14 @@ fn unsaved_and_unconfirmed_release_shows_both_prompts_and_return_keeps_connectio
     assert_eq!(*second.log.lock().unwrap(), ["ask", "warn", "destroy"]);
 }
 
-/// Issue #48 A1 & PR #43 P1：Asking / Closing 期间硬拒绝新连接、接管、非中立提交、弹框、自动施工与启动采集，仅保留急停。
+/// Issue #48 A1 & PR #43 P1：Asking / Closing 期间硬拒绝新连接、输入、弹框、自动施工与启动采集，仅保留急停。
 #[test]
 fn asking_and_closing_gate_device_lifecycle_while_allowing_estop() {
     let rig = Rig::<SimLink>::with_automation();
     let capture = bars();
     let source = capture.sources()[0].items[0].id;
     let shell = Arc::new(shell_with(&rig, &capture));
-    let mut page = rig.connect(Mode::Pointer);
+    let input_epoch = rig.connect(Mode::Pointer);
     let epoch = shell.begin_close_session();
     shell.set_unsaved(epoch, 1, true);
 
@@ -1004,7 +1007,7 @@ fn asking_and_closing_gate_device_lifecycle_while_allowing_estop() {
     shell.close_requested(window.clone());
     wait(&rig, "进入 Asking", || window.seen("ask"));
 
-    // Asking 期间全部拒绝，非法载荷仍触发清键并返回 Invalid，急停仍可用。
+    // Asking 期间全部拒绝，急停仍可用。
     assert_eq!(
         shell.gamepad_connect(DeviceKind::Twinjoy, "COM3".into(), Mode::Gamepad),
         Err("closing")
@@ -1017,15 +1020,7 @@ fn asking_and_closing_gate_device_lifecycle_while_allowing_estop() {
         rig.gamepad.acquire_automation().map(drop),
         Err(PortError::Busy)
     );
-    assert!(shell.gamepad_attach().attachment.is_none());
-    let non_neutral = page.snapshot(&["a"], &[]);
-    assert_eq!(
-        refused(shell.gamepad_submit(non_neutral)),
-        Rejection::Operating
-    );
-    let mut bad = page.snapshot(&[], &[]);
-    bad["sticks"]["left"]["x"] = Value::Null;
-    assert_eq!(refused(shell.gamepad_submit(bad)), Rejection::Invalid);
+    assert_eq!(rig.press(input_epoch, &["a"]), Err(Refused::Unavailable));
 
     // 卡写后放行 Asking 进入 Closing（停在 warn_not_released），继续验证 Closing 门禁。
     rig.link().inject(Injection::Block(ms(60_000)));
@@ -1037,7 +1032,7 @@ fn asking_and_closing_gate_device_lifecycle_while_allowing_estop() {
     );
     assert_eq!(shell.gamepad_begin_modal(), Err("closing"));
     assert_eq!(shell.capture_start(source), Err("closing"));
-    assert!(shell.gamepad_attach().attachment.is_none());
+    assert_eq!(rig.press(input_epoch, &["a"]), Err(Refused::Unavailable));
 
     window.unanswered.store(false, Ordering::SeqCst);
     wait(&rig, "销毁", || window.seen("destroy"));
@@ -1118,24 +1113,6 @@ fn a_crashed_dialog_does_not_lock_the_window() {
     }
 }
 
-/// 窗口重新获得焦点后，隐藏期间崩溃的界面留下的锁定很快松开。
-#[test]
-fn focusing_the_window_ends_the_long_wait() {
-    let rig = Rig::<SimLink>::with_silence(Silence {
-        visible: ms(500),
-        hidden: ms(3_600_000),
-    });
-    let shell = shell_with(&rig, &bars());
-    let mut page = rig.connect(Mode::Gamepad);
-    let id = page.lock();
-    let mut sent = page.snapshot(&[], &[(id, "zl", 600_000)]);
-    sent["hidden"] = Value::Bool(true);
-    rig.gamepad.submit(sent);
-    rig.until("锁定", |view| !view.locks.is_empty());
-    shell.focused();
-    rig.until("松开", |view| view.locks.is_empty());
-}
-
 /// 窗口没能关掉时可以再试。
 #[test]
 fn a_failed_close_can_be_retried() {
@@ -1153,15 +1130,71 @@ fn a_failed_close_can_be_retried() {
     });
 }
 
-/// 重新载入时旧界面来不及松键，新界面也可能一直载入不完。
-fn a_page_load_releases_everything<B: Board>() {
-    let rig = Rig::<B>::new();
-    let shell = shell_with(&rig, &bars());
-    holding(&rig);
-    shell.page_started();
-    rig.advance(LAG);
-    assert!(rig.is_neutral());
-    assert_eq!(rig.gamepad.state().connection, Phase::Connected);
+/// 回答提示、看断电提醒都要用键盘和鼠标，弹出时必须已经还给电脑，按键也不会再送到主机。
+fn closing_hands_the_keyboard_and_mouse_back_before_asking<B: Board>() {
+    struct Watching {
+        window: FakeWindow,
+        hands: Hands,
+        /// 每次弹出时，电脑是不是收得到键盘和鼠标。
+        free: Arc<Mutex<Vec<bool>>>,
+    }
+    impl Watching {
+        fn look(&self) {
+            let start = Instant::now();
+            // 弹出前就按着的那个键除外，它要等松开才归电脑。
+            let free = || {
+                let wants = self.hands.wants();
+                !self.hands.key("KeyF", true) && !wants.mouse && wants.cursor.is_none()
+            };
+            // 由悬浮手柄自己的线程通知钩子，测试里是主线程，等它一下。
+            while !free() && start.elapsed() < PATIENCE {
+                thread::sleep(ms(1));
+            }
+            self.free.lock().unwrap().push(free());
+        }
+    }
+    impl Closing for Watching {
+        fn emit_close_check(&self, token: u64) {
+            self.window.emit_close_check(token);
+        }
+        fn ask_discard(&self, description: &str) -> Option<String> {
+            self.look();
+            self.window.ask_discard(description)
+        }
+        fn warn_not_released(&self, warning: &Warning) {
+            self.look();
+            self.window.warn_not_released(warning);
+        }
+        fn destroy(&self) -> bool {
+            self.look();
+            self.window.destroy()
+        }
+    }
+    for unsaved in [true, false] {
+        let rig = Rig::<B>::new();
+        let shell = Arc::new(shell_with(&rig, &bars()));
+        rig.connect(B::OTHER_MODE);
+        rig.play(Grab::All);
+        assert!(rig.hands.key("KeyL", true));
+        rig.advance(LAG);
+        assert_eq!(rig.keys(), ["a"]);
+        rig.link().block(ms(60_000));
+        let epoch = shell.begin_close_session();
+        shell.set_unsaved(epoch, 1, unsaved);
+        let window = Watching {
+            window: FakeWindow::responding(&shell, epoch, 2, unsaved, Some("不保存并退出")),
+            hands: rig.hands.clone(),
+            free: Arc::default(),
+        };
+        let (seen, free) = (window.window.clone(), window.free.clone());
+        shell.close_requested(window);
+        wait(&rig, "关闭", || seen.seen("destroy"));
+        let expected = [unsaved.then_some("ask"), Some("warn"), Some("destroy")];
+        let expected: Vec<_> = expected.into_iter().flatten().collect();
+        assert_eq!(*seen.log.lock().unwrap(), expected);
+        assert_eq!(*free.lock().unwrap(), vec![true; expected.len()]);
+        assert!(!rig.pad.state().open && !rig.hands.listening());
+    }
 }
 
 /// 松键优先于释放采集设备：等用户断电期间，画面还在。窗口消失之前两者都已放开。
@@ -1246,16 +1279,21 @@ fn void_inc(counter: &AtomicUsize) {
     counter.fetch_add(1, Ordering::SeqCst);
 }
 
-/// 松键卡住时，采集设备要等它有了结果才释放，不能抢在前面。
+/// 先把键盘和鼠标还给电脑，再松键，最后才释放采集设备。松键卡住时，前一步不等它，后一步不抢先。
 #[test]
-fn leaving_waits_for_the_buttons_before_touching_the_capture_device() {
+fn leaving_goes_in_order_even_when_the_release_is_stuck() {
     let rig = Rig::<SimLink>::new();
     let capture = watching();
     let shell = shell_with(&rig, &capture);
     holding(&rig);
+    rig.play(Grab::Keys);
     rig.link().block(ms(60_000));
     thread::scope(|scope| {
         let leaving = scope.spawn(|| shell.exit());
+        while rig.hands.listening() && !leaving.is_finished() {
+            thread::sleep(ms(1));
+        }
+        assert_eq!(rig.gamepad.state().connection, Phase::Connected);
         while rig.gamepad.state().connection == Phase::Connected {
             assert_eq!(capture.state().phase, capture::Phase::Live);
             thread::sleep(ms(5));
@@ -1307,12 +1345,8 @@ fn closing_while_capture_releases_blocks_reopen_and_recovers_on_failed_destroy<B
     assert_eq!(backend.opens.load(Ordering::SeqCst), 1);
 
     let shell = Arc::new(shell_with(&rig, &capture));
-    let mut page = rig.connect(Mode::Gamepad);
-    let held = page.snapshot(&["a"], &[]);
-    assert_eq!(
-        rig.gamepad.submit(held),
-        pokoloom_desktop::gamepad::Submitted::Accepted
-    );
+    let input_epoch = rig.connect(Mode::Gamepad);
+    assert_eq!(rig.press(input_epoch, &["a"]), Ok(()));
     rig.advance(LAG);
     assert_eq!(rig.keys(), ["a"]);
 
@@ -1332,17 +1366,12 @@ fn closing_while_capture_releases_blocks_reopen_and_recovers_on_failed_destroy<B
     // 伊机控在采集释放前须先弹出「请看一眼游戏画面」，绝不静默跳过。
     assert_eq!(window.seen("warn"), B::HOLDS);
 
-    // 并发注入 connect / attach / submit / capture_start：全部受关闭门禁拦截，无新设备打开。
+    // 并发注入 connect / drive / capture_start：全部受关闭门禁拦截，无新设备打开。
     assert_eq!(
         shell.gamepad_connect(B::KIND, "COM3".into(), Mode::Gamepad),
         Err("closing")
     );
-    assert!(shell.gamepad_attach().attachment.is_none());
-    let non_neutral = page.snapshot(&["b"], &[]);
-    assert_ne!(
-        shell.gamepad_submit(non_neutral),
-        pokoloom_desktop::gamepad::Submitted::Accepted
-    );
+    assert_eq!(rig.press(input_epoch, &["b"]), Err(Refused::Unavailable));
     assert_eq!(shell.capture_start(source), Err("closing"));
     assert_eq!(capture.start(source), Err("closing"));
     assert_eq!(
@@ -1479,22 +1508,17 @@ fn closing_while_automation_occupied_stops_automation_before_prompt() {
     assert_eq!(rig.gamepad.state().connection, Phase::Stopped);
 }
 
-/// PR #43 P3 最小反例：关窗提示期间暂停输入并让模拟开发板归中；选「返回」后 epoch 递增且可重新接管。
+/// PR #43 P3 最小反例：关窗提示期间暂停输入并让模拟开发板归中；选「返回」后 epoch 递增且可继续操作。
 /// 若把 `suspend_input()` 换成空操作，本测试必须失败。
 #[test]
 fn close_prompt_suspends_input_and_increments_epoch_on_return() {
     for timeout_case in [false, true] {
         let rig = Rig::<SimLink>::new();
         let shell = Arc::new(shell_with_timeout(&rig, &bars(), ms(60)));
-        let mut page = rig.connect(Mode::Gamepad);
-        let id = page.lock();
-        let held = page.snapshot(&["a"], &[(id, "zl", 600_000)]);
-        assert_eq!(
-            rig.gamepad.submit(held),
-            pokoloom_desktop::gamepad::Submitted::Accepted
-        );
+        let input_epoch = rig.connect(Mode::Gamepad);
+        assert_eq!(rig.press(input_epoch, &["a", "zl"]), Ok(()));
         rig.advance(LAG);
-        assert_eq!(rig.pad().keys, [0x20, 2]);
+        assert_eq!(rig.report().keys, [0x20, 2]);
         let epoch_before = rig.gamepad.state().epoch;
 
         let close_epoch = shell.begin_close_session();
@@ -1508,7 +1532,7 @@ fn close_prompt_suspends_input_and_increments_epoch_on_return() {
         shell.close_requested(window.clone());
         wait(&rig, "关窗提示弹出", || window.seen("ask"));
 
-        // 提示弹出期间：模拟开发板必须已归中（含 600s 锁定），且处于 operating 封锁态。
+        // 提示弹出期间：模拟开发板必须已归中，且处于 operating 封锁态。
         rig.advance(LAG);
         assert!(
             rig.is_neutral(),
@@ -1518,9 +1542,9 @@ fn close_prompt_suspends_input_and_increments_epoch_on_return() {
             rig.gamepad.state().operating,
             "timeout={timeout_case}: 提示期间应暂停输入（operating=true）"
         );
-        assert!(shell.gamepad_attach().attachment.is_none());
+        assert_eq!(rig.press(input_epoch, &["a"]), Err(Refused::Unavailable));
 
-        // 选「返回」后：恢复操作，epoch 严格递增，旧凭据失效，重新接管后可正常操作。
+        // 选「返回」后：恢复操作，epoch 严格递增，旧 epoch 失效，新 epoch 可正常操作。
         window.hold_ask.store(false, Ordering::SeqCst);
         wait(&rig, "返回后恢复操作", || {
             !rig.gamepad.state().operating
@@ -1533,16 +1557,12 @@ fn close_prompt_suspends_input_and_increments_epoch_on_return() {
             after.epoch
         );
         assert_eq!(
-            refused(shell.gamepad_submit(page.snapshot(&["a"], &[]))),
-            Rejection::Detached
+            rig.press(input_epoch, &["a"]),
+            Err(Refused::Cleared(after.epoch))
         );
-        let mut resumed = rig.page();
-        assert_eq!(
-            shell.gamepad_submit(resumed.snapshot(&["b"], &[])),
-            pokoloom_desktop::gamepad::Submitted::Accepted
-        );
+        assert_eq!(rig.press(after.epoch, &["b"]), Ok(()));
         rig.advance(LAG);
-        assert_eq!(rig.pad().keys, [0, 1]);
+        assert_eq!(rig.report().keys, [0, 1]);
     }
 }
 
@@ -1600,9 +1620,7 @@ fn closing_while_easycon_automation_occupied_respects_device_best_release() {
     assert_eq!(*window.warned.lock().unwrap(), ["按键很可能还按着"]);
     assert_eq!(*window.warn_buttons.lock().unwrap(), ["已拔电，返回"]);
     assert!(!rig.gamepad.state().occupied);
-    assert!(
-        rig.gamepad.state().connection != Phase::Connected || rig.gamepad.state().locks.is_empty()
-    );
+    assert_eq!(rig.gamepad.state().connection, Phase::Stopped);
 }
 
 /// PR #47 P3 最小反例（兼保护 `state.guard.reopen()`）：
@@ -1685,11 +1703,8 @@ fn automation_cannot_start_while_modal_dialog_holds_block<B: Board>() {
 fn closing_during_manual_release_all_keeps_manual_connection_on_return<B: Board>() {
     let rig = Rig::<B>::new();
     let shell = Arc::new(shell_with(&rig, &bars()));
-    let mut page = rig.connect(Mode::Gamepad);
-    assert_eq!(
-        rig.gamepad.submit(page.snapshot(&["a"], &[])),
-        pokoloom_desktop::gamepad::Submitted::Accepted
-    );
+    let input_epoch = rig.connect(Mode::Gamepad);
+    assert_eq!(rig.press(input_epoch, &["a"]), Ok(()));
     rig.advance(LAG);
     assert!(!rig.is_neutral());
 
@@ -1732,11 +1747,7 @@ fn closing_during_manual_release_all_keeps_manual_connection_on_return<B: Board>
         Phase::Connected,
         "选返回后普通手动连接必须保持已连接，不能被误急停"
     );
-    let mut resumed = rig.page();
-    assert_eq!(
-        shell.gamepad_submit(resumed.snapshot(&["b"], &[])),
-        pokoloom_desktop::gamepad::Submitted::Accepted
-    );
+    assert_eq!(rig.press(rig.epoch(), &["b"]), Ok(()));
 }
 
 /// Windows 上检出的源码可能是 CRLF 换行，统一后再查找。

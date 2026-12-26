@@ -49,3 +49,11 @@ Board behavior in the simulator follows the public protocol notes in
 `EasyConNS/Protocol` at `7c8eac3403f014222830c8fb573c3175e005aa72` (Unlicense) and was
 cross-checked against `EasyConNS/EasyMCU_AVR` at
 `7073404c237f6a3fcca10d8c13d2836a7208403f` (GPL-3.0). No firmware source was copied.
+
+## Issue #23: pc_input and the floating gamepad
+
+`crates/pc_input`, `apps/desktop/src-tauri/src/pad.rs` and `packages/virtual-gamepad` are original
+code. The form of the floating gamepad follows the virtual controller of `EasyConNS/EasyCon` at
+`76cdb216d00fc5e0fb8510dede85390a6c5f3d40` (GPL-3.0): a small window that stays on top and only
+shows what is pressed, a global keyboard mapping, and the left, right and middle button gestures
+on the window. No code or artwork was copied. The mouse mode has no counterpart there.

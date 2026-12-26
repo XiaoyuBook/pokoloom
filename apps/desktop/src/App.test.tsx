@@ -10,7 +10,7 @@ import { App } from "./App";
 import catalogFile from "../../../tools/catalog/samples/catalog.sample.json";
 import furnitureFile from "../../../examples/blueprint_rotating_furniture.json";
 import groundFile from "../../../examples/blueprint_m1_ground_10x10.json";
-import { CaptureController, DeviceController } from "./api";
+import { CaptureController, DeviceController, PadController } from "./api";
 import type { BlueprintView, Snapshot, Workspace } from "./api";
 // 由 Rust 测试生成，见 src-tauri/tests/workspace.rs 与 src-tauri/tests/gamepad.rs。
 import broken from "./api/fixtures/broken-blueprint.json";
@@ -18,6 +18,7 @@ import furniture from "./api/fixtures/furniture.json";
 import gamepadViews from "./api/fixtures/gamepad.json";
 import ground from "./api/fixtures/ground.json";
 import mismatched from "./api/fixtures/mismatched-blueprint.json";
+import padViews from "./api/fixtures/pad.json";
 import unchecked from "./api/fixtures/unchecked.json";
 import { ROUTES, href } from "./routes";
 
@@ -45,7 +46,8 @@ function desktop(start: Snapshot, replies: Record<string, Reply> = {}) {
     if (command === "restore_recent" && !replies[command]) return { catalog: false, pack: null, problems: [] };
     if (command === "begin_close_session") return replies[command]?.(known) ?? ++epoch;
     if (command === "set_unsaved") return replies[command]?.(known) ?? undefined;
-    if (command === "gamepad_attach" && !replies[command]) return { state: gamepadViews.idle, attachment: null };
+    if (command === "gamepad_state" && !replies[command]) return gamepadViews.idle;
+    if (command === "pad_state" && !replies[command]) return padViews.closed;
     if (command === "capture_state" && !replies[command]) {
       return { version: 0, generation: 0, phase: "idle", source: null, error: null, unreleased: false };
     }
@@ -60,7 +62,7 @@ function desktop(start: Snapshot, replies: Record<string, Reply> = {}) {
   }, { shouldMockEvents: true });
   const quiet = ["set_unsaved", "begin_close_session", "restore_recent"];
   const files = (name: string) =>
-    !quiet.includes(name) && !/^(gamepad|capture)_/.test(name) && !name.startsWith("plugin:event");
+    !quiet.includes(name) && !/^(gamepad|pad|capture)_/.test(name) && !name.startsWith("plugin:event");
   return { calls, names: () => calls.map(([name]) => name).filter(files) };
 }
 
@@ -68,14 +70,14 @@ let gamepad: GamepadSession;
 const start = (client: ControllerClient = new DeviceController()) => {
   gamepad = new GamepadSession(client);
   const devices = client instanceof DeviceController ? client : undefined;
-  return render(<App gamepad={gamepad} devices={devices} capture={new CaptureController()} />);
+  return render(<App gamepad={gamepad} devices={devices} pad={new PadController()} capture={new CaptureController()} />);
 };
 async function show(route: string, client?: ControllerClient) {
   location.hash = `#/${route}`;
   start(client);
   // 等启动时的内容恢复完成。
   await waitFor(() => {
-    const buttons = screen.queryAllByRole<HTMLButtonElement>("button", { name: /^(打开|换一份)/ });
+    const buttons = screen.queryAllByRole<HTMLButtonElement>("button", { name: /^(打开(?!虚拟手柄)|换一份)/ });
     expect(buttons.every((b) => !b.disabled)).toBe(true);
   });
 }
@@ -109,6 +111,17 @@ describe("外壳", () => {
     expect(stop.disabled).toBe(true);
     expect(stop.textContent).toContain("未连接");
     expect(within(screen.getByLabelText("设备状态")).getAllByText("未连接")).toHaveLength(2);
+  });
+
+  it("首页的功能一览标明虚拟手柄可用，自动建造开发中", () => {
+    location.hash = href("home");
+    start();
+    const status = (name: string) => {
+      const row = screen.getByRole("rowheader", { name }).closest("tr")!;
+      return within(row).getAllByRole("cell").at(-1)!.textContent;
+    };
+    expect(status("虚拟手柄")).toBe("可用");
+    expect(status("自动建造")).toBe("开发中");
   });
 
   it("未知地址回到首页，换页后焦点落在标题", async () => {

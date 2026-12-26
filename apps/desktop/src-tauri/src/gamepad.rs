@@ -2,7 +2,7 @@
 //!
 //! 三把锁各管一件事，互不等待对方的慢操作：
 //! - `line` 只供结束连接用。急停只碰它，提交或设备操作卡住时仍能发出。
-//! - `slot` 保护会话标识、手动租约和显示状态，持有期间不等待设备，也不回调界面。
+//! - `slot` 保护手动租约和显示状态，持有期间不等待设备，也不回调界面。
 //! - `ops` 让连接、切换模式、主机操作和松键依次进行，可能持有数秒。
 //!
 //! 加锁顺序严格为 `ops` -> `slot` -> `line`。窗口关闭门禁通过无锁原子位 `close_gate` 同步，
@@ -10,8 +10,8 @@
 
 use input_port::easycon::sim::SimEasyCon;
 use input_port::manual::{
-    ActionError, Buttons, Capabilities, ControlMode, Grip, HostAction, LinkLoss, LockRequest,
-    PadButton, Refusal, Snapshot, StickPosition, SubmitError,
+    ActionError, Buttons, Capabilities, ControlMode, Grip, HostAction, LinkLoss, PadButton,
+    PadState, Refusal, Snapshot, StickPosition, SubmitError,
 };
 use input_port::policy::PolicyError;
 use input_port::port::{
@@ -21,27 +21,18 @@ use input_port::port::{
 use input_port::serial::SystemSerialTransport;
 use input_port::session::{Fault, StopResult};
 use input_port::sim::SimLink;
-use input_port::status::{Cause, LinkState, Owner};
+use input_port::status::{Cause, LinkState, ManualStatus, Owner};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::io;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
-/// 有锁定却这么久没收到界面的任何消息，就当界面已经崩溃，松开锁定。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Silence {
-    pub visible: Duration,
-    /// 界面隐藏后，浏览器会把定时器降到每分钟一次，不能短于它。
-    pub hidden: Duration,
-}
-pub const UI_SILENCE: Silence = Silence {
-    visible: Duration::from_secs(3),
-    hidden: Duration::from_secs(90),
-};
 const WATCH: Duration = Duration::from_millis(500);
+/// 摇杆连续移动时，状态最多这么快推送一次。
+const PACE: Duration = Duration::from_millis(25);
 /// 界面最多等急停 3 秒，这里先给出结果。
 const SETTLE: Duration = Duration::from_millis(2500);
 
@@ -238,11 +229,7 @@ fn holds(capabilities: &Capabilities) -> bool {
 }
 impl From<&Capabilities> for CapabilityView {
     fn from(from: &Capabilities) -> Self {
-        let buttons: Vec<_> = BUTTONS
-            .iter()
-            .filter(|(_, button)| from.buttons.contains(*button))
-            .map(|(name, _)| *name)
-            .collect();
+        let buttons = names(from.buttons);
         let modes: Vec<_> = [Mode::Gamepad, Mode::Pointer]
             .into_iter()
             .filter(|mode| from.modes.contains(&(*mode).into()))
@@ -281,6 +268,38 @@ pub struct HostView {
     pub grip: Option<&'static str>,
     pub pairing: bool,
 }
+/// 右、上为正，推满为 1000。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Tilt {
+    pub x: i16,
+    pub y: i16,
+}
+/// 最后写给设备的状态，不代表游戏已经收到。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct HeldView {
+    pub buttons: Vec<&'static str>,
+    pub left: Tilt,
+    pub right: Tilt,
+    /// 主机指针可能休眠了，要先晃动一下才会跟着动。
+    pub pointer_asleep: bool,
+}
+impl From<&ManualStatus> for HeldView {
+    fn from(status: &ManualStatus) -> Self {
+        let tilt = |StickPosition { x, y }| Tilt { x, y };
+        let PadState {
+            buttons,
+            left,
+            right,
+        } = status.held;
+        Self {
+            buttons: names(buttons),
+            left: tilt(left),
+            right: tilt(right),
+            pointer_asleep: status.pointer_may_be_asleep,
+        }
+    }
+}
 /// 推送给界面的状态。不含会话标识，端口名只在 `unreleased` 里有。
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -292,7 +311,8 @@ pub struct View {
     pub attempt: u64,
     /// 每次成功连接加一。
     pub generation: u64,
-    /// 变化时界面须重新接管，见 `Gamepad::attach`。
+    /// 每次由别处清空全部输入时加一，见 `Gamepad::drive`。
+    #[serde(skip)]
     pub epoch: u64,
     pub mode: Mode,
     pub device: Option<DeviceKind>,
@@ -300,8 +320,8 @@ pub struct View {
     pub capabilities: Option<CapabilityView>,
     /// 设备不报告主机状态时为空，不代表主机没有连接。
     pub host: Option<HostView>,
-    /// 设备上仍然生效的锁定。
-    pub locks: Vec<u64>,
+    /// 只在已连接时有。
+    pub held: Option<HeldView>,
     /// 正在切换模式、执行主机操作，或弹出了模态框，期间不接受输入。
     pub operating: bool,
     /// 自动施工正在使用设备。
@@ -313,85 +333,13 @@ pub struct View {
     pub error: Option<&'static str>,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct Point {
-    pub x: i64,
-    pub y: i64,
-}
-/// 接管后界面从这里续号。
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct Attachment {
-    /// 会话标识。提交时带上，换发之后旧的一律拒绝。
-    pub id: u64,
-    pub epoch: u64,
-    pub seq: u64,
-    pub lock_id: u64,
-    pub pointer: Point,
-}
-#[derive(Debug, Clone, Serialize)]
-pub struct Attached {
-    pub state: View,
-    pub attachment: Option<Attachment>,
-}
-
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct Submission {
-    attachment: u64,
-    generation: u64,
-    seq: u64,
-    buttons: Vec<String>,
-    locks: Vec<LockEntry>,
-    sticks: Sticks,
-    pointer: Point,
-    hidden: bool,
-}
-#[derive(Debug, Deserialize)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct LockEntry {
-    id: u64,
-    button: String,
-    remaining_ms: u64,
-}
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Sticks {
-    left: Unit,
-    right: Unit,
-}
-#[derive(Debug, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct Unit {
-    x: f64,
-    y: f64,
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub enum Rejection {
-    /// 序号已见过，附带最新序号。没有任何效果。
-    Stale,
-    NotConnected,
-    /// 自动施工占用。
-    Busy,
-    Operating,
-    /// 会话标识已失效，须重新接管。没有任何效果。
-    Detached,
-    /// 同时按住了相反的方向，而设备表示不了。全部输入已清空。
-    OppositeDirections,
-    /// 内容不合法或设备不支持。全部输入已清空。
-    Invalid,
-}
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(tag = "status", rename_all = "camelCase")]
-pub enum Submitted {
-    Accepted,
-    Rejected {
-        reason: Rejection,
-        #[serde(rename = "lastSeq", skip_serializing_if = "Option::is_none")]
-        last_seq: Option<u64>,
-    },
+/// 为什么没有接受输入。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Refused {
+    /// 全部输入已由别处清空，附带现在的 `View::epoch`。还按着的键不能就此重新按下。
+    Cleared(u64),
+    /// 没有连接、正在执行设备操作，或自动施工占用。
+    Unavailable,
 }
 
 const BUTTONS: [(&str, PadButton); PadButton::ALL.len()] = {
@@ -431,8 +379,12 @@ const HOST_ACTIONS: [(&str, HostAction); 7] = [
     ("gripRight", HostAction::Grip(Grip::Right)),
     ("regroup", HostAction::Regroup),
 ];
-fn button(name: &str) -> Option<PadButton> {
+pub fn button(name: &str) -> Option<PadButton> {
     BUTTONS.iter().find(|(n, _)| *n == name).map(|(_, b)| *b)
+}
+fn names(buttons: Buttons) -> Vec<&'static str> {
+    let held = BUTTONS.iter().filter(|(_, b)| buttons.contains(*b));
+    held.map(|(name, _)| *name).collect()
 }
 fn cause_code(cause: Cause) -> &'static str {
     match cause {
@@ -546,11 +498,6 @@ struct Slot {
     attempt: u64,
     generation: u64,
     epoch: u64,
-    /// 当前会话标识，换发后不再使用旧的。
-    ui: u64,
-    seen: Instant,
-    /// 界面最近一次提交时是否不可见。
-    hidden: bool,
     mode: Mode,
     device: Option<DeviceKind>,
     live: Option<Arc<Live>>,
@@ -590,11 +537,10 @@ impl Slot {
         self.blocked += 1;
         // 设备不支持而直接拒绝的操作不会经过驱动，也要先松开。
         self.clear();
-        // 之前发出、还在路上的快照不能在恢复之后生效。
-        self.ui += 1;
+        // 操作前按着的键不能在恢复之后接着生效。
+        self.epoch += 1;
     }
-    /// 任一侧与主机断开或重新连上时，设备会清空全部输入。界面还按着的键不能随下一次续发
-    /// 重新按下，因此同时作废会话标识，让界面清空后重新接管。
+    /// 任一侧与主机断开或重新连上时，设备会清空全部输入。还按着的键不能随下一次提交重新按下。
     fn follow_sides(&mut self) {
         let Some(live) = &self.live else { return };
         let Some(manual) = live.watch.get().manual else {
@@ -604,11 +550,10 @@ impl Slot {
         if sides != self.sides {
             self.sides = sides;
             self.epoch += 1;
-            self.ui += 1;
             self.clear();
         }
     }
-    /// 显式清空手动输入、锁定和积压位移；不消耗序号，也不改变 `resume_point()`。
+    /// 松开全部输入，包括还没写出的短按。
     fn clear(&self) {
         if let Some(lease) = &self.lease {
             let _ = lease.clear_input();
@@ -627,6 +572,7 @@ impl Slot {
             mode: self.mode,
             device: self.device,
             capabilities: manual.as_ref().map(|m| (&m.capabilities).into()),
+            held: manual.as_ref().map(HeldView::from),
             host: (manual.as_ref().filter(|m| m.capabilities.host_status)).map(|m| HostView {
                 left_ready: m.host.left_ready,
                 right_ready: m.host.right_ready,
@@ -639,9 +585,6 @@ impl Slot {
                 }),
                 pairing: m.host.pairing,
             }),
-            locks: manual
-                .map(|m| m.locks.iter().map(|lock| lock.id).collect())
-                .unwrap_or_default(),
             operating: self.blocked > 0,
             occupied: owner == Some(Owner::Automation),
             release: self.release,
@@ -665,7 +608,6 @@ type Notify = Box<dyn Fn(&View) + Send + Sync>;
 struct Inner {
     backend: Box<dyn Backend>,
     notify: Notify,
-    ui_silence: Silence,
     close_gate: AtomicBool,
     line: Mutex<Line>,
     slot: Mutex<Slot>,
@@ -695,17 +637,9 @@ impl Drop for Rest {
 impl Gamepad {
     /// `notify` 在状态变化时调用，可能来自任意线程。
     pub fn new(backend: impl Backend, notify: impl Fn(&View) + Send + Sync + 'static) -> Self {
-        Self::with_ui_silence(backend, notify, UI_SILENCE)
-    }
-    pub fn with_ui_silence(
-        backend: impl Backend,
-        notify: impl Fn(&View) + Send + Sync + 'static,
-        ui_silence: Silence,
-    ) -> Self {
         Self(Arc::new(Inner {
             backend: Box::new(backend),
             notify: Box::new(notify),
-            ui_silence,
             close_gate: AtomicBool::new(false),
             line: Mutex::default(),
             slot: Mutex::new(Slot {
@@ -713,9 +647,6 @@ impl Gamepad {
                 attempt: 0,
                 generation: 0,
                 epoch: 0,
-                ui: 0,
-                seen: Instant::now(),
-                hidden: false,
                 mode: Mode::Gamepad,
                 device: None,
                 live: None,
@@ -782,121 +713,68 @@ impl Gamepad {
         self.0.backend.ports().map_err(|_| "port_list_failed")
     }
 
-    // ---- 界面会话 ----
-
-    /// 界面接管输入：清空原有输入，换发会话标识并返回续接点，三步在同一把锁内完成。
-    /// 旧界面还在路上的快照此后一律拒绝。
-    pub fn attach(&self) -> Attached {
-        let mut slot = self.slot();
-        slot.ui += 1;
-        slot.seen = Instant::now();
-        slot.clear();
-        // 状态与凭据在同一把锁内取，两者的 `epoch` 才一致。
-        let latest = Self::refresh(&mut slot);
-        let attachment = slot
-            .lease
-            .as_ref()
-            .filter(|_| slot.blocked == 0 && !self.is_closing())
-            .map(|lease| {
-                let seen = lease.resume_point();
-                Attachment {
-                    id: slot.ui,
-                    epoch: slot.epoch,
-                    seq: seen.seq,
-                    lock_id: seen.lock_id,
-                    pointer: Point {
-                        x: seen.pointer.0,
-                        y: seen.pointer.1,
-                    },
-                }
-            });
-        drop(slot);
-        Attached {
-            state: self.publish(latest),
-            attachment,
-        }
-    }
-    /// 页面开始载入：旧界面立即失去控制权，清空手动输入，递增页面代际并回收旧页面残留的前端模态封锁。
+    /// 页面开始载入：递增页面代际、清空手动输入并回收旧页面残留的前端模态封锁。
     pub fn detach(&self) {
         let latest = {
             let mut slot = self.slot();
             slot.page += 1;
-            slot.ui += 1;
             slot.clear();
+            // 重载前按着的键不能在清空之后接着生效。
+            slot.epoch += 1;
             let leaked = slot.modal_holds.len() as u32;
             if leaked > 0 {
                 slot.modal_holds.clear();
                 slot.blocked = slot.blocked.saturating_sub(leaked);
-                if slot.blocked == 0 {
-                    slot.epoch += 1;
-                    slot.seen = Instant::now();
-                }
             }
             Self::refresh(&mut slot)
         };
         self.publish(latest);
     }
-    /// 窗口重新回到前台。隐藏期间界面可能已经崩溃，不能再按隐藏时的长时限等；
-    /// 还活着的界面会在短时限内继续提交。
-    pub fn shown(&self) {
+
+    /// 换成这份输入，指针再移动 `motion`。不等设备。
+    ///
+    /// 按着东西时要不断重复调用，超过 500 毫秒没有新的就由驱动松开，调用方出错时不会一直按住。
+    /// `epoch` 是调用方开始按键时的 `View::epoch`，之后全部输入被清空过就不接受。
+    pub fn drive(&self, epoch: u64, held: PadState, motion: (i32, i32)) -> Result<(), Refused> {
         let mut slot = self.slot();
-        if std::mem::take(&mut slot.hidden) {
-            slot.seen = Instant::now();
-        }
-    }
-    /// 提交一份完整输入。不等设备，核对会话标识与提交在同一把锁内。
-    /// 保留 `serde_json::Value` 入口：反序列化失败（含 NaN/多余字段）时立即 `slot.clear()`。
-    pub fn submit(&self, raw: serde_json::Value) -> Submitted {
-        let rejected = |reason| Submitted::Rejected {
-            reason,
-            last_seq: None,
-        };
-        let mut slot = self.slot();
-        // NaN 和无穷在 JSON 里是 null，也在这里拦下。
-        let Ok(submission) = serde_json::from_value::<Submission>(raw) else {
-            slot.clear();
-            return rejected(Rejection::Invalid);
-        };
-        if slot.phase != Phase::Connected || submission.generation != slot.generation {
-            return rejected(Rejection::NotConnected);
-        }
         if self.is_closing() {
             slot.clear();
-            return rejected(Rejection::Operating);
-        }
-        if slot.blocked > 0 {
-            return rejected(Rejection::Operating);
+            return Err(Refused::Unavailable);
         }
         slot.follow_sides();
-        if submission.attachment != slot.ui {
-            return rejected(Rejection::Detached);
+        if slot.blocked > 0 {
+            return Err(Refused::Unavailable);
         }
-        slot.seen = Instant::now();
-        let Some(lease) = &slot.lease else {
-            return rejected(Rejection::Busy);
-        };
-        let Some(snapshot) = submission.snapshot() else {
-            slot.clear();
-            return rejected(Rejection::Invalid);
-        };
-        match lease.submit(&snapshot) {
-            Ok(()) => {
-                // 只看被接受的：迟到的旧快照不代表界面现在的样子。
-                slot.hidden = submission.hidden;
-                Submitted::Accepted
-            }
-            Err(SubmitError::Stale) => Submitted::Rejected {
-                reason: Rejection::Stale,
-                last_seq: Some(lease.resume_point().seq),
-            },
-            Err(SubmitError::Busy) => rejected(Rejection::Operating),
-            Err(SubmitError::Closed) => rejected(Rejection::NotConnected),
-            Err(SubmitError::OppositeDirections) => rejected(Rejection::OppositeDirections),
+        let lease = slot.lease.as_ref().ok_or(Refused::Unavailable)?;
+        if epoch != slot.epoch {
+            return Err(Refused::Cleared(slot.epoch));
+        }
+        let seen = lease.resume_point();
+        let submitted = lease.submit(&Snapshot {
+            seq: seen.seq.saturating_add(1),
+            buttons: held.buttons,
+            locks: Vec::new(),
+            left: held.left,
+            right: held.right,
+            pointer: (
+                seen.pointer.0.saturating_add(motion.0.into()),
+                seen.pointer.1.saturating_add(motion.1.into()),
+            ),
+        });
+        match submitted {
+            Ok(()) => Ok(()),
+            Err(SubmitError::Busy | SubmitError::Closed) => Err(Refused::Unavailable),
+            // 其余的拒绝都已松开全部输入。
             Err(
-                SubmitError::Invalid
+                SubmitError::Stale
+                | SubmitError::Invalid
+                | SubmitError::OppositeDirections
                 | SubmitError::UnsupportedButton(_)
                 | SubmitError::UnsupportedPointer,
-            ) => rejected(Rejection::Invalid),
+            ) => {
+                slot.epoch += 1;
+                Err(Refused::Cleared(slot.epoch))
+            }
         }
     }
 
@@ -1013,8 +891,6 @@ impl Gamepad {
                 slot.phase = Phase::Connected;
                 slot.generation += 1;
                 slot.epoch += 1;
-                slot.ui += 1;
-                slot.seen = Instant::now();
                 slot.release = None;
                 slot.automating = false;
                 slot.unreleased.retain(|old| !old.is(kind, name));
@@ -1120,16 +996,13 @@ impl Gamepad {
                 }
             }
             self.state();
-            let slot = self.slot();
-            if slot.generation != generation || slot.live.is_none() {
-                return;
+            {
+                let slot = self.slot();
+                if slot.generation != generation || slot.live.is_none() {
+                    return;
+                }
             }
-            let locked = watch.get().manual.is_some_and(|m| !m.locks.is_empty());
-            let Silence { visible, hidden } = self.0.ui_silence;
-            let limit = if slot.hidden { hidden } else { visible };
-            if locked && slot.seen.elapsed() >= limit {
-                slot.clear();
-            }
+            thread::sleep(PACE);
         }
     }
     /// 连接已经结束。先到的一方为准。
@@ -1245,8 +1118,9 @@ impl Gamepad {
             let Some(live) = slot.live.clone() else {
                 return Err(PortError::Closed);
             };
-            slot.ui += 1;
             slot.automating = true;
+            // 交出租约会松开全部；申请失败取回手动控制后，还按着的键不能重新按下。
+            slot.epoch += 1;
             (live, slot.lease.take(), slot.generation)
         };
         if let Some(lease) = lease.and_then(Arc::into_inner) {
@@ -1306,8 +1180,6 @@ impl Gamepad {
                 slot.lease = Some(Arc::new(lease));
                 slot.automating = false;
                 slot.epoch += 1;
-                slot.ui += 1;
-                slot.seen = Instant::now();
             }
         }
         self.state();
@@ -1361,14 +1233,7 @@ impl Gamepad {
     // ---- 设备操作 ----
 
     fn unblock(&self) {
-        {
-            let mut slot = self.slot();
-            slot.blocked -= 1;
-            if slot.blocked == 0 {
-                slot.epoch += 1;
-                slot.seen = Instant::now();
-            }
-        }
+        self.slot().blocked -= 1;
         self.state();
     }
     fn block(&self) -> Rest {
@@ -1426,7 +1291,7 @@ impl Gamepad {
             Ok(())
         })
     }
-    /// 弹出任何系统模态框之前调用，因为那时按不到急停。松开全部输入和锁定，确认到设备能做到的程度
+    /// 弹出任何系统模态框之前调用，因为那时按不到急停。松开全部输入，确认到设备能做到的程度
     /// （见 `CapabilityView::best_release`）才返回，返回值存在期间不接受输入。
     /// 自动施工占用时返回 `device_occupied`，关闭窗口期间返回 `closing`，没有连接时直接成功。
     pub fn rest(&self) -> Result<Rest, &'static str> {
@@ -1469,7 +1334,6 @@ impl Gamepad {
                 slot.blocked = slot.blocked.saturating_sub(1);
                 if slot.blocked == 0 {
                     slot.epoch += 1;
-                    slot.seen = Instant::now();
                 }
                 true
             } else {
@@ -1540,38 +1404,6 @@ impl Gamepad {
         }
     }
 }
-impl Submission {
-    /// 列表过长、名称不认识或摇杆超出范围时返回空。
-    fn snapshot(&self) -> Option<Snapshot> {
-        if self.buttons.len().max(self.locks.len()) > BUTTONS.len() {
-            return None;
-        }
-        let stick = |unit: &Unit| StickPosition::from_unit(unit.x, unit.y);
-        Some(Snapshot {
-            seq: self.seq,
-            buttons: self
-                .buttons
-                .iter()
-                .map(|name| button(name))
-                .collect::<Option<Buttons>>()?,
-            locks: self
-                .locks
-                .iter()
-                .map(|lock| {
-                    Some(LockRequest {
-                        id: lock.id,
-                        button: button(&lock.button)?,
-                        remaining: Duration::from_millis(lock.remaining_ms),
-                    })
-                })
-                .collect::<Option<_>>()?,
-            left: stick(&self.sticks.left)?,
-            right: stick(&self.sticks.right)?,
-            pointer: (self.pointer.x, self.pointer.y),
-        })
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -4,9 +4,11 @@ import type { FileKind, OpenOutcome, Restored, SaveOutcome, Snapshot } from "./t
 
 export type * from "./types";
 export { DEVICES, DeviceController, beginModalRest, endModalRest } from "./controller";
+export { PadController, PadOverlay, savedSize } from "./pad";
+export type { PadPanelState } from "./pad";
 export { CaptureController, isCapturing } from "./capture";
 export type { CaptureFrame, CaptureState } from "./capture";
-export type { DeviceChoice, DeviceState } from "./controller";
+export type { DeviceChoice, DeviceState, DeviceView } from "./controller";
 
 /** 在普通浏览器中打开时为 false，此时不能调用下面的命令。 */
 export const hasBackend = (): boolean => isTauri();

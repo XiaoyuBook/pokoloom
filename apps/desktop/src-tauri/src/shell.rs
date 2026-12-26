@@ -10,7 +10,8 @@ use crate::asset_pack::{AssetPack, Packs};
 use crate::capture::{self, Capture, SourceGroup, Wanted};
 use crate::close::{CloseGuard, CloseRequest};
 use crate::error_codes::DesktopIssueCode;
-use crate::gamepad::{Attached, DeviceKind, Gamepad, Mode, Release, Submitted, Unreleased, View};
+use crate::gamepad::{DeviceKind, Gamepad, Mode, Release, Unreleased, View};
+use crate::pad::Pad;
 use crate::recent::{Loaded, Pending, Problem, Recent};
 use crate::workspace::{Failure, OpenOutcome, SaveOutcome, Workspace};
 use serde::Serialize;
@@ -155,6 +156,7 @@ pub struct Restored {
 /// 手柄、采集和关闭流程都不碰这三把锁，读盘再慢也不会挡住急停和关窗。
 pub struct Shell {
     pub gamepad: Gamepad,
+    pub pad: Pad,
     pub capture: Capture,
     workspace: Mutex<Workspace>,
     recent: Mutex<Recent>,
@@ -206,16 +208,18 @@ impl Drop for ReopenOnPanic<'_> {
 }
 
 impl Shell {
-    pub fn new(gamepad: Gamepad, capture: Capture) -> Self {
-        Self::with_close_check_timeout(gamepad, capture, DEFAULT_CLOSE_CHECK_TIMEOUT)
+    pub fn new(gamepad: Gamepad, pad: Pad, capture: Capture) -> Self {
+        Self::with_close_check_timeout(gamepad, pad, capture, DEFAULT_CLOSE_CHECK_TIMEOUT)
     }
     pub fn with_close_check_timeout(
         gamepad: Gamepad,
+        pad: Pad,
         capture: Capture,
         check_timeout: Duration,
     ) -> Self {
         Self {
             gamepad,
+            pad,
             capture,
             workspace: Mutex::default(),
             recent: Mutex::default(),
@@ -369,15 +373,8 @@ impl Shell {
 
     // ---- 受关闭门禁约束的手柄生命周期入口 ----
 
-    pub fn gamepad_attach(&self) -> Attached {
-        self.gamepad.attach()
-    }
-    /// 窗口重新获得焦点。
-    pub fn focused(&self) {
-        self.gamepad.shown();
-    }
-    pub fn gamepad_submit(&self, snapshot: serde_json::Value) -> Submitted {
-        self.gamepad.submit(snapshot)
+    pub fn gamepad_state(&self) -> View {
+        self.gamepad.state()
     }
     pub fn gamepad_connect(
         &self,
@@ -388,7 +385,7 @@ impl Shell {
         self.gamepad.connect(device, port, mode)
     }
     pub fn gamepad_set_mode(&self, mode: Mode) -> Result<(), &'static str> {
-        self.gamepad.set_mode(mode)
+        self.pad.set_mode(mode)
     }
     pub fn gamepad_host(&self, action: &str) -> Result<(), &'static str> {
         self.gamepad.host(action)
@@ -442,7 +439,7 @@ impl Shell {
     pub fn mark_unsaved_sync_unknown(&self, epoch: u64) {
         lock(&self.close).guard.mark_sync_unknown(epoch);
     }
-    /// 页面开始载入。旧界面来不及松键，由这里清空并回收旧页面残留的前端模态封锁。
+    /// 页面开始载入。回收旧页面残留的前端模态封锁并清空手动输入。
     pub fn page_started(&self) {
         self.gamepad.detach();
     }
@@ -597,6 +594,8 @@ impl Shell {
     }
     fn finish_closing(&self, window: Arc<dyn Closing>) {
         let _reopen = ReopenOnPanic(self);
+        // 后面的提醒要用键盘和鼠标回答。
+        self.pad.close();
         let unreleased = self.gamepad.shut_down();
         for (device, warning) in self.unwarned_close_warnings(unreleased) {
             window.warn_not_released(&warning);
@@ -639,6 +638,7 @@ impl Shell {
     }
     /// 退出并在存在未曾提醒过的未确认松键结果时逐台调用 `warn`。
     pub fn exit_with(&self, mut warn: impl FnMut(&Warning)) -> Vec<Unreleased> {
+        self.pad.close();
         let unreleased = self.gamepad.shut_down();
         for (device, warning) in self.unwarned_close_warnings(unreleased.clone()) {
             warn(&warning);

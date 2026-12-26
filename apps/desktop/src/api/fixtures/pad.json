@@ -1,0 +1,46 @@
+{
+  "all": {
+    "beat": 0,
+    "grab": "all",
+    "moved": {
+      "x": 120,
+      "y": -45
+    },
+    "notice": null,
+    "open": true,
+    "version": 0
+  },
+  "closed": {
+    "beat": 0,
+    "grab": "paused",
+    "moved": {
+      "x": 0,
+      "y": 0
+    },
+    "notice": null,
+    "open": false,
+    "version": 0
+  },
+  "elevated": {
+    "beat": 0,
+    "grab": "paused",
+    "moved": {
+      "x": 120,
+      "y": -45
+    },
+    "notice": "elevated",
+    "open": true,
+    "version": 0
+  },
+  "keys": {
+    "beat": 0,
+    "grab": "keys",
+    "moved": {
+      "x": 0,
+      "y": 0
+    },
+    "notice": null,
+    "open": true,
+    "version": 0
+  }
+}

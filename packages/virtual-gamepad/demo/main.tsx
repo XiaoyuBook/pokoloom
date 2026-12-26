@@ -1,24 +1,103 @@
-import { StrictMode, useEffect, useState } from "react";
+import { StrictMode, useState } from "react";
 import { createRoot } from "react-dom/client";
-import { GamepadSession, VirtualGamepad, parseSettings, type GamepadSettings } from "../src/index.ts";
 import {
-  MOCK_EASYCON,
-  MOCK_TWINJOY,
-  MockControllerClient,
-  type MockFaults,
-} from "../src/mock-client.ts";
+  GamepadSession,
+  KeyMap,
+  PAD_SIZES,
+  Pad,
+  parseSettings,
+  type ControlMode,
+  type PadSettings,
+  type PadSize,
+} from "../src/index.ts";
+import { MOCK_EASYCON, MockControllerClient, MockPadClient } from "../src/mock-client.ts";
 import "../src/style.css";
 import "./demo.css";
 
-const DEVICES = { twinjoy: MOCK_TWINJOY, easycon: MOCK_EASYCON, none: null };
-const STORAGE_KEY = "pokoloom.virtual-gamepad.demo";
+const STORAGE_KEY = "pokoloom.pad.demo";
 
-const client = new MockControllerClient();
-client.faults.latencyMs = 40;
-// 会话在页面级别创建，下面的「显示手柄」模拟切换页面。
-const session = new GamepadSession(client);
+/** 一种情形：先连上模拟设备，再摆成想看的样子。 */
+interface Story {
+  readonly name: string;
+  readonly mode?: ControlMode;
+  readonly size?: PadSize;
+  readonly device?: typeof MOCK_EASYCON;
+  readonly arrange?: (client: MockControllerClient, pad: MockPadClient) => void;
+}
 
-function loadSettings(): GamepadSettings {
+const holding = {
+  buttons: ["a", "zl", "up"] as const,
+  sticks: { left: { x: 0.7, y: 0.7 }, right: { x: 0, y: 0 } },
+};
+const STORIES: readonly Story[] = [
+  { name: "键盘归主机，按着几个键", arrange: (client, pad) => (pad.enter("keys"), client.hold(holding)) },
+  { name: "已暂停" },
+  { name: "键鼠模式，只交出键盘", mode: "pointer", arrange: (_, pad) => pad.enter("keys") },
+  {
+    name: "鼠标也归主机",
+    mode: "pointer",
+    arrange: (client, pad) => {
+      pad.enter("all");
+      pad.set({ moved: { x: 50, y: 30 } });
+      client.hold({ buttons: ["r"], sticks: { left: { x: 0, y: 1 }, right: { x: 0, y: 0 } } });
+    },
+  },
+  {
+    name: "主机指针睡着了",
+    mode: "pointer",
+    arrange: (client, pad) => (pad.enter("all"), client.hold({ pointerAsleep: true })),
+  },
+  { name: "鼠标闲置归还", mode: "pointer", arrange: (_, pad) => pad.set({ grab: "keys", notice: "mouseIdle" }) },
+  { name: "前台是管理员窗口", arrange: (_, pad) => pad.set({ notice: "elevated" }) },
+  { name: "锁屏", arrange: (_, pad) => pad.set({ notice: "lost" }) },
+  { name: "在主窗口里打字", arrange: (_, pad) => pad.set({ notice: "typing" }) },
+  { name: "设备操作", arrange: (client) => client.set({ operating: true }) },
+  { name: "自动施工占用", arrange: (client) => client.set({ occupied: true }) },
+  { name: "断线", arrange: (client) => client.dropLink() },
+  { name: "急停完成", arrange: (client) => void client.emergencyStop() },
+  {
+    name: "急停无法确认",
+    arrange: (client) => ((client.faults.stop = "unconfirmed"), void client.emergencyStop()),
+  },
+  {
+    name: "急停无法确认，正在重新连接",
+    arrange: async (client) => {
+      client.faults.stop = "unconfirmed";
+      await client.emergencyStop();
+      client.set({ connection: "connecting" });
+    },
+  },
+  {
+    name: "伊机控断线",
+    device: MOCK_EASYCON,
+    arrange: (client) => client.dropLink(),
+  },
+  { name: "伊机控", device: MOCK_EASYCON, arrange: (_, pad) => pad.enter("keys") },
+];
+
+function Stage({ story, size }: { story: Story; size: PadSize }) {
+  const [parts] = useState(() => {
+    const client = new MockControllerClient(story.device);
+    const [session, pad] = [new GamepadSession(client), new MockPadClient()];
+    void client.connect(story.mode ?? "gamepad").then(() => story.arrange?.(client, pad));
+    return { session, pad };
+  });
+  const [width, height] = PAD_SIZES[size];
+  return (
+    <figure>
+      <div className="demo-window" style={{ width, height }}>
+        <Pad {...parts} size={size} />
+      </div>
+      <figcaption>{story.name}</figcaption>
+    </figure>
+  );
+}
+
+const editing = new MockControllerClient();
+const editor = new GamepadSession(editing);
+void editing.connect("gamepad").then(() => editing.hold(holding));
+
+function loadSettings(): PadSettings {
   try {
     return parseSettings(JSON.parse(localStorage.getItem(STORAGE_KEY) ?? "null"));
   } catch {
@@ -26,133 +105,52 @@ function loadSettings(): GamepadSettings {
   }
 }
 
-function FaultSelect<K extends "submit" | "stop" | "connect">(props: {
-  label: string;
-  name: K;
-  options: readonly (readonly [MockFaults[K], string])[];
-}) {
-  return (
-    <label>
-      {props.label}
-      <select
-        name={props.name}
-        defaultValue={client.faults[props.name]}
-        onChange={(event) => {
-          client.faults[props.name] = event.target.value as MockFaults[K];
-        }}
-      >
-        {props.options.map(([value, label]) => (
-          <option key={value} value={value}>{label}</option>
-        ))}
-      </select>
-    </label>
-  );
-}
-
-function DeviceOutput() {
-  const [output, setOutput] = useState(client.output());
-  useEffect(() => {
-    const timer = setInterval(() => setOutput(client.output()), 100);
-    return () => clearInterval(timer);
-  }, []);
-  const { buttons, sticks, pointer } = output;
-  return (
-    <output>
-      模拟设备收到：{buttons.join(" ") || "无按键"}；左摇杆 {sticks.left.x}, {sticks.left.y}；右摇杆{" "}
-      {sticks.right.x}, {sticks.right.y}；位移 {pointer.x}, {pointer.y}
-    </output>
-  );
-}
-
 function Demo() {
-  const [visible, setVisible] = useState(true);
   const [settings, setSettings] = useState(loadSettings);
+  const [mode, setMode] = useState<ControlMode>("gamepad");
+  const [theme, setTheme] = useState("dark");
+  const save = (next: PadSettings) => {
+    setSettings(next);
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
+  };
+  document.documentElement.dataset.theme = theme;
   return (
-    <>
-      {visible && (
-        <VirtualGamepad
-          session={session}
-          settings={settings}
-          onSettingsChange={(next) => {
-            setSettings(next);
-            localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
-          }}
-        />
-      )}
-      <div className="demo">
-        <details className="demo-panel" open>
-          <summary>模拟设备控制台，不连接任何真实设备</summary>
-          <form onSubmit={(event) => event.preventDefault()}>
-            <label>
-              设备
-              <select
-                name="device"
-                onChange={(event) =>
-                  client.setDevice(DEVICES[event.target.value as keyof typeof DEVICES])
-                }
-              >
-                <option value="twinjoy">TwinJoy</option>
-                <option value="easycon">伊机控 EasyCon</option>
-                <option value="none">没有选择设备</option>
-              </select>
-            </label>
-            <label>
-              延迟（毫秒）
-              <input
-                name="latency"
-                type="number"
-                min={0}
-                max={3000}
-                defaultValue={client.faults.latencyMs}
-                onChange={(event) => {
-                  client.faults.latencyMs = Math.max(0, event.target.valueAsNumber || 0);
-                }}
-              />
-            </label>
-            <FaultSelect
-              label="提交输入"
-              name="submit"
-              options={[
-                ["ok", "正常"],
-                ["lost", "未送达"],
-                ["replyLost", "回复丢失"],
-                ["hang", "没有回应"],
-                ["busy", "自动施工占用"],
-              ]}
-            />
-            <FaultSelect
-              label="急停结果"
-              name="stop"
-              options={[
-                ["firmwareProcessed", "固件已处理"],
-                ["hostWritten", "仅已写出"],
-                ["unconfirmed", "无法确认"],
-                ["error", "调用失败"],
-                ["hang", "没有回应"],
-              ]}
-            />
-            <FaultSelect label="连接" name="connect" options={[["ok", "成功"], ["fail", "失败"]]} />
-            <label>
-              主题
-              <select
-                name="theme"
-                onChange={(event) => {
-                  document.documentElement.dataset.theme = event.target.value;
-                }}
-              >
-                <option value="dark">深色</option>
-                <option value="light">浅色</option>
-              </select>
-            </label>
-            <button type="button" onClick={() => client.dropLink()}>拔线</button>
-            <button type="button" onClick={() => setVisible(!visible)}>
-              {visible ? "离开手柄页面" : "回到手柄页面"}
-            </button>
-          </form>
-          <DeviceOutput />
-        </details>
-      </div>
-    </>
+    <main className="demo">
+      <form onSubmit={(event) => event.preventDefault()}>
+        <label>
+          悬浮窗大小
+          <select
+            name="size"
+            value={settings.size}
+            onChange={(event) => save({ ...settings, size: event.target.value as PadSize })}
+          >
+            <option value="s">小</option>
+            <option value="m">中</option>
+            <option value="l">大</option>
+          </select>
+        </label>
+        <label>
+          键位
+          <select name="mode" value={mode} onChange={(event) => setMode(event.target.value as ControlMode)}>
+            <option value="gamepad">键盘</option>
+            <option value="pointer">键盘加鼠标</option>
+          </select>
+        </label>
+        <label>
+          主题
+          <select name="theme" value={theme} onChange={(event) => setTheme(event.target.value)}>
+            <option value="dark">深色</option>
+            <option value="light">浅色</option>
+          </select>
+        </label>
+      </form>
+      <section className="demo-stories">
+        {STORIES.map((story) => (
+          <Stage key={story.name} story={story} size={settings.size} />
+        ))}
+      </section>
+      <KeyMap session={editor} mode={mode} settings={settings} onChange={save} />
+    </main>
   );
 }
 
