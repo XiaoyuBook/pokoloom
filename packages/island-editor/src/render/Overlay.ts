@@ -112,10 +112,10 @@ export class Overlay {
 
   /** 换素材包之前调用，不再引用原来的外观。 */
   clear(): void {
-    this.#clearGhosts();
+    this.#disposeGhosts();
   }
   dispose(): void {
-    this.#clearGhosts();
+    this.#disposeGhosts();
     const { frames } = this;
     for (const batch of [frames, this.#allowed, this.#refused, this.#hinted, this.#beam]) batch.dispose();
     for (const o of this.#owned) o.dispose();
@@ -148,6 +148,9 @@ export class Overlay {
     }
   }
   #clearGhosts(): void {
+    for (const batch of this.#ghosts.values()) batch.clear();
+  }
+  #disposeGhosts(): void {
     for (const batch of this.#ghosts.values()) batch.dispose();
     this.#ghosts.clear();
   }

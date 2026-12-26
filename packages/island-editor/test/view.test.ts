@@ -292,6 +292,24 @@ describe("关掉画面", () => {
     for (let i = 0; i < 4; i++) expect(round()).toBe(settled);
   });
 
+  it("反复悬停与移开预览不会重复删除并重建共享缓冲", () => {
+    const { session, run, held } = open();
+    session.enterPlot(98, 86);
+    run(1.5);
+    session.choose("blk_brick");
+    session.hover(vec(98, 6, 86));
+    run(0.1);
+    const baseline = held().length;
+    for (let i = 0; i < 5; i++) {
+      session.hover(null);
+      run(0.05);
+      expect(held().length).toBe(baseline);
+      session.hover(vec(98, 6, 86));
+      run(0.05);
+      expect(held().length).toBe(baseline);
+    }
+  });
+
   it("迟到的调用不会让它重新跑起来", async () => {
     const late: Record<string, (island: Island) => () => void> = {
       取消对地名的指向: ({ view }) => view.hint(80, 80),

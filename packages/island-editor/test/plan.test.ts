@@ -309,6 +309,41 @@ describe("蓝图文件", () => {
   });
 });
 
+describe("合并撤销步（squash）", () => {
+  it("前后完全抵消的步骤合并后不留下空撤销项", () => {
+    const plan = new Plan(sampleCatalog, { min: vec(0, 0, 0), size: vec(4, 2, 4) });
+    const added = plan.commit([], [{ placeableId: "blk_brick", at: vec(1, 0, 1), rotation: 0 }]);
+    const id = added.change!.added[0]!.id;
+    plan.commit([id], []);
+    plan.squash(2);
+    expect(plan.canUndo).toBe(false);
+    expect(plan.undo()).toBeNull();
+  });
+
+  it("属性：任意放下后全部移走的序列经 squash 合并，撤销栈深度保持原状", async () => {
+    await fc.assert(
+      fc.property(
+        fc.uniqueArray(fc.integer({ min: 0, max: 15 }), { minLength: 1, maxLength: 6 }),
+        (cells) => {
+          const plan = new Plan(sampleCatalog, { min: vec(0, 0, 0), size: vec(4, 2, 4) });
+          const ids: number[] = [];
+          for (const c of cells) {
+            const at = vec(c % 4, 0, Math.floor(c / 4));
+            const res = plan.commit([], [{ placeableId: "blk_brick", at, rotation: 0 }]);
+            ids.push(res.change!.added[0]!.id);
+          }
+          for (const id of ids) plan.commit([id], []);
+          plan.squash(cells.length * 2);
+          expect(plan.pieces.size).toBe(0);
+          expect(plan.canUndo).toBe(false);
+          expect(plan.undo()).toBeNull();
+        },
+      ),
+      { numRuns: 40 },
+    );
+  });
+});
+
 function xyz(x: number, y: number, z: number) {
   return { width_x: x, height_y: y, depth_z: z };
 }

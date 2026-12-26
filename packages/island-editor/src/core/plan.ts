@@ -372,6 +372,7 @@ export class Plan {
       for (const p of step.removed) if (!added.delete(p.id)) removed.set(p.id, p);
       for (const p of step.added) added.set(p.id, p);
     }
+    if (removed.size === 0 && added.size === 0) return;
     this.#undo.push({ removed: [...removed.values()], added: [...added.values()] });
   }
 

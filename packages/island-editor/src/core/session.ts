@@ -112,6 +112,7 @@ export class EditorSession {
     cell: Vec3;
     last: Vec3;
     steps: number;
+    readonly wasDirty: boolean;
   } | null = null;
   /** 快捷栏里各物件上次使用的先后。 */
   readonly #used: string[] = [];
@@ -193,6 +194,7 @@ export class EditorSession {
   }
 
   setTool(tool: Tool): void {
+    this.endStroke();
     this.#set({
       tool,
       corner: null,
@@ -204,6 +206,7 @@ export class EditorSession {
   choose(placeableId: string): void {
     const p = this.#state.plan.catalog.placeables.get(placeableId);
     if (!p) return;
+    this.endStroke();
     const { tool, rotation } = this.#state;
     const usable = p.allowedRotations === null || p.allowedRotations.includes(rotation);
     this.#set({
@@ -219,6 +222,7 @@ export class EditorSession {
   }
 
   setLayer(layer: number): void {
+    this.endStroke();
     const { min, size } = this.#state.plan.bounds;
     const next = Math.min(min.y + size.y - 1, Math.max(min.y, layer));
     const { cursor } = this.#state;
@@ -233,9 +237,11 @@ export class EditorSession {
   }
   /** 只看一部分层时，在工作层的平面上放置，才看得见放到了哪里。 */
   setView(view: LayerView): void {
+    this.endStroke();
     this.#set({ view, ...(view !== "all" && { snap: "layer" }) });
   }
   setSnap(snap: Snap): void {
+    this.endStroke();
     this.#set({ snap, corner: null, grab: null, ...(snap === "surface" && { view: "all" }) });
   }
   setRepeat(repeat: number): void {
@@ -284,6 +290,7 @@ export class EditorSession {
   }
 
   startArea(corner: Vec3): void {
+    this.endStroke();
     const { plot } = this.#state;
     if (!plot || !inPlot(plot, corner.x, corner.z)) return;
     this.#set({ corner, cursor: corner, face: UP, notice: null });
@@ -291,15 +298,16 @@ export class EditorSession {
 
   /** 按下：放置或擦除一件，并开始一笔。之后每一笔算一步撤销。 */
   beginStroke(): void {
+    if (this.#stroke) this.endStroke();
     const preview = this.#pending();
-    const { cursor } = this.#state;
+    const { cursor, dirty } = this.#state;
     if (!preview || !cursor) return;
     const { kind, box } = preview;
     if (kind !== "place" && kind !== "erase") return;
     const at = kind === "place" ? box.min : cursor;
     const size = kind === "place" ? box.size : vec(1, 1, 1);
     const steps = this.apply() ? 1 : 0;
-    this.#stroke = { at, size, cell: cursor, last: vec(0, 0, 0), steps };
+    this.#stroke = { at, size, cell: cursor, last: vec(0, 0, 0), steps, wasDirty: dirty };
   }
   /** 拖到 `cell`：沿路补上经过的位置。放不下的地方跳过，不打断这一笔。 */
   strokeTo(cell: Vec3): void {
@@ -344,6 +352,7 @@ export class EditorSession {
   }
 
   select(ids: Iterable<number>, extend = false): void {
+    this.endStroke();
     const { selection, plan } = this.#state;
     const next = new Set(extend ? selection : []);
     for (const id of ids) {
@@ -354,11 +363,13 @@ export class EditorSession {
     this.#set({ selection: next, notice: null });
   }
   selectVisible(): void {
+    this.endStroke();
     const pieces = [...this.#state.plan.pieces.values()].filter((p) => this.visible(p));
     this.#set({ tool: "select", selection: new Set(pieces.map((p) => p.id)) });
   }
 
   startMove(from: Vec3): void {
+    this.endStroke();
     if (this.#state.selection.size > 0) this.#set({ grab: from, cursor: from, notice: null });
   }
 
@@ -406,15 +417,22 @@ export class EditorSession {
     const { corner, grab, selection, notice } = this.#state;
     // 先放弃进行中的操作，再清空选择，最后回到俯瞰。
     if (this.#stroke) {
-      const { steps } = this.#stroke;
-      this.endStroke();
-      if (steps > 0) this.undo();
+      const { steps, wasDirty } = this.#stroke;
+      this.#stroke = null;
+      if (steps > 0) {
+        const { plan } = this.#state;
+        if (steps > 1) plan.squash(steps);
+        const change = plan.undo();
+        plan.forgetRedo();
+        if (change) this.#changed(change, wasDirty);
+      }
     } else if (corner || grab) this.#set({ corner: null, grab: null });
     else if (selection.size > 0 || notice) this.#set({ selection: new Set(), notice: null });
     else this.leavePlot();
   }
 
   rotate(direction: 1 | -1 = 1): void {
+    this.endStroke();
     const { tool, plan, rotation } = this.#state;
     if (tool === "place" || tool === "area") {
       const p = this.placeable;
@@ -467,6 +485,7 @@ export class EditorSession {
 
   /** 从规划中删除选中物件。只改计划，不产生任何现场动作。 */
   removeSelected(): void {
+    this.endStroke();
     const { selection } = this.#state;
     if (selection.size > 0) this.#commit(selection, []);
   }
@@ -494,6 +513,7 @@ export class EditorSession {
 
   /** 换成另一份计划。原计划可用撤销找回。 */
   replace(plan: Plan): void {
+    this.endStroke();
     this.#before.push({ plan: this.#state.plan, dirty: this.#state.dirty });
     this.#after = [];
     this.#state.plan.forgetRedo();
@@ -594,11 +614,11 @@ export class EditorSession {
     return slots.map((id, i) => (i === oldest ? placeableId : id));
   }
 
-  #changed(change: Change): void {
+  #changed(change: Change, dirty = true): void {
     const { plan, selection, revision } = this.#state;
     this.#set({
       revision: revision + 1,
-      dirty: true,
+      dirty,
       selection: new Set([...selection].filter((id) => plan.pieces.has(id))),
       notice: null,
     });

@@ -369,6 +369,124 @@ describe("按住拖动", () => {
     session.undo();
     expect(session.exportBlueprint()).toBe(full);
   });
+
+  it("按住连放中途切换工具、换物件或换层会先收口当前笔画，不再串态", () => {
+    // 最小反例 1：连放中途切到擦除，继续 strokeTo 不得把刚放的方块擦掉。
+    const s1 = onMeadow();
+    s1.choose("blk_brick");
+    s1.hover(vec(90, MEADOW, 80));
+    s1.beginStroke();
+    s1.strokeTo(vec(91, MEADOW, 80));
+    expect(pieces(s1)).toHaveLength(2);
+    s1.setTool("erase");
+    s1.strokeTo(vec(90, MEADOW, 80));
+    expect(pieces(s1)).toHaveLength(2);
+    s1.undo();
+    expect(pieces(s1)).toHaveLength(0);
+
+    // 最小反例 2：连放中途换物件或换层，旧笔画立即收口，后续 strokeTo 不再继续放置。
+    const s2 = onMeadow();
+    s2.choose("blk_brick");
+    s2.hover(vec(90, MEADOW, 80));
+    s2.beginStroke();
+    s2.choose("blk_paint_tile");
+    s2.strokeTo(vec(93, MEADOW, 80));
+    expect(pieces(s2)).toHaveLength(1);
+    expect(pieces(s2)[0]!.placeableId).toBe("blk_brick");
+
+    const s3 = onMeadow();
+    s3.choose("blk_brick");
+    s3.hover(vec(90, MEADOW, 80));
+    s3.beginStroke();
+    s3.setLayer(MEADOW + 1);
+    s3.strokeTo(vec(93, MEADOW + 1, 80));
+    expect(pieces(s3)).toHaveLength(1);
+  });
+
+  it("取消连放后不留重做记录，未改动的规划不残留脏标记", () => {
+    const clean = onMeadow();
+    expect(clean.state.dirty).toBe(false);
+    clean.choose("blk_brick");
+    clean.hover(vec(90, MEADOW, 80));
+    clean.beginStroke();
+    clean.strokeTo(vec(93, MEADOW, 80));
+    expect(pieces(clean)).toHaveLength(4);
+    clean.cancel();
+    expect(pieces(clean)).toHaveLength(0);
+    expect(clean.canRedo).toBe(false);
+    expect(clean.state.dirty).toBe(false);
+
+    // 原本已有未保存改动时，取消连放保留脏标记，但仍不留重做记录。
+    const dirty = onMeadow();
+    dirty.choose("blk_brick");
+    dirty.hover(vec(86, MEADOW, 80));
+    dirty.apply();
+    expect(dirty.state.dirty).toBe(true);
+    dirty.hover(vec(90, MEADOW, 80));
+    dirty.beginStroke();
+    dirty.strokeTo(vec(92, MEADOW, 80));
+    dirty.cancel();
+    expect(pieces(dirty)).toHaveLength(1);
+    expect(dirty.canRedo).toBe(false);
+    expect(dirty.state.dirty).toBe(true);
+  });
+
+  it("属性：连放途中被任意状态切换打断后，后续 strokeTo 不再改计划；取消连放不残留 redo 与脏标记", async () => {
+    const interrupt = fc.constantFrom(
+      "tool-erase",
+      "tool-select",
+      "choose",
+      "layer",
+      "snap",
+      "view",
+      "rotate",
+      "cancel",
+      "end",
+    );
+    await fc.assert(
+      fc.property(
+        fc.integer({ min: 85, max: 105 }),
+        fc.integer({ min: 1, max: 4 }),
+        interrupt,
+        fc.boolean(),
+        (startX, len, kind, initiallyDirty) => {
+          const session = onMeadow();
+          session.choose("blk_brick");
+          if (initiallyDirty) {
+            session.hover(vec(82, MEADOW, 72));
+            session.apply();
+          }
+          const beforeDirty = session.state.dirty;
+          const beforeBp = session.exportBlueprint();
+          session.hover(vec(startX, MEADOW, 80));
+          session.beginStroke();
+          for (let i = 1; i <= len; i++) session.strokeTo(vec(startX + i, MEADOW, 80));
+
+          if (kind === "tool-erase") session.setTool("erase");
+          else if (kind === "tool-select") session.setTool("select");
+          else if (kind === "choose") session.choose("blk_paint_tile");
+          else if (kind === "layer") session.setLayer(MEADOW + 1);
+          else if (kind === "snap") session.setSnap("layer");
+          else if (kind === "view") session.setView("only");
+          else if (kind === "rotate") session.rotate();
+          else if (kind === "cancel") session.cancel();
+          else session.endStroke();
+
+          if (kind === "cancel") {
+            expect(session.exportBlueprint()).toBe(beforeBp);
+            expect(session.canRedo).toBe(false);
+            expect(session.state.dirty).toBe(beforeDirty);
+          }
+          const afterInterrupt = session.exportBlueprint();
+          // 收口后继续发 strokeTo 不得再修改计划。
+          session.strokeTo(vec(startX, MEADOW, 80));
+          session.strokeTo(vec(startX + len + 1, MEADOW, 80));
+          expect(session.exportBlueprint()).toBe(afterInterrupt);
+        },
+      ),
+      { numRuns: 60 },
+    );
+  });
 });
 
 describe("在坡地上", () => {

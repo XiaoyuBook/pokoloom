@@ -1,6 +1,6 @@
 import { readFile } from "node:fs/promises";
 import * as fc from "fast-check";
-import { Box3, BoxGeometry, BufferGeometry, Material, MeshBasicMaterial, Texture, Vector3 } from "three";
+import { Box3, BoxGeometry, BufferGeometry, Color, Group, Material, Matrix4, MeshBasicMaterial, Texture, Vector3 } from "three";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   type AssetPackSource,
@@ -13,6 +13,7 @@ import {
   rotateCell,
   vec,
 } from "../src/core";
+import { Batch } from "../src/render/Batch";
 import { boxMatrix, pieceMatrix } from "../src/render/orientation";
 import { disposePack, fitModel, loadAssetPack } from "../src/render/packLoader";
 import {
@@ -140,6 +141,128 @@ describe("默认外观", () => {
       icons: null,
     });
     expect(close).toHaveBeenCalledOnce();
+  });
+
+  it("Batch 释放或扩容时只释放实例缓冲，不误删仍在共享的顶点与索引缓冲", () => {
+    const shared = new BoxGeometry(1, 1, 1);
+    const material = new MeshBasicMaterial();
+    const events: { hasShared: boolean }[] = [];
+    const origDispose = BufferGeometry.prototype.dispose;
+    const spy = vi.spyOn(BufferGeometry.prototype, "dispose").mockImplementation(function (this: BufferGeometry) {
+      if (this !== shared) {
+        const hasShared =
+          this.index !== null || Object.keys(this.attributes).some((name) => name !== "info");
+        events.push({ hasShared });
+      }
+      origDispose.call(this);
+    });
+    try {
+      const parent = new Group();
+      const kept = new Batch(parent, [{ geometry: shared, material }], () => {});
+      const transient = new Batch(parent, [{ geometry: shared, material }], () => {});
+      const matrix = new Matrix4();
+      const color = new Color(0xffffff);
+      // 触发一次扩容（>16）与一次临时批次释放：均有存活引用，绝不能带上共享属性/索引。
+      for (let i = 0; i < 20; i++) kept.add(i, matrix, color);
+      transient.add(1, matrix, color);
+      transient.dispose();
+      expect(events).toHaveLength(2);
+      expect(events.every((e) => !e.hasShared)).toBe(true);
+      // 最后一个引用离开时归还共享缓冲，避免显存泄漏。
+      kept.dispose();
+      expect(events.at(-1)?.hasShared).toBe(true);
+      expect(shared.index).not.toBeNull();
+      expect(shared.getAttribute("position")).toBeDefined();
+    } finally {
+      spy.mockRestore();
+      shared.dispose();
+      material.dispose();
+    }
+  });
+
+  it("属性：多批次共享同一几何体并任意增删扩容释放时，仍有存活引用绝不释放共享缓冲，最后释放时归还", async () => {
+    const shared = new BoxGeometry(1, 1, 1);
+    const material = new MeshBasicMaterial();
+    let liveRefs = 0;
+    let premature = 0;
+    let finalRelease = 0;
+    const origDispose = BufferGeometry.prototype.dispose;
+    const spy = vi.spyOn(BufferGeometry.prototype, "dispose").mockImplementation(function (this: BufferGeometry) {
+      if (this !== shared) {
+        const hasShared =
+          this.index !== null || Object.keys(this.attributes).some((name) => name !== "info");
+        if (liveRefs > 0 && hasShared) premature++;
+        if (liveRefs === 0 && hasShared) finalRelease++;
+      }
+      origDispose.call(this);
+    });
+    const op = fc.oneof(
+      fc.record({ kind: fc.constant("create"), slot: fc.nat(3) }),
+      fc.record({ kind: fc.constant("add"), slot: fc.nat(3), count: fc.integer({ min: 1, max: 20 }) }),
+      fc.record({ kind: fc.constant("remove"), slot: fc.nat(3) }),
+      fc.record({ kind: fc.constant("dispose"), slot: fc.nat(3) }),
+    );
+    try {
+      await fc.assert(
+        fc.property(fc.array(op, { minLength: 4, maxLength: 30 }), (ops) => {
+          premature = 0;
+          finalRelease = 0;
+          liveRefs = 0;
+          let createdAny = false;
+          const parent = new Group();
+          const batches = new Map<number, { batch: Batch; ids: number[] }>();
+          let nextId = 1;
+          const matrix = new Matrix4();
+          const color = new Color(0xffffff);
+          for (const step of ops) {
+            if (step.kind === "create") {
+              const prev = batches.get(step.slot);
+              if (prev) {
+                liveRefs--;
+                prev.batch.dispose();
+              }
+              liveRefs++;
+              createdAny = true;
+              batches.set(step.slot, {
+                batch: new Batch(parent, [{ geometry: shared, material }], () => {}),
+                ids: [],
+              });
+            } else if (step.kind === "add") {
+              const entry = batches.get(step.slot);
+              if (entry) {
+                for (let i = 0; i < step.count; i++) {
+                  const id = nextId++;
+                  entry.batch.add(id, matrix, color);
+                  entry.ids.push(id);
+                }
+              }
+            } else if (step.kind === "remove") {
+              const entry = batches.get(step.slot);
+              const id = entry?.ids.pop();
+              if (entry && id !== undefined) entry.batch.remove(id);
+            } else if (step.kind === "dispose") {
+              const prev = batches.get(step.slot);
+              if (prev) {
+                liveRefs--;
+                prev.batch.dispose();
+                batches.delete(step.slot);
+              }
+            }
+          }
+          for (const { batch } of batches.values()) {
+            liveRefs--;
+            batch.dispose();
+          }
+          expect(premature).toBe(0);
+          if (createdAny) expect(finalRelease).toBeGreaterThanOrEqual(1);
+        }),
+        { numRuns: 40 },
+      );
+    } finally {
+      spy.mockRestore();
+      shared.dispose();
+      material.dispose();
+    }
   });
 
   const named = (name: string, size = vec(1, 1, 1), category = "杂货"): Placeable => ({
