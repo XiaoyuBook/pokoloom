@@ -125,7 +125,79 @@ pub fn assert_sanitized(text: &str, forbidden: &[&str]) -> Result<(), &'static s
     if contains_serial_marker(&lower) {
         return Err("serial marker");
     }
+    if contains_private_ipv4(&lower) || contains_link_local_ipv6(&lower) {
+        return Err("private network address");
+    }
+    for marker in [
+        "token=",
+        "api_key=",
+        "apikey=",
+        "password=",
+        "secret=",
+        "authorization:",
+        "bearer ",
+        "cu.usb",
+        "tty.usb",
+    ] {
+        if lower.contains(marker) {
+            return Err("credential or device marker");
+        }
+    }
     Ok(())
+}
+
+fn contains_private_ipv4(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if !bytes[i].is_ascii_digit()
+            || (i > 0 && (bytes[i - 1].is_ascii_digit() || bytes[i - 1] == b'.'))
+        {
+            i += 1;
+            continue;
+        }
+        let start = i;
+        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
+            i += 1;
+        }
+        if i < bytes.len() && bytes[i].is_ascii_digit() {
+            continue;
+        }
+        let token = &text[start..i];
+        let parts: Vec<_> = token.split('.').collect();
+        if parts.len() == 4
+            && parts.iter().all(|part| {
+                !part.is_empty() && part.len() <= 3 && part.bytes().all(|b| b.is_ascii_digit())
+            })
+        {
+            let octets: Option<Vec<u16>> = parts.iter().map(|part| part.parse().ok()).collect();
+            if let Some([a, b, ..]) = octets.as_deref()
+                && (*a == 10 || (*a == 172 && (16..=31).contains(b)) || (*a == 192 && *b == 168))
+            {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn contains_link_local_ipv6(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    for i in 0..bytes.len().saturating_sub(5) {
+        if i > 0 && bytes[i - 1].is_ascii_hexdigit() {
+            continue;
+        }
+        if !bytes[i..].starts_with(b"fe") || bytes.get(i + 4) != Some(&b':') {
+            continue;
+        }
+        let Ok(hextet) = u16::from_str_radix(&text[i..i + 4], 16) else {
+            continue;
+        };
+        if (0xfe80..=0xfebf).contains(&hextet) {
+            return true;
+        }
+    }
+    false
 }
 
 fn contains_serial_marker(text: &str) -> bool {

@@ -72,10 +72,15 @@ fn main() {
         git_output(&["rev-parse", "--short=12", "HEAD"]).unwrap_or_else(|| "unknown".into());
     if commit != "unknown" {
         let dirty = Command::new("git")
-            .args(["diff-index", "--quiet", "HEAD", "--"])
-            .status()
+            .args([
+                "--no-optional-locks",
+                "status",
+                "--porcelain",
+                "--untracked-files=no",
+            ])
+            .output()
             .ok()
-            .is_some_and(|status| !status.success());
+            .is_some_and(|output| !output.stdout.is_empty());
         if dirty {
             commit.push_str("-dirty");
         }

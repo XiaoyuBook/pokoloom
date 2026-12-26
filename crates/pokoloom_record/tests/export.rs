@@ -597,6 +597,64 @@ fn oversized_event_line_is_skipped_and_marks_export_incomplete() {
 }
 
 #[test]
+fn malformed_event_encoding_and_json_mark_export_incomplete() {
+    let dir = temp_dir("malformed_events");
+    let out = temp_dir("malformed_events_out");
+    fs::remove_dir_all(&out).unwrap();
+    write_rgba_recording(
+        &dir,
+        &[FrameSpec {
+            generation: 1,
+            seq: 1,
+            at_ms: 10,
+        }],
+        true,
+        &[],
+    );
+    let mut events = br#"{"kind":"session_start","at_ms":10}"#.to_vec();
+    events.push(10);
+    events.extend_from_slice(b"123");
+    events.push(10);
+    events.extend_from_slice(&[0xff, 0xfe]);
+    events.push(10);
+    events.extend_from_slice(br#"{"kind":"action_accepted""#);
+    fs::write(dir.join("events.jsonl"), events).unwrap();
+
+    let recovery = export_window(&dir, 0, 50, &out).unwrap();
+    assert!(recovery.incomplete);
+    let summary = fs::read_to_string(out.join("summary.txt")).unwrap();
+    assert!(summary.contains("EVENTS_TRUNCATED: true"));
+    assert!(summary.contains("STATUS: INCOMPLETE"));
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&out);
+}
+
+#[test]
+fn non_object_event_marks_export_incomplete() {
+    let dir = temp_dir("non_object_event");
+    let out = temp_dir("non_object_event_out");
+    fs::remove_dir_all(&out).unwrap();
+    write_rgba_recording(
+        &dir,
+        &[FrameSpec {
+            generation: 1,
+            seq: 1,
+            at_ms: 10,
+        }],
+        true,
+        &[],
+    );
+    fs::write(dir.join("events.jsonl"), vec![b'1', b'2', b'3', 10]).unwrap();
+    let recovery = export_window(&dir, 0, 50, &out).unwrap();
+    assert!(recovery.incomplete);
+    let summary = fs::read_to_string(out.join("summary.txt")).unwrap();
+    assert!(summary.contains("EVENTS_TRUNCATED: true"));
+    assert!(summary.contains("STATUS: INCOMPLETE"));
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&out);
+}
+
+#[test]
 fn export_refuses_existing_directory_without_modifying_files() {
     let dir = temp_dir("existing_src");
     let out = temp_dir("existing_out");
@@ -624,6 +682,13 @@ fn sanitization_and_command_whitelisting_block_paths_ports_and_control_chars() {
         "ttyACM1",
         "USB#VID_1234",
         "bad\x07bell",
+        "10.2.3.4",
+        "172.16.0.1",
+        "192.168.1.2",
+        "fe80::1",
+        "token=secret",
+        "Bearer abc",
+        "cu.usbmodem123",
     ] {
         assert!(assert_sanitized(bad, &[]).is_err(), "{bad}");
     }

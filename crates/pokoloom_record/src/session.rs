@@ -183,6 +183,9 @@ impl EventLog {
         self.tx.take();
         if let Some(join) = self.join.take() {
             let (tx, rx) = mpsc::sync_channel(0);
+            // If the underlying Write blocks forever, this bounded wait leaves
+            // the join helper detached by design; callers receive a failed
+            // finalize result rather than waiting without a bound.
             thread::spawn(move || {
                 let ok = join.join().is_ok();
                 let _ = tx.send(ok);
@@ -479,6 +482,7 @@ fn finalize_recording(
     fault_code: Option<&'static str>,
 ) -> bool {
     let observed = recorder.observed_video();
+    let mut manifest_invalid = false;
     let res = recorder.finish_bounded(timeout, |manifest| {
         if let Some(conditions) = manifest.conditions.as_mut() {
             conditions.frame_width = observed.frame_width;
@@ -492,12 +496,20 @@ fn finalize_recording(
             manifest.status = SessionStatus::Failed;
         }
         manifest.error = sanitize_manifest_error(manifest.error.as_deref());
+        if let Some(conditions) = manifest.conditions.as_mut()
+            && crate::sanitize::assert_sanitized(&conditions.commit, &[]).is_err()
+        {
+            conditions.commit = "REDACTED".into();
+            manifest.status = SessionStatus::Failed;
+            manifest.error = Some("MANIFEST_COMMIT_FAILED".into());
+            manifest_invalid = true;
+        }
         if let Some(stats) = manifest.stats.as_mut() {
             stats.last_error = sanitize_manifest_error(stats.last_error.as_deref());
         }
     });
     match res {
-        Ok(stats) => stats.last_error.is_none(),
+        Ok(stats) => !manifest_invalid && stats.last_error.is_none(),
         Err(_) => {
             let _ = writeln!(io::stderr(), "录制收尾失败：无法提交录制清单");
             false
@@ -529,6 +541,14 @@ where
         RecordingLimits,
     ) -> Result<BoundedRecorder, RecordingError>,
 {
+    if config.slow_disk_drop_threshold == 0 {
+        let _ = writeln!(io::stderr(), "slow_disk_drop_threshold 必须大于 0");
+        return USAGE;
+    }
+    if crate::sanitize::assert_sanitized(&config.commit, &[]).is_err() {
+        let _ = writeln!(io::stderr(), "commit 含有不允许的敏感内容");
+        return USAGE;
+    }
     if let Err(policy) = config.device.check_automation(config.route, config.limits) {
         let _ = writeln!(io::stderr(), "{}", policy_error_text(policy));
         return USAGE;

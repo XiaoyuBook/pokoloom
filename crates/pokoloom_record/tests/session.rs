@@ -84,6 +84,22 @@ fn base_config(out: PathBuf, route: Route, limits: Limits) -> SessionConfig {
     }
 }
 
+#[test]
+fn zero_slow_disk_threshold_is_rejected_before_side_effects() {
+    let out = temp_out("zero_drop_threshold");
+    let mut config = base_config(out, Route::Mouse, mouse_limits());
+    config.slow_disk_drop_threshold = 0;
+    let code = pokoloom_record::run_session(
+        config,
+        |_| panic!("video opener must not run"),
+        || panic!("input connector must not run"),
+        |_, _, _| panic!("recorder opener must not run"),
+        CommandSource::Commands(Vec::new()),
+        Interrupt::default(),
+    );
+    assert_eq!(code, input_port::cli::USAGE);
+}
+
 fn open_sim_video(fault: VideoFault) -> impl FnOnce(u64) -> Result<Box<dyn CaptureSource>, String> {
     move |generation| {
         SyntheticSource::color_bars("synthetic", generation, 32, 24, 60, fault)
