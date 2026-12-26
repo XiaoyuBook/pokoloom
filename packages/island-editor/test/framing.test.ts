@@ -202,22 +202,36 @@ describe("取景", () => {
     view.watchAzimuth((a) => (azimuth = a));
     await fc.assert(
       fc.property(spot, turns, fc.boolean(), ({ x, z }, turn, jumped) => {
+        const far = { x: x < 80 ? 140 : 20, z: z < 80 ? 140 : 20 };
         session.leavePlot();
         view.resetCamera();
-        if (jumped) session.enterPlot(x < 80 ? 140 : 20, z < 80 ? 140 : 20);
+        if (jumped) session.enterPlot(far.x, far.z);
         run(1.1);
         view.orbit(turn, 0);
         run(0.8);
-        const facing = azimuth;
         session.enterPlot(x, z);
         run(1.1);
-        expect(clearShare(island)).toBeGreaterThan(jumped ? 0.25 : 0.45);
+        const after = clearShare(island);
+        expect(after).toBeGreaterThan(jumped ? 0.25 : 0.45);
 
-        const turned = azimuth - facing;
-        if (!jumped || Math.abs(turned) < 0.01) return;
-        view.orbit(-turned, 0);
+        // 从别的地块跳过来时，若某方位在本块地真实取景下已看清八成以上，保持该方位跳回来不应再转。
+        // 不在换方位后直接 orbit(-turned)：CameraRig.fit 会随方位改变环绕中心与距离，回转看到的是另一套姿态。
+        if (jumped) return;
+        const reset = turn < 0;
+        if (reset) {
+          view.resetCamera();
+          run(1.1);
+        }
+        const stay = azimuth;
+        const seen = reset ? clearShare(island) : after;
+        if (seen < 0.8) return;
+        session.enterPlot(far.x, far.z);
+        run(1.1);
+        view.orbit(stay - azimuth, 0);
         run(0.8);
-        expect(clearShare(island)).toBeLessThan(0.8);
+        session.enterPlot(x, z);
+        run(1.1);
+        expect(Math.abs(Math.atan2(Math.sin(azimuth - stay), Math.cos(azimuth - stay)))).toBeLessThan(0.01);
       }),
       {
         numRuns: 40,
@@ -226,6 +240,15 @@ describe("取景", () => {
           [{ x: 76, z: 16 }, -1.9, false],
           // 北边的海滩。海面全看得见，陆地却几乎都在山后面。
           [{ x: 64, z: 16 }, -0.8, true],
+          // 东海角北侧陆地较少且紧贴山坡：从南边跳过来会被崖壁挡住约一半陆地，需要换到海侧方位。
+          [{ x: 141, z: 42 }, -0.6, true],
+          [{ x: 144, z: 41 }, -0.2, true],
+          [{ x: 141, z: 42 }, -0.8, true],
+          // 东海角崖壁前被挡住约四成陆地：换方位后应明显更清楚，且不因回转姿态偏移误报。
+          [{ x: 140, z: 50 }, -1.5, true],
+          [{ x: 144, z: 42 }, 0, true],
+          // 默认方位已看清且存在更优方位：从别的地块保持该方位跳过来时不该为了更优而转走。
+          [{ x: 122, z: 22 }, -1, false],
         ],
       },
     );
