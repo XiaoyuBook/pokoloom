@@ -4,6 +4,8 @@
 //! Tauri 外壳。命令均为实验性接口，对应前端的 `apps/desktop/src/api/`。
 //! 前端不传本机路径：文件和文件夹只能由用户在系统对话框里选。
 
+mod builder;
+
 use pokoloom_desktop::capture::{self, Capture, SourceGroup, Wanted};
 use pokoloom_desktop::close::BUTTONS;
 use pokoloom_desktop::error_codes::{self, DesktopIssueCode};
@@ -540,7 +542,7 @@ fn main() {
     let capture = Capture::new(capture::SystemBackend, move |view| {
         push(&emitter, "capture", view)
     });
-    let built = tauri::Builder::default()
+    let built = builder::builder()
         .plugin(tauri_plugin_dialog::init())
         .manage(pad.clone())
         .manage(DragStart::default())

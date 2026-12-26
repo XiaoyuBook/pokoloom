@@ -41,7 +41,7 @@ function press(target: Element, button: number, ...path: [number, number][]) {
 }
 
 const NOTICES: (PadNotice | null)[] = [
-  null, "elevated", "lost", "notConnected", "operating", "occupied", "windowSilent", "typing", "mouseIdle",
+  null, "elevated", "away", "lost", "notConnected", "operating", "occupied", "windowSilent", "typing", "mouseIdle",
 ];
 
 beforeEach(() => {
@@ -254,6 +254,18 @@ describe("属性：提示说的和实际做的一致", () => {
       }),
     );
   }, 30_000);
+
+  it("每种停下的原因各有各的说法：换走桌面和收不到按键不混为一谈", async () => {
+    await open();
+    const view = session.getView();
+    const next = (notice: PadNotice) => describePad(view, { grab: "paused", notice }, false).card!.next;
+    const reasons = NOTICES.filter((notice) => notice !== null && notice !== "mouseIdle");
+    expect(new Set(reasons.map(next)).size).toBe(reasons.length);
+    expect(next("away")).toMatch(/锁屏/);
+    expect(next("lost")).toMatch(/收不到键盘和鼠标/);
+    // 没有证实的原因不说。
+    expect(next("lost")).not.toMatch(/锁屏|远程桌面|权限/);
+  });
 
   it("设备可能还按着键时，用最重的警告盖过别的说明", async () => {
     await open(MOCK_EASYCON);
