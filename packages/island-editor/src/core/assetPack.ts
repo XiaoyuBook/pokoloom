@@ -2,6 +2,8 @@ import { parseStrictJson } from "./strictJson";
 
 /** 素材包清单与路径规则。只处理文字和字节，不访问文件系统或网络。 */
 
+import { ICON_PACK_VERSION, type IconPackManifest, readIconManifest } from "./iconPack";
+
 export const PACK_FORMAT = "pokoloom-asset-pack";
 export const PACK_VERSION = "0.1";
 export const PACK_MANIFEST = "pack.json";
@@ -21,6 +23,20 @@ export interface PackIssue {
   readonly message: string;
 }
 
+export interface ReadOptions {
+  /** 本次读取允许的最大字节数；省略时由来源自行决定上限。 */
+  readonly maxBytes?: number;
+}
+
+/** 素材包的文件来源。`path` 已通过检查，是包内相对路径；找不到时返回 null。 */
+export interface AssetPackSource {
+  read(path: string, options?: ReadOptions): Promise<Blob | null>;
+}
+/** 清单里写了什么。两种格式只能是其中一种。 */
+export type PackContents =
+  | { readonly kind: "looks"; readonly manifest: PackManifest; readonly issues: PackIssue[] }
+  | { readonly kind: "icons"; readonly manifest: IconPackManifest };
+
 export class PackError extends Error {
   constructor(message: string) {
     super(message);
@@ -28,7 +44,7 @@ export class PackError extends Error {
   }
 }
 
-const ASSET_KEY = /^[a-z0-9_]+:[a-z0-9_/-]+$/;
+export const ASSET_KEY = /^[a-z0-9_]+:[a-z0-9_/-]+$/;
 const COLOR = /^#[0-9a-fA-F]{6}$/;
 const TEXTURE = /\.(?:png|jpe?g|webp)$/i;
 const MODEL = /\.(?:gltf|glb)$/i;
@@ -55,12 +71,38 @@ export function safePath(raw: string): string {
 }
 const shown = (raw: string) => (raw.length > 60 ? `${raw.slice(0, 60)}…` : raw);
 
-/** 读取清单。整体格式不对时抛错，单项不对时记入 issues 并跳过该项。 */
+/** 读取文件夹里的清单，并按内容认出是哪一种素材包。 */
+export async function readPack(source: AssetPackSource): Promise<PackContents> {
+  const file = await source.read(PACK_MANIFEST);
+  if (!file) throw new PackError(`文件夹里没有 ${PACK_MANIFEST}`);
+  return parsePack(await file.text());
+}
+
+export function parsePack(source: string): PackContents {
+  const raw = parseObject(source);
+  if (raw.format === undefined && raw.schema_version !== undefined) {
+    return { kind: "icons", manifest: readIconManifest(raw) };
+  }
+  return { kind: "looks", ...readLooks(raw) };
+}
+
+/** 读取贴图与模型的清单。整体格式不对时抛错，单项不对时记入 issues 并跳过该项。 */
 export function parseManifest(source: string): { manifest: PackManifest; issues: PackIssue[] } {
+  return readLooks(parseObject(source));
+}
+
+function parseObject(source: string): Record<string, unknown> {
   const raw = parseStrictJson(source, (message) => new PackError(`${PACK_MANIFEST} ${message}`));
-  if (!isObject(raw) || raw.format !== PACK_FORMAT || raw.format_version !== PACK_VERSION) {
+  return isObject(raw) ? raw : {};
+}
+
+function readLooks(raw: Record<string, unknown>): {
+  manifest: PackManifest;
+  issues: PackIssue[];
+} {
+  if (raw.format !== PACK_FORMAT || raw.format_version !== PACK_VERSION) {
     throw new PackError(
-      `${PACK_MANIFEST} 的格式或版本不受支持（需要 ${PACK_FORMAT} ${PACK_VERSION}）`,
+      `${PACK_MANIFEST} 的格式或版本不受支持（需要 ${PACK_FORMAT} ${PACK_VERSION} 或 ${ICON_PACK_VERSION}）`,
     );
   }
   if (typeof raw.name !== "string" || raw.name.trim() === "" || !isObject(raw.assets)) {

@@ -1,0 +1,226 @@
+//! 记住上次的选择：能恢复、不多读、不因为记录或文件有问题而影响启动。
+
+use pokoloom_desktop::asset_pack::AssetPack;
+use pokoloom_desktop::recent::{Kind, Pending, Recent};
+use pokoloom_desktop::workspace::Workspace;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+const CATALOG: &str = concat!(
+    env!("CARGO_MANIFEST_DIR"),
+    "/../../../tools/catalog/samples/catalog.sample.json"
+);
+
+struct Fixture {
+    base: PathBuf,
+}
+impl Fixture {
+    fn new(name: &str) -> Self {
+        let base = Path::new(env!("CARGO_TARGET_TMPDIR")).join(format!("recent-{name}"));
+        let _ = fs::remove_dir_all(&base);
+        fs::create_dir_all(base.join("我的 素材")).unwrap();
+        fs::write(base.join("我的 素材/pack.json"), "{}").unwrap();
+        fs::copy(CATALOG, base.join("目录.json")).unwrap();
+        Self { base }
+    }
+    fn data(&self) -> PathBuf {
+        self.base.join("data/nested")
+    }
+    fn catalog(&self) -> PathBuf {
+        self.base.join("目录.json")
+    }
+    fn pack(&self) -> PathBuf {
+        self.base.join("我的 素材")
+    }
+    fn load(&self) -> Recent {
+        Recent::load(Some(self.data()))
+    }
+    fn remember_both(&self) {
+        let mut recent = self.load();
+        recent.remember_catalog(&self.catalog());
+        recent.remember_pack(Some(&self.pack()));
+    }
+}
+
+/// 桌面外壳恢复时的完整过程。
+fn restore(recent: &mut Recent, workspace: &mut Workspace) -> Option<AssetPack> {
+    let loaded = recent.begin().map(Pending::load)?;
+    recent.finish(loaded, workspace)
+}
+
+fn catalog_of(workspace: &Workspace) -> Option<String> {
+    workspace.view().catalog.map(|c| c.file_name)
+}
+
+/// 穷举两项各自是否记过、文件是否还在：在的恢复，不在的说明原因，两项互不影响。
+#[test]
+fn restores_what_is_still_there_and_explains_the_rest() {
+    for bits in 0..16_u8 {
+        let on = |bit: u8| bits & (1 << bit) != 0;
+        let (has_catalog, has_pack, catalog_gone, pack_gone) = (on(0), on(1), on(2), on(3));
+        let files = Fixture::new("matrix");
+        let mut recent = files.load();
+        if has_catalog {
+            recent.remember_catalog(&files.catalog());
+        }
+        if has_pack {
+            recent.remember_pack(Some(&files.pack()));
+        }
+        if catalog_gone {
+            fs::remove_file(files.catalog()).unwrap();
+        }
+        if pack_gone {
+            fs::remove_dir_all(files.pack()).unwrap();
+        }
+
+        let (mut recent, mut workspace) = (files.load(), Workspace::default());
+        let pack = restore(&mut recent, &mut workspace);
+        assert_eq!(pack.is_some(), has_pack && !pack_gone, "{bits:04b}");
+        let opened = catalog_of(&workspace);
+        assert_eq!(opened.is_some(), has_catalog && !catalog_gone, "{bits:04b}");
+        assert!(workspace.view().blueprint.is_none());
+
+        let mut expected = Vec::new();
+        if has_catalog && catalog_gone {
+            expected.push((Kind::Catalog, "目录.json", "file_not_found"));
+        }
+        if has_pack && pack_gone {
+            expected.push((Kind::Pack, "我的 素材", "pack_not_readable"));
+        }
+        let actual: Vec<_> = recent
+            .problems()
+            .iter()
+            .map(|p| {
+                let failure = &p.failure;
+                (p.kind, failure.file_name.as_str(), failure.code.as_str())
+            })
+            .collect();
+        assert_eq!(actual, expected, "{bits:04b}");
+        // 交给界面的内容不带所在位置。
+        let shown = serde_json::to_string(recent.problems()).unwrap();
+        assert!(!shown.contains("recent-matrix"), "{shown}");
+    }
+}
+
+#[test]
+fn a_missing_folder_is_kept_until_the_user_chooses_again() {
+    let files = Fixture::new("unplugged");
+    files.remember_both();
+    let away = files.base.join("away");
+    fs::rename(files.pack(), &away).unwrap();
+    let mut recent = files.load();
+    assert!(restore(&mut recent, &mut Workspace::default()).is_none());
+    assert_eq!(recent.problems().len(), 1);
+    // 刷新界面会再问一次：说明还在，但不重复读取。
+    assert!(restore(&mut recent, &mut Workspace::default()).is_none());
+    assert_eq!(recent.problems().len(), 1);
+
+    fs::rename(&away, files.pack()).unwrap();
+    assert!(restore(&mut files.load(), &mut Workspace::default()).is_some());
+
+    recent.remember_pack(None);
+    assert!(recent.problems().is_empty());
+    let mut workspace = Workspace::default();
+    assert!(restore(&mut files.load(), &mut workspace).is_none());
+    assert_eq!(catalog_of(&workspace).as_deref(), Some("目录.json"));
+}
+
+/// 穷举用户在恢复之前或读取期间选了哪几项、恢复是否成功：自己选的不会被盖住，
+/// 也不再提示那一项的问题；没碰过的照常恢复。
+#[test]
+fn choices_made_meanwhile_win_over_the_restored_content() {
+    for bits in 0..16_u8 {
+        let on = |bit: u8| bits & (1 << bit) != 0;
+        let (early, picks_catalog, drops_pack, gone) = (on(0), on(1), on(2), on(3));
+        let files = Fixture::new("order");
+        files.remember_both();
+        if gone {
+            fs::remove_file(files.catalog()).unwrap();
+            fs::remove_dir_all(files.pack()).unwrap();
+        }
+        let other = files.base.join("另一份.json");
+        fs::copy(CATALOG, &other).unwrap();
+        let (mut recent, mut workspace) = (files.load(), Workspace::default());
+        let choose = |recent: &mut Recent, workspace: &mut Workspace| {
+            if picks_catalog {
+                workspace.open_catalog(&other).unwrap();
+                recent.remember_catalog(&other);
+            }
+            if drops_pack {
+                recent.remember_pack(None);
+            }
+        };
+        if early {
+            choose(&mut recent, &mut workspace);
+        }
+        let loaded = recent.begin().unwrap().load();
+        if !early {
+            choose(&mut recent, &mut workspace);
+        }
+        let pack = recent.finish(loaded, &mut workspace);
+
+        assert_eq!(pack.is_some(), !drops_pack && !gone, "{bits:04b}");
+        let expected = match (picks_catalog, gone) {
+            (true, _) => Some("另一份.json"),
+            (false, false) => Some("目录.json"),
+            (false, true) => None,
+        };
+        assert_eq!(catalog_of(&workspace).as_deref(), expected, "{bits:04b}");
+        let told = |kind| recent.problems().iter().any(|p| p.kind == kind);
+        assert_eq!(told(Kind::Catalog), gone && !picks_catalog, "{bits:04b}");
+        assert_eq!(told(Kind::Pack), gone && !drops_pack, "{bits:04b}");
+    }
+}
+
+/// 蓝图在目录恢复之前打开时，不会因为目录晚到而丢掉。
+#[test]
+fn a_blueprint_opened_meanwhile_is_kept() {
+    let files = Fixture::new("blueprint");
+    files.remember_both();
+    let (mut recent, mut workspace) = (files.load(), Workspace::default());
+    let loaded = recent.begin().unwrap().load();
+    let plan = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../../examples/blueprint_rotating_furniture.json"
+    );
+    workspace.open_blueprint(Path::new(plan)).unwrap();
+    recent.finish(loaded, &mut workspace);
+    assert!(workspace.view().blueprint.is_some());
+    assert_eq!(catalog_of(&workspace).as_deref(), Some("目录.json"));
+}
+
+#[test]
+fn damaged_records_do_not_stop_the_start() {
+    let files = Fixture::new("damaged");
+    fs::create_dir_all(files.data()).unwrap();
+    let relative = r#"{"catalog":"目录.json","asset_pack":"../我的 素材"}"#;
+    let huge = format!("{relative}{}", " ".repeat(300 * 1024));
+    let cases: [&[u8]; 6] = [
+        b"",
+        b"{",
+        b"[1]",
+        &[0xff, 0xfe],
+        relative.as_bytes(),
+        huge.as_bytes(),
+    ];
+    for bytes in cases {
+        fs::write(files.data().join("recent.json"), bytes).unwrap();
+        let (mut recent, mut workspace) = (files.load(), Workspace::default());
+        assert!(restore(&mut recent, &mut workspace).is_none());
+        assert!(recent.problems().is_empty());
+        assert!(catalog_of(&workspace).is_none());
+    }
+    // 之后照常可以记住。
+    files.remember_both();
+    assert!(restore(&mut files.load(), &mut Workspace::default()).is_some());
+}
+
+#[test]
+fn a_place_that_cannot_be_written_only_loses_the_record() {
+    let files = Fixture::new("readonly");
+    fs::write(files.base.join("data"), "占住了文件夹的名字").unwrap();
+    files.remember_both();
+    let mut workspace = Workspace::default();
+    assert!(restore(&mut files.load(), &mut workspace).is_none());
+    assert!(restore(&mut Recent::load(None), &mut Workspace::default()).is_none());
+}

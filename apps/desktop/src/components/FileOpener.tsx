@@ -6,7 +6,7 @@ const NAMES: Record<FileKind, string> = { catalog: "素材目录", blueprint: "�
 
 /** 打开按钮，以及最近一次打开的结果。 */
 export function FileOpener({ kind, files }: { kind: FileKind; files: WorkspaceState }) {
-  const { available, busy, notices, open } = files;
+  const { available, busy, notices, open, restoring } = files;
   const name = NAMES[kind];
   const current = files.workspace[kind]?.fileName;
   const notice = notices[kind];
@@ -27,6 +27,9 @@ export function FileOpener({ kind, files }: { kind: FileKind; files: WorkspaceSt
       </button>
       {!available && <p className="pl-app-hint">浏览器里只能看界面，打开文件需要桌面软件。</p>}
       <div role="status">
+        {kind === "catalog" && restoring && !current && (
+          <p className="pl-app-hint">正在打开上次的素材目录…也可以现在另选一份。</p>
+        )}
         {notice?.type === "cancelled" && (
           <p className="pl-app-hint">没有选择文件{kept ? <>，{kept}</> : "。"}</p>
         )}

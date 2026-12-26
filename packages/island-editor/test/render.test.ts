@@ -2,9 +2,18 @@ import { readFile } from "node:fs/promises";
 import * as fc from "fast-check";
 import { Box3, BoxGeometry, BufferGeometry, Material, MeshBasicMaterial, Texture, Vector3 } from "three";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import { PACK_MANIFEST, Plan, ROTATIONS, add, cellsOf, rotateCell, vec } from "../src/core";
+import {
+  type AssetPackSource,
+  PACK_MANIFEST,
+  Plan,
+  ROTATIONS,
+  add,
+  cellsOf,
+  rotateCell,
+  vec,
+} from "../src/core";
 import { boxMatrix, pieceMatrix } from "../src/render/orientation";
-import { disposePack, type AssetPackSource, fitModel, loadAssetPack } from "../src/render/packLoader";
+import { disposePack, fitModel, loadAssetPack } from "../src/render/packLoader";
 import { writeZoneCells } from "../src/render/IslandView";
 import { MAX_FENCE_POSTS, buildShape, shapeKind } from "../src/render/shapes";
 import { footprintThumbnail } from "../src/ui/Palette";
@@ -151,6 +160,7 @@ describe("默认外观", () => {
       name: "test",
       assets: new Map([["test:a", { model: [{ geometry, material }] }]]),
       issues: [],
+      icons: null,
     });
     expect(close).toHaveBeenCalledOnce();
   });
@@ -250,7 +260,7 @@ describe("载入素材包", () => {
     expect([...assets.keys()]).toEqual(["t:good"]);
     expect(issues.map((i) => i.assetKey)).toEqual(keys.slice(1).sort());
     expect(fetched).not.toHaveBeenCalled();
-    expect(read.mock.calls.flat().some((path) => /\.\.|unwanted|:/.test(path))).toBe(false);
+    expect(read.mock.calls.map(([path]) => path).some((path) => /\.\.|unwanted|:/.test(path))).toBe(false);
   });
 
   it("没有清单时整个包无效", async () => {

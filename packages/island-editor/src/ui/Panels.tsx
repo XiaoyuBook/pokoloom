@@ -18,6 +18,8 @@ export function SelectionPanel({ session }: { session: EditorSession }) {
       <h3>{placeable ? placeable.name : `已选 ${selection.size.toLocaleString("en")} 个物件`}</h3>
       {only && box && (
         <dl className="pl-num">
+          <dt>编号</dt>
+          <dd>{only.placeableId}</dd>
           <dt>位置</dt>
           <dd>
             {only.at.x}, {only.at.y}, {only.at.z}
@@ -183,7 +185,9 @@ export function NewPlanDialog({
           {field("y", "高", limits.height)}
           {field("z", "深", limits.side)}
         </div>
-        <p className="pl-muted">单位为格。当前规划会被替换，{onCreate ? "有未保存的改动时会先询问" : "可用撤销找回"}。</p>
+        <p className="pl-muted">
+          单位为格。当前规划会被替换，{onCreate ? "有未保存的改动时会先询问" : "可用撤销找回"}。
+        </p>
         {error && <p role="alert">{error}</p>}
         <div className="pl-dialog-actions">
           <button type="button" className="pl-button" onClick={() => dialog.current?.close()}>

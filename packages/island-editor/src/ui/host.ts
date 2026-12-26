@@ -1,5 +1,5 @@
-import type { Plan } from "../core";
-import { type AssetPackSource, filesSource } from "../render/packLoader";
+import type { AssetPackSource, Plan } from "../core";
+import { filesSource } from "../render/packLoader";
 
 /**
  * 文件操作由宿主提供；桌面软件可换成系统对话框。取消时返回 null / false。

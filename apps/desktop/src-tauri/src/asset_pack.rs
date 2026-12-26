@@ -81,8 +81,14 @@ impl AssetPack {
         })
     }
 
-    /// 读取包内文件。失败时返回错误码，不带任何本机路径。
+    /// 读取包内文件，使用默认单文件上限（`MAX_FILE_BYTES`）。失败时返回错误码，不带任何本机路径。
     pub fn read(&self, path: &str) -> Result<Vec<u8>, &'static str> {
+        self.read_bounded(path, MAX_FILE_BYTES)
+    }
+
+    /// 按调用方指定的单文件上限读取包内文件（绝不超过 `MAX_FILE_BYTES`）。
+    /// 超出单文件上限时拒绝且不占用素材包总配额。
+    pub fn read_bounded(&self, path: &str, max_bytes: u64) -> Result<Vec<u8>, &'static str> {
         let relative = Path::new(path);
         // 冒号在 Windows 上可以表示盘符或附加数据流；反斜杠在其他系统上不是分隔符。
         let plain = !path.is_empty()
@@ -109,15 +115,64 @@ impl AssetPack {
         if !real_known {
             return Err(DesktopIssueCode::PackPathForbidden.as_str());
         }
+        let limit = max_bytes.min(MAX_FILE_BYTES);
         let used = || self.used.lock().unwrap_or_else(PoisonError::into_inner);
         // 先按剩余额度限制读取量，读完再记账：同时读取的其他文件可能已经用掉了额度。
         let room = used().room(&real, self.limits)?;
-        let bytes = read(&real, room.min(MAX_FILE_BYTES)).map_err(|(code, _)| match code {
-            "file_too_large" if room < MAX_FILE_BYTES => DesktopIssueCode::PackTooLarge.as_str(),
+        let bytes = read(&real, room.min(limit)).map_err(|(code, _)| match code {
+            "file_too_large" if room < limit => DesktopIssueCode::PackTooLarge.as_str(),
             _ => code,
         })?;
         used().add(real, bytes.len() as u64, self.limits)?;
         Ok(bytes)
+    }
+}
+
+/// 正在用的素材包，以及用户刚选、还没确认能用的那个。每个都有自己的编号，
+/// 界面拿旧编号读不到新文件夹。清单由界面核对，核对通过后才换上，在此之前原来的照常可读。
+#[derive(Debug, Default)]
+pub struct Packs {
+    last: u32,
+    current: Option<(u32, AssetPack)>,
+    offered: Option<(u32, AssetPack, PathBuf)>,
+}
+
+impl Packs {
+    pub fn offer(&mut self, pack: AssetPack, folder: PathBuf) -> u32 {
+        self.last += 1;
+        self.offered = Some((self.last, pack, folder));
+        self.last
+    }
+
+    /// 换上刚选的素材包，返回它的位置以便记住。编号不是最近一次选的时返回空。
+    pub fn keep(&mut self, id: u32) -> Option<PathBuf> {
+        let (id, pack, folder) = self.offered.take_if(|(offered, ..)| *offered == id)?;
+        self.current = Some((id, pack));
+        Some(folder)
+    }
+
+    /// 直接启用上次的素材包。
+    pub fn restore(&mut self, pack: AssetPack) {
+        self.last += 1;
+        self.current = Some((self.last, pack));
+    }
+
+    pub fn close(&mut self) {
+        self.current = None;
+        self.offered = None;
+    }
+
+    pub fn current(&self) -> Option<u32> {
+        self.current.as_ref().map(|(id, _)| *id)
+    }
+
+    pub fn get(&self, id: u32) -> Option<AssetPack> {
+        let current = self.current.iter().map(|(id, pack)| (id, pack));
+        let offered = self.offered.iter().map(|(id, pack, _)| (id, pack));
+        current
+            .chain(offered)
+            .find(|(known, _)| **known == id)
+            .map(|(_, pack)| pack.clone())
     }
 }
 

@@ -1,6 +1,6 @@
 /** 前端调用桌面后端的唯一入口。实验性接口，见 `types.ts`。 */
 import { invoke, isTauri } from "@tauri-apps/api/core";
-import type { FileKind, OpenOutcome, SaveOutcome, Snapshot } from "./types";
+import type { FileKind, OpenOutcome, Restored, SaveOutcome, Snapshot } from "./types";
 
 export type * from "./types";
 export { DEVICES, DeviceController, beginModalRest, endModalRest } from "./controller";
@@ -10,6 +10,9 @@ export type { DeviceChoice, DeviceState } from "./controller";
 
 /** 在普通浏览器中打开时为 false，此时不能调用下面的命令。 */
 export const hasBackend = (): boolean => isTauri();
+
+/** 恢复上次的素材目录和素材包。每次运行只会真正读取一次，刷新界面后得到同样的结果。 */
+export const restoreRecent = (): Promise<Restored> => invoke("restore_recent");
 
 export const getSnapshot = (): Promise<Snapshot> => invoke("get_snapshot");
 
@@ -38,9 +41,15 @@ export const confirmCloseState = (
   unsaved: boolean,
 ): Promise<void> => invoke("confirm_close_state", { token, epoch, revision, unsaved });
 
-/** 选择素材包文件夹。返回读取时要用的编号，取消时为 null。 */
+/** 选择素材包文件夹。返回读取时要用的编号，取消时为 null。核对过清单后要调用 `keepAssetPack`。 */
 export const openAssetPack = (): Promise<number | null> => invoke("open_asset_pack");
 
-/** 读取包内文件。失败时以错误码拒绝。 */
-export const readAssetPackFile = (pack: number, path: string): Promise<ArrayBuffer> =>
-  invoke("read_asset_pack_file", { pack, path });
+/** 换上刚选的素材包，下次启动时恢复。在此之前原来的继续使用。 */
+export const keepAssetPack = (pack: number): Promise<void> => invoke("keep_asset_pack", { pack });
+
+/** 停用素材包，下次启动也不再读取。 */
+export const closeAssetPack = (): Promise<void> => invoke("close_asset_pack");
+
+/** 读取包内文件。失败时以错误码拒绝。可传 `maxBytes` 收紧单文件体积上限。 */
+export const readAssetPackFile = (pack: number, path: string, maxBytes?: number): Promise<ArrayBuffer> =>
+  invoke("read_asset_pack_file", maxBytes === undefined ? { pack, path } : { pack, path, maxBytes });

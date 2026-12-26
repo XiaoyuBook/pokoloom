@@ -48,6 +48,7 @@ import {
 } from "../core";
 import { Batch, type MeshPart } from "./Batch";
 import { CELL, FRAME, frameMaterial, gridMaterial, markerMaterial } from "./materials";
+import { IconColors } from "./iconColors";
 import { boxMatrix, pieceMatrix } from "./orientation";
 import type { AssetPack } from "./packLoader";
 import { fitModel } from "./packLoader";
@@ -81,6 +82,7 @@ export class IslandView {
   #palette: Palette;
   #pack: AssetPack | null = null;
   readonly #appearances = new Map<string, Appearance>();
+  readonly #iconColors = new IconColors((assetKeys) => this.#recolor(assetKeys));
   /** 外观创建的几何体与材质，换素材包时释放。 */
   #owned: { dispose(): void }[] = [];
   readonly #batches = new Map<string, Batch>();
@@ -186,6 +188,7 @@ export class IslandView {
   dispose(): void {
     if (this.#disposed) return;
     this.#disposed = true;
+    this.#iconColors.use(null);
     cancelAnimationFrame(this.#frameRequest);
     for (const undo of this.#cleanup) undo();
     this.#controls.dispose();
@@ -210,6 +213,7 @@ export class IslandView {
     for (const o of this.#owned) o.dispose();
     this.#owned = [];
     this.#appearances.clear();
+    this.#iconColors.use(pack?.icons ?? null);
     this.#resetPieces();
     this.#syncPreview();
   }
@@ -323,12 +327,8 @@ export class IslandView {
       this.#batches.set(look.key, batch);
     }
     const box = plan.boxOf(piece);
-    const paint = piece.paint?.find((p) => p.color !== undefined)?.color;
-    const color = paint === undefined ? look.color.clone() : new Color(paint);
-    // 相邻同色方块略有深浅，成片铺设时仍能看出单格。
-    const { x, y, z } = piece.at;
-    color.multiplyScalar(0.96 + (((x * 7 + z * 13 + y * 5) % 8) / 7) * 0.08);
-    batch.add(piece.id, pieceMatrix(box, piece.rotation, plan.bounds.min, SCRATCH), color);
+    const matrix = pieceMatrix(box, piece.rotation, plan.bounds.min, SCRATCH);
+    batch.add(piece.id, matrix, pieceColor(piece, look));
     this.#placed.set(piece.id, batch);
     this.#frames.add(piece.id, boxMatrix(box, plan.bounds.min, SCRATCH), this.#style(piece));
   }
@@ -378,11 +378,35 @@ export class IslandView {
     const kind = shapeKind(p);
     const key = `${kind}:${p.size.x}x${p.size.y}x${p.size.z}`;
     const shared = [...this.#appearances.values()].find((a) => a.key === key);
-    if (shared) return { ...shared, color: defaultColor(p) };
+    const color = this.#baseColor(p);
+    if (shared) return { ...shared, color };
     const geometry = buildShape(kind, p.size);
     const material = new MeshStandardMaterial({ vertexColors: true, roughness: 0.82 });
     this.#owned.push(geometry, material);
-    return { key, parts: [{ geometry, material }], color: defaultColor(p) };
+    return { key, parts: [{ geometry, material }], color };
+  }
+
+  #baseColor(p: Placeable): Color {
+    const icon = this.#iconColors.get(p.assetKey);
+    return icon === null ? defaultColor(p) : new Color(icon);
+  }
+
+  /** 取到图标主色之前先用默认颜色，取到后只换颜色，不动几何体。 */
+  #recolor(assetKeys: ReadonlySet<string>): void {
+    const { plan } = this.#seen;
+    const changed = new Set<string>();
+    for (const [id, look] of this.#appearances) {
+      const placeable = plan.catalog.placeables.get(id);
+      if (!placeable || !assetKeys.has(placeable.assetKey)) continue;
+      this.#appearances.set(id, { ...look, color: this.#baseColor(placeable) });
+      changed.add(id);
+    }
+    for (const [id, batch] of this.#placed) {
+      const piece = plan.pieces.get(id);
+      if (!piece || !changed.has(piece.placeableId)) continue;
+      batch.setColor(id, pieceColor(piece, this.#appearances.get(piece.placeableId)!));
+    }
+    this.#syncPreview();
   }
 
   // ---- 预览 ----
@@ -863,4 +887,12 @@ function textSprite(text: string, color: Color): Sprite {
   const sprite = new Sprite(new SpriteMaterial({ map, depthWrite: false }));
   sprite.scale.set(1.8, 0.9, 1);
   return sprite;
+}
+
+function pieceColor(piece: Piece, look: Appearance): Color {
+  const paint = piece.paint?.find((p) => p.color !== undefined)?.color;
+  const color = paint === undefined ? look.color.clone() : new Color(paint);
+  // 相邻同色方块略有深浅，成片铺设时仍能看出单格。
+  const { x, y, z } = piece.at;
+  return color.multiplyScalar(0.96 + (((x * 7 + z * 13 + y * 5) % 8) / 7) * 0.08);
 }

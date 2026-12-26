@@ -46,6 +46,7 @@ pub struct CatalogView {
 #[serde(rename_all = "camelCase")]
 pub struct CatalogEntry {
     pub id: String,
+    pub asset_key: String,
     pub name: String,
     pub disambiguation: Option<String>,
     pub category: Option<String>,
@@ -147,6 +148,7 @@ impl From<BlueprintError> for Issue {
 pub fn catalog(file_name: &str, catalog: &Catalog) -> CatalogView {
     let placeables = catalog.placeables.iter().map(|p| CatalogEntry {
         id: p.id.clone(),
+        asset_key: p.asset_key.clone(),
         name: p.names.zh.clone(),
         disambiguation: p.disambiguation.clone(),
         category: p.category.clone(),
@@ -159,6 +161,7 @@ pub fn catalog(file_name: &str, catalog: &Catalog) -> CatalogView {
     });
     let items = catalog.items.iter().map(|i| CatalogEntry {
         id: i.id.clone(),
+        asset_key: i.asset_key.clone(),
         name: i.names.zh.clone(),
         disambiguation: i.disambiguation.clone(),
         category: i.category.clone(),

@@ -7,6 +7,7 @@ pub mod capture;
 pub mod close;
 pub mod error_codes;
 pub mod gamepad;
+pub mod recent;
 pub mod shell;
 pub mod view;
 pub mod workspace;

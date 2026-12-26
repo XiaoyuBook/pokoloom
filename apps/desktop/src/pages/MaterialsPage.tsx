@@ -1,23 +1,36 @@
-import { useState } from "react";
+import { AssetIcon, Footprint, useIconPack, useVisibleRows } from "@pokoloom/island-editor/icons";
+import type { IconPack } from "@pokoloom/island-editor/icons";
+import { useMemo, useState } from "react";
 import type { CatalogEntry, CatalogView } from "../api";
 import { ComingSoon } from "../components/ComingSoon";
 import { FileOpener } from "../components/FileOpener";
+import { PackOpener } from "../components/PackOpener";
 import { count, size } from "../format";
 import { acquisitionLabel, verificationLabel } from "../messages";
 import type { WorkspaceState } from "../useWorkspace";
 
-const PAGE = 200;
+/** 与 styles.css 里 `.pl-app-entries` 的行高一致。 */
+const ROW = 53;
+const UNSORTED = "未分类";
 
 export function MaterialsPage({ files }: { files: WorkspaceState }) {
   const { catalog } = files.workspace;
+  const pack = useIconPack(files.assetPack);
   return (
     <>
       <FileOpener kind="catalog" files={files} />
+      <PackOpener files={files}>
+        <PackStatus pack={pack} />
+      </PackOpener>
       {catalog ? (
         // 换目录后从头开始查找。
-        <Entries key={`${catalog.fileName} ${catalog.catalogId} ${catalog.catalogVersion}`} catalog={catalog} />
+        <Entries
+          key={`${catalog.fileName} ${catalog.catalogId} ${catalog.catalogVersion}`}
+          catalog={catalog}
+          icons={pack.icons}
+        />
       ) : (
-        <p className="pl-app-empty">还没有打开素材目录。打开后，可以在这里按名称、分类或标识查找条目。</p>
+        <p className="pl-app-empty">还没有打开素材目录。打开后，可以在这里按名称、分类或编号查找条目。</p>
       )}
       <ComingSoon
         title="背包盘点"
@@ -27,23 +40,50 @@ export function MaterialsPage({ files }: { files: WorkspaceState }) {
   );
 }
 
-function Entries({ catalog }: { catalog: CatalogView }) {
+function PackStatus({ pack }: { pack: IconPack }) {
+  if (pack.status === "none") {
+    return <p className="pl-app-hint">素材包提供图标、贴图或模型，只在本机读取。不选也能使用全部功能。</p>;
+  }
+  if (pack.status === "loading") return <p className="pl-app-hint">正在读取素材包…</p>;
+  if (pack.status === "failed") return <p>素材包没有载入：{pack.message}。</p>;
+  return (
+    <p>
+      素材包「<span className="pl-app-file">{pack.name}</span>」
+      {pack.icons ? "提供图标。" : "提供贴图和模型，在岛屿沙盘里显示。"}
+    </p>
+  );
+}
+
+function Entries({ catalog, icons }: { catalog: CatalogView; icons: IconPack["icons"] }) {
   const [query, setQuery] = useState("");
+  const [category, setCategory] = useState("");
   const [onlyPlaceable, setOnlyPlaceable] = useState(false);
-  const [limit, setLimit] = useState(PAGE);
-  const words = query.toLowerCase().split(/\s+/).filter(Boolean);
-  const found = catalog.entries.filter((e) => {
-    if (onlyPlaceable && !e.placeable) return false;
-    const text = [e.name, e.disambiguation, e.category, e.id].join(" ").toLowerCase();
-    return words.every((word) => text.includes(word));
-  });
-  const placeables = catalog.entries.filter((e) => e.placeable).length;
+  const { entries } = catalog;
+  const { categories, placeables } = useMemo(() => {
+    const sizes = Map.groupBy(entries, (e) => e.category ?? UNSORTED);
+    return {
+      categories: [...sizes].map(([name, items]) => ({ name, total: items.length })),
+      placeables: entries.filter((e) => e.placeable).length,
+    };
+  }, [entries]);
+  const found = useMemo(() => {
+    const words = query.toLowerCase().split(/\s+/).filter(Boolean);
+    return entries.filter((e) => {
+      if (onlyPlaceable && !e.placeable) return false;
+      if (category && (e.category ?? UNSORTED) !== category) return false;
+      const text = [e.name, e.disambiguation, e.category, e.id].join(" ").toLowerCase();
+      return words.every((word) => text.includes(word));
+    });
+  }, [entries, query, category, onlyPlaceable]);
+  const rows = useVisibleRows(found.length, ROW);
+  const restart = () => rows.reveal(0);
+
   return (
     <section>
       <h2 className="pl-app-file">{catalog.fileName}</h2>
       <p>
         <code>{catalog.catalogId}</code>，版本 {catalog.catalogVersion}。{count(placeables)} 种可摆放物件，
-        {count(catalog.entries.length - placeables)} 种物品，{count(catalog.recipeCount)} 条配方。
+        {count(entries.length - placeables)} 种物品，{count(catalog.recipeCount)} 条配方。
       </p>
       <div className="pl-app-filter">
         <label>
@@ -51,12 +91,29 @@ function Entries({ catalog }: { catalog: CatalogView }) {
           <input
             type="search"
             value={query}
-            placeholder="名称、分类或标识"
+            placeholder="名称、分类或编号"
             onChange={(event) => {
               setQuery(event.target.value);
-              setLimit(PAGE);
+              restart();
             }}
           />
+        </label>
+        <label>
+          分类
+          <select
+            value={category}
+            onChange={(event) => {
+              setCategory(event.target.value);
+              restart();
+            }}
+          >
+            <option value="">全部</option>
+            {categories.map(({ name, total }) => (
+              <option key={name} value={name}>
+                {name}（{count(total)}）
+              </option>
+            ))}
+          </select>
         </label>
         <label>
           <input
@@ -64,7 +121,7 @@ function Entries({ catalog }: { catalog: CatalogView }) {
             checked={onlyPlaceable}
             onChange={(event) => {
               setOnlyPlaceable(event.target.checked);
-              setLimit(PAGE);
+              restart();
             }}
           />
           只看可摆放
@@ -74,11 +131,17 @@ function Entries({ catalog }: { catalog: CatalogView }) {
       {found.length === 0 ? (
         <p className="pl-app-empty">没有符合条件的条目，换个词试试。</p>
       ) : (
-        <div className="pl-app-scroll" tabIndex={0} role="region" aria-label="素材条目">
-          <table className="pl-app-table">
+        <div
+          ref={rows.ref}
+          className="pl-app-scroll pl-app-entries"
+          tabIndex={0}
+          role="region"
+          aria-label="素材条目"
+        >
+          <table className="pl-app-table" aria-rowcount={found.length + 1}>
             <thead>
-              <tr>
-                <th scope="col">名称</th>
+              <tr aria-rowindex={1}>
+                <th scope="col">名称和编号</th>
                 <th scope="col">分类</th>
                 <th scope="col" className="pl-app-num">
                   尺寸（宽 × 高 × 深）
@@ -89,29 +152,51 @@ function Entries({ catalog }: { catalog: CatalogView }) {
               </tr>
             </thead>
             <tbody>
-              {found.slice(0, limit).map((e) => (
-                <tr key={e.id}>
+              <Gap rows={rows.first} />
+              {found.slice(rows.first, rows.end).map((e, i) => (
+                <tr key={e.id} aria-rowindex={rows.first + i + 2}>
                   <th scope="row">
-                    {e.name}
-                    {e.disambiguation && `（${e.disambiguation}）`} <code>{e.id}</code>
+                    <span className="pl-app-entry">
+                      {icons && (
+                        <AssetIcon icons={icons} assetKey={e.assetKey}>
+                          {e.placeable ? (
+                            <Footprint size={{ x: e.placeable.size[0], z: e.placeable.size[2] }} />
+                          ) : (
+                            <span className="pl-asset-icon pl-app-no-icon" />
+                          )}
+                        </AssetIcon>
+                      )}
+                      <span className="pl-app-entry-name" title={fullName(e)}>
+                        {fullName(e)}
+                      </span>{" "}
+                      <code>{e.id}</code>
+                    </span>
                   </th>
-                  <td>{e.category ?? "未分类"}</td>
+                  <td>{e.category ?? UNSORTED}</td>
                   <td className="pl-app-num">{e.placeable ? size(e.placeable.size) : "不可摆放"}</td>
                   <td>{acquisitionLabel(e.acquisitionStatus)}</td>
                   <td>{e.placeable && verificationLabel(e.placeable.verification)}</td>
                   <td>{e.placeable && autoBuildLabel(e.placeable)}</td>
                 </tr>
               ))}
+              <Gap rows={found.length - rows.end} />
             </tbody>
           </table>
         </div>
       )}
-      {found.length > limit && (
-        <button type="button" className="pl-app-button" onClick={() => setLimit(limit + PAGE)}>
-          再显示 {count(Math.min(PAGE, found.length - limit))} 条
-        </button>
-      )}
     </section>
+  );
+}
+
+const fullName = (e: CatalogEntry) => (e.disambiguation ? `${e.name}（${e.disambiguation}）` : e.name);
+
+/** 没有渲染的行留出同样的高度，滚动条长度才正确。 */
+function Gap({ rows }: { rows: number }) {
+  if (rows === 0) return null;
+  return (
+    <tr aria-hidden="true">
+      <td className="pl-app-gap" colSpan={6} style={{ height: rows * ROW }} />
+    </tr>
   );
 }
 

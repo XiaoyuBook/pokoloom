@@ -44,6 +44,8 @@ export interface CatalogView {
 
 export interface CatalogEntry {
   id: string;
+  /** 素材包按它对应外观和图标。 */
+  assetKey: string;
   name: string;
   disambiguation: string | null;
   category: string | null;
@@ -122,6 +124,14 @@ export type SaveOutcome =
   | { status: "saved"; workspace: Workspace }
   | { status: "cancelled" }
   | { status: "failed"; failure: Failure };
+
+/** 恢复上次内容的结果。目录要用 `getSnapshot` 取，素材包给出读取用的编号。 */
+export interface Restored {
+  /** 后端现在有没有打开的素材目录。 */
+  catalog: boolean;
+  pack: number | null;
+  problems: { kind: "catalog" | "pack"; failure: Failure }[];
+}
 
 export type FileKind = "catalog" | "blueprint";
 

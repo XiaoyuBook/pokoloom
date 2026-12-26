@@ -1,11 +1,15 @@
 import type { Check } from "../api";
 import { FileOpener } from "../components/FileOpener";
+import { NoticeView } from "../components/NoticeView";
+import { PackOpener } from "../components/PackOpener";
 import { count } from "../format";
 import { ROUTES, href } from "../routes";
 import type { WorkspaceState } from "../useWorkspace";
 
 export function HomePage({ files }: { files: WorkspaceState }) {
   const { catalog, blueprint } = files.workspace;
+  const { restoreFailed } = files;
+  const packNotice = files.notices.pack;
   return (
     <>
       <p className="pl-app-lead">
@@ -26,6 +30,9 @@ export function HomePage({ files }: { files: WorkspaceState }) {
             <p>记录每种物件的尺寸、角度和配方，校验蓝图时要用到。</p>
           )}
           <FileOpener kind="catalog" files={files} />
+          {/* 启动时没能恢复，要在第一眼看到的页面上说明。 */}
+          {restoreFailed && <NoticeView notice={restoreFailed} what="没有恢复上次打开的内容" />}
+          {(restoreFailed || (packNotice && packNotice.type !== "cancelled")) && <PackOpener files={files} />}
         </li>
         <li>
           <h3>蓝图</h3>

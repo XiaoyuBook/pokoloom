@@ -6,12 +6,14 @@
 //! - 关闭门禁通过 `Gamepad::set_close_gate` 同步到无锁原子位，因此等待前端核对或弹出关闭提示期间
 //!   均不持有任何设备锁，急停始终立即可用。
 
-use crate::asset_pack::AssetPack;
+use crate::asset_pack::{AssetPack, Packs};
 use crate::capture::{self, Capture, SourceGroup, Wanted};
 use crate::close::{CloseGuard, CloseRequest};
 use crate::error_codes::DesktopIssueCode;
 use crate::gamepad::{Attached, DeviceKind, Gamepad, Mode, Release, Submitted, Unreleased, View};
+use crate::recent::{Loaded, Pending, Problem, Recent};
 use crate::workspace::{Failure, OpenOutcome, SaveOutcome, Workspace};
+use serde::Serialize;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -115,13 +117,6 @@ fn close_warning_for(Unreleased { port, report }: &Unreleased, action: CloseActi
         button,
     }
 }
-/// 当前素材包。每次选择都换一个编号，界面拿旧编号读不到新文件夹。
-#[derive(Default)]
-struct PackSlot {
-    id: u32,
-    pack: Option<AssetPack>,
-}
-
 struct CloseState {
     guard: CloseGuard,
     pending_window: Option<Arc<dyn Closing>>,
@@ -146,11 +141,26 @@ impl CloseState {
     }
 }
 
+/// 恢复上次内容的结果。目录要用 `Workspace::snapshot` 取。
+#[derive(Debug, PartialEq, Eq, Serialize)]
+pub struct Restored {
+    /// 现在有没有打开的素材目录。
+    pub catalog: bool,
+    /// 正在用的素材包编号。
+    pub pack: Option<u32>,
+    pub problems: Vec<Problem>,
+}
+
+/// 同时需要几把锁时，按 `workspace`、`recent`、`packs` 的顺序取。
+/// 手柄、采集和关闭流程都不碰这三把锁，读盘再慢也不会挡住急停和关窗。
 pub struct Shell {
     pub gamepad: Gamepad,
     pub capture: Capture,
     workspace: Mutex<Workspace>,
-    pack: Mutex<PackSlot>,
+    recent: Mutex<Recent>,
+    packs: Mutex<Packs>,
+    /// 恢复期间一直持有，只用于恢复。界面刷新后再次询问时，等这一次读完。
+    restoring: Mutex<()>,
     close: Mutex<CloseState>,
 }
 
@@ -208,7 +218,9 @@ impl Shell {
             gamepad,
             capture,
             workspace: Mutex::default(),
-            pack: Mutex::default(),
+            recent: Mutex::default(),
+            packs: Mutex::default(),
+            restoring: Mutex::default(),
             close: Mutex::new(CloseState::new(check_timeout)),
         }
     }
@@ -229,11 +241,22 @@ impl Shell {
         let _rest = self.gamepad.rest()?;
         Ok(show())
     }
-    pub fn open(
+    /// 打开后记住位置，下次启动时恢复。
+    pub fn open_catalog(&self, dialogs: &impl Dialogs) -> Result<OpenOutcome, String> {
+        self.open(dialogs, "打开素材目录", |workspace, path| {
+            workspace.open_catalog(path)?;
+            lock(&self.recent).remember_catalog(path);
+            Ok(())
+        })
+    }
+    pub fn open_blueprint(&self, dialogs: &impl Dialogs) -> Result<OpenOutcome, String> {
+        self.open(dialogs, "打开蓝图", Workspace::open_blueprint)
+    }
+    fn open(
         &self,
         dialogs: &impl Dialogs,
         title: &str,
-        load: fn(&mut Workspace, &Path) -> Result<(), Failure>,
+        load: impl FnOnce(&mut Workspace, &Path) -> Result<(), Failure>,
     ) -> Result<OpenOutcome, String> {
         let path = match self.modal(|| dialogs.pick_json(title)) {
             Ok(picked) => picked?,
@@ -285,7 +308,8 @@ impl Shell {
             Err(failure) => SaveOutcome::Failed { failure },
         })
     }
-    /// 返回之后读取要用的编号；取消时返回空，失败时返回错误码。
+    /// 返回读取要用的编号；取消时返回空，失败时返回错误码。
+    /// 清单由界面核对，核对通过并调用 `keep_asset_pack` 之前，原来的素材包继续使用。
     pub fn open_asset_pack(&self, dialogs: &impl Dialogs) -> Result<Option<u32>, String> {
         let picked = self.modal(|| dialogs.pick_folder("选择素材包文件夹"))?;
         let Some(folder) = picked.map_err(|_| DesktopIssueCode::PackNotReadable.as_str())? else {
@@ -293,14 +317,54 @@ impl Shell {
         };
         let pack =
             AssetPack::open(&folder).map_err(|_| DesktopIssueCode::PackNotReadable.as_str())?;
-        let mut slot = lock(&self.pack);
-        slot.id += 1;
-        slot.pack = Some(pack);
-        Ok(Some(slot.id))
+        Ok(Some(lock(&self.packs).offer(pack, folder)))
     }
+
+    // ---- 素材包与上次的内容 ----
+
+    /// 换上刚选的素材包，并在下次启动时恢复。
+    pub fn keep_asset_pack(&self, id: u32) -> Result<(), &'static str> {
+        let mut recent = lock(&self.recent);
+        let folder = lock(&self.packs)
+            .keep(id)
+            .ok_or(DesktopIssueCode::PackNotReadable.as_str())?;
+        recent.remember_pack(Some(&folder));
+        Ok(())
+    }
+    /// 停用并忘记，下次启动也不再读取。
+    pub fn close_asset_pack(&self) {
+        let mut recent = lock(&self.recent);
+        lock(&self.packs).close();
+        recent.remember_pack(None);
+    }
+    /// 正在用的或刚选的素材包，其他编号都读不到。
     pub fn asset_pack(&self, id: u32) -> Option<AssetPack> {
-        let slot = lock(&self.pack);
-        slot.pack.clone().filter(|_| slot.id == id)
+        lock(&self.packs).get(id)
+    }
+    /// 记录放在这个文件夹里。要在界面开始使用之前设好；为空时只在本次运行中有效。
+    pub fn remember_in(&self, folder: Option<PathBuf>) {
+        *lock(&self.recent) = Recent::load(folder);
+    }
+    /// 每次运行只读取一次，界面刷新后再调用得到同样的结果。
+    pub fn restore_recent(&self) -> Restored {
+        self.restore_with(Pending::load)
+    }
+    /// 位置可能在很慢的磁盘或网络上，`load` 期间不持有别的操作要用的锁。
+    pub fn restore_with(&self, load: impl FnOnce(Pending) -> Loaded) -> Restored {
+        let _turn = lock(&self.restoring);
+        let pending = lock(&self.recent).begin();
+        let loaded = pending.map(load);
+        let mut workspace = self.workspace();
+        let mut recent = lock(&self.recent);
+        let mut packs = lock(&self.packs);
+        if let Some(pack) = loaded.and_then(|loaded| recent.finish(loaded, &mut workspace)) {
+            packs.restore(pack);
+        }
+        Restored {
+            catalog: workspace.has_catalog(),
+            pack: packs.current(),
+            problems: recent.problems().to_vec(),
+        }
     }
 
     // ---- 受关闭门禁约束的手柄生命周期入口 ----
