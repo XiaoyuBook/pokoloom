@@ -261,12 +261,22 @@ pub struct LatestFrameHub {
 impl LatestFrameHub {
     /// 建立代数为 1 的空总线。容量为同一时刻在池内保留的最多帧数。
     pub fn new(pin_capacity: NonZeroUsize) -> Self {
+        Self::new_at(pin_capacity, Instant::now())
+    }
+
+    /// 内部测试辅助：以调用方指定的初始单调时刻建立空总线，用于确定性时钟测试。
+    #[doc(hidden)]
+    pub fn new_at_for_test(pin_capacity: NonZeroUsize, now: Instant) -> Self {
+        Self::new_at(pin_capacity, now)
+    }
+
+    fn new_at(pin_capacity: NonZeroUsize, now: Instant) -> Self {
         Self {
             snapshot: ArcSwap::from_pointee(Snapshot {
                 generation: 1,
                 current: None,
                 pending: None,
-                updated: Instant::now(),
+                updated: now,
                 phase: Phase::Idle,
                 source_fault: Arc::default(),
             }),
@@ -711,15 +721,42 @@ impl LatestFrameHub {
         jpeg: Arc<[u8]>,
         decode_counter: Option<Arc<AtomicU64>>,
     ) -> Result<(), VideoError> {
+        self.publish_pending_jpeg_at_for_test(
+            generation,
+            seq,
+            crate::monotonic_ms(),
+            Instant::now(),
+            width,
+            height,
+            jpeg,
+            decode_counter,
+        )
+    }
+
+    /// 内部测试辅助：按调用方指定的采集毫秒与接收时刻发布待按需解码的 MJPG，消除墙钟抖动。
+    #[doc(hidden)]
+    #[allow(clippy::too_many_arguments)]
+    pub fn publish_pending_jpeg_at_for_test(
+        &self,
+        generation: u64,
+        seq: u64,
+        captured_at_ms: u64,
+        received: Instant,
+        width: u32,
+        height: u32,
+        jpeg: Arc<[u8]>,
+        decode_counter: Option<Arc<AtomicU64>>,
+    ) -> Result<(), VideoError> {
         let mut pending = PendingJpeg::new(
             "test-mjpg",
             seq,
             generation,
-            crate::monotonic_ms(),
+            captured_at_ms,
             width,
             height,
             jpeg,
         );
+        let _ = pending.received.set(received);
         pending.decode_counter = decode_counter;
         self.publish_pending(Arc::new(pending))
     }

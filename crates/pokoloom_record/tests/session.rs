@@ -2249,3 +2249,96 @@ fn unconfirmed_release_with_tainted_manifest_preserves_error_and_redacts_raw_val
         let _ = fs::remove_dir_all(&out);
     }
 }
+
+/// #49 Defect 2: Windows permanent lock on `manifest.json` (no `FILE_SHARE_DELETE`)
+/// must return non-zero (`FAILED`) and clean up `manifest.json.tmp`; a stale
+/// regular `manifest.json.tmp` must recover cleanly to `Complete` and exit `0`.
+#[test]
+fn defect2_stale_tmp_recovers_and_windows_manifest_lock_returns_failed() {
+    // 1) Stale regular `manifest.json.tmp` created before finalize -> still commits `Complete`!
+    {
+        let out = temp_out("defect2_stale_tmp_session");
+        let limits = controller_limits();
+        let config = base_config(out.clone(), Route::Controller, limits);
+        let link = SimLink::realtime(Duration::from_millis(15));
+        let stale_dir = out.clone();
+
+        let code = run_session(
+            config,
+            open_sim_video(VideoFault::None),
+            move || {
+                fs::write(stale_dir.join("manifest.json.tmp"), b"stale").unwrap();
+                InputPort::connect_with(
+                    ConnectOptions {
+                        device: DeviceKind::TwinJoy,
+                        port: "sim".into(),
+                        route: Route::Controller,
+                        limits,
+                    },
+                    link.transport(),
+                    link,
+                )
+            },
+            open_default_recorder,
+            CommandSource::Commands(vec!["wait 40".into(), "quit".into()]),
+            Interrupt::default(),
+        );
+        assert_eq!(code, 0, "stale regular manifest.json.tmp must recover");
+        assert_eq!(read_manifest(&out).unwrap().status, SessionStatus::Complete);
+        assert!(!out.join("manifest.json.tmp").exists());
+        let _ = fs::remove_dir_all(&out);
+    }
+
+    // 2) Windows: permanent lock on manifest.json without FILE_SHARE_DELETE ->
+    //    must return FAILED (non-zero) and leave no manifest.json.tmp behind.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+
+        let out = temp_out("defect2_win_lock_session");
+        let limits = controller_limits();
+        let config = base_config(out.clone(), Route::Controller, limits);
+        let link = SimLink::realtime(Duration::from_millis(15));
+        let lock_dir = out.clone();
+        let held: Arc<Mutex<Option<fs::File>>> = Arc::new(Mutex::new(None));
+        let held_for_connect = held.clone();
+
+        let code = run_session(
+            config,
+            open_sim_video(VideoFault::None),
+            move || {
+                let file = fs::OpenOptions::new()
+                    .read(true)
+                    .share_mode(FILE_SHARE_READ)
+                    .open(lock_dir.join("manifest.json"))
+                    .unwrap();
+                *held_for_connect.lock().unwrap() = Some(file);
+                InputPort::connect_with(
+                    ConnectOptions {
+                        device: DeviceKind::TwinJoy,
+                        port: "sim".into(),
+                        route: Route::Controller,
+                        limits,
+                    },
+                    link.transport(),
+                    link,
+                )
+            },
+            open_default_recorder,
+            CommandSource::Commands(vec!["wait 40".into(), "quit".into()]),
+            Interrupt::default(),
+        );
+        held.lock().unwrap().take();
+
+        assert_eq!(
+            code, FAILED,
+            "permanent Windows manifest lock must return FAILED"
+        );
+        assert!(
+            !out.join("manifest.json.tmp").exists(),
+            "failed rename must clean up manifest.json.tmp"
+        );
+        let _ = fs::remove_dir_all(&out);
+    }
+}

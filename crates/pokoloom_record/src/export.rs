@@ -13,7 +13,11 @@ use vision_ops::pixel::{ImageView, PixelFormat as VisionPixelFormat, Plane as Vi
 
 pub const MAX_EXPORT_WINDOW_MS: u64 = 30_000;
 pub const MAX_EXPORT_FRAMES: usize = 300;
-pub const MAX_EXPORT_BYTES: u64 = 256 * 1024 * 1024;
+// 1920x1080 worst-case incompressible RGB8 PNG is ~5.93 MiB/frame (~7.91 MiB RGBA8).
+// Default export (--before-ms 1000 --after-ms 1000) at 60 fps spans ~121-151 frames
+// (~718-896 MiB RGB8 noise, ~957 MiB RGBA8 noise at 121 frames), so 1 GiB covers
+// default 1080p60 even in worst-case noise while still capping runaway exports.
+pub const MAX_EXPORT_BYTES: u64 = 1024 * 1024 * 1024;
 pub const MAX_EVENT_LINE_BYTES: usize = 16 * 1024;
 type FieldRule = (&'static str, fn(&serde_json::Value) -> bool);
 
@@ -573,6 +577,14 @@ pub fn export_action(
     export_window_with_anchor(dir, from, to, anchor, anchor_source, output.as_ref())
 }
 
+fn format_export_too_large_error(written_bytes: u64, max_bytes: u64) -> String {
+    let written_mib = written_bytes as f64 / (1024.0 * 1024.0);
+    let limit_mib = max_bytes as f64 / (1024.0 * 1024.0);
+    format!(
+        "导出体积超限：当前已导出 {written_bytes} 字节（约 {written_mib:.1} MiB），上限 {max_bytes} 字节（{limit_mib:.1} MiB）；请缩小时间范围（按动作导出调小 --before-ms / --after-ms，按时间导出缩短 --from-ms / --to-ms）"
+    )
+}
+
 fn export_window_with_anchor(
     dir: &Path,
     from: u64,
@@ -580,6 +592,26 @@ fn export_window_with_anchor(
     anchor: u64,
     anchor_source: AnchorSource,
     target: &Path,
+) -> io::Result<Recovery> {
+    export_window_with_anchor_and_limit(
+        dir,
+        from,
+        to,
+        anchor,
+        anchor_source,
+        target,
+        MAX_EXPORT_BYTES,
+    )
+}
+
+fn export_window_with_anchor_and_limit(
+    dir: &Path,
+    from: u64,
+    to: u64,
+    anchor: u64,
+    anchor_source: AnchorSource,
+    target: &Path,
+    max_bytes: u64,
 ) -> io::Result<Recovery> {
     if to < from || to - from > MAX_EXPORT_WINDOW_MS {
         return Err(io::Error::new(
@@ -674,10 +706,10 @@ fn export_window_with_anchor(
             let file_name = frame_filename(frame, anchor);
             let image_bytes = write_frame(&partial, frame, &file_name)?;
             written_bytes = written_bytes.saturating_add(image_bytes);
-            if written_bytes > MAX_EXPORT_BYTES {
+            if written_bytes > max_bytes {
                 return Err(io::Error::new(
                     io::ErrorKind::InvalidData,
-                    "export too large",
+                    format_export_too_large_error(written_bytes, max_bytes),
                 ));
             }
             let gap_before = gap.map_or(0, |g| g.missing_count);
@@ -831,17 +863,32 @@ fn write_frame(dir: &Path, frame: &StreamFrame, file_name: &str) -> io::Result<u
     let mut encoded = Vec::new();
     let encoder = image::codecs::png::PngEncoder::new_with_quality(
         &mut encoded,
-        image::codecs::png::CompressionType::Fast,
-        image::codecs::png::FilterType::NoFilter,
+        image::codecs::png::CompressionType::Level(1),
+        image::codecs::png::FilterType::Paeth,
     );
-    image::ImageEncoder::write_image(
-        encoder,
-        &rgba,
-        raw.width,
-        raw.height,
-        image::ExtendedColorType::Rgba8,
-    )
-    .map_err(io::Error::other)?;
+    if rgba.chunks_exact(4).all(|px| px[3] == 255) {
+        let mut rgb = Vec::with_capacity(rgba.len() / 4 * 3);
+        for px in rgba.chunks_exact(4) {
+            rgb.extend_from_slice(&px[..3]);
+        }
+        image::ImageEncoder::write_image(
+            encoder,
+            &rgb,
+            raw.width,
+            raw.height,
+            image::ExtendedColorType::Rgb8,
+        )
+        .map_err(io::Error::other)?;
+    } else {
+        image::ImageEncoder::write_image(
+            encoder,
+            &rgba,
+            raw.width,
+            raw.height,
+            image::ExtendedColorType::Rgba8,
+        )
+        .map_err(io::Error::other)?;
+    }
     file.write_all(&encoded)?;
     file.flush()?;
     Ok(encoded.len() as u64)
@@ -876,5 +923,191 @@ mod tests {
             line.is_empty(),
             "first chunk > MAX_EVENT_LINE_BYTES leaves line empty, requiring oversized check before eof && line.is_empty()"
         );
+    }
+
+    #[test]
+    fn max_export_bytes_covers_1080p60_default_window_worst_case_and_stays_finite() {
+        let rgb8_1080p_worst_case = 1920u64 * 1080 * 3 + 64 * 1024;
+        let rgba8_1080p_worst_case = 1920u64 * 1080 * 4 + 64 * 1024;
+        // Default --before-ms 1000 --after-ms 1000 at 60 fps is ~121 frames (up to ~151 with 500ms hold).
+        assert!(MAX_EXPORT_BYTES >= rgb8_1080p_worst_case * 151);
+        assert!(MAX_EXPORT_BYTES >= rgba8_1080p_worst_case * 121);
+        // Must remain a finite ceiling below MAX_EXPORT_FRAMES of worst-case 1080p noise.
+        assert!(MAX_EXPORT_BYTES < rgb8_1080p_worst_case * MAX_EXPORT_FRAMES as u64);
+    }
+
+    #[test]
+    fn property_export_byte_limit_reports_sizes_guidance_and_cleans_up() {
+        use std::sync::Arc;
+        use video_hub::{
+            InputRoute, PlaneLayout, RawFrame, RecordedFrame, RecordedPayload, RecordingManifest,
+            SessionStatus, SuiteTier,
+            recording::{write_frame_record, write_stream_header},
+        };
+
+        let scratch = std::env::temp_dir().join(format!(
+            "pokoloom_export_limit_prop_{}_{}",
+            std::process::id(),
+            EXPORT_NONCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&scratch);
+        fs::create_dir_all(&scratch).unwrap();
+
+        let (w, h) = (128u32, 96u32);
+        let raw_len = (w * h * 4) as usize;
+        let mut noise = vec![0u8; raw_len];
+        let mut s = 0xD1B5_4A32_D192_ED03u64;
+        for px in noise.chunks_exact_mut(4) {
+            s ^= s << 13;
+            s ^= s >> 7;
+            s ^= s << 17;
+            px[0] = (s & 0xFF) as u8;
+            px[1] = ((s >> 8) & 0xFF) as u8;
+            px[2] = ((s >> 16) & 0xFF) as u8;
+            px[3] = 255;
+        }
+        let noise = Arc::new(noise);
+
+        let rec_dir = scratch.join("rec");
+        fs::create_dir_all(&rec_dir).unwrap();
+        let mut frames = File::create(rec_dir.join("frames.bin")).unwrap();
+        write_stream_header(&mut frames).unwrap();
+        let mut pack = Vec::new();
+        for seq in 1..=6u64 {
+            let raw = RawFrame {
+                source_id: "synthetic".into(),
+                frame_id: seq,
+                frame_seq: seq,
+                video_generation: 1,
+                captured_at_ms: seq * 16,
+                width: w,
+                height: h,
+                pixel_format: PixelFormat::Rgba8,
+                planes: vec![PlaneLayout {
+                    offset: 0,
+                    stride: (w * 4) as usize,
+                }],
+                bytes: noise.clone(),
+            };
+            write_frame_record(
+                &mut frames,
+                &RecordedFrame {
+                    source_id: "synthetic".into(),
+                    video_generation: 1,
+                    frame_id: seq,
+                    frame_seq: seq,
+                    captured_at_ms: seq * 16,
+                    width: w,
+                    height: h,
+                    payload: RecordedPayload::Raw(Arc::new(raw)),
+                },
+                &mut pack,
+            )
+            .unwrap();
+        }
+        frames.flush().unwrap();
+        let file_bytes = fs::metadata(rec_dir.join("frames.bin")).unwrap().len();
+        let mut manifest = RecordingManifest::new(
+            "limit-prop",
+            "synthetic",
+            InputRoute::Gamepad,
+            SuiteTier::MustPass,
+        );
+        manifest.status = SessionStatus::Complete;
+        manifest.written_frames = 6;
+        manifest.frames_file_bytes = file_bytes;
+        fs::write(
+            rec_dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        // Measure actual compressed export size for 6 noisy frames first.
+        let baseline = scratch.join("baseline");
+        export_window_with_anchor_and_limit(
+            &rec_dir,
+            0,
+            200,
+            0,
+            AnchorSource::WindowStart,
+            &baseline,
+            MAX_EXPORT_BYTES,
+        )
+        .unwrap();
+        let total_png_bytes: u64 = fs::read_dir(baseline.join("frames"))
+            .unwrap()
+            .map(|e| e.unwrap().metadata().unwrap().len())
+            .sum();
+        assert!(total_png_bytes > 0);
+
+        // Property: for any limit strictly below total_png_bytes, export MUST fail
+        // with actual bytes, limit bytes, window-shrinking guidance, and leave
+        // neither target nor any partial directory behind.
+        for (idx, cap) in [
+            1u64,
+            total_png_bytes / 4,
+            total_png_bytes / 2,
+            total_png_bytes - 1,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let out_parent = scratch.join(format!("case_{idx}"));
+            fs::create_dir_all(&out_parent).unwrap();
+            let target = out_parent.join("exported");
+            let err = export_window_with_anchor_and_limit(
+                &rec_dir,
+                0,
+                200,
+                0,
+                AnchorSource::WindowStart,
+                &target,
+                cap,
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), io::ErrorKind::InvalidData, "cap={cap}");
+            let msg = err.to_string();
+            assert!(
+                msg.contains(&cap.to_string()),
+                "error must include limit bytes ({cap}): {msg}"
+            );
+            assert!(
+                msg.contains("MiB"),
+                "error must include human-readable MiB sizes: {msg}"
+            );
+            assert!(
+                msg.contains("--before-ms") && msg.contains("--after-ms"),
+                "error must explain how to shrink action window: {msg}"
+            );
+            assert!(
+                msg.contains("--from-ms") && msg.contains("--to-ms"),
+                "error must explain how to shrink time window: {msg}"
+            );
+            assert!(!target.exists(), "failed export must not leave target dir");
+            let leftovers: Vec<_> = fs::read_dir(&out_parent)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+                .collect();
+            assert!(
+                leftovers.is_empty(),
+                "failed export left partial artifacts behind: {leftovers:?}"
+            );
+        }
+
+        // Exact boundary: limit == total_png_bytes MUST succeed.
+        let exact_out = scratch.join("exact_ok");
+        export_window_with_anchor_and_limit(
+            &rec_dir,
+            0,
+            200,
+            0,
+            AnchorSource::WindowStart,
+            &exact_out,
+            total_png_bytes,
+        )
+        .unwrap();
+        assert!(exact_out.join("manifest.json").is_file());
+
+        let _ = fs::remove_dir_all(&scratch);
     }
 }

@@ -59,12 +59,14 @@ fn raw_rgba_frame(generation: u64, seq: u64, at_ms: u64, fill: u8) -> Arc<RawFra
 #[test]
 fn hundred_pending_mjpg_frames_persist_in_short_window_with_zero_decodes() {
     let dir = temp_dir("mjpg_100_zero_decode");
-    // 预先生成 100 帧合成 MJPG，确保发布循环本身严格落在 < 250ms 的短窗内（不触及 SPEC-06 存活探查周期）。
     let expected_jpegs: Vec<Arc<[u8]>> = (1..=100u64)
         .map(|seq| LatestFrameHub::encode_test_jpeg(64, 48, seq as u8))
         .collect();
 
-    let hub = LatestFrameHub::new(NonZeroUsize::new(4).unwrap());
+    // 使用可控单调时刻锚定总线起点与每帧接收时刻：100 帧逻辑跨度固定为 200ms (< 250ms SPEC-06 探查周期)，
+    // 不依赖真实墙钟耗时，避免高负载下因调度抖动误触发存活探查解码。
+    let start = Instant::now();
+    let hub = LatestFrameHub::new_at_for_test(NonZeroUsize::new(4).unwrap(), start);
     let generation = hub.generation();
 
     // 显式给足 100 帧以上缓冲预算，确保无背压且零队列锁争用。
@@ -84,9 +86,12 @@ fn hundred_pending_mjpg_frames_persist_in_short_window_with_zero_decodes() {
     let decode_counter = Arc::new(AtomicU64::new(0));
     for (idx, jpeg) in expected_jpegs.iter().enumerate() {
         let seq = (idx + 1) as u64;
-        hub.publish_pending_jpeg_for_test(
+        let offset_ms = seq * 2;
+        hub.publish_pending_jpeg_at_for_test(
             generation,
             seq,
+            1000 + offset_ms,
+            start + Duration::from_millis(offset_ms),
             64,
             48,
             jpeg.clone(),
@@ -134,6 +139,54 @@ fn hundred_pending_mjpg_frames_persist_in_short_window_with_zero_decodes() {
     }
     assert_eq!(count, 100);
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn pending_mjpg_liveness_probe_respects_controlled_250ms_boundary() {
+    let start = Instant::now();
+    let hub = LatestFrameHub::new_at_for_test(NonZeroUsize::new(2).unwrap(), start);
+    let generation = hub.generation();
+    let decode_counter = Arc::new(AtomicU64::new(0));
+    let jpeg = LatestFrameHub::encode_test_jpeg(32, 24, 7);
+
+    // 249ms 仍在短窗内：不触发存活探查解码。
+    hub.publish_pending_jpeg_at_for_test(
+        generation,
+        1,
+        1000,
+        start + Duration::from_millis(100),
+        32,
+        24,
+        jpeg.clone(),
+        Some(decode_counter.clone()),
+    )
+    .unwrap();
+    hub.publish_pending_jpeg_at_for_test(
+        generation,
+        2,
+        1249,
+        start + Duration::from_millis(249),
+        32,
+        24,
+        jpeg.clone(),
+        Some(decode_counter.clone()),
+    )
+    .unwrap();
+    assert_eq!(decode_counter.load(Ordering::Acquire), 0);
+
+    // 到达 250ms 边界：触发一次 SPEC-06 存活探查解码（证明受控时钟走真实探查逻辑）。
+    hub.publish_pending_jpeg_at_for_test(
+        generation,
+        3,
+        1250,
+        start + Duration::from_millis(250),
+        32,
+        24,
+        jpeg,
+        Some(decode_counter.clone()),
+    )
+    .unwrap();
+    assert_eq!(decode_counter.load(Ordering::Acquire), 1);
 }
 
 #[test]
@@ -845,4 +898,85 @@ fn monitor_stats_and_observed_video_remain_responsive_while_writer_stalls() {
     }
     thread::sleep(Duration::from_millis(50));
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// Minimal counterexample for #49 Defect 2:
+/// 1) A leftover regular `manifest.json.tmp` file must not prevent committing
+///    the final manifest state (`Complete`/`Failed`).
+/// 2) When manifest commit fails permanently (e.g. target locked on Windows
+///    without `FILE_SHARE_DELETE`), `manifest.json.tmp` must be cleaned up
+///    instead of being leaked on disk.
+#[test]
+fn repro_defect2_stale_tmp_file_recovers_and_failed_rename_cleans_tmp() {
+    // Part 1: leftover regular `manifest.json.tmp` must not leave manifest stuck at `Recording`.
+    {
+        let dir = temp_dir("defect2_stale_tmp");
+        let recorder = BoundedRecorder::open_dir(
+            &dir,
+            RecordingManifest::new("stale", "test", InputRoute::Gamepad, SuiteTier::MustPass),
+            RecordingLimits::default(),
+            None,
+        )
+        .unwrap();
+        let hub = LatestFrameHub::new(NonZeroUsize::new(1).unwrap());
+        let guard = hub.attach_recorder(1, &recorder).unwrap();
+        hub.publish(raw_rgba_frame(1, 1, 10, 1)).unwrap();
+        drop(guard);
+
+        // Simulate a leftover temp file from an earlier aborted commit.
+        std::fs::write(dir.join("manifest.json.tmp"), b"stale partial").unwrap();
+
+        let stats = recorder
+            .finish_bounded(Duration::from_secs(2), |_| {})
+            .expect("stale regular manifest.json.tmp must not block commit");
+        assert_eq!(stats.written_frames, 1);
+        assert_eq!(
+            read_manifest(&dir).unwrap().status,
+            video_hub::SessionStatus::Complete
+        );
+        assert!(!dir.join("manifest.json.tmp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // Part 2 (Windows): holding `manifest.json` open without `FILE_SHARE_DELETE`
+    // (like AV/indexer/non-delete-sharing readers) blocks `MoveFileExW`.
+    // Permanent lock must return Err AND clean up `manifest.json.tmp`.
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        const FILE_SHARE_READ: u32 = 0x0000_0001;
+
+        let dir = temp_dir("defect2_win_lock");
+        let recorder = BoundedRecorder::open_dir(
+            &dir,
+            RecordingManifest::new("winlock", "test", InputRoute::Gamepad, SuiteTier::MustPass),
+            RecordingLimits::default(),
+            None,
+        )
+        .unwrap();
+        let hub = LatestFrameHub::new(NonZeroUsize::new(1).unwrap());
+        let guard = hub.attach_recorder(1, &recorder).unwrap();
+        hub.publish(raw_rgba_frame(1, 1, 10, 1)).unwrap();
+        drop(guard);
+
+        // Hold manifest.json open without FILE_SHARE_DELETE.
+        let lock_handle = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ)
+            .open(dir.join("manifest.json"))
+            .unwrap();
+
+        let res = recorder.finish_bounded(Duration::from_secs(2), |_| {});
+        drop(lock_handle);
+
+        assert!(
+            res.is_err(),
+            "permanent Windows lock on manifest.json must return Err"
+        );
+        assert!(
+            !dir.join("manifest.json.tmp").exists(),
+            "failed rename must clean up manifest.json.tmp"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
