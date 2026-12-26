@@ -12,7 +12,9 @@ use input_port::{
     session::{Fault as InputFault, StopResult},
     sim::{Injection, SimLink, SimSerialTransport},
 };
-use pokoloom_record::{CommandSource, SessionConfig, assert_sanitized, export_action, run_session};
+use pokoloom_record::{
+    CommandSource, SessionConfig, assert_sanitized, export_action, export_window, run_session,
+};
 use serde_json::Value;
 use std::{
     fs,
@@ -189,6 +191,45 @@ fn read_events(dir: &Path) -> Vec<Value> {
         .collect()
 }
 
+/// Verifies that every event written by `session.rs` passes the export schema
+/// whitelist without stripping or dropping fields (`EVENTS_TRUNCATED: false`).
+fn assert_export_preserves_all_events(dir: &Path, label: &str) {
+    let events = read_events(dir);
+    assert!(!events.is_empty(), "{label}: expected recorded events");
+    let min_at = events
+        .iter()
+        .filter_map(|e| e["at_ms"].as_u64())
+        .min()
+        .unwrap_or(0);
+    let max_at = events
+        .iter()
+        .filter_map(|e| e["at_ms"].as_u64())
+        .max()
+        .unwrap_or(min_at);
+    let from = min_at;
+    let to = max_at.max(min_at + 1);
+    let exp = temp_out(&format!("exp_check_{label}"));
+    export_window(dir, from, to, &exp).unwrap();
+    let summary = fs::read_to_string(exp.join("summary.txt")).unwrap();
+    assert!(
+        summary.contains("EVENTS_TRUNCATED: false"),
+        "{label}: export truncated events (writer/export whitelist drift?)\n{summary}"
+    );
+    let exported_events: Vec<Value> = fs::read_to_string(exp.join("timeline.jsonl"))
+        .unwrap()
+        .lines()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| serde_json::from_str::<Value>(l).unwrap())
+        .filter(|row| row["timeline_kind"] == "event")
+        .collect();
+    assert_eq!(
+        exported_events.len(),
+        events.len(),
+        "{label}: exported event count mismatch"
+    );
+    let _ = fs::remove_dir_all(&exp);
+}
+
 /// Channel-backed byte stream so tests can drip lines asynchronously while an
 /// action is running (e.g. sending `stop` mid-`steer`).
 struct ChannelReader {
@@ -303,6 +344,7 @@ fn p0_1_stop_command_interrupts_running_action_immediately_and_blocks_queued_com
         triggered_at_ms <= receipts[0]["at_ms"].as_u64().unwrap(),
         "emergency_stop trigger time must not be later than action_receipt log time"
     );
+    assert_export_preserves_all_events(&out, "p0_1_stop");
     let _ = fs::remove_dir_all(&out);
 }
 
@@ -355,6 +397,7 @@ fn p0_1_ctrl_c_interrupts_running_action_immediately_and_blocks_queued_commands(
             .any(|e| e["kind"] == "emergency_stop" && e["source"] == "ctrl_c")
     );
     assert_eq!(read_manifest(&out).unwrap().status, SessionStatus::Failed);
+    assert_export_preserves_all_events(&out, "p0_1_ctrlc");
     let _ = fs::remove_dir_all(&out);
 }
 
@@ -401,6 +444,7 @@ fn p0_1_video_faults_interrupt_running_action_immediately() {
             accepted.iter().all(|e| e["command"] != "tap-place"),
             "queued tap-place must not execute after {name}"
         );
+        assert_export_preserves_all_events(&out, &format!("p0_1_video_{name}"));
         let _ = fs::remove_dir_all(&out);
     }
 }
@@ -631,6 +675,7 @@ fn p0_2_property_rejected_commands_halt_script_record_params_and_stay_sanitized(
                 "case {name} must record structured params"
             );
         }
+        assert_export_preserves_all_events(&out, &format!("p0_2_{name}"));
         let _ = fs::remove_dir_all(&out);
     }
 }
@@ -689,6 +734,7 @@ fn p1_3_disconnect_is_immediate_and_all_unconfirmed_paths_return_exit_3() {
             .expect("interrupted action receipt must be recorded");
         assert_eq!(receipt["outcome"], "interrupted");
         assert!(receipt["release_at_ms"].is_null());
+        assert_export_preserves_all_events(&out, "p1_3_unplug_active");
         let _ = fs::remove_dir_all(&out);
     }
 
@@ -722,6 +768,7 @@ fn p1_3_disconnect_is_immediate_and_all_unconfirmed_paths_return_exit_3() {
             .expect("connection_closed must be logged on connect failure");
         assert_eq!(closed["reason"], "fault_timeout");
         assert_eq!(closed["release"], "unconfirmed");
+        assert_export_preserves_all_events(&out, "p1_3_connect_unconfirmed");
         let _ = fs::remove_dir_all(&out);
     }
 
@@ -1019,6 +1066,7 @@ fn unreadable_stream_interrupts_running_action_and_returns_failed() {
     assert!(sent_at.elapsed() < Duration::from_secs(2));
     let manifest = read_manifest(&out).unwrap();
     assert_eq!(manifest.status, SessionStatus::Failed);
+    assert_export_preserves_all_events(&out, "unreadable");
     let _ = fs::remove_dir_all(&out);
 }
 
@@ -1159,6 +1207,7 @@ fn recording_outcome_skipped_aborts_following_actions_and_does_not_fabricate_tim
             .filter(|e| e["kind"] == "action_accepted")
             .all(|e| e["command"] != "tap-place")
     );
+    assert_export_preserves_all_events(&out, "easycon_skipped");
     let _ = fs::remove_dir_all(&out);
 }
 
@@ -1843,6 +1892,7 @@ fn easycon_mid_action_disconnect_stops_immediately_returns_3_and_marks_failed() 
     assert_eq!(receipts[0]["release"], "unconfirmed");
     assert!(receipts[0]["active_at_ms"].as_u64().is_some());
     assert!(receipts[0]["release_at_ms"].is_null());
+    assert_export_preserves_all_events(&out, "easycon_unplug_active");
     let _ = fs::remove_dir_all(&out);
 }
 
@@ -2124,5 +2174,75 @@ fn easycon_invalid_route_or_short_limits_rejected_before_connecting() {
             );
             assert!(!out.exists(), "{backend}/{name} must not create output dir");
         }
+    }
+}
+
+/// Regression (P2): If an injected `open_recorder` taints `manifest` (such as
+/// `source_id` or `conditions.commit`) AND the connection returns an
+/// `Unconfirmed` release, `finalize_recording` MUST preserve
+/// `UNCONFIRMED_RELEASE` (never overwriting it with `SESSION_FAILED`) and MUST
+/// redact every tainted free-string field so no raw sensitive value is written
+/// to `manifest.json`.
+#[test]
+fn unconfirmed_release_with_tainted_manifest_preserves_error_and_redacts_raw_values() {
+    type TaintFn = fn(&mut RecordingManifest);
+    let cases: &[(&str, TaintFn, &str)] = &[
+        (
+            "tainted_source_id",
+            |m| m.source_id = "rtsp://192.168.1.10/cam".into(),
+            "192.168.1.10",
+        ),
+        (
+            "tainted_session_id",
+            |m| m.session_id = "cu.wchusbserial1410".into(),
+            "wchusbserial1410",
+        ),
+        (
+            "tainted_commit",
+            |m| m.conditions.as_mut().unwrap().commit = "token: secret-xyz".into(),
+            "secret-xyz",
+        ),
+    ];
+
+    for (name, taint, leaked_needle) in cases {
+        let out = temp_out(&format!("unconfirmed_{name}"));
+        let limits = controller_limits();
+        let config = base_config(out.clone(), Route::Controller, limits);
+
+        let code = run_session(
+            config,
+            open_sim_video(VideoFault::None),
+            || {
+                Err(ConnectError::Closed(Closed {
+                    reason: CloseReason::Fault(InputFault::Timeout),
+                    release: StopResult::Unconfirmed,
+                }))
+            },
+            move |dir, mut manifest, rec_limits| {
+                taint(&mut manifest);
+                BoundedRecorder::open_dir(dir, manifest, rec_limits, None)
+            },
+            CommandSource::Commands(vec!["status".into()]),
+            Interrupt::default(),
+        );
+
+        assert_eq!(code, UNCONFIRMED, "{name}: must exit with UNCONFIRMED (3)");
+        let raw = fs::read_to_string(out.join("manifest.json")).unwrap();
+        assert!(
+            assert_sanitized(&raw, &[]).is_ok(),
+            "{name}: manifest.json leaked sensitive data:\n{raw}"
+        );
+        assert!(
+            !raw.contains(leaked_needle),
+            "{name}: raw sensitive value `{leaked_needle}` remained in manifest.json:\n{raw}"
+        );
+        let manifest = read_manifest(&out).unwrap();
+        assert_eq!(manifest.status, SessionStatus::Failed, "{name}");
+        assert_eq!(
+            manifest.error.as_deref(),
+            Some("UNCONFIRMED_RELEASE"),
+            "{name}: UNCONFIRMED_RELEASE must be preserved"
+        );
+        let _ = fs::remove_dir_all(&out);
     }
 }

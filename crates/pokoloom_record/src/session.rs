@@ -500,6 +500,23 @@ fn finalize_recording(
             manifest.status = SessionStatus::Failed;
         }
         manifest.error = sanitize_manifest_error(manifest.error.as_deref());
+        for value in [
+            &mut manifest.session_id,
+            &mut manifest.source_id,
+            &mut manifest.frames_file,
+            &mut manifest.actions_file,
+        ] {
+            if assert_sanitized(value, forbidden).is_err() {
+                *value = "redacted".into();
+                manifest_invalid = true;
+            }
+        }
+        if let Some(events_file) = manifest.events_file.as_mut()
+            && assert_sanitized(events_file, forbidden).is_err()
+        {
+            *events_file = "redacted".into();
+            manifest_invalid = true;
+        }
         if let Some(conditions) = manifest.conditions.as_mut() {
             for value in [
                 &mut conditions.commit,
@@ -512,17 +529,30 @@ fn finalize_recording(
                     manifest_invalid = true;
                 }
             }
+            if let Some(limits) = conditions.limits.as_mut()
+                && assert_sanitized(&limits.place_button, forbidden).is_err()
+            {
+                limits.place_button = "redacted".into();
+                manifest_invalid = true;
+            }
         }
         if let Some(stats) = manifest.stats.as_mut() {
             stats.last_error = sanitize_manifest_error(stats.last_error.as_deref());
         }
         let serialized = serde_json::to_string(manifest).unwrap_or_default();
         if assert_sanitized(&serialized, forbidden).is_err() {
+            manifest.session_id = "redacted".into();
+            manifest.source_id = "redacted".into();
+            manifest.frames_file = "redacted".into();
+            manifest.actions_file = "redacted".into();
+            manifest.events_file = None;
             manifest.conditions = None;
             manifest_invalid = true;
         }
         if manifest_invalid {
-            manifest.error = Some("SESSION_FAILED".into());
+            if manifest.error.is_none() {
+                manifest.error = Some("SESSION_FAILED".into());
+            }
             manifest.status = SessionStatus::Failed;
         }
     });
@@ -1112,6 +1142,34 @@ mod tests {
         }
     }
 
+    fn write_one_frame(recorder: &BoundedRecorder) {
+        let raw = video_hub::RawFrame {
+            source_id: "synthetic".into(),
+            frame_id: 1,
+            frame_seq: 1,
+            video_generation: 1,
+            captured_at_ms: 10,
+            width: 2,
+            height: 2,
+            pixel_format: video_hub::PixelFormat::Rgba8,
+            planes: vec![video_hub::PlaneLayout {
+                offset: 0,
+                stride: 8,
+            }],
+            bytes: Arc::new(vec![0u8; 16]),
+        };
+        recorder.tap().on_frame(video_hub::RecordedFrame {
+            source_id: "synthetic".into(),
+            video_generation: 1,
+            frame_id: 1,
+            frame_seq: 1,
+            captured_at_ms: 10,
+            width: 2,
+            height: 2,
+            payload: video_hub::RecordedPayload::Raw(Arc::new(raw)),
+        });
+    }
+
     #[test]
     fn finalize_recording_defensively_redacts_tainted_manifest_and_returns_false() {
         let dir = std::env::temp_dir().join(format!(
@@ -1137,10 +1195,13 @@ mod tests {
         });
         let recorder =
             BoundedRecorder::open_dir(&dir, manifest, RecordingLimits::default(), None).unwrap();
+        // Write a real frame so `stats.last_error` is `None`; otherwise `!ok`
+        // would hold trivially from the zero-frame error even without `!manifest_invalid`.
+        write_one_frame(&recorder);
         let ok = finalize_recording(recorder, Duration::from_secs(2), None, &[]);
         assert!(
             !ok,
-            "tainted manifest must make finalize_recording return false"
+            "tainted manifest must make finalize_recording return false even with valid frames"
         );
         let raw = std::fs::read_to_string(dir.join("manifest.json")).unwrap();
         assert!(
@@ -1149,8 +1210,109 @@ mod tests {
         );
         assert!(!raw.contains("leaked-secret"));
         let parsed: RecordingManifest = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed.written_frames, 1);
+        assert!(parsed.stats.as_ref().unwrap().last_error.is_none());
         assert_eq!(parsed.status, SessionStatus::Failed);
         assert_eq!(parsed.error.as_deref(), Some("SESSION_FAILED"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finalize_recording_preserves_fault_code_and_redacts_all_tainted_free_strings() {
+        type TaintFn = fn(&mut RecordingManifest);
+        let cases: &[(&str, TaintFn)] = &[
+            ("source_id", |m| {
+                m.source_id = "rtsp://192.168.1.10/cam".into()
+            }),
+            ("session_id", |m| m.session_id = "COM7-session".into()),
+            ("frames_file", |m| {
+                m.frames_file = "10.0.0.9-frames.bin".into()
+            }),
+            ("actions_file", |m| {
+                m.actions_file = "token=leaked-actions".into()
+            }),
+            ("events_file", |m| {
+                m.events_file = Some("cu.wchusbserial1410".into())
+            }),
+            ("commit", |m| {
+                m.conditions.as_mut().unwrap().commit = "secret=leaked-commit".into();
+            }),
+            ("place_button", |m| {
+                m.conditions.as_mut().unwrap().limits = Some(InputLimitsSnapshot {
+                    place_button: "token: leaked-btn".into(),
+                    place_hold_ms: 45,
+                    max_move_ms: 45,
+                    max_axis: 100,
+                    max_nudge: 100,
+                    mouse_gain: 240,
+                });
+            }),
+        ];
+
+        for (name, taint) in cases {
+            let dir = std::env::temp_dir().join(format!(
+                "pokoloom_record_finalize_taint_{name}_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let mut manifest = RecordingManifest::new(
+                "rec-1",
+                "synthetic",
+                InputRoute::Mouse,
+                SuiteTier::MustPass,
+            );
+            manifest.events_file = Some("events.jsonl".into());
+            manifest.conditions = Some(RecordingConditions {
+                commit: "abc123456789".into(),
+                input_route: "mouse".into(),
+                input_backend: "sim-twinjoy".into(),
+                video_backend: "synthetic".into(),
+                requested_width: None,
+                requested_height: None,
+                requested_fps: None,
+                frame_width: None,
+                frame_height: None,
+                observed_fps_x100: None,
+                session_started_at_ms: 1,
+                limits: None,
+            });
+            taint(&mut manifest);
+            let recorder =
+                BoundedRecorder::open_dir(&dir, manifest, RecordingLimits::default(), None)
+                    .unwrap();
+            write_one_frame(&recorder);
+
+            let ok = finalize_recording(
+                recorder,
+                Duration::from_secs(2),
+                Some("UNCONFIRMED_RELEASE"),
+                &[],
+            );
+            assert!(!ok, "{name}: tainted manifest must return false");
+            let raw = std::fs::read_to_string(dir.join("manifest.json")).unwrap();
+            assert!(
+                assert_sanitized(&raw, &[]).is_ok(),
+                "{name}: manifest leaked: {raw}"
+            );
+            for leaked in [
+                "192.168.1.10",
+                "10.0.0.9",
+                "COM7",
+                "leaked-actions",
+                "wchusbserial",
+                "leaked-commit",
+                "leaked-btn",
+            ] {
+                assert!(!raw.contains(leaked), "{name}: leaked `{leaked}` in {raw}");
+            }
+            let parsed: RecordingManifest = serde_json::from_str(&raw).unwrap();
+            assert_eq!(parsed.status, SessionStatus::Failed, "{name}");
+            assert_eq!(
+                parsed.error.as_deref(),
+                Some("UNCONFIRMED_RELEASE"),
+                "{name}: must not overwrite UNCONFIRMED_RELEASE"
+            );
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 }

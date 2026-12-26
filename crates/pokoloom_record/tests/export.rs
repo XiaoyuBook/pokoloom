@@ -1,5 +1,9 @@
 #![forbid(unsafe_code)]
 
+#[path = "../build.rs"]
+#[allow(dead_code)]
+mod build_script;
+
 use pokoloom_record::{
     AnchorSource, Gap, MAX_EXPORT_BYTES, assert_sanitized, assert_sanitized_jsonl, export_action,
     export_window, recover_prefix, safe_command_label, sanitize_manifest_error,
@@ -624,70 +628,100 @@ fn oversized_event_without_trailing_newline_marks_export_incomplete() {
 }
 
 #[test]
-fn malformed_event_encoding_and_json_mark_export_incomplete() {
-    let dir = temp_dir("malformed_events");
-    let out = temp_dir("malformed_events_out");
-    fs::remove_dir_all(&out).unwrap();
-    write_rgba_recording(
-        &dir,
-        &[FrameSpec {
-            generation: 1,
-            seq: 1,
-            at_ms: 10,
-        }],
-        true,
-        &[],
-    );
-    let mut events = br#"{"kind":"session_start","at_ms":10}"#.to_vec();
-    events.push(10);
-    events.extend_from_slice(b"123");
-    events.push(10);
-    events.extend_from_slice(&[0xff, 0xfe]);
-    events.push(10);
-    events.extend_from_slice(br#"{"kind":"action_accepted""#);
-    fs::write(dir.join("events.jsonl"), events).unwrap();
+fn malformed_event_lines_each_mark_export_incomplete_independently() {
+    let valid_before = br#"{"schema_version":1,"seq":1,"at_ms":10,"kind":"pointer_asleep_hint"}"#;
+    let valid_after = br#"{"schema_version":1,"seq":3,"at_ms":12,"kind":"pointer_asleep_hint"}"#;
 
-    let recovery = export_window(&dir, 0, 50, &out).unwrap();
-    assert!(recovery.incomplete);
-    let summary = fs::read_to_string(out.join("summary.txt")).unwrap();
-    assert!(summary.contains("EVENTS_TRUNCATED: true"));
-    assert!(summary.contains("STATUS: INCOMPLETE"));
-    let _ = fs::remove_dir_all(&dir);
-    let _ = fs::remove_dir_all(&out);
-}
+    // 1) Invalid UTF-8 bytes embedded inside otherwise schema-valid events.
+    //    If `read_events` regressed to `from_utf8_lossy`, these would parse as
+    //    valid JSON with U+FFFD and falsely export as COMPLETE.
+    let invalid_utf8_cases: &[(&str, &[u8])] = &[
+        (
+            "invalid_utf8_reason_ff",
+            b"{\"schema_version\":1,\"seq\":2,\"at_ms\":11,\"kind\":\"action_rejected\",\"command\":\"unknown\",\"reason\":\"A\xff\"}",
+        ),
+        (
+            "invalid_utf8_reason_cont_byte",
+            b"{\"schema_version\":1,\"seq\":2,\"at_ms\":11,\"kind\":\"action_rejected\",\"command\":\"unknown\",\"reason\":\"A\x80B\"}",
+        ),
+        (
+            "invalid_utf8_truncated_multibyte",
+            b"{\"schema_version\":1,\"seq\":2,\"at_ms\":11,\"kind\":\"emergency_stop\",\"source\":\"S\xe4\xb8\",\"triggered_at_ms\":11}",
+        ),
+        ("invalid_utf8_bare_bytes", &[0xff, 0xfe]),
+    ];
 
-#[test]
-fn non_object_event_marks_export_incomplete() {
-    let dir = temp_dir("non_object_event");
-    let out = temp_dir("non_object_event_out");
-    fs::remove_dir_all(&out).unwrap();
-    write_rgba_recording(
-        &dir,
-        &[FrameSpec {
-            generation: 1,
-            seq: 1,
-            at_ms: 10,
-        }],
-        true,
-        &[],
-    );
-    fs::write(dir.join("events.jsonl"), vec![b'1', b'2', b'3', 10]).unwrap();
-    let recovery = export_window(&dir, 0, 50, &out).unwrap();
-    assert!(recovery.incomplete);
-    let summary = fs::read_to_string(out.join("summary.txt")).unwrap();
-    assert!(summary.contains("EVENTS_TRUNCATED: true"));
-    assert!(summary.contains("STATUS: INCOMPLETE"));
-    let _ = fs::remove_dir_all(&dir);
-    let _ = fs::remove_dir_all(&out);
+    // 2) Truncated JSON and non-object JSON values, each in its own recording.
+    let malformed_json_cases: &[(&str, &[u8])] = &[
+        (
+            "truncated_json",
+            br#"{"schema_version":1,"seq":2,"at_ms":11,"kind":"action_accepted""#,
+        ),
+        ("json_number", b"123"),
+        ("json_null", b"null"),
+        ("json_array", b"[]"),
+        ("json_bool", b"true"),
+        ("json_string", br#""hello""#),
+    ];
+
+    for (name, bad_line) in invalid_utf8_cases.iter().chain(malformed_json_cases.iter()) {
+        let dir = temp_dir(&format!("malformed_{name}"));
+        let out = temp_dir(&format!("malformed_{name}_out"));
+        fs::remove_dir_all(&out).unwrap();
+        write_rgba_recording(
+            &dir,
+            &[FrameSpec {
+                generation: 1,
+                seq: 1,
+                at_ms: 10,
+            }],
+            true,
+            &[],
+        );
+
+        let mut payload = Vec::new();
+        payload.extend_from_slice(valid_before);
+        payload.push(b'\n');
+        payload.extend_from_slice(bad_line);
+        payload.push(b'\n');
+        payload.extend_from_slice(valid_after);
+        payload.push(b'\n');
+        fs::write(dir.join("events.jsonl"), payload).unwrap();
+
+        let recovery = export_window(&dir, 0, 50, &out).unwrap();
+        assert!(recovery.incomplete, "{name}: must mark recovery incomplete");
+        let summary = fs::read_to_string(out.join("summary.txt")).unwrap();
+        assert!(
+            summary.contains("EVENTS_TRUNCATED: true"),
+            "{name}: summary must report EVENTS_TRUNCATED: true\n{summary}"
+        );
+        assert!(
+            summary.contains("STATUS: INCOMPLETE"),
+            "{name}: summary must report STATUS: INCOMPLETE\n{summary}"
+        );
+        let exported_events: Vec<Value> = read_timeline(&out)
+            .into_iter()
+            .filter(|row| row["timeline_kind"] == "event")
+            .collect();
+        assert_eq!(
+            exported_events.len(),
+            2,
+            "{name}: surrounding valid events must still export while malformed line is dropped"
+        );
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&out);
+    }
 }
 
 #[test]
 fn event_schema_whitelist_handles_unknown_and_valid_optional_values() {
     let dir = temp_dir("event_schema");
-    let out_bad = temp_dir("event_schema_bad_out");
+    let out_unknown_key = temp_dir("event_schema_unknown_key_out");
+    let out_unknown_param = temp_dir("event_schema_unknown_param_out");
     let out_good = temp_dir("event_schema_good_out");
     let out_missing = temp_dir("event_schema_missing_out");
-    fs::remove_dir_all(&out_bad).unwrap();
+    fs::remove_dir_all(&out_unknown_key).unwrap();
+    fs::remove_dir_all(&out_unknown_param).unwrap();
     fs::remove_dir_all(&out_good).unwrap();
     fs::remove_dir_all(&out_missing).unwrap();
     write_rgba_recording(
@@ -700,26 +734,48 @@ fn event_schema_whitelist_handles_unknown_and_valid_optional_values() {
         true,
         &[],
     );
-    let bad = json!({
+
+    // 1) Unknown top-level key only (params are completely valid) must be
+    //    stripped AND mark the export truncated/incomplete.
+    let unknown_key_only = json!({
         "schema_version": 1,
         "seq": 1,
         "at_ms": 10,
         "kind": "action_accepted",
         "action_id": 1,
         "command": "steer",
-        "params": {"x": -50, "y": 25, "hold_ms": 20, "private": "10.0.0.1"},
+        "params": {"x": -50, "y": 25, "hold_ms": 20},
         "unknown": "dropped"
     });
-    fs::write(dir.join("events.jsonl"), bad.to_string()).unwrap();
-    let recovery = export_window(&dir, 0, 50, &out_bad).unwrap();
+    fs::write(dir.join("events.jsonl"), unknown_key_only.to_string()).unwrap();
+    let recovery = export_window(&dir, 0, 50, &out_unknown_key).unwrap();
     assert!(recovery.incomplete);
-    let bad_summary = fs::read_to_string(out_bad.join("summary.txt")).unwrap();
-    assert!(bad_summary.contains("EVENTS_TRUNCATED: true"));
-    assert!(bad_summary.contains("STATUS: INCOMPLETE"));
-    let bad_timeline = fs::read_to_string(out_bad.join("timeline.jsonl")).unwrap();
-    assert!(!bad_timeline.contains("unknown"));
-    assert!(!bad_timeline.contains("private"));
-    assert!(!bad_timeline.contains("10.0.0.1"));
+    let summary = fs::read_to_string(out_unknown_key.join("summary.txt")).unwrap();
+    assert!(summary.contains("EVENTS_TRUNCATED: true"));
+    assert!(summary.contains("STATUS: INCOMPLETE"));
+    let timeline = fs::read_to_string(out_unknown_key.join("timeline.jsonl")).unwrap();
+    assert!(!timeline.contains("unknown"));
+
+    // 2) Unknown param key only (top-level keys are completely valid) must be
+    //    stripped AND mark the export truncated/incomplete independently.
+    let unknown_param_only = json!({
+        "schema_version": 1,
+        "seq": 1,
+        "at_ms": 10,
+        "kind": "action_accepted",
+        "action_id": 1,
+        "command": "steer",
+        "params": {"x": -50, "y": 25, "hold_ms": 20, "private": "10.0.0.1"}
+    });
+    fs::write(dir.join("events.jsonl"), unknown_param_only.to_string()).unwrap();
+    let recovery = export_window(&dir, 0, 50, &out_unknown_param).unwrap();
+    assert!(recovery.incomplete);
+    let summary = fs::read_to_string(out_unknown_param.join("summary.txt")).unwrap();
+    assert!(summary.contains("EVENTS_TRUNCATED: true"));
+    assert!(summary.contains("STATUS: INCOMPLETE"));
+    let timeline = fs::read_to_string(out_unknown_param.join("timeline.jsonl")).unwrap();
+    assert!(!timeline.contains("private"));
+    assert!(!timeline.contains("10.0.0.1"));
 
     // All 8 valid CLI event kinds (including optional params, null release, and signed coords).
     let good = [
@@ -779,7 +835,8 @@ fn event_schema_whitelist_handles_unknown_and_valid_optional_values() {
     assert!(exported_missing_events.is_empty());
 
     let _ = fs::remove_dir_all(&dir);
-    let _ = fs::remove_dir_all(&out_bad);
+    let _ = fs::remove_dir_all(&out_unknown_key);
+    let _ = fs::remove_dir_all(&out_unknown_param);
     let _ = fs::remove_dir_all(&out_good);
     let _ = fs::remove_dir_all(&out_missing);
 }
@@ -826,6 +883,9 @@ fn git_dirty_probe_ignores_mtime_only_and_untracked_files() {
     use std::process::Command;
 
     let repo = temp_dir("git_dirty_probe");
+    let bare = temp_dir("git_dirty_probe_bare");
+    let non_git = temp_dir("git_dirty_probe_nongit");
+    fs::remove_dir_all(&bare).unwrap();
     let run = |args: &[&str]| {
         let out = Command::new("git")
             .current_dir(&repo)
@@ -843,30 +903,65 @@ fn git_dirty_probe_ignores_mtime_only_and_untracked_files() {
     run(&["add", "tracked.txt"]);
     run(&["commit", "-q", "-m", "init"]);
 
-    let probe = || {
-        let out = run(&[
-            "--no-optional-locks",
-            "status",
-            "--porcelain",
-            "--untracked-files=no",
-        ]);
-        !String::from_utf8_lossy(&out.stdout).trim().is_empty()
-    };
-    assert!(!probe(), "clean repo must not be dirty");
+    let head_commit = build_script::resolve_git_commit_in(Some(&repo));
+    assert_ne!(head_commit, "unknown");
+    assert!(
+        !head_commit.ends_with("-dirty"),
+        "clean repo must not be dirty: {head_commit}"
+    );
+    assert!(!build_script::is_git_dirty_in(Some(&repo)));
 
     // Untracked file must not mark dirty.
     fs::write(repo.join("untracked.txt"), b"scratch\n").unwrap();
-    assert!(!probe(), "untracked file must not mark dirty");
+    assert_eq!(
+        build_script::resolve_git_commit_in(Some(&repo)),
+        head_commit
+    );
 
     // Rewriting identical content (mtime change only) must not mark dirty.
     fs::write(&tracked, b"hello\n").unwrap();
-    assert!(!probe(), "mtime-only change must not mark dirty");
+    assert_eq!(
+        build_script::resolve_git_commit_in(Some(&repo)),
+        head_commit
+    );
 
     // Real tracked content modification must mark dirty.
     fs::write(&tracked, b"changed\n").unwrap();
-    assert!(probe(), "tracked content edit must mark dirty");
+    assert_eq!(
+        build_script::resolve_git_commit_in(Some(&repo)),
+        format!("{head_commit}-dirty")
+    );
+
+    // When `git status` itself fails (e.g. bare repo where `rev-parse HEAD`
+    // succeeds but `git status --porcelain` exits non-zero), build.rs MUST
+    // still report `-dirty` instead of treating command failure as clean.
+    let clone = Command::new("git")
+        .args(["clone", "-q", "--bare"])
+        .arg(&repo)
+        .arg(&bare)
+        .output()
+        .expect("git clone --bare");
+    assert!(clone.status.success(), "git clone --bare failed: {clone:?}");
+    assert!(
+        build_script::is_git_dirty_in(Some(&bare)),
+        "failed git status in bare repo must report dirty"
+    );
+    assert_eq!(
+        build_script::resolve_git_commit_in(Some(&bare)),
+        format!("{head_commit}-dirty"),
+        "failed git status must append -dirty when HEAD resolves"
+    );
+
+    // Non-git directory: status fails -> dirty=true, commit resolves to unknown.
+    assert!(build_script::is_git_dirty_in(Some(&non_git)));
+    assert_eq!(
+        build_script::resolve_git_commit_in(Some(&non_git)),
+        "unknown"
+    );
 
     let _ = fs::remove_dir_all(&repo);
+    let _ = fs::remove_dir_all(&bare);
+    let _ = fs::remove_dir_all(&non_git);
 }
 
 #[test]
@@ -911,14 +1006,26 @@ fn sanitization_and_command_whitelisting_block_paths_ports_and_control_chars() {
     for safe in [
         "172.15.0.1",
         "172.32.0.1",
+        "169.253.1.1",
+        "169.255.1.1",
         "8.8.8.8",
         "10.999.0.1",
         "torchbearer ",
         "fe8012345678",
         "fe80: hello",
+        "fd0012345678",
+        "fd00: hello",
         "fec0::1",
         "afe80::1",
+        "afd00::1",
         "fe中:",
+        "::ffff:0808:0808",
+        "::ffff:c0a7:0101",
+        "tokenizer: fast",
+        "token count: 10",
+        "safe text with token inside",
+        "12:34:56",
+        "v1.2.3 1920x1080 录制说明",
     ] {
         assert!(assert_sanitized(safe, &[]).is_ok(), "{safe}");
     }
@@ -929,17 +1036,39 @@ fn sanitization_and_command_whitelisting_block_paths_ports_and_control_chars() {
         "10.0.0.1.lan",
         "host=10.0.0.1:8080",
         "(172.31.0.1)",
+        "169.254.1.1",
         "febf::1",
         "[fe80::1]",
         "fe80:0:0:1::2",
+        "fd00::1",
+        "fc00::1",
+        "fd12:3456:789a::1",
+        "::ffff:c0a8:010a",
+        "::ffff:0a00:0001",
+        "::ffff:a00:1",
+        "::ffff:ac10:0001",
+        "::ffff:a9fe:0101",
+        "::ffff:192.168.1.10",
         "access_token=abc",
+        "token: abc",
+        "\"token\":\"abc\"",
+        "\"token\": \"abc\"",
+        "\"access_token\": \"abc\"",
         "api_key=abc",
+        "api_key: abc",
+        "\"api_key\":\"abc\"",
         "apikey=abc",
         "password=abc",
+        "password: abc",
         "secret=abc",
+        "\"secret\":\"abc\"",
         "Authorization: Bearer abc",
         "cu.usbserial-1410",
         "tty.usbserial-1",
+        "cu.wchusbserial1410",
+        "tty.wchusbserial1410",
+        "cu.SLAB_USBtoUART",
+        "tty.SLAB_USBtoUART",
     ] {
         assert!(assert_sanitized(bad, &[]).is_err(), "{bad}");
     }
