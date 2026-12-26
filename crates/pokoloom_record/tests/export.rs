@@ -397,7 +397,7 @@ fn export_90_frames_of_1080p_nv12_succeeds_under_compressed_byte_budget() {
     let raw_per_frame = shared_bytes.len() as u64;
     let frame_count = 90u64;
     assert!(
-        raw_per_frame * frame_count > MAX_EXPORT_BYTES,
+        raw_per_frame * frame_count > 256 * 1024 * 1024,
         "counterexample must exceed 256 MiB in raw NV12 payload"
     );
 
@@ -462,6 +462,14 @@ fn export_90_frames_of_1080p_nv12_succeeds_under_compressed_byte_budget() {
     let recovery = export_window(&dir, 0, frame_count * 20, &out).unwrap();
     assert!(!recovery.incomplete);
     assert_eq!(recovery.frames.len() as u64, frame_count);
+    let total_png_bytes: u64 = fs::read_dir(out.join("frames"))
+        .unwrap()
+        .map(|e| e.unwrap().metadata().unwrap().len())
+        .sum();
+    assert!(
+        total_png_bytes < raw_per_frame * frame_count / 10 && total_png_bytes <= MAX_EXPORT_BYTES,
+        "compressed PNG output ({total_png_bytes}) must be far smaller than raw NV12 payload"
+    );
 
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&out);
@@ -1163,4 +1171,426 @@ fn p2_1_trailing_window_gap_and_empty_window_are_reported_accurately() {
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&out_tail);
     let _ = fs::remove_dir_all(&out_empty);
+}
+
+fn fill_1080p_gradient_rgba(w: u32, h: u32) -> Vec<u8> {
+    let mut bytes = vec![0u8; (w as usize) * (h as usize) * 4];
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let idx = (y * w as usize + x) * 4;
+            bytes[idx] = ((x * 255) / w as usize) as u8;
+            bytes[idx + 1] = ((y * 255) / h as usize) as u8;
+            bytes[idx + 2] = (((x / 32) ^ (y / 32)).wrapping_mul(37)) as u8;
+            bytes[idx + 3] = 255;
+        }
+    }
+    bytes
+}
+
+fn fill_1080p_noise_rgba(w: u32, h: u32, seed: u64) -> Vec<u8> {
+    let mut state = seed | 1;
+    let mut bytes = vec![0u8; (w as usize) * (h as usize) * 4];
+    for px in bytes.chunks_exact_mut(4) {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        px[0] = (state & 0xFF) as u8;
+        px[1] = ((state >> 8) & 0xFF) as u8;
+        px[2] = ((state >> 16) & 0xFF) as u8;
+        px[3] = 255;
+    }
+    bytes
+}
+
+/// Minimal counterexample for #49 Defect 1:
+/// Exporting 60 frames of 1920x1080 footage (mixing smooth gradients and
+/// incompressible PRNG noise) with default `before_ms=1000, after_ms=1000`
+/// failed with `export too large` when PNGs were written with `Fast + NoFilter`
+/// under a 256 MiB ceiling.
+#[test]
+fn repro_defect1_default_export_1080p_60_frames_noisy_and_gradient_succeeds() {
+    let dir = temp_dir("defect1_1080p_60");
+    let out = temp_dir("defect1_1080p_60_out");
+    fs::remove_dir_all(&out).unwrap();
+
+    let (w, h) = (1920u32, 1080u32);
+    let gradient = Arc::new(fill_1080p_gradient_rgba(w, h));
+    let noise = Arc::new(fill_1080p_noise_rgba(w, h, 0x9E37_79B9_7F4A_7C15));
+
+    let mut frames = File::create(dir.join("frames.bin")).unwrap();
+    write_stream_header(&mut frames).unwrap();
+    let mut pack = Vec::new();
+    let frame_count = 60u64;
+    for seq in 1..=frame_count {
+        let bytes = if seq % 2 == 0 {
+            noise.clone()
+        } else {
+            gradient.clone()
+        };
+        let raw = RawFrame {
+            source_id: "synthetic".into(),
+            frame_id: seq,
+            frame_seq: seq,
+            video_generation: 1,
+            captured_at_ms: 1000 + seq * 16,
+            width: w,
+            height: h,
+            pixel_format: PixelFormat::Rgba8,
+            planes: vec![PlaneLayout {
+                offset: 0,
+                stride: (w * 4) as usize,
+            }],
+            bytes,
+        };
+        write_frame_record(
+            &mut frames,
+            &RecordedFrame {
+                source_id: "synthetic".into(),
+                video_generation: 1,
+                frame_id: seq,
+                frame_seq: seq,
+                captured_at_ms: 1000 + seq * 16,
+                width: w,
+                height: h,
+                payload: RecordedPayload::Raw(Arc::new(raw)),
+            },
+            &mut pack,
+        )
+        .unwrap();
+    }
+    frames.flush().unwrap();
+    let file_bytes = fs::metadata(dir.join("frames.bin")).unwrap().len();
+    let mut manifest = RecordingManifest::new(
+        "defect1",
+        "synthetic",
+        InputRoute::Gamepad,
+        SuiteTier::MustPass,
+    );
+    manifest.status = SessionStatus::Complete;
+    manifest.written_frames = frame_count;
+    manifest.frames_file_bytes = file_bytes;
+    manifest.events_file = Some("events.jsonl".into());
+    fs::write(
+        dir.join("manifest.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    let events = [
+        json!({"schema_version":1,"seq":1,"at_ms":1470,"kind":"action_accepted","action_id":1,"command":"tap-place","params":{"attempt_id":1}}),
+        json!({"schema_version":1,"seq":2,"at_ms":1520,"kind":"action_receipt","action_id":1,"command":"tap-place","params":{"attempt_id":1},"outcome":"completed","release":"firmware_processed","active_at_ms":1480,"release_at_ms":1520}),
+    ];
+    let mut ev_file = File::create(dir.join("events.jsonl")).unwrap();
+    for ev in &events {
+        writeln!(ev_file, "{}", serde_json::to_string(ev).unwrap()).unwrap();
+    }
+    ev_file.flush().unwrap();
+
+    // Default parameters: before_ms = 1000, after_ms = 1000.
+    let recovery = export_action(&dir, 1, 1000, 1000, &out).unwrap();
+    assert!(!recovery.incomplete);
+    assert_eq!(recovery.frames.len() as u64, frame_count);
+
+    // Check pixel-for-pixel lossless equality and real compression on both
+    // gradient (seq 1) and incompressible noise (seq 2) frames.
+    let rows = read_timeline(&out);
+    let frame_rows: Vec<&Value> = rows
+        .iter()
+        .filter(|r| r["timeline_kind"] == "frame")
+        .collect();
+    assert_eq!(frame_rows.len() as u64, frame_count);
+
+    let grad_path = out.join(frame_rows[0]["image_file"].as_str().unwrap());
+    let noise_path = out.join(frame_rows[1]["image_file"].as_str().unwrap());
+    let grad_size = fs::metadata(&grad_path).unwrap().len();
+    let noise_size = fs::metadata(&noise_path).unwrap().len();
+    let raw_rgb_bytes = (w as u64) * (h as u64) * 3;
+    assert!(
+        grad_size < raw_rgb_bytes / 10,
+        "1080p gradient PNG should compress strongly: got {grad_size} bytes (raw RGB={raw_rgb_bytes})"
+    );
+    assert!(
+        noise_size <= raw_rgb_bytes + 64 * 1024,
+        "1080p opaque noise PNG should stay near raw RGB size: got {noise_size} bytes (raw RGB={raw_rgb_bytes})"
+    );
+    assert_eq!(
+        image::open(&grad_path).unwrap().to_rgba8().as_raw(),
+        gradient.as_slice(),
+        "gradient frame pixels must match bit-for-bit"
+    );
+    assert_eq!(
+        image::open(&noise_path).unwrap().to_rgba8().as_raw(),
+        noise.as_slice(),
+        "noise frame pixels must match bit-for-bit"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&out);
+}
+
+/// Property test for #49 Defect 1:
+/// Across varied dimensions (including odd sizes), pixel formats (opaque RGBA8,
+/// semi-transparent RGBA8, BGRA8, Gray8, YUY2, NV12), and image patterns
+/// (solid, smooth gradient, noisy texture, full-entropy PRNG noise), PNG export
+/// MUST preserve every RGBA pixel bit-for-bit, achieve substantial lossless
+/// compression on structured patterns, and never explode on incompressible noise.
+#[test]
+fn property_png_export_is_bit_exact_lossless_and_compresses_patterns() {
+    use vision_ops::pixel::{
+        ImageView, PixelFormat as VisionPixelFormat, Plane as VisionPlane, Rect,
+    };
+
+    let mut seed = 0x517C_C1B7_2722_0A95u64;
+    let mut next_byte = || -> u8 {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        (seed >> 16) as u8
+    };
+
+    for (case_name, w, h, format, transparent, pattern) in [
+        (
+            "odd_rgba_opaque_noise",
+            13u32,
+            9u32,
+            PixelFormat::Rgba8,
+            false,
+            "noise",
+        ),
+        (
+            "odd_rgba_alpha_noise",
+            17,
+            11,
+            PixelFormat::Rgba8,
+            true,
+            "noise",
+        ),
+        (
+            "rgba_gradient",
+            192,
+            108,
+            PixelFormat::Rgba8,
+            false,
+            "gradient",
+        ),
+        (
+            "rgba_textured",
+            192,
+            108,
+            PixelFormat::Rgba8,
+            false,
+            "textured",
+        ),
+        (
+            "rgba_full_noise",
+            192,
+            108,
+            PixelFormat::Rgba8,
+            false,
+            "noise",
+        ),
+        (
+            "bgra_textured",
+            160,
+            90,
+            PixelFormat::Bgra8,
+            false,
+            "textured",
+        ),
+        (
+            "gray_gradient",
+            128,
+            72,
+            PixelFormat::Gray8,
+            false,
+            "gradient",
+        ),
+        ("yuy2_noise", 64, 48, PixelFormat::Yuy2, false, "noise"),
+        ("nv12_noise", 64, 48, PixelFormat::Nv12, false, "noise"),
+    ] {
+        let dir = temp_dir(&format!("png_prop_{case_name}"));
+        let out = temp_dir(&format!("png_prop_{case_name}_out"));
+        fs::remove_dir_all(&out).unwrap();
+
+        let (bytes, planes, vision_fmt) = match format {
+            PixelFormat::Rgba8 | PixelFormat::Bgra8 => {
+                let mut buf = vec![0u8; (w * h * 4) as usize];
+                for y in 0..h as usize {
+                    for x in 0..w as usize {
+                        let i = (y * w as usize + x) * 4;
+                        let (r, g, b) = match pattern {
+                            "gradient" => (
+                                ((x * 255) / w as usize) as u8,
+                                ((y * 255) / h as usize) as u8,
+                                (((x / 8) ^ (y / 8)) * 29) as u8,
+                            ),
+                            "textured" => (
+                                (((x * 255) / w as usize) as u8).wrapping_add(next_byte() & 7),
+                                (((y * 255) / h as usize) as u8).wrapping_add(next_byte() & 7),
+                                ((((x / 16) + (y / 16)) * 19) as u8).wrapping_add(next_byte() & 7),
+                            ),
+                            _ => (next_byte(), next_byte(), next_byte()),
+                        };
+                        let a = if transparent { next_byte() } else { 255 };
+                        if format == PixelFormat::Bgra8 {
+                            buf[i..i + 4].copy_from_slice(&[b, g, r, a]);
+                        } else {
+                            buf[i..i + 4].copy_from_slice(&[r, g, b, a]);
+                        }
+                    }
+                }
+                let vf = if format == PixelFormat::Bgra8 {
+                    VisionPixelFormat::Bgra8
+                } else {
+                    VisionPixelFormat::Rgba8
+                };
+                (
+                    buf,
+                    vec![PlaneLayout {
+                        offset: 0,
+                        stride: (w * 4) as usize,
+                    }],
+                    vf,
+                )
+            }
+            PixelFormat::Gray8 => {
+                let mut buf = vec![0u8; (w * h) as usize];
+                for y in 0..h as usize {
+                    for x in 0..w as usize {
+                        buf[y * w as usize + x] = ((x + y * 2) & 0xFF) as u8;
+                    }
+                }
+                (
+                    buf,
+                    vec![PlaneLayout {
+                        offset: 0,
+                        stride: w as usize,
+                    }],
+                    VisionPixelFormat::Gray8,
+                )
+            }
+            PixelFormat::Yuy2 => {
+                let buf: Vec<u8> = (0..(w * h * 2) as usize).map(|_| next_byte()).collect();
+                (
+                    buf,
+                    vec![PlaneLayout {
+                        offset: 0,
+                        stride: (w * 2) as usize,
+                    }],
+                    VisionPixelFormat::Yuy2,
+                )
+            }
+            PixelFormat::Nv12 => {
+                let y_len = (w * h) as usize;
+                let uv_len = (w * h / 2) as usize;
+                let buf: Vec<u8> = (0..y_len + uv_len).map(|_| next_byte()).collect();
+                (
+                    buf,
+                    vec![
+                        PlaneLayout {
+                            offset: 0,
+                            stride: w as usize,
+                        },
+                        PlaneLayout {
+                            offset: y_len,
+                            stride: w as usize,
+                        },
+                    ],
+                    VisionPixelFormat::Nv12,
+                )
+            }
+        };
+
+        let first = VisionPlane {
+            offset: planes[0].offset,
+            stride: planes[0].stride,
+        };
+        let uv = planes.get(1).map(|p| VisionPlane {
+            offset: p.offset,
+            stride: p.stride,
+        });
+        let expected_rgba = ImageView::new(&bytes, w, h, vision_fmt, first, uv)
+            .unwrap()
+            .crop_rgba(Rect::full(w, h))
+            .unwrap()
+            .into_bytes();
+
+        let mut frames = File::create(dir.join("frames.bin")).unwrap();
+        write_stream_header(&mut frames).unwrap();
+        let mut pack = Vec::new();
+        let raw = RawFrame {
+            source_id: "synthetic".into(),
+            frame_id: 1,
+            frame_seq: 1,
+            video_generation: 1,
+            captured_at_ms: 50,
+            width: w,
+            height: h,
+            pixel_format: format,
+            planes,
+            bytes: Arc::new(bytes),
+        };
+        write_frame_record(
+            &mut frames,
+            &RecordedFrame {
+                source_id: "synthetic".into(),
+                video_generation: 1,
+                frame_id: 1,
+                frame_seq: 1,
+                captured_at_ms: 50,
+                width: w,
+                height: h,
+                payload: RecordedPayload::Raw(Arc::new(raw)),
+            },
+            &mut pack,
+        )
+        .unwrap();
+        frames.flush().unwrap();
+        let file_bytes = fs::metadata(dir.join("frames.bin")).unwrap().len();
+        let mut manifest = RecordingManifest::new(
+            case_name,
+            "synthetic",
+            InputRoute::Gamepad,
+            SuiteTier::MustPass,
+        );
+        manifest.status = SessionStatus::Complete;
+        manifest.written_frames = 1;
+        manifest.frames_file_bytes = file_bytes;
+        fs::write(
+            dir.join("manifest.json"),
+            serde_json::to_vec_pretty(&manifest).unwrap(),
+        )
+        .unwrap();
+
+        export_window(&dir, 0, 100, &out).unwrap();
+        let rows = read_timeline(&out);
+        let frame_row = rows.iter().find(|r| r["timeline_kind"] == "frame").unwrap();
+        let png_path = out.join(frame_row["image_file"].as_str().unwrap());
+        let png_size = fs::metadata(&png_path).unwrap().len();
+        let decoded = image::open(&png_path).unwrap().to_rgba8();
+        assert_eq!(decoded.width(), w, "{case_name}");
+        assert_eq!(decoded.height(), h, "{case_name}");
+        assert_eq!(
+            decoded.as_raw().as_slice(),
+            expected_rgba.as_slice(),
+            "{case_name}: exported PNG pixels must match bit-for-bit"
+        );
+
+        let raw_rgb = (w as u64) * (h as u64) * 3;
+        let raw_rgba = (w as u64) * (h as u64) * 4;
+        if pattern == "gradient" {
+            assert!(
+                png_size < raw_rgb / 3,
+                "{case_name}: gradient must compress well (png={png_size}, raw_rgb={raw_rgb})"
+            );
+        } else if pattern == "noise" {
+            let ceiling = if transparent { raw_rgba } else { raw_rgb } + 4096;
+            assert!(
+                png_size <= ceiling,
+                "{case_name}: noise PNG must not explode (png={png_size}, ceiling={ceiling})"
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&out);
+    }
 }
