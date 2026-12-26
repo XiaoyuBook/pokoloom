@@ -719,13 +719,12 @@ impl Gamepad {
             let mut slot = self.slot();
             slot.page += 1;
             slot.clear();
+            // 重载前按着的键不能在清空之后接着生效。
+            slot.epoch += 1;
             let leaked = slot.modal_holds.len() as u32;
             if leaked > 0 {
                 slot.modal_holds.clear();
                 slot.blocked = slot.blocked.saturating_sub(leaked);
-                if slot.blocked == 0 {
-                    slot.epoch += 1;
-                }
             }
             Self::refresh(&mut slot)
         };
@@ -1120,6 +1119,8 @@ impl Gamepad {
                 return Err(PortError::Closed);
             };
             slot.automating = true;
+            // 交出租约会松开全部；申请失败取回手动控制后，还按着的键不能重新按下。
+            slot.epoch += 1;
             (live, slot.lease.take(), slot.generation)
         };
         if let Some(lease) = lease.and_then(Arc::into_inner) {

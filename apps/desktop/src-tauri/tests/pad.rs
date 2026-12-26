@@ -2,6 +2,7 @@
 
 mod rig;
 
+use input_port::port::Error as PortError;
 use input_port::sim::{Injection, PadReport, SimLink};
 use pc_input::{Input, Key, Loss, MouseInput};
 use pokoloom_desktop::gamepad::{DeviceKind, EndCause, Mode, Phase, Release, SystemBackend};
@@ -27,6 +28,9 @@ on_each_board! {
     closing_gives_everything_back
     waiting_costs_nothing
     nothing_sticks_on_either_side
+    reloading_the_page_keeps_held_keys_released
+    a_failed_automation_start_keeps_held_keys_released
+    automation_pauses_the_pad_and_held_keys_stay_released
 }
 
 /// 连上设备并打开悬浮手柄。
@@ -1089,6 +1093,85 @@ fn on_board(action: &str) -> PadReport {
         _ => panic!("不认识：{action}"),
     }
     report
+}
+
+/// 按住 A 键时做 `clear`。之后这个键松开且不再出现，松开重按才生效。
+fn stays_released_after<B: Board>(clear: fn(&Rig<B>)) {
+    let rig = playing::<B>(Mode::Gamepad, Grab::Keys);
+    assert!(rig.hands.key("KeyL", true));
+    rig.advance(LAG);
+    assert_eq!(rig.keys(), ["a"]);
+
+    clear(&rig);
+    rig.advance(LAG);
+    let since = rig.link().samples().len();
+    // 按着不放时，系统会不断重复按下。
+    rig.hands.key("KeyL", true);
+    rig.advance(ms(2000));
+    let samples = rig.link().samples();
+    assert!(samples.len() > since + 100);
+    let again = samples[since..].iter().find(|seen| !seen.neutral);
+    assert_eq!(again, None, "还按着的键不能自己重新按下");
+
+    rig.hands.key("KeyL", false);
+    assert!(rig.hands.key("KeyL", true));
+    rig.advance(LAG);
+    assert_eq!(rig.keys(), ["a"]);
+}
+
+fn reloading_the_page_keeps_held_keys_released<B: Board>() {
+    stays_released_after::<B>(|rig| rig.gamepad.detach());
+}
+
+/// 没有配置自动施工上限，端口拒绝交出自动租约，手动控制被取回。
+/// 交接期间只推进开发板的时间：悬浮手柄这时没来得及提交，不会自己发现并暂停。
+fn a_failed_automation_start_keeps_held_keys_released<B: Board>() {
+    stays_released_after::<B>(|rig| {
+        let refused = thread::scope(|scope| {
+            let call = scope.spawn(|| rig.gamepad.acquire_automation().map(drop));
+            while !call.is_finished() {
+                rig.link().advance(ms(10));
+                thread::sleep(ms(1));
+            }
+            call.join().unwrap()
+        });
+        assert_eq!(refused, Err(PortError::NotConfigured));
+        assert!(!rig.gamepad.state().occupied);
+    });
+}
+
+fn automation_pauses_the_pad_and_held_keys_stay_released<B: Board>() {
+    let rig = Rig::<B>::with_automation();
+    rig.connect(B::OTHER_MODE);
+    rig.play(Grab::Keys);
+    assert!(rig.hands.key("KeyL", true));
+    rig.advance(LAG);
+    assert_eq!(rig.keys(), ["a"]);
+
+    let auto = rig.during(|| rig.gamepad.acquire_automation()).unwrap();
+    rig.advance(LAG);
+    assert_eq!(state(&rig).0, Grab::Paused);
+    assert_eq!(rig.pad.enter(Grab::Keys), Err("device_occupied"));
+    assert!(rig.is_neutral());
+
+    rig.during(|| drop(auto));
+    rig.during(|| rig.gamepad.reclaim_manual()).unwrap();
+    rig.advance(LAG);
+    let since = rig.link().samples().len();
+    rig.hands.key("KeyL", true);
+    rig.advance(ms(1000));
+    assert_eq!(state(&rig).0, Grab::Paused, "不能自己恢复");
+    rig.pad.enter(Grab::Keys).unwrap();
+    rig.hands.key("KeyL", true);
+    rig.advance(ms(1000));
+    let samples = rig.link().samples();
+    assert!(samples.len() > since + 100);
+    assert_eq!(samples[since..].iter().find(|seen| !seen.neutral), None);
+
+    rig.hands.key("KeyL", false);
+    assert!(rig.hands.key("KeyL", true));
+    rig.advance(LAG);
+    assert_eq!(rig.keys(), ["a"]);
 }
 
 /// 比对样例文件，`UPDATE_FIXTURES=1` 时重新生成。

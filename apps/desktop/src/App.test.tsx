@@ -113,6 +113,17 @@ describe("外壳", () => {
     expect(within(screen.getByLabelText("设备状态")).getAllByText("未连接")).toHaveLength(2);
   });
 
+  it("首页的功能一览标明虚拟手柄可用，自动建造开发中", () => {
+    location.hash = href("home");
+    start();
+    const status = (name: string) => {
+      const row = screen.getByRole("rowheader", { name }).closest("tr")!;
+      return within(row).getAllByRole("cell").at(-1)!.textContent;
+    };
+    expect(status("虚拟手柄")).toBe("可用");
+    expect(status("自动建造")).toBe("开发中");
+  });
+
   it("未知地址回到首页，换页后焦点落在标题", async () => {
     location.hash = "#/nowhere";
     start();
