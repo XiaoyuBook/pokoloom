@@ -2248,22 +2248,6 @@ fn regression_dropping_nudge_lease_waits_for_handoff_before_acquire_manual() {
 /// strictly after `Center`.
 #[test]
 fn regression_manual_drop_reacquire_waits_for_neutralize_and_rejects_concurrent_busy() {
-    fn step<T: Send>(link: &SimLink, call: impl FnOnce() -> T + Send) -> T {
-        thread::scope(|scope| {
-            let handle = scope.spawn(call);
-            loop {
-                if handle.is_finished() {
-                    return handle.join().unwrap();
-                }
-                if link.is_waiting(handle.thread().id()) {
-                    link.turn(ms(1));
-                } else {
-                    thread::yield_now();
-                }
-            }
-        })
-    }
-
     for delay_ms in [0u64, 20, 100, 300] {
         let link = SimLink::manual(PERIOD).in_step();
         let options = SharedOptions {
@@ -2271,13 +2255,13 @@ fn regression_manual_drop_reacquire_waits_for_neutralize_and_rejects_concurrent_
             port: "sim".into(),
             automation: Some((Route::Mouse, limits())),
         };
-        let (port, grant) = step(&link, || {
+        let (port, grant) = during(&link, || {
             InputPort::connect_shared_with(options, link.transport(), link.clone())
         })
         .unwrap();
 
         for round in 0..2u64 {
-            let lease1 = step(&link, || port.acquire_manual(&grant)).unwrap();
+            let lease1 = during(&link, || port.acquire_manual(&grant)).unwrap();
             let seq_base = lease1.resume_point().seq;
             lease1.submit(&hold(seq_base + 1, &[PadButton::A])).unwrap();
             link.advance(ms(30));
@@ -2356,7 +2340,7 @@ fn regression_manual_drop_reacquire_waits_for_neutralize_and_rejects_concurrent_
                 );
                 first_result.unwrap()
             } else {
-                step(&link, || port.acquire_manual(&grant)).unwrap()
+                during(&link, || port.acquire_manual(&grant)).unwrap()
             };
 
             assert_eq!(
@@ -2386,43 +2370,27 @@ fn regression_manual_drop_reacquire_waits_for_neutralize_and_rejects_concurrent_
                 "delay={delay_ms} round={round}: missing new lease frame after Center: {tail:?}"
             );
 
-            step(&link, || lease2.set_mode(ControlMode::Pointer))
+            during(&link, || lease2.set_mode(ControlMode::Pointer))
                 .expect("set_mode on reacquired lease must succeed");
-            step(&link, || lease2.release()).expect("release on reacquired lease must succeed");
+            during(&link, || lease2.release()).expect("release on reacquired lease must succeed");
         }
-        step(&link, || port.close());
+        during(&link, || port.close());
     }
 }
 
 #[test]
 fn regression_concurrent_explicit_release_and_reacquire_both_succeed() {
-    fn step<T: Send>(link: &SimLink, call: impl FnOnce() -> T + Send) -> T {
-        thread::scope(|scope| {
-            let handle = scope.spawn(call);
-            loop {
-                if handle.is_finished() {
-                    return handle.join().unwrap();
-                }
-                if link.is_waiting(handle.thread().id()) {
-                    link.turn(ms(1));
-                } else {
-                    thread::yield_now();
-                }
-            }
-        })
-    }
-
     let link = SimLink::manual(PERIOD).in_step();
     let options = SharedOptions {
         device: DeviceKind::TwinJoy,
         port: "sim".into(),
         automation: Some((Route::Mouse, limits())),
     };
-    let (port, grant) = step(&link, || {
+    let (port, grant) = during(&link, || {
         InputPort::connect_shared_with(options, link.transport(), link.clone())
     })
     .unwrap();
-    let lease1 = step(&link, || port.acquire_manual(&grant)).unwrap();
+    let lease1 = during(&link, || port.acquire_manual(&grant)).unwrap();
     lease1.submit(&hold(1, &[PadButton::A])).unwrap();
     link.advance(ms(30));
     assert_eq!(link.with_device(|d| d.samples().last().unwrap().pad), A);
@@ -2479,7 +2447,7 @@ fn regression_concurrent_explicit_release_and_reacquire_both_succeed() {
     lease2.submit(&hold(2, &[PadButton::B])).unwrap();
     link.advance(ms(30));
     assert_eq!(link.with_device(|d| d.samples().last().unwrap().pad), B);
-    step(&link, || lease2.set_mode(ControlMode::Pointer)).unwrap();
-    step(&link, || lease2.release()).unwrap();
-    step(&link, || port.close());
+    during(&link, || lease2.set_mode(ControlMode::Pointer)).unwrap();
+    during(&link, || lease2.release()).unwrap();
+    during(&link, || port.close());
 }

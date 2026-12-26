@@ -565,7 +565,11 @@ impl InputPort {
             held: true,
         })
     }
-    /// For a person. Refused with `Busy` while automation holds its lease.
+    /// For a person. Waits if the previous manual lease is still confirming
+    /// neutralization (or switching back from automation); concurrent callers
+    /// while waiting, or while automation or another manual lease is held, get
+    /// `Error::Busy`. Returns `Error::Closed` if the connection ends while
+    /// waiting (or `Error::Unresponsive` if the worker stops answering).
     pub fn acquire_manual(&self, grant: &ManualGrant) -> Result<ManualLease, Error> {
         if !Arc::ptr_eq(&grant.0, &self.shared) {
             return Err(Error::WrongGrant);
