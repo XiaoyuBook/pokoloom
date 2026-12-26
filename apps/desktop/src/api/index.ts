@@ -50,6 +50,6 @@ export const keepAssetPack = (pack: number): Promise<void> => invoke("keep_asset
 /** 停用素材包，下次启动也不再读取。 */
 export const closeAssetPack = (): Promise<void> => invoke("close_asset_pack");
 
-/** 读取包内文件。失败时以错误码拒绝。 */
-export const readAssetPackFile = (pack: number, path: string): Promise<ArrayBuffer> =>
-  invoke("read_asset_pack_file", { pack, path });
+/** 读取包内文件。失败时以错误码拒绝。可传 `maxBytes` 收紧单文件体积上限。 */
+export const readAssetPackFile = (pack: number, path: string, maxBytes?: number): Promise<ArrayBuffer> =>
+  invoke("read_asset_pack_file", maxBytes === undefined ? { pack, path } : { pack, path, maxBytes });

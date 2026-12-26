@@ -81,8 +81,14 @@ impl AssetPack {
         })
     }
 
-    /// 读取包内文件。失败时返回错误码，不带任何本机路径。
+    /// 读取包内文件，使用默认单文件上限（`MAX_FILE_BYTES`）。失败时返回错误码，不带任何本机路径。
     pub fn read(&self, path: &str) -> Result<Vec<u8>, &'static str> {
+        self.read_bounded(path, MAX_FILE_BYTES)
+    }
+
+    /// 按调用方指定的单文件上限读取包内文件（绝不超过 `MAX_FILE_BYTES`）。
+    /// 超出单文件上限时拒绝且不占用素材包总配额。
+    pub fn read_bounded(&self, path: &str, max_bytes: u64) -> Result<Vec<u8>, &'static str> {
         let relative = Path::new(path);
         // 冒号在 Windows 上可以表示盘符或附加数据流；反斜杠在其他系统上不是分隔符。
         let plain = !path.is_empty()
@@ -109,11 +115,12 @@ impl AssetPack {
         if !real_known {
             return Err(DesktopIssueCode::PackPathForbidden.as_str());
         }
+        let limit = max_bytes.min(MAX_FILE_BYTES);
         let used = || self.used.lock().unwrap_or_else(PoisonError::into_inner);
         // 先按剩余额度限制读取量，读完再记账：同时读取的其他文件可能已经用掉了额度。
         let room = used().room(&real, self.limits)?;
-        let bytes = read(&real, room.min(MAX_FILE_BYTES)).map_err(|(code, _)| match code {
-            "file_too_large" if room < MAX_FILE_BYTES => DesktopIssueCode::PackTooLarge.as_str(),
+        let bytes = read(&real, room.min(limit)).map_err(|(code, _)| match code {
+            "file_too_large" if room < limit => DesktopIssueCode::PackTooLarge.as_str(),
             _ => code,
         })?;
         used().add(real, bytes.len() as u64, self.limits)?;

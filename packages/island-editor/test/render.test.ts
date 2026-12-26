@@ -260,7 +260,7 @@ describe("载入素材包", () => {
     expect([...assets.keys()]).toEqual(["t:good"]);
     expect(issues.map((i) => i.assetKey)).toEqual(keys.slice(1).sort());
     expect(fetched).not.toHaveBeenCalled();
-    expect(read.mock.calls.flat().some((path) => /\.\.|unwanted|:/.test(path))).toBe(false);
+    expect(read.mock.calls.map(([path]) => path).some((path) => /\.\.|unwanted|:/.test(path))).toBe(false);
   });
 
   it("没有清单时整个包无效", async () => {

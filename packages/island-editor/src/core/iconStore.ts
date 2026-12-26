@@ -5,10 +5,12 @@ import { type Pixels, dominantColor } from "./iconColor";
 import type { IconPackManifest } from "./iconPack";
 
 export const ICON_LIMITS = {
-  /** 同时读取的文件数。 */
+  /** 全局同时读取的文件数（跨页面、跨素材包共享）。 */
   active: 6,
   /** 已经不在画面上、留着以便往回滚的图标数。 */
   idle: 200,
+  /** 已经不在画面上、记住“缺图/不可用”的条目上限，防止海量缺图包无限增长。 */
+  missing: 400,
   bytes: 2 * 1024 * 1024,
   side: 1024,
   /** 同一个图标连续没读到时，最多读几次。 */
@@ -34,20 +36,80 @@ interface ColorJob {
   readonly done: (color: string | null) => void;
 }
 
+interface PoolStore {
+  takeIcon(): (() => Promise<void>) | null;
+  takeColor(): (() => Promise<void>) | null;
+}
+
+/** 跨页面、跨素材包共享的读取并发限流器：旧在途读取真正结束后才归还名额。 */
+class ReadPool {
+  #active = 0;
+  readonly #stores = new Set<PoolStore>();
+
+  touch(store: PoolStore): void {
+    this.#stores.delete(store);
+    this.#stores.add(store);
+    this.pump();
+  }
+
+  remove(store: PoolStore): void {
+    this.#stores.delete(store);
+  }
+
+  pump(): void {
+    while (this.#active < ICON_LIMITS.active) {
+      const task = this.#next();
+      if (!task) return;
+      this.#active++;
+      void task().finally(() => {
+        this.#active--;
+        this.pump();
+      });
+    }
+  }
+
+  #next(): (() => Promise<void>) | null {
+    const ordered = [...this.#stores].reverse();
+    for (const store of ordered) {
+      const task = store.takeIcon();
+      if (task) return task;
+    }
+    for (const store of ordered) {
+      const task = store.takeColor();
+      if (task) return task;
+    }
+    return null;
+  }
+}
+
+const SHARED_POOL = new ReadPool();
+
 export class IconStore {
   readonly name: string;
   readonly #source: AssetPackSource;
   readonly #manifest: IconPackManifest;
   readonly #decode: (blob: Blob) => Promise<Pixels>;
-  /** 按最近使用排序，最久没用的在前。 */
   readonly #entries = new Map<string, Entry>();
+  /** 离屏但留在内存里的已读图标，按最久未用排序。 */
+  readonly #idleReady = new Set<string>();
+  /** 离屏的不可用/缺图负缓存，按最久未用排序。 */
+  readonly #idleMissing = new Set<string>();
   /** 等待读取的图标。后来的先读：快速滚动时，最后停下的位置最先显示。 */
   readonly #waiting: string[] = [];
   /** 一时没读到的图标各连续失败了几次。 */
   readonly #failures = new Map<string, number>();
   readonly #colors = new Map<string, Promise<string | null>>();
   readonly #colorJobs: ColorJob[] = [];
-  #active = 0;
+  readonly #slot: PoolStore = {
+    takeIcon: () => {
+      const assetKey = this.#waiting.pop();
+      return assetKey === undefined ? null : () => this.#readIcon(assetKey);
+    },
+    takeColor: () => {
+      const job = this.#colorJobs.shift();
+      return job === undefined ? null : () => this.#readColor(job);
+    },
+  };
   #disposed = false;
 
   constructor(source: AssetPackSource, manifest: IconPackManifest, decode = decodePixels) {
@@ -62,15 +124,15 @@ export class IconStore {
     if (this.#disposed) return () => {};
     const user = { notify };
     let entry = this.#entries.get(assetKey);
-    if (entry) {
-      this.#entries.delete(assetKey);
-    } else {
+    if (!entry) {
       entry = { state: LOADING, users: new Set() };
+      this.#entries.set(assetKey, entry);
       this.#waiting.push(assetKey);
     }
-    this.#entries.set(assetKey, entry);
+    this.#idleReady.delete(assetKey);
+    this.#idleMissing.delete(assetKey);
     entry.users.add(user);
-    this.#pump();
+    SHARED_POOL.touch(this.#slot);
     return () => {
       if (!entry.users.delete(user) || entry.users.size > 0 || this.#disposed) return;
       const queued = this.#waiting.indexOf(assetKey);
@@ -80,11 +142,12 @@ export class IconStore {
         this.#entries.delete(assetKey);
         return;
       }
-      this.#entries.delete(assetKey);
       // 只是一时没读到的不留结果，下次显示时再读；一直显示着的不会自己反复读。
-      if (this.#retryable(assetKey, entry)) return;
-      this.#entries.set(assetKey, entry);
-      this.#trim();
+      if (this.#retryable(assetKey, entry)) {
+        this.#entries.delete(assetKey);
+        return;
+      }
+      this.#trackIdle(assetKey, entry);
     };
   }
 
@@ -97,7 +160,9 @@ export class IconStore {
     const entry = this.#entries.get(assetKey);
     if (entry?.state.status !== "ready" || entry.state.url !== url) return;
     URL.revokeObjectURL(url);
+    this.#idleReady.delete(assetKey);
     this.#settle(entry, { status: "missing", reason: DAMAGED });
+    if (entry.users.size === 0) this.#trackIdle(assetKey, entry);
   }
 
   /** 图标的主色。没有图标或图标不能用时为 null。排在正在显示的图标之后读取。 */
@@ -107,7 +172,7 @@ export class IconStore {
     if (!color) {
       color = new Promise((done) => this.#colorJobs.push({ assetKey, done, tries: 0 }));
       this.#colors.set(assetKey, color);
-      this.#pump();
+      SHARED_POOL.touch(this.#slot);
     }
     return color;
   }
@@ -115,30 +180,21 @@ export class IconStore {
   /** 换素材包或离开页面时调用。之后读完的内容直接丢弃。 */
   dispose(): void {
     this.#disposed = true;
+    SHARED_POOL.remove(this.#slot);
     for (const { state } of this.#entries.values()) {
       if (state.status === "ready") URL.revokeObjectURL(state.url);
     }
     this.#entries.clear();
+    this.#idleReady.clear();
+    this.#idleMissing.clear();
     this.#waiting.length = 0;
     for (const job of this.#colorJobs.splice(0)) job.done(null);
     this.#colors.clear();
   }
 
-  #pump(): void {
-    while (this.#active < ICON_LIMITS.active) {
-      const assetKey = this.#waiting.pop();
-      const job = assetKey === undefined ? this.#colorJobs.shift() : undefined;
-      if (assetKey === undefined && !job) return;
-      this.#active++;
-      void (job ? this.#readColor(job) : this.#readIcon(assetKey!)).finally(() => {
-        this.#active--;
-        this.#pump();
-      });
-    }
-  }
-
   async #readIcon(assetKey: string): Promise<void> {
-    const entry = this.#entries.get(assetKey)!;
+    const entry = this.#entries.get(assetKey);
+    if (!entry || this.#disposed) return;
     let state: IconState;
     try {
       const blob = await this.#read(assetKey);
@@ -157,9 +213,11 @@ export class IconStore {
       state = { status: "missing", reason: messageOf(error) };
     }
     this.#settle(entry, state);
-    // 读到一半就移出画面的，没有别处会再来清理。
-    if (entry.users.size === 0 && this.#retryable(assetKey, entry)) this.#entries.delete(assetKey);
-    this.#trim();
+    if (entry.users.size === 0) {
+      // 读到一半就移出画面的，没有别处会再来清理。
+      if (this.#retryable(assetKey, entry)) this.#entries.delete(assetKey);
+      else this.#trackIdle(assetKey, entry);
+    }
   }
 
   #retryable(assetKey: string, { state }: Entry): boolean {
@@ -171,7 +229,12 @@ export class IconStore {
     const { assetKey, done } = job;
     try {
       const blob = await this.#read(assetKey);
-      done(blob && !this.#disposed ? dominantColor(await this.#decode(blob)) : null);
+      if (!blob || this.#disposed) {
+        done(null);
+        return;
+      }
+      const pixels = await this.#decode(blob);
+      done(this.#disposed ? null : dominantColor(pixels));
     } catch (error) {
       if (isPassing(error) && ++job.tries < ICON_LIMITS.attempts && !this.#disposed) {
         this.#colorJobs.push(job);
@@ -183,7 +246,8 @@ export class IconStore {
 
   async #read(assetKey: string): Promise<Blob | null> {
     const path = this.#manifest.iconPath(assetKey);
-    const blob = path === null ? null : await this.#source.read(path);
+    const blob =
+      path === null ? null : await this.#source.read(path, { maxBytes: ICON_LIMITS.bytes });
     if (!blob) return null;
     await checkPng(blob);
     return blob.slice(0, blob.size, "image/png");
@@ -194,17 +258,28 @@ export class IconStore {
     for (const user of [...entry.users]) user.notify();
   }
 
-  /** 不在显示的图标超过上限时，从最久没用的开始释放。 */
-  #trim(): void {
-    const idle = [...this.#entries].filter(
-      ([, { state, users }]) => users.size === 0 && state.status === "ready",
-    );
-    for (const [assetKey, { state }] of idle.slice(
-      0,
-      Math.max(0, idle.length - ICON_LIMITS.idle),
-    )) {
-      if (state.status === "ready") URL.revokeObjectURL(state.url);
-      this.#entries.delete(assetKey);
+  /** 将离屏条目纳入有界 LRU，并按 O(1) 淘汰最久未用项。 */
+  #trackIdle(assetKey: string, { state }: Entry): void {
+    if (state.status === "ready") {
+      this.#idleMissing.delete(assetKey);
+      this.#idleReady.delete(assetKey);
+      this.#idleReady.add(assetKey);
+      while (this.#idleReady.size > ICON_LIMITS.idle) {
+        const oldest = this.#idleReady.values().next().value!;
+        this.#idleReady.delete(oldest);
+        const evicted = this.#entries.get(oldest);
+        if (evicted?.state.status === "ready") URL.revokeObjectURL(evicted.state.url);
+        this.#entries.delete(oldest);
+      }
+    } else if (state.status === "missing") {
+      this.#idleReady.delete(assetKey);
+      this.#idleMissing.delete(assetKey);
+      this.#idleMissing.add(assetKey);
+      while (this.#idleMissing.size > ICON_LIMITS.missing) {
+        const oldest = this.#idleMissing.values().next().value!;
+        this.#idleMissing.delete(oldest);
+        this.#entries.delete(oldest);
+      }
     }
   }
 }

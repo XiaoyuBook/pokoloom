@@ -13,8 +13,10 @@ const settled = () => new Promise((done) => setImmediate(done));
 
 /** 还没有释放的对象地址。 */
 const live = new Set<string>();
+const leftovers: (() => Promise<void>)[] = [];
 beforeEach(() => {
   live.clear();
+  leftovers.length = 0;
   let next = 0;
   vi.spyOn(URL, "createObjectURL").mockImplementation(() => {
     const url = `blob:test/${next++}`;
@@ -25,15 +27,20 @@ beforeEach(() => {
     if (!live.delete(url)) throw new Error(`重复释放 ${url}`);
   });
 });
-afterEach(() => vi.restoreAllMocks());
+afterEach(async () => {
+  while (leftovers.length > 0) await leftovers.pop()!();
+  vi.restoreAllMocks();
+});
 
 /** 读取何时完成由测试决定。 */
 function manualSource() {
   const pending: { path: string; finish: (bytes?: BlobPart | null) => void }[] = [];
   const reads: string[] = [];
+  const optionsSeen: (number | undefined)[] = [];
   const source: AssetPackSource = {
-    read: (path) => {
+    read: (path, options) => {
       reads.push(path);
+      optionsSeen.push(options?.maxBytes);
       return new Promise((done) =>
         pending.push({
           path,
@@ -42,7 +49,13 @@ function manualSource() {
       );
     },
   };
-  return { source, pending, reads };
+  leftovers.push(async () => {
+    while (pending.length > 0) {
+      pending.shift()!.finish(null);
+      await settled();
+    }
+  });
+  return { source, pending, reads, optionsSeen };
 }
 
 describe("按需读取图标", () => {
@@ -218,6 +231,7 @@ describe("按需读取图标", () => {
     pending.shift()!.finish();
     await settled();
     expect(reads.at(-1)).toBe(path(39));
+    store.dispose();
   });
 
   it("取色排在正在显示的图标后面，同一个图标只读一次", async () => {
@@ -321,4 +335,234 @@ describe("按需读取图标", () => {
       { numRuns: 60 },
     );
   }, 60_000);
+
+  it("跨实例切页或换包时，旧在途读取未结束前全局并发总数仍不超过上限，且旧图不写回", async () => {
+    let inflight = 0;
+    let peak = 0;
+    const pending: { pack: string; path: string; finish: (bytes?: BlobPart | null) => void }[] = [];
+    const makeSource = (pack: string): AssetPackSource => ({
+      read: (p) => {
+        inflight++;
+        peak = Math.max(peak, inflight);
+        return new Promise((done) =>
+          pending.push({
+            pack,
+            path: p,
+            finish: (bytes = GOOD) => {
+              inflight--;
+              done(bytes === null ? null : new Blob([bytes]));
+            },
+          }),
+        );
+      },
+    });
+    leftovers.push(async () => {
+      while (pending.length > 0) {
+        pending.shift()!.finish(null);
+        await settled();
+      }
+    });
+
+    const first = new IconStore(makeSource("A"), manifest);
+    const oldNotified = vi.fn();
+    for (let id = 0; id < 10; id++) first.acquire(key(id), oldNotified);
+    expect(inflight).toBe(ICON_LIMITS.active);
+
+    // 切页或换包：旧实例 dispose，但其 6 个慢读仍在途。
+    first.dispose();
+    const second = new IconStore(makeSource("B"), manifest);
+    for (let id = 0; id < 10; id++) second.acquire(key(id), () => {});
+
+    expect(inflight).toBeLessThanOrEqual(ICON_LIMITS.active);
+    expect(peak).toBeLessThanOrEqual(ICON_LIMITS.active);
+
+    // 逐个完成全部在途读取，验证旧图不写回且新包图标全部就绪。
+    while (pending.length > 0) {
+      expect(inflight).toBeLessThanOrEqual(ICON_LIMITS.active);
+      pending.shift()!.finish();
+      await settled();
+    }
+    expect(peak).toBe(ICON_LIMITS.active);
+    expect(oldNotified).not.toHaveBeenCalled();
+    for (let id = 0; id < 10; id++) expect(second.peek(key(id)).status).toBe("ready");
+    expect(live.size).toBe(10);
+    second.dispose();
+    expect(live.size).toBe(0);
+  });
+
+  it("属性：任意跨实例切页、换包、取色与延迟读完交错，全局并发始终不超过上限且不泄漏地址", async () => {
+    const step = fc.oneof(
+      { weight: 5, arbitrary: fc.record({ kind: fc.constant("show"), n: fc.nat(30) }) },
+      { weight: 3, arbitrary: fc.record({ kind: fc.constant("hide"), n: fc.nat(30) }) },
+      { weight: 2, arbitrary: fc.record({ kind: fc.constant("color"), n: fc.nat(30) }) },
+      { weight: 4, arbitrary: fc.record({ kind: fc.constant("finish"), n: fc.nat(30) }) },
+      { weight: 2, arbitrary: fc.record({ kind: fc.constant("switch"), n: fc.nat(30) }) },
+    );
+    await fc.assert(
+      fc.asyncProperty(fc.array(step, { maxLength: 50, size: "max" }), async (steps) => {
+        let inflight = 0;
+        let peak = 0;
+        const pending: { finish: (bytes?: BlobPart | null) => void }[] = [];
+        const makeSource = (): AssetPackSource => ({
+          read: () => {
+            inflight++;
+            peak = Math.max(peak, inflight);
+            return new Promise((done) =>
+              pending.push({
+                finish: (bytes = GOOD) => {
+                  inflight--;
+                  done(bytes === null ? null : new Blob([bytes]));
+                },
+              }),
+            );
+          },
+        });
+        const decode = async () => ({ width: 1, height: 1, data: [200, 100, 50, 255] });
+        let store = new IconStore(makeSource(), manifest, decode);
+        let shown: { id: number; release: () => void }[] = [];
+
+        try {
+          for (const { kind, n } of steps) {
+            if (kind === "show") {
+              shown.push({ id: n, release: store.acquire(key(n), () => {}) });
+            } else if (kind === "hide" && shown.length > 0) {
+              shown.splice(n % shown.length, 1)[0]!.release();
+            } else if (kind === "color") {
+              void store.color(key(n));
+            } else if (kind === "finish" && pending.length > 0) {
+              pending.splice(n % pending.length, 1)[0]!.finish(n % 4 === 0 ? null : GOOD);
+              await settled();
+            } else if (kind === "switch") {
+              store.dispose();
+              shown = [];
+              expect(live.size).toBe(0);
+              store = new IconStore(makeSource(), manifest, decode);
+            }
+            expect(inflight).toBeLessThanOrEqual(ICON_LIMITS.active);
+          }
+
+          while (pending.length > 0) {
+            expect(inflight).toBeLessThanOrEqual(ICON_LIMITS.active);
+            pending.shift()!.finish();
+            await settled();
+          }
+          expect(peak).toBeLessThanOrEqual(ICON_LIMITS.active);
+          for (const { id } of shown) expect(store.peek(key(id)).status).not.toBe("loading");
+        } finally {
+          store.dispose();
+          while (pending.length > 0) {
+            pending.shift()!.finish(null);
+            await settled();
+          }
+        }
+        expect(live.size).toBe(0);
+        expect(inflight).toBe(0);
+      }),
+      { numRuns: 50 },
+    );
+  });
+
+  it("读取图标时向来源传入 2 MiB 字节上限", async () => {
+    const { source, pending, optionsSeen } = manualSource();
+    const store = new IconStore(source, manifest);
+    store.acquire(key(1), () => {});
+    expect(optionsSeen).toEqual([ICON_LIMITS.bytes]);
+    pending.shift()!.finish();
+    await settled();
+    store.dispose();
+  });
+
+  it("海量缺图滑过后，负缓存按最久未用淘汰并保持有界", async () => {
+    const reads: string[] = [];
+    const source: AssetPackSource = {
+      read: async (p) => {
+        reads.push(p);
+        return null;
+      },
+    };
+    const store = new IconStore(source, manifest);
+    const total = ICON_LIMITS.missing + 20;
+    for (let id = 0; id < total; id++) {
+      const release = store.acquire(key(id), () => {});
+      await settled();
+      release();
+    }
+    expect(reads).toHaveLength(total);
+
+    // 最新的缺图仍在负缓存里，不再重读。
+    const newest = store.acquire(key(total - 1), () => {});
+    await settled();
+    newest();
+    expect(reads).toHaveLength(total);
+
+    // 最早离开画面的缺图已被淘汰，再次显示会重新读取。
+    const oldest = store.acquire(key(0), () => {});
+    await settled();
+    oldest();
+    expect(reads).toHaveLength(total + 1);
+    store.dispose();
+  });
+
+  it("属性：任意缺图访问序列下，离屏负缓存命中严格等价于最近 missing 条 LRU", async () => {
+    const total = ICON_LIMITS.missing + 60;
+    await fc.assert(
+      fc.asyncProperty(
+        fc.array(fc.nat(total - 1), { minLength: 10, maxLength: 520 }),
+        async (ids) => {
+          const reads: string[] = [];
+          const store = new IconStore(
+            {
+              read: async (p) => {
+                reads.push(p);
+                return null;
+              },
+            },
+            manifest,
+          );
+          const lru = new Set<number>();
+          let expectedReads = 0;
+          for (const id of ids) {
+            const cached = lru.has(id);
+            if (!cached) expectedReads++;
+            const release = store.acquire(key(id), () => {});
+            if (!cached) await settled();
+            release();
+            lru.delete(id);
+            lru.add(id);
+            while (lru.size > ICON_LIMITS.missing) {
+              lru.delete(lru.values().next().value!);
+            }
+          }
+          expect(reads).toHaveLength(expectedReads);
+          store.dispose();
+        },
+      ),
+      { numRuns: 10 },
+    );
+  });
+
+  it("取色在解码等待期间离页 dispose，解码完成后不再执行取色计算且返回 null", async () => {
+    let finishDecode = () => {};
+    let touchedPixels = false;
+    const decode = () =>
+      new Promise<{ width: number; height: number; data: ArrayLike<number> }>((done) => {
+        finishDecode = () =>
+          done({
+            width: 1,
+            height: 1,
+            get data() {
+              touchedPixels = true;
+              return [200, 100, 50, 255];
+            },
+          });
+      });
+    const store = new IconStore(memoryPack({ [path(1)]: GOOD }).source, manifest, decode);
+    const result = store.color(key(1));
+    await settled();
+    // 此时 read 已完成、decode 正在进行中；立即离页 dispose。
+    store.dispose();
+    finishDecode();
+    expect(await result).toBeNull();
+    expect(touchedPixels).toBe(false);
+  });
 });

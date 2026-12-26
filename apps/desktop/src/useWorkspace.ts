@@ -1,4 +1,4 @@
-import { EditorSession, messageOf, readPack } from "@pokoloom/island-editor/core";
+import { EditorSession, PackError, messageOf, readPack } from "@pokoloom/island-editor/core";
 import type { AssetPackSource, Plan } from "@pokoloom/island-editor/core";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { listen } from "@tauri-apps/api/event";
@@ -388,12 +388,16 @@ async function unusable(source: AssetPackSource): Promise<Notice | undefined> {
 
 function packSource(pack: number): AssetPackSource {
   return {
-    async read(path) {
+    async read(path, options) {
       try {
-        return new Blob([await readAssetPackFile(pack, path)]);
+        return new Blob([await readAssetPackFile(pack, path, options?.maxBytes)]);
       } catch (code) {
         if (code === "file_not_found") return null;
-        throw new Error(`${issueMessage(String(code)).title}：${path}`);
+        const message = `${issueMessage(String(code)).title}：${path}`;
+        if (code === "file_too_large" || code === "pack_path_forbidden") {
+          throw new PackError(message);
+        }
+        throw new Error(message);
       }
     },
   };

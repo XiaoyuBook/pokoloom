@@ -23,9 +23,14 @@ export interface PackIssue {
   readonly message: string;
 }
 
+export interface ReadOptions {
+  /** 本次读取允许的最大字节数；省略时由来源自行决定上限。 */
+  readonly maxBytes?: number;
+}
+
 /** 素材包的文件来源。`path` 已通过检查，是包内相对路径；找不到时返回 null。 */
 export interface AssetPackSource {
-  read(path: string): Promise<Blob | null>;
+  read(path: string, options?: ReadOptions): Promise<Blob | null>;
 }
 /** 清单里写了什么。两种格式只能是其中一种。 */
 export type PackContents =

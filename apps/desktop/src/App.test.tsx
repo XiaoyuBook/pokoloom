@@ -348,6 +348,83 @@ describe("素材包图标", () => {
     expect(names()).toContain("close_asset_pack");
   });
 
+  it("在素材页与沙盘之间切换时，慢盘在途图标读取不会叠加超过 6 个，并传入 2 MiB 上限", async () => {
+    let inflight = 0;
+    let peak = 0;
+    const iconLimits: unknown[] = [];
+    const pending: (() => void)[] = [];
+    const slowRead = ({ path, maxBytes }: Record<string, unknown>) => {
+      if (path === "pack.json") return new TextEncoder().encode(JSON.stringify(manifest)).buffer;
+      iconLimits.push(maxBytes);
+      inflight++;
+      peak = Math.max(peak, inflight);
+      return new Promise<ArrayBuffer>((done) =>
+        pending.push(() => {
+          inflight--;
+          done(png.buffer);
+        }),
+      );
+    };
+    const manyWithEditor: Snapshot = {
+      ...many,
+      editor: {
+        ...many.editor,
+        catalog: {
+          ...catalogFile,
+          placeables: catalogFile.placeables.map((p, i) => ({ ...p, asset_key: `test:item/${i + 1}` })),
+        } as Snapshot["editor"]["catalog"],
+      },
+    };
+    desktop(manyWithEditor, {
+      restore_recent: () => ({ pack: 3, problems: [] }),
+      read_asset_pack_file: slowRead,
+    });
+    try {
+      await show("materials");
+      await waitFor(() => expect(inflight).toBe(6));
+      // 6 个慢读仍在途时切到首页再切回素材页，以及切到沙盘，全局在途总数始终不超过 6。
+      await goto("home", "首页");
+      await goto("materials", "素材与背包");
+      await goto("island", "岛屿沙盘");
+      await screen.findByRole("toolbar", { name: "编辑工具" });
+      await new Promise((done) => setTimeout(done, 50));
+      expect(peak).toBeLessThanOrEqual(6);
+      expect(iconLimits.length).toBeGreaterThan(0);
+      expect(iconLimits.every((limit) => limit === 2 * 1024 * 1024)).toBe(true);
+    } finally {
+      while (pending.length > 0) {
+        pending.shift()!();
+        await new Promise((done) => setTimeout(done, 0));
+      }
+    }
+  });
+
+  it("后端返回 file_too_large 时视为永久不可用，反复滚回不再重复读取", async () => {
+    let hugeReads = 0;
+    desktop(many, {
+      restore_recent: () => ({ pack: 3, problems: [] }),
+      read_asset_pack_file: ({ path }) => {
+        if (path === "pack.json") return new TextEncoder().encode(JSON.stringify(manifest)).buffer;
+        if (path === "icons/0001.png") {
+          hugeReads++;
+          throw "file_too_large";
+        }
+        return png.buffer;
+      },
+    });
+    await show("materials");
+    await waitFor(() => expect(hugeReads).toBe(1));
+    // 滚远再滚回：若是临时错误会最多重试 3 次；永久超限只读 1 次。
+    region().scrollTop = 53 * 2000;
+    fireEvent.scroll(region());
+    await waitFor(() => expect(screen.getByText("2001")).toBeTruthy());
+    region().scrollTop = 0;
+    fireEvent.scroll(region());
+    await waitFor(() => expect(screen.getByText("1")).toBeTruthy());
+    await new Promise((done) => setTimeout(done, 50));
+    expect(hugeReads).toBe(1);
+  });
+
   const lost = { kind: "pack", failure: { fileName: "我的图标", code: "pack_not_readable", detail: "" } };
   const chooser = () => screen.getByRole<HTMLButtonElement>("button", { name: "选择素材包文件夹" });
   const bad = (text: string) => () => new TextEncoder().encode(text).buffer;

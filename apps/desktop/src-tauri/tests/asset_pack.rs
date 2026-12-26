@@ -150,6 +150,70 @@ fn oversized_files_are_refused() {
     assert_eq!(pack.read("big.bin"), Err("file_too_large"));
 }
 
+/// 按调用指定的上限（如图标 2 MiB）先于读盘拒绝超限文件，且不消耗素材包总配额；
+/// 同时不能借更大的 `max_bytes` 突破 32 MiB 全局单文件上限。
+#[test]
+fn per_call_byte_limit_refuses_oversized_icons_without_charging_pack_budget() {
+    let (base, _) = fixture("pack-bounded");
+    let icon_limit: u64 = 2 * 1024 * 1024;
+    let big_icon = fs::File::create(base.join("pack/oversized.png")).unwrap();
+    big_icon.set_len(icon_limit + 1).unwrap();
+    let model = fs::File::create(base.join("pack/model.bin")).unwrap();
+    model.set_len(4 * 1024 * 1024).unwrap();
+
+    // 总预算只有 5 MiB：如果 2 MiB+1 的图标先按 32 MiB 读入再由前端拒掉，后续 4 MiB 模型会超配额。
+    let pack = AssetPack::with_limits(
+        &base.join("pack"),
+        Limits {
+            files: 1,
+            bytes: 5 * 1024 * 1024,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        pack.read_bounded("oversized.png", icon_limit),
+        Err("file_too_large")
+    );
+    // 拒绝后不占文件个数和字节配额，默认读取 4 MiB 模型仍成功。
+    assert_eq!(
+        pack.read("model.bin").unwrap().len() as u64,
+        4 * 1024 * 1024
+    );
+
+    // 穷举边界（文件大小、调用上限、剩余包预算）：结果与零配额损耗属性始终成立。
+    let tiny_path = base.join("pack/probe.png");
+    let ok_path = base.join("pack/ok.bin");
+    fs::write(&ok_path, [1u8; 4]).unwrap();
+    for file_len in [0u64, 1, 4, 8] {
+        fs::write(&tiny_path, vec![0u8; file_len as usize]).unwrap();
+        for call_limit in [0u64, 1, 4, 8, MAX_FILE_BYTES + 1024] {
+            let effective = call_limit.min(MAX_FILE_BYTES);
+            for budget in [0u64, 3, 4, 8] {
+                let bounded = AssetPack::with_limits(
+                    &base.join("pack"),
+                    Limits {
+                        files: 1,
+                        bytes: budget,
+                    },
+                )
+                .unwrap();
+                let res = bounded.read_bounded("probe.png", call_limit);
+                if file_len <= effective.min(budget) {
+                    assert_eq!(res.unwrap().len() as u64, file_len);
+                } else if budget < effective {
+                    assert_eq!(res, Err("pack_too_large"));
+                } else {
+                    assert_eq!(res, Err("file_too_large"));
+                    // 失败时绝不占用文件数和字节配额。
+                    if budget >= 4 {
+                        assert_eq!(bounded.read("ok.bin").unwrap().len(), 4);
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// 穷举小额度和两轮读取：成功读到的不同文件，个数和总大小从不越过上限；
 /// 重读不会重复计算，放得下的文件一定读得到。
 #[test]

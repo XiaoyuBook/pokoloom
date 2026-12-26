@@ -160,17 +160,22 @@ async fn close_asset_pack(shell: State<'_, Shared>) -> Result<(), String> {
     blocking(move || shell.close_asset_pack()).await
 }
 
-/// 失败时返回错误码。
+/// 失败时返回错误码。可选 `max_bytes` 用于按调用收紧单文件上限（如图标 2 MiB）。
 #[tauri::command]
 async fn read_asset_pack_file(
     shell: State<'_, Shared>,
     pack: u32,
     path: String,
+    max_bytes: Option<u64>,
 ) -> Result<Response, String> {
     let current = shell
         .asset_pack(pack)
         .ok_or(DesktopIssueCode::FileNotFound.as_str())?;
-    let bytes = blocking(move || current.read(&path)).await??;
+    let bytes = blocking(move || match max_bytes {
+        Some(limit) => current.read_bounded(&path, limit),
+        None => current.read(&path),
+    })
+    .await??;
     Ok(Response::new(bytes))
 }
 
