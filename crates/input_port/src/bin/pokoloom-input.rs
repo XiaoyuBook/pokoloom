@@ -3,9 +3,9 @@
 #![forbid(unsafe_code)]
 use input_port::{
     cli::{
-        CONNECTION_VALUE_FLAGS, ConnectionConfig, Console, FAILED, Interrupt, Line, Next,
-        NoopObserver, ServeOutcome, USAGE, list_available_ports, parse_connection_config,
-        parse_line, policy_error_text, port_device_path, port_short_name, read_lines, report,
+        CONNECTION_VALUE_FLAGS, ConnectionConfig, Console, ConsoleObserver, FAILED, Interrupt,
+        Line, Next, ServeOutcome, USAGE, list_available_ports, parse_connection_config, parse_line,
+        policy_error_text, port_device_path, port_short_name, read_lines, report,
     },
     easycon::sim::SimEasyCon,
     port::{Clock, ConnectError, ConnectOptions, DeviceKind, InputPort},
@@ -59,6 +59,10 @@ const HELP: &str = "\
   wait <毫秒>         等待
   stop                急停，立即打断正在执行的命令
   quit                结束
+
+停止与关闭窗口：
+  Ctrl+C、关闭窗口、注销或关机都会触发急停，先松键并归中再退出（关闭窗口等待有上限）。
+  请勿强制结束进程；若松键未确认，请立即断开开发板电源。
 
 退出码：0 正常，1 失败，2 用法错误，3 未确认松键";
 
@@ -135,10 +139,16 @@ fn run() -> u8 {
             return USAGE;
         }
     };
-    let interrupt = Interrupt::default();
-    let handler = interrupt.clone();
-    if ctrlc::set_handler(move || handler.raise()).is_err() {
-        complain!("无法接管 Ctrl+C，已放弃连接");
+    let (interrupt, _shutdown_guard) = match Interrupt::install() {
+        Ok(pair) => pair,
+        Err(_) => {
+            complain!("无法接管 Ctrl+C，已放弃连接");
+            return FAILED;
+        }
+    };
+    if interrupt.is_raised() {
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
         return FAILED;
     }
     let options = |port: &str| ConnectOptions {
@@ -192,11 +202,22 @@ fn run() -> u8 {
     let stop = port.stop_handle();
     interrupt.attach(stop.clone());
     let Ok(lease) = port.acquire() else {
-        return report(port.close()).max(FAILED);
+        let code = report(port.close()).max(FAILED);
+        let _ = std::io::stdout().flush();
+        let _ = std::io::stderr().flush();
+        return code;
     };
+    struct InterruptObserver(Interrupt);
+    impl ConsoleObserver for InterruptObserver {
+        fn should_stop(&mut self) -> bool {
+            self.0.is_raised()
+        }
+    }
     let mut console = Console::new(port, lease);
-    let mut observer = NoopObserver;
-    console.run(Line::Status, &mut observer);
+    let mut observer = InterruptObserver(interrupt.clone());
+    if !interrupt.is_raised() {
+        console.run(Line::Status, &mut observer);
+    }
     let unreadable = Arc::new(AtomicBool::new(false));
     let accepted = match setup.command {
         Some(line) => !matches!(
@@ -221,6 +242,8 @@ fn run() -> u8 {
     }
     let accepted = accepted && !unreadable;
     let code = report(console.close());
+    let _ = std::io::stdout().flush();
+    let _ = std::io::stderr().flush();
     if code == 0 && !accepted { FAILED } else { code }
 }
 fn main() -> ExitCode {
@@ -231,7 +254,7 @@ fn main() -> ExitCode {
 mod tests {
     use super::*;
     use input_port::{
-        cli::{UNCONFIRMED, port_device_path_for, valid_port_name},
+        cli::{NoopObserver, UNCONFIRMED, port_device_path_for, valid_port_name},
         easycon::sim::Observed as EasyObserved,
         policy::{Button, Limits, Route},
         port::{CloseReason, Closed},

@@ -344,6 +344,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "console_shutdown"
+version = "0.1.0"
+dependencies = [
+ "ctrlc",
+ "windows-sys 0.61.2",
+]
+
+[[package]]
 name = "const-oid"
 version = "0.10.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1465,7 +1473,7 @@ dependencies = [
 name = "input_port"
 version = "0.1.0"
 dependencies = [
- "ctrlc",
+ "console_shutdown",
  "serialport",
 ]
 

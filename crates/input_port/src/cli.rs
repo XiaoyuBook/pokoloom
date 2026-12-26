@@ -12,6 +12,7 @@ use crate::{
     serial::SystemSerialTransport,
     session::StopResult,
 };
+pub use console_shutdown::{DEFAULT_CLOSE_WAIT_LIMIT, ShutdownEvent, ShutdownGuard};
 use std::{
     collections::HashMap,
     io::{self, BufRead, Write},
@@ -251,17 +252,49 @@ pub fn error_text(error: Error) -> String {
     }
 }
 
-/// Shared with the Ctrl+C handler, which may fire before the connection exists.
+/// Shared with the Ctrl+C and Windows console-close handler, which may fire
+/// before the connection exists.
 #[derive(Clone, Default)]
 pub struct Interrupt {
     raised: Arc<AtomicBool>,
     raised_at: Arc<OnceLock<Instant>>,
+    first_event: Arc<OnceLock<ShutdownEvent>>,
+    close_started_at: Arc<OnceLock<Instant>>,
     handle: Arc<Mutex<Option<StopHandle>>>,
 }
 
 impl Interrupt {
+    /// Installs the shared OS Ctrl+C / Windows console-close handler and
+    /// returns the `Interrupt` handle plus an RAII [`ShutdownGuard`].
+    /// Keep the guard alive until release, teardown, and output flush finish.
+    pub fn install() -> io::Result<(Self, ShutdownGuard)> {
+        Self::install_with_wait_limit(DEFAULT_CLOSE_WAIT_LIMIT)
+    }
+
+    /// Same as [`Self::install`] with a custom close-handler wait cap.
+    pub fn install_with_wait_limit(wait_limit: Duration) -> io::Result<(Self, ShutdownGuard)> {
+        let interrupt = Self::default();
+        let handler = interrupt.clone();
+        let guard = console_shutdown::install_with_wait_limit(wait_limit, move |event, at| {
+            handler.raise_event(event, at);
+        })?;
+        Ok((interrupt, guard))
+    }
+
     pub fn raise(&self) {
-        let _ = self.raised_at.set(Instant::now());
+        self.raise_event(ShutdownEvent::Interrupt, Instant::now());
+    }
+
+    pub fn raise_close(&self) {
+        self.raise_event(ShutdownEvent::ConsoleClose, Instant::now());
+    }
+
+    pub fn raise_event(&self, event: ShutdownEvent, at: Instant) {
+        let _ = self.raised_at.set(at);
+        let _ = self.first_event.set(event);
+        if event.requires_handler_wait() {
+            let _ = self.close_started_at.set(at);
+        }
         self.raised.store(true, Ordering::SeqCst);
         if let Some(handle) = &*self.handle.lock().unwrap_or_else(PoisonError::into_inner) {
             handle.request()
@@ -281,6 +314,22 @@ impl Interrupt {
 
     pub fn raised_at(&self) -> Option<Instant> {
         self.raised_at.get().copied()
+    }
+
+    pub fn is_close_requested(&self) -> bool {
+        self.close_started_at.get().is_some()
+    }
+
+    pub fn close_started_at(&self) -> Option<Instant> {
+        self.close_started_at.get().copied()
+    }
+
+    pub fn trigger_source(&self) -> &'static str {
+        self.first_event
+            .get()
+            .copied()
+            .unwrap_or(ShutdownEvent::Interrupt)
+            .event_source()
     }
 }
 
@@ -657,5 +706,36 @@ mod tests {
             assert!(!out_text.contains("断开电源"), "{out_text}");
             assert!(err_text.is_empty(), "{err_text}");
         }
+    }
+
+    #[test]
+    fn interrupt_tracks_first_source_close_timestamp_and_duplicate_triggers() {
+        let t0 = Instant::now();
+        let t1 = t0 + Duration::from_millis(25);
+        let t2 = t0 + Duration::from_millis(50);
+
+        // Ctrl+C then console close keeps `ctrl_c` as first source while recording close time.
+        let irq = Interrupt::default();
+        assert!(!irq.is_raised());
+        assert!(!irq.is_close_requested());
+        irq.raise_event(ShutdownEvent::Interrupt, t0);
+        irq.raise_event(ShutdownEvent::Interrupt, t1);
+        assert_eq!(irq.raised_at(), Some(t0));
+        assert_eq!(irq.trigger_source(), "ctrl_c");
+        assert_eq!(irq.close_started_at(), None);
+        irq.raise_event(ShutdownEvent::ConsoleClose, t1);
+        irq.raise_event(ShutdownEvent::Shutdown, t2);
+        assert_eq!(irq.raised_at(), Some(t0));
+        assert_eq!(irq.trigger_source(), "ctrl_c");
+        assert_eq!(irq.close_started_at(), Some(t1));
+        assert!(irq.is_close_requested());
+
+        // Direct console close records `console_close` and keeps first timestamp.
+        let irq2 = Interrupt::default();
+        irq2.raise_event(ShutdownEvent::ConsoleClose, t1);
+        irq2.raise_event(ShutdownEvent::Interrupt, t2);
+        assert_eq!(irq2.raised_at(), Some(t1));
+        assert_eq!(irq2.close_started_at(), Some(t1));
+        assert_eq!(irq2.trigger_source(), "console_close");
     }
 }
