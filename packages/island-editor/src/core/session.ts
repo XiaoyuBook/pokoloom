@@ -15,7 +15,6 @@ import {
   rotateBoxInside,
   same,
   sub,
-  same,
   turn,
   vec,
 } from "./geometry";

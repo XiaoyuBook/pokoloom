@@ -64,7 +64,7 @@ describe("Palette 限制与缩略图", () => {
     limitContainer = document.body.appendChild(document.createElement("div"));
     limitRoot = createRoot(limitContainer);
     await act(async () =>
-      limitRoot.render(<Palette session={session} icons={null} onChoose={vi.fn()} />),
+      limitRoot.render(<Palette session={session} icons={null} view={null} onChoose={vi.fn()} />),
     );
 
     const item = (id: string) =>

@@ -399,7 +399,7 @@ describe("素材包图标", () => {
       await goto("home", "首页");
       await goto("materials", "素材与背包");
       await goto("island", "岛屿沙盘");
-      await screen.findByRole("toolbar", { name: "编辑工具" });
+      await waitFor(() => expect(editor()).toBeTruthy());
       await new Promise((done) => setTimeout(done, 50));
       expect(peak).toBeLessThanOrEqual(6);
       expect(iconLimits.length).toBeGreaterThan(0);
