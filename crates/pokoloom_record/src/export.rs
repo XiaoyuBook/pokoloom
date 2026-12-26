@@ -335,7 +335,38 @@ fn sanitize_event(mut value: serde_json::Value, truncated: &mut bool) -> Option<
                 .get("input_backend")
                 .and_then(serde_json::Value::as_str),
             Some("twinjoy" | "easycon" | "sim-twinjoy" | "sim-easycon")
-        ))
+        ) || object
+            .get("video_backend")
+            .and_then(serde_json::Value::as_str)
+            .is_none_or(str::is_empty))
+    {
+        return None;
+    }
+    if kind == "connection_closed"
+        && (object
+            .get("reason")
+            .and_then(serde_json::Value::as_str)
+            .is_none_or(str::is_empty)
+            || !matches!(
+                object.get("release").and_then(serde_json::Value::as_str),
+                Some("firmware_processed" | "host_written" | "unconfirmed")
+            ))
+    {
+        return None;
+    }
+    if kind == "emergency_stop"
+        && object
+            .get("source")
+            .and_then(serde_json::Value::as_str)
+            .is_none_or(str::is_empty)
+    {
+        return None;
+    }
+    if kind == "action_rejected"
+        && object
+            .get("reason")
+            .and_then(serde_json::Value::as_str)
+            .is_none_or(str::is_empty)
     {
         return None;
     }
@@ -344,18 +375,34 @@ fn sanitize_event(mut value: serde_json::Value, truncated: &mut bool) -> Option<
             .get("command")
             .and_then(serde_json::Value::as_str)
             .unwrap_or("");
-        if !matches!(
-            command,
-            "status"
-                | "steer"
-                | "pan"
-                | "nudge"
-                | "tap-place"
-                | "wait"
-                | "stop"
-                | "quit"
-                | "unknown"
-        ) {
+        let valid_command = match kind.as_str() {
+            "action_rejected" => matches!(
+                command,
+                "status"
+                    | "steer"
+                    | "pan"
+                    | "nudge"
+                    | "tap-place"
+                    | "wait"
+                    | "stop"
+                    | "quit"
+                    | "empty"
+                    | "unknown"
+            ),
+            _ => matches!(
+                command,
+                "status"
+                    | "steer"
+                    | "pan"
+                    | "nudge"
+                    | "tap-place"
+                    | "wait"
+                    | "stop"
+                    | "quit"
+                    | "empty"
+            ),
+        };
+        if !valid_command {
             return None;
         }
     }
@@ -392,6 +439,9 @@ fn sanitize_params(value: &mut serde_json::Value, command: &str, truncated: &mut
         "status" | "stop" | "quit" | "empty" | "unknown" => &[],
         _ => return false,
     };
+    if allowed.iter().any(|(name, _)| !object.contains_key(*name)) {
+        return false;
+    }
     for (key, item) in object.iter() {
         let Some((_, check)) = allowed.iter().find(|(name, _)| *name == key) else {
             *truncated = true;
@@ -804,5 +854,27 @@ fn stable_error_code(s: &str) -> &str {
         "FRAME_CORRUPT"
     } else {
         "FRAMES_INVALID"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn large_bufreader_oversized_eof_line_returns_oversized_with_empty_buffer() {
+        let payload = vec![b'x'; MAX_EVENT_LINE_BYTES + 128];
+        let mut reader = BufReader::with_capacity(MAX_EVENT_LINE_BYTES * 2, Cursor::new(payload));
+        let (line, oversized, eof) = read_bounded_line(&mut reader).unwrap();
+        assert!(
+            oversized,
+            "oversized flag must be set even when EOF has no newline"
+        );
+        assert!(eof);
+        assert!(
+            line.is_empty(),
+            "first chunk > MAX_EVENT_LINE_BYTES leaves line empty, requiring oversized check before eof && line.is_empty()"
+        );
     }
 }

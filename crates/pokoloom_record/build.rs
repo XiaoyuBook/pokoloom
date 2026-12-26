@@ -71,16 +71,13 @@ fn main() {
     let mut commit =
         git_output(&["rev-parse", "--short=12", "HEAD"]).unwrap_or_else(|| "unknown".into());
     if commit != "unknown" {
-        let dirty = Command::new("git")
-            .args([
-                "--no-optional-locks",
-                "status",
-                "--porcelain",
-                "--untracked-files=no",
-            ])
-            .output()
-            .ok()
-            .is_some_and(|output| !output.stdout.is_empty());
+        let dirty = git_output(&[
+            "--no-optional-locks",
+            "status",
+            "--porcelain",
+            "--untracked-files=no",
+        ])
+        .is_some();
         if dirty {
             commit.push_str("-dirty");
         }

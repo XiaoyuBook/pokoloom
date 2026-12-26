@@ -159,10 +159,7 @@ fn contains_private_ipv4(text: &str) -> bool {
         while end < bytes.len() && (bytes[end].is_ascii_digit() || bytes[end] == b'.') {
             end += 1;
         }
-        let token_end = (start..end)
-            .last()
-            .map_or(start, |i| if bytes[i] == b'.' { i } else { i + 1 });
-        let token = &text[start..token_end];
+        let token = text[start..end].trim_end_matches('.');
         let parts: Vec<_> = token.split('.').collect();
         if parts.len() != 4
             || parts
@@ -199,7 +196,13 @@ fn contains_link_local_ipv6(text: &str) -> bool {
         if i > 0 && bytes[i - 1].is_ascii_hexdigit() {
             continue;
         }
-        if !bytes[i..].starts_with(b"fe") || bytes.get(i + 4) != Some(&b':') {
+        if !bytes[i..].starts_with(b"fe")
+            || bytes.get(i + 4) != Some(&b':')
+            || !bytes
+                .get(i + 5)
+                .is_some_and(|b| *b == b':' || b.is_ascii_hexdigit())
+            || !bytes[i..i + 4].iter().all(u8::is_ascii_hexdigit)
+        {
             continue;
         }
         let Ok(hextet) = u16::from_str_radix(&text[i..i + 4], 16) else {

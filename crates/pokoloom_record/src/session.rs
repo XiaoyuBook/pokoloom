@@ -483,14 +483,6 @@ fn finalize_recording(
     recorder: BoundedRecorder,
     timeout: Duration,
     fault_code: Option<&'static str>,
-) -> bool {
-    finalize_recording_with_forbidden(recorder, timeout, fault_code, &[])
-}
-
-fn finalize_recording_with_forbidden(
-    recorder: BoundedRecorder,
-    timeout: Duration,
-    fault_code: Option<&'static str>,
     forbidden: &[&str],
 ) -> bool {
     let observed = recorder.observed_video();
@@ -516,7 +508,7 @@ fn finalize_recording_with_forbidden(
                 &mut conditions.video_backend,
             ] {
                 if assert_sanitized(value, forbidden).is_err() {
-                    *value = "REDACTED".into();
+                    *value = "redacted".into();
                     manifest_invalid = true;
                 }
             }
@@ -527,9 +519,11 @@ fn finalize_recording_with_forbidden(
         let serialized = serde_json::to_string(manifest).unwrap_or_default();
         if assert_sanitized(&serialized, forbidden).is_err() {
             manifest.conditions = None;
-            manifest.error = Some("MANIFEST_COMMIT_FAILED".into());
-            manifest.status = SessionStatus::Failed;
             manifest_invalid = true;
+        }
+        if manifest_invalid {
+            manifest.error = Some("SESSION_FAILED".into());
+            manifest.status = SessionStatus::Failed;
         }
     });
     match res {
@@ -548,6 +542,10 @@ fn finalize_recording_with_forbidden(
 /// first frame) before connecting input hardware; teardown strictly closes the
 /// input port before stopping capture, finishing events, and committing the
 /// recording manifest.
+///
+/// `video_hub::BoundedRecorder` is a generic lower-level storage layer; cross-
+/// boundary sanitization of `SessionConfig`, `RecordingManifest`, and events
+/// is enforced here in `pokoloom_record`.
 pub fn run_session<FV, FI, FR>(
     config: SessionConfig,
     open_video: FV,
@@ -628,7 +626,12 @@ where
         Ok(events) => events,
         Err(_) => {
             let _ = writeln!(io::stderr(), "无法创建事件日志");
-            let _ = finalize_recording(recorder, config.finalize_timeout, Some("EVENT_LOG_FAULT"));
+            let _ = finalize_recording(
+                recorder,
+                config.finalize_timeout,
+                Some("EVENT_LOG_FAULT"),
+                &forbidden_refs,
+            );
             return FAILED;
         }
     };
@@ -647,7 +650,12 @@ where
         Err(_) => {
             let _ = writeln!(io::stderr(), "无法初始化视频采集");
             let _ = events.finish(config.finalize_timeout);
-            let _ = finalize_recording(recorder, config.finalize_timeout, Some("SOURCE_LOST"));
+            let _ = finalize_recording(
+                recorder,
+                config.finalize_timeout,
+                Some("SOURCE_LOST"),
+                &forbidden_refs,
+            );
             return FAILED;
         }
     };
@@ -658,7 +666,12 @@ where
         Err(message) => {
             let _ = writeln!(io::stderr(), "无法打开视频源：{message}");
             let _ = events.finish(config.finalize_timeout);
-            let _ = finalize_recording(recorder, config.finalize_timeout, Some("SOURCE_LOST"));
+            let _ = finalize_recording(
+                recorder,
+                config.finalize_timeout,
+                Some("SOURCE_LOST"),
+                &forbidden_refs,
+            );
             return FAILED;
         }
     };
@@ -667,7 +680,12 @@ where
         Err(_) => {
             let _ = writeln!(io::stderr(), "无法挂载视频录制出口");
             let _ = events.finish(config.finalize_timeout);
-            let _ = finalize_recording(recorder, config.finalize_timeout, Some("SOURCE_LOST"));
+            let _ = finalize_recording(
+                recorder,
+                config.finalize_timeout,
+                Some("SOURCE_LOST"),
+                &forbidden_refs,
+            );
             return FAILED;
         }
     };
@@ -679,7 +697,12 @@ where
         let _ = writeln!(io::stderr(), "无法启动视频采集");
         drop(tap);
         let _ = events.finish(config.finalize_timeout);
-        let _ = finalize_recording(recorder, config.finalize_timeout, Some("SOURCE_LOST"));
+        let _ = finalize_recording(
+            recorder,
+            config.finalize_timeout,
+            Some("SOURCE_LOST"),
+            &forbidden_refs,
+        );
         return FAILED;
     }
 
@@ -737,7 +760,12 @@ where
         let _ = capture.stop(2000);
         drop(tap);
         let _ = events.finish(config.finalize_timeout);
-        let _ = finalize_recording(recorder, config.finalize_timeout, Some(code));
+        let _ = finalize_recording(
+            recorder,
+            config.finalize_timeout,
+            Some(code),
+            &forbidden_refs,
+        );
         return FAILED;
     }
 
@@ -745,7 +773,12 @@ where
         let _ = capture.stop(2000);
         drop(tap);
         let _ = events.finish(config.finalize_timeout);
-        let _ = finalize_recording(recorder, config.finalize_timeout, Some("INTERRUPTED"));
+        let _ = finalize_recording(
+            recorder,
+            config.finalize_timeout,
+            Some("INTERRUPTED"),
+            &forbidden_refs,
+        );
         return FAILED;
     }
 
@@ -770,7 +803,12 @@ where
             } else {
                 "INPUT_CONNECT_FAILED"
             };
-            let _ = finalize_recording(recorder, config.finalize_timeout, Some(fault_code));
+            let _ = finalize_recording(
+                recorder,
+                config.finalize_timeout,
+                Some(fault_code),
+                &forbidden_refs,
+            );
             return code;
         }
         Err(ConnectError::Open(kind)) => {
@@ -782,6 +820,7 @@ where
                 recorder,
                 config.finalize_timeout,
                 Some("INPUT_CONNECT_FAILED"),
+                &forbidden_refs,
             );
             return FAILED;
         }
@@ -794,6 +833,7 @@ where
                 recorder,
                 config.finalize_timeout,
                 Some("INPUT_CONNECT_FAILED"),
+                &forbidden_refs,
             );
             return USAGE;
         }
@@ -806,6 +846,7 @@ where
                 recorder,
                 config.finalize_timeout,
                 Some("INPUT_CONNECT_FAILED"),
+                &forbidden_refs,
             );
             return FAILED;
         }
@@ -834,7 +875,12 @@ where
             } else {
                 "INPUT_CONNECT_FAILED"
             };
-            let _ = finalize_recording(recorder, config.finalize_timeout, Some(fault_code));
+            let _ = finalize_recording(
+                recorder,
+                config.finalize_timeout,
+                Some(fault_code),
+                &forbidden_refs,
+            );
             return code;
         }
     };
@@ -1010,7 +1056,7 @@ where
     }
 
     let final_fault = current_fault(&fault).map(|(code, _)| code);
-    let finalize_ok = finalize_recording_with_forbidden(
+    let finalize_ok = finalize_recording(
         recorder,
         config.finalize_timeout,
         final_fault,
@@ -1064,5 +1110,47 @@ mod tests {
             config.device = device;
             assert_eq!(config.input_backend(), name);
         }
+    }
+
+    #[test]
+    fn finalize_recording_defensively_redacts_tainted_manifest_and_returns_false() {
+        let dir = std::env::temp_dir().join(format!(
+            "pokoloom_record_finalize_sanitize_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut manifest =
+            RecordingManifest::new("rec-1", "synthetic", InputRoute::Mouse, SuiteTier::MustPass);
+        manifest.conditions = Some(RecordingConditions {
+            commit: "token=leaked-secret".into(),
+            input_route: "mouse".into(),
+            input_backend: "sim-twinjoy".into(),
+            video_backend: "synthetic".into(),
+            requested_width: None,
+            requested_height: None,
+            requested_fps: None,
+            frame_width: None,
+            frame_height: None,
+            observed_fps_x100: None,
+            session_started_at_ms: 1,
+            limits: None,
+        });
+        let recorder =
+            BoundedRecorder::open_dir(&dir, manifest, RecordingLimits::default(), None).unwrap();
+        let ok = finalize_recording(recorder, Duration::from_secs(2), None, &[]);
+        assert!(
+            !ok,
+            "tainted manifest must make finalize_recording return false"
+        );
+        let raw = std::fs::read_to_string(dir.join("manifest.json")).unwrap();
+        assert!(
+            assert_sanitized(&raw, &[]).is_ok(),
+            "manifest leaked: {raw}"
+        );
+        assert!(!raw.contains("leaked-secret"));
+        let parsed: RecordingManifest = serde_json::from_str(&raw).unwrap();
+        assert_eq!(parsed.status, SessionStatus::Failed);
+        assert_eq!(parsed.error.as_deref(), Some("SESSION_FAILED"));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
