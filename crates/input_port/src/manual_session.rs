@@ -747,6 +747,31 @@ mod tests {
     }
 
     #[test]
+    fn neutralize_blocks_reacquire_until_operation_done() {
+        let (mut s, _) = ready_session();
+        assert!(s.release(ms(0)));
+        assert!(!s.is_settled());
+        assert!(!s.acquire(), "a lease must not bypass neutralize");
+
+        while !s.is_settled() {
+            let write = s.next_write(ms(0)).expect("neutralize write");
+            let step = s.flight.expect("write in flight").step;
+            s.on_write_result(write.write_id, WriteResult::Written, ms(0));
+            if step == Step::Center {
+                s.on_line(
+                    ReceivedLine(
+                        b"MOTION mode=0 mouse=100 gyro=75 accel=1 ix=1 iy=1 swap=1 moves=0 pointer=0 rotation=0"
+                            .to_vec(),
+                    ),
+                    ms(0),
+                );
+            }
+        }
+        assert_eq!(s.next_event(), Some(Event::OperationDone(Ok(()))));
+        assert!(s.acquire());
+    }
+
+    #[test]
     fn stop_write_and_cancel_gates_only_protect_stopping_sequence() {
         let (mut s, desk) = ready_session();
         desk.submit(

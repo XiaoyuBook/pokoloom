@@ -356,7 +356,9 @@ impl Device for TwinJoy {
             }
             return Some(event);
         }
-        let arrived = self.switching && self.manual.as_ref().is_some_and(ManualSession::is_settled);
+        let arrived = self.side == Side::Manual
+            && self.switching
+            && self.manual.as_ref().is_some_and(ManualSession::is_settled);
         self.switching &= !arrived;
         arrived.then_some(Event::Ready)
     }
@@ -414,11 +416,8 @@ impl Device for TwinJoy {
         let Some(session) = self.manual.as_mut() else {
             return false;
         };
-        if session.is_ready() && !session.is_settled() {
-            self.switching = true;
-            return false;
-        }
-        session.acquire()
+        self.switching |= session.is_ready() && !session.is_settled();
+        !self.switching && session.acquire()
     }
     fn operate(&mut self, operation: Operation, now: Duration) -> Result<(), ActionError> {
         match &mut self.manual {
