@@ -1,7 +1,7 @@
 import type { GamepadSession } from "@pokoloom/virtual-gamepad";
 import { useEffect, useRef } from "react";
 import type { ReactNode } from "react";
-import type { DeviceController } from "./api";
+import type { CaptureController, DeviceController } from "./api";
 import { StatusBar, StopResultBanner } from "./components/StatusBar";
 import { UnsavedDialog } from "./components/UnsavedDialog";
 import { BlueprintsPage } from "./pages/BlueprintsPage";
@@ -20,9 +20,10 @@ interface Props {
   gamepad: GamepadSession;
   /** 选择设备用。测试里只给会话时不显示设备面板。 */
   devices?: DeviceController | undefined;
+  capture: CaptureController;
 }
 
-export function App({ gamepad, devices }: Props) {
+export function App({ gamepad, devices, capture }: Props) {
   const route = useRoute();
   const files = useWorkspace();
   const [theme, setTheme] = useTheme();
@@ -44,13 +45,13 @@ export function App({ gamepad, devices }: Props) {
     blueprints: <BlueprintsPage files={files} />,
     build: <BuildPage />,
     materials: <MaterialsPage files={files} />,
-    gamepad: <GamepadPage session={gamepad} devices={devices} />,
-    settings: <SettingsPage theme={theme} onTheme={setTheme} />,
+    gamepad: <GamepadPage session={gamepad} devices={devices} capture={capture} />,
+    settings: <SettingsPage theme={theme} onTheme={setTheme} capture={capture} />,
   };
 
   return (
     <div className="pl-app" data-page={route}>
-      <StatusBar gamepad={gamepad} syncUncertain={files.syncUncertain} />
+      <StatusBar gamepad={gamepad} syncUncertain={files.syncUncertain} capture={capture} />
       <StopResultBanner gamepad={gamepad} />
       <nav className="pl-app-nav" aria-label="页面" inert={files.question !== null}>
         {ROUTES.map((r) => (

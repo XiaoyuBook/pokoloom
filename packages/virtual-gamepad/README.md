@@ -35,6 +35,7 @@ const session = new GamepadSession(client);
 - `client` 实现 `ControllerClient`，约定写在 `src/client.ts`。模拟实现 `@pokoloom/virtual-gamepad/mock` 可作参照。
 - `settings` 由宿主保存，读回时先经过 `parseSettings`。
 - 其他页面上的急停按钮也调用 `session.emergencyStop()`，按钮状态和结果的措辞取自 `describeStopButton`、`describeStop`。宿主的急停和结果常驻可见时，给组件传 `hostStop`，避免同屏出现两份。
+- `screen` 是显示在两侧手柄之间的主机画面，由宿主提供，不传时布局不变。`emphasis` 决定画面和手柄谁占更大的地方。`screenDraggable` 说明此刻有没有画面可以拖动：为 true 时，鼠标模式下在画面上拖动等同于位移区，画面里的按钮和选择框不受影响；否则仍显示位移区。
 - 用 `file:` 引用本包时，先在这里执行 `npm run build`，并在宿主的 Vite 配置里设置 `resolve.dedupe: ["react", "react-dom"]`。
 
 ## 前端与 Rust 的责任
@@ -66,6 +67,6 @@ const session = new GamepadSession(client);
 ## 已知限制
 
 - 会话销毁时若仍在等待中立确认，会在停表前再尝试清空后端输入，不等于设备已松键。
-- 位移区只响应拖动，不捕获系统鼠标。拖动的同时要按键，请用键盘、触屏或先锁定。
+- 位移区和画面只响应拖动，不捕获系统鼠标，拖动的位置也不对应游戏指针的位置。拖动的同时要按键，请用键盘、触屏或先锁定。
 - 方向键上下或左右同时按住时互相抵消。
 - 握把背键 GL、GR 和陀螺仪没有提供。

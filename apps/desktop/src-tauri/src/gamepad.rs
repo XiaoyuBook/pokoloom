@@ -412,6 +412,8 @@ struct Slot {
     sides: [bool; 2],
     /// 正在进行的设备操作、Rust 侧系统模态框和前端模态框封锁总数。
     blocked: u32,
+    /// 页面重载代际：每次 `detach` 递增，用于作废重载前发起、松键后才返回的模态封锁请求。
+    page: u64,
     /// 前端模态框持有的封锁编号；页面刷新/重载时随 `detach` 回收，不影响 Rust 系统框。
     modal_holds: BTreeSet<u64>,
     next_modal_hold: u64,
@@ -543,6 +545,7 @@ impl Gamepad {
                 lease: None,
                 sides: [false; 2],
                 blocked: 0,
+                page: 0,
                 modal_holds: BTreeSet::new(),
                 next_modal_hold: 0,
                 release: None,
@@ -626,10 +629,11 @@ impl Gamepad {
             attachment,
         }
     }
-    /// 页面开始载入：旧界面立即失去控制权，清空手动输入，并回收旧页面残留的前端模态封锁。
+    /// 页面开始载入：旧界面立即失去控制权，清空手动输入，递增页面代际并回收旧页面残留的前端模态封锁。
     pub fn detach(&self) {
         let latest = {
             let mut slot = self.slot();
+            slot.page += 1;
             slot.ui += 1;
             slot.clear();
             let leaked = slot.modal_holds.len() as u32;
@@ -989,6 +993,9 @@ impl Gamepad {
         let _op = lock(&self.0.ops);
         let (live, lease) = {
             let mut slot = self.slot();
+            if self.is_closing() || slot.blocked > 0 {
+                return Err(PortError::Busy);
+            }
             let Some(live) = slot.live.clone() else {
                 return Err(PortError::Closed);
             };
@@ -999,6 +1006,17 @@ impl Gamepad {
             let _ = lease.release();
         }
         let auto = live.port.acquire()?;
+        if self.is_closing() {
+            drop(auto);
+            if let Ok(manual) = live.port.acquire_manual(&live.grant) {
+                let mut slot = self.slot();
+                if slot.live.is_some() && slot.lease.is_none() {
+                    slot.lease = Some(Arc::new(manual));
+                }
+            }
+            self.state();
+            return Err(PortError::Busy);
+        }
         self.state();
         Ok(auto)
     }
@@ -1006,6 +1024,9 @@ impl Gamepad {
     /// 自动化释放租约后取回手动控制权。
     pub fn reclaim_manual(&self) -> Result<(), PortError> {
         let _op = lock(&self.0.ops);
+        if self.is_closing() {
+            return Err(PortError::Busy);
+        }
         let (live, generation) = {
             let slot = self.slot();
             let Some(live) = slot.live.clone() else {
@@ -1025,6 +1046,21 @@ impl Gamepad {
         }
         self.state();
         Ok(())
+    }
+
+    /// 自动施工占用设备（或租约尚未归还）时立即急停并等待松键结果；未占用时返回 `None`。
+    pub(crate) fn stop_automation_if_occupied(&self) -> Option<Release> {
+        let occupied = {
+            let slot = self.slot();
+            slot.live.as_ref().is_some_and(|live| {
+                live.watch.get().owner == Owner::Automation || slot.lease.is_none()
+            })
+        };
+        if !occupied {
+            return None;
+        }
+        self.request_end(EndCause::EmergencyStop);
+        Some(self.ended())
     }
 
     // ---- 设备操作 ----
@@ -1110,17 +1146,24 @@ impl Gamepad {
         Ok(rest)
     }
     /// 前端打开模态框前调用：确认固件松键并返回封锁令牌，直到 `release_modal_hold(id)` 或页面重载才解除。
+    /// 若等待松键期间页面已重载（页面代际变化），放弃令牌并立即解除本次封锁。
     pub fn acquire_modal_hold(&self) -> Result<u64, &'static str> {
+        let page = self.slot().page;
         let mut rest = self.rest()?;
-        let mut slot = self.slot();
-        if self.is_closing() {
-            return Err("closing");
+        {
+            let mut slot = self.slot();
+            if self.is_closing() {
+                Err("closing")
+            } else if slot.page != page {
+                Err("page_reloaded")
+            } else {
+                slot.next_modal_hold += 1;
+                let id = slot.next_modal_hold;
+                slot.modal_holds.insert(id);
+                rest.active = false;
+                Ok(id)
+            }
         }
-        slot.next_modal_hold += 1;
-        let id = slot.next_modal_hold;
-        slot.modal_holds.insert(id);
-        rest.active = false;
-        Ok(id)
     }
     /// 前端模态框关闭或卸载后释放对应封锁令牌；重复释放或未知令牌均幂等。
     pub fn release_modal_hold(&self, id: u64) {

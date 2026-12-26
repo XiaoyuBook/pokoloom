@@ -10,7 +10,7 @@ import { App } from "./App";
 import catalogFile from "../../../tools/catalog/samples/catalog.sample.json";
 import furnitureFile from "../../../examples/blueprint_rotating_furniture.json";
 import groundFile from "../../../examples/blueprint_m1_ground_10x10.json";
-import { DeviceController } from "./api";
+import { CaptureController, DeviceController } from "./api";
 import type { BlueprintView, Snapshot, Workspace } from "./api";
 // 由 Rust 测试生成，见 src-tauri/tests/workspace.rs 与 src-tauri/tests/gamepad.rs。
 import broken from "./api/fixtures/broken-blueprint.json";
@@ -45,6 +45,10 @@ function desktop(start: Snapshot, replies: Record<string, Reply> = {}) {
     if (command === "begin_close_session") return replies[command]?.(known) ?? ++epoch;
     if (command === "set_unsaved") return replies[command]?.(known) ?? undefined;
     if (command === "gamepad_attach" && !replies[command]) return { state: gamepadViews.idle, attachment: null };
+    if (command === "capture_state" && !replies[command]) {
+      return { version: 0, generation: 0, phase: "idle", source: null, error: null, unreleased: false };
+    }
+    if (command === "capture_sources" && !replies[command]) return [];
     if (command === "gamepad_begin_modal" && !replies[command]) return 1;
     if (command === "gamepad_end_modal" && !replies[command]) return undefined;
     if (command === "plugin:event|listen") return 1;
@@ -63,6 +67,7 @@ function desktop(start: Snapshot, replies: Record<string, Reply> = {}) {
             n !== "set_unsaved" &&
             n !== "begin_close_session" &&
             !n.startsWith("gamepad_") &&
+            !n.startsWith("capture_") &&
             !n.startsWith("plugin:event"),
         ),
   };
@@ -71,7 +76,8 @@ function desktop(start: Snapshot, replies: Record<string, Reply> = {}) {
 let gamepad: GamepadSession;
 const start = (client: ControllerClient = new DeviceController()) => {
   gamepad = new GamepadSession(client);
-  return render(<App gamepad={gamepad} devices={client instanceof DeviceController ? client : undefined} />);
+  const devices = client instanceof DeviceController ? client : undefined;
+  return render(<App gamepad={gamepad} devices={devices} capture={new CaptureController()} />);
 };
 async function show(route: string, client?: ControllerClient) {
   location.hash = `#/${route}`;

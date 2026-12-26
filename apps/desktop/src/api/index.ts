@@ -4,6 +4,8 @@ import type { FileKind, OpenOutcome, SaveOutcome, Snapshot } from "./types";
 
 export type * from "./types";
 export { DEVICES, DeviceController, beginModalRest, endModalRest } from "./controller";
+export { CaptureController, isCapturing } from "./capture";
+export type { CaptureFrame, CaptureState } from "./capture";
 export type { DeviceChoice, DeviceState } from "./controller";
 
 /** 在普通浏览器中打开时为 false，此时不能调用下面的命令。 */

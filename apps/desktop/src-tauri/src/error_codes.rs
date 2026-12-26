@@ -68,6 +68,21 @@ pub const GAMEPAD_ISSUE_CODES: &[&str] = &[
     "host_refused",
     "input_not_released",
     "closing",
+    "page_reloaded",
+];
+
+/// 采集画面产生的错误码，与前端 `messages.ts` 严格对齐。
+pub const CAPTURE_ISSUE_CODES: &[&str] = &[
+    "window_minimized",
+    "window_closed",
+    "window_open_failed",
+    "capture_device_unavailable",
+    "source_lost",
+    "frames_stopped",
+    "source_outdated",
+    "capture_not_released",
+    "capture_open_timeout",
+    "capture_internal",
 ];
 
 pub const ISSUE_CODES: &[&str] = IssueCode::strings();
@@ -79,9 +94,12 @@ pub struct ErrorCodes {
     pub limits: &'static [&'static str],
 }
 pub fn all() -> ErrorCodes {
-    let mut issues = Vec::with_capacity(ISSUE_CODES.len() + GAMEPAD_ISSUE_CODES.len());
+    let mut issues = Vec::with_capacity(
+        ISSUE_CODES.len() + GAMEPAD_ISSUE_CODES.len() + CAPTURE_ISSUE_CODES.len(),
+    );
     issues.extend_from_slice(ISSUE_CODES);
     issues.extend_from_slice(GAMEPAD_ISSUE_CODES);
+    issues.extend_from_slice(CAPTURE_ISSUE_CODES);
     ErrorCodes {
         issues,
         limits: LIMIT_CODES,

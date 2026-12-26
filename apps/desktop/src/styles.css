@@ -81,6 +81,8 @@ h1:focus-visible { outline: none; }
 }
 .pl-app-devices [data-state="connected"]::before { background: var(--pl-ok); border-color: var(--pl-ok); }
 .pl-app-devices [data-state="connecting"]::before { border-color: var(--pl-plan); }
+.pl-app-devices [data-state="stalled"]::before { background: var(--pl-plan); border-color: var(--pl-plan); border-radius: 0; }
+.pl-app-devices [data-state="occupied"]::before { background: var(--pl-plan); border-color: var(--pl-plan); }
 .pl-app-devices [data-state="stopped"]::before { background: var(--pl-danger); border-color: var(--pl-danger); }
 .pl-app-estop {
   display: flex;
@@ -256,6 +258,11 @@ summary { width: max-content; cursor: pointer; }
 }
 .pl-app-device-picker .pl-app-button { align-self: end; }
 .pl-app-device-picker .pl-app-hint { flex-basis: 100%; }
+.pl-app-capture-held {
+  flex-basis: 100%;
+  padding: 8px 12px;
+  border-left: 4px solid var(--pl-plan);
+}
 .pl-app-device details { color: var(--pl-text); font-size: inherit; }
 .pl-app-device details > :not(summary) { margin-top: 10px; }
 .pl-app-device details > p:empty { display: none; }
@@ -267,6 +274,34 @@ summary { width: max-content; cursor: pointer; }
   border: 1px solid var(--pl-border);
   border-left: 4px solid var(--pl-plan);
 }
+/* 采集画面 */
+.pl-app[data-page="gamepad"] .pl-app-main { max-width: none; }
+.pl-app-capture { display: grid; gap: 8px; min-width: 0; }
+.pl-app-capture-frame {
+  position: relative;
+  justify-self: center;
+  /* 矮窗口里按高度收窄，手柄才留得下。 */
+  width: min(100%, max(320px, (100vh - 330px) * 16 / 9));
+  aspect-ratio: 16 / 9;
+  overflow: hidden;
+  background: #000;
+  border: 1px solid var(--pl-muted);
+  border-radius: var(--pl-radius);
+}
+.pl-app-capture-frame canvas { display: block; width: 100%; height: 100%; object-fit: contain; }
+.pl-app-capture-frame[data-stale] canvas { filter: grayscale(1) brightness(0.35); }
+/* 叠在画面上，颜色不随主题变化。 */
+.pl-app-capture-cover { position: absolute; inset: 0; display: grid; place-items: center; padding: 16px; color: #fff; text-align: center; pointer-events: none; }
+.pl-app-capture-cover p { max-width: 34em; }
+.pl-app-capture-cover strong { display: block; font-size: 20px; }
+.pl-app-capture-tag { position: absolute; top: 8px; left: 8px; z-index: 1; padding: 1px 10px; color: #000; background: #f2c464; border-radius: var(--pl-radius); font-weight: 600; }
+.pl-app-capture-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 16px; }
+.pl-app-capture-bar .pl-app-device-picker { flex: 1 1 20em; min-width: 0; }
+.pl-app-capture-bar > .pl-app-button { min-height: 34px; padding-block: 3px; }
+.pl-app-capture-emphasis { display: flex; margin-left: auto; border: 1px solid var(--pl-muted); border-radius: var(--pl-radius); overflow: hidden; }
+.pl-app-capture-emphasis button { min-height: 32px; padding: 0 12px; background: none; border: 0; cursor: pointer; }
+.pl-app-capture-emphasis button:focus-visible { outline-offset: -2px; }
+.pl-app-capture-emphasis [aria-pressed="true"] { background: var(--pl-surface-2); box-shadow: inset 0 -2px var(--pl-accent); }
 .pl-app-opener { display: grid; gap: 10px; }
 .pl-app-opener > div:empty { display: none; }
 .pl-app-steps {

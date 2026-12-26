@@ -6,6 +6,7 @@ import userEvent from "@testing-library/user-event";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../App";
+import { CaptureController } from "./capture";
 import { DeviceController } from "./controller";
 // 由 Rust 测试生成，见 src-tauri/tests/gamepad.rs。
 import views from "./fixtures/gamepad.json";
@@ -53,6 +54,10 @@ class Backend {
   }
 
   #serve(command: string, args: Record<string, unknown>): unknown {
+    if (command === "capture_state") {
+      return { version: 0, generation: 0, phase: "idle", source: null, error: null, unreleased: false };
+    }
+    if (command === "capture_sources") return [];
     if (
       command !== "gamepad_submit" &&
       command !== "begin_close_session" &&
@@ -412,7 +417,7 @@ describe("设备界面", () => {
   const show = async () => {
     location.hash = "#/gamepad";
     await open();
-    render(<App gamepad={session} devices={devices} />);
+    render(<App gamepad={session} devices={devices} capture={new CaptureController()} />);
   };
   const click = (name: string | RegExp) => userEvent.click(screen.getByRole("button", { name }));
   const connect = () => screen.getByRole<HTMLButtonElement>("button", { name: "连接" });

@@ -164,6 +164,27 @@ export interface HostLink {
   pairing: boolean;
 }
 
+export type SourceKind = "obsWindow" | "mediaFoundation" | "directShow" | "testPattern";
+
+/** 采集画面的状态，由 Rust 端推送。不含设备名和窗口标题。 */
+export interface CaptureView {
+  version: number;
+  /** 每次开始加一。 */
+  generation: number;
+  phase: "idle" | "opening" | "waiting" | "live" | "stalled" | "stopping" | "failed";
+  source: SourceKind | null;
+  error: string | null;
+  /** 有设备没有及时释放，可能仍被本软件占用。 */
+  unreleased: boolean;
+}
+
+export interface SourceGroup {
+  kind: SourceKind;
+  /** `id` 每次列出都会换新。 */
+  items: { id: number; name: string }[];
+  failed: boolean;
+}
+
 export interface Attached {
   state: GamepadView;
   /** 没有连接，或正在进行设备操作、关闭窗口时为空。 */

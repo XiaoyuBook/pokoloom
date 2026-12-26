@@ -345,6 +345,152 @@ fn modal_hold_persists_until_released_or_detached() {
     assert!(!rig.gamepad.state().operating);
 }
 
+/// PR #43 P3 最小反例：`acquire_modal_hold` 等待串口松键期间页面重载（`detach()`），
+/// 松键完成后必须放弃旧令牌，`operating` 恢复为 false，不把封锁留给新页面。
+#[test]
+fn modal_hold_abandoned_if_page_detaches_while_waiting_for_release() {
+    let rig = Rig::new();
+    let mut page = rig.connect(Mode::Gamepad);
+    assert_eq!(
+        rig.gamepad.submit(page.snapshot(&["a"], &[])),
+        Submitted::Accepted
+    );
+    rig.advance(LAG);
+    assert!(!rig.is_neutral());
+
+    // 串口短暂卡住 100ms（小于 200ms 写超时）：在推进模拟时间前，`acquire_modal_hold` 会卡在等待固件松键，
+    // 推进后松键会成功返回，从而精确复现「等松键期间 detach 后仍登记令牌」的反例。
+    rig.link().inject(Injection::Block(ms(100)));
+    let result = thread::scope(|scope| {
+        let pending = scope.spawn(|| rig.gamepad.acquire_modal_hold());
+        let start = Instant::now();
+        while !rig.gamepad.state().operating {
+            assert!(start.elapsed() < PATIENCE, "未进入 operating");
+            thread::sleep(ms(1));
+        }
+        // 等待松键期间页面重载。
+        rig.gamepad.detach();
+        // 推进模拟时间让串口阻塞解除并完成固件松键。
+        while !pending.is_finished() {
+            rig.step();
+        }
+        pending.join().unwrap()
+    });
+    assert!(
+        result.is_err(),
+        "等待松键期间已重载，必须放弃令牌，实际返回 {result:?}"
+    );
+    assert!(
+        !rig.gamepad.state().operating,
+        "松键完成后新页面 operating 须为 false"
+    );
+    assert!(
+        rig.gamepad.attach().attachment.is_some(),
+        "新页面应可立即接管"
+    );
+}
+
+/// 属性测试：任意交错的 `acquire_modal_hold`（含阻塞等待中 `detach`）、重复/过旧释放与 Rust `rest`
+/// 在全部当前页面封锁和系统框守卫释放后，`operating` 必定归零且页面可立即接管。
+#[test]
+fn modal_hold_and_detach_sequences_never_leak_operating() {
+    let rig = Rig::new();
+    let _page = rig.connect(Mode::Gamepad);
+    let mut seed = 0x517c_c1b7_2722_0a95_u64;
+    let mut next = |n: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % n
+    };
+    let mut active_holds: Vec<u64> = Vec::new();
+    let mut stale_holds: Vec<u64> = Vec::new();
+    let mut rust_rests = Vec::new();
+
+    for _ in 0..40 {
+        match next(6) {
+            0 => {
+                // 正常前端模态封锁。
+                let id = rig.during(|| rig.gamepad.acquire_modal_hold()).unwrap();
+                active_holds.push(id);
+            }
+            1 => {
+                // 阻塞等待松键期间发生 1~2 次页面重载：
+                // - 若原本未处于 operating，可精确等到本次请求进入阻塞后再 detach，必返回 page_reloaded；
+                // - 若原本已有封锁，则测试与 detach 并发：要么放弃旧令牌，要么在 detach 后以新代际成功登记。
+                let reloads = (next(2) + 1) as usize;
+                let was_operating = rig.gamepad.state().operating;
+                rig.link().inject(Injection::Block(ms(80)));
+                let result = thread::scope(|scope| {
+                    let pending = scope.spawn(|| rig.gamepad.acquire_modal_hold());
+                    if !was_operating {
+                        let start = Instant::now();
+                        while !rig.gamepad.state().operating {
+                            assert!(start.elapsed() < PATIENCE);
+                            thread::sleep(ms(1));
+                        }
+                    } else {
+                        thread::sleep(ms(2));
+                    }
+                    for _ in 0..reloads {
+                        rig.gamepad.detach();
+                    }
+                    while !pending.is_finished() {
+                        rig.step();
+                    }
+                    pending.join().unwrap()
+                });
+                stale_holds.append(&mut active_holds);
+                if !was_operating {
+                    assert_eq!(result, Err("page_reloaded"));
+                } else {
+                    match result {
+                        Err("page_reloaded") => {}
+                        Ok(id) => active_holds.push(id),
+                        other => panic!("意外结果：{other:?}"),
+                    }
+                }
+            }
+            2 => {
+                // 单独页面重载：回收所有当前页面令牌，但不影响 Rust 侧系统对话框守卫。
+                rig.gamepad.detach();
+                stale_holds.append(&mut active_holds);
+            }
+            3 => {
+                // 释放一个当前页面令牌或重复/未知令牌（幂等）。
+                if let Some(id) = active_holds.pop() {
+                    rig.gamepad.release_modal_hold(id);
+                    stale_holds.push(id);
+                } else if let Some(&stale) = stale_holds.first() {
+                    rig.gamepad.release_modal_hold(stale);
+                } else {
+                    rig.gamepad.release_modal_hold(999_999);
+                }
+            }
+            4 => {
+                // Rust 系统对话框守卫。
+                let rest = rig.during(|| rig.gamepad.rest()).unwrap();
+                rust_rests.push(rest);
+            }
+            _ => {
+                rust_rests.pop();
+            }
+        }
+        let expected_operating = !active_holds.is_empty() || !rust_rests.is_empty();
+        assert_eq!(rig.gamepad.state().operating, expected_operating);
+    }
+
+    for id in active_holds {
+        rig.gamepad.release_modal_hold(id);
+    }
+    for id in stale_holds {
+        rig.gamepad.release_modal_hold(id);
+    }
+    rust_rests.clear();
+    assert!(!rig.gamepad.state().operating);
+    assert!(rig.gamepad.attach().attachment.is_some());
+}
+
 /// P1-1 / P1-A2：`run_connect` 在切入 `Connected` 前与 `line.ending` 竞态时绝不发布 `Connected`。
 #[test]
 fn run_connect_race_with_estop_never_publishes_connected() {

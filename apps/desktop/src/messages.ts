@@ -57,6 +57,24 @@ const ISSUES: Record<string, Message> = {
     fix: "为避免按不到急停，没有弹出窗口。先断开输入设备，或直接断开它的电源，再试一次。",
   },
   closing: { title: "窗口正在关闭", fix: "完成或取消关闭提示后再操作。" },
+  page_reloaded: { title: "页面已重新载入", fix: "刚才的操作已取消，请在新页面重新发起。" },
+  // 采集画面
+  window_minimized: { title: "OBS 窗口已最小化", fix: "最小化时没有画面。还原窗口后重新开始，窗口可以被其他窗口挡住。" },
+  window_closed: { title: "OBS 窗口已关闭", fix: "在 OBS 里重新打开窗口投影，刷新来源后再开始。" },
+  window_open_failed: { title: "没能采集这个窗口", fix: "刷新来源后重选。仍不行时，在 OBS 里重新打开窗口投影。" },
+  capture_device_unavailable: {
+    title: "采集卡没有打开",
+    fix: "它可能正被 OBS 等程序占用，或已拔掉。要和 OBS 同时使用，请在 OBS 里打开窗口投影，再选 OBS 窗口。",
+  },
+  source_lost: { title: "与画面来源的连接断开", fix: "检查采集卡的连接线和主机，刷新来源后重新开始。" },
+  frames_stopped: { title: "超过 5 秒没有新画面，已停止采集", fix: "确认主机没有休眠、OBS 仍在运行，再重新开始。" },
+  source_outdated: { title: "来源列表已经变化", fix: "刷新来源后重选。" },
+  capture_not_released: {
+    title: "采集设备没有及时释放",
+    fix: "它可能仍被 PokoLoom 占用，再打开会失败，也会影响 OBS。遇到时请重启 PokoLoom。",
+  },
+  capture_open_timeout: { title: "打开设备超过 5 秒没有回应", fix: "检查采集卡的连接线，或改用 OBS 窗口。" },
+  capture_internal: { title: "采集画面出错", fix: "重新开始。反复出现时请反馈。" },
   // 文件格式
   invalid_json: { title: "不是有效的 JSON 文件", fix: CHECK_FILE },
   invalid_unicode: { title: "文件里有损坏的文字编码", fix: CHECK_FILE },
