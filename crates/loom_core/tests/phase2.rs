@@ -182,16 +182,22 @@ fn ground_10x10_resume_after_36_cells_and_vision_rescan_preserves_known() {
         .collect();
     island.apply_vision_batch(&occupied_scan).unwrap();
 
-    let unknown_on_first = vision_obs(
+    let first_pt =
         IslandPoint::project_blueprint_point(anchor, &all_bp_cells[0], bp.effective_anchor())
-            .unwrap(),
-        VisionCellState::Unknown,
-        140,
-        Some(400),
-    );
+            .unwrap();
+    let unknown_on_first = vision_obs(first_pt, VisionCellState::Unknown, 140, Some(400));
     let rev_before_unknown = island.revision();
+    island
+        .apply_vision_observation(unknown_on_first.clone())
+        .unwrap();
+    // Strictly newer skipped Unknown advances per-cell watermark (bumping revision) without
+    // modifying OccupiedKnown or refreshing its placement valid_until.
+    assert_eq!(island.latest_evidence_at(first_pt), Some(140));
+    assert_eq!(island.revision(), rev_before_unknown + 1);
+    // Re-delivering an equal-or-older Unknown does not advance watermark or revision.
+    let rev_after_unknown = island.revision();
     island.apply_vision_observation(unknown_on_first).unwrap();
-    assert_eq!(island.revision(), rev_before_unknown);
+    assert_eq!(island.revision(), rev_after_unknown);
 
     let after_scan = OperationCandidate::project(&bp, &cat, &island, anchor, 145).unwrap();
     assert_eq!(after_scan.summary().satisfied, 36);
@@ -2433,4 +2439,818 @@ fn independent_reference_model_covers_all_four_projection_classes() {
     let confirmed = confirmed_evidence(99, 50, Some(100));
     assert!(!confirmed.is_fresh_at(49));
     assert!(confirmed.is_fresh_at(50));
+}
+
+#[test]
+fn p1_counterexample_skipped_newer_vision_blocks_older_empty() {
+    let hw_cat = hardware_catalog();
+    let bp = ground();
+    let anchor = IslandPoint::new(0, 0, 0);
+    let cells: Vec<IslandPoint> = bp.fills[0]
+        .cells()
+        .unwrap()
+        .map(|p| IslandPoint::project_blueprint_point(anchor, &p, bp.effective_anchor()).unwrap())
+        .collect();
+    let cell0 = cells[0];
+
+    for skipped_state in [VisionCellState::Occupied, VisionCellState::Unknown] {
+        let mut island = IslandState::new("p1-skipped-watermark").unwrap();
+        let init_empty: Vec<_> = cells
+            .iter()
+            .map(|&pt| vision_obs(pt, VisionCellState::Empty, 10, Some(200)))
+            .collect();
+        island.apply_vision_batch(&init_empty).unwrap();
+        island
+            .record_confirmed_placement(
+                &hw_cat,
+                ConfirmedPlacement {
+                    entity_id: "brick-0".into(),
+                    placeable_id: "blk_brick".into(),
+                    at: cell0,
+                    rotation_deg: RotationDeg::D0,
+                    paint: vec![],
+                    evidence: confirmed_evidence(1, 20, Some(150)),
+                },
+            )
+            .unwrap();
+
+        // Newer Occupied/Unknown at t=30 must advance watermark without extending placement valid_until.
+        let digest_before = island.content_digest();
+        let rev_before = island.revision();
+        island
+            .apply_vision_observation(vision_obs(cell0, skipped_state, 30, Some(300)))
+            .unwrap();
+        assert_ne!(island.content_digest(), digest_before);
+        assert_eq!(island.revision(), rev_before + 1);
+        match island.cell(cell0) {
+            CellState::OccupiedKnown(entity) => {
+                assert_eq!(entity.evidence.confirmed_at(), 20);
+                assert_eq!(entity.evidence.valid_until(), Some(150));
+            }
+            other => panic!("expected OccupiedKnown after {skipped_state:?}, got {other:?}"),
+        }
+
+        // Older Empty at t=25 and equal-time Empty at t=30 must NOT revoke cell0.
+        for stale_t in [25u64, 30u64] {
+            let rev = island.revision();
+            island
+                .apply_vision_observation(vision_obs(
+                    cell0,
+                    VisionCellState::Empty,
+                    stale_t,
+                    Some(200),
+                ))
+                .unwrap();
+            assert_eq!(island.revision(), rev);
+            assert!(island.entity("brick-0").is_some());
+        }
+
+        let cand = OperationCandidate::project(&bp, &hw_cat, &island, anchor, 50).unwrap();
+        assert_eq!(cand.summary().satisfied, 1);
+        assert_eq!(cand.summary().buildable, 99);
+        let ctx = ExecutionContext {
+            blueprint: &bp,
+            catalog: &hw_cat,
+            island: &island,
+            placement_anchor: anchor,
+            logical_time: 50,
+        };
+        let exec = cand.authorize(ExecutionTarget::Hardware, &ctx).unwrap();
+        assert_eq!(exec.operations().len(), 99);
+        assert!(exec.operations().iter().all(|op| op.at != cell0));
+
+        // Strictly newer Empty at t=31 DOES revoke cell0.
+        island
+            .apply_vision_observation(vision_obs(cell0, VisionCellState::Empty, 31, Some(200)))
+            .unwrap();
+        assert!(island.entity("brick-0").is_none());
+        assert!(matches!(island.cell(cell0), CellState::Empty { .. }));
+    }
+}
+
+#[test]
+fn p1_counterexample_invalidated_entity_rejects_older_empty() {
+    let hw_cat = hardware_catalog();
+    let bp = ground();
+    let anchor = IslandPoint::new(0, 0, 0);
+    let cells: Vec<IslandPoint> = bp.fills[0]
+        .cells()
+        .unwrap()
+        .map(|p| IslandPoint::project_blueprint_point(anchor, &p, bp.effective_anchor()).unwrap())
+        .collect();
+    let cell0 = cells[0];
+
+    let mut island = IslandState::new("p1-invalidated-watermark").unwrap();
+    let init_empty: Vec<_> = cells
+        .iter()
+        .map(|&pt| vision_obs(pt, VisionCellState::Empty, 10, Some(200)))
+        .collect();
+    island.apply_vision_batch(&init_empty).unwrap();
+    island
+        .record_confirmed_placement(
+            &hw_cat,
+            ConfirmedPlacement {
+                entity_id: "brick-0".into(),
+                placeable_id: "blk_brick".into(),
+                at: cell0,
+                rotation_deg: RotationDeg::D0,
+                paint: vec![],
+                evidence: confirmed_evidence(1, 20, Some(150)),
+            },
+        )
+        .unwrap();
+
+    island.invalidate_entity("brick-0").unwrap();
+    assert_eq!(island.cell(cell0), CellState::Unknown { evidence: None });
+
+    // Older Empty (t=15) and equal-time Empty (t=20) must NOT turn invalidated cell into Empty.
+    for stale_t in [15u64, 20u64] {
+        island
+            .apply_vision_observation(vision_obs(
+                cell0,
+                VisionCellState::Empty,
+                stale_t,
+                Some(200),
+            ))
+            .unwrap();
+        assert_eq!(island.cell(cell0), CellState::Unknown { evidence: None });
+    }
+
+    let cand = OperationCandidate::project(&bp, &hw_cat, &island, anchor, 50).unwrap();
+    assert_eq!(cand.summary().needs_verification, 1);
+    let ctx = ExecutionContext {
+        blueprint: &bp,
+        catalog: &hw_cat,
+        island: &island,
+        placement_anchor: anchor,
+        logical_time: 50,
+    };
+    assert_eq!(
+        cand.authorize(ExecutionTarget::Hardware, &ctx)
+            .unwrap_err()
+            .code,
+        StateCode::CandidateNeedsVerification.as_str()
+    );
+
+    // Strictly newer Empty (t=21) is accepted.
+    island
+        .apply_vision_observation(vision_obs(cell0, VisionCellState::Empty, 21, Some(200)))
+        .unwrap();
+    assert!(matches!(island.cell(cell0), CellState::Empty { .. }));
+}
+
+#[test]
+fn p1_counterexample_multi_cell_invalidation_preserves_sibling_watermark() {
+    let cat = catalog();
+    let a = IslandPoint::new(0, 0, 0);
+    let b = IslandPoint::new(1, 0, 0);
+    let mut island = IslandState::new("p1-multi-sibling").unwrap();
+    island
+        .record_confirmed_placement(
+            &cat,
+            ConfirmedPlacement {
+                entity_id: "bench-0".into(),
+                placeable_id: "furn_bench_2x1x1".into(),
+                at: a,
+                rotation_deg: RotationDeg::D0,
+                paint: vec![],
+                evidence: confirmed_evidence(1, 20, Some(150)),
+            },
+        )
+        .unwrap();
+
+    // Batch 1: t=25 Empty on A invalidates the whole multi-cell entity.
+    island
+        .apply_vision_observation(vision_obs(a, VisionCellState::Empty, 25, Some(200)))
+        .unwrap();
+    assert!(island.entity("bench-0").is_none());
+    assert!(matches!(island.cell(a), CellState::Empty { .. }));
+    assert_eq!(island.cell(b), CellState::Unknown { evidence: None });
+
+    // Batch 2: stale t=15 and equal t=20 Empty on sibling B must NOT turn B into Empty.
+    for stale_t in [15u64, 20u64] {
+        island
+            .apply_vision_observation(vision_obs(b, VisionCellState::Empty, stale_t, Some(200)))
+            .unwrap();
+        assert_eq!(island.cell(b), CellState::Unknown { evidence: None });
+    }
+
+    // Batch 3: strictly newer t=21 Empty on sibling B is accepted.
+    island
+        .apply_vision_observation(vision_obs(b, VisionCellState::Empty, 21, Some(200)))
+        .unwrap();
+    assert!(matches!(island.cell(b), CellState::Empty { .. }));
+}
+
+#[test]
+fn p3_counterexample_stale_confirmed_placement_rejected_after_newer_empty() {
+    let cat = catalog();
+    let p = IslandPoint::new(0, 0, 0);
+    let mut island = IslandState::new("p3-stale-confirm").unwrap();
+    island
+        .apply_vision_observation(vision_obs(p, VisionCellState::Empty, 25, Some(200)))
+        .unwrap();
+    let snapshot = island.clone();
+
+    let err = island
+        .record_confirmed_placement(
+            &cat,
+            ConfirmedPlacement {
+                entity_id: "stale-brick".into(),
+                placeable_id: "blk_brick".into(),
+                at: p,
+                rotation_deg: RotationDeg::D0,
+                paint: vec![],
+                evidence: confirmed_evidence(1, 20, Some(150)),
+            },
+        )
+        .unwrap_err();
+    assert_eq!(err.code, StateCode::StaleEvidence.as_str());
+    assert_eq!(island, snapshot);
+    assert!(matches!(island.cell(p), CellState::Empty { .. }));
+}
+
+#[test]
+fn seeded_cross_batch_out_of_order_never_more_permissive_than_chronological() {
+    let cat = catalog();
+    let a = IslandPoint::new(0, 0, 0);
+    let b = IslandPoint::new(1, 0, 0);
+    let c = IslandPoint::new(5, 0, 0);
+
+    #[derive(Clone, Debug)]
+    enum Step {
+        Vision {
+            at: IslandPoint,
+            state: VisionCellState,
+            ts: u64,
+        },
+        PlaceSingle {
+            id: String,
+            at: IslandPoint,
+            ts: u64,
+        },
+        PlaceBench {
+            id: String,
+            at: IslandPoint,
+            ts: u64,
+        },
+        Invalidate {
+            id: String,
+            ts: u64,
+        },
+    }
+
+    impl Step {
+        fn ts(&self) -> u64 {
+            match self {
+                Self::Vision { ts, .. }
+                | Self::PlaceSingle { ts, .. }
+                | Self::PlaceBench { ts, .. }
+                | Self::Invalidate { ts, .. } => *ts,
+            }
+        }
+        fn kind_order(&self) -> u8 {
+            match self {
+                Self::PlaceSingle { .. } | Self::PlaceBench { .. } => 0,
+                Self::Vision {
+                    state: VisionCellState::Empty,
+                    ..
+                } => 1,
+                Self::Vision {
+                    state: VisionCellState::Unknown,
+                    ..
+                } => 2,
+                Self::Vision {
+                    state: VisionCellState::Occupied,
+                    ..
+                } => 3,
+                Self::Invalidate { .. } => 4,
+            }
+        }
+    }
+
+    let apply_step = |island: &mut IslandState, step: &Step, seq: &mut u64| {
+        *seq += 1;
+        match step {
+            Step::Vision { at, state, ts } => {
+                island
+                    .apply_vision_observation(vision_obs(*at, *state, *ts, Some(ts + 500)))
+                    .unwrap();
+            }
+            Step::PlaceSingle { id, at, ts } => {
+                let _ = island.record_confirmed_placement(
+                    &cat,
+                    ConfirmedPlacement {
+                        entity_id: id.clone(),
+                        placeable_id: "blk_brick".into(),
+                        at: *at,
+                        rotation_deg: RotationDeg::D0,
+                        paint: vec![],
+                        evidence: confirmed_evidence(*seq, *ts, Some(ts + 500)),
+                    },
+                );
+            }
+            Step::PlaceBench { id, at, ts } => {
+                let _ = island.record_confirmed_placement(
+                    &cat,
+                    ConfirmedPlacement {
+                        entity_id: id.clone(),
+                        placeable_id: "furn_bench_2x1x1".into(),
+                        at: *at,
+                        rotation_deg: RotationDeg::D0,
+                        paint: vec![],
+                        evidence: confirmed_evidence(*seq, *ts, Some(ts + 500)),
+                    },
+                );
+            }
+            Step::Invalidate { id, .. } => {
+                let _ = island.invalidate_entity(id);
+            }
+        }
+    };
+
+    // Part A: Pure-vision cross-batch out-of-order delivery is strictly order-independent
+    // on cell state class and observed_at (including equal-timestamp conservative ties).
+    for seed in 0..500u64 {
+        let mut r = Rng::new(seed + 0xCAFE);
+        let mut visions = Vec::new();
+        for _ in 0..(4 + r.below(10)) {
+            let ts = 10 + u64::from(r.below(8)) * 5;
+            let state = match r.below(3) {
+                0 => VisionCellState::Empty,
+                1 => VisionCellState::Unknown,
+                _ => VisionCellState::Occupied,
+            };
+            visions.push(Step::Vision {
+                at: [a, b, c][r.below(3) as usize],
+                state,
+                ts,
+            });
+        }
+        let mut chrono = visions.clone();
+        chrono.sort_by_key(|s| (s.ts(), s.kind_order()));
+        let mut shuffled = visions;
+        for i in (1..shuffled.len()).rev() {
+            let j = r.below((i + 1) as u32) as usize;
+            shuffled.swap(i, j);
+        }
+        let mut chron_island = IslandState::new(format!("pv-chron-{seed}")).unwrap();
+        let mut ooo_island = IslandState::new(format!("pv-ooo-{seed}")).unwrap();
+        let (mut s1, mut s2) = (0, 0);
+        for step in &chrono {
+            apply_step(&mut chron_island, step, &mut s1);
+        }
+        for step in &shuffled {
+            apply_step(&mut ooo_island, step, &mut s2);
+        }
+        for pt in [a, b, c] {
+            assert_eq!(
+                ooo_island.cell(pt),
+                chron_island.cell(pt),
+                "seed {seed}: pure-vision cross-batch mismatch at {pt:?}"
+            );
+            assert_eq!(
+                ooo_island.latest_evidence_at(pt),
+                chron_island.latest_evidence_at(pt),
+                "seed {seed}: pure-vision watermark mismatch at {pt:?}"
+            );
+        }
+    }
+
+    // Part B: Single-cell full arbitrary cross-batch permutation (including future vision
+    // observations arriving before stale PlaceSingle -> Err(StaleEvidence)): ooo must
+    // NEVER become Empty when chronological delivery is non-Empty.
+    for seed in 0..500u64 {
+        let mut r = Rng::new(seed + 0xF00D);
+        let mut events = Vec::new();
+        let place_ts = 20 + u64::from(r.below(8)) * 5;
+        events.push(Step::PlaceSingle {
+            id: "s1".into(),
+            at: a,
+            ts: place_ts,
+        });
+        if r.below(2) == 0 {
+            events.push(Step::Invalidate {
+                id: "s1".into(),
+                ts: place_ts + 1,
+            });
+        }
+        for _ in 0..(4 + r.below(10)) {
+            let ts = 10 + u64::from(r.below(14)) * 5;
+            let state = match r.below(5) {
+                0..=1 => VisionCellState::Empty,
+                2..=3 => VisionCellState::Unknown,
+                _ => VisionCellState::Occupied,
+            };
+            events.push(Step::Vision { at: a, state, ts });
+        }
+
+        let mut chrono = events.clone();
+        chrono.sort_by_key(|s| (s.ts(), s.kind_order()));
+        let mut chron_island = IslandState::new(format!("sc-chron-{seed}")).unwrap();
+        let mut seq = 0u64;
+        for step in &chrono {
+            apply_step(&mut chron_island, step, &mut seq);
+        }
+
+        let non_vision: Vec<Step> = chrono
+            .iter()
+            .filter(|s| !matches!(s, Step::Vision { .. }))
+            .cloned()
+            .collect();
+        let mut visions: Vec<Step> = chrono
+            .iter()
+            .filter(|s| matches!(s, Step::Vision { .. }))
+            .cloned()
+            .collect();
+        for i in (1..visions.len()).rev() {
+            let j = r.below((i + 1) as u32) as usize;
+            visions.swap(i, j);
+        }
+        let mut shuffled = Vec::with_capacity(non_vision.len() + visions.len());
+        let (mut nv_idx, mut v_idx) = (0usize, 0usize);
+        while nv_idx < non_vision.len() || v_idx < visions.len() {
+            let take_nv = if nv_idx == non_vision.len() {
+                false
+            } else if v_idx == visions.len() {
+                true
+            } else {
+                r.below(2) == 0
+            };
+            if take_nv {
+                shuffled.push(non_vision[nv_idx].clone());
+                nv_idx += 1;
+            } else {
+                shuffled.push(visions[v_idx].clone());
+                v_idx += 1;
+            }
+        }
+
+        let mut ooo_island = IslandState::new(format!("sc-ooo-{seed}")).unwrap();
+        let mut ooo_seq = 0u64;
+        for step in &shuffled {
+            apply_step(&mut ooo_island, step, &mut ooo_seq);
+        }
+
+        let chron_cell = chron_island.cell(a);
+        let ooo_cell = ooo_island.cell(a);
+        if !matches!(chron_cell, CellState::Empty { .. }) {
+            assert!(
+                !matches!(ooo_cell, CellState::Empty { .. }),
+                "seed {seed}: single-cell out-of-order became Empty (chron={chron_cell:?}, ooo={ooo_cell:?})\nchrono={chrono:?}\nshuffled={shuffled:?}"
+            );
+        }
+    }
+
+    // Part C: Multi-cell + single-cell causal placement/invalidation timeline with arbitrary
+    // delayed and reordered cross-batch vision delivery (vision frames from ts <= t may be
+    // arbitrarily delayed past any later placement, invalidation, or newer vision frame;
+    // future vision frames never precede a real-time placement that hasn't occurred yet).
+    for seed in 0..1_000u64 {
+        let mut r = Rng::new(seed + 0xBEEF);
+        let mut events = Vec::new();
+        let mut next_id = 0u32;
+        let mut active_ab = false;
+        let mut active_c = false;
+        let mut place_clock = 15u64;
+
+        for _ in 0..(1 + r.below(4)) {
+            place_clock += 10 + u64::from(r.below(3)) * 5;
+            match r.below(3) {
+                0 if !active_c => {
+                    next_id += 1;
+                    let id = format!("s{next_id}");
+                    events.push(Step::PlaceSingle {
+                        id: id.clone(),
+                        at: c,
+                        ts: place_clock,
+                    });
+                    if r.below(2) == 0 {
+                        events.push(Step::Invalidate {
+                            id,
+                            ts: place_clock + 1,
+                        });
+                    } else {
+                        active_c = true;
+                    }
+                }
+                1 if !active_ab => {
+                    next_id += 1;
+                    let id = format!("s{next_id}");
+                    events.push(Step::PlaceSingle {
+                        id: id.clone(),
+                        at: a,
+                        ts: place_clock,
+                    });
+                    if r.below(2) == 0 {
+                        events.push(Step::Invalidate {
+                            id,
+                            ts: place_clock + 1,
+                        });
+                    } else {
+                        active_ab = true;
+                    }
+                }
+                _ if !active_ab => {
+                    next_id += 1;
+                    let id = format!("m{next_id}");
+                    events.push(Step::PlaceBench {
+                        id: id.clone(),
+                        at: a,
+                        ts: place_clock,
+                    });
+                    if r.below(2) == 0 {
+                        events.push(Step::Invalidate {
+                            id,
+                            ts: place_clock + 1,
+                        });
+                    } else {
+                        active_ab = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // Generate arbitrary vision observations across timestamps before, equal to, and after placements.
+        for _ in 0..(4 + r.below(10)) {
+            let ts = 10 + u64::from(r.below(16)) * 5;
+            let state = match r.below(5) {
+                0..=1 => VisionCellState::Empty,
+                2..=3 => VisionCellState::Unknown,
+                _ => VisionCellState::Occupied,
+            };
+            events.push(Step::Vision {
+                at: [a, b, c][r.below(3) as usize],
+                state,
+                ts,
+            });
+        }
+
+        // Chronological execution.
+        let mut chrono = events.clone();
+        chrono.sort_by_key(|s| (s.ts(), s.kind_order()));
+        let mut chron_island = IslandState::new(format!("chron-{seed}")).unwrap();
+        let mut seq = 0u64;
+        for step in &chrono {
+            apply_step(&mut chron_island, step, &mut seq);
+        }
+
+        // Cross-batch delayed/reordered delivery: assign each vision event a delivery time
+        // >= its capture timestamp (simulating arbitrary network/pipeline delay), while
+        // keeping placements/invalidations at their true logical execution time.
+        let mut delivered: Vec<(u64, u32, Step)> = chrono
+            .iter()
+            .enumerate()
+            .map(|(idx, step)| {
+                let deliver_at = match step {
+                    Step::Vision { ts, .. } => ts + u64::from(r.below(120)),
+                    _ => step.ts(),
+                };
+                (deliver_at, r.below(10_000) ^ (idx as u32), step.clone())
+            })
+            .collect();
+        delivered.sort_by_key(|(deliver_at, tie, step)| (*deliver_at, step.kind_order(), *tie));
+
+        let mut ooo_island = IslandState::new(format!("ooo-{seed}")).unwrap();
+        let mut ooo_seq = 0u64;
+        for (_, _, step) in &delivered {
+            apply_step(&mut ooo_island, step, &mut ooo_seq);
+        }
+
+        for pt in [a, b, c] {
+            let chron_cell = chron_island.cell(pt);
+            let ooo_cell = ooo_island.cell(pt);
+            if !matches!(chron_cell, CellState::Empty { .. }) {
+                assert!(
+                    !matches!(ooo_cell, CellState::Empty { .. }),
+                    "seed {seed}: out-of-order became Empty at {pt:?} (chron={chron_cell:?}, ooo={ooo_cell:?})\nchrono={chrono:?}\ndelivered={delivered:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn island_digest_covers_entity_attributes_and_watermarks() {
+    let cat = catalog();
+    let p = IslandPoint::new(0, 0, 0);
+
+    let make =
+        |placeable_id: &str, rot: RotationDeg, paint: Vec<Paint>, valid_until: Option<u64>| {
+            let mut s = IslandState::new("digest-entity-check").unwrap();
+            s.record_confirmed_placement(
+                &cat,
+                ConfirmedPlacement {
+                    entity_id: "e0".into(),
+                    placeable_id: placeable_id.into(),
+                    at: p,
+                    rotation_deg: rot,
+                    paint,
+                    evidence: confirmed_evidence(1, 20, valid_until),
+                },
+            )
+            .unwrap();
+            s
+        };
+
+    let base = make(
+        "blk_paint_tile",
+        RotationDeg::D0,
+        vec![Paint {
+            part: 1,
+            color: Some("#112233".into()),
+            pattern: None,
+        }],
+        Some(100),
+    );
+    let diff_placeable = make("blk_brick", RotationDeg::D0, vec![], Some(100));
+    let diff_rot = make(
+        "blk_paint_tile",
+        RotationDeg::D90,
+        vec![Paint {
+            part: 1,
+            color: Some("#112233".into()),
+            pattern: None,
+        }],
+        Some(100),
+    );
+    let diff_paint = make(
+        "blk_paint_tile",
+        RotationDeg::D0,
+        vec![Paint {
+            part: 1,
+            color: Some("#445566".into()),
+            pattern: None,
+        }],
+        Some(100),
+    );
+    let diff_expiry = make(
+        "blk_paint_tile",
+        RotationDeg::D0,
+        vec![Paint {
+            part: 1,
+            color: Some("#112233".into()),
+            pattern: None,
+        }],
+        Some(200),
+    );
+
+    let mut bp = ground();
+    bp.bounds.size = dims(1, 1, 1);
+    bp.fills[0].bounds.size = dims(1, 1, 1);
+    bp.fills[0].placeable_id = "blk_paint_tile".into();
+    bp.fills[0].paint = vec![Paint {
+        part: 1,
+        color: Some("#112233".into()),
+        pattern: None,
+    }];
+    let cand = OperationCandidate::project(&bp, &cat, &base, p, 50).unwrap();
+
+    for (label, other) in [
+        ("placeable", diff_placeable),
+        ("rotation", diff_rot),
+        ("paint", diff_paint),
+        ("valid_until", diff_expiry),
+    ] {
+        assert_eq!(other.revision(), base.revision(), "{label}: same revision");
+        assert_ne!(
+            other.content_digest(),
+            base.content_digest(),
+            "{label}: entity attribute change must change island content_digest"
+        );
+        let ctx = ExecutionContext {
+            blueprint: &bp,
+            catalog: &cat,
+            island: &other,
+            placement_anchor: p,
+            logical_time: 50,
+        };
+        assert_eq!(
+            cand.verify_binding(&ctx).unwrap_err().code,
+            StateCode::IslandDigestMismatch.as_str(),
+            "{label}"
+        );
+    }
+
+    // Same-revision fork differing ONLY in per-cell `latest_evidence_at` (30 vs 40) must
+    // yield distinct island digests and fail candidate binding with IslandDigestMismatch.
+    let mut wm_30 = base.clone();
+    wm_30
+        .apply_vision_observation(vision_obs(p, VisionCellState::Occupied, 30, Some(300)))
+        .unwrap();
+    let mut wm_40 = base.clone();
+    wm_40
+        .apply_vision_observation(vision_obs(p, VisionCellState::Occupied, 40, Some(300)))
+        .unwrap();
+    assert_eq!(wm_30.revision(), wm_40.revision());
+    assert_eq!(wm_30.cell(p), wm_40.cell(p));
+    assert_eq!(wm_30.latest_evidence_at(p), Some(30));
+    assert_eq!(wm_40.latest_evidence_at(p), Some(40));
+    assert_ne!(wm_30.content_digest(), wm_40.content_digest());
+    let cand_wm30 = OperationCandidate::project(&bp, &cat, &wm_30, p, 50).unwrap();
+    assert_eq!(
+        cand_wm30
+            .verify_binding(&ExecutionContext {
+                blueprint: &bp,
+                catalog: &cat,
+                island: &wm_40,
+                placement_anchor: p,
+                logical_time: 50,
+            })
+            .unwrap_err()
+            .code,
+        StateCode::IslandDigestMismatch.as_str()
+    );
+}
+
+#[test]
+fn preflight_cell_limit_counts_must_be_empty_before_diagnose() {
+    let cat = catalog();
+    let island = IslandState::new("preflight-empty-zone").unwrap();
+    let mut bp = ground();
+    bp.fills.clear();
+    // Invalid header would fail diagnose() with InvalidBlueprint if preflight skipped MustBeEmpty.
+    bp.schema_version = "broken".into();
+    bp.bounds = GridBox {
+        min: pt(0, 0, 0),
+        size: dims(100_000, 1, 100_000),
+    };
+    bp.zones.push(Zone {
+        kind: ZoneKind::MustBeEmpty,
+        bounds: GridBox {
+            min: pt(0, 0, 0),
+            size: dims(100_000, 1, 100_000),
+        },
+    });
+    let err =
+        OperationCandidate::project(&bp, &cat, &island, IslandPoint::new(0, 0, 0), 1).unwrap_err();
+    assert_eq!(err.code, StateCode::ProjectionLimitExceeded.as_str());
+}
+
+#[test]
+fn placement_evidence_exact_expiry_boundary_in_project_and_authorize() {
+    let cat = catalog();
+    let anchor = IslandPoint::new(0, 0, 0);
+    let mut bp = ground();
+    bp.bounds.size = dims(1, 1, 1);
+    bp.fills[0].bounds.size = dims(1, 1, 1);
+
+    let mut island = IslandState::new("exact-placement-expiry").unwrap();
+    let ev = confirmed_evidence(1, 10, Some(100));
+    assert!(!ev.is_fresh_at(9));
+    assert!(ev.is_fresh_at(10));
+    assert!(ev.is_fresh_at(100));
+    assert!(!ev.is_fresh_at(101));
+
+    island
+        .record_confirmed_placement(
+            &cat,
+            ConfirmedPlacement {
+                entity_id: "brick-exact".into(),
+                placeable_id: "blk_brick".into(),
+                at: anchor,
+                rotation_deg: RotationDeg::D0,
+                paint: vec![],
+                evidence: ev,
+            },
+        )
+        .unwrap();
+
+    // Exact valid_until (t=100): Satisfied & authorized.
+    let cand_at_edge = OperationCandidate::project(&bp, &cat, &island, anchor, 100).unwrap();
+    assert_eq!(cand_at_edge.summary().satisfied, 1);
+    assert_eq!(cand_at_edge.binding().valid_until, Some(100));
+    let ctx_100 = ExecutionContext {
+        blueprint: &bp,
+        catalog: &cat,
+        island: &island,
+        placement_anchor: anchor,
+        logical_time: 100,
+    };
+    cand_at_edge.verify_binding(&ctx_100).unwrap();
+    let exec = cand_at_edge
+        .authorize(ExecutionTarget::OfflineSimulation, &ctx_100)
+        .unwrap();
+    exec.verify_binding(&ctx_100).unwrap();
+
+    // One tick past valid_until (t=101): binding expired and re-projection is NeedsVerification.
+    let ctx_101 = ExecutionContext {
+        logical_time: 101,
+        ..ctx_100
+    };
+    assert_eq!(
+        cand_at_edge.verify_binding(&ctx_101).unwrap_err().code,
+        StateCode::CandidateEvidenceExpired.as_str()
+    );
+    assert_eq!(
+        exec.verify_binding(&ctx_101).unwrap_err().code,
+        StateCode::CandidateEvidenceExpired.as_str()
+    );
+    let cand_expired = OperationCandidate::project(&bp, &cat, &island, anchor, 101).unwrap();
+    assert_eq!(cand_expired.summary().needs_verification, 1);
+    assert_eq!(
+        cand_expired.cells()[0].reason,
+        ProjectionReasonCode::EvidenceExpired
+    );
 }

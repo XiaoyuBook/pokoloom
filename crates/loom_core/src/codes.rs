@@ -39,6 +39,7 @@ define_codes!(StateCode {
     EntityNotFound => "entity_not_found",
     InvalidItemId => "invalid_item_id",
     InvalidEvidence => "invalid_evidence",
+    StaleEvidence => "stale_evidence",
     PlacementNotConfirmed => "placement_not_confirmed",
     PlaceableNotFound => "placeable_not_found",
     RotationNotAllowed => "rotation_not_allowed",

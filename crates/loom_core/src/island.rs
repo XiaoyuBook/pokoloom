@@ -281,6 +281,10 @@ pub struct IslandState {
     landmarks: BTreeMap<String, LandmarkAnchor>,
     cells: BTreeMap<IslandPoint, StoredCell>,
     entities: BTreeMap<String, KnownEntity>,
+    /// Per-cell highest logical evidence timestamp ever observed or confirmed on that cell.
+    /// Retained across skipped newer observations on `OccupiedKnown` and across entity invalidation
+    /// so delayed older `Empty` observations can never downgrade a cell to a more permissive state.
+    latest_evidence_at: BTreeMap<IslandPoint, u64>,
 }
 
 impl IslandState {
@@ -305,6 +309,7 @@ impl IslandState {
             landmarks: BTreeMap::new(),
             cells: BTreeMap::new(),
             entities: BTreeMap::new(),
+            latest_evidence_at: BTreeMap::new(),
         })
     }
 
@@ -336,27 +341,116 @@ impl IslandState {
         self.cells.len()
     }
 
-    /// Stable content digest used to bind candidates to this exact sandbox,
-    /// including sparse cell evidence, entities and landmarks.
+    /// Highest logical evidence timestamp recorded for `at` (including skipped newer
+    /// observations on `OccupiedKnown` and cells whose known entity was invalidated).
+    pub fn latest_evidence_at(&self, at: IslandPoint) -> Option<u64> {
+        self.latest_evidence_at.get(&at).copied()
+    }
+
+    /// Stable, zero-DOM-allocation content digest covering every field of this sandbox
+    /// (including sparse cells, entities, landmarks, and per-cell `latest_evidence_at`).
     pub fn content_digest(&self) -> crate::digest::ContentDigest {
-        let cells: Vec<_> = self
-            .cells
-            .iter()
-            .map(|(point, cell)| {
-                serde_json::json!({
-                    "point": point,
-                    "cell": cell,
-                })
-            })
-            .collect();
-        let value = serde_json::json!({
-            "island_id": self.island_id,
-            "revision": self.revision,
-            "landmarks": self.landmarks,
-            "cells": cells,
-            "entities": self.entities,
-        });
-        crate::digest::digest_value("pokoloom.island.v1", &value)
+        let Self {
+            island_id,
+            revision,
+            landmarks,
+            cells,
+            entities,
+            latest_evidence_at,
+        } = self;
+        let mut h = crate::digest::Sha256::new();
+        h.update(b"pokoloom.island.v2\0");
+        feed_str(&mut h, island_id);
+        feed_u64(&mut h, *revision);
+
+        feed_u64(&mut h, landmarks.len() as u64);
+        for (key, landmark) in landmarks {
+            feed_str(&mut h, key);
+            let LandmarkAnchor {
+                landmark_id,
+                label,
+                position,
+                calibrated_at,
+            } = landmark;
+            feed_str(&mut h, landmark_id);
+            feed_str(&mut h, label);
+            feed_point(&mut h, *position);
+            feed_u64(&mut h, *calibrated_at);
+        }
+
+        feed_u64(&mut h, cells.len() as u64);
+        for (point, cell) in cells {
+            feed_point(&mut h, *point);
+            match cell {
+                StoredCell::Unknown { evidence } => {
+                    h.update(&[0]);
+                    feed_vision_evidence(&mut h, evidence);
+                }
+                StoredCell::Empty { evidence } => {
+                    h.update(&[1]);
+                    feed_vision_evidence(&mut h, evidence);
+                }
+                StoredCell::OccupiedUnknown { evidence } => {
+                    h.update(&[2]);
+                    feed_vision_evidence(&mut h, evidence);
+                }
+                StoredCell::OccupiedKnown { entity_id } => {
+                    h.update(&[3]);
+                    feed_str(&mut h, entity_id);
+                }
+            }
+        }
+
+        feed_u64(&mut h, entities.len() as u64);
+        for (key, entity) in entities {
+            feed_str(&mut h, key);
+            let KnownEntity {
+                entity_id,
+                placeable_id,
+                anchor,
+                size,
+                rotation_deg,
+                paint,
+                evidence,
+                cells: footprint,
+            } = entity;
+            feed_str(&mut h, entity_id);
+            feed_str(&mut h, placeable_id);
+            feed_point(&mut h, *anchor);
+            let Dimensions {
+                width_x,
+                height_y,
+                depth_z,
+            } = size;
+            feed_u32(&mut h, *width_x);
+            feed_u32(&mut h, *height_y);
+            feed_u32(&mut h, *depth_z);
+            h.update(&u16::from(*rotation_deg).to_le_bytes());
+            feed_u64(&mut h, paint.len() as u64);
+            for slot in paint {
+                let Paint {
+                    part,
+                    color,
+                    pattern,
+                } = slot;
+                feed_u32(&mut h, *part);
+                feed_opt_str(&mut h, color.as_deref());
+                feed_opt_str(&mut h, pattern.as_deref());
+            }
+            feed_confirmed_evidence(&mut h, evidence);
+            feed_u64(&mut h, footprint.len() as u64);
+            for pt in footprint {
+                feed_point(&mut h, *pt);
+            }
+        }
+
+        feed_u64(&mut h, latest_evidence_at.len() as u64);
+        for (point, ts) in latest_evidence_at {
+            feed_point(&mut h, *point);
+            feed_u64(&mut h, *ts);
+        }
+
+        h.finalize()
     }
 
     /// Unrecorded cells always return `CellState::Unknown { evidence: None }`.
@@ -436,14 +530,18 @@ impl IslandState {
     /// Atomically apply a batch of pure vision observations.
     ///
     /// - Vision `Occupied` / `Unknown` never overwrites an existing `OccupiedKnown`
-    ///   cell and never refreshes its evidence timestamps.
+    ///   cell and never refreshes its placement `valid_until`, but a strictly newer
+    ///   observation still advances that cell's `latest_evidence_at` watermark.
     /// - Vision `Empty` on any cell of an `OccupiedKnown` entity invalidates that
-    ///   entire entity (all footprint cells) before recording the new observation.
-    /// - If any observation in the batch is invalid, both state and revision remain unchanged.
-    /// - Observations older than the stored evidence are ignored. At an equal
-    ///   timestamp, the conservative order is Empty < Unknown < OccupiedUnknown;
-    ///   equal-state observations retain existing evidence and do not bump the
-    ///   revision. Every decision in a batch uses the pre-batch snapshot.
+    ///   entire entity (all footprint cells) iff `observed_at > latest_evidence_at[at]`,
+    ///   retaining `latest_evidence_at` on every invalidated footprint cell.
+    /// - Observations older than `latest_evidence_at` are ignored. At an equal
+    ///   timestamp, the conservative order is `Empty(0) < Unknown(1) < OccupiedUnknown(2) < OccupiedKnown(3)`
+    ///   (an invalidated cell with retained watermark behaves as `Unknown(1)`); equal-state
+    ///   observations retain existing evidence.
+    /// - `revision` increments by 1 whenever any cell, entity, or `latest_evidence_at`
+    ///   watermark changes, and stays unchanged on no-ops. Every decision in a batch uses
+    ///   the pre-batch snapshot; if any observation is invalid, state and revision are unchanged.
     pub fn apply_vision_batch(
         &mut self,
         observations: &[VisionObservation],
@@ -454,6 +552,7 @@ impl IslandState {
         let mut seen = BTreeSet::new();
         let mut invalidated_entities = BTreeSet::new();
         let mut accepted = vec![false; observations.len()];
+        let mut watermark_updates: Vec<(IslandPoint, u64)> = Vec::new();
         for obs in observations {
             if !seen.insert(obs.at) {
                 return Err(IslandError::new(
@@ -466,43 +565,71 @@ impl IslandState {
         for obs in observations {
             if obs.state == VisionCellState::Empty
                 && let Some(StoredCell::OccupiedKnown { entity_id }) = self.cells.get(&obs.at)
-                && obs.evidence.observed_at
-                    > stored_observed_at(self.cells.get(&obs.at).unwrap(), &self.entities)
             {
-                invalidated_entities.insert(entity_id.clone());
+                let watermark = self
+                    .cell_watermark(obs.at)
+                    .expect("known cell has watermark");
+                if obs.evidence.observed_at > watermark {
+                    invalidated_entities.insert(entity_id.clone());
+                }
             }
         }
-        // Decide every observation against the pre-batch snapshot. Older evidence
-        // can never downgrade a newer state; equal timestamps are conservative
-        // ties (occupancy wins over Empty/Unknown), while equal-state evidence is
-        // last-delivery-wins.
+        // Decide every observation against the pre-batch snapshot using per-cell
+        // `latest_evidence_at`. Older evidence never downgrades a newer state;
+        // equal timestamps follow the conservative order Empty < Unknown < OccupiedUnknown,
+        // while equal-state observations retain existing evidence.
         for (index, obs) in observations.iter().enumerate() {
-            let Some(existing) = self.cells.get(&obs.at) else {
-                accepted[index] = true;
-                continue;
-            };
-            let existing_at = stored_observed_at(existing, &self.entities);
             let incoming_at = obs.evidence.observed_at;
-            let existing_rank = stored_rank(existing);
             let incoming_rank = vision_rank(obs.state);
-            if let StoredCell::OccupiedKnown { entity_id } = existing {
-                if invalidated_entities.contains(entity_id)
-                    && incoming_at >= existing_at
-                    && !(obs.state == VisionCellState::Empty && incoming_at == existing_at)
-                {
-                    accepted[index] = true;
+            let watermark = self.cell_watermark(obs.at);
+            let existing = self.cells.get(&obs.at);
+
+            if let Some(StoredCell::OccupiedKnown { entity_id }) = existing {
+                let w = watermark.expect("known cell has watermark");
+                if invalidated_entities.contains(entity_id) {
+                    // Entity is invalidated as a whole: this cell falls back to Unknown(1) at `w`.
+                    if incoming_at > w || (incoming_at == w && incoming_rank > 1) {
+                        accepted[index] = true;
+                        if incoming_at > w {
+                            watermark_updates.push((obs.at, incoming_at));
+                        }
+                    }
+                } else if incoming_at > w {
+                    // Skipped strictly newer Occupied/Unknown keeps OccupiedKnown and its
+                    // placement valid_until untouched, but still records the newer watermark.
+                    watermark_updates.push((obs.at, incoming_at));
                 }
                 continue;
             }
-            if incoming_at < existing_at
-                || (incoming_at == existing_at && incoming_rank <= existing_rank)
-            {
-                continue;
+
+            match (existing, watermark) {
+                (None, None) => {
+                    accepted[index] = true;
+                    watermark_updates.push((obs.at, incoming_at));
+                }
+                (None, Some(w)) => {
+                    // Previously invalidated cell behaves as Unknown(1) at retained watermark `w`.
+                    if incoming_at > w || (incoming_at == w && incoming_rank > 1) {
+                        accepted[index] = true;
+                        if incoming_at > w {
+                            watermark_updates.push((obs.at, incoming_at));
+                        }
+                    }
+                }
+                (Some(cell), Some(w)) => {
+                    let existing_rank = stored_rank(cell);
+                    if incoming_at > w || (incoming_at == w && incoming_rank > existing_rank) {
+                        accepted[index] = true;
+                        if incoming_at > w {
+                            watermark_updates.push((obs.at, incoming_at));
+                        }
+                    }
+                }
+                (Some(_), None) => unreachable!("recorded cell must have a watermark"),
             }
-            accepted[index] = true;
         }
 
-        let mut changed = !invalidated_entities.is_empty();
+        let mut changed = !invalidated_entities.is_empty() || !watermark_updates.is_empty();
         if !changed {
             for (index, obs) in observations.iter().enumerate() {
                 if !accepted[index] {
@@ -521,7 +648,8 @@ impl IslandState {
         }
         let next_revision = self.next_revision()?;
 
-        // Invalidate whole entities first so batch order never leaks partial footprints.
+        // Invalidate whole entities first so batch order never leaks partial footprints;
+        // per-cell `latest_evidence_at` watermarks are intentionally retained.
         for entity_id in invalidated_entities {
             if let Some(entity) = self.entities.remove(&entity_id) {
                 for cell in entity.cells {
@@ -536,6 +664,10 @@ impl IslandState {
             }
             self.cells
                 .insert(obs.at, vision_to_stored(obs.state, &obs.evidence));
+        }
+
+        for (pt, ts) in watermark_updates {
+            self.latest_evidence_at.insert(pt, ts);
         }
 
         self.revision = next_revision;
@@ -605,11 +737,22 @@ impl IslandState {
             depth_z: dims.depth,
         };
         let cells = expand_footprint(placement.at, &size)?;
+        let confirmed_at = placement.evidence.confirmed_at();
         for &pt in &cells {
             if matches!(self.cells.get(&pt), Some(StoredCell::OccupiedKnown { .. })) {
                 return Err(IslandError::new(
                     StateCode::CellAlreadyOccupied,
                     format!("cell {pt:?} is already OccupiedKnown"),
+                ));
+            }
+            if let Some(watermark) = self.cell_watermark(pt)
+                && confirmed_at < watermark
+            {
+                return Err(IslandError::new(
+                    StateCode::StaleEvidence,
+                    format!(
+                        "placement confirmed_at {confirmed_at} precedes latest cell evidence {watermark} at {pt:?}"
+                    ),
                 ));
             }
         }
@@ -634,13 +777,16 @@ impl IslandState {
                     entity_id: entity_id.clone(),
                 },
             );
+            self.latest_evidence_at.insert(pt, confirmed_at);
         }
         self.revision = next_revision;
         debug_assert!(self.invariants_hold());
         Ok(self.revision)
     }
 
-    /// Invalidate a known entity and clear all of its footprint cells back to `Unknown`.
+    /// Invalidate a known entity and clear all of its footprint cells back to `Unknown`,
+    /// retaining each cell's `latest_evidence_at` watermark so older observations cannot
+    /// downgrade them to a more permissive state.
     pub fn invalidate_entity(&mut self, entity_id: &str) -> Result<u64, IslandError> {
         if !self.entities.contains_key(entity_id) {
             return Err(IslandError::new(
@@ -650,12 +796,21 @@ impl IslandState {
         }
         let next_revision = self.next_revision()?;
         let entity = self.entities.remove(entity_id).unwrap();
+        let confirmed_at = entity.evidence.confirmed_at();
         for pt in entity.cells {
             self.cells.remove(&pt);
+            self.latest_evidence_at
+                .entry(pt)
+                .and_modify(|ts| *ts = (*ts).max(confirmed_at))
+                .or_insert(confirmed_at);
         }
         self.revision = next_revision;
         debug_assert!(self.invariants_hold());
         Ok(self.revision)
+    }
+
+    fn cell_watermark(&self, pt: IslandPoint) -> Option<u64> {
+        self.latest_evidence_at.get(&pt).copied()
     }
 
     fn next_revision(&self) -> Result<u64, IslandError> {
@@ -680,6 +835,13 @@ impl IslandState {
                 ) {
                     return false;
                 }
+                if !self
+                    .latest_evidence_at
+                    .get(&pt)
+                    .is_some_and(|&w| w >= entity.evidence.confirmed_at())
+                {
+                    return false;
+                }
             }
         }
         for (pt, cell) in &self.cells {
@@ -688,9 +850,87 @@ impl IslandState {
             {
                 return false;
             }
+            let obs_at = stored_observed_at(cell, &self.entities);
+            if !self
+                .latest_evidence_at
+                .get(pt)
+                .is_some_and(|&w| w >= obs_at)
+            {
+                return false;
+            }
         }
         true
     }
+}
+
+fn feed_u32(h: &mut crate::digest::Sha256, v: u32) {
+    h.update(&v.to_le_bytes());
+}
+
+fn feed_u64(h: &mut crate::digest::Sha256, v: u64) {
+    h.update(&v.to_le_bytes());
+}
+
+fn feed_str(h: &mut crate::digest::Sha256, s: &str) {
+    feed_u64(h, s.len() as u64);
+    h.update(s.as_bytes());
+}
+
+fn feed_opt_u64(h: &mut crate::digest::Sha256, v: Option<u64>) {
+    match v {
+        None => h.update(&[0]),
+        Some(n) => {
+            h.update(&[1]);
+            feed_u64(h, n);
+        }
+    }
+}
+
+fn feed_opt_str(h: &mut crate::digest::Sha256, s: Option<&str>) {
+    match s {
+        None => h.update(&[0]),
+        Some(text) => {
+            h.update(&[1]);
+            feed_str(h, text);
+        }
+    }
+}
+
+fn feed_point(h: &mut crate::digest::Sha256, pt: IslandPoint) {
+    let IslandPoint {
+        width_x,
+        height_y,
+        depth_z,
+    } = pt;
+    h.update(&width_x.to_le_bytes());
+    h.update(&height_y.to_le_bytes());
+    h.update(&depth_z.to_le_bytes());
+}
+
+fn feed_vision_evidence(h: &mut crate::digest::Sha256, ev: &VisionEvidence) {
+    let VisionEvidence {
+        source,
+        frame_seq,
+        observed_at,
+        valid_until,
+    } = ev;
+    feed_str(h, source);
+    feed_opt_u64(h, *frame_seq);
+    feed_u64(h, *observed_at);
+    feed_opt_u64(h, *valid_until);
+}
+
+fn feed_confirmed_evidence(h: &mut crate::digest::Sha256, ev: &ConfirmedPlacementEvidence) {
+    let ConfirmedPlacementEvidence {
+        action_id,
+        source,
+        confirmed_at,
+        valid_until,
+    } = ev;
+    feed_u64(h, *action_id);
+    feed_str(h, source);
+    feed_u64(h, *confirmed_at);
+    feed_opt_u64(h, *valid_until);
 }
 
 fn vision_rank(state: VisionCellState) -> u8 {
