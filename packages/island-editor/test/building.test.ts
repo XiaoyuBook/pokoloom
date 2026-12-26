@@ -452,8 +452,31 @@ describe("按住拖动", () => {
     expect(dirty.state.dirty).toBe(true);
   });
 
+  it("按住连放时按方向键、回车再按 Esc，不会剩下方块却清除未保存标记", () => {
+    const session = onMeadow();
+    session.choose("blk_brick");
+    session.hover(vec(90, MEADOW, 80));
+    session.beginStroke();
+    session.nudge(vec(1, 0, 0));
+    expect(session.apply()).toBe(true);
+    session.cancel();
+    expect(pieces(session)).toHaveLength(2);
+    expect(session.state.dirty).toBe(true);
+
+    // 不按方向键，直接改悬停再回车与 Esc 也同理。
+    const direct = onMeadow();
+    direct.choose("blk_brick");
+    direct.hover(vec(90, MEADOW, 80));
+    direct.beginStroke();
+    direct.hover(vec(91, MEADOW, 80));
+    expect(direct.apply()).toBe(true);
+    direct.cancel();
+    expect(pieces(direct)).toHaveLength(2);
+    expect(direct.state.dirty).toBe(true);
+  });
+
   it("属性：连放途中被任意状态切换打断后，后续 strokeTo 不再改计划；取消连放不残留 redo 与脏标记", async () => {
-    const interrupt = fc.constantFrom(
+    const interrupts = [
       "tool-erase",
       "tool-select",
       "choose",
@@ -461,51 +484,84 @@ describe("按住拖动", () => {
       "snap",
       "view",
       "rotate",
+      "startArea",
+      "select",
+      "selectVisible",
+      "startMove",
+      "removeSelected",
+      "replace",
+      "nudge",
+      "apply",
       "cancel",
       "end",
-    );
+    ] as const;
+    const runInterrupt = (
+      startX: number,
+      len: number,
+      kind: (typeof interrupts)[number],
+      initiallyDirty: boolean,
+    ) => {
+      const session = onMeadow();
+      session.choose("blk_brick");
+      if (initiallyDirty) {
+        session.hover(vec(82, MEADOW, 72));
+        session.apply();
+      }
+      const beforeDirty = session.state.dirty;
+      const beforeBp = session.exportBlueprint();
+      session.hover(vec(startX, MEADOW, 80));
+      session.beginStroke();
+      for (let i = 1; i <= len; i++) session.strokeTo(vec(startX + i, MEADOW, 80));
+
+      if (kind === "tool-erase") session.setTool("erase");
+      else if (kind === "tool-select") session.setTool("select");
+      else if (kind === "choose") session.choose("blk_paint_tile");
+      else if (kind === "layer") session.setLayer(MEADOW + 1);
+      else if (kind === "snap") session.setSnap("layer");
+      else if (kind === "view") session.setView("only");
+      else if (kind === "rotate") session.rotate();
+      else if (kind === "startArea") session.startArea(vec(startX, MEADOW, 80));
+      else if (kind === "select") session.select([...session.state.plan.pieces.keys()].slice(0, 1));
+      else if (kind === "selectVisible") session.selectVisible();
+      else if (kind === "startMove") session.startMove(vec(startX, MEADOW, 80));
+      else if (kind === "removeSelected") session.removeSelected();
+      else if (kind === "replace") session.replace(Plan.island(sampleCatalog));
+      else if (kind === "nudge") session.nudge(vec(1, 0, 0));
+      else if (kind === "apply") {
+        session.hover(vec(startX, MEADOW, 82));
+        session.apply();
+      } else if (kind === "cancel") session.cancel();
+      else session.endStroke();
+
+      if (kind === "cancel") {
+        expect(session.exportBlueprint()).toBe(beforeBp);
+        expect(session.canRedo).toBe(false);
+        expect(session.state.dirty).toBe(beforeDirty);
+      }
+      const afterInterrupt = session.exportBlueprint();
+      // 收口后继续发 strokeTo 不得再修改计划。
+      session.strokeTo(vec(startX, MEADOW, 80));
+      session.strokeTo(vec(startX + len + 1, MEADOW, 80));
+      expect(session.exportBlueprint()).toBe(afterInterrupt);
+      if (kind === "replace") {
+        // 旧计划在替换前必须已将连放合并为一步撤销。
+        session.undo();
+        session.undo();
+        expect(session.exportBlueprint()).toBe(beforeBp);
+      }
+    };
+
+    // 确定性覆盖全部打断入口，确保删掉任一处的 endStroke() 都会稳定失败。
+    for (const kind of interrupts) runInterrupt(90, 2, kind, false);
     await fc.assert(
       fc.property(
         fc.integer({ min: 85, max: 105 }),
         fc.integer({ min: 1, max: 4 }),
-        interrupt,
+        fc.constantFrom(...interrupts),
         fc.boolean(),
-        (startX, len, kind, initiallyDirty) => {
-          const session = onMeadow();
-          session.choose("blk_brick");
-          if (initiallyDirty) {
-            session.hover(vec(82, MEADOW, 72));
-            session.apply();
-          }
-          const beforeDirty = session.state.dirty;
-          const beforeBp = session.exportBlueprint();
-          session.hover(vec(startX, MEADOW, 80));
-          session.beginStroke();
-          for (let i = 1; i <= len; i++) session.strokeTo(vec(startX + i, MEADOW, 80));
-
-          if (kind === "tool-erase") session.setTool("erase");
-          else if (kind === "tool-select") session.setTool("select");
-          else if (kind === "choose") session.choose("blk_paint_tile");
-          else if (kind === "layer") session.setLayer(MEADOW + 1);
-          else if (kind === "snap") session.setSnap("layer");
-          else if (kind === "view") session.setView("only");
-          else if (kind === "rotate") session.rotate();
-          else if (kind === "cancel") session.cancel();
-          else session.endStroke();
-
-          if (kind === "cancel") {
-            expect(session.exportBlueprint()).toBe(beforeBp);
-            expect(session.canRedo).toBe(false);
-            expect(session.state.dirty).toBe(beforeDirty);
-          }
-          const afterInterrupt = session.exportBlueprint();
-          // 收口后继续发 strokeTo 不得再修改计划。
-          session.strokeTo(vec(startX, MEADOW, 80));
-          session.strokeTo(vec(startX + len + 1, MEADOW, 80));
-          expect(session.exportBlueprint()).toBe(afterInterrupt);
-        },
+        runInterrupt,
       ),
-      { numRuns: 60 },
+      { numRuns: 80 },
     );
   });
 });

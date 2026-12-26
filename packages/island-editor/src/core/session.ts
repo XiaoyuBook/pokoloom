@@ -275,6 +275,7 @@ export class EditorSession {
 
   /** 方向键：有选中物件时移动物件，否则移动光标。 */
   nudge(delta: Vec3): void {
+    this.endStroke();
     const { selection, cursor, plan, layer } = this.#state;
     if (this.#state.tool === "select" && selection.size > 0) {
       this.#replaceSelection(this.#moved(delta));
@@ -339,12 +340,15 @@ export class EditorSession {
     }
   }
   endStroke(): void {
+    this.#finishStroke(true);
+  }
+  #finishStroke(reposition: boolean): void {
     const stroke = this.#stroke;
     this.#stroke = null;
     if (!stroke) return;
     const { plan, plot, tool } = this.#state;
     if (stroke.steps > 1) plan.squash(stroke.steps);
-    if (stroke.steps > 0 && tool === "place") {
+    if (reposition && stroke.steps > 0 && tool === "place") {
       const { cell } = stroke;
       this.#set({ cursor: plot && inPlot(plot, cell.x, cell.z) ? cell : null });
       this.#rest();
@@ -375,6 +379,7 @@ export class EditorSession {
 
   /** 执行当前预览。返回是否改动了计划。 */
   apply(): boolean {
+    if (this.#stroke) this.#finishStroke(false);
     const preview = this.#pending();
     const { tool } = this.#state;
     if (!preview) return false;

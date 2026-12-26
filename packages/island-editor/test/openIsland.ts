@@ -19,8 +19,8 @@ export function closeAll(): void {
   for (const view of opened) view.dispose();
   opened.clear();
   document.body.replaceChildren();
-  vi.useRealTimers();
   vi.unstubAllGlobals();
+  vi.useRealTimers();
   vi.restoreAllMocks();
 }
 

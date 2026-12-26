@@ -410,10 +410,11 @@ export const PLANTS = {
       .drum(r * 0.99, r * 1.02, 0.05, [0, tall - 0.02, 0], fixed("#96683d", "plank", 0.6), 16)
       .drum(r * 0.82, r * 0.82, 0.02, [0, tall + 0.022, 0], fixed("#e6bd82"), 16)
       .drum(r * 0.45, r * 0.45, 0.012, [0, tall + 0.038, 0], fixed("#d39f5f"), 14);
+    const rootR = Math.min(r, h * 0.8);
     for (const a of [0.3, 1.75, 3.1, 4.6]) {
       const [x, z] = [Math.cos(a), Math.sin(a)];
       const root = [[0.8, 0.5, 0.42], [1.2, 0.2, 0.3], [1.62, 0.03, 0.1]] as const;
-      m.add(tube(root.map(([out, y]) => new Vector3(x * r * out, tall * y, z * r * out)), root.map(([, , k]) => k * r), 8), BARK);
+      m.add(tube(root.map(([out, y]) => new Vector3(x * r * out, tall * y, z * r * out)), root.map(([, , k]) => k * rootR), 8), BARK);
     }
     return m.build();
   },

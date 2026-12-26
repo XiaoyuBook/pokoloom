@@ -1,19 +1,23 @@
 import { readFile } from "node:fs/promises";
 import * as fc from "fast-check";
-import { Box3, BoxGeometry, BufferGeometry, Color, Group, Material, Matrix4, MeshBasicMaterial, Texture, Vector3 } from "three";
+import { Box3, BoxGeometry, BufferGeometry, Color, type DataTexture, Group, Material, Matrix4, MeshBasicMaterial, Texture, Vector3 } from "three";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   type AssetPackSource,
+  EditorSession,
   PACK_MANIFEST,
   type Placeable,
   Plan,
   ROTATIONS,
   add,
+  boxJson,
   cellsOf,
   rotateCell,
   vec,
 } from "../src/core";
 import { Batch } from "../src/render/Batch";
+import { LayerPlane } from "../src/render/LayerPlane";
+import { CELL } from "../src/render/materials";
 import { boxMatrix, pieceMatrix } from "../src/render/orientation";
 import { disposePack, fitModel, loadAssetPack } from "../src/render/packLoader";
 import {
@@ -88,6 +92,53 @@ describe("画面朝向", () => {
     const matrix = boxMatrix({ min: vec(5, 2, 7), size: vec(3, 1, 2) }, vec(4, 1, 4));
     expect(new Vector3(0, 0, 0).applyMatrix4(matrix).toArray()).toEqual([1, 1, 3]);
     expect(new Vector3(1, 1, 1).applyMatrix4(matrix).toArray()).toEqual([4, 2, 5]);
+  });
+
+  it("工作层平面写入区域时保持首个区域优先、不串层且忽略放置区", () => {
+    const zone = (
+      kind: "keep" | "must_be_empty" | "place",
+      min: [number, number, number],
+      size: [number, number, number],
+    ) => ({
+      kind,
+      bounds: boxJson({ min: vec(...min), size: vec(...size) }),
+    });
+    const plan = new Plan(
+      sampleCatalog,
+      { min: vec(0, 0, 0), size: vec(3, 3, 2) },
+      [
+        // 无关层放最前面：不得影响第 0 层，也不得让第 1 层被漏写。
+        zone("must_be_empty", [0, 2, 0], [3, 1, 2]),
+        zone("place", [0, 0, 0], [3, 1, 2]),
+        zone("keep", [0, 0, 0], [2, 1, 2]),
+        zone("must_be_empty", [1, 0, 0], [2, 1, 2]),
+        zone("keep", [0, 1, 0], [3, 1, 2]),
+      ],
+    );
+    const session = new EditorSession(plan);
+    const plane = new LayerPlane();
+    const cells = () => {
+      const tex = plane.mesh.material.uniforms.cells!.value as DataTexture;
+      const data = tex.image.data as Uint8Array;
+      return [0, 1, 2, 3, 4, 5].map((i) => data[i * 4 + 1]);
+    };
+    try {
+      session.setLayer(0);
+      plane.update(session.state);
+      expect(plane.mesh.visible).toBe(true);
+      // 第 0 层：place 被忽略；keep 覆盖 x=0..1，must_be_empty 覆盖 x=1..2，重叠列 x=1 首个区域 keep 优先。
+      expect(cells()).toEqual([CELL.keep, CELL.keep, CELL.mustBeEmpty, CELL.keep, CELL.keep, CELL.mustBeEmpty]);
+
+      session.setLayer(1);
+      plane.update(session.state);
+      expect(cells()).toEqual(Array(6).fill(CELL.keep));
+
+      session.setLayer(2);
+      plane.update(session.state);
+      expect(cells()).toEqual(Array(6).fill(CELL.mustBeEmpty));
+    } finally {
+      plane.dispose();
+    }
   });
 });
 
@@ -371,6 +422,10 @@ describe("默认外观", () => {
     ["crystal", [1024, 1, 16]],
     ["icicle", [6, 1, 6]],
     ["spires", [6, 1, 6]],
+    ["stump", [7, 1, 7]],
+    ["stump", [16, 1, 16]],
+    ["stump", [7, 1, 1024]],
+    ["stump", [1024, 1, 1024]],
     ["vine", [1, 1, 1]],
     ["valley", [6, 6, 6], "scale"],
   ])("%s 在 %j 时曾经出错", (kind, size, tiles) => check(plain(kind, tiles), size));

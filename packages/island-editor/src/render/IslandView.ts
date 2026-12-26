@@ -63,9 +63,9 @@ const SHADOW_REACH = 130;
 /** 画面里的物件达到此数量时改为 12 面方块，降回滞回阈值以下再恢复圆角倒角。 */
 const SIMPLE_AT = 2000;
 const DETAIL_AT = 1600;
-/** 镜头离目标超过此距离时改为 12 面方块（滞回防止临界抖动）。 */
-const FAR_AT = 75;
-const NEAR_AT = 65;
+/** 镜头拉远到当前地块取景距离的该倍数时改为 12 面方块（滞回防止临界抖动）。 */
+const FAR_SCALE = 1.4;
+const NEAR_SCALE = 1.2;
 
 /** 一块地的起伏，坐标相对规划的最小角。 */
 interface Relief {
@@ -620,7 +620,9 @@ export class IslandView {
     const was = this.#looks.simple;
     if (count >= (was ? DETAIL_AT : SIMPLE_AT)) return true;
     if (this.#seen.plot === null) return true;
-    return this.#rig.pose.radius >= (was ? NEAR_AT : FAR_AT);
+    // 首次拿到画布尺寸并完成取景之前，#plotRadius 还是占位值，不按距离提前降级。
+    if (this.#size.width <= 1) return false;
+    return this.#rig.pose.radius >= this.#plotRadius * (was ? NEAR_SCALE : FAR_SCALE);
   }
   #syncDetail(count = this.#pieces.size): void {
     if (!this.#looks.setSimple(this.#wantSimple(count))) return;
@@ -720,6 +722,8 @@ export class IslandView {
       this.#outline = this.#coast();
     }
     this.#settle();
+    // 整份计划替换后不继承旧计划的滞回状态，按新计划重新评估是否简化。
+    this.#looks.setSimple(false);
     const { plan, view, layer } = this.#seen;
     const cut = view === "all" ? null : layer - plan.bounds.min.y + 1;
     this.#stage.ceiling.value = cut ?? 1e4;
