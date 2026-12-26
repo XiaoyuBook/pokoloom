@@ -1,6 +1,6 @@
 # 岛屿编辑器
 
-在三维网格里规划建筑的 React 组件，读写 [Blueprint JSON 1.0.0](../../docs/blueprint-schema.md)。它只修改计划，不发送任何设备输入；“从规划中删除”与实机拆除无关。
+在一座三维小岛上规划建筑的 React 组件，读写 [Blueprint JSON 1.0.0](../../docs/blueprint-schema.md)。它只修改计划，不发送任何设备输入；“从规划中删除”与实机拆除无关。
 
 ```bash
 npm ci
@@ -8,21 +8,57 @@ npm run dev        # 演示页
 npm run typecheck && npm test && npm run build
 ```
 
+演示页默认只用仓库里的样本目录。本机有完整目录和图标包时，用环境变量指出它们所在的仓库根目录，演示页会读取其中的 `local-assets/catalog/catalog.json`，以及 `resourcepacks/` 里第一个带 `pack.json` 的文件夹。这两处都已被 git 忽略，构建时也不会带上：
+
+```bash
+POKOLOOM_LOCAL_ROOT=/path/to/pokoloom npm run dev
+```
+
 ## 使用
 
 ```tsx
-import { EditorSession, IslandEditor, readCatalog, vec } from "@pokoloom/island-editor";
+import { EditorSession, IslandEditor, readCatalog } from "@pokoloom/island-editor";
 import "@pokoloom/island-editor/style.css";
 
 // 会话放在组件外，切换页面后计划和撤销记录仍在。
-const session = EditorSession.empty(readCatalog(catalogJson), vec(24, 8, 24));
+const session = EditorSession.island(readCatalog(catalogJson));
 <IslandEditor session={session} host={host} assetPack={source} />;
 ```
 
-- `host` 提供打开、保存和选择素材包文件夹，默认使用浏览器文件框。桌面软件可换成系统对话框。`beforeModal` 可选，编辑器在弹出「新建规划」之前等它完成；它失败时不弹出，由宿主说明原因；若返回清理函数，则在对话框关闭或组件卸载时调用以解除后端封锁。
+- `EditorSession.island()` 从示意小岛开始，`EditorSession.empty(catalog, size)` 从空白平台开始。
+- `host` 提供打开、保存、新建和选择素材包文件夹，默认使用浏览器文件框。桌面软件可换成系统对话框，也可以自己更换会话。`beforeModal` 可选，编辑器在弹出「新建规划」之前等它完成；它失败时不弹出，由宿主说明原因；若返回清理函数，则在对话框关闭或组件卸载时调用以解除后端封锁。
 - `session.setSite({ confirmed, empty })` 传入现场核对结果。没有列出的格子一律按未知显示，不会当成空地或已完成；`confirmed` 只表示采集时确认该格已有方块。更换或导入新计划后，宿主应重新提供匹配现场数据或调用 `setSite(null)` 清除旧数据。
 - 只需要规则、不需要画面时，从 `@pokoloom/island-editor/core` 导入，它不依赖 React 和 Three.js。
 - 本组件的检查用于即时提示。施工前仍须用 `loom_core` 校验蓝图和目录。
+
+## 操作
+
+规划的宽或深超过 48 格时，先俯瞰全岛，再到一块 32×32 的地里建造。不超过 48 格的规划整个就是一块地。
+
+| 操作 | 鼠标 | 键盘 |
+| --- | --- | --- |
+| 去一处地方建造 | 点岛面、地名或小地图，或对准那里一直放大 | Tab 到地名后回车 |
+| 回到全岛 | 「全岛」按钮，或一直缩小 | Esc |
+| 挪到旁边的地块 | 地块四边的箭头，或拖动小地图 | Tab 到箭头后回车 |
+| 放一个，连着放 | 点一下，按住拖动 | 方向键移动光标，回车放下 |
+| 铺一片 | 选「铺一片」后拖出区域 | G，两次回车定两个角 |
+| 选择、搬动、框选 | 选「选择」后点、拖、按住 Shift 拖 | V，方向键搬动，Ctrl+A 全选 |
+| 擦除 | 选「擦除」后点或拖 | X；选中后按 Delete |
+| 旋转物件 | | R，反向 Shift+R |
+| 换物件 | 物件列表、快捷栏 | 1 到 9 |
+| 换工作层 | 「按层放」后拖动高度标尺 | PageUp、PageDown |
+| 转动、平移、缩放镜头 | 右键拖动、中键拖动、滚轮 | Q 和 E、W A S D、+ 和 − |
+| 复位视角、俯视 | 「复位」「俯视」 | Home、T |
+
+拖动连着放的一整笔算一步撤销。拖到一半按 Esc，这一次拖动做的全部收回。
+
+## 示意小岛
+
+小岛由 `src/core/island.ts` 用固定种子生成，大小 160×64×160，布局是原创的，不对应游戏里的任何区域，也不代表你岛上的实际地形。
+
+- 地形是规划时的障碍：不能把物件埋进地里，可以填水。岛上的草木石头只是装饰，规划物件占了位置就让开，也可以整体隐藏。
+- 地形不写进蓝图。打开的蓝图恰好是 160×64×160、又没有物件埋在地里时，按在岛上规划的显示，否则当作空白平台。蓝图是否有效与地形无关，判定始终与 `loom_core` 一致。
+- 改动地形的生成方式会让已保存的规划埋进地里或悬空。`test/terrain.test.ts` 固定了它的校验值。
 
 ## 坐标
 
@@ -78,8 +114,14 @@ x 向右，y 向上，z 朝向复位视角的近侧。物件的 `at` 是旋转�
 - 两个模板各含一个 `{id}` 或 `{id:0Nd}`（N 为 1 到 9，不足 N 位时补零），不支持其他写法。编号是不超过 9 位的数字。
 - 路径检查与上面相同，图标只能是 png，单个不超过 2 MiB、边长不超过 1024 像素。
 - 图标按需读取：只读列表里看得见的，跨页面和素材包同时最多读 6 个，移出画面后最多保留 200 个已读图标和 400 条缺图记录。
-- 图标只用来辨认物件，不会铺到方块表面。三维画面从图标取一种主色代替默认颜色，形体、尺寸和占格不变。
 - 没有图标、图标损坏或过大时，用默认外观。一时没读到的，再次滚到时重试，同一个图标最多试 3 次。
-- 描边占掉绝大部分面积的图标，取到的主色可能是描边的颜色。
+
+图标在运行时按下面的顺序变成三维外观，结果只留在内存里。它只影响样子，尺寸、占格和旋转始终取自素材目录：
+
+1. 图标画的是一整个方块时，把正面和顶面展开，铺到方块的六个面上。
+2. 名称或分类能对上某种默认形体的（屋顶、楼梯、围栏、桌椅、灯、草木等），用那种形体，颜色取自图标。
+3. 其余的按图标轮廓切成一块带白边的立牌，立在地上、贴在墙上或从顶上吊下来。
+
+默认形体在 `src/render/shapes/`，全部由代码生成，只求看得出是哪一类东西，不复刻游戏里的模型。
 
 不需要三维画面的列表可以从 `@pokoloom/island-editor/icons` 导入 `AssetIcon`、`useIconPack` 和 `useVisibleRows`，它不依赖 Three.js。宿主页面的 CSP 要在 `img-src` 里允许 `blob:`。

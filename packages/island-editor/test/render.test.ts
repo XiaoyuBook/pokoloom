@@ -1,21 +1,38 @@
 import { readFile } from "node:fs/promises";
 import * as fc from "fast-check";
-import { Box3, BoxGeometry, BufferGeometry, Material, MeshBasicMaterial, Texture, Vector3 } from "three";
+import { Box3, BoxGeometry, BufferGeometry, Color, type DataTexture, Group, Material, Matrix4, MeshBasicMaterial, Texture, Vector3 } from "three";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import {
   type AssetPackSource,
+  EditorSession,
   PACK_MANIFEST,
+  type Placeable,
   Plan,
   ROTATIONS,
   add,
+  boxJson,
   cellsOf,
   rotateCell,
   vec,
 } from "../src/core";
+import { Batch } from "../src/render/Batch";
+import { LayerPlane } from "../src/render/LayerPlane";
+import { CELL } from "../src/render/materials";
 import { boxMatrix, pieceMatrix } from "../src/render/orientation";
 import { disposePack, fitModel, loadAssetPack } from "../src/render/packLoader";
-import { writeZoneCells } from "../src/render/IslandView";
-import { MAX_FENCE_POSTS, buildShape, shapeKind } from "../src/render/shapes";
+import {
+  BUILD,
+  OVERHANGING,
+  type ShapeKind,
+  type Solid,
+  buildShape,
+  defaultColor,
+  shapeKey,
+  shapeOf,
+  solid,
+} from "../src/render/shapes";
+import type { Roofing } from "../src/render/shapes/model";
+import { sheet, slice, tube } from "../src/render/world/sculpt";
 import { footprintThumbnail } from "../src/ui/Palette";
 import { sampleCatalog, syntheticCatalog } from "./helpers";
 
@@ -76,6 +93,53 @@ describe("画面朝向", () => {
     expect(new Vector3(0, 0, 0).applyMatrix4(matrix).toArray()).toEqual([1, 1, 3]);
     expect(new Vector3(1, 1, 1).applyMatrix4(matrix).toArray()).toEqual([4, 2, 5]);
   });
+
+  it("工作层平面写入区域时保持首个区域优先、不串层且忽略放置区", () => {
+    const zone = (
+      kind: "keep" | "must_be_empty" | "place",
+      min: [number, number, number],
+      size: [number, number, number],
+    ) => ({
+      kind,
+      bounds: boxJson({ min: vec(...min), size: vec(...size) }),
+    });
+    const plan = new Plan(
+      sampleCatalog,
+      { min: vec(0, 0, 0), size: vec(3, 3, 2) },
+      [
+        // 无关层放最前面：不得影响第 0 层，也不得让第 1 层被漏写。
+        zone("must_be_empty", [0, 2, 0], [3, 1, 2]),
+        zone("place", [0, 0, 0], [3, 1, 2]),
+        zone("keep", [0, 0, 0], [2, 1, 2]),
+        zone("must_be_empty", [1, 0, 0], [2, 1, 2]),
+        zone("keep", [0, 1, 0], [3, 1, 2]),
+      ],
+    );
+    const session = new EditorSession(plan);
+    const plane = new LayerPlane();
+    const cells = () => {
+      const tex = plane.mesh.material.uniforms.cells!.value as DataTexture;
+      const data = tex.image.data as Uint8Array;
+      return [0, 1, 2, 3, 4, 5].map((i) => data[i * 4 + 1]);
+    };
+    try {
+      session.setLayer(0);
+      plane.update(session.state);
+      expect(plane.mesh.visible).toBe(true);
+      // 第 0 层：place 被忽略；keep 覆盖 x=0..1，must_be_empty 覆盖 x=1..2，重叠列 x=1 首个区域 keep 优先。
+      expect(cells()).toEqual([CELL.keep, CELL.keep, CELL.mustBeEmpty, CELL.keep, CELL.keep, CELL.mustBeEmpty]);
+
+      session.setLayer(1);
+      plane.update(session.state);
+      expect(cells()).toEqual(Array(6).fill(CELL.keep));
+
+      session.setLayer(2);
+      plane.update(session.state);
+      expect(cells()).toEqual(Array(6).fill(CELL.mustBeEmpty));
+    } finally {
+      plane.dispose();
+    }
+  });
 });
 
 const inside = (box: Box3, size: { x: number; y: number; z: number }) => {
@@ -91,14 +155,11 @@ const inside = (box: Box3, size: { x: number; y: number; z: number }) => {
 };
 
 describe("默认外观", () => {
-  it("超大缩略图只画受限外框，栅栏立柱数量有上限", () => {
+  it("超大缩略图只画受限外框", () => {
     const thumb = footprintThumbnail({ x: Number.MAX_SAFE_INTEGER, z: Number.MAX_SAFE_INTEGER });
     expect(thumb.grid).toBe("");
     expect(thumb.width).toBe(22);
     expect(thumb.depth).toBe(22);
-    const shape = buildShape("fence", vec(1_000_000, 2, 1));
-    expect(shape.getAttribute("position")!.count).toBeLessThan(MAX_FENCE_POSTS * 100);
-    shape.dispose();
   });
 
   it("属性：任意百万级缩略图尺寸都保持固定外框预算", async () => {
@@ -117,38 +178,6 @@ describe("默认外观", () => {
       ),
       { numRuns: 100 },
     );
-    await fc.assert(
-      fc.asyncProperty(fc.constantFrom(1, 11, 12, 64, 65, 1024, 1025, 50_000), async (width) => {
-        const shape = buildShape("fence", vec(width, 2, 1));
-        shape.computeBoundingBox();
-        expect(inside(shape.boundingBox!, vec(width, 2, 1))).toBe(true);
-        expect(shape.getAttribute("position")!.count).toBeLessThan(MAX_FENCE_POSTS * 100);
-        shape.dispose();
-      }),
-    );
-  });
-
-  it("分层区域写入保持首个区域优先且不扫描无关层", () => {
-    const data = new Uint8Array(3 * 2 * 4);
-    writeZoneCells(
-      data,
-      { x: 3, z: 2 },
-      vec(0, 0, 0),
-      0,
-      [
-        { kind: 3, box: { min: vec(0, 1, 0), size: vec(3, 1, 2) } },
-        { kind: 1, box: { min: vec(0, 0, 0), size: vec(2, 1, 2) } },
-        { kind: 2, box: { min: vec(1, 0, 0), size: vec(2, 1, 2) } },
-      ],
-    );
-    expect([0, 1, 2, 3, 4, 5].map((i) => data[i * 4 + 1])).toEqual([1, 1, 2, 1, 1, 2]);
-    writeZoneCells(data, { x: 3, z: 2 }, vec(0, 0, 0), 1, [
-      // Put an unrelated layer first: a regression that only checks the
-      // first zone would incorrectly leave the target layer empty.
-      { kind: 1, box: { min: vec(0, 2, 0), size: vec(3, 1, 2) } },
-      { kind: 3, box: { min: vec(0, 1, 0), size: vec(3, 1, 2) } },
-    ]);
-    expect([0, 1, 2, 3, 4, 5].map((i) => data[i * 4 + 1])).toEqual([3, 3, 3, 3, 3, 3]);
   });
 
   it("释放素材包时关闭 glTF 和贴图的 ImageBitmap", () => {
@@ -165,14 +194,312 @@ describe("默认外观", () => {
     expect(close).toHaveBeenCalledOnce();
   });
 
+  it("Batch 释放或扩容时只释放实例缓冲，不误删仍在共享的顶点与索引缓冲", () => {
+    const shared = new BoxGeometry(1, 1, 1);
+    const material = new MeshBasicMaterial();
+    const events: { hasShared: boolean }[] = [];
+    const origDispose = BufferGeometry.prototype.dispose;
+    const spy = vi.spyOn(BufferGeometry.prototype, "dispose").mockImplementation(function (this: BufferGeometry) {
+      if (this !== shared) {
+        const hasShared =
+          this.index !== null || Object.keys(this.attributes).some((name) => name !== "info");
+        events.push({ hasShared });
+      }
+      origDispose.call(this);
+    });
+    try {
+      const parent = new Group();
+      const kept = new Batch(parent, [{ geometry: shared, material }], () => {});
+      const transient = new Batch(parent, [{ geometry: shared, material }], () => {});
+      const matrix = new Matrix4();
+      const color = new Color(0xffffff);
+      // 触发一次扩容（>16）与一次临时批次释放：均有存活引用，绝不能带上共享属性/索引。
+      for (let i = 0; i < 20; i++) kept.add(i, matrix, color);
+      transient.add(1, matrix, color);
+      transient.dispose();
+      expect(events).toHaveLength(2);
+      expect(events.every((e) => !e.hasShared)).toBe(true);
+      // 最后一个引用离开时归还共享缓冲，避免显存泄漏。
+      kept.dispose();
+      expect(events.at(-1)?.hasShared).toBe(true);
+      expect(shared.index).not.toBeNull();
+      expect(shared.getAttribute("position")).toBeDefined();
+    } finally {
+      spy.mockRestore();
+      shared.dispose();
+      material.dispose();
+    }
+  });
+
+  it("属性：多批次共享同一几何体并任意增删扩容释放时，仍有存活引用绝不释放共享缓冲，最后释放时归还", async () => {
+    const shared = new BoxGeometry(1, 1, 1);
+    const material = new MeshBasicMaterial();
+    let liveRefs = 0;
+    let premature = 0;
+    let finalRelease = 0;
+    const origDispose = BufferGeometry.prototype.dispose;
+    const spy = vi.spyOn(BufferGeometry.prototype, "dispose").mockImplementation(function (this: BufferGeometry) {
+      if (this !== shared) {
+        const hasShared =
+          this.index !== null || Object.keys(this.attributes).some((name) => name !== "info");
+        if (liveRefs > 0 && hasShared) premature++;
+        if (liveRefs === 0 && hasShared) finalRelease++;
+      }
+      origDispose.call(this);
+    });
+    const op = fc.oneof(
+      fc.record({ kind: fc.constant("create"), slot: fc.nat(3) }),
+      fc.record({ kind: fc.constant("add"), slot: fc.nat(3), count: fc.integer({ min: 1, max: 20 }) }),
+      fc.record({ kind: fc.constant("remove"), slot: fc.nat(3) }),
+      fc.record({ kind: fc.constant("dispose"), slot: fc.nat(3) }),
+    );
+    try {
+      await fc.assert(
+        fc.property(fc.array(op, { minLength: 4, maxLength: 30 }), (ops) => {
+          premature = 0;
+          finalRelease = 0;
+          liveRefs = 0;
+          let createdAny = false;
+          const parent = new Group();
+          const batches = new Map<number, { batch: Batch; ids: number[] }>();
+          let nextId = 1;
+          const matrix = new Matrix4();
+          const color = new Color(0xffffff);
+          for (const step of ops) {
+            if (step.kind === "create") {
+              const prev = batches.get(step.slot);
+              if (prev) {
+                liveRefs--;
+                prev.batch.dispose();
+              }
+              liveRefs++;
+              createdAny = true;
+              batches.set(step.slot, {
+                batch: new Batch(parent, [{ geometry: shared, material }], () => {}),
+                ids: [],
+              });
+            } else if (step.kind === "add") {
+              const entry = batches.get(step.slot);
+              if (entry) {
+                for (let i = 0; i < step.count; i++) {
+                  const id = nextId++;
+                  entry.batch.add(id, matrix, color);
+                  entry.ids.push(id);
+                }
+              }
+            } else if (step.kind === "remove") {
+              const entry = batches.get(step.slot);
+              const id = entry?.ids.pop();
+              if (entry && id !== undefined) entry.batch.remove(id);
+            } else if (step.kind === "dispose") {
+              const prev = batches.get(step.slot);
+              if (prev) {
+                liveRefs--;
+                prev.batch.dispose();
+                batches.delete(step.slot);
+              }
+            }
+          }
+          for (const { batch } of batches.values()) {
+            liveRefs--;
+            batch.dispose();
+          }
+          expect(premature).toBe(0);
+          if (createdAny) expect(finalRelease).toBeGreaterThanOrEqual(1);
+        }),
+        { numRuns: 40 },
+      );
+    } finally {
+      spy.mockRestore();
+      shared.dispose();
+      material.dispose();
+    }
+  });
+
+  const named = (name: string, size = vec(1, 1, 1), category = "杂货"): Placeable => ({
+    id: name,
+    assetKey: `t:${name}`,
+    name,
+    category,
+    size,
+    boundsByRotation: { 0: size, 90: size, 180: size, 270: size },
+    allowedRotations: null,
+    paintParts: [],
+    patternParts: [],
+  });
+  const plain = (kind: ShapeKind, roofing?: Roofing) =>
+    ({ kind, tile: "plain", sure: true, mount: "floor", ...(roofing && { roofing }) }) as const;
+  /** 树冠和伞面每边最多伸出占地短边的六成，其余形体不能超出目录尺寸。 */
+  const check = (shape: Solid, [x, y, z]: readonly [number, number, number]) => {
+    const geometry = buildShape(shape, vec(x, y, z));
+    geometry.computeBoundingBox();
+    const over = OVERHANGING.has(shape.kind) ? 1.2 * Math.min(x, z) : 0;
+    expect(geometry.boundingBox!.isEmpty()).toBe(false);
+    expect(inside(geometry.boundingBox!, { x: x + over, y, z: z + over })).toBe(true);
+    const corners = geometry.index?.count ?? geometry.getAttribute("position").count;
+    expect(corners / 3).toBeLessThan(9000);
+    for (const name of ["position", "normal", "color", "paint"]) {
+      expect(geometry.getAttribute(name).array.every(Number.isFinite), name).toBe(true);
+    }
+    geometry.dispose();
+  };
+  const KINDS = Object.keys(BUILD) as ShapeKind[];
+  const side = fc.integer({ min: 1, max: 6 });
+  const roofing = fc.constantFrom(undefined, "barrel", "roll", "slab", "scale", "cloth" as const);
+
+  it.each(KINDS)("形体 %s 在各种尺寸下都不超出占地，也不会画得太细", async (kind) => {
+    await fc.assert(
+      fc.property(fc.tuple(side, side, side), roofing, (size, tiles) => check(plain(kind, tiles), size)),
+      { numRuns: 12 },
+    );
+  });
+  it("目录里的尺寸再大，面数也不跟着涨", async () => {
+    // 目录允许任意 32 位的尺寸。列表里没有图标的物件不用放下就会生成形体。
+    const huge = fc.oneof(
+      fc.integer({ min: 1, max: 40 }),
+      fc.constantFrom(1024, 50_000, 0xffffffff),
+      fc.integer({ min: 1, max: 0xffffffff }),
+    );
+    const check = (kind: ShapeKind, tiles: Roofing | undefined, [x, y, z]: [number, number, number]) => {
+      const geometry = buildShape(plain(kind, tiles), vec(x, y, z));
+      expect((geometry.index?.count ?? geometry.getAttribute("position").count) / 3).toBeLessThan(12_000);
+      for (const name of ["position", "normal"]) {
+        expect(geometry.getAttribute(name).array.every(Number.isFinite), name).toBe(true);
+      }
+      geometry.computeBoundingBox();
+      const { min, max } = geometry.boundingBox!;
+      const least = Math.min((max.x - min.x) / x, (max.y - min.y) / y, (max.z - min.z) / z);
+      expect(least).toBeGreaterThan(0);
+      if (OVERHANGING.has(kind)) return;
+      const most = Math.max((max.x - min.x) / x, max.y / y, (max.z - min.z) / z);
+      expect(most).toBeLessThan(1 + 1e-4);
+    };
+    for (const kind of KINDS) check(kind, undefined, [50_000, 1, 1]);
+    await fc.assert(
+      fc.property(fc.constantFrom(...KINDS), roofing, fc.tuple(huge, huge, huge), check),
+      { numRuns: 300 },
+    );
+  }, 60_000);
+
+  it("简洁模式把 1×1×1 默认方块从 108 面降到 12 面，草皮降到 24 面，且所有形体仍在占格内", () => {
+    const tris = (g: BufferGeometry) => (g.index?.count ?? g.getAttribute("position").count) / 3;
+    const detailed = buildShape(plain("block"), vec(1, 1, 1), false);
+    const simple = buildShape(plain("block"), vec(1, 1, 1), true);
+    expect(tris(detailed)).toBe(108);
+    expect(tris(simple)).toBe(12);
+    detailed.dispose();
+    simple.dispose();
+
+    const turfDetailed = buildShape(plain("turf"), vec(1, 1, 1), false);
+    const turfSimple = buildShape(plain("turf"), vec(1, 1, 1), true);
+    expect(tris(turfDetailed)).toBe(216);
+    expect(tris(turfSimple)).toBe(24);
+    turfDetailed.dispose();
+    turfSimple.dispose();
+
+    for (const kind of KINDS) {
+      const g = buildShape(plain(kind), vec(1, 1, 1), true);
+      g.computeBoundingBox();
+      const over = OVERHANGING.has(kind) ? 1.2 : 0;
+      expect(inside(g.boundingBox!, { x: 1 + over, y: 1, z: 1 + over }), kind).toBe(true);
+      g.dispose();
+    }
+  });
+  // 曾经超出占地、或者面数过多的形体和尺寸。
+  it.each<[ShapeKind, [number, number, number], Roofing?]>([
+    ["cabinet", [1, 1, 1]],
+    ["cabinet", [1, 1, 6]],
+    ["hangingLamp", [2, 1, 2]],
+    ["balloon", [2, 1, 2]],
+    ["figure", [1, 1, 1]],
+    ["palm", [2, 4, 2]],
+    ["shelf", [6, 6, 1]],
+    ["house", [1, 3, 1]],
+    ["house", [6, 1, 11]],
+    ["house", [16, 1, 16]],
+    ["crystal", [1, 6, 1]],
+    ["crystal", [16, 1, 16]],
+    ["crystal", [1024, 1, 16]],
+    ["icicle", [6, 1, 6]],
+    ["spires", [6, 1, 6]],
+    ["stump", [7, 1, 7]],
+    ["stump", [16, 1, 16]],
+    ["stump", [7, 1, 1024]],
+    ["stump", [1024, 1, 1024]],
+    ["vine", [1, 1, 1]],
+    ["valley", [6, 6, 6], "scale"],
+  ])("%s 在 %j 时曾经出错", (kind, size, tiles) => check(plain(kind, tiles), size));
+
   it.each([...sampleCatalog.placeables.values()].map((p) => [p.name, p] as const))(
-    "%s 不超出目录尺寸",
-    (_name, p) => {
-      const shape = buildShape(shapeKind(p), p.size);
-      shape.computeBoundingBox();
-      expect(inside(shape.boundingBox!, p.size)).toBe(true);
-    },
+    "样本目录里的「%s」不超出目录尺寸",
+    (_name, p) => check(solid(shapeOf(p), defaultColor(p)), [p.size.x, p.size.y, p.size.z]),
   );
+  it("前后走向的管子有粗细，不会被压扁", async () => {
+    // 曾经用 +z 作参照方向，管子正好也朝 +z 时算出零向量，画面上什么都没有。
+    await fc.assert(
+      fc.property(fc.integer({ min: 0, max: 63 }), fc.integer({ min: 1, max: 63 }), (a, b) => {
+        const [turn, tilt] = [(a / 64) * Math.PI * 2, (b / 64) * Math.PI];
+        const axis = new Vector3().setFromSphericalCoords(1, tilt, turn);
+        thick(axis);
+      }),
+    );
+    for (const axis of [new Vector3(0, 0, 1), new Vector3(0, 0, -1), new Vector3(1, 0, 0), new Vector3(0, 1, 0)]) {
+      thick(axis);
+    }
+    function thick(axis: Vector3): void {
+      const g = tube([new Vector3(), axis.clone().multiplyScalar(4)], [0.5, 0.5], 12);
+      const position = g.getAttribute("position");
+      for (let i = 0; i < position.count; i++) {
+        const p = new Vector3().fromBufferAttribute(position, i);
+        const off = p.addScaledVector(axis, -p.dot(axis)).length();
+        expect(off).toBeCloseTo(0.5, 4);
+      }
+    }
+  });
+  it("切开后两半拼回原样，都在平面的正确一侧", async () => {
+    await fc.assert(
+      fc.property(fc.integer({ min: 0, max: 359 }), (degrees) => {
+        const a = (degrees / 180) * Math.PI;
+        const normal = new Vector3(Math.cos(a), 0, Math.sin(a));
+        const whole = () => sheet(4, 4, (i, j) => new Vector3(i / 3 - 0.5, 0, 0.5 - j / 3));
+        const halves = [slice(whole(), normal), slice(whole(), normal.clone().negate())];
+        halves.forEach((g, k) => {
+          const position = g.getAttribute("position");
+          for (let i = 0; i < position.count; i++) {
+            const far = new Vector3().fromBufferAttribute(position, i).dot(normal);
+            expect(k === 0 ? far : -far).toBeGreaterThan(-1e-6);
+          }
+        });
+        expect(area(halves[0]!) + area(halves[1]!)).toBeCloseTo(1, 4);
+      }),
+    );
+    function area(g: BufferGeometry): number {
+      const at = (i: number) => new Vector3().fromBufferAttribute(g.getAttribute("position"), g.index!.getX(i));
+      let sum = 0;
+      for (let i = 0; i < g.index!.count; i += 3) {
+        sum += at(i + 1).sub(at(i)).cross(at(i + 2).sub(at(i))).length() / 2;
+      }
+      return sum;
+    }
+  });
+  it("外观只看名称、分类和尺寸，同样的外观合成一批", () => {
+    const at = (name: string) =>
+      shapeKey(solid(shapeOf(named(name)), defaultColor(named(name))), vec(1, 1, 1));
+    expect(at("木椅子")).toBe(at("木椅子"));
+    expect(at("木椅子")).not.toBe(at("木桌子"));
+    expect(defaultColor(named("红砖")).getHex()).toBe(defaultColor(named("红砖")).getHex());
+    expect(defaultColor(named("红砖")).getHex()).not.toBe(defaultColor(named("蓝砖")).getHex());
+  });
+  it("名称里有“水”或“海”，但说的不是水的，不涂成水的颜色", () => {
+    const blue = (name: string) => {
+      const { r, b } = defaultColor(named(name));
+      return b > r * 1.3;
+    };
+    expect(["水", "海水", "蓝砖"].map(blue)).toEqual([true, true, true]);
+    for (const name of ["湿润的田地土", "水泥管", "海边的沙子", "水平石头屋顶"]) {
+      expect([name, blue(name)]).toEqual([name, false]);
+    }
+  });
 });
 
 describe("载入素材包", () => {

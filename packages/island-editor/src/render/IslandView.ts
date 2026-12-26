@@ -1,114 +1,151 @@
 import {
   AmbientLight,
-  BoxGeometry,
-  BufferGeometry,
-  CanvasTexture,
   Color,
-  DataTexture,
   DirectionalLight,
-  DoubleSide,
-  Float32BufferAttribute,
-  Group,
   HemisphereLight,
-  MOUSE,
-  Matrix4,
-  Mesh,
-  MeshBasicMaterial,
-  MeshStandardMaterial,
+  NeutralToneMapping,
   PCFShadowMap,
-  PerspectiveCamera,
   Raycaster,
-  SRGBColorSpace,
   Scene,
-  type ShaderMaterial,
-  Spherical,
-  Sprite,
-  SpriteMaterial,
-  TOUCH,
-  UnsignedByteType,
   Vector2,
   Vector3,
   WebGLRenderer,
 } from "three";
-import { OrbitControls } from "three/examples/jsm/controls/OrbitControls.js";
 import {
-  type Box,
+  type Aim,
   type Change,
   type EditorSession,
   type Piece,
-  type Placeable,
-  type Rotation,
+  type Plot,
   type SessionState,
+  UP,
   type Vec3,
-  add,
-  fromBox,
+  aimAt,
   inBounds,
+  plotAround,
   raycastCells,
+  same,
+  standingOn,
   vec,
 } from "../core";
-import { Batch, type MeshPart } from "./Batch";
-import { CELL, FRAME, frameMaterial, gridMaterial, markerMaterial } from "./materials";
-import { IconColors } from "./iconColors";
-import { boxMatrix, pieceMatrix } from "./orientation";
+import { type Insets, CameraRig, type Pose } from "./CameraRig";
+import { Gestures } from "./Gestures";
+import { LayerPlane } from "./LayerPlane";
+import { Looks } from "./Looks";
+import { FRAME, MARK } from "./materials";
+import { Overlay } from "./Overlay";
 import type { AssetPack } from "./packLoader";
-import { fitModel } from "./packLoader";
-import { type Palette, readPalette } from "./palette";
-import { buildShape, chamferBox, defaultColor, shapeKind } from "./shapes";
+import { Pieces } from "./Pieces";
+import { Pins } from "./Pins";
+import { Portraits } from "./Portraits";
+import { Quality, isSoftware } from "./Quality";
+import { Skins } from "./Skins";
+import { SUN, World } from "./world/World";
+import { POP_SECONDS, propMaterial } from "./world/propMaterial";
+import { createStage } from "./world/stage";
+import { paintTiles } from "./world/tiles";
 
-interface Appearance {
-  /** 相同 key 的物件共用一个实例批次。 */
-  readonly key: string;
-  readonly parts: readonly MeshPart[];
-  readonly color: Color;
+/** 镜头连续移动的方向，按住对应的键期间一直有效。 */
+export type Drive = "forward" | "back" | "left" | "right" | "turnLeft" | "turnRight";
+
+const HOME = { polar: 0.86, azimuth: 0.62 };
+const PLOT_POLAR = 0.88;
+/** 俯瞰时放大到这个比例就进入地块，建造时缩小到这个倍数就回到俯瞰。 */
+const ENTER_AT = 0.45;
+const LEAVE_AT = 2.1;
+/** 环境动画的帧间隔。没有操作这么久之后停下来，单位为秒。 */
+const AMBIENT_STEP = 1 / 31;
+const REST_AFTER = 45;
+/** 取景时四角上方留出的高度，放得下一层楼。 */
+const HEADROOM = 5;
+/** 一张阴影图最多照顾多大的范围（半径，格）。 */
+const SHADOW_REACH = 130;
+/** 画面里的物件达到此数量时改为 12 面方块，降回滞回阈值以下再恢复圆角倒角。 */
+const SIMPLE_AT = 2000;
+const DETAIL_AT = 1600;
+/** 镜头拉远到当前地块取景距离的该倍数时改为 12 面方块（滞回防止临界抖动）。 */
+const FAR_SCALE = 1.4;
+const NEAR_SCALE = 1.2;
+
+/** 一块地的起伏，坐标相对规划的最小角。 */
+interface Relief {
+  readonly plot: Plot;
+  /** 地面上的点，加上四角留出的高度。全都看得到，整块地就看得到。 */
+  readonly points: readonly Vector3[];
+  /** 地面的平均高度，镜头绕着这个高度转。 */
+  readonly level: number;
 }
-
-const HOME = { polar: 0.92, azimuth: 0.62 };
-const DRAG_PX = 5;
-/** 预览逐个画框的上限，超过后只画整体范围。 */
-const MAX_PREVIEW_BOXES = 400;
 
 /** Three.js 画面。读取会话状态并把指针操作交回会话，自身不保存计划。 */
 export class IslandView {
+  /** 物件的缩略图，与画面里的样子一致。 */
+  readonly portraits: Portraits;
   readonly #session: EditorSession;
   readonly #host: HTMLElement;
   readonly #renderer: WebGLRenderer;
+  readonly #quality: Quality;
   readonly #scene = new Scene();
-  readonly #camera = new PerspectiveCamera(34, 1, 0.1, 4000);
-  readonly #controls: OrbitControls;
-  readonly #sun = new DirectionalLight(0xfff4e2, 2.6);
+  readonly #rig = new CameraRig();
+  readonly #sun = new DirectionalLight("#fff3dc", 2.75);
+  readonly #stage = createStage();
+  readonly #tiles = paintTiles();
+  readonly #skins: Skins;
+  readonly #ghost = { tone: { value: new Color(MARK.danger) }, blocked: { value: 0 } };
+  readonly #prop;
+  readonly #ghostProp;
+  readonly #looks: Looks;
+  readonly #overlay: Overlay;
+  readonly #pieces: Pieces;
+  readonly #plane = new LayerPlane();
+  readonly #pins = new Pins();
+  #insets: Insets = { left: 0, right: 0, top: 0, bottom: 0 };
+  #green = true;
+  readonly #gestures: Gestures;
+  readonly #raycaster = new Raycaster();
   readonly #cleanup: (() => void)[] = [];
+  readonly #calm = matchMedia("(prefers-reduced-motion: reduce)");
 
+  #world!: World;
   #seen: SessionState;
-  #palette: Palette;
-  #pack: AssetPack | null = null;
-  readonly #appearances = new Map<string, Appearance>();
-  readonly #iconColors = new IconColors((assetKeys) => this.#recolor(assetKeys));
-  /** 外观创建的几何体与材质，换素材包时释放。 */
-  #owned: { dispose(): void }[] = [];
-  readonly #batches = new Map<string, Batch>();
-  readonly #placed = new Map<number, Batch>();
-  readonly #frame: ShaderMaterial;
-  readonly #frames: Batch;
-  readonly #legal: { material: ShaderMaterial; batch: Batch };
-  readonly #illegal: { material: ShaderMaterial; batch: Batch };
-  readonly #cursor: { material: ShaderMaterial; batch: Batch };
-  readonly #ghost = new Group();
-  #ghostOwned: { dispose(): void }[] = [];
-  #ground = new Group();
-  #groundOwned: { dispose(): void }[] = [];
-  #scaleSprites: Sprite[] = [];
+  #size = { width: 1, height: 1 };
+  /** 俯瞰和当前地块刚好看全时的距离。 */
+  #homeRadius = 1;
+  #plotRadius = 1;
+  /** 云退开、地块以外淡化的程度。 */
+  #near = 0;
+  /** 最近一次自动取景的角度。面板或窗口大小变化后按它重新取景。 */
+  #composed: { readonly polar: number; readonly azimuth: number } | null = null;
+  /** 岛的外轮廓，取景用。 */
+  #outline: readonly Vector3[] = [];
+  /** 最近一次量过的地块。 */
+  #relief: Relief | null = null;
+  readonly #watchers = new Set<(azimuth: number) => void>();
+  #pointer: { x: number; y: number } | null = null;
+  #pointerMoved = false;
+  /** 指针上一次定下的光标。键盘移动过光标后，镜头转动不再把它拉回指针处。 */
+  #pointed: Vec3 | null = null;
+  #visiting: Plot | null = null;
+  #hinted: Plot | null = null;
+  readonly #driving = new Set<Drive>();
+  #crowded = true;
+
   #disposed = false;
-  #grid: { mesh: Mesh; material: ShaderMaterial; cells: DataTexture } | null = null;
-  #frameRequest = 0;
-  #animation: (() => boolean) | null = null;
+  #request = 0;
+  #urgent = false;
+  /** 动画还没播完，上一帧自己要了这一帧。 */
+  #rolling = false;
+  #last = 0;
+  #touched = 0;
+  /** 刚放下的物件弹完的时刻。 */
+  #settledAt = 0;
 
   constructor(host: HTMLElement, session: EditorSession) {
     this.#host = host;
     this.#session = session;
     this.#seen = session.state;
-    this.#palette = readPalette(host);
-    this.#renderer = new WebGLRenderer({ antialias: true, alpha: true });
-    this.#renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+    this.#renderer = new WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
+    this.#quality = new Quality(isSoftware(this.#renderer));
+    this.#renderer.toneMapping = NeutralToneMapping;
     this.#renderer.shadowMap.enabled = true;
     this.#renderer.shadowMap.type = PCFShadowMap;
     this.#renderer.shadowMap.autoUpdate = false;
@@ -116,144 +153,518 @@ export class IslandView {
     canvas.className = "pl-island-canvas";
     host.append(canvas);
 
+    const gl = this.#renderer.getContext() as WebGL2RenderingContext;
+    this.#skins = new Skins(gl.getParameter(gl.MAX_ARRAY_TEXTURE_LAYERS));
+    const textures = { tiles: { value: this.#tiles }, skins: this.#skins.texture };
+    this.#prop = propMaterial(this.#stage, textures);
+    this.#ghostProp = propMaterial(this.#stage, textures, this.#ghost);
+    this.#looks = new Looks(
+      {
+        stage: this.#stage,
+        skins: this.#skins,
+        prop: this.#prop,
+        ghostProp: this.#ghostProp,
+        ghost: this.#ghost,
+      },
+      (changed) => {
+        if (this.#pieces.relook(changed, this.#seen.plan)) this.#shadowsChanged();
+        this.portraits.refresh(changed);
+        this.#overlay.update(this.#seen);
+        this.invalidate();
+      },
+    );
+    this.portraits = new Portraits(this.#looks, this.#stage, this.invalidate);
+    this.#overlay = new Overlay(this.#looks, this.#ghost);
+    this.#pieces = new Pieces(this.#looks, this.#overlay.frames, (piece) => this.#style(piece));
+
     this.#sun.castShadow = true;
-    this.#sun.shadow.mapSize.set(2048, 2048);
-    this.#sun.shadow.bias = -0.0004;
-    this.#sun.shadow.normalBias = 0.03;
+    this.#sun.shadow.bias = -0.0006;
+    this.#sun.shadow.normalBias = 0.05;
     this.#scene.add(
       this.#sun,
       this.#sun.target,
-      new HemisphereLight(0xdfeaf2, 0x55503f, 1.35),
-      new AmbientLight(0xffffff, 0.25),
-      this.#ground,
-      this.#ghost,
+      new HemisphereLight("#cfeaff", "#c9b48a", 1.7),
+      new AmbientLight("#fff8ec", 0.6),
+      this.#pieces.group,
+      this.#overlay.group,
+      this.#plane.mesh,
     );
+    this.#rig.groundAt = (x, z) =>
+      this.#world.terrain.height(Math.floor(x), Math.floor(z));
 
-    const edges = this.#keep(unitBox());
-    this.#frame = this.#keep(frameMaterial());
-    this.#frames = new Batch(this.#scene, [{ geometry: edges, material: this.#frame }], (m) => {
-      m.renderOrder = 2;
-    });
-    const marker = (hatch: boolean, fill: number, order: number) => {
-      const material = this.#keep(markerMaterial(new Color(), { hatch, fill }));
-      const batch = new Batch(this.#scene, [{ geometry: edges, material }], (m) => {
-        m.renderOrder = order;
-      });
-      return { material, batch };
-    };
-    this.#legal = marker(false, 0.1, 3);
-    this.#illegal = marker(true, 0.22, 4);
-    this.#cursor = marker(false, 0.06, 3);
-
-    // 先于 OrbitControls 注册，便于决定一次按下是编辑还是转动视角。
-    this.#listen(canvas, "pointerdown", this.#onDown);
-    this.#controls = new OrbitControls(this.#camera, canvas);
-    this.#controls.maxPolarAngle = Math.PI * 0.49;
-    this.#controls.mouseButtons = { LEFT: null, MIDDLE: MOUSE.PAN, RIGHT: MOUSE.ROTATE };
-    this.#controls.addEventListener("change", this.invalidate);
-    this.#listen(canvas, "pointermove", this.#onMove);
-    this.#listen(canvas, "pointerup", this.#onUp);
-    this.#listen(canvas, "pointercancel", this.#onCancel);
-    this.#listen(canvas, "lostpointercapture", this.#onCancel);
-    this.#listen(canvas, "pointerleave", () => {
-      if (!this.#press) this.#session.hover(null);
-    });
-    this.#listen(canvas, "contextmenu", (e) => e.preventDefault());
+    this.#gestures = new Gestures(
+      canvas,
+      session,
+      this.#rig,
+      {
+        aim: (x, y, ignore) => this.#aim(x, y, ignore),
+        onPlane: (x, y, axis, level, fixed) => this.#onPlane(x, y, axis, level, fixed),
+        spot: (x, y) => this.#spot(x, y),
+        anchor: (x, y) => this.#anchor(x, y),
+      },
+      {
+        hover: (at) => {
+          this.#pointer = at;
+          this.#pointerMoved = true;
+          this.invalidate();
+        },
+        zoomed: (factor, anchor) => this.#zoomed(factor, anchor),
+        visit: (x, y) => this.#visit(x, y),
+        invalidate: this.invalidate,
+      },
+    );
 
     const resize = new ResizeObserver(() => this.#resize());
     resize.observe(host);
-    this.#cleanup.push(() => resize.disconnect());
-    const retheme = () => this.#applyPalette();
-    const theme = new MutationObserver(retheme);
-    for (let el: Element | null = host; el; el = el.parentElement) {
-      theme.observe(el, { attributes: true, attributeFilter: ["class", "style", "data-theme"] });
-    }
-    const scheme = matchMedia("(prefers-color-scheme: dark)");
-    scheme.addEventListener("change", retheme);
+    const listen = (target: EventTarget, type: string, handler: () => void) => {
+      target.addEventListener(type, handler);
+      this.#cleanup.push(() => target.removeEventListener(type, handler));
+    };
+    listen(document, "visibilitychange", () => {
+      this.#driving.clear();
+      if (!document.hidden) this.invalidate();
+    });
+    listen(window, "blur", () => this.#driving.clear());
+    listen(this.#calm, "change", () => this.#applyQuality());
+    listen(canvas, "webglcontextrestored", () => this.#shadowsChanged());
     this.#cleanup.push(
-      () => theme.disconnect(),
-      () => scheme.removeEventListener("change", retheme),
+      () => resize.disconnect(),
       session.subscribe(() => this.#sync()),
       session.onPlanChange((change) => this.#onPlan(change)),
     );
 
-    this.#rebuildGround();
-    this.#applyPalette();
-    this.#resetPieces();
-    this.#syncPreview();
+    this.#applyQuality();
+    this.#rebuild();
     this.#resize();
-    this.resetCamera(false);
   }
 
+  /** 之后迟到的调用都不起作用，例如界面随后才取消对地名的指向。 */
   dispose(): void {
-    if (this.#disposed) return;
     this.#disposed = true;
-    this.#iconColors.use(null);
-    cancelAnimationFrame(this.#frameRequest);
+    cancelAnimationFrame(this.#request);
     for (const undo of this.#cleanup) undo();
-    this.#controls.dispose();
-    this.#clearPieces();
-    this.#clearGhost();
-    this.#clearScale();
-    for (const b of [this.#frames, this.#legal.batch, this.#illegal.batch, this.#cursor.batch]) {
-      b.dispose();
-    }
-    for (const o of [...this.#owned, ...this.#groundOwned, ...this.#kept]) o.dispose();
-    this.#sun.dispose();
+    this.#gestures.dispose();
+    this.portraits.dispose();
+    this.#pieces.clear();
+    this.#overlay.dispose();
+    this.#plane.dispose();
+    this.#looks.dispose();
+    this.#world.dispose();
+    for (const o of [this.#prop, this.#ghostProp, this.#tiles, this.#skins, this.#sun]) o.dispose();
     this.#renderer.dispose();
+    // 不等垃圾回收。来回切换页面时，关掉的画面不会一直占着显存。
+    this.#renderer.forceContextLoss();
     this.#renderer.domElement.remove();
   }
 
   /** 更换素材包只重建外观，不接触计划。 */
   setPack(pack: AssetPack | null): void {
-    if (pack === this.#pack) return;
-    this.#pack = pack;
-    this.#clearPieces();
-    this.#clearGhost();
-    for (const o of this.#owned) o.dispose();
-    this.#owned = [];
-    this.#appearances.clear();
-    this.#iconColors.use(pack?.icons ?? null);
+    if (this.#disposed) return;
+    this.#pieces.clear();
+    this.#overlay.clear();
+    this.#looks.use(pack);
+    this.portraits.refresh();
     this.#resetPieces();
-    this.#syncPreview();
+    this.#overlay.update(this.#seen);
+  }
+  /** 界面面板遮住的边缘。取景时避开。 */
+  setInsets(insets: Insets): void {
+    this.#insets = insets;
+    this.#pins.touch();
+    this.#rig.setInsets(insets);
+    // 第一帧之前直接到位，之后平滑地让开。
+    this.#recompose(this.#last === 0 || undefined);
+  }
+  /** 岛上的草木是示意的，嫌挡视线时可以不显示。 */
+  setGreenery(shown: boolean): void {
+    this.#green = this.#world.green = shown;
+    this.#shadowsChanged();
+  }
+  /** 把网页元素钉在三维位置上，坐标是规划里的，可以有小数。`toward` 和 `weight` 见 {@link Pins}。 */
+  pin(element: HTMLElement, at: Vec3, toward?: Vec3, weight = 0): () => void {
+    const { min } = this.#seen.plan.bounds;
+    const local = (p: Vec3) => new Vector3(p.x - min.x, p.y - min.y, p.z - min.z);
+    const unpin = this.#pins.add(element, local(at), toward ? local(toward) : null, weight);
+    this.invalidate();
+    return () => {
+      unpin();
+      this.invalidate();
+    };
+  }
+  /** 镜头方位变化时调用，开始时先调用一次。 */
+  watchAzimuth(listener: (azimuth: number) => void): () => void {
+    this.#watchers.add(listener);
+    listener(this.#rig.azimuth);
+    return () => this.#watchers.delete(listener);
+  }
+  /** 俯瞰时框出 (x, z) 处的地块，指着地名时用。返回的函数用来取消。 */
+  hint(x: number, z: number): () => void {
+    const plot = plotAround(this.#seen.plan.bounds, x, z);
+    const show = (hinted: Plot | null) => {
+      this.#hinted = hinted;
+      this.#pointerMoved = true;
+      this.invalidate();
+    };
+    show(plot);
+    return () => {
+      if (this.#hinted === plot) show(null);
+    };
   }
 
-  resetCamera(animate = true): void {
-    this.#look(HOME.polar, HOME.azimuth, true, animate);
+  // ---- 镜头 ----
+
+  resetCamera(): void {
+    this.#compose(HOME.polar, HOME.azimuth);
   }
   topView(): void {
-    this.#look(0, 0, true, true);
+    this.#compose(0, Math.round(this.#rig.pose.azimuth / (Math.PI / 2)) * (Math.PI / 2));
   }
   orbit(azimuth: number, polar: number): void {
-    const now = this.#spherical();
-    const next = Math.min(this.#controls.maxPolarAngle, Math.max(0, now.phi + polar));
-    this.#look(next, now.theta + azimuth, false, false);
+    this.#rig.rotate(azimuth, polar);
+    this.invalidate();
   }
   zoom(factor: number): void {
-    const now = this.#spherical();
-    now.radius *= factor;
-    this.#camera.position.setFromSpherical(now).add(this.#controls.target);
-    this.#controls.update();
+    this.#rig.zoom(factor);
+    this.#zoomed(factor, this.#rig.pose.target);
+    this.invalidate();
+  }
+  /** 按住方向键期间连续移动镜头。 */
+  drive(direction: Drive, on: boolean): void {
+    if (on) this.#driving.add(direction);
+    else this.#driving.delete(direction);
     this.invalidate();
   }
   /** 屏幕“向右、向下”最接近的网格方向，用于方向键。 */
   screenAxes(): { right: Vec3; down: Vec3 } {
-    const quarter = Math.round(this.#spherical().theta / (Math.PI / 2));
-    const [c, s] = [
-      Math.round(Math.cos((quarter * Math.PI) / 2)),
-      Math.round(Math.sin((quarter * Math.PI) / 2)),
-    ];
+    const quarter = (Math.round(this.#rig.pose.azimuth / (Math.PI / 2)) * Math.PI) / 2;
+    const [c, s] = [Math.round(Math.cos(quarter)), Math.round(Math.sin(quarter))];
     return { right: vec(c + 0, 0, -s + 0), down: vec(s + 0, 0, c + 0) };
   }
 
-  readonly invalidate = (): void => {
-    this.#frameRequest ||= requestAnimationFrame(() => {
-      this.#frameRequest = 0;
-      if (this.#animation && !this.#animation()) this.#animation = null;
-      this.#renderer.render(this.#scene, this.#camera);
-      if (this.#animation) this.invalidate();
+  /** 当前该看的范围刚好看全的姿态：俯瞰时是整座岛，建造时是地块。 */
+  #pose(polar: number, azimuth: number): Pose {
+    const { plot } = this.#seen;
+    if (!plot) {
+      return this.#rig.fit(this.#outline, this.#world.terrain.sea + 2, polar, azimuth, 1.04);
+    }
+    const { points, level } = this.#survey(plot);
+    return this.#rig.fit(points, level, polar, azimuth);
+  }
+  #survey(plot: Plot): Relief {
+    if (this.#relief?.plot === plot) return this.#relief;
+    const { min, size } = this.#seen.plan.bounds;
+    const { terrain } = this.#world;
+    const [x0, z0] = [plot.x - min.x, plot.z - min.z];
+    const [x1, z1] = [x0 + plot.width, z0 + plot.depth];
+    const points: Vector3[] = [];
+    let total = 0;
+    for (let z = z0; z < z1; z++) {
+      for (let x = x0; x < x1; x++) {
+        const y = terrain.standing(x, z);
+        total += y;
+        for (const cx of [x, x + 1]) {
+          for (const cz of [z, z + 1]) {
+            points.push(new Vector3(cx, y, cz));
+            if ((cx === x0 || cx === x1) && (cz === z0 || cz === z1)) {
+              points.push(new Vector3(cx, Math.min(size.y, y + HEADROOM), cz));
+            }
+          }
+        }
+      }
+    }
+    return (this.#relief = { plot, points, level: total / (plot.width * plot.depth) });
+  }
+  /** 岛的外轮廓：各个方向上最远的陆地，加上山顶。 */
+  #coast(): Vector3[] {
+    const { terrain } = this.#world;
+    const { width, depth } = terrain;
+    const far = Array.from({ length: 24 }, (_, i) => {
+      const a = (i / 24) * Math.PI * 2;
+      return { dx: Math.cos(a), dz: Math.sin(a), reach: -Infinity, at: new Vector3() };
     });
+    const summit = new Vector3();
+    for (let z = 0; z < depth; z++) {
+      for (let x = 0; x < width; x++) {
+        const y = terrain.height(x, z);
+        if (y < terrain.sea) continue;
+        if (y > summit.y) summit.set(x + 0.5, y, z + 0.5);
+        for (const f of far) {
+          const reach = x * f.dx + z * f.dz;
+          if (reach > f.reach) Object.assign(f, { reach, at: f.at.set(x + 0.5, y, z + 0.5) });
+        }
+      }
+    }
+    return [...far.map((f) => f.at), summit];
+  }
+  /**
+   * 从附近几个方位里挑一个，看得清地块、不被山挡住。
+   * 现在的方位能看清 `enough`（满分 1）就不换。
+   */
+  #openAzimuth(plot: Plot, polar: number, azimuth: number, enough: number): number {
+    const { min, size } = this.#seen.plan.bounds;
+    const { terrain } = this.#world;
+    const spots = Array.from({ length: 64 }, (_, i) => {
+      const x = Math.floor(plot.x - min.x + ((i % 8) + 0.5) * (plot.width / 8));
+      const z = Math.floor(plot.z - min.z + (Math.floor(i / 8) + 0.5) * (plot.depth / 8));
+      const at = new Vector3(x + 0.5, terrain.standing(x, z) + 0.05, z + 0.5);
+      return { at, wet: terrain.waterAt(x, z) > terrain.height(x, z) };
+    });
+    // 水面到处看得见，不能抵作陆地看得清。
+    const land = spots.filter((s) => !s.wet);
+    const goals = land.length > 0 ? land : spots;
+    const seen = (turn: number) => {
+      const { target, radius } = this.#pose(polar, azimuth + turn);
+      const eye = new Vector3().setFromSphericalCoords(radius, polar, azimuth + turn).add(target);
+      const clear = goals.filter(
+        ({ at }) =>
+          !raycastCells(at, eye.clone().sub(at), size, (x, y, z) => terrain.solid(x, y, z) || undefined),
+      );
+      return clear.length / goals.length;
+    };
+    let best = { turn: 0, clear: -1 };
+    for (const turn of [0, 0.7, -0.7, 1.4, -1.4, 2.2, -2.2, Math.PI]) {
+      const clear = seen(turn);
+      if (clear > best.clear) best = { turn, clear };
+      if (clear >= enough) break;
+    }
+    return azimuth + best.turn;
+  }
+
+  #go(pose: Pose, jump = this.#calm.matches): void {
+    if (jump) this.#rig.jump(pose);
+    else this.#rig.fly(pose, this.#clock());
+    this.invalidate();
+  }
+  #compose(polar: number, azimuth: number, jump?: boolean): void {
+    const pose = this.#pose(polar, azimuth);
+    this.#composed = { polar, azimuth };
+    // 有山的地块，换个角度看，刚好看全的距离会差很多。缩小多少才离开，从这次取景的远近算起。
+    if (this.#seen.plot) this.#plotRadius = pose.radius;
+    this.#limit();
+    this.#go(pose, jump);
+  }
+  /** 面板或窗口大小变了：没有手动动过镜头的话，按原来的角度重新取景。 */
+  #recompose(jump?: boolean): void {
+    this.#gauge();
+    if (this.#composed && !this.#rig.touched) {
+      this.#compose(this.#composed.polar, this.#composed.azimuth, jump);
+    } else this.#limit();
+    this.invalidate();
+  }
+  /** 量出俯瞰和当前地块刚好看全时的距离，缩放到多近、多远据此决定。 */
+  #gauge(): void {
+    if (this.#session.hasOverview) {
+      this.#homeRadius = this.#rig.fit(this.#outline, 0, HOME.polar, HOME.azimuth, 1.04).radius;
+    }
+    if (this.#seen.plot) {
+      this.#plotRadius = this.#pose(PLOT_POLAR, this.#rig.pose.azimuth).radius;
+    }
+  }
+  #limit(): void {
+    const { plot, plan } = this.#seen;
+    const { min, size } = plan.bounds;
+    const margin = 10;
+    this.#rig.reach = plot
+      ? {
+          min: new Vector3(plot.x - min.x - margin, 0, plot.z - min.z - margin),
+          max: new Vector3(
+            plot.x - min.x + plot.width + margin,
+            size.y,
+            plot.z - min.z + plot.depth + margin,
+          ),
+          near: 7,
+          far: this.#plotRadius * (LEAVE_AT + 0.4),
+        }
+      : {
+          min: new Vector3(0, 0, 0),
+          max: new Vector3(size.x, size.y / 2, size.z),
+          near: this.#homeRadius * ENTER_AT * 0.8,
+          far: this.#homeRadius * 1.7,
+        };
+  }
+
+  #zoomed(factor: number, anchor: Vector3): void {
+    const session = this.#session;
+    if (!session.hasOverview) return;
+    const { radius } = this.#rig.pose;
+    const { min } = this.#seen.plan.bounds;
+    if (!this.#seen.plot && factor < 1 && radius < this.#homeRadius * ENTER_AT) {
+      session.enterPlot(anchor.x + min.x, anchor.z + min.z);
+    } else if (this.#seen.plot && factor > 1 && radius > this.#plotRadius * LEAVE_AT) {
+      session.leavePlot();
+    }
+  }
+  #visit(x: number, y: number): void {
+    const cell = this.#aim(x, y)?.solid;
+    if (cell) this.#session.enterPlot(cell.x + 0.5, cell.z + 0.5);
+  }
+
+  // ---- 画面循环 ----
+
+  readonly invalidate = (): void => {
+    if (this.#disposed) return;
+    this.#urgent = true;
+    this.#request ||= requestAnimationFrame(this.#tick);
   };
+  /** 单调递增的时间，单位为秒。 */
+  #clock(): number {
+    return performance.now() / 1000;
+  }
+
+  readonly #tick = (): void => {
+    this.#request = 0;
+    const now = this.#clock();
+    const gap = now - this.#last;
+    const urgent = this.#urgent;
+    if (!urgent && gap < AMBIENT_STEP) {
+      this.#request = requestAnimationFrame(this.#tick);
+      return;
+    }
+    this.#urgent = false;
+    this.#last = now;
+    if (urgent) this.#touched = now;
+    // 只量动画自己接着画的帧。等下一次操作等了多久，与画得快慢无关。
+    if (this.#rolling && this.#quality.note(gap)) this.#applyQuality();
+
+    // 停了一阵之后的第一帧，按正常的帧间隔算，动画不会跳过去。画得慢的机器照实推进，不会越慢越拖。
+    const dt = gap <= 0.25 ? gap : this.#rolling ? 0.25 : 1 / 60;
+    const driven = this.#steer(dt);
+    const flying = this.#rig.update(now, dt);
+    if (flying) {
+      this.#followSun();
+      for (const watch of this.#watchers) watch(this.#rig.azimuth);
+    }
+    this.#syncDetail();
+    if ((flying || this.#pointerMoved) && !this.#gestures.busy) this.#hover();
+    const easing = this.#ease(dt);
+    const { clock, time } = this.#stage;
+    clock.value = now;
+    if (this.#lively) time.value += dt;
+    this.#world.update(time.value, this.#near);
+    if (this.#crowded) this.#clearRoom();
+
+    this.portraits.draw(this.#renderer);
+    this.#renderer.render(this.#scene, this.#rig.camera);
+    if (flying || this.#pins.stale) {
+      this.#pins.place(this.#rig.camera, this.#size.width, this.#size.height, this.#insets);
+    }
+    this.#rolling = flying || driven || easing || now < this.#settledAt;
+    if (this.#rolling) this.invalidate();
+    else if (this.#lively && now - this.#touched < REST_AFTER && !document.hidden) {
+      this.#request ||= requestAnimationFrame(this.#tick);
+    }
+  };
+  get #lively(): boolean {
+    return this.#quality.tier.lively && !this.#calm.matches;
+  }
+
+  /** 逐渐过渡的画面参数。返回是否还没到位。 */
+  #ease(dt: number): boolean {
+    const { plot, snap, plan } = this.#seen;
+    const { focus, grid, frameOn, plot: rect } = this.#stage;
+    const step = this.#calm.matches ? 1 : 1 - Math.exp(-7 * dt);
+    let moving = false;
+    const toward = (now: number, goal: number, speed = step) => {
+      if (Math.abs(goal - now) < 0.004) return goal;
+      moving = true;
+      return now + (goal - now) * speed;
+    };
+    const wide = this.#session.hasOverview;
+    if (plot) {
+      const [x, z] = [plot.x - plan.bounds.min.x, plot.z - plan.bounds.min.z];
+      const goal = [x, z, x + plot.width, z + plot.depth] as const;
+      if (focus.value < 0.05) rect.value.set(...goal);
+      else {
+        const v = rect.value;
+        v.set(
+          toward(v.x, goal[0]),
+          toward(v.y, goal[1]),
+          toward(v.z, goal[2]),
+          toward(v.w, goal[3]),
+        );
+      }
+    }
+    focus.value = toward(focus.value, plot && wide ? 1 : 0);
+    grid.value = toward(grid.value, plot && snap === "surface" ? 1 : 0);
+    this.#near = toward(this.#near, plot ? 1 : 0);
+    frameOn.value = toward(frameOn.value, this.#visiting ? 1 : 0, Math.min(1, step * 2.2));
+    return moving;
+  }
+  #steer(dt: number): boolean {
+    const on = (d: Drive) => Number(this.#driving.has(d));
+    if (this.#driving.size === 0) return false;
+    const speed = 780 * dt;
+    const [x, y] = [on("right") - on("left"), on("back") - on("forward")];
+    if (x || y) this.#rig.pan(-x * speed, -y * speed);
+    const turn = on("turnRight") - on("turnLeft");
+    if (turn) this.#rig.rotate(turn * 1.7 * dt, 0);
+    return true;
+  }
+
+  #applyQuality(): void {
+    const { ratio, shadows } = this.#quality.tier;
+    this.#renderer.setPixelRatio(Math.min(devicePixelRatio, ratio));
+    const { shadow } = this.#sun;
+    if (shadow.mapSize.x !== shadows) {
+      shadow.mapSize.set(shadows, shadows);
+      shadow.map?.dispose();
+      shadow.map = null;
+      this.#renderer.shadowMap.needsUpdate = true;
+    }
+    this.#stage.breeze.value = this.#lively ? 1 : 0;
+    this.#syncDetail();
+    this.invalidate();
+  }
+  #wantSimple(count = this.#pieces.size): boolean {
+    if (!this.#quality.tier.bevel) return true;
+    const was = this.#looks.simple;
+    if (count >= (was ? DETAIL_AT : SIMPLE_AT)) return true;
+    if (this.#seen.plot === null) return true;
+    // 首次拿到画布尺寸并完成取景之前，#plotRadius 还是占位值，不按距离提前降级。
+    if (this.#size.width <= 1) return false;
+    return this.#rig.pose.radius >= this.#plotRadius * (was ? NEAR_SCALE : FAR_SCALE);
+  }
+  #syncDetail(count = this.#pieces.size): void {
+    if (!this.#looks.setSimple(this.#wantSimple(count))) return;
+    this.#overlay.clear();
+    this.#resetPieces();
+    this.#overlay.update(this.#seen);
+  }
+  #resize(): void {
+    const { clientWidth: width, clientHeight: height } = this.#host;
+    if (width === 0 || height === 0) return;
+    const first = this.#size.width === 1;
+    this.#size = { width, height };
+    this.#renderer.setSize(width, height, false);
+    this.#rig.resize(width, height);
+    // 第一次有了尺寸才能取景。
+    if (first) this.#settle();
+    else this.#recompose(true);
+  }
+
+  /** 大规划的阴影跟着镜头走，小规划一次照全。 */
+  #followSun(): void {
+    const { width, depth } = this.#world.terrain;
+    const reach = Math.hypot(width, depth) / 2;
+    const center = new Vector3(width / 2, 0, depth / 2);
+    if (reach > SHADOW_REACH) {
+      const { target } = this.#rig.pose;
+      center.set(Math.round(target.x / 16) * 16, 0, Math.round(target.z / 16) * 16);
+    }
+    if (center.equals(this.#sun.target.position)) return;
+    const span = Math.min(reach, SHADOW_REACH) + 3;
+    this.#sun.target.position.copy(center);
+    this.#sun.position.copy(center).addScaledVector(SUN, span * 2 + 60);
+    const { camera } = this.#sun.shadow;
+    Object.assign(camera, { left: -span, right: span, top: span, bottom: -span, near: 1 });
+    camera.far = span * 4 + 120;
+    camera.updateProjectionMatrix();
+    this.#shadowsChanged();
+  }
+  #shadowsChanged(): void {
+    this.#renderer.shadowMap.needsUpdate = true;
+    this.invalidate();
+  }
 
   // ---- 状态同步 ----
 
@@ -261,638 +672,240 @@ export class IslandView {
     const was = this.#seen;
     const now = this.#session.state;
     this.#seen = now;
-    if ((was.corner && !now.corner) || (was.grab && !now.grab)) this.#clearPress();
     if (now.plan !== was.plan) return; // 随后的计划事件会整体重建。
-    if (now.layer !== was.layer || now.view !== was.view) this.#syncVisible();
-    if (now.layer !== was.layer || now.site !== was.site) this.#syncGrid();
-    if (now.site !== was.site) {
-      for (const id of this.#placed.keys()) this.#restyle(id);
-    } else if (now.selection !== was.selection) {
-      for (const id of was.selection) if (!now.selection.has(id)) this.#restyle(id);
-      for (const id of now.selection) if (!was.selection.has(id)) this.#restyle(id);
+    const changed = (...keys: (keyof SessionState)[]) => keys.some((k) => now[k] !== was[k]);
+    if (changed("layer", "view")) this.#syncVisible();
+    if (changed("plot")) this.#travel(was.plot);
+    if (changed("site")) {
+      for (const id of this.#pieces.ids) this.#pieces.restyle(id, now.plan);
+    } else if (changed("selection")) {
+      for (const id of was.selection) {
+        if (!now.selection.has(id)) this.#pieces.restyle(id, now.plan);
+      }
+      for (const id of now.selection) {
+        if (!was.selection.has(id)) this.#pieces.restyle(id, now.plan);
+      }
     }
-    if (now.preview !== was.preview || now.cursor !== was.cursor || now.layer !== was.layer) {
-      this.#syncPreview();
-    }
+    if (changed("preview", "cursor", "tool", "selection", "corner")) this.#overlay.update(now);
+    if (changed("plot", "layer", "snap", "site")) this.#plane.update(now);
+    // 换了工具或放置方式，同一个位置指着的格会变。
+    if (changed("tool", "snap", "view", "revision")) this.#pointerMoved = true;
     this.invalidate();
   }
 
   #onPlan(change: Change | null): void {
-    if (change) {
-      for (const p of change.removed) this.#hide(p.id);
-      for (const p of change.added) this.#show(p);
-      this.#shadowsChanged();
-      return;
+    if (!change) return this.#rebuild();
+    const { plan } = this.#seen;
+    const now = this.#clock();
+    for (const p of change.removed) this.#pieces.hide(p.id);
+    for (const p of change.added) {
+      if (this.#session.visible(p)) this.#pieces.show(p, plan, now);
     }
+    if (change.added.length > 0) this.#settledAt = now + POP_SECONDS;
+    this.#syncDetail();
+    this.#crowded = true;
+    this.#shadowsChanged();
+  }
+
+  /** 整份计划换了。 */
+  #rebuild(): void {
     this.#seen = this.#session.state;
-    this.#rebuildGround();
-    this.#applyPalette();
+    const { terrain } = this.#seen.plan;
+    if (this.#world?.terrain !== terrain) {
+      if (this.#world) {
+        this.#scene.remove(this.#world.group);
+        this.#world.dispose();
+      }
+      this.#world = new World(terrain, this.#stage, this.#tiles, this.#prop);
+      this.#world.green = this.#green;
+      this.#scene.add(this.#world.group);
+      this.#outline = this.#coast();
+    }
+    this.#settle();
+    // 整份计划替换后不继承旧计划的滞回状态，按新计划重新评估是否简化。
+    this.#looks.setSimple(false);
+    const { plan, view, layer } = this.#seen;
+    const cut = view === "all" ? null : layer - plan.bounds.min.y + 1;
+    this.#stage.ceiling.value = cut ?? 1e4;
+    this.#world.cut(cut);
     this.#resetPieces();
-    this.#syncPreview();
-    this.resetCamera(false);
+    this.#overlay.update(this.#seen);
+    this.#plane.update(this.#seen);
+  }
+  /** 直接到位，不飞过去。 */
+  #settle(): void {
+    this.#gauge();
+    this.#compose(HOME.polar, HOME.azimuth, true);
+    this.#followSun();
+    this.#pins.touch();
+    for (const watch of this.#watchers) watch(this.#rig.azimuth);
+  }
+  #travel(from: Plot | null): void {
+    const { plot } = this.#seen;
+    const { azimuth } = this.#rig.pose;
+    this.#visiting = this.#hinted = null;
+    if (!plot) return this.#compose(HOME.polar, azimuth);
+    const beside =
+      from &&
+      Math.abs(plot.x - from.x) < plot.width &&
+      Math.abs(plot.z - from.z) < plot.depth;
+    if (!beside) {
+      // 从别的地块跳过来时尽量不转方位，免得认不清方向。
+      const open = this.#openAzimuth(plot, PLOT_POLAR, azimuth, from ? 0.5 : 0.8);
+      return this.#compose(PLOT_POLAR, open);
+    }
+    if (this.#composed && !this.#rig.touched) {
+      return this.#compose(this.#composed.polar, this.#composed.azimuth);
+    }
+    // 手动调过镜头：角度和远近不变，跟着地势平移过去。
+    const { target, ...rest } = this.#rig.pose;
+    const rise = this.#survey(plot).level - this.#survey(from).level;
+    const shift = new Vector3(plot.x - from.x, rise, plot.z - from.z);
+    this.#composed = null;
+    this.#gauge();
+    this.#limit();
+    this.#go({ ...rest, target: target.clone().add(shift) });
   }
 
   #resetPieces(): void {
-    this.#clearPieces();
-    for (const piece of this.#seen.plan.pieces.values()) this.#show(piece);
+    this.#pieces.clear();
+    const { plan } = this.#seen;
+    const visible: Piece[] = [];
+    for (const piece of plan.pieces.values()) {
+      if (this.#session.visible(piece)) visible.push(piece);
+    }
+    if (this.#looks.setSimple(this.#wantSimple(visible.length))) {
+      this.#overlay.clear();
+    }
+    for (const piece of visible) this.#pieces.show(piece, plan);
+    this.#crowded = true;
     this.#shadowsChanged();
   }
-  #clearPieces(): void {
-    for (const batch of this.#batches.values()) batch.dispose();
-    this.#batches.clear();
-    this.#placed.clear();
-    this.#frames.clear();
-  }
-
   #syncVisible(): void {
-    for (const piece of this.#seen.plan.pieces.values()) {
+    const { plan, view, layer } = this.#seen;
+    const cut = view === "all" ? null : layer - plan.bounds.min.y + 1;
+    this.#stage.ceiling.value = cut ?? 1e4;
+    this.#world.cut(cut);
+    for (const piece of plan.pieces.values()) {
       const visible = this.#session.visible(piece);
-      if (visible === this.#placed.has(piece.id)) continue;
-      if (visible) this.#show(piece);
-      else this.#hide(piece.id);
+      if (visible === this.#pieces.has(piece.id)) continue;
+      if (visible) this.#pieces.show(piece, plan);
+      else this.#pieces.hide(piece.id);
     }
+    this.#syncDetail();
+    this.#crowded = true;
     this.#shadowsChanged();
   }
-
-  #show(piece: Piece): void {
-    if (this.#placed.has(piece.id) || !this.#session.visible(piece)) return;
+  /** 物件占了位置的草木让开；切掉的高处也不留草木。 */
+  #clearRoom(): void {
+    this.#crowded = false;
     const { plan } = this.#seen;
-    const placeable = plan.catalog.placeables.get(piece.placeableId)!;
-    const look = this.#appearance(placeable);
-    let batch = this.#batches.get(look.key);
-    if (!batch) {
-      batch = new Batch(this.#scene, look.parts, (m) => {
-        m.castShadow = m.receiveShadow = true;
-      });
-      this.#batches.set(look.key, batch);
-    }
-    const box = plan.boxOf(piece);
-    const matrix = pieceMatrix(box, piece.rotation, plan.bounds.min, SCRATCH);
-    batch.add(piece.id, matrix, pieceColor(piece, look));
-    this.#placed.set(piece.id, batch);
-    this.#frames.add(piece.id, boxMatrix(box, plan.bounds.min, SCRATCH), this.#style(piece));
+    const { min } = plan.bounds;
+    const ceiling = this.#stage.ceiling.value;
+    const changed = this.#world.makeRoom(
+      (x, y, z) => y >= ceiling || !!plan.pieceAt(vec(x + min.x, y + min.y, z + min.z)),
+    );
+    if (changed) this.#renderer.shadowMap.needsUpdate = true;
   }
-  #hide(id: number): void {
-    this.#placed.get(id)?.remove(id);
-    if (this.#placed.delete(id)) this.#frames.remove(id);
-  }
-  #restyle(id: number): void {
-    const piece = this.#seen.plan.pieces.get(id);
-    if (piece && this.#placed.has(id)) this.#frames.setColor(id, this.#style(piece));
-  }
-  #style(piece: Piece): Color {
+
+  /** 计划用虚线框，只在有现场核对结果、需要区分时才画。 */
+  #style(piece: Piece): Color | null {
     const { selection, site, plan } = this.#seen;
-    if (selection.has(piece.id)) return STYLE.selected;
-    return site?.confirmed(plan.boxOf(piece)) ? STYLE.confirmed : STYLE.plan;
+    if (selection.has(piece.id)) return FRAME.selected;
+    if (!site) return null;
+    return site.confirmed(plan.boxOf(piece)) ? FRAME.confirmed : FRAME.plan;
   }
 
-  #appearance(p: Placeable): Appearance {
-    const cached = this.#appearances.get(p.id);
-    if (cached) return cached;
-    const look = this.#packAppearance(p) ?? this.#defaultAppearance(p);
-    this.#appearances.set(p.id, look);
-    return look;
-  }
-  #packAppearance(p: Placeable): Appearance | null {
-    const asset = this.#pack?.assets.get(p.assetKey);
-    if (!asset) return null;
-    const color = asset.color === undefined ? null : new Color(asset.color);
-    if (asset.model) {
-      const parts = fitModel(asset.model, p.size);
-      if (parts.length === 0) return null;
-      for (const part of parts) this.#owned.push(part.geometry);
-      return { key: `model:${p.id}`, parts, color: color ?? new Color(1, 1, 1) };
-    }
-    if (!asset.texture) return { ...this.#defaultAppearance(p), color: color! };
-    const { x, y, z } = p.size;
-    const geometry = chamferBox([x, y, z], [0, y / 2, 0], 0.04);
-    const material = new MeshStandardMaterial({ map: asset.texture, roughness: 0.85 });
-    this.#owned.push(geometry, material);
-    return {
-      key: `texture:${p.id}`,
-      parts: [{ geometry, material }],
-      color: color ?? new Color(1, 1, 1),
-    };
-  }
-  #defaultAppearance(p: Placeable): Appearance {
-    const kind = shapeKind(p);
-    const key = `${kind}:${p.size.x}x${p.size.y}x${p.size.z}`;
-    const shared = [...this.#appearances.values()].find((a) => a.key === key);
-    const color = this.#baseColor(p);
-    if (shared) return { ...shared, color };
-    const geometry = buildShape(kind, p.size);
-    const material = new MeshStandardMaterial({ vertexColors: true, roughness: 0.82 });
-    this.#owned.push(geometry, material);
-    return { key, parts: [{ geometry, material }], color };
-  }
+  // ---- 指着哪里 ----
 
-  #baseColor(p: Placeable): Color {
-    const icon = this.#iconColors.get(p.assetKey);
-    return icon === null ? defaultColor(p) : new Color(icon);
-  }
-
-  /** 取到图标主色之前先用默认颜色，取到后只换颜色，不动几何体。 */
-  #recolor(assetKeys: ReadonlySet<string>): void {
-    const { plan } = this.#seen;
-    const changed = new Set<string>();
-    for (const [id, look] of this.#appearances) {
-      const placeable = plan.catalog.placeables.get(id);
-      if (!placeable || !assetKeys.has(placeable.assetKey)) continue;
-      this.#appearances.set(id, { ...look, color: this.#baseColor(placeable) });
-      changed.add(id);
-    }
-    for (const [id, batch] of this.#placed) {
-      const piece = plan.pieces.get(id);
-      if (!piece || !changed.has(piece.placeableId)) continue;
-      batch.setColor(id, pieceColor(piece, this.#appearances.get(piece.placeableId)!));
-    }
-    this.#syncPreview();
-  }
-
-  // ---- 预览 ----
-
-  #syncPreview(): void {
-    const { preview, plan, cursor, layer } = this.#seen;
-    const origin = plan.bounds.min;
-    for (const m of [this.#legal, this.#illegal, this.#cursor]) m.batch.clear();
-    this.#clearGhost();
-    this.invalidate();
-    if (cursor && !preview) {
-      const box = { min: { ...cursor, y: layer }, size: vec(1, 0.02, 1) };
-      this.#cursor.batch.add(0, boxMatrix(box, origin, SCRATCH), STYLE.plan);
-    }
-    if (!preview) return;
-    const blocked = preview.problems.length > 0;
-    if (preview.kind === "pick") {
-      this.#cursor.batch.add(0, boxMatrix(preview.box, origin, SCRATCH), STYLE.plan);
-      return;
-    }
-    const each = preview.drafts.length > 0 && preview.drafts.length <= MAX_PREVIEW_BOXES;
-    const boxes = each ? preview.drafts.map((d) => plan.boxOf(d)) : [preview.box];
-    const cells = preview.problems.flatMap((p) => p.cells);
-    const target = blocked && cells.length === 0 ? this.#illegal : this.#legal;
-    boxes.forEach((box, i) => target.batch.add(i, boxMatrix(box, origin, SCRATCH), STYLE.plan));
-    cells.forEach((cell, i) =>
-      this.#illegal.batch.add(i, boxMatrix({ min: cell, size: ONE }, origin, SCRATCH), STYLE.plan),
+  #ray(x: number, y: number): { origin: Vector3; direction: Vector3 } {
+    const { width, height } = this.#size;
+    this.#raycaster.setFromCamera(
+      new Vector2((x / width) * 2 - 1, 1 - (y / height) * 2),
+      this.#rig.camera,
     );
-    this.#legal.material.uniforms.color!.value = blocked
-      ? this.#palette.danger
-      : this.#palette.plan;
-    if (preview.drafts.length === 1) {
-      const draft = preview.drafts[0]!;
-      this.#addGhost(draft.placeableId, plan.boxOf(draft), draft.rotation, blocked);
-    }
-  }
-
-  #addGhost(
-    placeableId: string,
-    box: { min: Vec3; size: Vec3 },
-    rotation: Rotation,
-    blocked: boolean,
-  ): void {
-    const { plan } = this.#seen;
-    const placeable = plan.catalog.placeables.get(placeableId)!;
-    const look = this.#appearance(placeable);
-    const matrix = pieceMatrix(box, rotation, plan.bounds.min);
-    for (const { geometry, material } of look.parts) {
-      const clone = material.clone() as MeshStandardMaterial;
-      clone.transparent = true;
-      clone.opacity = 0.62;
-      clone.depthWrite = false;
-      if (clone.color) clone.color.multiply(blocked ? this.#palette.danger : look.color);
-      const mesh = new Mesh(geometry, clone);
-      mesh.applyMatrix4(matrix);
-      this.#ghost.add(mesh);
-      this.#ghostOwned.push(clone);
-    }
-    // 箭头指向物件正面（0° 时朝 +z）。
-    const arrow = new BufferGeometry();
-    const z = placeable.size.z / 2 + 0.2;
-    arrow.setAttribute(
-      "position",
-      new Float32BufferAttribute([-0.36, 0.03, z, 0, 0.03, z + 0.5, 0.36, 0.03, z], 3),
-    );
-    const mesh = new Mesh(arrow, this.#arrow);
-    this.#arrow.color.copy(blocked ? this.#palette.danger : this.#palette.plan);
-    mesh.applyMatrix4(matrix);
-    mesh.renderOrder = 5;
-    this.#ghost.add(mesh);
-    this.#ghostOwned.push(arrow);
-  }
-  readonly #kept: { dispose(): void }[] = [];
-  readonly #arrow = this.#keep(
-    new MeshBasicMaterial({ side: DoubleSide, depthTest: false, transparent: true }),
-  );
-
-  #clearGhost(): void {
-    this.#ghost.clear();
-    for (const o of this.#ghostOwned) o.dispose();
-    this.#ghostOwned = [];
-  }
-
-  // ---- 地面 ----
-
-  #rebuildGround(): void {
-    this.#clearScale();
-    for (const o of this.#groundOwned) o.dispose();
-    this.#groundOwned = [];
-    this.#ground.clear();
-    const own = <T extends { dispose(): void }>(o: T): T => {
-      this.#groundOwned.push(o);
-      return o;
-    };
-    const { x: w, y: h, z: d } = this.#seen.plan.bounds.size;
-
-    const base = new Mesh(
-      own(chamferBox([w + 0.8, 0.4, d + 0.8], [w / 2, -0.21, d / 2], 0.08)),
-      own(new MeshStandardMaterial({ roughness: 1 })),
-    );
-    base.name = "base";
-    base.receiveShadow = true;
-    const quad = own(new BufferGeometry());
-    quad.setAttribute(
-      "position",
-      new Float32BufferAttribute([0, 0, 0, 0, 0, d, w, 0, d, w, 0, 0], 3),
-    );
-    quad.setAttribute("uv", new Float32BufferAttribute([0, 0, 0, 1, 1, 1, 1, 0], 2));
-    quad.setIndex([0, 1, 2, 0, 2, 3]);
-    const cells = own(new DataTexture(new Uint8Array(w * d * 4), w, d));
-    cells.type = UnsignedByteType;
-    const material = own(gridMaterial(new Vector2(w, d), cells));
-    const mesh = new Mesh(quad, material);
-    mesh.renderOrder = 1;
-    this.#grid = { mesh, material, cells };
-    this.#ground.add(base, mesh);
-
-    // 光照范围贴合整片网格。
-    const reach = Math.hypot(w, h, d) / 2 + 2;
-    const center = new Vector3(w / 2, Math.min(h, 12) / 2, d / 2);
-    this.#sun.target.position.copy(center);
-    this.#sun.position.copy(center).add(new Vector3(-0.62, 1, 0.42).multiplyScalar(reach * 1.6));
-    const shadow = this.#sun.shadow.camera;
-    Object.assign(shadow, { left: -reach, right: reach, top: reach, bottom: -reach });
-    shadow.near = 0.1;
-    shadow.far = reach * 4;
-    shadow.updateProjectionMatrix();
-    this.#controls.maxDistance = Math.max(60, Math.hypot(w, d) * 4);
-    this.#controls.minDistance = 3;
-    this.#syncGrid();
-  }
-
-  #syncGrid(): void {
-    const grid = this.#grid;
-    if (!grid) return;
-    const { plan, layer, site } = this.#seen;
-    const { min, size } = plan.bounds;
-    grid.mesh.position.y = layer - min.y + 0.012;
-    grid.material.uniforms.veil!.value = layer > min.y ? 0.35 : 0;
-    const zones = plan.zones
-      .filter((z) => z.kind !== "place")
-      .map((z) => ({
-        kind: z.kind === "keep" ? CELL.keep : CELL.mustBeEmpty,
-        box: fromBox(z.bounds),
-      }));
-    const data = grid.cells.image.data as Uint8Array;
-    for (let z = 0; z < size.z; z++) {
-      for (let x = 0; x < size.x; x++) {
-        const cell = vec(min.x + x, layer, min.z + z);
-        data[(z * size.x + x) * 4] = site ? CELL[site.at(cell)] : CELL.none;
-      }
-    }
-    writeZoneCells(data, size, min, layer, zones);
-    grid.cells.needsUpdate = true;
-    this.invalidate();
-  }
-
-  /** 沿近侧和左侧标出坐标刻度。 */
-  #rebuildScale(): void {
-    this.#clearScale();
-    const { min, size } = this.#seen.plan.bounds;
-    // 岛越大，复位后离得越远，字号随之放大。
-    const scale = Math.max(1, Math.max(size.x, size.z) / 24);
-    const gap = 1.1 * scale;
-    const label = (text: string, x: number, z: number) => {
-      const sprite = textSprite(text, this.#palette.muted);
-      sprite.scale.multiplyScalar(scale);
-      sprite.position.set(x, 0.05, z);
-      this.#ground.add(sprite);
-      this.#scaleSprites.push(sprite);
-    };
-    for (const [axis, length] of [
-      ["x", size.x],
-      ["z", size.z],
-    ] as const) {
-      const step = [5, 10, 20, 50, 100].find((s) => length / s <= 12) ?? 200;
-      for (let i = 0; i < length; i++) {
-        if ((min[axis] + i) % step !== 0) continue;
-        if (axis === "x") label(String(min.x + i), i + 0.5, size.z + gap);
-        else label(String(min.z + i), -gap, i + 0.5);
-      }
-    }
-    label("X", size.x + gap, size.z + gap);
-    label("Z", -gap, size.z + gap);
-  }
-
-  #applyPalette(): void {
-    const p = (this.#palette = readPalette(this.#host));
-    const set = (m: ShaderMaterial, values: Record<string, Color>) => {
-      for (const [k, v] of Object.entries(values)) m.uniforms[k]!.value = v;
-    };
-    set(this.#frame, { plan: p.plan, confirmed: p.accent, selected: p.text });
-    set(this.#illegal.material, { color: p.danger });
-    set(this.#cursor.material, { color: p.text });
-    if (this.#grid) {
-      set(this.#grid.material, {
-        minor: p.border.clone().lerp(p.muted, 0.3),
-        major: p.muted,
-        muted: p.muted,
-        confirmed: p.accent,
-        surface: p.bg,
-      });
-    }
-    const base = this.#ground.getObjectByName("base") as Mesh<BufferGeometry, MeshStandardMaterial>;
-    base?.material.color.copy(p["surface-2"]);
-    this.#rebuildScale();
-    this.#syncPreview();
-  }
-
-  // ---- 相机 ----
-
-  #spherical(): Spherical {
-    return new Spherical().setFromVector3(this.#camera.position.clone().sub(this.#controls.target));
-  }
-
-  #look(polar: number, azimuth: number, fit: boolean, animate: boolean): void {
-    const { size } = this.#seen.plan.bounds;
-    const from = this.#spherical();
-    const fromTarget = this.#controls.target.clone();
-    const target = fit ? new Vector3(size.x / 2, 0, size.z / 2) : fromTarget.clone();
-    const tan = Math.tan((this.#camera.fov * Math.PI) / 360);
-    const span = Math.hypot(size.x, size.z) / 2 + 1.5;
-    const radius = fit
-      ? Math.max(
-          8,
-          (span / (tan * Math.min(1, this.#camera.aspect))) *
-            (polar < 0.1 ? 0.95 : this.#camera.aspect < 1 ? 1.1 : 0.88),
-        )
-      : from.radius;
-    // 走较短的一侧转过去。
-    const turnBy = Math.atan2(Math.sin(azimuth - from.theta), Math.cos(azimuth - from.theta));
-    const place = (t: number) => {
-      const s = new Spherical(
-        from.radius + (radius - from.radius) * t,
-        Math.max(1e-4, from.phi + (polar - from.phi) * t),
-        from.theta + turnBy * t,
-      );
-      this.#controls.target.lerpVectors(fromTarget, target, t);
-      this.#camera.position.setFromSpherical(s).add(this.#controls.target);
-      this.#camera.lookAt(this.#controls.target);
-      this.#controls.update();
-    };
-    if (!animate || matchMedia("(prefers-reduced-motion: reduce)").matches) {
-      this.#animation = null;
-      place(1);
-    } else {
-      const start = performance.now();
-      this.#animation = () => {
-        const t = Math.min(1, (performance.now() - start) / 260);
-        place(1 - (1 - t) ** 3);
-        return t < 1;
-      };
-    }
-    this.invalidate();
-  }
-
-  #resize(): void {
-    const { clientWidth: w, clientHeight: h } = this.#host;
-    if (w === 0 || h === 0) return;
-    this.#camera.aspect = w / h;
-    this.#camera.updateProjectionMatrix();
-    this.#renderer.setSize(w, h, false);
-    this.invalidate();
-  }
-
-  #shadowsChanged(): void {
-    this.#renderer.shadowMap.needsUpdate = true;
-    this.invalidate();
-  }
-
-  // ---- 指针 ----
-
-  #press: {
-    id: number;
-    x: number;
-    y: number;
-    kind: "tap" | "area" | "piece" | "orbit";
-    /** 拖动所在的水平面。 */
-    y0: number;
-    cell: Vec3 | null;
-    dragging: boolean;
-  } | null = null;
-  readonly #raycaster = new Raycaster();
-
-  #ray(e: PointerEvent): { origin: Vector3; direction: Vector3 } {
-    const r = this.#renderer.domElement.getBoundingClientRect();
-    const at = new Vector2(
-      ((e.clientX - r.left) / r.width) * 2 - 1,
-      1 - ((e.clientY - r.top) / r.height) * 2,
-    );
-    this.#raycaster.setFromCamera(at, this.#camera);
     return this.#raycaster.ray;
   }
-  /** 射线与高度 y 的水平面相交的格，可能在范围之外。 */
-  #planeCell(e: PointerEvent, y: number): Vec3 | null {
-    const { origin, direction } = this.#ray(e);
-    const { min } = this.#seen.plan.bounds;
-    const t = (y - min.y - origin.y) / direction.y;
-    if (!(t > 0) || !Number.isFinite(t)) return null;
-    return vec(
-      Math.floor(origin.x + direction.x * t) + min.x,
-      y,
-      Math.floor(origin.z + direction.z * t) + min.z,
+  #aim(x: number, y: number, ignore?: ReadonlySet<number>): Aim | null {
+    const { origin, direction } = this.#ray(x, y);
+    return aimAt(
+      this.#seen.plan,
+      origin,
+      direction,
+      (piece) => !ignore?.has(piece.id) && this.#session.visible(piece),
+      this.#stage.ceiling.value,
     );
   }
-  #layerCell(e: PointerEvent): Vec3 | null {
-    const cell = this.#planeCell(e, this.#seen.layer);
-    return cell && inBounds(this.#seen.plan, cell) ? cell : null;
+  #onPlane(x: number, y: number, axis: "x" | "y" | "z", level: number, fixed: number): Vec3 | null {
+    const { origin, direction } = this.#ray(x, y);
+    const { min } = this.#seen.plan.bounds;
+    const t = (level - min[axis] - origin[axis]) / direction[axis];
+    if (!(t > 0) || !Number.isFinite(t)) return null;
+    const at = direction.clone().multiplyScalar(t).add(origin);
+    const cell = vec(
+      Math.floor(at.x) + min.x,
+      Math.floor(at.y) + min.y,
+      Math.floor(at.z) + min.z,
+    );
+    return { ...cell, [axis]: fixed };
   }
-  #pick(e: PointerEvent): { piece: Piece; cell: Vec3 } | undefined {
+  #spot(x: number, y: number): { cell: Vec3; face: Vec3 } | null {
+    const { tool, snap, layer, plan } = this.#seen;
+    if (snap === "layer" && (tool === "place" || tool === "area")) {
+      const cell = this.#onPlane(x, y, "y", layer, layer);
+      return cell && inBounds(plan, cell) ? { cell, face: UP } : null;
+    }
+    const hit = this.#aim(x, y);
+    if (!hit) return null;
+    const onto = hit.piece && (tool === "select" || tool === "erase");
+    return { cell: onto ? hit.solid : hit.free, face: hit.face };
+  }
+  #anchor(x: number, y: number): Vector3 {
+    const { min } = this.#seen.plan.bounds;
+    const hit = this.#aim(x, y);
+    if (hit) {
+      return new Vector3(
+        hit.solid.x - min.x + 0.5,
+        hit.solid.y - min.y + 1,
+        hit.solid.z - min.z + 0.5,
+      );
+    }
+    const { origin, direction } = this.#ray(x, y);
+    const t = (this.#world.terrain.sea - origin.y) / direction.y;
+    const { target, radius } = this.#rig.pose;
+    // 指着天空或很远的海面时，绕画面中心缩放。
+    if (!(t > 0) || t > radius * 3) return target.clone();
+    return direction.clone().multiplyScalar(t).add(origin);
+  }
+
+  #hover(): void {
+    const moved = this.#pointerMoved;
+    this.#pointerMoved = false;
+    const { cursor, plot, plan } = this.#seen;
+    const at = this.#pointer;
+    if (!plot) {
+      const cell = at && !this.#rig.flying ? this.#aim(at.x, at.y)?.solid : null;
+      this.#visiting = cell
+        ? plotAround(plan.bounds, cell.x + 0.5, cell.z + 0.5)
+        : this.#hinted;
+      if (this.#visiting) {
+        const { x, z, width, depth } = this.#visiting;
+        const { min } = plan.bounds;
+        this.#stage.frame.value.set(x - min.x, z - min.z, x - min.x + width, z - min.z + depth);
+      }
+      return;
+    }
+    // 键盘移动过光标之后，指针没动就不去抢。
+    const mine = cursor === null || (this.#pointed !== null && same(cursor, this.#pointed));
+    if (!moved && !mine) return;
+    const spot = at && this.#spot(at.x, at.y);
+    this.#session.hover(spot?.cell ?? null, spot?.face ?? UP);
+    this.#pointed = this.#session.state.cursor;
+  }
+
+  /** 规划坐标里这一列的地面或屋顶高度，用来摆放标签。 */
+  surfaceAt(x: number, z: number): number {
     const { plan } = this.#seen;
-    const { origin, direction } = this.#ray(e);
-    return raycastCells(origin, direction, plan.bounds.size, (x, y, z) => {
-      const cell = add(vec(x, y, z), plan.bounds.min);
-      const piece = plan.pieceAt(cell);
-      return piece && this.#session.visible(piece) ? { piece, cell } : undefined;
-    });
+    return standingOn(plan, x, z) ?? plan.bounds.min.y + plan.bounds.size.y;
   }
-
-  readonly #onDown = (e: PointerEvent): void => {
-    if (this.#press) {
-      // 第二根手指按下：放弃编辑，交给视角控制。
-      this.#abort();
-      return;
-    }
-    if (e.button !== 0) return;
-    const { tool } = this.#seen;
-    const base = { id: e.pointerId, x: e.clientX, y: e.clientY, dragging: false };
-    let kind: "tap" | "area" | "piece" | "orbit" = "tap";
-    let y0 = this.#seen.layer;
-    let cell = this.#layerCell(e);
-    if (tool === "area" || (tool === "select" && e.shiftKey && !this.#pick(e))) {
-      kind = cell ? "area" : "orbit";
-      if (cell) this.#session.startArea(cell);
-    } else if (tool === "select") {
-      const hit = this.#pick(e);
-      kind = hit ? "piece" : "orbit";
-      if (hit) {
-        ({ cell } = hit);
-        y0 = hit.cell.y;
-        if (e.shiftKey) this.#session.select([hit.piece.id], true);
-        else if (!this.#seen.selection.has(hit.piece.id)) this.#session.select([hit.piece.id]);
-      }
-    }
-    this.#press = { ...base, kind, y0, cell };
-    const editing = kind === "area" || kind === "piece";
-    this.#controls.enabled = !editing;
-    this.#controls.mouseButtons.LEFT = kind === "orbit" ? MOUSE.ROTATE : null;
-    this.#controls.touches.ONE = TOUCH.ROTATE;
-    if (editing) this.#renderer.domElement.setPointerCapture(e.pointerId);
-  };
-
-  readonly #onMove = (e: PointerEvent): void => {
-    const press = this.#press;
-    if (!press) {
-      if (e.buttons === 0) this.#session.hover(this.#layerCell(e));
-      return;
-    }
-    if (press.id !== e.pointerId) return;
-    press.dragging ||= Math.hypot(e.clientX - press.x, e.clientY - press.y) > DRAG_PX;
-    if (press.kind === "area") {
-      const cell = this.#layerCell(e);
-      if (cell) this.#session.hover(cell);
-    } else if (press.kind === "piece" && press.dragging && press.cell) {
-      if (!this.#seen.grab) this.#session.startMove(press.cell);
-      const cell = this.#planeCell(e, press.y0);
-      if (cell) this.#session.hover(cell);
-    }
-  };
-
-  readonly #onUp = (e: PointerEvent): void => {
-    const press = this.#press;
-    if (!press || press.id !== e.pointerId) return;
-    this.#press = null;
-    this.#controls.enabled = true;
-    if (press.kind === "area" || (press.kind === "piece" && this.#seen.grab)) {
-      this.#session.apply();
-    } else if (press.kind === "orbit" && !press.dragging) {
-      this.#session.select([]);
-    } else if (press.kind === "tap" && !press.dragging) {
-      this.#session.hover(this.#layerCell(e));
-      this.#session.apply();
-    }
-  };
-  readonly #onCancel = (e: PointerEvent): void => {
-    if (this.#press?.id === e.pointerId) this.#abort();
-  };
-  #abort(): void {
-    this.#clearPress();
-    const { corner, grab } = this.#seen;
-    if (corner || grab) this.#session.cancel();
-  }
-  #clearPress(): void {
-    const id = this.#press?.id;
-    const canvas = this.#renderer.domElement;
-    if (id !== undefined && canvas.hasPointerCapture?.(id)) canvas.releasePointerCapture?.(id);
-    this.#press = null;
-    this.#controls.enabled = true;
-  }
-
-  #keep<T extends { dispose(): void }>(o: T): T {
-    this.#kept.push(o);
-    return o;
-  }
-  #clearScale(): void {
-    disposeScaleSprites(this.#ground, this.#scaleSprites);
-    this.#scaleSprites = [];
-  }
-  #listen<K extends keyof HTMLElementEventMap>(
-    el: HTMLElement,
-    type: K,
-    handler: (e: HTMLElementEventMap[K]) => void,
-  ): void {
-    el.addEventListener(type, handler);
-    this.#cleanup.push(() => el.removeEventListener(type, handler));
-  }
-}
-
-export function writeZoneCells(
-  data: Uint8Array,
-  size: Pick<Vec3, "x" | "z">,
-  min: Vec3,
-  layer: number,
-  zones: readonly { kind: number; box: Box }[],
-): void {
-  for (let z = 0; z < size.z; z++) {
-    for (let x = 0; x < size.x; x++) data[(z * size.x + x) * 4 + 1] = 0;
-  }
-  for (const zone of zones) {
-    const { box } = zone;
-    if (layer < box.min.y || layer >= box.min.y + box.size.y) continue;
-    const x0 = Math.max(min.x, box.min.x);
-    const x1 = Math.min(min.x + size.x, box.min.x + box.size.x);
-    const z0 = Math.max(min.z, box.min.z);
-    const z1 = Math.min(min.z + size.z, box.min.z + box.size.z);
-    for (let z = z0; z < z1; z++) {
-      for (let x = x0; x < x1; x++) {
-        const at = ((z - min.z) * size.x + (x - min.x)) * 4 + 1;
-        if (data[at] === 0) data[at] = zone.kind;
-      }
-    }
-  }
-}
-
-function disposeScaleSprites(parent: Group, sprites: readonly Sprite[]): void {
-  for (const sprite of sprites) {
-    parent.remove(sprite);
-    sprite.material.map?.dispose();
-    sprite.material.dispose();
-  }
-}
-
-const ONE = vec(1, 1, 1);
-const SCRATCH = new Matrix4();
-const STYLE = {
-  plan: new Color(FRAME.plan, 0, 0),
-  confirmed: new Color(FRAME.confirmed, 0, 0),
-  selected: new Color(FRAME.selected, 0, 0),
-};
-
-/** 角在原点的单位立方体，每面带法线。 */
-function unitBox(): BufferGeometry {
-  return new BoxGeometry(1, 1, 1).translate(0.5, 0.5, 0.5);
-}
-
-function textSprite(text: string, color: Color): Sprite {
-  const canvas = document.createElement("canvas");
-  canvas.width = 128;
-  canvas.height = 64;
-  const context = canvas.getContext("2d")!;
-  context.font = "500 40px system-ui, sans-serif";
-  context.textAlign = "center";
-  context.textBaseline = "middle";
-  context.fillStyle = `#${color.getHexString()}`;
-  context.fillText(text, 64, 34);
-  const map = new CanvasTexture(canvas);
-  map.colorSpace = SRGBColorSpace;
-  const sprite = new Sprite(new SpriteMaterial({ map, depthWrite: false }));
-  sprite.scale.set(1.8, 0.9, 1);
-  return sprite;
-}
-
-function pieceColor(piece: Piece, look: Appearance): Color {
-  const paint = piece.paint?.find((p) => p.color !== undefined)?.color;
-  const color = paint === undefined ? look.color.clone() : new Color(paint);
-  // 相邻同色方块略有深浅，成片铺设时仍能看出单格。
-  const { x, y, z } = piece.at;
-  return color.multiplyScalar(0.96 + (((x * 7 + z * 13 + y * 5) % 8) / 7) * 0.08);
 }

@@ -1,7 +1,7 @@
 import * as fc from "fast-check";
 import { Color } from "three";
 import { describe, expect, it } from "vitest";
-import { dominantColor } from "../src/core";
+import { dominantColor, plantColors, vividColor } from "../src/core";
 import { cubeIcon } from "./icons";
 
 const pixels = (size: number, data: ArrayLike<number>) => ({ width: size, height: size, data });
@@ -66,5 +66,63 @@ describe("图标主色", () => {
   it("全透明或空图没有主色", () => {
     expect(dominantColor(pixels(8, new Uint8Array(8 * 8 * 4).fill(120)))).toBeNull();
     expect(dominantColor(pixels(0, []))).toBeNull();
+  });
+});
+
+/** 按 72 格的画布涂色，`paint` 返回 null 时透明。 */
+const draw = (paint: (x: number, y: number) => readonly [number, number, number] | null) => {
+  const data = new Uint8Array(72 * 72 * 4);
+  for (let y = 0; y < 72; y++) {
+    for (let x = 0; x < 72; x++) {
+      const color = paint(x, y);
+      if (color) data.set([...color, 255], (y * 72 + x) * 4);
+    }
+  }
+  return pixels(72, data);
+};
+/** 一团圆形的枝叶，上面排着几个小圆果，下面一截树干。 */
+const bush = (
+  leaf: readonly [number, number, number],
+  fruit: readonly [number, number, number] | null,
+) =>
+  draw((x, y) => {
+    if (Math.hypot(x - 36, y - 30) < 24) {
+      const dot = Math.hypot((x % 14) - 7, (y % 14) - 7) < 3.4;
+      return dot && fruit ? fruit : leaf;
+    }
+    return Math.abs(x - 36) < 4 && y > 30 && y < 66 ? [96, 60, 34] : null;
+  });
+
+describe("草木与屋顶的颜色", () => {
+  it("枝叶取绿色，花果取剩下的里面鲜艳的那种，泥土和枝干不算", async () => {
+    const leaves = fc.constantFrom([92, 170, 60], [150, 200, 70], [60, 140, 90]) as fc.Arbitrary<
+      [number, number, number]
+    >;
+    const fruits = fc.constantFrom([226, 52, 48], [240, 150, 40], [90, 110, 230], [236, 120, 190]) as fc.Arbitrary<
+      [number, number, number]
+    >;
+    await fc.assert(
+      fc.property(leaves, fruits, (leaf, fruit) => {
+        const found = plantColors(bush(leaf, fruit));
+        expect(distance(rgb(found.leaf), leaf)).toBeLessThan(6);
+        expect(distance(rgb(found.bloom), fruit)).toBeLessThan(6);
+        expect(plantColors(bush(leaf, null))).toEqual({ leaf: found.leaf, bloom: null });
+      }),
+    );
+  });
+
+  it("白花也算花，没有绿色时没有枝叶的颜色", () => {
+    expect(distance(rgb(plantColors(bush([92, 170, 60], [250, 250, 246])).bloom), [250, 250, 246])).toBeLessThan(8);
+    expect(plantColors(bush([226, 90, 48], null)).leaf).toBeNull();
+    expect(plantColors(draw(() => null))).toEqual({ leaf: null, bloom: null });
+  });
+
+  it("白墙上的彩色屋顶：取屋顶的颜色，整个都很淡时没有", () => {
+    const house = (roof: readonly [number, number, number]) =>
+      draw((x, y) => (x < 10 || x > 62 || y < 14 || y > 62 ? null : y < 32 ? roof : [238, 232, 224]));
+    expect(distance(rgb(vividColor(house([232, 122, 48]))), [232, 122, 48])).toBeLessThan(6);
+    // 面积只按主色算的话会得到白墙。
+    expect(distance(rgb(dominantColor(house([232, 122, 48]))), [238, 232, 224])).toBeLessThan(8);
+    expect(vividColor(house([214, 210, 206]))).toBeNull();
   });
 });

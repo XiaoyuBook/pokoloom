@@ -1,30 +1,36 @@
+import { type Plot, inPlot, plotAround, plotHolds, seat, standingOn, wholePlot } from "./aim";
+import { groundLevel } from "./areas";
 import { parseBlueprint, writeBlueprint } from "./blueprint";
 import { type Catalog, type Placeable, nextRotation, rotationAllowed } from "./catalog";
 import {
   type Box,
   type Rotation,
   type Vec3,
+  UP,
   add,
   boundingBox,
   boxBetween,
   contains,
   overlaps,
   rotateBoxInside,
-  sub,
   same,
+  sub,
   turn,
   vec,
 } from "./geometry";
 import { type Change, type Draft, type Piece, Plan, type Problem, tile } from "./plan";
 import { SiteIndex, type SiteObservation } from "./site";
+import { starterItems } from "./starter";
 
-export type Tool = "select" | "place" | "area";
+export type Tool = "select" | "place" | "area" | "erase";
+/** surface：贴着指针所指的面放；layer：只在当前工作层的平面上放。 */
+export type Snap = "surface" | "layer";
 /** all：全部；below：当前层及以下；only：只看当前层。 */
 export type LayerView = "all" | "below" | "only";
 
 /** 即将发生的修改。画面显示它，提交时用的也是它。 */
 export interface Preview {
-  readonly kind: "place" | "area" | "move" | "pick";
+  readonly kind: "place" | "area" | "move" | "pick" | "erase";
   readonly box: Box;
   readonly drafts: readonly Draft[];
   readonly problems: readonly Problem[];
@@ -39,8 +45,13 @@ export interface SessionState {
   /** 计划每次变化都会递增。 */
   readonly revision: number;
   readonly site: SiteIndex | null;
+  /** 正在建造的地块。为 null 时在俯瞰全岛，不能放置。 */
+  readonly plot: Plot | null;
   readonly tool: Tool;
+  readonly snap: Snap;
   readonly placeableId: string | null;
+  /** 快捷栏，空位为 null。 */
+  readonly slots: readonly (string | null)[];
   readonly rotation: Rotation;
   /** 当前工作层，绝对高度坐标。 */
   readonly layer: number;
@@ -48,6 +59,8 @@ export interface SessionState {
   readonly repeat: number;
   readonly selection: ReadonlySet<number>;
   readonly cursor: Vec3 | null;
+  /** 光标贴着的面朝外的方向。 */
+  readonly face: Vec3;
   /** 区域的第一个角。 */
   readonly corner: Vec3 | null;
   /** 拖动选中物件时的起点。 */
@@ -61,15 +74,21 @@ export interface SessionState {
 /** 渲染层据此做增量更新；change 为 null 表示整份计划已替换。 */
 export type PlanListener = (change: Change | null) => void;
 
+/** 快捷栏的格数，对应数字键 1 到 9。 */
+export const SLOT_COUNT = 9;
+
 const PREVIEW_INPUTS = [
   "plan",
   "revision",
+  "plot",
   "tool",
+  "snap",
   "placeableId",
   "rotation",
   "repeat",
   "selection",
   "cursor",
+  "face",
   "corner",
   "grab",
 ] as const;
@@ -86,20 +105,36 @@ export class EditorSession {
   // 新建和导入会整份替换计划，这里保留前后版本，使替换也能撤销。
   #before: { plan: Plan; dirty: boolean }[] = [];
   #after: { plan: Plan; dirty: boolean }[] = [];
+  /** 按住拖动的一笔：第一件的位置、拖到了哪一格，以及已经改了几步。 */
+  #stroke: {
+    readonly at: Vec3;
+    readonly size: Vec3;
+    cell: Vec3;
+    last: Vec3;
+    steps: number;
+    readonly wasDirty: boolean;
+  } | null = null;
+  /** 快捷栏里各物件上次使用的先后。 */
+  readonly #used: string[] = [];
 
   constructor(plan: Plan) {
+    const slots = starterItems(plan.catalog, SLOT_COUNT);
     this.#state = {
       plan,
       revision: 0,
       site: null,
+      plot: wholePlot(plan.bounds),
       tool: "place",
-      placeableId: plan.catalog.placeables.keys().next().value ?? null,
+      snap: "surface",
+      placeableId: slots[0] ?? null,
+      slots: Array.from({ length: SLOT_COUNT }, (_, i) => slots[i] ?? null),
       rotation: 0,
       layer: plan.bounds.min.y,
       view: "all",
       repeat: 1,
       selection: new Set(),
       cursor: null,
+      face: UP,
       corner: null,
       grab: null,
       preview: null,
@@ -110,6 +145,10 @@ export class EditorSession {
 
   static empty(catalog: Catalog, size: Vec3): EditorSession {
     return new EditorSession(new Plan(catalog, { min: vec(0, 0, 0), size }));
+  }
+  /** 在示意小岛上从头开始。 */
+  static island(catalog: Catalog): EditorSession {
+    return new EditorSession(Plan.island(catalog));
   }
 
   get state(): SessionState {
@@ -125,6 +164,10 @@ export class EditorSession {
   get canRedo(): boolean {
     return this.#state.plan.canRedo || this.#after.length > 0;
   }
+  /** 规划大到需要先俯瞰、再选地块。小规划整个就是一块地。 */
+  get hasOverview(): boolean {
+    return wholePlot(this.#state.plan.bounds) === null;
+  }
 
   readonly subscribe = (listener: () => void): (() => void) => {
     this.#listeners.add(listener);
@@ -135,7 +178,23 @@ export class EditorSession {
     return () => this.#planListeners.delete(listener);
   }
 
+  /** 到 (x, z) 附近的地块去建造。 */
+  enterPlot(x: number, z: number): void {
+    const { bounds } = this.#state.plan;
+    this.#travel(wholePlot(bounds) ?? plotAround(bounds, x, z));
+  }
+  /** 回到俯瞰。小规划没有俯瞰，不变。 */
+  leavePlot(): void {
+    if (this.hasOverview) this.#travel(null);
+  }
+  /** 把地块平移几格，不会移出规划范围。 */
+  shiftPlot(dx: number, dz: number): void {
+    const { plot } = this.#state;
+    if (plot) this.enterPlot(plot.x + plot.width / 2 + dx, plot.z + plot.depth / 2 + dz);
+  }
+
   setTool(tool: Tool): void {
+    this.endStroke();
     this.#set({
       tool,
       corner: null,
@@ -147,12 +206,14 @@ export class EditorSession {
   choose(placeableId: string): void {
     const p = this.#state.plan.catalog.placeables.get(placeableId);
     if (!p) return;
+    this.endStroke();
     const { tool, rotation } = this.#state;
     const usable = p.allowedRotations === null || p.allowedRotations.includes(rotation);
     this.#set({
       placeableId,
+      slots: this.#shelve(placeableId),
       rotation: usable ? rotation : (p.allowedRotations?.[0] ?? 0),
-      tool: tool === "select" ? "place" : tool,
+      tool: tool === "area" ? "area" : "place",
       selection: new Set(),
       corner: null,
       grab: null,
@@ -161,18 +222,27 @@ export class EditorSession {
   }
 
   setLayer(layer: number): void {
+    this.endStroke();
     const { min, size } = this.#state.plan.bounds;
     const next = Math.min(min.y + size.y - 1, Math.max(min.y, layer));
     const { cursor } = this.#state;
     this.#set({
       layer: next,
+      snap: "layer",
       corner: null,
       grab: null,
       cursor: cursor && { ...cursor, y: next },
+      face: UP,
     });
   }
+  /** 只看一部分层时，在工作层的平面上放置，才看得见放到了哪里。 */
   setView(view: LayerView): void {
-    this.#set({ view });
+    this.endStroke();
+    this.#set({ view, ...(view !== "all" && { snap: "layer" }) });
+  }
+  setSnap(snap: Snap): void {
+    this.endStroke();
+    this.#set({ snap, corner: null, grab: null, ...(snap === "surface" && { view: "all" }) });
   }
   setRepeat(repeat: number): void {
     const max = this.#state.plan.bounds.size.y;
@@ -190,37 +260,103 @@ export class EditorSession {
     return view === "below" || piece.at.y + plan.boxOf(piece).size.y > layer;
   }
 
-  /** 指针或键盘光标所在的格。 */
-  hover(cell: Vec3 | null): void {
-    const { cursor } = this.#state;
-    if (cursor === cell || (cursor && cell && sameCell(cursor, cell))) return;
-    this.#set({ cursor: cell });
+  /** 指针或键盘光标所在的格，以及它贴着的面。 */
+  hover(cell: Vec3 | null, face: Vec3 = UP): void {
+    const { cursor, plot, corner, grab } = this.#state;
+    let next = plot ? cell : null;
+    if (next && plot && !grab && !inPlot(plot, next.x, next.z)) {
+      // 拖动区域时停在地块边上，其余情况视为移出。
+      next = corner ? clampToPlot(next, plot) : null;
+    }
+    const kept = cursor && next && same(cursor, next) ? cursor : next;
+    if (kept === cursor && (kept === null || same(face, this.#state.face))) return;
+    this.#set({ cursor: kept, face });
   }
 
   /** 方向键：有选中物件时移动物件，否则移动光标。 */
   nudge(delta: Vec3): void {
+    this.endStroke();
     const { selection, cursor, plan, layer } = this.#state;
     if (this.#state.tool === "select" && selection.size > 0) {
       this.#replaceSelection(this.#moved(delta));
       return;
     }
-    const { min, size } = plan.bounds;
-    const from = cursor ?? vec(min.x, layer, min.z);
-    const to = cursor ? add(from, delta) : from;
-    this.#set({
-      cursor: vec(
-        Math.min(min.x + size.x - 1, Math.max(min.x, to.x)),
-        layer,
-        Math.min(min.z + size.z - 1, Math.max(min.z, to.z)),
-      ),
-    });
+    const { plot, snap, corner } = this.#state;
+    if (!plot) return;
+    const center = vec(plot.x + (plot.width >> 1), layer, plot.z + (plot.depth >> 1));
+    const to = clampToPlot(cursor ? add(cursor, delta) : center, plot);
+    // 贴面时跟着地面和已有物件起伏，画区域时留在第一个角的高度。
+    const y = snap === "layer" ? layer : (corner?.y ?? standingOn(plan, to.x, to.z));
+    if (y !== null) this.#set({ cursor: vec(to.x, y, to.z), face: UP });
   }
 
   startArea(corner: Vec3): void {
-    this.#set({ corner, cursor: corner, notice: null });
+    this.endStroke();
+    const { plot } = this.#state;
+    if (!plot || !inPlot(plot, corner.x, corner.z)) return;
+    this.#set({ corner, cursor: corner, face: UP, notice: null });
+  }
+
+  /** 按下：放置或擦除一件，并开始一笔。之后每一笔算一步撤销。 */
+  beginStroke(): void {
+    if (this.#stroke) this.endStroke();
+    const preview = this.#pending();
+    const { cursor, dirty } = this.#state;
+    if (!preview || !cursor) return;
+    const { kind, box } = preview;
+    if (kind !== "place" && kind !== "erase") return;
+    const at = kind === "place" ? box.min : cursor;
+    const size = kind === "place" ? box.size : vec(1, 1, 1);
+    const steps = this.apply() ? 1 : 0;
+    this.#stroke = { at, size, cell: cursor, last: vec(0, 0, 0), steps, wasDirty: dirty };
+  }
+  /** 拖到 `cell`：沿路补上经过的位置。放不下的地方跳过，不打断这一笔。 */
+  strokeTo(cell: Vec3): void {
+    const stroke = this.#stroke;
+    const { plot, tool, plan } = this.#state;
+    if (!stroke || !plot) return;
+    stroke.cell = cell;
+    const index = (k: "x" | "y" | "z") => Math.floor((cell[k] - stroke.at[k]) / stroke.size[k]);
+    const to = vec(index("x"), index("y"), index("z"));
+    const delta = sub(to, stroke.last);
+    const count = Math.max(Math.abs(delta.x), Math.abs(delta.y), Math.abs(delta.z));
+    const from = stroke.last;
+    stroke.last = to;
+    for (let i = 1; i <= count; i++) {
+      const step = (k: "x" | "y" | "z") =>
+        stroke.at[k] + Math.round(from[k] + (delta[k] * i) / count) * stroke.size[k];
+      const at = vec(step("x"), step("y"), step("z"));
+      if (!inPlot(plot, at.x, at.z)) continue;
+      if (tool === "erase") {
+        const piece = plan.pieceAt(at);
+        if (piece && this.visible(piece) && this.#quietly([piece.id], [])) stroke.steps++;
+      } else {
+        const { placeable } = this;
+        const { rotation } = this.#state;
+        if (placeable && this.#quietly([], [{ placeableId: placeable.id, at, rotation }])) {
+          stroke.steps++;
+        }
+      }
+    }
+  }
+  endStroke(): void {
+    this.#finishStroke(true);
+  }
+  #finishStroke(reposition: boolean): void {
+    const stroke = this.#stroke;
+    this.#stroke = null;
+    if (!stroke) return;
+    const { plan, plot, tool } = this.#state;
+    if (stroke.steps > 1) plan.squash(stroke.steps);
+    if (reposition && stroke.steps > 0 && tool === "place") {
+      const { cell } = stroke;
+      this.#set({ cursor: plot && inPlot(plot, cell.x, cell.z) ? cell : null });
+      this.#rest();
+    }
   }
 
   select(ids: Iterable<number>, extend = false): void {
+    this.endStroke();
     const { selection, plan } = this.#state;
     const next = new Set(extend ? selection : []);
     for (const id of ids) {
@@ -231,17 +367,21 @@ export class EditorSession {
     this.#set({ selection: next, notice: null });
   }
   selectVisible(): void {
+    this.endStroke();
     const pieces = [...this.#state.plan.pieces.values()].filter((p) => this.visible(p));
     this.#set({ tool: "select", selection: new Set(pieces.map((p) => p.id)) });
   }
 
   startMove(from: Vec3): void {
+    this.endStroke();
     if (this.#state.selection.size > 0) this.#set({ grab: from, cursor: from, notice: null });
   }
 
   /** 执行当前预览。返回是否改动了计划。 */
   apply(): boolean {
-    const { preview, tool } = this.#state;
+    if (this.#stroke) this.#finishStroke(false);
+    const preview = this.#pending();
+    const { tool } = this.#state;
     if (!preview) return false;
     if (preview.kind === "pick") {
       const { plan } = this.#state;
@@ -255,26 +395,51 @@ export class EditorSession {
       const { grab, cursor } = this.#state;
       this.#set({ grab: null });
       return (
-        !!grab && !!cursor && !sameCell(grab, cursor) && this.#replaceSelection(preview.drafts)
+        !!grab && !!cursor && !same(grab, cursor) && this.#replaceSelection(preview.drafts)
       );
+    }
+    if (preview.kind === "erase") {
+      const { cursor, plan } = this.#state;
+      const piece = cursor && plan.pieceAt(cursor);
+      return !!piece && this.#commit([piece.id], []);
     }
     const done = this.#commit([], preview.drafts, preview.problems);
     if (tool === "area") this.#set({ corner: null });
-    // 刚放下的位置必然与自己重叠，等光标移开再预览。
-    if (done) this.#set({ preview: null });
+    if (done) this.#rest();
     return done;
+  }
+  /** 刚放下的位置必然与自己重叠，等光标移开再预览。 */
+  #rest(): void {
+    this.#set({ preview: null });
+  }
+  /** 要执行的预览。没有移开就再放一次时，补上藏起来的那个，才说得出为什么放不下。 */
+  #pending(): Preview | null {
+    if (!this.#state.preview) this.#set({ preview: this.#buildPreview(this.#state) });
+    return this.#state.preview;
   }
 
   cancel(): void {
-    const { corner, grab } = this.#state;
-    // 先退出进行中的操作，再清空选择。
-    if (corner || grab) this.#set({ corner: null, grab: null });
-    else this.#set({ selection: new Set(), notice: null });
+    const { corner, grab, selection, notice } = this.#state;
+    // 先放弃进行中的操作，再清空选择，最后回到俯瞰。
+    if (this.#stroke) {
+      const { steps, wasDirty } = this.#stroke;
+      this.#stroke = null;
+      if (steps > 0) {
+        const { plan } = this.#state;
+        if (steps > 1) plan.squash(steps);
+        const change = plan.undo();
+        plan.forgetRedo();
+        if (change) this.#changed(change, wasDirty);
+      }
+    } else if (corner || grab) this.#set({ corner: null, grab: null });
+    else if (selection.size > 0 || notice) this.#set({ selection: new Set(), notice: null });
+    else this.leavePlot();
   }
 
   rotate(direction: 1 | -1 = 1): void {
+    this.endStroke();
     const { tool, plan, rotation } = this.#state;
-    if (tool !== "select") {
+    if (tool === "place" || tool === "area") {
       const p = this.placeable;
       if (!p) return;
       const next = nextRotation(p, rotation, direction);
@@ -325,11 +490,13 @@ export class EditorSession {
 
   /** 从规划中删除选中物件。只改计划，不产生任何现场动作。 */
   removeSelected(): void {
+    this.endStroke();
     const { selection } = this.#state;
     if (selection.size > 0) this.#commit(selection, []);
   }
 
   undo(): void {
+    this.endStroke();
     const { plan, dirty } = this.#state;
     const change = plan.undo();
     if (change) return this.#changed(change);
@@ -339,6 +506,7 @@ export class EditorSession {
     this.#swap(last.plan, last.dirty);
   }
   redo(): void {
+    this.endStroke();
     const { plan, dirty } = this.#state;
     const change = plan.redo();
     if (change) return this.#changed(change);
@@ -350,6 +518,7 @@ export class EditorSession {
 
   /** 换成另一份计划。原计划可用撤销找回。 */
   replace(plan: Plan): void {
+    this.endStroke();
     this.#before.push({ plan: this.#state.plan, dirty: this.#state.dirty });
     this.#after = [];
     this.#state.plan.forgetRedo();
@@ -406,26 +575,74 @@ export class EditorSession {
   #fail(reason: string): void {
     this.notify("error", reason);
   }
+  /** 拖动途中的一步：能放就放，不能放就算了，不提示。 */
+  #quietly(remove: readonly number[], drafts: readonly Draft[]): boolean {
+    const { plan, plot } = this.#state;
+    if (plot && drafts.some((d) => !plotHolds(plot, plan.boxOf(d)))) return false;
+    const { change } = plan.commit(remove, drafts);
+    if (!change) return false;
+    this.#after = [];
+    this.#changed(change);
+    return true;
+  }
 
-  #changed(change: Change): void {
+  #travel(plot: Plot | null): void {
+    const { plot: from, plan } = this.#state;
+    if (from === plot || (from && plot && from.x === plot.x && from.z === plot.z)) return;
+    this.endStroke();
+    this.#set({
+      plot,
+      cursor: null,
+      face: UP,
+      corner: null,
+      grab: null,
+      notice: null,
+      // 挪到旁边的地块时工作层不变，从俯瞰进来时从地面开始。
+      ...(plot && !from && { layer: groundLevel(plan, plot) }),
+      // 俯瞰时总是看到完整的岛。
+      ...(!plot && { snap: "surface", view: "all", selection: new Set() }),
+    });
+  }
+
+  /** 放进快捷栏：已经在里面就不动，否则占空位，没有空位时换掉最久没用的。 */
+  #shelve(placeableId: string): readonly (string | null)[] {
+    const { slots } = this.#state;
+    const seen = this.#used.indexOf(placeableId);
+    if (seen >= 0) this.#used.splice(seen, 1);
+    this.#used.push(placeableId);
+    if (slots.includes(placeableId)) return slots;
+    const age = (id: string | null) => (id === null ? -2 : this.#used.indexOf(id));
+    let oldest = 0;
+    slots.forEach((id, i) => {
+      if (age(id) < age(slots[oldest]!)) oldest = i;
+    });
+    return slots.map((id, i) => (i === oldest ? placeableId : id));
+  }
+
+  #changed(change: Change, dirty = true): void {
     const { plan, selection, revision } = this.#state;
     this.#set({
       revision: revision + 1,
-      dirty: true,
+      dirty,
       selection: new Set([...selection].filter((id) => plan.pieces.has(id))),
       notice: null,
     });
     for (const listener of this.#planListeners) listener(change);
   }
   #swap(plan: Plan, dirty: boolean): void {
+    this.#stroke = null;
     this.#set({
       plan,
       dirty,
       revision: this.#state.revision + 1,
       site: this.#site && new SiteIndex(this.#site, plan.bounds),
+      plot: wholePlot(plan.bounds),
       layer: plan.bounds.min.y,
+      snap: "surface",
+      view: "all",
       selection: new Set(),
       cursor: null,
+      face: UP,
       corner: null,
       grab: null,
       notice: null,
@@ -436,6 +653,10 @@ export class EditorSession {
   #set(patch: Partial<SessionState>): void {
     const before = this.#state;
     let next = { ...before, ...patch };
+    // 搬动结束或取消后，停在地块外的光标必须收口，避免违背“非搬动时光标在地块内”。
+    if (next.cursor && next.plot && !next.grab && !inPlot(next.plot, next.cursor.x, next.cursor.z)) {
+      next = { ...next, cursor: null };
+    }
     if (PREVIEW_INPUTS.some((k) => next[k] !== before[k])) {
       this.#state = next;
       next = { ...next, preview: this.#buildPreview(next) };
@@ -444,12 +665,39 @@ export class EditorSession {
     for (const listener of this.#listeners) listener();
   }
 
+  /** 贴着地面框选时，把这一片上所有看得见的物件从低到高都框进来。 */
+  #pickBox({ plan, snap }: SessionState, corner: Vec3, cursor: Vec3): Box {
+    const flat = boxBetween(corner, cursor);
+    if (snap === "layer") return flat;
+    const { min, size } = plan.bounds;
+    const column: Box = {
+      min: vec(flat.min.x, min.y, flat.min.z),
+      size: vec(flat.size.x, size.y, flat.size.z),
+    };
+    let [low, high] = [flat.min.y, flat.min.y + flat.size.y];
+    for (const piece of plan.pieces.values()) {
+      const box = plan.boxOf(piece);
+      if (!this.visible(piece) || !overlaps(box, column)) continue;
+      low = Math.min(low, box.min.y);
+      high = Math.max(high, box.min.y + box.size.y);
+    }
+    return {
+      min: vec(flat.min.x, low, flat.min.z),
+      size: vec(flat.size.x, high - low, flat.size.z),
+    };
+  }
+
   #buildPreview(s: SessionState): Preview | null {
-    const { plan, tool, cursor, corner, grab, rotation } = s;
-    if (!cursor) return null;
+    const { plan, plot, tool, cursor, face, corner, grab, rotation } = s;
+    if (!cursor || !plot) return null;
+    if (tool === "erase") {
+      const piece = plan.pieceAt(cursor);
+      if (!piece) return null;
+      return { kind: "erase", box: plan.boxOf(piece), drafts: [], problems: [] };
+    }
     if (tool === "select") {
       if (corner) {
-        return { kind: "pick", box: boxBetween(corner, cursor), drafts: [], problems: [] };
+        return { kind: "pick", box: this.#pickBox(s, corner, cursor), drafts: [], problems: [] };
       }
       if (!grab || s.selection.size === 0) return null;
       const drafts = this.#moved(sub(cursor, grab));
@@ -462,34 +710,49 @@ export class EditorSession {
     }
     const placeable = this.placeable;
     if (!placeable) return null;
+    const problem = (code: Problem["code"], message: string): Problem[] => [
+      { code, message, cells: [] },
+    ];
     if (tool === "place" || !corner) {
-      const draft = { placeableId: placeable.id, at: cursor, rotation };
-      return {
-        kind: "place",
-        box: plan.boxOf(draft),
-        drafts: [draft],
-        problems: plan.check([draft]),
-      };
+      const at = seat(cursor, face, placeable.boundsByRotation[rotation]);
+      const draft = { placeableId: placeable.id, at, rotation };
+      const box = plan.boxOf(draft);
+      const problems = plan.check([draft]);
+      if (problems.length === 0 && !plotHolds(plot, box)) {
+        problems.push(...problem("out_of_bounds", "超出当前地块，可以先移动地块"));
+      }
+      return { kind: "place", box, drafts: [draft], problems };
     }
     const flat = boxBetween(corner, cursor);
     const height = placeable.boundsByRotation[rotation].y * s.repeat;
     const box = { min: flat.min, size: { ...flat.size, y: height } };
-    const drafts = tile(placeable, box, rotation, plan.limits.cells);
-    const problem = (code: Problem["code"], message: string): Problem[] => [
-      { code, message, cells: [] },
-    ];
-    if (!drafts) {
+    const all = tile(placeable, box, rotation, plan.limits.cells);
+    // 坡地上铺一片时，埋在地里的位置自动跳过。
+    const { min } = plan.bounds;
+    const drafts = all?.filter((d) => {
+      const { min: at, size } = plan.boxOf(d);
+      return plan.terrain.overlap({ min: sub(at, min), size }, 1).length === 0;
+    });
+    if (!drafts || !all) {
       return { kind: "area", box, drafts: [], problems: problem("too_many", "区域太大") };
     }
     if (drafts.length === 0) {
-      const message = `区域太小，放不下一个「${placeable.name}」`;
+      const message =
+        all.length > 0
+          ? "这一片都在地里，放不下"
+          : `区域太小，放不下一个「${placeable.name}」`;
       return { kind: "area", box, drafts, problems: problem("out_of_bounds", message) };
     }
     return { kind: "area", box, drafts, problems: plan.check(drafts) };
   }
 }
 
-const sameCell = (a: Vec3, b: Vec3) => a.x === b.x && a.y === b.y && a.z === b.z;
+const clampToPlot = (cell: Vec3, plot: Plot): Vec3 =>
+  vec(
+    Math.min(plot.x + plot.width - 1, Math.max(plot.x, cell.x)),
+    cell.y,
+    Math.min(plot.z + plot.depth - 1, Math.max(plot.z, cell.z)),
+  );
 const relative = (box: Box, origin: Vec3): Box => ({ min: sub(box.min, origin), size: box.size });
 export const inBounds = (plan: Plan, cell: Vec3): boolean =>
   contains(plan.bounds, { min: cell, size: vec(1, 1, 1) });

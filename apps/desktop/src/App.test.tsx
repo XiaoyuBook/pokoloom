@@ -399,7 +399,7 @@ describe("素材包图标", () => {
       await goto("home", "首页");
       await goto("materials", "素材与背包");
       await goto("island", "岛屿沙盘");
-      await screen.findByRole("toolbar", { name: "编辑工具" });
+      await waitFor(() => expect(document.querySelector(".pl-island")).toBeTruthy());
       await new Promise((done) => setTimeout(done, 50));
       expect(peak).toBeLessThanOrEqual(6);
       expect(iconLimits.length).toBeGreaterThan(0);
@@ -529,6 +529,74 @@ describe("素材包图标", () => {
     now = FURNITURE;
     finish({ catalog: true, pack: null, problems: [] });
     expect(await screen.findByText(`${furniture.catalog.entries.length} 个结果`)).toBeTruthy();
+  });
+
+  it("慢盘启动时用户已手动打开目录并修改规划，晚到的恢复不得重新取快照或重置编辑器", async () => {
+    let finish = (_: unknown) => {};
+    let now = EMPTY;
+    const { calls } = desktop(EMPTY, {
+      restore_recent: () => new Promise((done) => (finish = done)),
+      get_snapshot: () => now,
+      open_catalog: () => {
+        now = FURNITURE;
+        return { status: "opened", snapshot: FURNITURE };
+      },
+    });
+    await show("materials");
+    await userEvent.click(screen.getByRole("button", { name: "打开素材目录" }));
+    await goto("island", "岛屿沙盘");
+    await waitFor(() => expect(document.querySelector(".pl-island")).toBeTruthy());
+    const island = document.querySelector(".pl-island")!;
+    fireEvent.keyDown(island, { key: "a", ctrlKey: true });
+    fireEvent.keyDown(island, { key: "Delete" });
+    expect(island.querySelector(".pl-status")!.textContent).toContain("0 个物件");
+    expect(screen.getByText("有未保存的改动")).toBeTruthy();
+
+    const snapshotCallsBefore = calls.filter(([name]) => name === "get_snapshot").length;
+    finish({ catalog: true, pack: null, problems: [] });
+    await new Promise((done) => setTimeout(done, 50));
+
+    expect(calls.filter(([name]) => name === "get_snapshot")).toHaveLength(snapshotCallsBefore);
+    expect(document.querySelector(".pl-island .pl-status")!.textContent).toContain("0 个物件");
+    expect(screen.getByText("有未保存的改动")).toBeTruthy();
+  });
+
+  it("旧素材包清单还在读取时用户换了包，晚到的旧包不得盖住新选的", async () => {
+    let finishOldManifest: ((buf: ArrayBuffer) => void) | null = null;
+    const oldManifest = { ...manifest, name: "旧素材包" };
+    const newManifest = { ...manifest, name: "新素材包" };
+    const { calls } = desktop(many, {
+      restore_recent: () => ({ catalog: false, pack: 3, problems: [] }),
+      open_asset_pack: () => 4,
+      keep_asset_pack: () => undefined,
+      read_asset_pack_file: (args) => {
+        if (args.pack === 3 && args.path === "pack.json") {
+          return new Promise<ArrayBuffer>((done) => {
+            finishOldManifest = done;
+          });
+        }
+        if (args.pack === 4 && args.path === "pack.json") {
+          return new TextEncoder().encode(JSON.stringify(newManifest)).buffer;
+        }
+        return png.buffer;
+      },
+    });
+    await show("materials");
+    await waitFor(() => expect(finishOldManifest).not.toBeNull());
+
+    await userEvent.click(chooser());
+    expect(await screen.findByText("新素材包")).toBeTruthy();
+    await waitFor(() => expect(images().length).toBeGreaterThan(5));
+
+    finishOldManifest!(new TextEncoder().encode(JSON.stringify(oldManifest)).buffer);
+    await new Promise((done) => setTimeout(done, 50));
+
+    expect(screen.getByText("新素材包")).toBeTruthy();
+    expect(screen.queryByText("旧素材包")).toBeNull();
+    const oldIconReads = calls.filter(
+      ([name, args]) => name === "read_asset_pack_file" && args.pack === 3 && args.path !== "pack.json",
+    );
+    expect(oldIconReads).toHaveLength(0);
   });
 
   it.each([
@@ -690,7 +758,7 @@ describe("岛屿沙盘", () => {
     await save();
     await screen.findByText("新规划");
     expect(names().slice(-2)).toEqual(["save_blueprint", "close_blueprint"]);
-    expect(pieces()).toContain("24×8×24");
+    expect(pieces()).toContain("0 个物件，范围 160×64×160");
     await goto("blueprints", "蓝图仓库");
     expect(screen.getByText(/还没有打开蓝图/)).toBeTruthy();
   });
@@ -877,8 +945,8 @@ describe("岛屿沙盘", () => {
     await goto("blueprints", "蓝图仓库");
     expect(screen.getByText("材料数量")).toBeTruthy();
     await goto("island", "岛屿沙盘");
-    await click("新建空白规划");
-    await waitFor(() => expect(pieces()).toContain("24×8×24"));
+    await click("新建规划");
+    await waitFor(() => expect(pieces()).toContain("0 个物件，范围 160×64×160"));
     expect(names().at(-1)).toBe("close_blueprint");
   });
 

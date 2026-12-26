@@ -1,19 +1,18 @@
-import { type KeyboardEvent, useEffect, useRef, useState } from "react";
-import {
-  type AssetPackSource,
-  type EditorSession,
-  type Tool,
-  messageOf,
-  readPack,
-  vec,
-} from "../core";
+import { useEffect, useLayoutEffect, useRef, useState } from "react";
+import { type AssetPackSource, type EditorSession, messageOf, readPack } from "../core";
 import { IslandView } from "../render/IslandView";
 import { type AssetPack, disposePack, loadAssetPack } from "../render/packLoader";
+import { History, StatusBar, ToolRail, Whereabouts } from "./Bars";
+import { NewPlanDialog, PackReport } from "./Dialogs";
+import { Hand, Hotbar, Message } from "./Dock";
 import { type EditorHost, browserHost } from "./host";
 import { Icon } from "./Icon";
+import { onKeyDown, onKeyUp } from "./keys";
+import { PlaceLabels, PlotArrows, ProblemBubble } from "./Labels";
 import { LayerStaff } from "./LayerStaff";
+import { MiniMap } from "./MiniMap";
 import { Palette } from "./Palette";
-import { Message, NewPlanDialog, PackReport, SelectionPanel, StatusBar } from "./Panels";
+import { insetsOf, useNarrow } from "./layout";
 import { useSession } from "./useSession";
 
 export interface IslandEditorProps {
@@ -24,19 +23,14 @@ export interface IslandEditorProps {
   assetPack?: AssetPackSource | null;
 }
 
-const TOOLS: [Tool, "select" | "place" | "area", string, string][] = [
-  ["select", "select", "选择", "V"],
-  ["place", "place", "放置", "B"],
-  ["area", "area", "区域", "G"],
-];
-
 export function markExportedIfCurrent(session: EditorSession, revision: number, saved: boolean): void {
   if (saved && session.state.revision === revision) session.markExported();
 }
 
+/** 编辑器的三维岛屿与四周的工具。俯瞰时只留地名和提示，进了地块工具才出现。 */
 export function IslandEditor({ session, host = browserHost, assetPack = null }: IslandEditorProps) {
+  const frame = useRef<HTMLDivElement>(null);
   const viewport = useRef<HTMLDivElement>(null);
-  const view = useRef<IslandView | null>(null);
   const newPlan = useRef<HTMLDialogElement>(null);
   const modalHold = useRef<(() => void) | null>(null);
   const modalOpening = useRef(false);
@@ -46,19 +40,25 @@ export function IslandEditor({ session, host = browserHost, assetPack = null }: 
     release?.();
   };
   useEffect(() => () => releaseModalHold(), []);
+  const [view, setView] = useState<IslandView | null>(null);
+  const [failure, setFailure] = useState<string | null>(null);
   const [source, setSource] = useState<AssetPackSource | null>(assetPack);
   const [given, setGiven] = useState(assetPack);
   const [pack, setPack] = useState<AssetPack | null>(null);
   const [report, setReport] = useState(true);
-  const [failure, setFailure] = useState<string | null>(null);
-  const [drawer, setDrawer] = useState(false);
+  /** 物件列表开着还是收着。没有手动开关过时，窄窗口收起，其余打开。 */
+  const [items, setItems] = useState<boolean | null>(null);
+  const [greenery, setGreenery] = useState(true);
+  /** 焦点是用 Tab 移到画面上的。平时按快捷键不必框出整个画面。 */
+  const [tabbed, setTabbed] = useState(false);
+  const narrow = useNarrow(frame);
+  const itemsOpen = items ?? !narrow;
 
+  const building = useSession(session, (s) => s.plot !== null);
   const tool = useSession(session, (s) => s.tool);
-  const repeat = useSession(session, (s) => s.repeat);
-  const selected = useSession(session, (s) => s.selection.size);
-  const empty = useSession(session, (s) => s.plan.pieces.size === 0 && !s.corner);
+  const snap = useSession(session, (s) => s.snap);
   const catalog = useSession(session, (s) => s.plan.catalog);
-  useSession(session, (s) => s.revision);
+  const planted = useSession(session, (s) => s.plan.terrain.decor.length > 0);
 
   if (assetPack !== given) {
     setGiven(assetPack);
@@ -74,12 +74,21 @@ export function IslandEditor({ session, host = browserHost, assetPack = null }: 
       return;
     }
     setFailure(null);
-    view.current = created;
+    setView(created);
     return () => {
-      view.current = null;
+      setView(null);
       created.dispose();
     };
   }, [session]);
+
+  useLayoutEffect(() => {
+    if (!view || !frame.current) return;
+    const measure = () => view.setInsets(insetsOf(frame.current!));
+    measure();
+    const watch = new ResizeObserver(measure);
+    watch.observe(frame.current);
+    return () => watch.disconnect();
+  }, [view, building, itemsOpen, snap]);
 
   useEffect(() => {
     let stale = false;
@@ -102,11 +111,29 @@ export function IslandEditor({ session, host = browserHost, assetPack = null }: 
       stale = true;
       setPack(null);
       // 画面先换回默认外观，再释放素材。
-      view.current?.setPack(null);
+      view?.setPack(null);
       if (loaded) disposePack(loaded);
     };
-  }, [source, catalog, session]);
-  useEffect(() => view.current?.setPack(pack), [pack, session]);
+  }, [source, catalog, session, view]);
+  useEffect(() => view?.setPack(pack), [pack, view]);
+  useEffect(() => view?.setGreenery(greenery), [greenery, view]);
+
+  useEffect(() => {
+    // 焦点没有落在任何控件上时，按键也算画面的。按钮用完就消失或停用，或者点了面板的空白处，都会这样。
+    const down = (e: KeyboardEvent) => {
+      if (e.target !== document.body) return;
+      // 外层把编辑器设为不可操作，或者有对话框开着。
+      const blocked = frame.current?.closest("[inert]") || document.querySelector("dialog[open]");
+      if (!blocked) onKeyDown(e, session, view, true);
+    };
+    const up = (e: KeyboardEvent) => onKeyUp(e, view);
+    document.addEventListener("keydown", down);
+    document.addEventListener("keyup", up);
+    return () => {
+      document.removeEventListener("keydown", down);
+      document.removeEventListener("keyup", up);
+    };
+  }, [session, view]);
 
   const run = async (label: string, action: () => Promise<unknown>) => {
     try {
@@ -134,198 +161,101 @@ export function IslandEditor({ session, host = browserHost, assetPack = null }: 
       await readPack(next);
       setSource(next);
     });
-
-  const onKeyDown = (e: KeyboardEvent) => {
-    const target = e.target as HTMLElement;
-    if (target.closest("input, textarea, select, dialog")) return;
-    const key = e.key.toLowerCase();
-    const inView = target === viewport.current;
-    const handled = (() => {
-      if (e.ctrlKey || e.metaKey) {
-        if (key === "z") return e.shiftKey ? session.redo() : session.undo();
-        if (key === "y") return session.redo();
-        if (key === "a") return session.selectVisible();
-        return false;
-      }
-      if (e.altKey) return false;
-      const { layer } = session.state;
-      switch (key) {
-        case "v":
-          return session.setTool("select");
-        case "b":
-          return session.setTool("place");
-        case "g":
-          return session.setTool("area");
-        case "r":
-          return session.rotate(e.shiftKey ? -1 : 1);
-        case "delete":
-        case "backspace":
-          return session.removeSelected();
-        case "escape":
-          return session.cancel();
-        case "pageup":
-        case "pagedown": {
-          const step = key === "pageup" ? 1 : -1;
-          if (e.shiftKey && selected > 0) return session.nudge(vec(0, step, 0));
-          return session.setLayer(layer + step);
+  const startNew = () => {
+    if (modalOpening.current || newPlan.current?.open) return;
+    modalOpening.current = true;
+    void run("新建", async () => {
+      try {
+        const release = await host.beforeModal?.();
+        const dialog = newPlan.current;
+        if (!dialog || dialog.open || !dialog.isConnected) {
+          release?.();
+          return;
         }
-        case "t":
-          return view.current?.topView();
-        case "home":
-          return view.current?.resetCamera();
-        case "q":
-        case "e":
-          return view.current?.orbit(key === "q" ? 0.2 : -0.2, 0);
-        case "+":
-        case "=":
-          return view.current?.zoom(0.85);
-        case "-":
-          return view.current?.zoom(1.18);
+        releaseModalHold();
+        modalHold.current = release ?? null;
+        try {
+          dialog.showModal();
+        } catch (cause) {
+          releaseModalHold();
+          throw cause;
+        }
+      } finally {
+        modalOpening.current = false;
       }
-      if (!inView) return false;
-      if (key === "enter" || key === " ") return confirmAtCursor(session);
-      if (!view.current) return false;
-      const { right, down } = view.current.screenAxes();
-      const flip = (v: typeof right) => vec(0 - v.x, 0, 0 - v.z);
-      switch (key) {
-        case "arrowright":
-          return session.nudge(right);
-        case "arrowleft":
-          return session.nudge(flip(right));
-        case "arrowdown":
-          return session.nudge(down);
-        case "arrowup":
-          return session.nudge(flip(down));
-      }
-      return false;
-    })();
-    if (handled !== false) e.preventDefault();
+    });
   };
 
+  // 按下的按钮随界面一起消失，焦点交给画面，用 Tab 时从这里接着走。
+  const focusView = () => viewport.current?.focus({ preventScroll: true });
+  const visit = (x: number, z: number) => {
+    session.enterPlot(x, z);
+    focusView();
+  };
+  const leave = () => {
+    session.leavePlot();
+    focusView();
+  };
+
+  const away = building ? undefined : "";
+  const icons = pack?.icons ?? null;
   return (
-    <div className="pl-island" onKeyDown={onKeyDown}>
-      <div className="pl-island-frame" data-drawer={drawer || undefined}>
-        <header className="pl-toolbar" role="toolbar" aria-label="编辑工具">
-          <button
-            type="button"
-            className="pl-button pl-drawer-toggle"
-            aria-expanded={drawer}
-            title="物件列表"
-            onClick={() => setDrawer(!drawer)}
-          >
-            <Icon name="list" />
-            <span>物件</span>
-          </button>
-          <div className="pl-group" role="group" aria-label="工具">
-            {TOOLS.map(([value, icon, label, key]) => (
-              <button
-                key={value}
-                type="button"
-                className="pl-button"
-                aria-pressed={tool === value}
-                title={`${label}（${key}）`}
-                onClick={() => session.setTool(value)}
-              >
-                <Icon name={icon} />
-                <span>{label}</span>
-              </button>
-            ))}
-          </div>
-          {tool === "area" && (
-            <label className="pl-repeat">
-              叠放
-              <input
-                className="pl-input pl-num"
-                type="number"
-                min={1}
-                value={repeat}
-                onChange={(e) => session.setRepeat(e.target.valueAsNumber)}
-              />
-              层
-            </label>
+    <div
+      className="pl-island"
+      onKeyDown={(e) => onKeyDown(e, session, view, e.target === viewport.current)}
+    >
+      <div className="pl-island-frame" ref={frame} data-overview={building ? undefined : ""}>
+        <main className="pl-stage">
+          <div
+            ref={viewport}
+            className="pl-viewport"
+            tabIndex={0}
+            role="application"
+            aria-label={
+              building
+                ? "建造画面。方向键移动光标，回车放置，R 旋转，PageUp 和 PageDown 换层，Esc 回到全岛"
+                : "全岛画面。点一处地方去那里建造"
+            }
+            data-tool={building ? tool : undefined}
+            data-tabbed={tabbed || undefined}
+            onKeyUp={(e) => e.key === "Tab" && setTabbed(true)}
+            onPointerDown={() => setTabbed(false)}
+            onBlur={() => setTabbed(false)}
+          />
+          {view && (
+            <div className="pl-pins">
+              {building ? (
+                <PlotArrows session={session} view={view} />
+              ) : (
+                <PlaceLabels session={session} view={view} onVisit={visit} />
+              )}
+              <div role="status">
+                <ProblemBubble session={session} view={view} />
+              </div>
+            </div>
           )}
-          <div className="pl-group" role="group" aria-label="修改">
-            <button
-              type="button"
-              className="pl-button"
-              title="顺时针旋转 90°（R）"
-              disabled={tool === "select" && selected === 0}
-              onClick={() => session.rotate()}
-            >
-              <Icon name="rotate" />
-              <span>旋转</span>
-            </button>
-            <button
-              type="button"
-              className="pl-button"
-              title="从规划中删除（Delete）"
-              disabled={selected === 0}
-              onClick={() => session.removeSelected()}
-            >
-              <Icon name="remove" />
-              <span>从规划中删除</span>
-            </button>
-          </div>
-          <div className="pl-group" role="group" aria-label="历史">
-            <button
-              type="button"
-              className="pl-button"
-              aria-label="撤销"
-              title="撤销（Ctrl+Z）"
-              disabled={!session.canUndo}
-              onClick={() => session.undo()}
-            >
-              <Icon name="undo" />
-            </button>
-            <button
-              type="button"
-              className="pl-button"
-              aria-label="重做"
-              title="重做（Ctrl+Shift+Z）"
-              disabled={!session.canRedo}
-              onClick={() => session.redo()}
-            >
-              <Icon name="redo" />
-            </button>
-          </div>
-          <div className="pl-group pl-files" role="group" aria-label="文件">
-            <button
-              type="button"
-              className="pl-button"
-              title="新建规划"
-              onClick={() => {
-                if (modalOpening.current || newPlan.current?.open) return;
-                modalOpening.current = true;
-                void run("新建", async () => {
-                  try {
-                    const release = await host.beforeModal?.();
-                    const dialog = newPlan.current;
-                    if (!dialog || dialog.open || !dialog.isConnected) {
-                      release?.();
-                      return;
-                    }
-                    releaseModalHold();
-                    modalHold.current = release ?? null;
-                    try {
-                      dialog.showModal();
-                    } catch (cause) {
-                      releaseModalHold();
-                      throw cause;
-                    }
-                  } finally {
-                    modalOpening.current = false;
-                  }
-                });
-              }}
-            >
+          {failure !== null && (
+            <div className="pl-failure" role="alert">
+              <h3>无法显示三维画面</h3>
+              <p>请检查是否启用了硬件加速。规划没有丢失，仍可保存。</p>
+              <p className="pl-muted">{failure}</p>
+            </div>
+          )}
+        </main>
+
+        <header className="pl-top" data-edge="top">
+          <Whereabouts session={session} onLeave={leave} />
+          <History session={session} />
+          <div className="pl-group" role="group" aria-label="文件">
+            <button type="button" className="pl-button" title="新建规划" onClick={startNew}>
               <Icon name="create" />
               <span>新建</span>
             </button>
-              <button type="button" className="pl-button" title="打开蓝图" onClick={importFile}>
+            <button type="button" className="pl-button" title="打开蓝图" onClick={importFile}>
               <Icon name="open" />
               <span>打开</span>
             </button>
-              <button type="button" className="pl-button" title="保存蓝图" onClick={exportFile}>
+            <button type="button" className="pl-button" title="保存蓝图" onClick={exportFile}>
               <Icon name="save" />
               <span>保存</span>
             </button>
@@ -341,42 +271,32 @@ export function IslandEditor({ session, host = browserHost, assetPack = null }: 
           </div>
         </header>
 
-        <div className="pl-side">
-          <Palette
+        <div className="pl-left" data-edge="left" data-away={away} inert={!building}>
+          <ToolRail
             session={session}
-            icons={pack?.icons ?? null}
-            onChoose={() => setDrawer(false)}
+            itemsOpen={itemsOpen}
+            onItems={() => setItems(!itemsOpen)}
           />
-          <SelectionPanel session={session} />
+          <div className="pl-items" hidden={!itemsOpen}>
+            <Palette
+              session={session}
+              icons={icons}
+              view={view}
+              onChoose={() => {
+                if (narrow) setItems(false);
+              }}
+            />
+          </div>
         </div>
 
-        <main className="pl-stage">
-          <div
-            ref={viewport}
-            className="pl-viewport"
-            tabIndex={0}
-            role="application"
-            aria-label="三维网格。方向键移动光标，回车放置，R 旋转，PageUp 和 PageDown 换层"
-            data-tool={tool}
-          />
-          {failure !== null && (
-            <div className="pl-failure" role="alert">
-              <h3>无法显示三维画面</h3>
-              <p>请检查是否启用了硬件加速。规划没有丢失，仍可保存。</p>
-              <p className="pl-muted">{failure}</p>
-            </div>
-          )}
-          {empty && failure === null && (
-            <p className="pl-hint">
-              {tool === "area" ? "选好物件，在网格上拖出一块区域" : "选好物件，点击网格放下第一块"}
-            </p>
-          )}
-          <div className="pl-camera" role="group" aria-label="视角">
+        <div className="pl-right" data-edge="right" data-away={away}>
+          {building && <MiniMap session={session} view={view} onVisit={visit} />}
+          <div className="pl-group pl-camera" role="group" aria-label="视角">
             <button
               type="button"
               className="pl-button"
               title="复位视角（Home）。右键拖动转动，中键拖动平移，滚轮缩放"
-              onClick={() => view.current?.resetCamera()}
+              onClick={() => view?.resetCamera()}
             >
               <Icon name="home" />
               <span>复位</span>
@@ -384,20 +304,43 @@ export function IslandEditor({ session, host = browserHost, assetPack = null }: 
             <button
               type="button"
               className="pl-button"
-              title="俯视（T）"
-              onClick={() => view.current?.topView()}
+              title="从正上方看（T）"
+              onClick={() => view?.topView()}
             >
               <Icon name="top" />
               <span>俯视</span>
             </button>
+            {planted && (
+              <button
+                type="button"
+                className="pl-button"
+                title="岛上的草木是示意的，挡住视线时可以隐藏"
+                aria-pressed={greenery}
+                onClick={() => setGreenery(!greenery)}
+              >
+                <Icon name={greenery ? "tree" : "bare"} />
+                <span>草木</span>
+              </button>
+            )}
           </div>
-          {pack && report && (
-            <PackReport pack={pack} session={session} onClose={() => setReport(false)} />
-          )}
-          <Message session={session} />
-        </main>
+          {building && <LayerStaff session={session} />}
+        </div>
 
-        <LayerStaff session={session} />
+        <div className="pl-dock" data-edge="bottom">
+          <Message session={session} />
+          {building ? (
+            <>
+              <Hand session={session} />
+              <Hotbar session={session} icons={icons} view={view} />
+            </>
+          ) : (
+            failure === null && <p className="pl-invite">点岛上任意一处，去那里建造</p>
+          )}
+        </div>
+
+        {pack && report && (
+          <PackReport pack={pack} session={session} onClose={() => setReport(false)} />
+        )}
         <StatusBar session={session} />
         <NewPlanDialog
           session={session}
@@ -408,18 +351,4 @@ export function IslandEditor({ session, host = browserHost, assetPack = null }: 
       </div>
     </div>
   );
-}
-
-/** 键盘确认：区域工具第一次定起点，第二次落下；选择工具选中光标处的物件。 */
-function confirmAtCursor(session: EditorSession): void {
-  const { tool, cursor, corner, plan } = session.state;
-  if (!cursor) return;
-  if (tool === "select" && !corner) {
-    const piece = plan.pieceAt(cursor);
-    session.select(piece ? [piece.id] : []);
-  } else if (tool === "area" && !corner) {
-    session.startArea(cursor);
-  } else {
-    session.apply();
-  }
 }

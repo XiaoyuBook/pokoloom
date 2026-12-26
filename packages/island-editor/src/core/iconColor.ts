@@ -1,4 +1,4 @@
-/** 从图标里取出能代表物件的一种颜色。 */
+/** 从图标里取出能代表物件的颜色。 */
 
 export interface Pixels {
   readonly width: number;
@@ -19,9 +19,44 @@ const CHROMA_STEP = 0.025;
  * 三维画面会自己打光。
  */
 export function dominantColor(pixels: Pixels): string | null {
-  const lab = candidates(pixels);
-  if (lab.length === 0) return null;
+  const family = most(families(candidates(pixels)), (f) => f.length);
+  return family && toHex(bright(family));
+}
 
+/**
+ * 草木的两种颜色：枝叶，以及挂在上面的花或果。
+ * 枝叶取最多的一类绿色，花果取剩下的里面面积大又鲜艳的一类。没有对应的颜色时为 null。
+ */
+export function plantColors(pixels: Pixels): { leaf: string | null; bloom: string | null } {
+  const kinds = tones(pixels);
+  const leaf = most(kinds, ({ tone, size }) => (isGreen(tone) ? size : 0));
+  const bloom = most(kinds, ({ tone, size }) => {
+    // 暗的多半是泥土和枝干。
+    if (isGreen(tone) || tone[0] < 0.5) return 0;
+    // 白花没有色度，按浅色花算。
+    return size * striking(tone[0] > 0.88 ? Math.max(0.1, chroma(tone)) : chroma(tone));
+  });
+  return { leaf: leaf && toHex(leaf.tone), bloom: bloom && toHex(bloom.tone) };
+}
+
+/** 面积大又鲜艳的一种颜色，例如白墙上的屋顶、白布上的色条。整个图标都很淡时为 null。 */
+export function vividColor(pixels: Pixels): string | null {
+  const best = most(tones(pixels), ({ tone, size }) => size * striking(chroma(tone)));
+  return best && toHex(best.tone);
+}
+
+/** 图标里的各类颜色与所占的比例。零星几个像素多半是描边混出来的，不算。 */
+function tones(pixels: Pixels): { tone: Lab; size: number }[] {
+  const all = candidates(pixels);
+  return families(all)
+    .map((family) => ({ tone: bright(family), size: family.length / all.length }))
+    .filter(({ size }) => size >= 0.015);
+}
+const chroma = ([, a, b]: Lab): number => Math.hypot(a, b);
+const striking = (vivid: number): number => (vivid < 0.05 ? 0 : vivid ** 2);
+
+/** 按色相归类，每一类包含色度相邻的几格。同一个像素会出现在相邻的几类里。 */
+function families(lab: readonly Lab[]): Lab[][] {
   const bins = new Map<string, Lab[]>();
   const at = (a: number, b: number) => `${a},${b}`;
   const cell = (v: number) => Math.round(v / CHROMA_STEP);
@@ -31,8 +66,7 @@ export function dominantColor(pixels: Pixels): string | null {
     if (bin) bin.push(c);
     else bins.set(key, [c]);
   }
-  let best: Lab[] = [];
-  for (const key of bins.keys()) {
+  return [...bins.keys()].map((key) => {
     const [a, b] = key.split(",").map(Number) as [number, number];
     const group: Lab[] = [];
     for (let da = -1; da <= 1; da++) {
@@ -40,13 +74,28 @@ export function dominantColor(pixels: Pixels): string | null {
         for (const c of bins.get(at(a + da, b + db)) ?? []) group.push(c);
       }
     }
-    if (group.length > best.length) best = group;
+    return group;
+  });
+}
+function most<T>(items: readonly T[], score: (item: T) => number): T | null {
+  let best: T | null = null;
+  let high = 0;
+  for (const item of items) {
+    const value = score(item);
+    if (value > high) [best, high] = [item, value];
   }
-
-  best.sort((p, q) => p[0] - q[0]);
-  const bright = best.slice(Math.floor(best.length * 0.5), Math.ceil(best.length * 0.95));
-  const mean = (i: 0 | 1 | 2) => bright.reduce((sum, c) => sum + c[i], 0) / bright.length;
-  return toHex([mean(0), mean(1), mean(2)]);
+  return best;
+}
+/** 一类颜色里偏亮的一半的平均。 */
+function bright(family: readonly Lab[]): Lab {
+  const sorted = family.toSorted((p, q) => p[0] - q[0]);
+  const upper = sorted.slice(Math.floor(sorted.length * 0.5), Math.ceil(sorted.length * 0.95));
+  const mean = (i: 0 | 1 | 2) => upper.reduce((sum, c) => sum + c[i], 0) / upper.length;
+  return [mean(0), mean(1), mean(2)];
+}
+function isGreen(tone: Lab): boolean {
+  const hue = (Math.atan2(tone[2], tone[1]) * 180) / Math.PI;
+  return hue > 108 && hue < 195 && chroma(tone) > 0.03;
 }
 
 /** 去掉透明像素、轮廓和深色线条后剩下的像素。剩得太少说明物件本来就细或暗，逐步放宽。 */

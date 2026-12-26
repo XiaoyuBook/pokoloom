@@ -180,6 +180,39 @@ fn per_call_byte_limit_refuses_oversized_icons_without_charging_pack_budget() {
         4 * 1024 * 1024
     );
 
+    // 略大于 32 MiB 的稀疏文件配更大的 max_bytes，仍须受全局 MAX_FILE_BYTES 硬限约束返回 file_too_large。
+    let sparse_over = fs::File::create(base.join("pack/sparse_over.bin")).unwrap();
+    sparse_over.set_len(MAX_FILE_BYTES + 1).unwrap();
+    let sparse_exact = fs::File::create(base.join("pack/sparse_exact.bin")).unwrap();
+    sparse_exact.set_len(MAX_FILE_BYTES).unwrap();
+    let large_budget = AssetPack::with_limits(
+        &base.join("pack"),
+        Limits {
+            files: 4,
+            bytes: MAX_FILE_BYTES * 2,
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        large_budget
+            .read_bounded("sparse_over.bin", MAX_FILE_BYTES + 1024)
+            .map(|b| b.len()),
+        Err("file_too_large")
+    );
+    assert_eq!(
+        large_budget
+            .read_bounded("sparse_over.bin", u64::MAX)
+            .map(|b| b.len()),
+        Err("file_too_large")
+    );
+    assert_eq!(
+        large_budget
+            .read_bounded("sparse_exact.bin", MAX_FILE_BYTES + 1024)
+            .unwrap()
+            .len() as u64,
+        MAX_FILE_BYTES
+    );
+
     // 穷举边界（文件大小、调用上限、剩余包预算）：结果与零配额损耗属性始终成立。
     let tiny_path = base.join("pack/probe.png");
     let ok_path = base.join("pack/ok.bin");

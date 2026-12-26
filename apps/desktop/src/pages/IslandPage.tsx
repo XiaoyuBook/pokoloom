@@ -67,7 +67,7 @@ export function IslandPage({ files }: { files: WorkspaceState }) {
           disabled={waiting}
           onClick={() => void files.newPlan()}
         >
-          新建空白规划
+          新建规划
         </button>
       </section>
     );

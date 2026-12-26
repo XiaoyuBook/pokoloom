@@ -60,7 +60,7 @@ export interface WorkspaceState extends EditorState {
   /** 没有成功时返回原因；用户在提示里选择返回时算取消。 */
   open: (kind: FileKind) => Promise<Notice | undefined>;
   save: (input?: string | { text: string; revision: number }) => Promise<Notice | undefined>;
-  /** 放下当前蓝图，改为编辑这份新规划。不传时用当前目录新建空白规划。 */
+  /** 放下当前蓝图，改为编辑这份新规划。不传时用当前目录在示意小岛上新建。 */
   newPlan: (plan?: Plan) => Promise<Notice | undefined>;
   chooseAssetPack: () => Promise<Notice | undefined>;
   /** 换回默认外观，下次启动也不再读取。 */

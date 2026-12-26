@@ -8,9 +8,12 @@ import {
   tile,
   vec,
 } from "../src";
+import { hamlet } from "./hamlet";
 
 export const SCENES = {
-  empty: "空岛",
+  hamlet: "小岛上的村庄",
+  island: "示意小岛",
+  empty: "空平台",
   village: "有建筑",
   site: "有现场核对结果（模拟）",
   stress: "20,000 个方块",
@@ -19,6 +22,8 @@ export type SceneName = keyof typeof SCENES;
 
 export function buildScene(name: SceneName, catalog: Catalog): EditorSession {
   if (name === "stress") return stress(catalog);
+  if (name === "island") return EditorSession.island(catalog);
+  if (name === "hamlet") return hamlet(catalog);
   const session = EditorSession.empty(catalog, vec(24, 8, 24));
   if (name !== "empty") village(session);
   if (name === "site") session.setSite(SITE);

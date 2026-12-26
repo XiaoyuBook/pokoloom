@@ -1,6 +1,9 @@
 import { type KeyboardEvent, useEffect, useMemo, useRef, useState } from "react";
 import { ROTATIONS, type EditorSession, type IconStore, type Limits, type Placeable } from "../core";
-import { AssetIcon, Footprint, footprintThumbnail, useVisibleRows } from "../icons";
+import { footprintThumbnail, useVisibleRows } from "../icons";
+import type { IslandView } from "../render/IslandView";
+import { Icon } from "./Icon";
+import { ItemPicture } from "./ItemPicture";
 import { useSession } from "./useSession";
 
 export { footprintThumbnail };
@@ -19,10 +22,11 @@ export function fitsLimits(p: Placeable, limits: Limits): boolean {
 interface Props {
   session: EditorSession;
   icons: IconStore | null;
+  view: IslandView | null;
   onChoose: () => void;
 }
 
-export function Palette({ session, icons, onChoose }: Props) {
+export function Palette({ session, icons, view, onChoose }: Props) {
   const catalog = useSession(session, (s) => s.plan.catalog);
   const limits = useSession(session, (s) => s.plan.limits);
   const chosen = useSession(session, (s) => (s.tool === "select" ? null : s.placeableId));
@@ -94,22 +98,25 @@ export function Palette({ session, icons, onChoose }: Props) {
             restart();
           }}
         />
-        <select
-          className="pl-input"
-          aria-label="分类"
-          value={category}
-          onChange={(e) => {
-            setCategory(e.target.value);
-            restart();
-          }}
-        >
-          <option value="">全部分类（{catalog.placeables.size}）</option>
-          {[...groups].map(([name, items]) => (
-            <option key={name} value={name}>
-              {name}（{items.length}）
-            </option>
-          ))}
-        </select>
+        <div className="pl-select">
+          <select
+            className="pl-input"
+            aria-label="分类"
+            value={category}
+            onChange={(e) => {
+              setCategory(e.target.value);
+              restart();
+            }}
+          >
+            <option value="">全部分类（{catalog.placeables.size}）</option>
+            {[...groups].map(([name, items]) => (
+              <option key={name} value={name}>
+                {name}（{items.length}）
+              </option>
+            ))}
+          </select>
+          <Icon name="down" />
+        </div>
         <p className="pl-muted" role="status">
           {found.length > 0
             ? `${found.length.toLocaleString("en")} 种物件`
@@ -144,9 +151,7 @@ export function Palette({ session, icons, onChoose }: Props) {
                     onChoose();
                   }}
                 >
-                  <AssetIcon icons={icons} assetKey={p.assetKey}>
-                    <Footprint size={p.size} />
-                  </AssetIcon>
+                  <ItemPicture placeable={p} icons={icons} view={view} />
                   <span className="pl-item-text">
                     <span className="pl-item-name">{p.name}</span>
                     <span className="pl-item-info pl-num">

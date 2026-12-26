@@ -1848,3 +1848,37 @@ fn the_content_policy_stays_minimal() {
     });
     assert_eq!(config["app"]["security"]["csp"], expected);
 }
+
+/// `main.rs` 必须把 `max_bytes` 传给 `read_bounded`，并在启动时用应用数据目录调用 `remember_in`。
+#[test]
+fn main_wires_asset_pack_byte_limit_and_recent_storage() {
+    let main = source("src/main.rs");
+
+    let (_, read_cmd_rest) = main
+        .split_once("async fn read_asset_pack_file(")
+        .expect("main.rs 缺少 read_asset_pack_file");
+    let (read_cmd_body, _) = read_cmd_rest
+        .split_once("\n#[tauri::command]")
+        .expect("read_asset_pack_file 边界异常");
+    assert!(
+        read_cmd_body.contains("max_bytes: Option<u64>"),
+        "read_asset_pack_file 缺少 max_bytes: Option<u64> 参数"
+    );
+    assert!(
+        read_cmd_body.contains("match max_bytes")
+            && read_cmd_body.contains("read_bounded(&path, limit)"),
+        "read_asset_pack_file 未把 max_bytes 传给 current.read_bounded"
+    );
+
+    let (_, main_body) = main
+        .split_once("fn main() {")
+        .expect("main.rs 缺少 fn main()");
+    let (_, setup_rest) = main_body
+        .split_once(".setup(|")
+        .expect("main() 缺少 .setup(...)");
+    let (setup_body, _) = setup_rest.split_once("Ok(())").expect("setup 闭包边界异常");
+    assert!(
+        setup_body.contains("app_local_data_dir()") && setup_body.contains(".remember_in("),
+        "main() 的 setup 未用 app_local_data_dir 调用 remember_in"
+    );
+}

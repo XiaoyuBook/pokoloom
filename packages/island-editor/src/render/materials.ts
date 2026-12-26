@@ -1,7 +1,32 @@
-import { type Color, type DataTexture, DoubleSide, ShaderMaterial, Vector2 } from "three";
+import {
+  Color,
+  type DataTexture,
+  DoubleSide,
+  GreaterDepth,
+  LessEqualDepth,
+  ShaderMaterial,
+  Vector2,
+} from "three";
+
+/**
+ * 画面里标记的颜色。画面始终是白天，不随界面的深浅主题变化；
+ * 样式表里的图例（`--pl-mark-*`）与这里保持一致。
+ */
+export const MARK = {
+  plan: "#d96a00",
+  confirmed: "#00705a",
+  selected: "#ffffff",
+  danger: "#e0313a",
+  ok: "#ffffff",
+  shade: "#23404a",
+} as const;
 
 /** 物件外框的样式，写入实例颜色的 r 通道。 */
-export const FRAME = { plan: 0, confirmed: 1, selected: 2 } as const;
+export const FRAME = {
+  plan: new Color(0, 0, 0),
+  confirmed: new Color(1, 0, 0),
+  selected: new Color(2, 0, 0),
+} as const;
 
 const FRAME_VERTEX = /* glsl */ `
   varying vec3 vAt;
@@ -12,20 +37,28 @@ const FRAME_VERTEX = /* glsl */ `
     vSize = vec3(length(instanceMatrix[0]), length(instanceMatrix[1]), length(instanceMatrix[2]));
     vAt = position * vSize;
     vNormalLocal = normal;
-    #ifdef USE_INSTANCING_COLOR
-      vStyle = instanceColor.r;
-    #else
-      vStyle = 0.0;
-    #endif
+    vStyle = instanceColor.r;
     // 略微外扩，避免与模型表面重合闪烁。
-    vec3 grown = position + (position - 0.5) * 0.008 / vSize;
+    vec3 grown = position + (position - 0.5) * 0.012 / vSize;
     gl_Position = projectionMatrix * modelViewMatrix * instanceMatrix * vec4(grown, 1.0);
+  }
+`;
+/** 面内坐标、面的尺寸，以及离最近一条边有几个像素。 */
+const FACE = /* glsl */ `
+  varying vec3 vAt;
+  varying vec3 vSize;
+  varying vec3 vNormalLocal;
+  void face(out vec2 at, out vec2 size, out vec2 px) {
+    vec3 n = abs(vNormalLocal);
+    at = n.x > 0.5 ? vAt.zy : n.y > 0.5 ? vAt.xz : vAt.xy;
+    size = n.x > 0.5 ? vSize.zy : n.y > 0.5 ? vSize.xz : vSize.xy;
+    px = max(fwidth(at), 1e-5);
   }
 `;
 
 /**
  * 沿用施工图画法：计划是虚线框，现场已确认是实线框加顶面角标，
- * 选中是加粗亮框。三者不只靠颜色区分。
+ * 选中是加粗亮框。三者不只靠颜色区分。线外侧衬一道深色，亮的草地上也看得清。
  */
 export function frameMaterial(): ShaderMaterial {
   return new ShaderMaterial({
@@ -34,23 +67,26 @@ export function frameMaterial(): ShaderMaterial {
     polygonOffset: true,
     polygonOffsetFactor: -1,
     polygonOffsetUnits: -1,
-    uniforms: { plan: { value: null }, confirmed: { value: null }, selected: { value: null } },
+    uniforms: {
+      plan: { value: new Color(MARK.plan) },
+      confirmed: { value: new Color(MARK.confirmed) },
+      selected: { value: new Color(MARK.selected) },
+      shade: { value: new Color(MARK.shade) },
+    },
     vertexShader: FRAME_VERTEX,
     fragmentShader: /* glsl */ `
       uniform vec3 plan;
       uniform vec3 confirmed;
       uniform vec3 selected;
-      varying vec3 vAt;
-      varying vec3 vSize;
-      varying vec3 vNormalLocal;
+      uniform vec3 shade;
       varying float vStyle;
+      ${FACE}
       void main() {
-        vec3 n = abs(vNormalLocal);
-        vec2 at = n.x > 0.5 ? vAt.zy : n.y > 0.5 ? vAt.xz : vAt.xy;
-        vec2 size = n.x > 0.5 ? vSize.zy : n.y > 0.5 ? vSize.xz : vSize.xy;
-        vec2 px = max(fwidth(at), 1e-5);
+        vec2 at, size, px;
+        face(at, size, px);
         vec2 edge = min(at, size - at) / px;
-        float width = vStyle > 1.5 ? 2.6 : vStyle > 0.5 ? 1.6 : 1.1;
+        // 离得远时线也细，不把小方块整个盖住。
+        float width = vStyle > 1.5 ? clamp(0.07 / max(px.x, px.y), 1.1, 3.2) : vStyle > 0.5 ? 2.0 : 1.6;
         vec2 line = 1.0 - smoothstep(width - 0.6, width + 0.6, edge);
         if (vStyle < 0.5) {
           // 太远时虚线会闪烁，过渡成连续细线。
@@ -59,49 +95,17 @@ export function frameMaterial(): ShaderMaterial {
         }
         float alpha = max(line.x, line.y);
         float cell = min(1.0 / px.x, 1.0 / px.y);
-        alpha *= vStyle > 1.5 ? 1.0 : smoothstep(3.0, 14.0, cell) * (vStyle > 0.5 ? 0.95 : 0.55);
+        alpha *= vStyle > 1.5 ? 1.0 : smoothstep(3.0, 14.0, cell) * (vStyle > 0.5 ? 0.95 : 0.8);
         if (vStyle > 0.5 && vStyle < 1.5 && vNormalLocal.y > 0.5) {
           alpha = max(alpha, step(at.x + at.y, 0.34));
         }
-        if (vStyle > 1.5) alpha = max(alpha, 0.16);
-        if (alpha < 0.01) discard;
-        gl_FragColor = vec4(vStyle > 1.5 ? selected : vStyle > 0.5 ? confirmed : plan, alpha);
-        #include <colorspace_fragment>
-      }
-    `,
-  });
-}
-
-/** 预览与冲突标记：合法为淡色实框，非法叠加交叉斜线。 */
-export function markerMaterial(color: Color, options: { hatch: boolean; fill: number }) {
-  return new ShaderMaterial({
-    transparent: true,
-    depthWrite: false,
-    depthTest: !options.hatch,
-    uniforms: {
-      color: { value: color },
-      hatch: { value: options.hatch ? 1 : 0 },
-      fill: { value: options.fill },
-    },
-    vertexShader: FRAME_VERTEX,
-    fragmentShader: /* glsl */ `
-      uniform vec3 color;
-      uniform float hatch;
-      uniform float fill;
-      varying vec3 vAt;
-      varying vec3 vSize;
-      varying vec3 vNormalLocal;
-      void main() {
-        vec3 n = abs(vNormalLocal);
-        vec2 at = n.x > 0.5 ? vAt.zy : n.y > 0.5 ? vAt.xz : vAt.xy;
-        vec2 size = n.x > 0.5 ? vSize.zy : n.y > 0.5 ? vSize.xz : vSize.xy;
-        vec2 edge = min(at, size - at) / max(fwidth(at), 1e-5);
-        float alpha = max(fill, 1.0 - smoothstep(1.6, 2.8, min(edge.x, edge.y)));
-        if (hatch > 0.5) {
-          vec2 d = vec2(at.x + at.y, at.x - at.y) * 2.0;
-          vec2 l = abs(fract(d) - 0.5) / max(fwidth(d), 1e-5);
-          alpha = max(alpha, 0.85 * (1.0 - smoothstep(0.6, 1.6, min(l.x, l.y))));
+        vec3 color = vStyle > 1.5 ? selected : vStyle > 0.5 ? confirmed : plan;
+        if (vStyle > 1.5) {
+          float under = 0.55 * (1.0 - smoothstep(width + 0.6, width * 1.5 + 0.9, min(edge.x, edge.y)));
+          color = mix(shade, color, max(alpha, 1.0 - step(0.01, under)));
+          alpha = max(max(alpha, under), 0.2);
         }
+        if (alpha < 0.01) discard;
         gl_FragColor = vec4(color, alpha);
         #include <colorspace_fragment>
       }
@@ -109,7 +113,62 @@ export function markerMaterial(color: Color, options: { hatch: boolean; fill: nu
   });
 }
 
-/** 工作层网格。`cells` 每格一个像素：r 为现场状态，g 为区域。 */
+export interface MarkerOptions {
+  readonly color: string;
+  /** 面上叠加交叉斜线，表示不行。 */
+  readonly hatch?: boolean;
+  /** 面上淡淡铺一层的程度。 */
+  readonly fill: number;
+  /** 只画被挡住的部分，颜色更淡。 */
+  readonly behind?: boolean;
+}
+
+/** 预览与冲突的标记盒。 */
+export function markerMaterial({ color, hatch = false, fill, behind = false }: MarkerOptions) {
+  return new ShaderMaterial({
+    transparent: true,
+    depthWrite: false,
+    depthFunc: behind ? GreaterDepth : LessEqualDepth,
+    polygonOffset: !behind,
+    polygonOffsetFactor: -2,
+    polygonOffsetUnits: -2,
+    uniforms: {
+      color: { value: new Color(color) },
+      shade: { value: new Color(MARK.shade) },
+      hatch: { value: hatch ? 1 : 0 },
+      fill: { value: fill },
+      strength: { value: behind ? 0.32 : 1 },
+    },
+    vertexShader: FRAME_VERTEX,
+    fragmentShader: /* glsl */ `
+      uniform vec3 color;
+      uniform vec3 shade;
+      uniform float hatch;
+      uniform float fill;
+      uniform float strength;
+      ${FACE}
+      void main() {
+        vec2 at, size, px;
+        face(at, size, px);
+        vec2 edge = min(at, size - at) / px;
+        float near = min(edge.x, edge.y);
+        float width = clamp(0.055 / max(px.x, px.y), 0.9, 2.4);
+        float line = 1.0 - smoothstep(width - 0.5, width + 0.6, near);
+        if (hatch > 0.5) {
+          vec2 d = vec2(at.x + at.y, at.x - at.y) * 2.0;
+          vec2 l = abs(fract(d) - 0.5) / max(fwidth(d), 1e-5);
+          line = max(line, 0.85 * (1.0 - smoothstep(0.6, 1.6, min(l.x, l.y))));
+        }
+        float under = 0.4 * (1.0 - smoothstep(width + 0.6, width * 1.6 + 0.8, near));
+        // 白线外侧衬一道深色，再往里是淡淡的底色。
+        gl_FragColor = vec4(under > max(line, fill) ? shade : color, max(max(line, under), fill) * strength);
+        #include <colorspace_fragment>
+      }
+    `,
+  });
+}
+
+/** 工作层上每格的状态：r 为现场状态，g 为区域。 */
 export const CELL = {
   none: 0,
   unknown: 1,
@@ -119,20 +178,20 @@ export const CELL = {
   mustBeEmpty: 2,
 } as const;
 
-export function gridMaterial(size: Vector2, cells: DataTexture): ShaderMaterial {
+/** 工作层的网格与每格的现场状态。`cells` 每格一个像素。 */
+export function layerMaterial(): ShaderMaterial {
   return new ShaderMaterial({
     transparent: true,
     depthWrite: false,
     side: DoubleSide,
     uniforms: {
-      size: { value: size },
-      cells: { value: cells },
-      minor: { value: null },
-      major: { value: null },
-      muted: { value: null },
-      confirmed: { value: null },
-      surface: { value: null },
-      veil: { value: 0 },
+      size: { value: new Vector2(1, 1) },
+      cells: { value: null as DataTexture | null },
+      line: { value: new Color("#ffffff") },
+      ink: { value: new Color(MARK.shade) },
+      confirmed: { value: new Color(MARK.confirmed) },
+      /** 按层放置时画出格线，并衬一层底色把下面压暗一点。 */
+      gridded: { value: 1 },
     },
     vertexShader: /* glsl */ `
       varying vec2 vAt;
@@ -146,12 +205,10 @@ export function gridMaterial(size: Vector2, cells: DataTexture): ShaderMaterial 
       varying vec2 vAt;
       uniform vec2 size;
       uniform sampler2D cells;
-      uniform vec3 minor;
-      uniform vec3 major;
-      uniform vec3 muted;
+      uniform vec3 line;
+      uniform vec3 ink;
       uniform vec3 confirmed;
-      uniform vec3 surface;
-      uniform float veil;
+      uniform float gridded;
       float lines(vec2 at, float spacing, float width) {
         vec2 px = max(fwidth(at), 1e-5);
         vec2 d = abs(at - spacing * floor(at / spacing + 0.5)) / px;
@@ -169,16 +226,16 @@ export function gridMaterial(size: Vector2, cells: DataTexture): ShaderMaterial 
       void main() {
         vec4 cell = floor(texture2D(cells, (floor(vAt) + 0.5) / size) * 255.0 + 0.5);
         vec2 f = fract(vAt);
-        vec4 c = vec4(surface, veil);
-        if (cell.r == 1.0) c = over(c, muted, 0.08 + 0.4 * stripes((vAt.x + vAt.y) * 2.5, 0.1));
-        if (cell.r == 3.0) c = over(c, confirmed, max(0.12, step(f.x + f.y, 0.34)));
-        if (cell.g == 1.0) c = over(c, major, 0.55 * (1.0 - smoothstep(0.13, 0.17, length(fract(vAt * 2.0) - 0.5))));
+        vec4 c = vec4(ink, 0.2 * gridded);
+        if (cell.r == 1.0) c = over(c, ink, 0.1 + 0.5 * stripes((vAt.x + vAt.y) * 2.5, 0.12));
+        if (cell.r == 3.0) c = over(c, confirmed, max(0.2, step(f.x + f.y, 0.34)));
+        if (cell.g == 1.0) c = over(c, line, 0.8 * (1.0 - smoothstep(0.13, 0.17, length(fract(vAt * 2.0) - 0.5))));
         if (cell.g == 2.0) {
           float x = min(abs(f.x - f.y), abs(f.x + f.y - 1.0));
-          c = over(c, major, 0.6 * (1.0 - smoothstep(0.03, 0.03 + fwidth(x), x)));
+          c = over(c, line, 0.85 * (1.0 - smoothstep(0.03, 0.03 + fwidth(x), x)));
         }
-        c = over(c, minor, lines(vAt, 1.0, 0.8));
-        c = over(c, major, 0.55 * lines(vAt, 5.0, 1.0));
+        c = over(c, line, 0.55 * gridded * lines(vAt, 1.0, 0.8));
+        c = over(c, line, 0.9 * gridded * lines(vAt, 8.0, 1.2));
         if (c.a < 0.004) discard;
         gl_FragColor = c;
         #include <colorspace_fragment>
