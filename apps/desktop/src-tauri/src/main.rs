@@ -7,7 +7,7 @@
 use pokoloom_desktop::capture::{self, Capture, SourceGroup, Wanted};
 use pokoloom_desktop::close::BUTTONS;
 use pokoloom_desktop::error_codes::{self, DesktopIssueCode};
-use pokoloom_desktop::gamepad::{DeviceKind, Gamepad, Mode, Release, SystemBackend, View};
+use pokoloom_desktop::gamepad::{DeviceKind, Mode, Release, SystemBackend, View};
 use pokoloom_desktop::pad::{self, Grab, Notice, Pad, PadView, SystemSource};
 use pokoloom_desktop::placement::{Screen, place};
 use pokoloom_desktop::shell::{Closing, Dialogs, Restored, Shell, Warning};

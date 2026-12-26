@@ -61,7 +61,12 @@ fn shell_with<B: Board>(rig: &Rig<B>, capture: &Capture) -> Shell {
     Shell::new(rig.gamepad.clone(), rig.pad.clone(), capture.clone())
 }
 fn shell_with_timeout<B: Board>(rig: &Rig<B>, capture: &Capture, timeout: Duration) -> Shell {
-    Shell::with_close_check_timeout(rig.gamepad.clone(), rig.pad.clone(), capture.clone(), timeout)
+    Shell::with_close_check_timeout(
+        rig.gamepad.clone(),
+        rig.pad.clone(),
+        capture.clone(),
+        timeout,
+    )
 }
 /// 可阻塞释放的模拟采集后端，用来在「手柄已停止、采集尚未释放」窗口内注入并发操作。
 struct SlowReleaseSource {

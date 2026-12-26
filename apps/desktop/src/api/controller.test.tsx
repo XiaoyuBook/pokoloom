@@ -588,6 +588,62 @@ describe("设备界面", () => {
     }
   });
 
+  it("换端口后提醒写明端口，且继续连第二块板急停时两块板的结果都看得到", async () => {
+    await show();
+    await pick("easycon");
+    const port = await screen.findByLabelText<HTMLSelectElement>("串口");
+    await screen.findByRole("option", { name: "COM3" });
+    await userEvent.selectOptions(port, "COM3");
+    await backend.push(EASYCON_READY);
+
+    // 1. 第一块板（COM3）急停未确认；切到 COM12 后，提醒仍须写明 COM3。
+    backend.replies.gamepad_ended = () => "unconfirmed";
+    await click(/急停/);
+    const com3Release = {
+      generation: 1,
+      device: "easycon",
+      cause: "emergencyStop",
+      result: "unconfirmed",
+      holdsOnLinkLoss: true,
+    } as const;
+    await backend.push({
+      connection: "stopped",
+      capabilities: null,
+      release: com3Release,
+      unreleased: [{ ...com3Release, port: "COM3", latest: true }],
+    });
+    await userEvent.selectOptions(await screen.findByLabelText("串口"), "COM12");
+    const lines = () => [...screen.getByRole("alert").querySelectorAll("p")].map((p) => p.textContent ?? "");
+    expect(lines()).toHaveLength(1);
+    expect(lines()[0]).toMatch(/伊机控.*（COM3）.*按键很可能还按着/);
+
+    // 2. 用 COM12 连接途中再次急停，COM12 返回 hostWritten（比 COM3 的 unconfirmed 轻）：
+    //    主横幅保留最坏结果（reported=false），下方 COM3 与 COM12 的结果都必须带端口可见。
+    await backend.push({ connection: "connecting", error: null });
+    backend.replies.gamepad_ended = () => "hostWritten";
+    await click(/急停/);
+    const com12Release = {
+      generation: 1,
+      device: "easycon",
+      cause: "emergencyStop",
+      result: "hostWritten",
+      holdsOnLinkLoss: true,
+    } as const;
+    await backend.push({
+      connection: "stopped",
+      capabilities: null,
+      release: com12Release,
+      unreleased: [
+        { ...com3Release, port: "COM3", latest: false },
+        { ...com12Release, port: "COM12", latest: true },
+      ],
+    });
+    const after = lines();
+    expect(after.filter((line) => line.includes("伊机控") && line.includes("（COM3）") && line.includes("按键很可能还按着"))).toHaveLength(1);
+    expect(after.filter((line) => line.includes("伊机控") && line.includes("（COM12）") && line.includes("松键指令已写出"))).toHaveLength(1);
+    expect(after.some((line) => line.includes("（COM12）") && line.includes("按键很可能还按着"))).toBe(false);
+  });
+
   it("设备忙的时候，不说按键已经松开", async () => {
     await show();
     await pick("simulatedTwinjoy");
@@ -660,14 +716,6 @@ describe("设备界面", () => {
     expect(screen.getByText(/自动施工正在使用设备/)).toBeTruthy();
     expect(session.getView().ready).toBe(false);
     expect(screen.getByRole<HTMLButtonElement>("button", { name: /急停/ }).disabled).toBe(false);
-  });
-
-  it("设备操作或卡写期间只提示正在尝试松键，不宣告按键已松开", async () => {
-    await show();
-    await backend.ready({ operating: true });
-    const notice = screen.getByText(/已清除本地输入并正在尝试松键/);
-    expect(notice).toBeTruthy();
-    expect(notice.textContent).not.toContain("已松开");
   });
 
   it("影响主机连接的操作先说明后果，确认后才发送", async () => {

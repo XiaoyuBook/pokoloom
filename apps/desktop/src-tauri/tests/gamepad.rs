@@ -282,11 +282,7 @@ fn modal_hold_abandoned_if_page_detaches_while_waiting_for_release() {
         !rig.gamepad.state().operating,
         "松键完成后新页面 operating 须为 false"
     );
-    assert_eq!(
-        rig.press(rig.epoch(), &["a"]),
-        Ok(()),
-        "新页面应可立即操作"
-    );
+    assert_eq!(rig.press(rig.epoch(), &["a"]), Ok(()), "新页面应可立即操作");
 }
 
 /// 属性测试：任意交错的 `acquire_modal_hold`（含阻塞等待中 `detach`）、重复/过旧释放与 Rust `rest`
