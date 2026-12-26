@@ -597,6 +597,33 @@ fn oversized_event_line_is_skipped_and_marks_export_incomplete() {
 }
 
 #[test]
+fn oversized_event_without_trailing_newline_marks_export_incomplete() {
+    let dir = temp_dir("oversized_event_eof");
+    let out = temp_dir("oversized_event_eof_out");
+    fs::remove_dir_all(&out).unwrap();
+    write_rgba_recording(
+        &dir,
+        &[FrameSpec {
+            generation: 1,
+            seq: 1,
+            at_ms: 10,
+        }],
+        true,
+        &[],
+    );
+    fs::write(dir.join("events.jsonl"), vec![b'x'; 20_000]).unwrap();
+    let recovery = export_window(&dir, 0, 50, &out).unwrap();
+    assert!(recovery.incomplete);
+    assert!(
+        fs::read_to_string(out.join("summary.txt"))
+            .unwrap()
+            .contains("EVENTS_TRUNCATED: true")
+    );
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&out);
+}
+
+#[test]
 fn malformed_event_encoding_and_json_mark_export_incomplete() {
     let dir = temp_dir("malformed_events");
     let out = temp_dir("malformed_events_out");
@@ -655,6 +682,63 @@ fn non_object_event_marks_export_incomplete() {
 }
 
 #[test]
+fn event_schema_whitelist_handles_unknown_and_valid_optional_values() {
+    let dir = temp_dir("event_schema");
+    let out_bad = temp_dir("event_schema_bad_out");
+    let out_good = temp_dir("event_schema_good_out");
+    fs::remove_dir_all(&out_bad).unwrap();
+    fs::remove_dir_all(&out_good).unwrap();
+    write_rgba_recording(
+        &dir,
+        &[FrameSpec {
+            generation: 1,
+            seq: 1,
+            at_ms: 10,
+        }],
+        true,
+        &[],
+    );
+    let bad = json!({
+        "schema_version": 1,
+        "seq": 1,
+        "at_ms": 10,
+        "kind": "action_accepted",
+        "action_id": 1,
+        "command": "steer",
+        "params": {"x": 1, "y": 0, "hold_ms": 20, "private": "10.0.0.1"},
+        "unknown": "dropped"
+    });
+    fs::write(dir.join("events.jsonl"), bad.to_string()).unwrap();
+    let recovery = export_window(&dir, 0, 50, &out_bad).unwrap();
+    assert!(recovery.incomplete);
+    assert!(
+        fs::read_to_string(out_bad.join("summary.txt"))
+            .unwrap()
+            .contains("EVENTS_TRUNCATED: true")
+    );
+
+    let good = [
+        json!({"schema_version":1,"seq":1,"at_ms":10,"kind":"action_rejected","command":"unknown","reason":"INVALID_COMMAND"}),
+        json!({"schema_version":1,"seq":2,"at_ms":11,"kind":"action_receipt","action_id":1,"command":"stop","params":{},"outcome":"skipped","release":null,"active_at_ms":null,"release_at_ms":null}),
+    ];
+    let mut text = good[0].to_string();
+    text.push(char::from(10));
+    text.push_str(&good[1].to_string());
+    text.push(char::from(10));
+    fs::write(dir.join("events.jsonl"), text).unwrap();
+    let recovery = export_window(&dir, 0, 50, &out_good).unwrap();
+    assert!(!recovery.incomplete);
+    assert!(
+        fs::read_to_string(out_good.join("summary.txt"))
+            .unwrap()
+            .contains("STATUS: COMPLETE")
+    );
+    let _ = fs::remove_dir_all(&dir);
+    let _ = fs::remove_dir_all(&out_bad);
+    let _ = fs::remove_dir_all(&out_good);
+}
+
+#[test]
 fn export_refuses_existing_directory_without_modifying_files() {
     let dir = temp_dir("existing_src");
     let out = temp_dir("existing_out");
@@ -693,6 +777,28 @@ fn sanitization_and_command_whitelisting_block_paths_ports_and_control_chars() {
         assert!(assert_sanitized(bad, &[]).is_err(), "{bad}");
     }
     assert!(assert_sanitized("safe\ntext component1", &[]).is_ok());
+    for safe in [
+        "172.15.0.1",
+        "172.32.0.1",
+        "8.8.8.8",
+        "10.999.0.1",
+        "torchbearer ",
+        "fe8012345678",
+    ] {
+        assert!(assert_sanitized(safe, &[]).is_ok(), "{safe}");
+    }
+    for bad in [
+        "192.168.1.10.",
+        "host=10.0.0.1:8080",
+        "(172.31.0.1)",
+        "febf::1",
+        "[fe80::1]",
+        "access_token=abc",
+        "api_key=abc",
+        "Authorization: Bearer abc",
+    ] {
+        assert!(assert_sanitized(bad, &[]).is_err(), "{bad}");
+    }
     assert!(assert_sanitized_jsonl("line1\nline2", &[]).is_err());
 
     assert_eq!(safe_command_label("COM7"), "unknown");

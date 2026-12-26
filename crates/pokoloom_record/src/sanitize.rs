@@ -135,7 +135,6 @@ pub fn assert_sanitized(text: &str, forbidden: &[&str]) -> Result<(), &'static s
         "password=",
         "secret=",
         "authorization:",
-        "bearer ",
         "cu.usb",
         "tty.usb",
     ] {
@@ -143,40 +142,53 @@ pub fn assert_sanitized(text: &str, forbidden: &[&str]) -> Result<(), &'static s
             return Err("credential or device marker");
         }
     }
+    if contains_bearer_marker(&lower) {
+        return Err("credential or device marker");
+    }
     Ok(())
 }
 
 fn contains_private_ipv4(text: &str) -> bool {
     let bytes = text.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() {
-        if !bytes[i].is_ascii_digit()
-            || (i > 0 && (bytes[i - 1].is_ascii_digit() || bytes[i - 1] == b'.'))
+    for start in 0..bytes.len() {
+        if !bytes[start].is_ascii_digit() || (start > 0 && bytes[start - 1].is_ascii_alphanumeric())
         {
-            i += 1;
             continue;
         }
-        let start = i;
-        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
-            i += 1;
+        let mut end = start;
+        while end < bytes.len() && (bytes[end].is_ascii_digit() || bytes[end] == b'.') {
+            end += 1;
         }
-        if i < bytes.len() && bytes[i].is_ascii_digit() {
-            continue;
-        }
-        let token = &text[start..i];
+        let token_end = (start..end)
+            .last()
+            .map_or(start, |i| if bytes[i] == b'.' { i } else { i + 1 });
+        let token = &text[start..token_end];
         let parts: Vec<_> = token.split('.').collect();
-        if parts.len() == 4
-            && parts.iter().all(|part| {
-                !part.is_empty() && part.len() <= 3 && part.bytes().all(|b| b.is_ascii_digit())
-            })
+        if parts.len() != 4
+            || parts
+                .iter()
+                .any(|part| part.is_empty() || part.len() > 3 || part.parse::<u8>().is_err())
         {
-            let octets: Option<Vec<u16>> = parts.iter().map(|part| part.parse().ok()).collect();
-            if let Some([a, b, ..]) = octets.as_deref()
-                && (*a == 10 || (*a == 172 && (16..=31).contains(b)) || (*a == 192 && *b == 168))
-            {
-                return true;
-            }
+            continue;
         }
+        let a = parts[0].parse::<u8>().unwrap();
+        let b = parts[1].parse::<u8>().unwrap();
+        if a == 10 || (a == 172 && (16..=31).contains(&b)) || (a == 192 && b == 168) {
+            return true;
+        }
+    }
+    false
+}
+
+fn contains_bearer_marker(text: &str) -> bool {
+    let marker = "bearer ";
+    let mut offset = 0;
+    while let Some(relative) = text[offset..].find(marker) {
+        let index = offset + relative;
+        if index == 0 || !text.as_bytes()[index - 1].is_ascii_alphanumeric() {
+            return true;
+        }
+        offset = index + marker.len();
     }
     false
 }

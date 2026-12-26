@@ -2,7 +2,10 @@
 
 use crate::{
     export::MAX_EVENT_LINE_BYTES,
-    sanitize::{assert_sanitized_jsonl, safe_command_label, sanitize_manifest_error},
+    sanitize::{
+        assert_sanitized, assert_sanitized_jsonl, forbidden_host_paths, safe_command_label,
+        sanitize_manifest_error,
+    },
 };
 use input_port::{
     cli::{
@@ -481,6 +484,15 @@ fn finalize_recording(
     timeout: Duration,
     fault_code: Option<&'static str>,
 ) -> bool {
+    finalize_recording_with_forbidden(recorder, timeout, fault_code, &[])
+}
+
+fn finalize_recording_with_forbidden(
+    recorder: BoundedRecorder,
+    timeout: Duration,
+    fault_code: Option<&'static str>,
+    forbidden: &[&str],
+) -> bool {
     let observed = recorder.observed_video();
     let mut manifest_invalid = false;
     let res = recorder.finish_bounded(timeout, |manifest| {
@@ -496,16 +508,28 @@ fn finalize_recording(
             manifest.status = SessionStatus::Failed;
         }
         manifest.error = sanitize_manifest_error(manifest.error.as_deref());
-        if let Some(conditions) = manifest.conditions.as_mut()
-            && crate::sanitize::assert_sanitized(&conditions.commit, &[]).is_err()
-        {
-            conditions.commit = "REDACTED".into();
-            manifest.status = SessionStatus::Failed;
-            manifest.error = Some("MANIFEST_COMMIT_FAILED".into());
-            manifest_invalid = true;
+        if let Some(conditions) = manifest.conditions.as_mut() {
+            for value in [
+                &mut conditions.commit,
+                &mut conditions.input_route,
+                &mut conditions.input_backend,
+                &mut conditions.video_backend,
+            ] {
+                if assert_sanitized(value, forbidden).is_err() {
+                    *value = "REDACTED".into();
+                    manifest_invalid = true;
+                }
+            }
         }
         if let Some(stats) = manifest.stats.as_mut() {
             stats.last_error = sanitize_manifest_error(stats.last_error.as_deref());
+        }
+        let serialized = serde_json::to_string(manifest).unwrap_or_default();
+        if assert_sanitized(&serialized, forbidden).is_err() {
+            manifest.conditions = None;
+            manifest.error = Some("MANIFEST_COMMIT_FAILED".into());
+            manifest.status = SessionStatus::Failed;
+            manifest_invalid = true;
         }
     });
     match res {
@@ -545,7 +569,9 @@ where
         let _ = writeln!(io::stderr(), "slow_disk_drop_threshold 必须大于 0");
         return USAGE;
     }
-    if crate::sanitize::assert_sanitized(&config.commit, &[]).is_err() {
+    let forbidden_paths = forbidden_host_paths(&[config.out.as_path()]);
+    let forbidden_refs: Vec<&str> = forbidden_paths.iter().map(String::as_str).collect();
+    if assert_sanitized_jsonl(&config.commit, &forbidden_refs).is_err() {
         let _ = writeln!(io::stderr(), "commit 含有不允许的敏感内容");
         return USAGE;
     }
@@ -580,6 +606,11 @@ where
         session_started_at_ms,
         limits: Some(config.limits_snapshot()),
     });
+    let manifest_json = serde_json::to_string(&manifest).unwrap_or_default();
+    if assert_sanitized(&manifest_json, &forbidden_refs).is_err() {
+        let _ = writeln!(io::stderr(), "录制清单含有不允许的敏感内容");
+        return USAGE;
+    }
 
     let recorder = match open_recorder(&config.out, manifest, config.recording_limits) {
         Ok(recorder) => recorder,
@@ -979,7 +1010,12 @@ where
     }
 
     let final_fault = current_fault(&fault).map(|(code, _)| code);
-    let finalize_ok = finalize_recording(recorder, config.finalize_timeout, final_fault);
+    let finalize_ok = finalize_recording_with_forbidden(
+        recorder,
+        config.finalize_timeout,
+        final_fault,
+        &forbidden_refs,
+    );
 
     if closed.release == StopResult::Unconfirmed {
         UNCONFIRMED

@@ -236,6 +236,15 @@ pub(crate) fn read_events(dir: &Path) -> io::Result<(Vec<EventLine>, bool)> {
 fn sanitize_event(mut value: serde_json::Value, truncated: &mut bool) -> Option<serde_json::Value> {
     let object = value.as_object_mut()?;
     let kind = object.get("kind")?.as_str()?.to_owned();
+    if object
+        .get("schema_version")
+        .and_then(serde_json::Value::as_u64)
+        != Some(1)
+        || !object.get("seq").is_some_and(is_u64)
+        || !object.get("at_ms").is_some_and(is_u64)
+    {
+        return None;
+    }
     let allowed: &[FieldRule] = match kind.as_str() {
         "session_start" => &[
             ("input_route", is_string),
@@ -267,6 +276,28 @@ fn sanitize_event(mut value: serde_json::Value, truncated: &mut bool) -> Option<
         "pointer_asleep_hint" => &[],
         _ => return None,
     };
+    let required: &[&str] = match kind.as_str() {
+        "session_start" => &["input_route", "input_backend", "video_backend"],
+        "first_frame" => &["frame_seq", "width", "height"],
+        "connection_closed" => &["reason", "release"],
+        "action_accepted" => &["action_id", "command", "params"],
+        "action_rejected" => &["command", "reason"],
+        "action_receipt" => &[
+            "action_id",
+            "command",
+            "params",
+            "outcome",
+            "release",
+            "active_at_ms",
+            "release_at_ms",
+        ],
+        "emergency_stop" => &["source", "triggered_at_ms"],
+        "pointer_asleep_hint" => &[],
+        _ => return None,
+    };
+    if required.iter().any(|key| !object.contains_key(*key)) {
+        return None;
+    }
     for (key, value) in object.iter() {
         let common = matches!(key.as_str(), "kind" | "schema_version" | "seq" | "at_ms");
         if common {
@@ -293,6 +324,55 @@ fn sanitize_event(mut value: serde_json::Value, truncated: &mut bool) -> Option<
     {
         return None;
     }
+    if kind == "session_start"
+        && (!matches!(
+            object
+                .get("input_route")
+                .and_then(serde_json::Value::as_str),
+            Some("controller" | "mouse")
+        ) || !matches!(
+            object
+                .get("input_backend")
+                .and_then(serde_json::Value::as_str),
+            Some("twinjoy" | "easycon" | "sim-twinjoy" | "sim-easycon")
+        ))
+    {
+        return None;
+    }
+    if kind == "action_accepted" || kind == "action_rejected" || kind == "action_receipt" {
+        let command = object
+            .get("command")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("");
+        if !matches!(
+            command,
+            "status"
+                | "steer"
+                | "pan"
+                | "nudge"
+                | "tap-place"
+                | "wait"
+                | "stop"
+                | "quit"
+                | "unknown"
+        ) {
+            return None;
+        }
+    }
+    if kind == "action_receipt"
+        && (!matches!(
+            object.get("outcome").and_then(serde_json::Value::as_str),
+            Some("completed" | "move_accepted" | "skipped" | "interrupted")
+        ) || !object.get("release").is_some_and(|v| {
+            v.is_null()
+                || matches!(
+                    v.as_str(),
+                    Some("firmware_processed" | "host_written" | "unconfirmed")
+                )
+        }))
+    {
+        return None;
+    }
     object.retain(|key, _| {
         matches!(key.as_str(), "kind" | "schema_version" | "seq" | "at_ms")
             || allowed.iter().any(|(name, _)| *name == key)
@@ -309,7 +389,7 @@ fn sanitize_params(value: &mut serde_json::Value, command: &str, truncated: &mut
         "nudge" => &[("dx", is_i64), ("dy", is_i64)],
         "tap-place" => &[("attempt_id", is_u64)],
         "wait" => &[("duration_ms", is_u64)],
-        "status" | "stop" | "quit" | "empty" => &[],
+        "status" | "stop" | "quit" | "empty" | "unknown" => &[],
         _ => return false,
     };
     for (key, item) in object.iter() {

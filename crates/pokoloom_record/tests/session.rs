@@ -100,6 +100,51 @@ fn zero_slow_disk_threshold_is_rejected_before_side_effects() {
     assert_eq!(code, input_port::cli::USAGE);
 }
 
+#[test]
+fn sensitive_config_is_rejected_before_recorder_creation() {
+    let cases = [
+        ("private_ip", "192.168.1.10", "synthetic"),
+        ("credential", "token=secret", "synthetic"),
+        ("serial", "cu.usbmodem123", "synthetic"),
+        ("video_backend", "safe", "rtsp://192.168.1.10/cam"),
+    ];
+    for (name, commit, video_backend) in cases {
+        let out = temp_out(name);
+        let mut config = base_config(out.clone(), Route::Mouse, mouse_limits());
+        config.commit = commit.into();
+        config.video_backend = video_backend;
+        let called = Arc::new(AtomicBool::new(false));
+        let video_called = Arc::clone(&called);
+        let code = run_session(
+            config,
+            move |_| {
+                video_called.store(true, Ordering::Release);
+                panic!("video opener must not run")
+            },
+            || panic!("input connector must not run"),
+            |_, _, _| panic!("recorder opener must not run"),
+            CommandSource::Commands(Vec::new()),
+            Interrupt::default(),
+        );
+        assert_eq!(code, USAGE, "{name}");
+        assert!(!called.load(Ordering::Acquire), "{name}");
+        assert!(!out.exists(), "{name}");
+    }
+    let out = temp_out("newline");
+    let mut config = base_config(out.clone(), Route::Mouse, mouse_limits());
+    config.commit = format!("abc{}injected", char::from(10));
+    let code = run_session(
+        config,
+        |_| panic!("video opener must not run"),
+        || panic!("input connector must not run"),
+        |_, _, _| panic!("recorder opener must not run"),
+        CommandSource::Commands(Vec::new()),
+        Interrupt::default(),
+    );
+    assert_eq!(code, USAGE);
+    assert!(!out.exists());
+}
+
 fn open_sim_video(fault: VideoFault) -> impl FnOnce(u64) -> Result<Box<dyn CaptureSource>, String> {
     move |generation| {
         SyntheticSource::color_bars("synthetic", generation, 32, 24, 60, fault)
