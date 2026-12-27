@@ -9,6 +9,7 @@ members = [
     "crates/vision_eval",
     "crates/loom_core",
     "crates/pokoloom_record",
+    "crates/auto_build",
 ]
 
 [workspace.package]

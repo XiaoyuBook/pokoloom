@@ -1,0 +1,8 @@
+//! 把蓝图变成施工步骤，并在逐步核对画面的前提下执行。
+//!
+//! [`plan`] 只做几何推演，不碰设备；[`sight`] 只读画面；[`run`] 把两者接到按键与视频上。
+#![forbid(unsafe_code)]
+pub mod plan;
+pub mod rig;
+pub mod run;
+pub mod sight;

@@ -1,0 +1,179 @@
+//! 用程序画出的点阵数字和色块核对读数逻辑，不含任何游戏画面。
+
+use auto_build::sight::{HEIGHT, Memory, Shot, WIDTH};
+use vision_ops::pixel::RgbaImage;
+
+const SLOT: u32 = 3;
+const INK: [u8; 3] = [60, 60, 60];
+
+struct Canvas(Vec<u8>);
+
+impl Canvas {
+    fn new() -> Self {
+        Self([245, 245, 245, 255].repeat((WIDTH * HEIGHT) as usize))
+    }
+
+    fn fill(&mut self, x: u32, y: u32, w: u32, h: u32, [r, g, b]: [u8; 3]) {
+        for y in y..y + h {
+            for x in x..x + w {
+                let i = ((y * WIDTH + x) * 4) as usize;
+                self.0[i..i + 3].copy_from_slice(&[r, g, b]);
+            }
+        }
+    }
+
+    /// 5×7 点阵数字，`(x, y)` 为左上角，每点占 2×3 像素，实画高度为 `t`。
+    fn digit(&mut self, digit: u32, x: u32, y: u32, t: u32) {
+        const FONT: [[u8; 7]; 10] = [
+            [
+                0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
+            ],
+            [
+                0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100,
+            ],
+            [
+                0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111,
+            ],
+            [
+                0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110,
+            ],
+            [
+                0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010,
+            ],
+            [
+                0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110,
+            ],
+            [
+                0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110,
+            ],
+            [
+                0b11111, 0b00001, 0b00010, 0b00100, 0b00100, 0b01000, 0b01000,
+            ],
+            [
+                0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110,
+            ],
+            [
+                0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100,
+            ],
+        ];
+        for (row, bits) in (0..).zip(FONT[digit as usize]) {
+            for col in 0..5 {
+                if bits >> (4 - col) & 1 == 1 {
+                    self.fill(x + 2 * col, y + 3 * row, 2, t, INK);
+                }
+            }
+        }
+    }
+
+    fn count(mut self, count: u32, shift: u32, t: u32) -> Self {
+        let x = 480 + 107 * SLOT;
+        if count >= 10 {
+            self.digit(count / 10, x + 11 + shift, 966 + shift, t);
+        }
+        self.digit(count % 10, x + 29 + shift, 966 + shift, t);
+        self
+    }
+
+    fn shot(self) -> Shot {
+        Shot::new(RgbaImage::new(WIDTH, HEIGHT, self.0).unwrap()).unwrap()
+    }
+}
+
+fn read(memory: &Memory, canvas: Canvas) -> Option<u32> {
+    memory.read(&canvas.shot().count_glyphs(SLOT))
+}
+
+fn taught() -> Memory {
+    let mut memory = Memory::default();
+    for n in [10, 23, 45, 67, 89] {
+        let shot = Canvas::new().count(n, 0, 3).shot();
+        assert!(memory.teach(&shot.count_glyphs(SLOT), n), "学习 {n}");
+    }
+    memory
+}
+
+#[test]
+fn every_count_is_read_exactly_even_when_shifted_or_thin() {
+    let memory = taught();
+    for n in 1..=99 {
+        for (shift, t) in [(0, 3), (1, 3), (0, 2)] {
+            let seen = read(&memory, Canvas::new().count(n, shift, t));
+            assert_eq!(seen, Some(n), "偏移 {shift}、点高 {t}");
+        }
+    }
+}
+
+/// 反例：图标描边从左侧伸进十位的范围，曾使“19”读不出来。
+#[test]
+fn outline_reaching_in_from_the_side_is_ignored() {
+    let memory = taught();
+    for n in [4, 19, 40] {
+        let mut canvas = Canvas::new().count(n, 0, 3);
+        let x = 480 + 107 * SLOT + 7;
+        canvas.fill(x, 960, 2, 34, INK);
+        canvas.fill(x, 975, 3, 2, INK);
+        assert_eq!(read(&memory, canvas), Some(n));
+    }
+}
+
+#[test]
+fn unknown_or_missing_digits_are_not_guessed() {
+    assert_eq!(
+        read(&Memory::default(), Canvas::new().count(45, 0, 3)),
+        None
+    );
+    assert_eq!(read(&taught(), Canvas::new()), None);
+}
+
+#[test]
+fn teaching_refuses_a_count_that_contradicts_what_is_known() {
+    let mut memory = taught();
+    let shot = Canvas::new().count(45, 0, 3).shot();
+    assert!(!memory.teach(&shot.count_glyphs(SLOT), 44));
+    assert!(memory.teach(&shot.count_glyphs(SLOT), 45));
+}
+
+/// 反例：碎岩、放置的动作没做完时提示行不显示，此时按键会被忽略。
+#[test]
+fn idle_hint_needs_the_lettering_not_just_brightness() {
+    let hint = |canvas: &mut Canvas| {
+        for i in 0..12 {
+            canvas.fill(760 + 30 * i, 1030, 4, 20, [255; 3]);
+        }
+    };
+    let dark = |level: u8| {
+        let mut canvas = Canvas::new();
+        canvas.fill(700, 1010, 520, 60, [level; 3]);
+        canvas
+    };
+    let mut shown = dark(90);
+    hint(&mut shown);
+    let mut memory = Memory::default();
+    let shown = shown.shot().hint_text();
+    assert_eq!(memory.shows("idle", &shown), None);
+    memory.learn_text("idle", shown.clone());
+    assert_eq!(memory.shows("idle", &shown), Some(true));
+    assert_eq!(
+        memory.shows("idle", &dark(90).shot().hint_text()),
+        Some(false)
+    );
+    // 整片发亮（对话气泡）不算。
+    assert_eq!(
+        memory.shows("idle", &dark(250).shot().hint_text()),
+        Some(false)
+    );
+}
+
+#[test]
+fn change_counts_area_not_noise() {
+    let still = Canvas::new().shot().thumb();
+    assert_eq!(still.change(&still), 0.0);
+    let mut drops = Canvas::new();
+    for i in 0..10 {
+        drops.fill(600 + 70 * i, 500, 8, 8, INK);
+    }
+    assert!(drops.shot().thumb().change(&still) < 1.0);
+    let mut block = Canvas::new();
+    block.fill(800, 450, 300, 300, INK);
+    assert!(block.shot().thumb().change(&still) > 10.0);
+}

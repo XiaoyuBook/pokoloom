@@ -24,6 +24,18 @@ dependencies = [
 ]
 
 [[package]]
+name = "auto_build"
+version = "0.1.0"
+dependencies = [
+ "input_port",
+ "loom_core",
+ "serde",
+ "serde_json",
+ "video_hub",
+ "vision_ops",
+]
+
+[[package]]
 name = "autocfg"
 version = "1.5.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"

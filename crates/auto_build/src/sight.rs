@@ -1,0 +1,456 @@
+//! 从 1080p 画面读出施工需要核对的事实：随身栏数量与手持状态、当前能力、画面变化量。
+//!
+//! 数字和文字的样子不随仓库发布，由程序在本机现场学习并存入本地配置，见 [`Memory`]。
+
+use std::collections::BTreeMap;
+use video_hub::RawFrame;
+use vision_ops::pixel::{ImageView, PixelFormat, Plane, Rect, RgbaImage};
+
+pub const WIDTH: u32 = 1920;
+pub const HEIGHT: u32 = 1080;
+
+/// 随身栏各格图标中心的横坐标间距与起点。
+const SLOT_FIRST_X: i32 = 480;
+const SLOT_STEP_X: i32 = 107;
+/// 随身栏格数。
+pub const SLOTS: u32 = 10;
+
+/// 一张完整解码的 1080p 画面。
+pub struct Shot {
+    rgba: RgbaImage,
+}
+
+impl Shot {
+    pub fn new(rgba: RgbaImage) -> Option<Self> {
+        ((rgba.width(), rgba.height()) == (WIDTH, HEIGHT)).then_some(Self { rgba })
+    }
+
+    pub fn from_raw(raw: &RawFrame) -> Option<Self> {
+        let format = match raw.pixel_format {
+            video_hub::PixelFormat::Bgra8 => PixelFormat::Bgra8,
+            video_hub::PixelFormat::Rgba8 => PixelFormat::Rgba8,
+            video_hub::PixelFormat::Gray8 => PixelFormat::Gray8,
+            video_hub::PixelFormat::Yuy2 => PixelFormat::Yuy2,
+            video_hub::PixelFormat::Nv12 => PixelFormat::Nv12,
+        };
+        let plane = |i: usize| {
+            raw.planes.get(i).map(|p| Plane {
+                offset: p.offset,
+                stride: p.stride,
+            })
+        };
+        let view = ImageView::new(
+            &raw.bytes,
+            raw.width,
+            raw.height,
+            format,
+            plane(0)?,
+            plane(1),
+        )
+        .ok()?;
+        Self::new(view.crop_rgba(Rect::full(raw.width, raw.height)).ok()?)
+    }
+
+    pub fn image(&self) -> &RgbaImage {
+        &self.rgba
+    }
+
+    fn rgb(&self, x: i32, y: i32) -> [u8; 3] {
+        let i = (y as usize * WIDTH as usize + x as usize) * 4;
+        let b = &self.rgba.bytes()[i..i + 3];
+        [b[0], b[1], b[2]]
+    }
+
+    /// 随身栏底板完整可见。对话框、背包或残缺画面都会使它不成立。
+    pub fn pouch_visible(&self) -> bool {
+        // 取各格之间的空隙，避开图标、数字和选中高亮。
+        let spots = (0..SLOTS as i32 - 1).map(|i| SLOT_FIRST_X + SLOT_STEP_X * i + 54);
+        let plain = |x: i32| {
+            [930, 960].into_iter().all(|y| {
+                let p = self.rgb(x, y);
+                p.iter().all(|&v| v > 215) && spread(p) < 24
+            })
+        };
+        spots.filter(|&x| plain(x)).count() >= 7
+    }
+
+    /// 橙色箭头所指的格，从 0 起。
+    pub fn selected_slot(&self) -> Option<u32> {
+        let orange = |slot: i32| {
+            let cx = SLOT_FIRST_X + SLOT_STEP_X * slot;
+            let mut hits = 0;
+            for y in 860..900 {
+                for x in cx - 24..cx + 24 {
+                    let [r, g, b] = self.rgb(x, y);
+                    if r > 225 && (90..225).contains(&g) && b < 110 {
+                        hits += 1;
+                    }
+                }
+            }
+            hits
+        };
+        let (hits, slot) = (0..SLOTS as i32).map(|s| (orange(s), s)).max()?;
+        (hits > 150).then_some(slot as u32)
+    }
+
+    fn mask(&self, area: Rect, ink: Ink) -> Mask {
+        let mut bits = Vec::with_capacity((area.width * area.height) as usize);
+        for y in area.y..area.y + area.height {
+            for x in area.x..area.x + area.width {
+                let p = self.rgb(x as i32, y as i32);
+                bits.push(match ink {
+                    Ink::Dark => p.iter().all(|&v| v < 135) && spread(p) < 45,
+                    Ink::White => p.iter().all(|&v| v > 205),
+                });
+            }
+        }
+        Mask {
+            width: area.width,
+            bits,
+        }
+    }
+
+    /// 某格右下角数量的两个数位，左为十位。
+    pub fn count_glyphs(&self, slot: u32) -> [Mask; 2] {
+        let x = (SLOT_FIRST_X + SLOT_STEP_X * slot as i32) as u32;
+        // 随身栏上沿微弯，数字高度随格变化不超过几个像素，由匹配时的平移容差吸收。
+        [x + 7, x + 25].map(|x| self.mask(rect(x, 960, 20, 34), Ink::Dark))
+    }
+
+    /// 右下角当前能力名称。
+    pub fn ability_text(&self) -> Mask {
+        self.mask(rect(1630, 1018, 190, 38), Ink::Dark)
+    }
+
+    /// 随身栏下方的按键提示。手持方块且能接受下一个操作时才显示固定的那一行。
+    pub fn hint_text(&self) -> Mask {
+        self.mask(rect(730, 1022, 450, 36), Ink::White)
+    }
+
+    /// 指定格的黄色底盘是否点亮。格里有方块且点亮时，表示正拿在手里。
+    pub fn slot_lit(&self, slot: u32) -> bool {
+        const N: i32 = 24;
+        let cx = (SLOT_FIRST_X + SLOT_STEP_X * slot as i32) as f32;
+        let yellow = (0..N)
+            .filter(|i| {
+                let a = (*i as f32 * 360.0 / N as f32).to_radians();
+                let (x, y) = (cx + 40.0 * a.cos(), 950.0 + 40.0 * a.sin());
+                let [r, g, b] = self.rgb(x as i32, y as i32);
+                r > 225 && g > 200 && b < 120
+            })
+            .count();
+        yellow as i32 * 3 > N
+    }
+
+    /// 能力盘上方黄色能量弧剩余的比例，0 到 1。
+    pub fn energy(&self) -> f32 {
+        const N: i32 = 60;
+        let yellow = (0..=N)
+            .filter(|i| {
+                let a = (-51.0 + 102.0 * *i as f32 / N as f32).to_radians();
+                let (x, y) = (1722.0 + 157.0 * a.sin(), 1005.0 - 157.0 * a.cos());
+                let [r, g, b] = self.rgb(x as i32, y as i32);
+                r > 200 && g > 140 && b < 120
+            })
+            .count();
+        yellow as f32 / (N + 1) as f32
+    }
+
+    /// 供判断角色是否移动的八分之一灰度图。
+    pub fn thumb(&self) -> Thumb {
+        let mut px = vec![0.0; TW * TH];
+        for (i, v) in px.iter_mut().enumerate() {
+            let (x, y) = ((i % TW * TS) as i32, (i / TW * TS) as i32);
+            let mut sum = 0;
+            for dy in 0..TS as i32 {
+                for dx in 0..TS as i32 {
+                    sum += self
+                        .rgb(x + dx, y + dy)
+                        .iter()
+                        .map(|&v| u32::from(v))
+                        .sum::<u32>();
+                }
+            }
+            *v = sum as f32 / (3 * TS * TS) as f32;
+        }
+        Thumb(px)
+    }
+}
+
+fn spread(p: [u8; 3]) -> u8 {
+    p.iter().max().unwrap() - p.iter().min().unwrap()
+}
+
+#[derive(Clone, Copy)]
+#[allow(dead_code)]
+enum Ink {
+    Dark,
+    White,
+}
+
+/// 二值小图。
+#[derive(Clone, Debug, Eq, PartialEq, serde::Deserialize, serde::Serialize)]
+pub struct Mask {
+    width: u32,
+    bits: Vec<bool>,
+}
+
+impl Mask {
+    /// 白字 `self` 是否出现在 `seen` 里。背景偏亮时逐点重合率会下降，
+    /// 因此分开看：字的位置要亮，其余位置不能也大片发亮。
+    pub fn lettering_in(&self, seen: &Self) -> bool {
+        if self.width != seen.width || self.bits.len() != seen.bits.len() {
+            return false;
+        }
+        let (mut on, mut lit, mut off, mut glare) = (0, 0, 0, 0);
+        for (&a, &b) in self.bits.iter().zip(&seen.bits) {
+            if a {
+                on += 1;
+                lit += i32::from(b);
+            } else {
+                off += 1;
+                glare += i32::from(b);
+            }
+        }
+        on > 0 && lit * 100 >= on * 85 && glare * 100 <= off * 40
+    }
+
+    /// 数字相似度，0 到 2：逐点重合分得清 6 与 8，笔画覆盖经得起明暗变化，两者相加。
+    pub fn digit_score(&self, other: &Self) -> f32 {
+        let (a, b) = (self.inner(), other.inner());
+        a.likeness(&b) + a.strokes_alike(&b)
+    }
+
+    /// 去掉碰到边框的连通块：图标描边和相邻数位会从边上伸进来，数字本身不碰边。
+    fn inner(&self) -> Self {
+        let (w, h) = (self.width as usize, self.bits.len() / self.width as usize);
+        let mut bits = self.bits.clone();
+        let mut edge: Vec<(usize, usize)> = (0..h)
+            .flat_map(|y| [(0, y), (w - 1, y)])
+            .chain((0..w).flat_map(|x| [(x, 0), (x, h - 1)]))
+            .collect();
+        while let Some((x, y)) = edge.pop() {
+            if !std::mem::take(&mut bits[y * w + x]) {
+                continue;
+            }
+            for ny in y.saturating_sub(1)..(y + 2).min(h) {
+                for nx in x.saturating_sub(1)..(x + 2).min(w) {
+                    edge.push((nx, ny));
+                }
+            }
+        }
+        Self {
+            width: self.width,
+            bits,
+        }
+    }
+
+    /// 两个数字的笔画互相覆盖的程度：允许数像素平移，且每一笔允许偏一像素。
+    ///
+    /// 笔画只有两三像素宽，逐点重合会因轻微明暗变化骤降。取两个方向中较差的一个，
+    /// 避免笔画少的数字被笔画多的数字包含。
+    fn strokes_alike(&self, other: &Self) -> f32 {
+        if self.width != other.width || self.bits.len() != other.bits.len() {
+            return 0.0;
+        }
+        let (w, h) = (
+            self.width as i32,
+            (self.bits.len() / self.width as usize) as i32,
+        );
+        let near = |m: &Self, x: i32, y: i32| {
+            (-1..=1).any(|dy| {
+                (-1..=1).any(|dx| {
+                    let (x, y) = (x + dx, y + dy);
+                    (0..w).contains(&x) && (0..h).contains(&y) && m.bits[(y * w + x) as usize]
+                })
+            })
+        };
+        let covered = |a: &Self, b: &Self, sx: i32, sy: i32| {
+            let (mut hit, mut n) = (0, 0);
+            // 平移后移出边界的一圈不参与比较。
+            for y in 3..h - 3 {
+                for x in 2..w - 2 {
+                    if a.bits[(y * w + x) as usize] {
+                        n += 1;
+                        hit += i32::from(near(b, x + sx, y + sy));
+                    }
+                }
+            }
+            if n == 0 {
+                None
+            } else {
+                Some(hit as f32 / n as f32)
+            }
+        };
+        let mut best = 0.0_f32;
+        for dy in -3..=3 {
+            for dx in -2..=2 {
+                best = best.max(
+                    match (covered(self, other, dx, dy), covered(other, self, -dx, -dy)) {
+                        (Some(a), Some(b)) => a.min(b),
+                        (None, None) => 1.0,
+                        _ => 0.0,
+                    },
+                );
+            }
+        }
+        best
+    }
+
+    /// 允许数像素平移后的最大重合度（交并比），两图都空时为 1。
+    pub fn likeness(&self, other: &Self) -> f32 {
+        if self.width != other.width || self.bits.len() != other.bits.len() {
+            return 0.0;
+        }
+        let (w, h) = (
+            self.width as i32,
+            (self.bits.len() / self.width as usize) as i32,
+        );
+        let mut best = 0.0_f32;
+        for dy in -3..=3 {
+            for dx in -2..=2 {
+                let (mut both, mut any) = (0, 0);
+                // 平移后移出边界的一圈不参与比较。
+                for y in 3..h - 3 {
+                    for x in 2..w - 2 {
+                        let a = self.bits[(y * w + x) as usize];
+                        let b = other.bits[((y + dy) * w + x + dx) as usize];
+                        both += i32::from(a && b);
+                        any += i32::from(a || b);
+                    }
+                }
+                best = best.max(if any == 0 {
+                    1.0
+                } else {
+                    both as f32 / any as f32
+                });
+            }
+        }
+        best
+    }
+
+    pub fn ink(&self) -> usize {
+        self.bits.iter().filter(|b| **b).count()
+    }
+}
+
+/// 现场学到的数字与文字。只保存在本机，不进仓库。
+#[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
+pub struct Memory {
+    digits: BTreeMap<u8, Mask>,
+    texts: BTreeMap<String, Mask>,
+}
+
+/// 一位数时十位露出的图标边角，按一种单独的样子记。
+const BLANK: u8 = 10;
+const SAME_DIGIT: f32 = 1.1;
+const DIGIT_LEAD: f32 = 0.15;
+const SAME_TEXT: f32 = 0.7;
+
+impl Memory {
+    /// 最像且明显领先于其他数字时才给出读数。
+    fn digit(&self, glyph: &Mask) -> Option<u8> {
+        if glyph.inner().ink() < 12 {
+            return Some(BLANK);
+        }
+        let mut scores: Vec<_> = self
+            .digits
+            .iter()
+            .map(|(d, m)| (m.digit_score(glyph), *d))
+            .collect();
+        scores.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let (top, digit) = *scores.first()?;
+        let next = scores.get(1).map_or(0.0, |s| s.0);
+        (top >= SAME_DIGIT && top - next >= DIGIT_LEAD).then_some(digit)
+    }
+
+    /// 读出一位或两位数。任一数位认不出时返回 `None`。
+    pub fn read(&self, glyphs: &[Mask; 2]) -> Option<u32> {
+        let ones = self.digit(&glyphs[1]).filter(|&d| d != BLANK)?;
+        let tens = self.digit(&glyphs[0])?;
+        let tens = if tens == BLANK { 0 } else { tens };
+        Some(u32::from(tens) * 10 + u32::from(ones))
+    }
+
+    /// 在已知真实数量时补学未见过的数字。与已学内容矛盾时拒绝，返回是否一致。
+    pub fn teach(&mut self, glyphs: &[Mask; 2], count: u32) -> bool {
+        if !(1..=99).contains(&count) {
+            return false;
+        }
+        let tens = if count < 10 {
+            BLANK
+        } else {
+            (count / 10) as u8
+        };
+        for (glyph, digit) in glyphs.iter().zip([tens, (count % 10) as u8]) {
+            if digit == BLANK {
+                if self.digit(glyph) != Some(BLANK) {
+                    return false;
+                }
+                continue;
+            }
+            match self.digits.get(&digit) {
+                Some(known) if known.digit_score(glyph) >= SAME_DIGIT => {}
+                Some(_) => return false,
+                None => {
+                    // 学新数字的前提是它与每个已学数字都不同，否则多半是画面没有变化。
+                    if glyph.inner().ink() < 30
+                        || self.digits.values().any(|m| m.likeness(glyph) >= 0.85)
+                    {
+                        return false;
+                    }
+                    self.digits.insert(digit, glyph.clone());
+                }
+            }
+        }
+        true
+    }
+
+    pub fn learn_text(&mut self, name: &str, mask: Mask) {
+        self.texts.insert(name.into(), mask);
+    }
+
+    /// 画面是否显示学过的提示行。没有学过时返回 `None`。
+    pub fn shows(&self, name: &str, hint: &Mask) -> Option<bool> {
+        Some(self.texts.get(name)?.lettering_in(hint))
+    }
+
+    /// 与学过的文字比较。没有学过时返回 `None`。
+    pub fn is_text(&self, name: &str, mask: &Mask) -> Option<bool> {
+        Some(self.texts.get(name)?.likeness(mask) >= SAME_TEXT)
+    }
+}
+
+const TS: usize = 8;
+const TW: usize = WIDTH as usize / TS;
+const TH: usize = HEIGHT as usize / TS;
+
+/// 缩略灰度图。
+pub struct Thumb(Vec<f32>);
+
+impl Thumb {
+    /// 角色周围明显变化的面积百分比。
+    ///
+    /// 镜头跟随有缓冲，有时平移一格画面几乎不动、只有角色和预览框移动，因此看变化面积而非整体平移；
+    /// 雨滴等细小变化只占很少面积。
+    pub fn change(&self, other: &Self) -> f32 {
+        let (mut hits, mut n) = (0, 0);
+        for y in 36..106 {
+            for x in 60..172 {
+                let i = y * TW + x;
+                hits += i32::from((self.0[i] - other.0[i]).abs() > 9.0);
+                n += 1;
+            }
+        }
+        100.0 * hits as f32 / n as f32
+    }
+}
+
+const fn rect(x: u32, y: u32, width: u32, height: u32) -> Rect {
+    Rect {
+        x,
+        y,
+        width,
+        height,
+    }
+}
