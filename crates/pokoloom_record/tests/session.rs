@@ -1265,6 +1265,9 @@ struct GatedFaultVideoSource {
     link: SimLink<SimEasyCon>,
     triggered: bool,
     disconnect: bool,
+    /// 触发后每次读取都收到一帧残缺画面。
+    truncated: bool,
+    rejected: u64,
 }
 impl CaptureSource for GatedFaultVideoSource {
     fn next_frame(
@@ -1275,6 +1278,7 @@ impl CaptureSource for GatedFaultVideoSource {
             self.triggered = true;
         }
         if self.triggered {
+            self.rejected += u64::from(self.truncated);
             return Err(if self.disconnect {
                 video_hub::VideoError::SourceLost
             } else {
@@ -1283,6 +1287,9 @@ impl CaptureSource for GatedFaultVideoSource {
             });
         }
         self.inner.next_frame(timeout_ms)
+    }
+    fn take_incomplete_frames(&mut self) -> u64 {
+        std::mem::take(&mut self.rejected)
     }
     fn stop(&mut self, timeout_ms: u64) -> Result<(), video_hub::VideoError> {
         self.inner.stop(timeout_ms)
@@ -1581,10 +1588,11 @@ fn easycon_mid_action_stop_ctrl_c_video_and_disk_faults_interrupt_release_and_bl
         let _ = fs::remove_dir_all(&out);
     }
 
-    // 3) Video disconnect & no-frames triggered strictly mid-steer
-    for (name, disconnect, expected_err) in [
-        ("disconnect", true, "SOURCE_LOST"),
-        ("no_frames", false, "NO_FRAMES"),
+    // 3) Video disconnect, no-frames and truncated-only frames (#71) triggered strictly mid-steer
+    for (name, disconnect, truncated, expected_err) in [
+        ("disconnect", true, false, "SOURCE_LOST"),
+        ("no_frames", false, false, "NO_FRAMES"),
+        ("truncated", false, true, "NO_FRAMES"),
     ] {
         let out = temp_out(&format!("easycon_video_{name}"));
         let limits = easycon_limits();
@@ -1610,6 +1618,8 @@ fn easycon_mid_action_stop_ctrl_c_video_and_disk_faults_interrupt_release_and_bl
                     link: video_link,
                     triggered: false,
                     disconnect,
+                    truncated,
+                    rejected: 0,
                 }) as Box<dyn CaptureSource>)
             },
             connect_sim_easycon(link.clone(), limits),
@@ -1632,6 +1642,7 @@ fn easycon_mid_action_stop_ctrl_c_video_and_disk_faults_interrupt_release_and_bl
         let manifest = read_manifest(&out).unwrap();
         assert_eq!(manifest.status, SessionStatus::Failed);
         assert_eq!(manifest.error.as_deref(), Some(expected_err));
+        assert_eq!(manifest.incomplete_frames.unwrap() > 0, truncated);
         let events = read_events(&out);
         let receipts: Vec<&Value> = events
             .iter()
@@ -2046,6 +2057,8 @@ fn easycon_unconfirmed_release_overrides_earlier_stop_reason_in_manifest() {
                     link: video_link,
                     triggered: false,
                     disconnect: true,
+                    truncated: false,
+                    rejected: 0,
                 }) as Box<dyn CaptureSource>)
             },
             move || {

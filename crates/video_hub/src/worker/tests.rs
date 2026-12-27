@@ -644,3 +644,21 @@ fn capture_stop_wakes_boxed_native_source_and_isolates_late_callbacks() {
     assert!(hub.last_valid_frame(next).is_none());
     capture.stop(3000).unwrap();
 }
+
+/// 议题 #71：被拒收的样本只计数，不唤醒读方，也不会交付旧帧或坏帧。
+#[test]
+fn rejected_samples_are_counted_without_delivery() {
+    let mut source = NativeSource::open("reject-test", 3000, |inbox, cancel, ready| {
+        inbox.reject_frame();
+        inbox.reject_frame();
+        ready.send(Ok(())).unwrap();
+        cancel.wait(WAIT);
+        Ok(())
+    })
+    .unwrap();
+    assert!(matches!(source.next_frame(0), Err(VideoError::NoFrames)));
+    assert_eq!(source.take_incomplete_frames(), 2);
+    assert_eq!(source.take_incomplete_frames(), 0);
+    assert!(source.raw_frames_unverified());
+    source.stop(3000).unwrap();
+}

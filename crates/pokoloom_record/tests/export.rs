@@ -461,6 +461,24 @@ fn export_90_frames_of_1080p_nv12_succeeds_under_compressed_byte_budget() {
 
     let recovery = export_window(&dir, 0, frame_count * 20, &out).unwrap();
     assert!(!recovery.incomplete);
+    // 清单没有完整性字段（旧录像）时仍可导出，但必须写明未知，不能显示为 0。
+    let old = fs::read_to_string(dir.join("manifest.json")).unwrap();
+    assert!(!old.contains("incomplete_frames"));
+    assert_eq!(recovery.incomplete_frames, None);
+    let summary = fs::read_to_string(out.join("summary.txt")).unwrap();
+    assert!(summary.contains("RECORDING_INCOMPLETE_FRAMES: UNKNOWN"));
+    let out_new = out.with_extension("new");
+    let _ = fs::remove_dir_all(&out_new);
+    manifest.incomplete_frames = Some(3);
+    fs::write(
+        dir.join("manifest.json"),
+        serde_json::to_vec_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    export_window(&dir, 0, 20, &out_new).unwrap();
+    let summary = fs::read_to_string(out_new.join("summary.txt")).unwrap();
+    assert!(summary.contains("RECORDING_INCOMPLETE_FRAMES: 3"));
+    let _ = fs::remove_dir_all(&out_new);
     assert_eq!(recovery.frames.len() as u64, frame_count);
     let total_png_bytes: u64 = fs::read_dir(out.join("frames"))
         .unwrap()

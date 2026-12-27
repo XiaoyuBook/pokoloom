@@ -458,6 +458,24 @@ impl LatestFrameHub {
         }
     }
 
+    /// 把被拒收的残帧数交给录制出口。残帧不进入快照，也不推进断流计时。
+    fn note_incomplete_frames(&self, generation: u64, count: u64) {
+        if count > 0
+            && let Some(slot) = self.recording_tap.lock().unwrap().as_ref()
+            && slot.generation == generation
+        {
+            slot.tap.on_incomplete_frames(count);
+        }
+    }
+
+    fn note_unverified_frame(&self, generation: u64) {
+        if let Some(slot) = self.recording_tap.lock().unwrap().as_ref()
+            && slot.generation == generation
+        {
+            slot.tap.on_unverified_frame();
+        }
+    }
+
     fn set_phase(&self, generation: u64, phase: Phase, updated: Instant) {
         let previous = self.snapshot.rcu(|old| {
             if old.generation == generation {
@@ -602,6 +620,9 @@ impl LatestFrameHub {
                 if Arc::ptr_eq(&previous, &current) {
                     if let Some(old) = replaced {
                         self.recycle_frame(old);
+                    }
+                    if decoded.is_none() {
+                        self.note_incomplete_frames(expected_gen, 1);
                     }
                     return next;
                 }
@@ -790,7 +811,10 @@ impl LatestFrameHub {
                     Some(frame) => {
                         self.publish_raw_at_with_mjpeg(frame, received, Some(pending.data.clone()))
                     }
-                    None => Ok(()),
+                    None => {
+                        self.note_incomplete_frames(pending.video_generation, 1);
+                        Ok(())
+                    }
                 };
             }
             loop {
@@ -1432,6 +1456,7 @@ impl VideoCapture {
                     break;
                 }
                 let result = source.next_captured(CAPTURE_POLL_MS);
+                hub.note_incomplete_frames(generation, source.take_incomplete_frames());
                 // SPEC-06: 长时间阻塞的读取也由快照时钟封住，线程返回时不得覆盖超时原因。
                 if run_cancel.is_cancelled() || hub.capture_faulted(generation) {
                     break;
@@ -1448,7 +1473,11 @@ impl VideoCapture {
                                     header.video_generation = generation;
                                     Arc::new(header)
                                 };
-                                hub.publish(frame)
+                                let published = hub.publish(frame);
+                                if published.is_ok() && source.raw_frames_unverified() {
+                                    hub.note_unverified_frame(generation);
+                                }
+                                published
                             }
                             Captured::Jpeg(pending) => {
                                 let pending = if pending.video_generation == generation {
@@ -1487,6 +1516,7 @@ impl VideoCapture {
                     }
                 }
             }
+            hub.note_incomplete_frames(generation, source.take_incomplete_frames());
             let remaining = run_deadline
                 .get()
                 .map_or(FALLBACK_STOP_MS, |(begin, limit)| {
@@ -2894,6 +2924,166 @@ mod tests {
             reused[14],
             fresh[7] / reused[7],
         );
+    }
+
+    /// 逐个样本走生产回调的解析入口，行为与原生源一致：残帧只计数，不交付。
+    struct SampleSource {
+        samples: VecDeque<Vec<u8>>,
+        seq: u64,
+        rejected: u64,
+        decoded_by_system: bool,
+    }
+
+    impl CaptureSource for SampleSource {
+        fn next_frame(&mut self, _: u64) -> Result<Arc<RawFrame>, VideoError> {
+            unreachable!("总线只调用 next_captured")
+        }
+
+        fn next_captured(&mut self, _: u64) -> Result<CapturedFrame, VideoError> {
+            let sample = self.samples.pop_front().ok_or(VideoError::NoFrames)?;
+            let parsed = if self.decoded_by_system {
+                crate::pixels::Pixels::from_image(&sample, None)
+                    .map(crate::pixels::CapturedPixels::Raw)
+            } else {
+                crate::pixels::parse_mjpg(&sample)
+            };
+            let Ok(parsed) = parsed else {
+                self.rejected += 1;
+                return Err(VideoError::NoFrames);
+            };
+            self.seq += 1;
+            let at = crate::monotonic_ms();
+            Ok(CapturedFrame(
+                parsed.into_captured("samples", self.seq, 1, at),
+            ))
+        }
+
+        fn take_incomplete_frames(&mut self) -> u64 {
+            std::mem::take(&mut self.rejected)
+        }
+
+        fn raw_frames_unverified(&self) -> bool {
+            true
+        }
+
+        fn stop(&mut self, _: u64) -> Result<(), VideoError> {
+            Ok(())
+        }
+    }
+
+    fn record_samples(
+        name: &str,
+        samples: Vec<Vec<u8>>,
+        decoded_by_system: bool,
+        inspect: impl FnOnce(&LatestFrameHub, &BoundedRecorder),
+    ) -> crate::RecordingManifest {
+        use crate::{InputRoute, RecordingLimits, RecordingManifest, SuiteTier};
+        let dir = std::env::temp_dir().join(format!(
+            "pokoloom_integrity_{name}_{}_{}",
+            std::process::id(),
+            crate::monotonic_us()
+        ));
+        let manifest =
+            RecordingManifest::new(name, "samples", InputRoute::Gamepad, SuiteTier::MustPass);
+        let recorder =
+            BoundedRecorder::open_dir(&dir, manifest, RecordingLimits::default(), None).unwrap();
+        let mut capture = VideoCapture::new(NonZeroUsize::MIN, 15, 80).unwrap();
+        let hub = capture.hub();
+        let guard = hub.attach_recorder(1, &recorder).unwrap();
+        // 与两个命令行工具一致，经 Box 转发，确认计数没有在转发时丢失。
+        let source: Box<dyn CaptureSource> = Box::new(SampleSource {
+            samples: samples.into(),
+            seq: 0,
+            rejected: 0,
+            decoded_by_system,
+        });
+        capture.start(source, 5000).unwrap();
+        inspect(&hub, &recorder);
+        capture.stop(2000).unwrap();
+        drop(guard);
+        recorder.finish().unwrap();
+        let manifest = crate::recording::read_manifest(&dir).unwrap();
+        std::fs::remove_dir_all(&dir).unwrap();
+        manifest
+    }
+
+    fn wait_until(what: &str, mut ready: impl FnMut() -> bool) {
+        let start = Instant::now();
+        while !ready() {
+            assert!(start.elapsed() < Duration::from_secs(5), "等待超时：{what}");
+            thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// 议题 #71：残帧单独计数，不进入判断和录像；持续收到残帧等同断流。
+    #[test]
+    fn truncated_samples_are_counted_and_treated_as_missing_video() {
+        let good = encode_test_jpeg(64, 48, 3).to_vec();
+        let cut = good[..good.len() / 2].to_vec();
+        let mut samples = vec![good];
+        samples.extend(std::iter::repeat_n(cut, 25));
+        let manifest = record_samples("truncated", samples, false, |hub, recorder| {
+            wait_until("残帧计数", || recorder.stats().incomplete_frames == 25);
+            assert_eq!(hub.latest(1).unwrap().frame_seq, 1);
+            let received = hub.snapshot.load().updated;
+            let at = |ms| {
+                hub.status_at(1, received + Duration::from_millis(ms))
+                    .unwrap()
+            };
+            assert_eq!(at(999), CaptureStatus::Live);
+            assert_eq!(at(1000), CaptureStatus::NoFrames);
+            assert_eq!(
+                at(5000),
+                CaptureStatus::Failed(VideoError::NoFramesTimeout(5))
+            );
+        });
+        assert_eq!(manifest.written_frames, 1);
+        assert_eq!(manifest.incomplete_frames, Some(25));
+        assert_eq!(manifest.unverified_frames, Some(0));
+        assert_eq!(manifest.dropped_frames, 0);
+    }
+
+    /// 全部是残帧时没有首帧，录像不得显示为完成。
+    #[test]
+    fn only_truncated_samples_never_become_live_or_complete() {
+        let good = encode_test_jpeg(64, 48, 3);
+        let cut = good[..good.len() - 2].to_vec();
+        let manifest = record_samples("all_truncated", vec![cut; 5], false, |hub, recorder| {
+            wait_until("残帧计数", || recorder.stats().incomplete_frames == 5);
+            assert_eq!(hub.latest(1).err(), Some(VideoError::NoFrames));
+            assert_eq!(hub.status(1), Ok(CaptureStatus::WaitingForFirstFrame));
+        });
+        assert_eq!(manifest.status, crate::SessionStatus::Failed);
+        assert_eq!(manifest.incomplete_frames, Some(5));
+    }
+
+    /// 结束标记仍在但中间丢了数据：读取像素时拒绝，并补记为残帧。
+    #[test]
+    fn frames_failing_strict_decode_are_counted_once() {
+        let good = encode_test_jpeg(64, 48, 3);
+        let sos = good.windows(2).position(|w| w == [0xff, 0xda]).unwrap();
+        let hollow = [&good[..sos + 40], &[0xff, 0xd9][..]].concat();
+        let manifest = record_samples("hollow", vec![hollow], false, |hub, recorder| {
+            wait_until("严格解码", || {
+                assert_eq!(hub.latest(1).err(), Some(VideoError::NoFrames));
+                recorder.stats().incomplete_frames > 0
+            });
+        });
+        assert_eq!(manifest.incomplete_frames, Some(1));
+    }
+
+    /// 只拿到系统解码后的像素时，每帧都标为无法确认，不能默认完整。
+    #[test]
+    fn system_decoded_frames_are_marked_unverified() {
+        let good = encode_test_jpeg(64, 48, 3).to_vec();
+        let manifest = record_samples("decoded", vec![good; 3], true, |_, recorder| {
+            wait_until("无法确认的帧", || {
+                recorder.stats().unverified_frames == 3
+            });
+            assert_eq!(recorder.stats().integrity_notices().len(), 1);
+        });
+        assert_eq!(manifest.incomplete_frames, Some(0));
+        assert_eq!(manifest.unverified_frames, Some(3));
     }
 
     #[cfg(all(windows, feature = "capture-bench"))]

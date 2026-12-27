@@ -585,6 +585,9 @@ fn finalize_recording_with(
     });
     match res {
         Ok(stats) => {
+            for notice in stats.integrity_notices() {
+                let _ = writeln!(err_out, "{notice}");
+            }
             let ok = !manifest_invalid
                 && fault_code.is_none()
                 && stats.last_error.is_none()
@@ -1590,6 +1593,37 @@ mod tests {
                 serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json")).unwrap())
                     .unwrap();
             assert_eq!(parsed.status, SessionStatus::Complete);
+            assert_eq!(parsed.incomplete_frames, Some(0));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // 6) 议题 #71：正常结束但含残帧，终端必须提示，清单必须记数
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "pokoloom_record_fin_incomplete_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let recorder = BoundedRecorder::open_dir(
+                &dir,
+                RecordingManifest::new("ok", "synthetic", InputRoute::Gamepad, SuiteTier::MustPass),
+                RecordingLimits::default(),
+                None,
+            )
+            .unwrap();
+            write_one_frame(&recorder);
+            recorder.tap().on_incomplete_frames(4);
+            let mut err_buf = Vec::new();
+            assert!(finalize_recording_with(
+                recorder,
+                Duration::from_secs(2),
+                None,
+                &[],
+                &mut err_buf
+            ));
+            assert!(String::from_utf8(err_buf).unwrap().contains("4 帧残缺"));
+            let parsed = video_hub::recording::read_manifest(&dir).unwrap();
+            assert_eq!(parsed.incomplete_frames, Some(4));
             let _ = std::fs::remove_dir_all(&dir);
         }
     }

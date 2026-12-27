@@ -321,6 +321,9 @@ fn run_record(
     drop(guard);
     let stats = recorder.finish()?;
     println!("{}", serde_json::to_string_pretty(&stats)?);
+    for notice in stats.integrity_notices() {
+        eprintln!("{notice}");
+    }
     if let Some(error) = stats.last_error {
         return Err(error.into());
     }
@@ -623,6 +626,13 @@ fn cmd_eval(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
         eprintln!("评估报告已写入: {}", out.display());
     }
     println!("{json}");
+    for session in &report.sessions {
+        match session.unverified_frames {
+            Some(0) => {}
+            Some(n) => eprintln!("[提示] {}: {n} 帧无法确认传输是否完整", session.session_id),
+            None => eprintln!("[提示] {}: 录制时未检查画面完整性", session.session_id),
+        }
+    }
     if !report.valid {
         return Err(format!(
             "评估有效性门禁未通过: {}",

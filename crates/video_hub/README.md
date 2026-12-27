@@ -5,15 +5,17 @@
 | 来源 | 打开方式 | 原始画面 |
 | --- | --- | --- |
 | `synthetic` | `SyntheticSource::color_bars` 或 `SyntheticSource::recordings` | 内存 BGRA 彩条，PNG/JPEG 解码后的 RGBA，或者按录制布局读取的裸像素 |
-| `msmf` | `enumerate_devices` 返回 Media Foundation 设备符号链接，传给 `open` | 原生 NV12、YUY2、RGB32，或按需解码的 MJPEG（物化为 RGBA） |
+| `msmf` | `enumerate_devices` 返回 Media Foundation 设备符号链接，传给 `open` | 按需解码的 MJPEG（物化为 RGBA），或原生 NV12、YUY2、RGB32 |
 | `dshow` | `enumerate_devices` 返回 DirectShow 设备路径，传给 `open` | 按需解码的 MJPEG（物化为 RGBA）、YUY2、NV12，以及归一化行序后的 RGB24 |
 | `wgc` | `enumerate_windows` 返回经标题与进程名确认的 OBS 窗口，传给 `open` | 按客户区裁剪后的 BGRA |
 
-不指定模式时，`msmf` 和 `dshow` 优先尝试能达到约 30 FPS（含 29.97）的设备模式，在该档中优先接近 1920×1080 的尺寸，其次优先接近 30 FPS 的帧率，最后按后端原生像素格式偏好排序。所有已知模式都慢于目标时优先较快的，无法取得帧率的模式用于回退。OBS 窗口使用客户区尺寸。
+不指定模式时，`msmf` 和 `dshow` 优先尝试能达到约 30 FPS（含 29.97）的设备模式，在该档中优先接近 1920×1080 的尺寸，其次优先接近 30 FPS 的帧率，最后按后端原生像素格式偏好排序，两者都首选能在程序内检查完整性的 MJPEG。所有已知模式都慢于目标时优先较快的，无法取得帧率的模式用于回退。OBS 窗口使用客户区尺寸。
 
 Windows 后端在工作线程持有系统对象。`msmf` 按原生设备格式选择并关闭读取器转换，`dshow` 在连接过滤器之前应用驱动支持的分辨率、帧率与媒体子类型。`wgc` 使用 Windows Graphics Capture 与 D3D11，会在窗口调整大小后重建帧池，并根据映射的行距逐行复制客户区。最小化和关闭分别返回 `VIDEO_WINDOW_MINIMIZED` 和 `VIDEO_WINDOW_CLOSED`。
 
 原生回调只保留最新序号的帧。新帧、故障、取消和驱动线程退出都会唤醒读取方。同刻就绪时先检查取消和故障，再交付新帧，最后检查驱动退出和期限。`next_frame(0)` 只检查当前状态。`CaptureSource::waits_on_no_frames()` 默认返回 `false`，允许立即空读后短暂退避。原生源等满给定期限才返回 `NoFrames`，采集线程可直接再次等待。WGC 窗口到帧或关闭直接唤醒，缺少回调时定期检查最小化和句柄复用。
+
+画面完整性：MJPEG 样本在回调中沿标记段查找结束标记，不解码像素。没有传到结束标记的帧立即丢弃，只计数，不更新最新帧，也不推进断流计时，因此持续收到残帧会按现有的 1 秒无帧、5 秒断流处理。结束标记仍在但中间丢了数据的帧，在读取像素时由严格解码拒绝，不再补灰；若没有读者解码，这类帧会原样写入录像，离线解码时报错。NV12、YUY2、RGB 和窗口采集只能拿到已解码的像素，程序无法判断来源是否完整，这些帧计入 `unverified_frames`。录像清单的 `incomplete_frames` 与 `unverified_frames` 缺失时，表示录制版本未做检查，不代表没有残帧。
 
 虚拟源可实现 `CaptureSource::wait_for_advance`。空读后先核对刻度，刻度未变时由唯一的采集线程调用 `FrameWake::wait_for_change`，同时监听时钟、源取消和总线版本。暂停回放豁免墙钟的五秒断流推断，明确的后端故障和换代仍会中断读取。
 

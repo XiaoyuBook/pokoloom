@@ -339,6 +339,12 @@ pub struct SessionReport {
     pub suite_tier: SuiteTier,
     #[serde(default)]
     pub dropped_frames: u64,
+    /// 录制时拒收的残帧数。`None` 表示录制时未检查。
+    #[serde(default)]
+    pub incomplete_frames: Option<u64>,
+    /// 无法确认传输完整的帧数，只提示，不影响 `valid`。`None` 表示录制时未检查。
+    #[serde(default)]
+    pub unverified_frames: Option<u64>,
     pub frame_errors: usize,
     pub unmatched_freeze_windows: usize,
     pub valid: bool,
@@ -566,6 +572,8 @@ impl BoundedStreamingScorer {
             eval_partition,
             suite_tier,
             dropped_frames: 0,
+            incomplete_frames: None,
+            unverified_frames: None,
             frame_errors,
             unmatched_freeze_windows,
             valid,

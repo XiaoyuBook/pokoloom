@@ -85,9 +85,19 @@ impl PendingJpeg {
                 if let Some(counter) = &self.decode_counter {
                     counter.fetch_add(1, Ordering::Relaxed);
                 }
-                let pixels =
-                    Pixels::from_image_with_buf(&self.data, Some(ImageFormat::Jpeg), take_buf())
-                        .ok()?;
+                // 只接受严格解码。退回容错解码会把缺失的画面补成灰色后当作可用画面。
+                let pixels = decode_jpeg_rgba_with_buf(&self.data, take_buf()).or_else(|| {
+                    // 灰度等非 YCbCr 流不走快速路径，同样要求严格解码成功。
+                    decode_mjpeg_strict(
+                        &self.data,
+                        self.width,
+                        self.height,
+                        usize::MAX,
+                        usize::MAX,
+                        usize::MAX,
+                    )
+                    .ok()
+                })?;
                 let mut frame = pixels.frame(
                     &self.source_id,
                     self.frame_seq,
@@ -233,10 +243,59 @@ fn jpeg_decoder_options() -> DecoderOptions {
         .jpeg_set_out_colorspace(ColorSpace::RGBA)
 }
 
-/// 采集回调路径处理 MJPG：先用 `zune-jpeg` 只解析帧头获取宽高并复制压缩字节，避免无人读像素时每帧解码。
+/// 沿标记段检查 JPEG 是否传到了结束标记，不解码像素。按段长跳过各段，因此缩略图里的标记不算数；
+/// 熵编码数据中的 `FF 00` 与重启标记也不会被误认。结束标记之后的填充字节忽略。
+/// 只能发现尾部缺失：中间丢数据但结束标记仍在的帧要到严格解码时才会被拒绝。
+#[cfg(any(windows, test))]
+fn jpeg_reaches_end(data: &[u8]) -> bool {
+    if !data.starts_with(&[0xff, 0xd8]) {
+        return false;
+    }
+    let mut pos = 2;
+    let mut has_scan = false;
+    while let Some(offset) = data
+        .get(pos..)
+        .and_then(|rest| rest.iter().position(|&byte| byte == 0xff))
+    {
+        pos += offset + 1;
+        match data.get(pos) {
+            None => return false,
+            // 连续的 FF 是填充，下一轮从后一个 FF 重新识别。
+            Some(0xff) => {}
+            // 转义的数据字节、TEM 和重启标记都没有段长。
+            Some(0x00 | 0x01 | 0xd0..=0xd7) => pos += 1,
+            Some(0xd9) => return has_scan,
+            // 上一帧没有结束就出现了新的图像开头。
+            Some(0xd8) => return false,
+            Some(&marker) => {
+                let Some(&[high, low]) = data.get(pos + 1..pos + 3) else {
+                    return false;
+                };
+                let length = usize::from(u16::from_be_bytes([high, low]));
+                if length < 2 {
+                    return false;
+                }
+                pos += 1 + length;
+                if marker == 0xda {
+                    has_scan |= match data.get(pos..) {
+                        Some([0xff, next, ..]) => *next == 0x00,
+                        Some([_, ..]) => true,
+                        _ => false,
+                    };
+                }
+            }
+        }
+    }
+    false
+}
+
+/// 采集回调路径处理 MJPG：没有传到结束标记的帧返回 `InvalidFrame`，由回调计数后丢弃。完整的帧先用 `zune-jpeg` 只解析帧头获取宽高并复制压缩字节，避免无人读像素时每帧解码。
 /// 帧头解析失败时调用原 `Pixels::from_image` 路径，保留完全一致的容错行为与错误值。
 #[cfg(any(windows, test))]
 pub(crate) fn parse_mjpg(bytes: &[u8]) -> Result<CapturedPixels, VideoError> {
+    if !jpeg_reaches_end(bytes) {
+        return Err(VideoError::InvalidFrame);
+    }
     let mut decoder =
         zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(bytes), jpeg_decoder_options());
     if decoder.decode_headers().is_ok()
@@ -758,6 +817,7 @@ fn portable_jpeg(
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod integrity;
     mod jpeg;
     mod sampling;
 

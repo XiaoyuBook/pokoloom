@@ -138,6 +138,13 @@ pub struct RecordingManifest {
     pub frames_file_bytes: u64,
     #[serde(default)]
     pub dropped_frames: u64,
+    /// 因残缺或无法解析而拒收的帧数，与 `dropped_frames`（写盘背压）分开。
+    /// `None` 表示录制时的版本不检查完整性，不能当作没有残帧。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub incomplete_frames: Option<u64>,
+    /// 来源只提供已解码画面、无法确认是否完整的帧数。`None` 的含义同上。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unverified_frames: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
     pub frames_file: String,
@@ -212,6 +219,8 @@ impl RecordingManifest {
             written_frames: 0,
             frames_file_bytes: 0,
             dropped_frames: 0,
+            incomplete_frames: None,
+            unverified_frames: None,
             error: None,
             frames_file: "frames.bin".into(),
             actions_file: "actions.jsonl".into(),
@@ -429,6 +438,11 @@ impl RecordedFrame {
 /// 内部录制出口回调接口。实现必须快速返回，不得在采集线程上执行磁盘 I/O。
 pub trait RecordingTap: Send + Sync {
     fn on_frame(&self, frame: RecordedFrame);
+    /// 采集端拒收了 `count` 帧残缺画面，这些帧不会交给 `on_frame`。
+    /// 已交付的压缩帧随后若解码失败，也在这里补记。
+    fn on_incomplete_frames(&self, _count: u64) {}
+    /// 刚发布的一帧无法确认传输完整。
+    fn on_unverified_frame(&self) {}
     /// 同代故障在守卫卸载后交付，不阻塞帧发布或换代。
     fn on_source_fault(&self, _error: &crate::VideoError) {}
 }
@@ -489,9 +503,35 @@ pub struct RecorderStats {
     pub written_bytes: u64,
     pub dropped_backpressure: u64,
     pub dropped_io_error: u64,
+    /// 拒收的残帧数。旧清单没有此项时读为 0，判断旧录像请看清单顶层字段。
+    #[serde(default)]
+    pub incomplete_frames: u64,
+    /// 无法确认完整性的帧数，旧清单同上。
+    #[serde(default)]
+    pub unverified_frames: u64,
     pub peak_buffered_bytes: usize,
     pub warning_count: u64,
     pub last_error: Option<String>,
+}
+
+impl RecorderStats {
+    /// 供终端显示的画面完整性提示，没有异常时为空。
+    pub fn integrity_notices(&self) -> Vec<String> {
+        let mut notices = Vec::new();
+        if self.incomplete_frames > 0 {
+            notices.push(format!(
+                "[告警] 采集画面传输不完整：{} 帧残缺，未作为可用画面",
+                self.incomplete_frames
+            ));
+        }
+        if self.unverified_frames > 0 {
+            notices.push(format!(
+                "[提示] {} 帧由系统或驱动直接给出像素，无法确认传输是否完整",
+                self.unverified_frames
+            ));
+        }
+        notices
+    }
 }
 
 pub type WarningCallback = Arc<dyn Fn(RecordingWarning) + Send + Sync>;
@@ -521,6 +561,8 @@ struct RecorderShared {
     written_bytes: AtomicU64,
     dropped_backpressure: AtomicU64,
     dropped_io_error: AtomicU64,
+    incomplete_frames: AtomicU64,
+    unverified_frames: AtomicU64,
     warning_count: AtomicU64,
     observed_frames: AtomicU64,
     first_observed_ms: AtomicU64,
@@ -545,6 +587,8 @@ impl RecorderShared {
             written_bytes: AtomicU64::new(16),
             dropped_backpressure: AtomicU64::new(0),
             dropped_io_error: AtomicU64::new(0),
+            incomplete_frames: AtomicU64::new(0),
+            unverified_frames: AtomicU64::new(0),
             warning_count: AtomicU64::new(0),
             observed_frames: AtomicU64::new(0),
             first_observed_ms: AtomicU64::new(u64::MAX),
@@ -664,6 +708,8 @@ impl RecorderShared {
             written_bytes: self.written_bytes.load(Ordering::Acquire),
             dropped_backpressure: self.dropped_backpressure.load(Ordering::Acquire),
             dropped_io_error: self.dropped_io_error.load(Ordering::Acquire),
+            incomplete_frames: self.incomplete_frames.load(Ordering::Acquire),
+            unverified_frames: self.unverified_frames.load(Ordering::Acquire),
             peak_buffered_bytes: self.peak_buffered_bytes.load(Ordering::Acquire),
             warning_count: self.warning_count.load(Ordering::Acquire),
             last_error: self.last_error.lock().unwrap().clone(),
@@ -685,6 +731,16 @@ pub struct BoundedRecorderTap {
 impl RecordingTap for BoundedRecorderTap {
     fn on_source_fault(&self, error: &crate::VideoError) {
         self.shared.fail(format!("采集故障: {error:?}"));
+    }
+    fn on_incomplete_frames(&self, count: u64) {
+        self.shared
+            .incomplete_frames
+            .fetch_add(count, Ordering::Relaxed);
+    }
+    fn on_unverified_frame(&self) {
+        self.shared
+            .unverified_frames
+            .fetch_add(1, Ordering::Relaxed);
     }
     fn on_frame(&self, frame: RecordedFrame) {
         self.shared.note_observed_frame(&frame);
@@ -1046,6 +1102,8 @@ impl BoundedRecorder {
             manifest.written_frames = stats.written_frames;
             manifest.frames_file_bytes = stats.written_bytes;
             manifest.dropped_frames = stats.dropped_backpressure;
+            manifest.incomplete_frames = Some(stats.incomplete_frames);
+            manifest.unverified_frames = Some(stats.unverified_frames);
             manifest.error = stats.last_error.clone();
             manifest.stats = Some(stats.clone());
             if let Some(patch) = patch {

@@ -327,6 +327,19 @@ pub trait CaptureSource: Send {
             .map(|frame| CapturedFrame(pixels::Captured::Raw(frame)))
     }
 
+    /// 内部使用：取走上次调用以来因残缺或无法解析而被拒收的帧数。
+    #[doc(hidden)]
+    fn take_incomplete_frames(&mut self) -> u64 {
+        0
+    }
+
+    /// 内部使用：该源交付的非压缩帧能否确认传输完整。系统或驱动可能已先行解码，
+    /// 此时程序看不到原始压缩数据，返回 `true` 表示这些帧必须标为无法确认完整性。
+    #[doc(hidden)]
+    fn raw_frames_unverified(&self) -> bool {
+        false
+    }
+
     /// 请求停止并释放源，等待上限为 `timeout_ms` 毫秒。已收取的释放结果可重复读取。
     /// 原生源已向读方交付具体故障而线程仍在收尾时，超时后可再次限时收取回执。
     /// 其余情况下停止到期即分离线程，重复调用返回 `StopTimedOut`。
@@ -356,6 +369,14 @@ impl<T: CaptureSource + ?Sized> CaptureSource for Box<T> {
 
     fn next_captured(&mut self, timeout_ms: u64) -> Result<CapturedFrame, VideoError> {
         (**self).next_captured(timeout_ms)
+    }
+
+    fn take_incomplete_frames(&mut self) -> u64 {
+        (**self).take_incomplete_frames()
+    }
+
+    fn raw_frames_unverified(&self) -> bool {
+        (**self).raw_frames_unverified()
     }
 
     fn stop(&mut self, timeout_ms: u64) -> Result<(), VideoError> {

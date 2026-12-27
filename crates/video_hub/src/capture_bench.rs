@@ -244,7 +244,11 @@ pub(crate) fn check_capture(
 
 /// MF 和 DirectShow 都要保留 JPEG 解码器给出的 RGBA 原字节和解码错误。
 #[cfg(test)]
-pub(crate) fn check_mjpg(read: impl Fn(&mut [u8]) -> Result<Pixels, VideoError>) {
+/// `capture_entry`：`read` 是否为采集回调入口。入口先拒收残缺数据，直接解码则保留解码器原错误。
+pub(crate) fn check_mjpg(
+    capture_entry: bool,
+    read: impl Fn(&mut [u8]) -> Result<Pixels, VideoError>,
+) {
     use image::{ExtendedColorType, ImageFormat, codecs::jpeg::JpegEncoder};
 
     for (width, height) in [(1, 1), (7, 5), (16, 9)] {
@@ -264,7 +268,12 @@ pub(crate) fn check_mjpg(read: impl Fn(&mut [u8]) -> Result<Pixels, VideoError>)
     }
     let mut broken = [0xff, 0xd8, 0xff];
     let error = image::load_from_memory_with_format(&broken, ImageFormat::Jpeg).unwrap_err();
-    assert_eq!(read(&mut broken).err(), Some(crate::worker::backend(error)));
+    let expected = if capture_entry {
+        VideoError::InvalidFrame
+    } else {
+        crate::worker::backend(error)
+    };
+    assert_eq!(read(&mut broken).err(), Some(expected));
 }
 
 #[test]

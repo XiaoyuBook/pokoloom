@@ -106,7 +106,8 @@ pub fn enumerate_devices(timeout_ms: u64) -> Result<Vec<CaptureDevice>, VideoErr
 }
 
 /// 在 `timeout_ms` 毫秒内按稳定符号链接打开设备。默认优先接近 1920×1080、30 FPS 的流畅模式，
-/// 同档依次优先原生 NV12、YUY2、MJPEG、RGB32。
+/// 同档依次优先原生 MJPEG、NV12、YUY2、RGB32。只有 MJPEG 能在程序内检查传输是否完整，
+/// 设备不提供同档 MJPEG 时退回其余格式，这些帧会标为无法确认完整性。
 /// 指定模式则精确匹配宽高与帧率。`generation` 写入帧头，管理会话可重新绑定代数。
 pub fn open(
     device_id: String,
@@ -135,9 +136,9 @@ struct Format {
 
 fn priority(id: GUID) -> Option<usize> {
     [
+        MFVideoFormat_MJPG,
         MF_VIDEO_FORMAT_NV12,
         MF_VIDEO_FORMAT_YUY2,
-        MFVideoFormat_MJPG,
         MF_VIDEO_FORMAT_RGB32,
     ]
     .iter()
@@ -259,16 +260,21 @@ impl IMFSourceReaderCallback_Impl for ReaderCallback_Impl {
                 self.state.format_changed.store(true, Ordering::Release);
             } else if let Some(sample) = sample.as_ref()
                 && let Some(format) = *self.state.format.read().unwrap()
-                && let Ok(captured) = sample_captured(sample, format)
-                && !self.cancel.is_cancelled()
             {
-                let sequence = self.state.sequence.fetch_add(1, Ordering::Relaxed) + 1;
-                self.inbox.publish_captured(captured.into_captured(
-                    &self.id,
-                    sequence,
-                    self.generation,
-                    received,
-                ));
+                let captured = sample_captured(sample, format);
+                if !self.cancel.is_cancelled() {
+                    if let Ok(captured) = captured {
+                        let sequence = self.state.sequence.fetch_add(1, Ordering::Relaxed) + 1;
+                        self.inbox.publish_captured(captured.into_captured(
+                            &self.id,
+                            sequence,
+                            self.generation,
+                            received,
+                        ));
+                    } else {
+                        self.inbox.reject_frame();
+                    }
+                }
             }
         }
         self.state.read_complete.store(true, Ordering::Release);
@@ -410,7 +416,7 @@ fn sample_captured(sample: &IMFSample, format: Format) -> Result<CapturedPixels,
     }
 }
 
-/// 生产采集回调入口：MJPG 只解帧头获取宽高并复制压缩字节，其余格式与 `locked_pixels` 一致。
+/// 生产采集回调入口：MJPG 只检查完整性、解帧头获取宽高并复制压缩字节，其余格式与 `locked_pixels` 一致。
 fn locked_captured(
     format: Format,
     base: *mut u8,
@@ -595,6 +601,45 @@ mod tests {
         }
     }
 
+    /// 议题 #71：同档时 MJPG 必须排在已解码格式之前，否则默认路径看不到结束标记。
+    #[test]
+    fn mjpg_outranks_decoded_formats_only_within_the_same_tier() {
+        let rank = |subtype, fps| mode_rank::rank(1920, 1080, fps, 1, priority(subtype).unwrap());
+        for decoded in [
+            MF_VIDEO_FORMAT_NV12,
+            MF_VIDEO_FORMAT_YUY2,
+            MF_VIDEO_FORMAT_RGB32,
+        ] {
+            assert!(rank(MFVideoFormat_MJPG, 30) < rank(decoded, 30));
+            assert!(rank(decoded, 30) < rank(MFVideoFormat_MJPG, 5));
+        }
+    }
+
+    /// 议题 #71：两种原生后端的回调入口都必须拒收残缺样本。
+    #[test]
+    fn locked_capture_rejects_truncated_samples() {
+        let mut jpeg = crate::LatestFrameHub::encode_test_jpeg(64, 48, 7).to_vec();
+        let mjpg = Format {
+            subtype: MFVideoFormat_MJPG,
+            width: 64,
+            height: 48,
+            pitch: 0,
+        };
+        let full = jpeg.len();
+        assert!(locked_captured(mjpg, jpeg.as_mut_ptr(), full).is_ok());
+        for len in [full - 2, full / 2] {
+            assert!(locked_captured(mjpg, jpeg.as_mut_ptr(), len).is_err());
+        }
+        let nv12 = Format {
+            subtype: MF_VIDEO_FORMAT_NV12,
+            ..mjpg
+        };
+        let mut raw = vec![9u8; 64 * 48 * 3 / 2];
+        let full = raw.len();
+        assert!(locked_captured(nv12, raw.as_mut_ptr(), full).is_ok());
+        assert!(locked_captured(nv12, raw.as_mut_ptr(), full - 1).is_err());
+    }
+
     #[test]
     fn normalizes_negative_pitch_and_preserves_stride() {
         let mut input = [5, 6, 7, 8, 90, 91, 1, 2, 3, 4, 92, 93];
@@ -695,7 +740,7 @@ mod tests {
             height: 1,
             pitch: 0,
         };
-        crate::capture_bench::check_mjpg(|input| {
+        crate::capture_bench::check_mjpg(false, |input| {
             locked_pixels(format, input.as_mut_ptr(), input.len())
         });
     }
@@ -708,7 +753,7 @@ mod tests {
             height: 1,
             pitch: 0,
         };
-        crate::capture_bench::check_mjpg(|input| {
+        crate::capture_bench::check_mjpg(true, |input| {
             match locked_captured(format, input.as_mut_ptr(), input.len())? {
                 CapturedPixels::Raw(pixels) => Ok(pixels),
                 CapturedPixels::Jpeg {

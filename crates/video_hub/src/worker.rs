@@ -10,7 +10,7 @@ use crate::VideoError;
 use crate::{CaptureSource, CapturedFrame, RawFrame, pixels::Captured};
 #[cfg(windows)]
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     mpsc,
 };
 
@@ -179,6 +179,7 @@ pub(crate) struct Inbox {
     frame: arc_swap::ArcSwapOption<Captured>,
     fault: arc_swap::ArcSwapOption<VideoError>,
     exited: AtomicBool,
+    incomplete: AtomicU64,
     cancel: CaptureCancellation,
 }
 
@@ -205,6 +206,11 @@ impl Inbox {
         if newer(&previous) {
             self.cancel.notify();
         }
+    }
+
+    /// 记一帧残缺或无法解析的画面。不唤醒读方：坏帧不算新画面，断流计时继续。
+    pub(crate) fn reject_frame(&self) {
+        self.incomplete.fetch_add(1, Ordering::Relaxed);
     }
 
     pub(crate) fn fail(&self, error: VideoError) {
@@ -359,6 +365,14 @@ impl CaptureSource for NativeSource {
     fn next_captured(&mut self, timeout_ms: u64) -> Result<CapturedFrame, VideoError> {
         self.next_captured_duration(Duration::from_millis(timeout_ms))
             .map(CapturedFrame)
+    }
+
+    fn take_incomplete_frames(&mut self) -> u64 {
+        self.inbox.incomplete.swap(0, Ordering::Relaxed)
+    }
+
+    fn raw_frames_unverified(&self) -> bool {
+        true
     }
 
     fn stop(&mut self, timeout_ms: u64) -> Result<(), VideoError> {
