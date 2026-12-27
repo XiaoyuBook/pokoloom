@@ -1,15 +1,17 @@
 //! 执行循环：每个改变方块的动作都先核对画面、再按键、再核对结果，任何一步对不上就停。
 
+use crate::ledger::{Ledger, Verdict, stepped};
 use crate::plan::{Cell, Column, Dir, Look, Step, World};
 use crate::rig::{Eye, Pad, left, press, right};
-use crate::sight::{Memory, SLOTS, Shot, Thumb};
+use crate::sight::{Memory, SLOTS, Shot};
 use input_port::manual::{PadButton, PadState};
 use std::{
     collections::BTreeSet,
     fs,
     io::Write,
     path::{Path, PathBuf},
-    time::Instant,
+    thread::sleep,
+    time::{Duration, Instant},
 };
 use video_hub::monotonic_ms;
 
@@ -23,12 +25,14 @@ const MOVED: f32 = 15.0;
 const TURNED: f32 = 8.0;
 /// 等上一个动作做完的最长时间，毫秒。
 const BUSY: u64 = 1500;
+/// 连续施工时推杆走一格的时长。太短走不到，太长会多走一格。
+const PUSH: u64 = 350;
+/// 等一块方块减数的上限。过了这么久输出会自行松开。
+const HOLD: u64 = 1500;
 /// 相邻两帧的变化低于这个比例算停稳。
 const CALM: f32 = 3.0;
 /// 拆掉一块后至少有这么大比例的画面明显变化。
 const GONE: f32 = 5.5;
-/// 能量低于此比例时不再开始新的拆除动作。
-const LOW_ENERGY: f32 = 0.05;
 /// 随身栏一格最多叠放的数量。
 pub const STACK: u32 = 99;
 
@@ -48,6 +52,10 @@ pub struct Site {
     active: usize,
     /// 本次开工以来转到过的朝向。
     facing: Option<Dir>,
+    /// 镜头当前俯仰，未知时先压到底。
+    look: Option<Look>,
+    /// 上一个动作是放置或拆除，可能还扬着尘。
+    dusty: bool,
     pub pace: Pace,
 }
 
@@ -86,6 +94,8 @@ impl Site {
             stacks,
             active: 0,
             facing: None,
+            look: None,
+            dusty: true,
             pace: Pace::default(),
         })
     }
@@ -293,10 +303,30 @@ impl Site {
         for step in resume {
             self.act(step).map_err(|why| halt(from, why))?;
         }
+        let mut done_to = from;
         for (index, &step) in steps.iter().enumerate().skip(from) {
+            if index < done_to {
+                continue;
+            }
+            // 直线段连续施工：边走边放，领先画面确认不超过 `ledger::LEAD` 块。
+            let length = self.stretch(&steps[index..]);
+            if length > 1 {
+                done_to = index + length;
+                let part = &steps[index..done_to];
+                for (i, &step) in part.iter().enumerate() {
+                    world
+                        .apply(step)
+                        .map_err(|why| halt(index + i, why.into()))?;
+                }
+                self.dusty = part.last().is_some_and(|s| s.target().is_some());
+                self.stride(phase, index, part)
+                    .map_err(|(i, why)| self.stopped(index + i, why))?;
+                continue;
+            }
             let begin = Instant::now();
             world.apply(step).map_err(|why| halt(index, why.into()))?;
             let done = self.act(step);
+            self.dusty = step.target().is_some();
             self.eye
                 .keep(self.log_dir.join(format!("{phase}-{index:05}.jpg")));
             let line = serde_json::json!({
@@ -310,26 +340,147 @@ impl Site {
             });
             self.note(line);
             if let Err(why) = done {
-                let _ = self.pad.hold(PadState::default(), 100);
-                if let Ok((_, shot)) = self.eye.now() {
-                    self.save(&format!("halt-{index}"), &shot);
-                }
-                return Err(halt(index, why));
+                return Err(self.stopped(index, why));
             }
         }
         Ok(world)
     }
 
+    fn stopped(&self, index: usize, why: String) -> Halt {
+        self.pad.release();
+        // 视频已中断时没有新画面，用最后一张。
+        self.eye
+            .keep(self.log_dir.join(format!("halt-{index}.jpg")));
+        Halt { index, why }
+    }
+
+    /// 从头起可以连续做的步数：不转身，一放一走交替。
+    fn stretch(&self, steps: &[Step]) -> usize {
+        let room = self.stacks[self.active].saturating_sub(1) as usize;
+        steps
+            .iter()
+            .enumerate()
+            .take_while(|&(i, step)| match step {
+                Step::PlaceFront(_) => i % 2 == 0 && i / 2 < room,
+                Step::Move(_) => i % 2 == 1,
+                _ => false,
+            })
+            .count()
+    }
+
+    /// 按住 A 与 ZL 平移，每到一格游戏自动放下一块。
+    ///
+    /// 看到数量减一才推下一格；推出去的输出有时限，迟迟看不到结果就会自行松开。
+    /// 失败时返回段内第一个未确认的步骤。
+    fn stride(&mut self, phase: &str, index: usize, part: &[Step]) -> Result<(), (usize, String)> {
+        let blocks = part.len().div_ceil(2);
+        let trailing = part.len().is_multiple_of(2);
+        // 第 n 块放出后往哪边走。
+        let way = |n: usize| match part[2 * n + 1] {
+            Step::Move(dir) => dir,
+            _ => unreachable!("放与走交替"),
+        };
+        let mut ledger = Ledger::new(self.stacks[self.active]);
+        let zl = press(PadButton::Zl);
+        let both = PadState {
+            buttons: zl.buttons.with(PadButton::A),
+            ..zl
+        };
+        let push = |pad: PadState, dir: Dir| {
+            let (x, y) = stick(dir, 1000);
+            PadState {
+                left: left(x, y).left,
+                ..pad
+            }
+        };
+        let mut before = self.ready().map_err(|e| (0, e))?.thumb();
+        let mut begin = monotonic_ms();
+        let mut at = begin;
+        ledger.send().map_err(|e| (0, e))?;
+        self.pad.begin(&[(press(PadButton::A), 80), (both, HOLD)]);
+        while ledger.counted() < blocks {
+            let unsure = 2 * ledger.confirmed();
+            let fail = |e| (unsure, e);
+            self.pad.check().map_err(fail)?;
+            let (seen, shot) = self.eye.after(at).map_err(fail)?;
+            at = seen;
+            let count = self.memory.read(&shot.count_glyphs(self.active_slot()));
+            let mut moved = (0, 0);
+            let verdict = ledger.see(count, |n| {
+                moved = shot.thumb().shift(&before);
+                stepped(way(n - 1), moved)
+            });
+            self.stacks[self.active] = ledger.stock();
+            match verdict.map_err(fail)? {
+                Verdict::Wait if monotonic_ms() - begin > HOLD => {
+                    return Err(fail("迟迟没有看到数量减少".into()));
+                }
+                Verdict::Wait => {}
+                Verdict::Go => {
+                    let n = ledger.counted() - 1;
+                    if n + 1 < blocks {
+                        ledger.send().map_err(fail)?;
+                        self.pad
+                            .begin(&[(push(both, way(n)), PUSH), (both, HOLD - PUSH)]);
+                    } else if trailing {
+                        self.pad.begin(&[(push(zl, way(n)), PUSH), (zl, 200)]);
+                    } else {
+                        self.pad.release();
+                    }
+                    let now = monotonic_ms();
+                    let step = index + 2 * n;
+                    self.eye
+                        .keep(self.log_dir.join(format!("{phase}-{step:05}.jpg")));
+                    self.note(serde_json::json!({
+                        "phase": phase, "index": step, "step": part[2 * n], "ok": true,
+                        "detail": format!("连续，平移 {moved:?}，已确认 {}", ledger.confirmed()),
+                        "ms": now - begin,
+                        "at_ms": self.began.elapsed().as_millis() as u64,
+                        "stock": self.stacks,
+                    }));
+                    begin = now;
+                    before = shot.thumb();
+                }
+            }
+        }
+        if !trailing {
+            return Ok(());
+        }
+        // 段末走到最后一块上，须看到位移才算到位；前面若有存疑的一块，也由此一并确认。
+        let last = part.len() - 1;
+        let fail = |e| (last, e);
+        sleep(Duration::from_millis(PUSH + 150));
+        self.pad.check().map_err(fail)?;
+        let now = self.ready().map_err(fail)?.thumb();
+        let (shift, change) = (now.shift(&before), now.change(&before));
+        self.note(serde_json::json!({
+            "phase": phase, "index": index + last, "step": part[last], "ok": true,
+            "detail": format!("段末，平移 {shift:?}，变化 {change:.1}%"),
+            "ms": monotonic_ms() - begin,
+            "at_ms": self.began.elapsed().as_millis() as u64,
+            "stock": self.stacks,
+        }));
+        let doubt = ledger.confirmed() < blocks;
+        if !stepped(way(blocks - 1), shift) && (doubt || change < MOVED) {
+            return Err(fail(format!(
+                "段末没有看到走动（平移 {shift:?}，变化 {change:.1}%）"
+            )));
+        }
+        Ok(())
+    }
+
     fn act(&mut self, step: Step) -> Result<String, String> {
         match step {
             Step::Look(Look::Under) => {
-                self.pad.hold(right(0, -1000), 1000)?;
+                self.bottom()?;
+                self.look = Some(Look::Under);
                 self.pad.hold(PadState::default(), 150)?;
                 Ok(String::new())
             }
             Step::Look(Look::Front) => {
                 // 先压到底再抬固定时长，俯仰角才可重复。
-                self.pad.hold(right(0, -1000), 1000)?;
+                self.bottom()?;
+                self.look = Some(Look::Front);
                 self.pad.hold(PadState::default(), 60)?;
                 self.pad.hold(right(0, 1000), 290)?;
                 self.pad.hold(PadState::default(), 250)?;
@@ -352,27 +503,35 @@ impl Site {
         }
     }
 
-    /// 手持方块时按住 ZL 平移会对齐到整格；空手时只是普通横移，因此施工全程都拿着方块。
-    ///
-    /// 平移一格，再确认画面确实移动过并已停稳。
+    /// 把镜头压到底。已知俯仰时只补足所需的行程。
+    fn bottom(&mut self) -> Result<(), String> {
+        let ms = match self.look.take() {
+            Some(Look::Under) => 100,
+            Some(Look::Front) => 500,
+            None => 1000,
+        };
+        self.pad.hold(right(0, -1000), ms)
+    }
+
     /// 原地转身。推力刚过死区，只转身、几乎不走动；没转过来就再推一次。
     fn turn(&mut self, dir: Dir) -> Result<String, String> {
         // 放置或碎岩的动作没做完时推杆会被忽略，扬起的烟尘又像是画面变了，因此先等停稳。
-        self.ready()?;
-        let mut last: Option<Thumb> = None;
-        self.until(700, |s| {
-            let t = s.thumb();
-            let calm = last.as_ref().is_some_and(|l| t.change(l) < CALM);
-            last = Some(t);
-            calm
-        })?;
-        let before = last.ok_or("没有画面")?;
+        let mut last = self.ready()?.thumb();
+        // 平移不扬尘，`ready` 已说明停稳；放置和拆除之后才需要等烟尘落下。
+        if self.dusty {
+            self.until(700, |s| {
+                let t = s.thumb();
+                let calm = t.change(&last) < CALM;
+                last = t;
+                calm
+            })?;
+        }
+        let before = last;
         let (x, y) = stick(dir, 500);
         let mut change = 0.0;
         for attempt in 1..=2 {
             self.pad.hold(left(x, y), 120)?;
-            self.pad.hold(PadState::default(), self.pace.turn)?;
-            let seen = self.until(400, |s| {
+            let seen = self.until(self.pace.turn, |s| {
                 change = s.thumb().change(&before);
                 change > TURNED
             })?;
@@ -389,6 +548,9 @@ impl Site {
         Err(format!("没有转身（变化 {change:.1}%）"))
     }
 
+    /// 平移一格，再确认画面确实移动过并已停稳。
+    ///
+    /// 手持方块时按住 ZL 平移会对齐到整格；空手时只是普通横移，因此施工全程都拿着方块。
     fn translate(&mut self, dir: Dir) -> Result<String, String> {
         let before = self.ready()?.thumb();
         let (x, y) = stick(dir, 1000);
@@ -404,10 +566,16 @@ impl Site {
             ),
             (zl, 200),
         ])?;
-        let change = self
-            .settle(&before, MOVED, 1500)?
-            .map_err(|c| format!("平移后画面没有相应变化（{c:.1}%），可能被挡住"))?;
-        Ok(format!("{change:.1}"))
+        // 画面有约 0.3 秒延迟，按键刚结束时看到的可能还是走之前的样子。
+        sleep(Duration::from_millis(100));
+        let now = self.ready()?.thumb();
+        let (shift, change) = (now.shift(&before), now.change(&before));
+        if !stepped(dir, shift) && change < MOVED {
+            return Err(format!(
+                "平移后画面没有相应变化（{shift:?}，{change:.1}%），可能被挡住"
+            ));
+        }
+        Ok(format!("平移 {shift:?}，变化 {change:.1}%"))
     }
 
     /// 放一块，以随身栏数量恰好减一为准。
@@ -433,10 +601,8 @@ impl Site {
         if self.memory.is_text(TEXT_CRUSH, &shot.ability_text()) != Some(true) {
             return Err("当前能力不是碎岩，或尚未学习该名称".into());
         }
+        // 不凭读数停机；真用完时方块不会消失，由下面的核对发现。
         let energy = shot.energy();
-        if energy < LOW_ENERGY {
-            return Err(format!("能量只剩 {:.0}%，先恢复再续拆", energy * 100.0));
-        }
         let before = shot.thumb();
         self.pad.hold(press(PadButton::Zr), 80)?;
         self.pad.hold(PadState::default(), self.pace.crush)?;
@@ -448,9 +614,11 @@ impl Site {
             lasting >= 3
         })?;
         if gone.is_none() {
-            return Err(format!("按下碎岩后方块没有消失（变化 {change:.1}%）"));
+            return Err(format!(
+                "按下碎岩后方块没有消失（变化 {change:.1}%，能量 {energy}），能量可能已用完"
+            ));
         }
-        Ok(format!("变化 {change:.1}%，能量 {:.0}%", energy * 100.0))
+        Ok(format!("变化 {change:.1}%，能量 {energy}"))
     }
 
     /// 拆完落到地面后，走几个点位按住 Y 把散落的方块吸回来，最后回到出发格。
@@ -464,10 +632,17 @@ impl Site {
         ) else {
             return Ok(());
         };
+        // 收齐就结束。超过一格上限的部分会进别的格，这时数不出来，只能走完全程。
+        let whole = self.stock() + cells.len() as u32;
+        let whole = (whole <= STACK).then_some(whole);
         let home = world.at;
         let mut at = home;
         self.act(Step::Look(Look::Front))?;
         let mut stops = Vec::new();
+        if w <= STEP + 2 && d <= STEP + 2 {
+            // 小建筑站在中间基本够得着全部。
+            stops.push((w / 2, d / 2));
+        }
         for (row, z) in (0..=d).step_by(STEP as usize).enumerate() {
             let mut xs: Vec<_> = (0..=w).step_by(STEP as usize).collect();
             if row % 2 == 1 {
@@ -475,7 +650,7 @@ impl Site {
             }
             stops.extend(xs.into_iter().map(|x| (x, z)));
         }
-        for stop in stops {
+        'all: for stop in stops {
             self.walk(&mut at, stop)?;
             for dir in [Dir::Away, Dir::Right, Dir::Toward, Dir::Left] {
                 // 掉落物会弹到边界以外，因此朝外的方向也要吸。
@@ -485,6 +660,9 @@ impl Site {
                 self.pad.hold(press(PadButton::Y), 1500)?;
                 self.pad.hold(PadState::default(), 400)?;
                 self.recount()?;
+                if whole.is_some_and(|n| self.stock() >= n) {
+                    break 'all;
+                }
             }
         }
         self.walk(&mut at, home)
@@ -521,29 +699,6 @@ impl Site {
         self.stacks[self.active] = last.unwrap_or(0);
         Ok(())
     }
-
-    /// 等画面相对 `before` 有足够变化且已停稳，返回变化比例。
-    fn settle(
-        &mut self,
-        before: &Thumb,
-        least: f32,
-        limit_ms: u64,
-    ) -> Result<Result<f32, f32>, String> {
-        let mut last: Option<Thumb> = None;
-        let mut change = 0.0;
-        let done = self.until(limit_ms, |s| {
-            let t = s.thumb();
-            change = t.change(before);
-            let calm = last.as_ref().is_some_and(|l| t.change(l) < change * 0.35);
-            last = Some(t);
-            calm && change > least
-        })?;
-        Ok(if done.is_some() {
-            Ok(change)
-        } else {
-            Err(change)
-        })
-    }
 }
 
 /// 各动作之后的等待，单位毫秒。
@@ -558,7 +713,7 @@ impl Default for Pace {
     fn default() -> Self {
         Self {
             crush: 400,
-            turn: 250,
+            turn: 650,
             rise: 300,
         }
     }

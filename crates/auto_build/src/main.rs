@@ -126,13 +126,13 @@ fn run(command: &str, args: &Args) -> Result<(), String> {
             let shot = image(args)?;
             let slot = shot.selected_slot();
             println!(
-                "随身栏 {}，选中 {slot:?}，数量 {:?}，手持 {:?}，碎岩 {:?}，可操作 {:?}，能量 {:.0}%",
+                "随身栏 {}，选中 {slot:?}，数量 {:?}，手持 {:?}，碎岩 {:?}，可操作 {:?}，能量 {}",
                 shot.pouch_visible(),
                 memory.read(&shot.count_glyphs(args.number("--slot").unwrap_or(4) - 1)),
                 slot.map(|s| shot.slot_lit(s)),
                 memory.is_text(TEXT_CRUSH, &shot.ability_text()),
                 memory.shows(TEXT_IDLE, &shot.hint_text()),
-                shot.energy() * 100.0,
+                shot.energy(),
             );
             Ok(())
         }
@@ -218,8 +218,8 @@ fn work(
             .run("build", empty, &steps[..to.min(steps.len())], from)
             .map_err(|h| stopped("搭建", h))?;
         println!(
-            "搭建完成：{} 块，用时 {:.1} 秒，剩余 {}",
-            s.cells().len(),
+            "搭建完成：现有 {} 块，用时 {:.1} 秒，剩余 {}",
+            end.blocks.len(),
             begin.elapsed().as_secs_f32(),
             site.stock()
         );

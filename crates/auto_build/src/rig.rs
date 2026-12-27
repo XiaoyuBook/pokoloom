@@ -7,6 +7,7 @@ use input_port::{
     session::StopResult,
 };
 use std::{
+    collections::VecDeque,
     num::NonZeroUsize,
     sync::{Arc, Condvar, Mutex},
     thread::{JoinHandle, sleep, spawn},
@@ -21,9 +22,34 @@ const RENEW: Duration = Duration::from_millis(40);
 /// 一秒没有新画面即视为视频中断。
 const VIDEO_LOST: Duration = Duration::from_millis(1000);
 
+/// 排好时限的输出。走完后自动松开归中，因此主线程掉队也不会一直按着。
+#[derive(Default)]
+struct Script {
+    parts: VecDeque<(PadState, Duration)>,
+    /// 首段的截止时刻。
+    until: Option<Instant>,
+    stop: bool,
+}
+
+impl Script {
+    /// 当前应输出的状态，以及它还剩多久。
+    fn now(&mut self, now: Instant) -> (PadState, Option<Duration>) {
+        while let Some(&(pad, length)) = self.parts.front() {
+            let until = *self.until.get_or_insert(now + length);
+            if now < until {
+                return (pad, Some(until - now));
+            }
+            self.parts.pop_front();
+            self.until = self.parts.front().map(|&(_, next)| until + next);
+        }
+        self.until = None;
+        (PadState::default(), None)
+    }
+}
+
 #[derive(Default)]
 struct Shared {
-    pad: Mutex<(PadState, bool)>,
+    script: Mutex<Script>,
     changed: Condvar,
     failure: Mutex<Option<String>>,
 }
@@ -52,8 +78,8 @@ impl Pad {
             let mut seq = lease.resume_point().seq;
             loop {
                 let (pad, stop) = {
-                    let guard = mine.pad.lock().unwrap();
-                    *guard
+                    let mut script = mine.script.lock().unwrap();
+                    (script.now(Instant::now()).0, script.stop)
                 };
                 seq += 1;
                 let sent = lease.submit(&Snapshot {
@@ -71,9 +97,11 @@ impl Pad {
                 if stop {
                     return;
                 }
-                let guard = mine.pad.lock().unwrap();
-                if *guard == (pad, stop) {
-                    let _ = mine.changed.wait_timeout(guard, RENEW).unwrap();
+                let mut script = mine.script.lock().unwrap();
+                let (next, left) = script.now(Instant::now());
+                if (next, script.stop) == (pad, stop) {
+                    let wait = left.map_or(RENEW, |l| l.min(RENEW));
+                    let _ = mine.changed.wait_timeout(script, wait).unwrap();
                 }
             }
         });
@@ -84,9 +112,20 @@ impl Pad {
         })
     }
 
-    fn set(&self, pad: PadState, stop: bool) {
-        *self.shared.pad.lock().unwrap() = (pad, stop);
+    /// 立即改为输出这几段并返回，走完后自动松开归中。会取代尚未走完的旧输出。
+    pub fn begin(&self, parts: &[(PadState, u64)]) {
+        let mut script = self.shared.script.lock().unwrap();
+        script.parts = parts
+            .iter()
+            .map(|&(pad, ms)| (pad, Duration::from_millis(ms)))
+            .collect();
+        script.until = None;
         self.shared.changed.notify_all();
+    }
+
+    /// 立即松开归中。
+    pub fn release(&self) {
+        self.begin(&[]);
     }
 
     /// 保持指定输出一段时间后松开。
@@ -96,11 +135,8 @@ impl Pad {
 
     /// 连续输出多段，中间不松开，结束后松开并归中。
     pub fn play(&self, parts: &[(PadState, u64)]) -> Result<(), String> {
-        for &(pad, ms) in parts {
-            self.set(pad, false);
-            sleep(Duration::from_millis(ms));
-        }
-        self.set(PadState::default(), false);
+        self.begin(parts);
+        sleep(Duration::from_millis(parts.iter().map(|p| p.1).sum()));
         self.check()
     }
 
@@ -117,7 +153,8 @@ impl Pad {
     }
 
     fn finish(&mut self) -> Result<(), String> {
-        self.set(PadState::default(), true);
+        self.shared.script.lock().unwrap().stop = true;
+        self.release();
         if let Some(worker) = self.worker.take() {
             let _ = worker.join();
         }
@@ -254,5 +291,33 @@ impl Eye {
 
     pub fn now(&mut self) -> Result<(u64, Shot), String> {
         self.after(monotonic_ms())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 主线程排好输出后即使再也不来，按键也会按时松开。
+    #[test]
+    fn an_abandoned_script_lets_go_by_itself() {
+        let begin = Instant::now();
+        let at = |ms| begin + Duration::from_millis(ms);
+        let (push, hold) = (press(PadButton::A), press(PadButton::Zl));
+        let mut script = Script {
+            parts: [
+                (push, Duration::from_millis(350)),
+                (hold, Duration::from_millis(1000)),
+            ]
+            .into(),
+            ..Default::default()
+        };
+        assert_eq!(script.now(at(0)).0, push);
+        assert_eq!(script.now(at(349)).0, push);
+        // 轮询晚到不会推迟后一段的截止时刻。
+        assert_eq!(script.now(at(420)).0, hold);
+        assert_eq!(script.now(at(1349)).0, hold);
+        assert_eq!(script.now(at(1350)), (PadState::default(), None));
+        assert_eq!(script.now(at(9000)).0, PadState::default());
     }
 }

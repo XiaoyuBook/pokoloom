@@ -142,18 +142,22 @@ impl Shot {
         yellow as i32 * 3 > N
     }
 
-    /// 能力盘上方黄色能量弧剩余的比例，0 到 1。
-    pub fn energy(&self) -> f32 {
+    /// 能力盘上方能量弧剩余的比例，0 到 1。
+    pub fn energy(&self) -> Energy {
         const N: i32 = 60;
-        let yellow = (0..=N)
-            .filter(|i| {
-                let a = (-51.0 + 102.0 * *i as f32 / N as f32).to_radians();
-                let (x, y) = (1722.0 + 157.0 * a.sin(), 1005.0 - 157.0 * a.cos());
-                let [r, g, b] = self.rgb(x as i32, y as i32);
-                r > 200 && g > 140 && b < 120
-            })
-            .count();
-        yellow as f32 / (N + 1) as f32
+        let (mut yellow, mut blue) = (0, 0);
+        for i in 0..=N {
+            let a = (-51.0 + 102.0 * i as f32 / N as f32).to_radians();
+            let (x, y) = (1722.0 + 157.0 * a.sin(), 1005.0 - 157.0 * a.cos());
+            let [r, g, b] = self.rgb(x as i32, y as i32);
+            yellow += i32::from(r > 200 && g > 140 && b < 120);
+            blue += i32::from(b > 200 && r < 170 && b - g.min(b) > 40);
+        }
+        let part = |n| n as f32 / (N + 1) as f32;
+        Energy {
+            yellow: part(yellow),
+            blue: part(blue),
+        }
     }
 
     /// 供判断角色是否移动的八分之一灰度图。
@@ -425,6 +429,22 @@ const TS: usize = 8;
 const TW: usize = WIDTH as usize / TS;
 const TH: usize = HEIGHT as usize / TS;
 
+/// 能量余量。先用黄色，用完后同一条弧变为蓝色，还能继续用。
+///
+/// 只供记录：黄色剩一丝时读数已是 0，因此不能凭读数断定用完。
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Energy {
+    pub yellow: f32,
+    pub blue: f32,
+}
+
+impl std::fmt::Display for Energy {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (y, b) = (self.yellow * 100.0, self.blue * 100.0);
+        write!(f, "黄 {y:.0}% 蓝 {b:.0}%")
+    }
+}
+
 /// 缩略灰度图。
 pub struct Thumb(Vec<f32>);
 
@@ -443,6 +463,40 @@ impl Thumb {
             }
         }
         100.0 * hits as f32 / n as f32
+    }
+
+    /// 从 `earlier` 到本图，背景整体平移了多少缩略像素。镜头跟着角色走，因此走一格背景会移约 25。
+    ///
+    /// 逐点比较并给单点误差封顶，伙伴、烟尘等局部变化影响不了整体。
+    pub fn shift(&self, earlier: &Self) -> (i32, i32) {
+        let cost = |dx: i32, dy: i32, step: usize| {
+            let (mut sum, mut n) = (0.0f32, 0u32);
+            for y in (8..108).step_by(step) {
+                for x in (8..TW as i32 - 8).step_by(step) {
+                    let (px, py) = (x - dx, y - dy);
+                    if (0..TW as i32).contains(&px) && (0..108).contains(&py) {
+                        let now = self.0[y as usize * TW + x as usize];
+                        let then = earlier.0[py as usize * TW + px as usize];
+                        sum += (now - then).abs().min(25.0);
+                        n += 1;
+                    }
+                }
+            }
+            (sum / n.max(1) as f32 * 1000.0) as i64
+        };
+        let mut best = (cost(0, 0, 2), 0, 0);
+        for dy in (-34..=34).step_by(2) {
+            for dx in (-40..=40).step_by(2) {
+                best = best.min((cost(dx, dy, 3), dx, dy));
+            }
+        }
+        let (_, x, y) = best;
+        let fine = (-1..=1).flat_map(|b| (-1..=1).map(move |a| (a, b)));
+        let (_, x, y) = fine
+            .map(|(a, b)| (cost(x + a, y + b, 2), x + a, y + b))
+            .min()
+            .expect("非空");
+        (x, y)
     }
 }
 

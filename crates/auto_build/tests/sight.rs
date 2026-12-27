@@ -177,3 +177,54 @@ fn change_counts_area_not_noise() {
     block.fill(800, 450, 300, 300, INK);
     assert!(block.shot().thumb().change(&still) > 10.0);
 }
+
+/// 反例：走动只改变很少画面时，“变化面积”会把旁边的伙伴误当成走动。
+#[test]
+fn shift_follows_the_ground_and_ignores_a_companion() {
+    let scene = |dx: u32, companion: bool| {
+        let mut canvas = Canvas::new();
+        for i in 0..60u32 {
+            let shade = 40 + (i * 37 % 150) as u8;
+            canvas.fill(
+                300 + i * 211 % 1300 - dx,
+                100 + i * 97 % 700,
+                60,
+                40,
+                [shade; 3],
+            );
+        }
+        if companion {
+            canvas.fill(800, 300, 300, 260, [250, 140, 30]);
+        }
+        canvas.shot().thumb()
+    };
+    let start = scene(0, false);
+    assert_eq!(scene(0, true).shift(&start), (0, 0));
+    assert_eq!(scene(160, false).shift(&start), (-20, 0));
+    assert_eq!(scene(160, true).shift(&start), (-20, 0));
+}
+
+/// 反例：只认黄色时，黄色用完会被当成没有能量。
+#[test]
+fn blue_energy_is_seen_after_yellow_runs_out() {
+    let arc = |part: f32, color: [u8; 3]| {
+        let mut canvas = Canvas::new();
+        for i in 0..=(102.0 * part) as u32 {
+            let a = (i as f32 - 51.0).to_radians();
+            let (x, y) = (1722.0 + 157.0 * a.sin(), 1005.0 - 157.0 * a.cos());
+            canvas.fill(x as u32 - 6, y as u32 - 6, 12, 12, color);
+        }
+        canvas.shot().energy()
+    };
+    let yellow = arc(1.0, [255, 200, 50]);
+    assert_eq!((yellow.yellow, yellow.blue), (1.0, 0.0));
+    let half = arc(0.5, [255, 200, 50]);
+    assert!((0.45..0.6).contains(&half.yellow), "{half}");
+    // 蓝色弧由紫到蓝渐变，两端都要认得。
+    for color in [[132, 122, 245], [95, 150, 250]] {
+        let blue = arc(1.0, color);
+        assert_eq!((blue.yellow, blue.blue), (0.0, 1.0), "{color:?}");
+    }
+    let empty = arc(1.0, [226, 226, 234]);
+    assert_eq!((empty.yellow, empty.blue), (0.0, 0.0));
+}

@@ -261,15 +261,26 @@ struct LayerOrder {
     cost: u32,
 }
 
-const MOVE_COST: u32 = 10;
-const TURN_COST: u32 = 6;
+/// 代价按实机耗时取，单位约 0.1 秒。放置动画期间正好能走一格，所以原地放与走一格再放同价；
+/// 转身要等动画结束，明显更贵。
+const MOVE_COST: u32 = 8;
+const TURN_COST: u32 = 11;
 
-fn layer_order(cells: &HashSet<Column>, first: Column) -> Option<LayerOrder> {
+/// 代价相同时先填哪种格。哪种更省取决于形状，两种都算一遍取便宜的。
+#[derive(Clone, Copy)]
+enum Tie {
+    /// 空邻格少的，避免留下死角。
+    Tight,
+    /// 空邻格多的，成片往返推进。
+    Open,
+}
+
+fn layer_order(cells: &HashSet<Column>, first: Column, tie: Tie) -> Option<LayerOrder> {
     let mut placed = HashSet::from([first]);
     let mut rest = Vec::with_capacity(cells.len() - 1);
     let (mut at, mut facing, mut cost) = (first, None, 0);
     while placed.len() < cells.len() {
-        // 从当前位置逐圈向外找能放出新方块的站立格，代价相同时先填空位少的格。
+        // 从当前位置逐圈向外找能放出新方块的站立格，代价相同时按 `tie` 取舍。
         let mut seen = HashSet::from([at]);
         let mut ring = vec![at];
         let mut distance = 0;
@@ -290,7 +301,11 @@ fn layer_order(cells: &HashSet<Column>, first: Column) -> Option<LayerOrder> {
                             .map(|d| d.from(to))
                             .filter(|c| cells.contains(c) && !placed.contains(c))
                             .count();
-                        let key = (distance * MOVE_COST + turn, open, dir, from);
+                        let open = match tie {
+                            Tie::Tight => open,
+                            Tie::Open => 4 - open,
+                        };
+                        let key = (distance.max(1) * MOVE_COST + turn, open, dir, from);
                         if best.is_none_or(|b| key < b) {
                             best = Some(key);
                         }
@@ -383,8 +398,9 @@ impl Structure {
             }
             let order = candidates
                 .into_iter()
-                .filter_map(|(at, far)| {
-                    let mut order = layer_order(&layer, at)?;
+                .flat_map(|(at, far)| [(at, far, Tie::Tight), (at, far, Tie::Open)])
+                .filter_map(|(at, far, tie)| {
+                    let mut order = layer_order(&layer, at, tie)?;
                     order.cost += far * MOVE_COST;
                     Some(order)
                 })
