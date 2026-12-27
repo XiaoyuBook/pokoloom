@@ -3,7 +3,7 @@ use auto_build::{
     plan::{Column, Step, Structure, World},
     rig::{Eye, Pad},
     run::{Halt, STACK, Site, TEXT_CRUSH, TEXT_IDLE, load_memory, store_memory},
-    sight::Shot,
+    sight::{SLOTS, Shot},
 };
 use loom_core::blueprint::Blueprint;
 use std::{collections::BTreeSet, path::PathBuf, process::ExitCode, time::Instant};
@@ -126,10 +126,10 @@ fn run(command: &str, args: &Args) -> Result<(), String> {
             let shot = image(args)?;
             let slot = shot.selected_slot();
             println!(
-                "随身栏 {}，选中 {slot:?}，数量 {:?}，手持 {:?}，碎岩 {:?}，可操作 {:?}，能量 {}",
+                "随身栏 {}，选中 {slot:?}，数量 {:?}，手持第 {:?} 格，碎岩 {:?}，可操作 {:?}，能量 {}",
                 shot.pouch_visible(),
                 memory.read(&shot.count_glyphs(args.number("--slot").unwrap_or(4) - 1)),
-                slot.map(|s| shot.slot_lit(s)),
+                shot.held_slot(0..SLOTS).map(|s| s + 1),
                 memory.is_text(TEXT_CRUSH, &shot.ability_text()),
                 memory.shows(TEXT_IDLE, &shot.hint_text()),
                 shot.energy(),

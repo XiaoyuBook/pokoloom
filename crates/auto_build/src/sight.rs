@@ -142,6 +142,13 @@ impl Shot {
         yellow as i32 * 3 > N
     }
 
+    /// 指定各格中，方块正拿在手里的那一格。
+    ///
+    /// 只看底盘，不看上方的箭头：伙伴的橙色特效会盖过箭头。
+    pub fn held_slot(&self, slots: std::ops::Range<u32>) -> Option<u32> {
+        slots.into_iter().find(|&slot| self.slot_lit(slot))
+    }
+
     /// 能力盘上方能量弧剩余的比例，0 到 1。
     pub fn energy(&self) -> Energy {
         const N: i32 = 60;

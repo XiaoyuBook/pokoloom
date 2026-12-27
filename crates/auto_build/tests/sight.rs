@@ -228,3 +228,17 @@ fn blue_energy_is_seen_after_yellow_runs_out() {
     let empty = arc(1.0, [226, 226, 234]);
     assert_eq!((empty.yellow, empty.blue), (0.0, 0.0));
 }
+
+/// 反例：伙伴的橙色特效压到随身栏上方，被当成选中了别的格，拆到一半误停。
+#[test]
+fn a_companion_effect_does_not_hide_the_block_in_hand() {
+    let x = |slot: u32| 480 + 107 * slot;
+    let mut canvas = Canvas::new();
+    canvas.fill(x(SLOT) - 14, 865, 28, 24, [255, 170, 40]);
+    canvas.fill(x(SLOT) - 45, 905, 90, 90, [255, 240, 10]);
+    canvas.fill(x(5) - 24, 860, 48, 40, [255, 190, 30]);
+    let shot = canvas.shot();
+    assert_eq!(shot.selected_slot(), Some(5), "特效确实盖过了箭头");
+    assert_eq!(shot.held_slot(SLOT..SLOT + 1), Some(SLOT));
+    assert_eq!(shot.held_slot(5..6), None);
+}

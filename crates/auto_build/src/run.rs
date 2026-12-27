@@ -159,10 +159,8 @@ impl Site {
         Err("选不到指定的随身栏格".into())
     }
 
-    fn holding(&self, shot: &Shot) -> bool {
-        shot.selected_slot().is_some_and(|slot| {
-            slot >= self.slot && slot < self.slot + self.stacks.len() as u32 && shot.slot_lit(slot)
-        })
+    fn holding(&self, shot: &Shot) -> Option<u32> {
+        shot.held_slot(self.slot..self.slot + self.stacks.len() as u32)
     }
 
     /// 久置后角色会打瞌睡，第一次输入只会唤醒。用镜头唤醒：推左摇杆在已醒时会让角色走动。
@@ -186,8 +184,8 @@ impl Site {
             .position(|&n| n > 1)
             .ok_or("方块不足：每格至少留一块")?;
         let (_, shot) = self.eye.now()?;
-        if self.holding(&shot) {
-            if shot.selected_slot() == Some(self.active_slot()) {
+        if let Some(held) = self.holding(&shot) {
+            if held == self.active_slot() {
                 return self.check_stock();
             }
             self.pad.hold(press(PadButton::B), 80)?;
@@ -235,7 +233,7 @@ impl Site {
         let begin = monotonic_ms();
         let (mut at, mut shot) = self.eye.now()?;
         loop {
-            let why = if !shot.pouch_visible() || !self.holding(&shot) {
+            let why = if !shot.pouch_visible() || self.holding(&shot).is_none() {
                 "手里没有方块，或有对话、菜单遮挡".to_owned()
             } else {
                 let read = self.memory.read(&shot.count_glyphs(self.active_slot()));
@@ -349,8 +347,11 @@ impl Site {
     fn stopped(&self, index: usize, why: String) -> Halt {
         self.pad.release();
         // 视频已中断时没有新画面，用最后一张。
-        self.eye
-            .keep(self.log_dir.join(format!("halt-{index}.jpg")));
+        // 程序随后就会退出，须等它写完。
+        let path = self.log_dir.join(format!("halt-{index}.jpg"));
+        if let Some(writing) = self.eye.keep(path) {
+            let _ = writing.join();
+        }
         Halt { index, why }
     }
 

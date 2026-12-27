@@ -278,15 +278,15 @@ impl Eye {
     }
 
     /// 在后台把最近用过的画面存成 JPEG，不耽误施工。
-    pub fn keep(&self, path: std::path::PathBuf) {
-        let Some(raw) = self.last.clone() else { return };
-        spawn(move || {
+    pub fn keep(&self, path: std::path::PathBuf) -> Option<JoinHandle<()>> {
+        let raw = self.last.clone()?;
+        Some(spawn(move || {
             if let Some(shot) = Shot::from_raw(&raw)
                 && let Ok(jpg) = vision_ops::pixel::encode_jpeg(shot.image(), 60)
             {
                 let _ = std::fs::write(path, jpg);
             }
-        });
+        }))
     }
 
     pub fn now(&mut self) -> Result<(u64, Shot), String> {
