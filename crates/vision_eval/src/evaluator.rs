@@ -444,7 +444,7 @@ pub fn evaluate_recording_dir_with_sink(
     }
 
     if let Some(count) = manifest.incomplete_frames.filter(|count| *count > 0) {
-        issues.push(format!("采集残帧 {count}"));
+        issues.push(format!("采集残缺样本 {count}"));
     }
 
     let reader = RecordingReader::open_dir(dir)?;

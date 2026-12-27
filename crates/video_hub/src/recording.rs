@@ -138,7 +138,8 @@ pub struct RecordingManifest {
     pub frames_file_bytes: u64,
     #[serde(default)]
     pub dropped_frames: u64,
-    /// 因残缺或无法解析而拒收的帧数，与 `dropped_frames`（写盘背压）分开。
+    /// 因残缺或无法解析而拒收的采集样本数，与 `dropped_frames`（写盘背压）分开。
+    /// 按驱动交付的样本计数，实机上可能远多于实际帧数，不能当作丢失的帧数。
     /// `None` 表示录制时的版本不检查完整性，不能当作没有残帧。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incomplete_frames: Option<u64>,
@@ -438,7 +439,7 @@ impl RecordedFrame {
 /// 内部录制出口回调接口。实现必须快速返回，不得在采集线程上执行磁盘 I/O。
 pub trait RecordingTap: Send + Sync {
     fn on_frame(&self, frame: RecordedFrame);
-    /// 采集端拒收了 `count` 帧残缺画面，这些帧不会交给 `on_frame`。
+    /// 采集端拒收了 `count` 个残缺样本，这些样本不会交给 `on_frame`。
     /// 已交付的压缩帧随后若解码失败，也在这里补记。
     fn on_incomplete_frames(&self, _count: u64) {}
     /// 刚发布的一帧无法确认传输完整。
@@ -503,7 +504,7 @@ pub struct RecorderStats {
     pub written_bytes: u64,
     pub dropped_backpressure: u64,
     pub dropped_io_error: u64,
-    /// 拒收的残帧数。旧清单没有此项时读为 0，判断旧录像请看清单顶层字段。
+    /// 拒收的残缺样本数，不等于丢失的帧数。旧清单没有此项时读为 0，判断旧录像请看清单顶层字段。
     #[serde(default)]
     pub incomplete_frames: u64,
     /// 无法确认完整性的帧数，旧清单同上。
@@ -520,7 +521,7 @@ impl RecorderStats {
         let mut notices = Vec::new();
         if self.incomplete_frames > 0 {
             notices.push(format!(
-                "[告警] 采集画面传输不完整：{} 帧残缺，未作为可用画面",
+                "[告警] 采集画面传输不完整：拒收 {} 个残缺样本，未作为可用画面（不等于丢失的帧数）",
                 self.incomplete_frames
             ));
         }

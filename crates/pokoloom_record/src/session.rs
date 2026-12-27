@@ -1621,7 +1621,7 @@ mod tests {
                 &[],
                 &mut err_buf
             ));
-            assert!(String::from_utf8(err_buf).unwrap().contains("4 帧残缺"));
+            assert!(String::from_utf8(err_buf).unwrap().contains("4 个残缺样本"));
             let parsed = video_hub::recording::read_manifest(&dir).unwrap();
             assert_eq!(parsed.incomplete_frames, Some(4));
             let _ = std::fs::remove_dir_all(&dir);

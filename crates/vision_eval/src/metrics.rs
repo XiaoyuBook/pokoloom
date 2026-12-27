@@ -339,7 +339,7 @@ pub struct SessionReport {
     pub suite_tier: SuiteTier,
     #[serde(default)]
     pub dropped_frames: u64,
-    /// 录制时拒收的残帧数。`None` 表示录制时未检查。
+    /// 录制时拒收的残缺样本数，不等于丢失的帧数。`None` 表示录制时未检查。
     #[serde(default)]
     pub incomplete_frames: Option<u64>,
     /// 无法确认传输完整的帧数，只提示，不影响 `valid`。`None` 表示录制时未检查。

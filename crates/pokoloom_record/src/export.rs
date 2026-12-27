@@ -56,7 +56,7 @@ pub struct Recovery {
     pub incomplete: bool,
     pub reason: Option<String>,
     pub manifest_complete: bool,
-    /// 整段录像拒收的残帧数，不限于导出窗口。`None` 表示录制时未检查。
+    /// 整段录像拒收的残缺样本数（不等于丢失的帧数），不限于导出窗口。`None` 表示录制时未检查。
     #[serde(default)]
     pub incomplete_frames: Option<u64>,
     /// 整段录像无法确认完整性的帧数。`None` 表示录制时未检查。
