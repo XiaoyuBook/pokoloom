@@ -329,7 +329,8 @@ fn run_record(
 
 fn open_capture_source(
     backend: &str,
-    device_id: Option<&str>,
+    // 仅 Windows 采集后端读取设备标识。
+    #[cfg_attr(not(windows), allow(unused_variables))] device_id: Option<&str>,
     generation: u64,
     width: Option<u32>,
     height: Option<u32>,
