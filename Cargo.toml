@@ -12,6 +12,7 @@ members = [
     "crates/pokoloom_record",
     "crates/auto_build",
     "crates/island_map",
+    "crates/island_sim",
 ]
 
 [workspace.package]
@@ -30,4 +31,8 @@ specta-typescript = "=0.0.15"
 
 # 施工规划的测试计算量大，不优化要跑半分钟以上。
 [profile.dev.package.auto_build]
+opt-level = 2
+
+# 模拟扫描要拍上千张照片，不优化太慢。
+[profile.dev.package.island_sim]
 opt-level = 2
