@@ -13,6 +13,7 @@ members = [
     "crates/auto_build",
     "crates/island_map",
     "crates/island_sim",
+    "crates/scan_route",
 ]
 
 [workspace.package]

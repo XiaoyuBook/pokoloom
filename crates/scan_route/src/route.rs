@@ -26,7 +26,7 @@ impl Rect {
 }
 
 /// 一张照片在平地上看清的范围，相对镜头所在的格。
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct Footprint {
     pub east: (i32, i32),
     pub south: (i32, i32),
@@ -142,7 +142,7 @@ pub fn outward(shots: Vec<Shot>, base: Pos) -> Vec<Shot> {
 }
 
 /// 拍照点的先后顺序。
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub enum Pattern {
     /// 来回折线，一行行东西向飞，从出发点那一行往两边扫。
     Rows,

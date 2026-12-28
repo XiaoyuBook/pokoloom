@@ -70,8 +70,8 @@ impl Lens {
 
     fn readable(&self, slant: f64, px: f64, moving: bool, occupied: bool) -> Option<f64> {
         let blur = if moving { self.blur } else { 1.0 };
-        // 被占的格只能从旁边推算地面，误差更大。
-        let sigma = self.height_noise * slant * blur * if occupied { 1.5 } else { 1.0 };
+        // 被占的格只能从旁边推算地面，误差大一些。
+        let sigma = self.height_noise * slant * blur * if occupied { 1.15 } else { 1.0 };
         (px >= self.min_px * blur && sigma <= self.max_sigma).then_some(sigma)
     }
 
@@ -81,7 +81,7 @@ impl Lens {
 
     /// 一张照片能看清的最大整块矩形，相对镜头所在的格。按地面比脚下低一层算，
     /// 留一点余量，免得地面稍有起伏边上就读不出。
-    pub fn footprint(&self, moving: bool) -> Option<crate::route::Footprint> {
+    pub fn footprint(&self, moving: bool) -> Option<scan_route::Footprint> {
         let r = self.reach();
         let clear = |dx: i32, dz: i32| {
             self.view(f64::from(dx), -self.altitude - 2.0, f64::from(dz))
@@ -94,7 +94,7 @@ impl Lens {
                 Some((*xs.first()?, *xs.last()?))
             })
             .collect::<Vec<_>>();
-        let mut best: Option<(i32, crate::route::Footprint)> = None;
+        let mut best: Option<(i32, scan_route::Footprint)> = None;
         for a in 0..rows.len() {
             let Some((mut lo, mut hi)) = rows[a] else {
                 continue;
@@ -107,7 +107,7 @@ impl Lens {
                 }
                 let area = (hi - lo + 1) * (b - a + 1) as i32;
                 if best.as_ref().is_none_or(|(most, _)| area > *most) {
-                    let fp = crate::route::Footprint {
+                    let fp = scan_route::Footprint {
                         east: (lo, hi),
                         south: (a as i32 - r, b as i32 - r),
                     };

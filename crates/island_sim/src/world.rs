@@ -238,8 +238,8 @@ impl World {
     }
 
     /// 整座岛的范围。
-    pub fn rect(&self) -> crate::route::Rect {
-        crate::route::Rect {
+    pub fn rect(&self) -> scan_route::Rect {
+        scan_route::Rect {
             east: (self.min.east, self.min.east + self.width - 1),
             south: (self.min.south, self.min.south + self.depth - 1),
         }

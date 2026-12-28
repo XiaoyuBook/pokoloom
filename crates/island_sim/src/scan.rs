@@ -2,10 +2,10 @@
 use crate::{
     lens::{Frame, Lens},
     rng::Rng,
-    route::{Footprint, Pattern, Rect, Shot, lawnmower, pattern},
     world::World,
 };
 use island_map::{Cell, Date, IslandMap, Pos, Sight, Status};
+use scan_route::{Footprint, Pattern, Rect, Shot, lawnmower, pattern};
 use serde::{Deserialize, Serialize};
 
 /// 飞行与配准的参数。速度和耗能取自 `docs/hardware-measurements.md`，其余是假设。
@@ -202,6 +202,10 @@ pub struct Stats {
     pub trips: usize,
     /// 以为的位置与真实位置最多差过几格（只有模拟里才知道）。
     pub worst_drift: f64,
+    /// 飞一圈回到出发点的次数，以及回来时以为的位置与真实位置差几格：合计与最大。
+    pub returns: usize,
+    pub return_drift: f64,
+    pub return_drift_max: f64,
 }
 
 /// 与真实情况对照（只有模拟里才做得到）。
@@ -482,6 +486,16 @@ impl<'w> Scanner<'w> {
         ((3.8 * sigma).ceil() as i32 + 1).clamp(self.flight.window, 2 * self.flight.window)
     }
 
+    /// 飞回出发点，记下回来时偏了几格。
+    fn go_home(&mut self, map: &mut IslandMap, base: Pos, date: Date) -> Result<(), Stop> {
+        self.travel(map, base, date)?;
+        let off = (self.actual.0 - self.believed.0).hypot(self.actual.1 - self.believed.1);
+        self.stats.returns += 1;
+        self.stats.return_drift += off;
+        self.stats.return_drift_max = self.stats.return_drift_max.max(off);
+        Ok(())
+    }
+
     fn note_drift(&mut self) {
         let d = (self.actual.0 - self.believed.0).hypot(self.actual.1 - self.believed.1);
         self.stats.worst_drift = self.stats.worst_drift.max(d);
@@ -624,7 +638,7 @@ impl<'w> Scanner<'w> {
                 if !shot_any && cell(self.believed) == base && self.energy >= 99.9 {
                     return Stop::OutOfReach;
                 }
-                return match self.travel(map, base, date) {
+                return match self.go_home(map, base, date) {
                     Ok(()) => Stop::EnergyLow,
                     Err(stop) => stop,
                 };
@@ -662,7 +676,7 @@ impl<'w> Scanner<'w> {
                 return Stop::LandedOut;
             }
         }
-        match self.travel(map, base, date) {
+        match self.go_home(map, base, date) {
             Ok(()) if session.remaining() == 0 => Stop::Done,
             Ok(()) => Stop::Missed,
             Err(stop) => stop,

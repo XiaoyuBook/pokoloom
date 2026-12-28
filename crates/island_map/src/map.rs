@@ -11,7 +11,7 @@ pub const LIMIT: i32 = 1_000_000;
 pub const HEIGHT_LIMIT: i16 = 1000;
 
 /// 一格的位置：宝可梦中心地面以东、以南各多少格。
-#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Ord, PartialOrd, Hash, Serialize, Deserialize)]
 pub struct Pos {
     pub east: i32,
     pub south: i32,

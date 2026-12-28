@@ -6,6 +6,7 @@ use std::{collections::BTreeMap, env, fs, process::ExitCode};
 const USAGE: &str = "用法：
   pokoloom-island-sim scan [选项]     在假岛上扫一遍，输出统计
   pokoloom-island-sim world [选项]    只生成假岛，写成岛模型文件（需要 --out）
+  pokoloom-island-sim bench [--size N] [--seeds 1,2,3]  比较不同扫法，输出 Markdown 表
 
 选项（都可省略）：
   --seed N            种子，默认 1
@@ -27,6 +28,28 @@ fn run(args: &[String]) -> Result<(), String> {
     let (cmd, rest) = args.split_first().ok_or(USAGE)?;
     if cmd == "help" || cmd == "--help" {
         println!("{USAGE}");
+        return Ok(());
+    }
+    if cmd == "bench" {
+        let (mut size, mut seeds) = (128, vec![1, 2, 3, 4]);
+        for pair in rest.chunks(2) {
+            match pair {
+                [k, v] if k == "--size" => size = v.parse().map_err(|_| USAGE)?,
+                [k, v] if k == "--seeds" => {
+                    seeds = v
+                        .split(',')
+                        .map(str::parse)
+                        .collect::<Result<_, _>>()
+                        .map_err(|_| USAGE)?;
+                }
+                _ => return Err(USAGE.into()),
+            }
+        }
+        if !(48..=1024).contains(&size) || seeds.is_empty() {
+            return Err(USAGE.into());
+        }
+        println!("假岛 {size}×{size} 格，种子 {seeds:?}，各项为这几座岛的合计或平均。\n");
+        print!("{}", island_sim::bench::compare(size, &seeds, 6).0);
         return Ok(());
     }
     let mut opts = BTreeMap::new();
