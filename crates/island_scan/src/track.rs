@@ -4,7 +4,7 @@
 //! 找出让重叠处最像的平移，就是两次拍摄之间镜头走了多远。一段段接起来就是路线，
 //! 误差也一段段累加；绕回看过的地方时可以用多出来的配对把误差摊平。
 
-use crate::{fit::Frame, lens::Lens, read::is_grass};
+use crate::{fit::Frame, lens::Lens, photo::is_grass};
 
 /// 地面图每格多少像素。
 pub const PX: usize = 16;

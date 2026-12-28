@@ -5,5 +5,6 @@ pub mod mosaic;
 pub mod photo;
 pub mod read;
 pub mod site;
+pub mod stereo;
 pub mod synth;
 pub mod track;

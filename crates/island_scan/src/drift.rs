@@ -471,9 +471,9 @@ fn kind(reading: &Reading, at: Point) -> &'static str {
         for dx in -1..=1 {
             let name = match reading.at(at.0.round() as i32 + dx, at.1.round() as i32 + dz) {
                 None => "没读到（多为海面、远处）",
-                Some(c) if c.trust != Trust::Seen => "有东西挡着或只一张看到",
+                Some(c) if c.trust != Trust::Seen => "没看清（有东西挡着等）",
                 Some(c) if c.height != 0 => "不在基准高度的台面",
-                Some(c) if c.mud => "泥路",
+                Some(c) if c.mud() => "泥路",
                 Some(_) => "平草地",
             };
             *count.entry(name).or_default() += 1;

@@ -214,6 +214,9 @@ fn misses(seen: &Seen, votes: &[(i32, i32)]) -> (f64, f64) {
     (wrong, mud)
 }
 
+/// 求镜头时只算对得最好的这一部分照片。
+const KEEP: f64 = 0.6;
+
 /// 全部照片的不符比例：不符的点数除以泥路点数。越小越好，0 为完全一致。
 fn mismatch(
     points: &[Vec<(f64, f64, bool)>],
@@ -230,14 +233,19 @@ fn mismatch(
     for s in &seen {
         cast(s, &mut votes, 1);
     }
-    let (mut wrong, mut mud) = (0.0, 0.0);
+    let mut each = vec![];
     for s in &seen {
         cast(s, &mut votes, -1);
-        let (w, m) = misses(s, &votes);
-        wrong += w;
-        mud += m;
+        each.push(misses(s, &votes));
         cast(s, &mut votes, 1);
     }
+    // 只算对得最好的那一部分照片：有的照片望出去是高低不平的地方，那里的泥路落不到格线上，
+    // 让它们一起算会把镜头带偏。
+    each.sort_by(|a, b| (a.0 / a.1.max(50.0)).total_cmp(&(b.0 / b.1.max(50.0))));
+    let keep = ((each.len() as f64 * KEEP).ceil() as usize).clamp(3.min(each.len()), each.len());
+    let (wrong, mud) = each[..keep]
+        .iter()
+        .fold((0.0, 0.0), |sum, e| (sum.0 + e.0, sum.1 + e.1));
     if mud < 50.0 { 9.0 } else { wrong / mud }
 }
 
