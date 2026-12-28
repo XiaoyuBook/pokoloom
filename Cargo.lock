@@ -219,6 +219,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "island_scan"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "vision_ops",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
