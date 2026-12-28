@@ -36,7 +36,14 @@ struct Run<'a> {
     field: &'a Field,
     at: Option<Spot>,
     steps: u32,
+    /// 贴地量高差时脚下这格的高度，以及同方向上一步背景移了多少。
+    level: Option<i32>,
+    pace: Option<(Way, i32)>,
 }
+
+/// 量高差的标定：升一回合几层、降一层背景移几像素。
+const RISE_LAYERS: f32 = 1.0;
+const LAYER_PIXELS: f32 = 15.0;
 
 fn pair(arg: &str) -> Result<(i32, i32), String> {
     let bad = || format!("应为两个整数：{arg}");
@@ -69,6 +76,7 @@ impl Run<'_> {
                 heading: None,
                 solo: None,
                 seat: None,
+                last: (0, 0),
             };
             let trip = walk_by(&mut rover, from, &[to], AFTER, 1);
             self.steps = rover.count;
@@ -175,6 +183,56 @@ impl Run<'_> {
                 let to = Spot::new(from.east + east * cells, from.south + south * cells);
                 self.walk(&format!("go{way:?}"), to)?
             }
+            "level" => {
+                self.level = Some(arg.parse().map_err(|_| "level:高度")?);
+                String::new()
+            }
+            "feel" => {
+                let (way, cells) = arg.split_once(',').ok_or("feel:方向,格数")?;
+                let cells: i32 = cells.parse().map_err(|_| "格数无效")?;
+                let way = match way {
+                    "S" => Way::South,
+                    "N" => Way::North,
+                    "W" => Way::West,
+                    "E" => Way::East,
+                    _ => return Err("方向应为 S、N、W、E".into()),
+                };
+                let mut said = String::new();
+                for _ in 0..cells {
+                    let from = self.at.ok_or("还不知道在哪一格")?;
+                    let level = self.level.ok_or("先用 level 给出脚下的高度")?;
+                    let mut rover = Rover {
+                        site: self.site,
+                        count: self.steps,
+                        leg: "feel".into(),
+                        pace: self.pace.filter(|p| p.0 == way).map(|p| p.1),
+                        heading: Some(way),
+                        solo: None,
+                        seat: None,
+                        last: (0, 0),
+                    };
+                    let felt = rover.feel(way);
+                    self.steps = rover.count;
+                    self.pace = rover.pace.map(|p| (way, p));
+                    let felt = felt.inspect_err(|_| self.at = None)?;
+                    let (east, south) = way.delta();
+                    let at = Spot::new(from.east + east, from.south + south);
+                    let now = level + felt.step(RISE_LAYERS, LAYER_PIXELS);
+                    self.at = Some(at);
+                    self.level = Some(now);
+                    println!(
+                        "FEEL {} {} {} {} {} {}",
+                        at.east,
+                        at.south,
+                        felt.rises,
+                        felt.drop,
+                        now,
+                        self.steps - 1
+                    );
+                    said = format!("到 {at}，高 {now}");
+                }
+                said
+            }
             "to" => {
                 let (east, south) = pair(arg)?;
                 self.walk("to", Spot::new(east, south))?
@@ -215,6 +273,8 @@ fn run() -> Result<(), String> {
             field: &field,
             at: None,
             steps: 0,
+            level: None,
+            pace: None,
         };
         for (i, op) in ops.iter().enumerate() {
             let begin = Instant::now();

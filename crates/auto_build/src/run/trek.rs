@@ -118,6 +118,8 @@ pub struct Rover<'a> {
     /// 上一步结束时角色在缩略图里的位置。下一步开头读到的位置离它太远，就是轮廓认到了别的东西上
     /// （实机：水面上认到了粉色的预览方块），这一步不用角色位置，只看背景。
     pub seat: Option<(i32, i32)>,
+    /// 最近一步背景相对角色移了多少、背景自己移了多少，供 [`Rover::feel`] 用。
+    pub last: (i32, i32),
 }
 
 /// 相邻两步之间角色在缩略图里最多差这么多像素，超过就不信这次读到的轮廓。
@@ -145,6 +147,7 @@ impl Craft for Rover<'_> {
             self.seat = Some(to);
         }
         let (raw, slide, solo, drift) = slide(dir, body, &went.votes);
+        self.last = (slide, drift);
         let seen = paced(raw, slide, drift, self.pace);
         if seen == Seen::Went(1) {
             self.pace = Some(slide);
@@ -170,9 +173,95 @@ impl Craft for Rover<'_> {
     }
 }
 
+/// 贴地跨一格时量到的东西。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Felt {
+    /// 被挡住后升了几回（每回 [`RISE_MS`] 毫秒）才走过去。
+    pub rises: i32,
+    /// 走过去之后往下降，背景一共移了多少缩略像素才不动。
+    pub drop: i32,
+}
+
+/// 被挡住时一回升多久，约合一层。
+pub const RISE_MS: i64 = 500;
+/// 往下探时一段降多久；背景移得比 [`SEATED`] 少就算坐到底了。
+const SINK_MS: i64 = 600;
+const SEATED: i32 = 3;
+/// 一格最多升几回、降几段，超过就停下。
+const RISES: i32 = 8;
+/// 贴地时相对位移至少这么多才算走了一格；背景只移这么点算顶着墙。
+const WALKED: i32 = 8;
+const NUDGE: i32 = 3;
+const SINKS: i32 = 14;
+
+impl Felt {
+    /// 新的一格比原来那格高几层。升一回约 `rise` 层，降一层背景约移 `pixels` 像素，两者由已知台阶标定。
+    pub fn step(self, rise: f32, pixels: f32) -> i32 {
+        (self.rises as f32 * rise - self.drop as f32 / pixels).round() as i32
+    }
+}
+
+impl Rover<'_> {
+    /// 贴地朝 `way` 跨一格并量高差：按住 ZL 整格走时绝对高度不变，所以前面高就被挡住，升一点再试；
+    /// 走过去后往下降到不动为止。每一步都由画面判走没走，看不准就报错，不猜。
+    pub fn feel(&mut self, way: Way) -> Result<Felt, String> {
+        let mut rises = 0;
+        let mut stuck = 0;
+        loop {
+            // 贴地时真走一格背景相对角色移十几个像素以上，顶墙只蹭动两三个，中间的不认。
+            let seen = self.step(way, 1)?;
+            let (slide, drift) = self.last;
+            let went = seen == Seen::Went(1) && slide >= WALKED;
+            let held = seen == Seen::Went(0) || (seen == Seen::Unsure && drift <= NUDGE);
+            if went {
+                break;
+            } else if !held {
+                return Err(format!(
+                    "平移后看不准走了几格（{seen:?}，相对移 {slide}，背景移 {drift}）"
+                ));
+            } else if stuck == 0 {
+                stuck = 1;
+            } else if rises < RISES {
+                self.site.lift(RISE_MS)?;
+                self.site.pad.hold(PadState::default(), 600)?;
+                rises += 1;
+                stuck = 0;
+            } else {
+                return Err(format!("朝 {way:?} 升了 {rises} 回仍被挡住"));
+            }
+        }
+        let mut drop = 0;
+        for _ in 0..SINKS {
+            let moved = self.site.lift(-SINK_MS)?.1.abs();
+            if moved < SEATED {
+                self.site.pad.hold(PadState::default(), 600)?;
+                let (_, shot) = self.site.eye.now()?;
+                let name = format!("{}-{:03}-seat", self.leg, self.count.saturating_sub(1));
+                self.site.save(&name, &shot);
+                self.site.note(serde_json::json!({
+                    "phase": "feel", "shot": name, "leg": self.leg, "way": format!("{way:?}"),
+                    "rises": rises, "drop": drop,
+                }));
+                return Ok(Felt { rises, drop });
+            }
+            drop += moved;
+        }
+        Err(format!("降了 {SINKS} 段还没到底，背景已移 {drop} 像素"))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_felt_step_turns_into_whole_layers() {
+        // 升一回走上去、降下不动：高一层。没升、降了 27 像素：低两层。升两回、又降回 13 像素：高一层。
+        assert_eq!(Felt { rises: 1, drop: 0 }.step(1.0, 13.5), 1);
+        assert_eq!(Felt { rises: 0, drop: 27 }.step(1.0, 13.5), -2);
+        assert_eq!(Felt { rises: 2, drop: 13 }.step(1.0, 13.5), 1);
+        assert_eq!(Felt { rises: 0, drop: 2 }.step(1.0, 13.5), 0);
+    }
 
     const HERE: [(i32, i32); 2] = [(120, 59), (120, 60)];
 
