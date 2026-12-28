@@ -13,9 +13,60 @@ pub struct Photo {
     scale: f64,
 }
 
-/// 泥路：偏橙的亮色。门槛按采集卡默认颜色、白天光线标定。
+/// 泥路：偏橙偏黄的亮色。门槛按采集卡默认颜色、白天光线（晴、多云、雨）标定。
 pub fn is_mud([r, g, b]: [u8; 3]) -> bool {
-    r > 205 && g > 165 && b > 95 && b < 215 && u16::from(r) > u16::from(g) + 8
+    // 强光下红已经顶到头，绿跟上来，只剩“红不比绿少、蓝明显少”这一条还成立。
+    r > 205
+        && g > 165
+        && b > 95
+        && b < 215
+        && u16::from(r) + 2 >= u16::from(g)
+        && u16::from(r) > u16::from(b) + 50
+}
+
+/// 草：绿得明显。按比例而不按差值，阴影里的草也算。
+pub fn is_grass([r, g, b]: [f32; 3]) -> bool {
+    g > 60.0 && g > r * 1.15 && g > b * 1.25
+}
+
+/// 地表种类。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Kind {
+    Grass,
+    Mud,
+    /// 石面、石壁、土面：发灰，没什么颜色。
+    Stone,
+    Water,
+    /// 摆设、宝可梦、植物，或者认不出的。
+    Other,
+}
+
+impl Kind {
+    pub const ALL: [Kind; 5] = [
+        Kind::Grass,
+        Kind::Mud,
+        Kind::Stone,
+        Kind::Water,
+        Kind::Other,
+    ];
+}
+
+/// 一个像素的颜色像哪种地表。门槛按采集卡默认颜色、白天光线标定。
+pub fn kind(c: [f32; 3]) -> Kind {
+    let [r, g, b] = c;
+    let (high, low) = (r.max(g).max(b), r.min(g).min(b));
+    if is_mud(c.map(|v| v as u8)) {
+        Kind::Mud
+    } else if g > 140.0 && b > 140.0 && r < g * 0.62 && (g - b).abs() < 45.0 {
+        Kind::Water
+    } else if is_grass(c) && r > g * 0.45 {
+        // 草地偏黄绿；灌木、树叶偏深绿偏蓝，不算。
+        Kind::Grass
+    } else if high - low < 60.0 && high > 70.0 {
+        Kind::Stone
+    } else {
+        Kind::Other
+    }
 }
 
 /// 角色身体：发白而略偏蓝紫。白栅栏之类也会中，要靠位置和大小再挑。
@@ -108,7 +159,7 @@ pub fn covered(u: f64, v: f64, body: Option<(f64, f64)>) -> bool {
         || (u > 1530.0 && v > 815.0)
         || (u > 590.0 && u < 1320.0 && v >= 1010.0);
     let actor =
-        body.is_some_and(|(bu, bv)| (u - bu).abs() < 300.0 && v > bv - 260.0 && v < bv + 130.0);
+        body.is_some_and(|(bu, bv)| (u - bu).abs() < 165.0 && v > bv - 245.0 && v < bv + 85.0);
     hud || actor || !(6.0..1914.0).contains(&u) || !(6.0..1074.0).contains(&v)
 }
 

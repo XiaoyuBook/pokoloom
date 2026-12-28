@@ -1,6 +1,9 @@
 //! 读数与场地文件之间的换算和对照。场地文件格式见 `packages/island-editor/README.md`。
 
-use crate::read::{Reading, Trust};
+use crate::{
+    photo::Kind,
+    read::{Reading, Trust},
+};
 use serde::Deserialize;
 
 /// 场地文件里与对照有关的部分。
@@ -70,7 +73,6 @@ pub struct Tally {
     pub clashes: Vec<Clash>,
     /// 双方都有读数的格里，各种可靠程度各有几格。
     pub seen: usize,
-    pub lone: usize,
     pub guess: usize,
 }
 
@@ -94,10 +96,9 @@ pub fn compare(site: &Site, reading: &Reading, base: i32) -> Tally {
         tally.both += 1;
         match column.trust {
             Trust::Seen => tally.seen += 1,
-            Trust::Lone => tally.lone += 1,
             Trust::Guess => tally.guess += 1,
         }
-        let ours = (column.height + base, column.mud);
+        let ours = (column.height + base, column.mud());
         if ours != theirs {
             tally.clashes.push(Clash {
                 cell: (x, z),
@@ -111,7 +112,8 @@ pub fn compare(site: &Site, reading: &Reading, base: i32) -> Tally {
 }
 
 /// 把读数写成俯视的字符行，第一行最远：高度行和地表行。没看到的格写 `?`。
-/// 高度超出 0 到 9 的格也写 `?`，场地文件装不下。
+/// 高度 0 到 9 写数字，10 以上写 `+`，0 以下写 `-`。
+/// 地表：`g` 草、`p` 泥路、`s` 石或土、`w` 水、`o` 其他。
 pub fn rows(reading: &Reading, base: i32) -> (Vec<String>, Vec<String>) {
     let area = &reading.area;
     let mut height = vec![];
@@ -119,15 +121,22 @@ pub fn rows(reading: &Reading, base: i32) -> (Vec<String>, Vec<String>) {
     for j in (0..area.depth as i32).rev() {
         let (mut h, mut s) = (String::new(), String::new());
         for i in 0..area.width as i32 {
-            match reading
-                .at(area.x0 + i, area.z0 + j)
-                .map(|c| (c.height + base, c.mud))
-            {
-                Some((level @ 0..=9, mud)) => {
-                    h.push(char::from(b'0' + level as u8));
-                    s.push(if mud { 'p' } else { 'g' });
+            match reading.at(area.x0 + i, area.z0 + j) {
+                Some(c) => {
+                    h.push(match c.height + base {
+                        level @ 0..=9 => char::from(b'0' + level as u8),
+                        level if level > 9 => '+',
+                        _ => '-',
+                    });
+                    s.push(match c.kind {
+                        Kind::Grass => 'g',
+                        Kind::Mud => 'p',
+                        Kind::Stone => 's',
+                        Kind::Water => 'w',
+                        Kind::Other => 'o',
+                    });
                 }
-                _ => {
+                None => {
                     h.push('?');
                     s.push('?');
                 }
@@ -158,6 +167,9 @@ mod tests {
                 depth: 2,
             },
             columns,
+            sound: true,
+            looked: 0,
+            clear: 0,
         }
     }
 
@@ -182,7 +194,7 @@ mod tests {
         let seen = |height, mud| {
             Some(Column {
                 height,
-                mud,
+                kind: if mud { Kind::Mud } else { Kind::Grass },
                 trust: Trust::Seen,
             })
         };
@@ -195,13 +207,13 @@ mod tests {
             seen(0, false),
             Some(Column {
                 height: 0,
-                mud: false,
+                kind: Kind::Stone,
                 trust: Trust::Guess,
             }),
         ]);
         let tally = compare(&site, &ours, 4);
         assert_eq!((tally.theirs, tally.both, tally.agreed()), (5, 4, 2));
-        assert_eq!((tally.seen, tally.lone, tally.guess), (3, 0, 1));
+        assert_eq!((tally.seen, tally.guess), (3, 1));
         assert_eq!(
             tally.clashes,
             vec![
@@ -221,8 +233,9 @@ mod tests {
         );
         let (height, surface) = rows(&ours, 4);
         assert_eq!(height, ["?44", "344"]);
-        assert_eq!(surface, ["?gg", "gpg"]);
-        // 装不下的高度写成没看清。
-        assert_eq!(rows(&ours, 12).0, ["???", "???"]);
+        assert_eq!(surface, ["?gs", "gpg"]);
+        // 一位数字装不下的高度。
+        assert_eq!(rows(&ours, 12).0, ["?++", "+++"]);
+        assert_eq!(rows(&ours, 0).0, ["?00", "-00"]);
     }
 }

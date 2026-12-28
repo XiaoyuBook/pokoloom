@@ -15,6 +15,8 @@ pub struct World {
     /// 从近到远，每行从左到右。
     pub height: Vec<i32>,
     pub mud: Vec<bool>,
+    /// 石面。
+    pub stone: Vec<bool>,
 }
 
 const SEA: i32 = -3;
@@ -45,6 +47,7 @@ impl World {
             depth,
             height: vec![0; width * depth],
             mud: vec![false; width * depth],
+            stone: vec![false; width * depth],
         }
     }
 
@@ -58,6 +61,14 @@ impl World {
         if let Some(i) = self.index(x, z) {
             self.height[i] = height;
             self.mud[i] = mud;
+        }
+    }
+
+    /// 把一格铺成石面。
+    pub fn pave(&mut self, x: i32, z: i32) {
+        if let Some(i) = self.index(x, z) {
+            self.stone[i] = true;
+            self.mud[i] = false;
         }
     }
 
@@ -81,6 +92,12 @@ impl World {
         );
         if self.mud[i] {
             tint([238.0, 206.0, 152.0], [6.0, 6.0, 6.0], fine)
+        } else if self.stone[i] {
+            tint(
+                [150.0, 146.0, 152.0],
+                [20.0, 20.0, 20.0],
+                fine * 0.7 + blot * 0.5,
+            )
         } else {
             tint(
                 [96.0, 186.0, 58.0],

@@ -1,3 +1,4 @@
+mod check;
 mod drift;
 
 use island_scan::{
@@ -5,14 +6,17 @@ use island_scan::{
     lens::Lens,
     mosaic::top_view,
     photo::Photo,
-    read::{LEVELS, Reading, Relief, Trust, probe, read},
+    read::{Reading, Trust, read},
     site::{Site, compare, rows},
+    stereo,
 };
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
 const USAGE: &str = "用法：pokoloom-scan stitch <清单.json> <照片目录> [选项]
       pokoloom-scan drift  <清单.json> <照片目录> [--lens ...]   不用泥路时各种对齐办法偏多少
+      pokoloom-scan edges  <清单.json> <照片目录> --lens ...     各张照片里角色和泥路边界落在哪
+      pokoloom-scan pixel  <照片> \"u,v;u,v\"                    这些画面位置的平均颜色
   清单：{\"shots\":[{\"file\":\"文件名\",\"x\":角色所在格,\"z\":角色所在格}, ...]}
   --base N                读数的基准地面在场地文件里的高度，默认 0
   --field <场地.json>     与已有的场地文件对照
@@ -21,7 +25,8 @@ const USAGE: &str = "用法：pokoloom-scan stitch <清单.json> <照片目录> 
   --area x,z,宽,深        只读这一片；默认是各张照片看得到的范围
   --scale N               俯视图每格多少像素，默认 32
   --lens 焦距,俯角,离地,角色高   镜头已知时不再求
-  --probe \"x,z;x,z\"       打印这些格在各个高度的印证情况";
+  --probe \"x,z;x,z\"       打印这些格在各个高度有几张照片对得上
+  --truth \"x,z,高;...\"    与贴地实测的高度对照";
 
 /// 一次扫描拍下的照片清单。
 #[derive(Deserialize)]
@@ -66,6 +71,7 @@ struct Options {
     views: Option<PathBuf>,
     lens: Option<(Lens, f64)>,
     probe: Vec<(i32, i32)>,
+    truth: Vec<(i32, i32, i32)>,
     area: Option<Area>,
     scale: usize,
 }
@@ -119,6 +125,12 @@ fn options(args: &[String]) -> Result<Options, String> {
                 });
             }
             "--scale" => o.scale = numbers::<usize>(value, 1)?[0].clamp(4, 128),
+            "--truth" => {
+                for cell in value.split(';') {
+                    let v = numbers::<i32>(cell, 3)?;
+                    o.truth.push((v[0], v[1], v[2]));
+                }
+            }
             "--probe" => {
                 for cell in value.split(';') {
                     let v = numbers::<i32>(cell, 2)?;
@@ -162,9 +174,8 @@ fn show_reading(reading: &Reading, base: i32) {
 
 fn trust_name(trust: Trust) -> &'static str {
     match trust {
-        Trust::Seen => "多张印证",
-        Trust::Lone => "只一张看到",
-        Trust::Guess => "有东西挡着",
+        Trust::Seen => "看清",
+        Trust::Guess => "没看清",
     }
 }
 
@@ -192,8 +203,20 @@ fn write_views(
 }
 
 fn write_out(path: &Path, fit: &Fit, reading: &Reading, base: i32) -> Result<(), String> {
-    let (height, surface) = rows(reading, base);
+    let (_, surface) = rows(reading, base);
     let area = &reading.area;
+    let height: Vec<Vec<Option<i32>>> = (0..area.depth as i32)
+        .rev()
+        .map(|j| {
+            (0..area.width as i32)
+                .map(|i| {
+                    reading
+                        .at(area.x0 + i, area.z0 + j)
+                        .map(|c| c.height + base)
+                })
+                .collect()
+        })
+        .collect();
     let trust: Vec<String> = (0..area.depth as i32)
         .rev()
         .map(|j| {
@@ -201,7 +224,6 @@ fn write_out(path: &Path, fit: &Fit, reading: &Reading, base: i32) -> Result<(),
                 .map(
                     |i| match reading.at(area.x0 + i, area.z0 + j).map(|c| c.trust) {
                         Some(Trust::Seen) => 's',
-                        Some(Trust::Lone) => 'l',
                         Some(Trust::Guess) => 'g',
                         None => '?',
                     },
@@ -211,7 +233,7 @@ fn write_out(path: &Path, fit: &Fit, reading: &Reading, base: i32) -> Result<(),
         .collect();
     let out = serde_json::json!({
         "format": "pokoloom-scan-reading",
-        "format_version": "0.1",
+        "format_version": "0.2",
         "lens": { "focal": fit.lens.focal, "pitch": fit.lens.pitch, "height": fit.lens.height },
         "origin": { "x": area.x0, "z": area.z0 },
         "base": base,
@@ -225,14 +247,53 @@ fn write_out(path: &Path, fit: &Fit, reading: &Reading, base: i32) -> Result<(),
 
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let [command, file, spots] = &args[..]
+        && command == "pixel"
+    {
+        let photo = island_scan::photo::Photo::load(Path::new(file))?;
+        for spot in spots.split(';') {
+            let at: Vec<i32> = spot
+                .split(',')
+                .filter_map(|n| n.trim().parse().ok())
+                .collect();
+            let [u, v] = at[..] else {
+                return Err(format!("看不懂的位置：{spot}"));
+            };
+            let (mut sum, mut n) = ([0f32; 3], 0f32);
+            for a in -4..=4 {
+                for b in -4..=4 {
+                    if let Some(c) = photo.rgb(f64::from(u + a), f64::from(v + b)) {
+                        for k in 0..3 {
+                            sum[k] += f32::from(c[k]);
+                        }
+                        n += 1.0;
+                    }
+                }
+            }
+            println!(
+                "({u},{v}) {:.0} {:.0} {:.0}",
+                sum[0] / n,
+                sum[1] / n,
+                sum[2] / n
+            );
+        }
+        return Ok(());
+    }
     let (command, plan, photos) = match &args[..] {
-        [command, plan, photos, ..] if command == "stitch" || command == "drift" => {
+        [command, plan, photos, ..]
+            if command == "stitch" || command == "drift" || command == "edges" =>
+        {
             (command, plan, photos)
         }
         _ => return Err(USAGE.into()),
     };
     let o = options(&args[3..])?;
     let frames = load(Path::new(plan), Path::new(photos))?;
+    if command == "edges" {
+        let (lens, body) = o.lens.ok_or("edges 需要 --lens")?;
+        check::run(&frames, &lens, body);
+        return Ok(());
+    }
     if command == "drift" {
         return drift::run(&frames, o.lens);
     }
@@ -240,42 +301,79 @@ fn main() -> Result<(), String> {
     let fit = solve(&frames, o.lens)?;
     show_fit(&frames, &fit);
     let area = o.area.unwrap_or_else(|| Area::around(&frames));
-    if !o.probe.is_empty() {
-        let relief = Relief::flat(area);
-        for &cell in &o.probe {
-            print!("{cell:?}");
-            for h in LEVELS {
-                match probe(&frames, &fit.lens, &fit.eyes, &relief, cell, h) {
-                    Some(p) => print!(
-                        "  {h}:分歧{:.0}/{}张/地面{:.0}%/露出{:.0}%",
-                        p.spread,
-                        p.views,
-                        p.ground * 100.0,
-                        p.whole * 100.0
-                    ),
-                    None => print!("  {h}:--"),
-                }
+    for &cell in &o.probe {
+        print!("{cell:?} 各层 对得上/有花样/相像：");
+        for h in stereo::LEVELS {
+            let l = stereo::level(&frames, &fit.lens, &fit.eyes, cell, h);
+            if l.agree > 0 {
+                print!("  {}:{}/{}/{:.2}", h + o.base, l.agree, l.views, l.score);
             }
-            println!();
         }
+        println!();
     }
     let reading = read(&frames, &fit, area);
+    println!(
+        "至少三张照片拍到 {} 格，其中看清 {} 格",
+        reading.looked, reading.clear
+    );
+    if !reading.sound {
+        println!(
+            "这批照片互相对不上（镜头没求准，或拍摄时角色还在动），一格也不算看清，读数不可用。"
+        );
+    }
     show_reading(&reading, o.base);
+    if !o.truth.is_empty() {
+        let (mut right, mut wrong, mut unclear) = (0, 0, 0);
+        let mut list = vec![];
+        let mut guess = (0, 0);
+        for &(x, z, h) in &o.truth {
+            match reading.at(x, z) {
+                Some(c) if c.trust == Trust::Seen => {
+                    if c.height + o.base == h {
+                        right += 1;
+                    } else {
+                        wrong += 1;
+                        list.push(format!("({x},{z}) 实测 {h} 读成 {}", c.height + o.base));
+                    }
+                }
+                Some(c) => {
+                    unclear += 1;
+                    guess.0 += usize::from(c.height + o.base == h);
+                    guess.1 += 1;
+                }
+                None => unclear += 1,
+            }
+        }
+        println!(
+            "实测高度 {} 格：看清且对 {right}，看清但错 {wrong}，没看清 {unclear}（其中 {} 格有猜的高度，猜对 {}）。{}",
+            o.truth.len(),
+            guess.1,
+            guess.0,
+            list.join("；")
+        );
+    }
     if let Some(path) = &o.field {
         let text = std::fs::read_to_string(path).map_err(|e| format!("读不到场地文件：{e}"))?;
         let tally = compare(&Site::parse(&text)?, &reading, o.base);
+        let wrong_seen = tally
+            .clashes
+            .iter()
+            .filter(|c| c.trust == Trust::Seen)
+            .count();
         println!(
-            "对照：场地文件有读数 {} 格，双方都有 {} 格（多张印证 {}，只一张看到 {}，有东西挡着 {}），一致 {} 格，{:.1}%",
+            "对照：场地文件有读数 {} 格，双方都有 {} 格，一致 {} 格，{:.1}%；其中看清 {} 格，一致 {} 格，{:.1}%；没看清（猜的）{} 格，一致 {} 格",
             tally.theirs,
             tally.both,
-            tally.seen,
-            tally.lone,
-            tally.guess,
             tally.agreed(),
-            tally.agreed() as f64 * 100.0 / tally.both.max(1) as f64
+            tally.agreed() as f64 * 100.0 / tally.both.max(1) as f64,
+            tally.seen,
+            tally.seen - wrong_seen,
+            (tally.seen - wrong_seen) as f64 * 100.0 / tally.seen.max(1) as f64,
+            tally.guess,
+            tally.guess - (tally.clashes.len() - wrong_seen)
         );
         for c in &tally.clashes {
-            let kind = |mud: bool| if mud { "泥路" } else { "草" };
+            let kind = |mud: bool| if mud { "泥路" } else { "非泥路" };
             println!(
                 "  不一致 {:?}：场地文件 {}{}，读数 {}{}（{}）",
                 c.cell,
