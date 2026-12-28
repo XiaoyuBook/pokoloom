@@ -7,5 +7,6 @@ license.workspace = true
 publish.workspace = true
 
 [dependencies]
+island_map = { path = "../island_map" }
 serde.workspace = true
 serde_json.workspace = true

@@ -3,6 +3,7 @@
 //!
 //! 岛上坐标以宝可梦中心门前为原点，东、南为正，见 `docs/hardware-measurements.md`。
 #![forbid(unsafe_code)]
+pub mod bridge;
 pub mod check;
 pub mod energy;
 pub mod model;
