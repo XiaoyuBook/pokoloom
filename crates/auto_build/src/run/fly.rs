@@ -1,8 +1,8 @@
 //! 电磁飘浮形态下的基本动作。每个动作都等画面给出结果；结束和停机时都先恢复正常形态。
 
 use super::*;
-use crate::air::{Fly, Size, Sky, Tilt, agrees, climb_ms, hidden, top, walked, zoomed};
-use crate::sight::Thumb;
+use crate::air::{Fly, Hang, Size, Sky, Tilt, climb_ms, hidden, lower_side, support, verdict};
+use crate::sight::{Side, Vote};
 
 /// 右下角能力名为“电磁飘浮”。
 pub const TEXT_FLOAT: &str = "float";
@@ -14,62 +14,63 @@ pub const TEXT_BREAK: [&str; 2] = ["break1", "break2"];
 
 /// 能量低于这么多就停在两步之间，免得半空中突然变回原样。
 const LOW: f32 = 0.05;
-/// 按下放置后，过这么久才能再动。
-const SETTLE: u64 = 1000;
-/// 按下拆除后，过这么久才能再动。
-const BITE: u64 = 1200;
-/// 相邻方块推着摇杆贴近的上限。
-const REACH: u64 = 1100;
-/// 从格子中央转身并贴上相邻方块要多久。
-const NUDGE: u64 = 350;
-/// 推着摇杆飞过一格要多久。
-const CELL: u64 = 250;
+/// 按下放置后，过这么久才能再放、才能平移。
+const STAMP: (u64, u64) = (500, 600);
+/// 按下拆除后，过这么久才能再拆、才能平移。敲早了会丢，推早了不动。
+const BITE: (u64, u64) = (1220, 1550);
+/// 放完能再放之后，还要过这么久才能换块数或方向，否则按键会丢。
+const SETTLE: u64 = 400;
+/// 换方向后画面至少变这么多，百分比。
+const TURNED: f32 = 2.0;
+/// 按一下十字键，以及两下之间的间隔。
+const TAP: u64 = 80;
+/// 按下放置或拆除后，过这么久才能改高度。实机在 260 毫秒时按，两下丢过一下。
+const TUNE: u64 = 450;
+/// 按住 ZL 等下一步的上限。主线程掉队时会自己松开。
+const HOLD: u64 = 6000;
 
 /// 飘浮时按 ZL 短于此值会被忽略。
 const GRIP: u64 = 250;
 /// 满推多久走一格。按住 ZL 时松手后会对齐到整格。
 const GLIDE: u64 = 200;
+/// 两格之间松杆多久。
+const REST: u64 = 150;
+/// 身后有方块挡着时，镜头离角色约为平时的几成。
+const CLOSER: f32 = 0.75;
+/// 走完后最多再等多久画面停稳。
+const CALM: u64 = 600;
 
 /// 一次平移中画面的变化，缩略像素。
 pub struct Glide {
-    pub body: Option<(i32, i32)>,
-    pub ground: (i32, i32),
+    /// 角色在画面里的起止位置。
+    pub body: Option<[(i32, i32); 2]>,
+    /// 背景各小块的位移。
+    pub votes: Vec<Vote>,
+    /// 背景整体的大致位移，只用来看动没动。
+    pub shift: (i32, i32),
     pub change: f32,
 }
 
 impl std::fmt::Display for Glide {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let Self {
-            body,
-            ground,
-            change,
-        } = self;
-        write!(f, "角色 {body:?}，背景 {ground:?}，变化 {change:.1}%")
+        let (body, shift, change) = (self.body, self.shift, self.change);
+        write!(f, "角色 {body:?}，背景 {shift:?}，变化 {change:.1}%")
     }
 }
 
-/// 两帧之间角色与镜头都没有动。推一格约 230 毫秒，相邻两帧足以看出移动。
-fn still(now: &Thumb, last: &Thumb, body: Option<(i32, i32)>, was: Option<(i32, i32)>) -> bool {
-    let stays = match (body, was) {
-        (Some(a), Some(b)) => (a.0 - b.0).abs() <= 1 && (a.1 - b.1).abs() <= 1,
-        _ => now.change(last) < 4.0,
-    };
-    stays && now.shift(last) == (0, 0)
-}
-
-/// 拆一块时与前后步骤的衔接。
+/// 施工时按键的节奏，毫秒，进程单调时钟。
 #[derive(Clone, Copy, Debug, Default)]
-pub struct Bite {
-    /// 贴上之前要先飞的格数。
-    pub ahead: i32,
-    /// 刚贴着别的方向推过，要先对齐整格。
-    pub skew: bool,
-    /// 位置刚由画面核对过，方块就在正前方一步之内。
-    pub sure: bool,
-    /// 上一块按 Y 的时刻，此后一直朝同一方向推着。
-    pub since: Option<u64>,
-    /// 下一块就在同一方向的后面一格，拆完接着推。
-    pub keep: bool,
+struct Beat {
+    /// ZL 按到什么时候，没按着时为 0。
+    held: u64,
+    /// 从什么时候起可以再放或再拆。
+    act: u64,
+    /// 从什么时候起可以改预览高度。
+    tune: u64,
+    /// 从什么时候起可以平移或升降。
+    step: u64,
+    /// 上次平移停稳时角色在画面里的位置。放置、拆除时不会变，升降后作废。
+    seat: Option<(i32, i32)>,
 }
 
 impl Site {
@@ -78,16 +79,45 @@ impl Site {
         shot.pouch_visible() && self.memory.shows(TEXT_HUMAN, &shot.hint_text()) == Some(true)
     }
 
-    /// 变身并取出方块。
+    /// 已经在飘浮：没有对话或菜单，提示行不是正常形态的，画面里找得到角色。
+    fn afloat(&self, shot: &Shot) -> bool {
+        shot.pouch_visible()
+            && self.memory.shows(TEXT_HUMAN, &shot.hint_text()) == Some(false)
+            && shot.floater().is_some()
+    }
+
+    /// 收工：松开所有键，留在飘浮形态。能量快用完时才恢复正常形态，免得在半空中突然变回去。
+    pub fn rest(&mut self) -> Result<(), String> {
+        self.pad.release();
+        self.pad.hold(PadState::default(), 300)?;
+        let left = self.energy()?;
+        if left.yellow + left.blue < LOW {
+            return self.land();
+        }
+        Ok(())
+    }
+
+    /// 变身并取出方块。已经在飘浮就直接降到底接着用。
     pub fn take_off(&mut self) -> Result<(), String> {
         let (_, shot) = self.eye.now()?;
         if self.memory.is_text(TEXT_FLOAT, &shot.ability_text()) != Some(true) {
             return Err("当前能力不是电磁飘浮，或尚未学习该名称".into());
         }
+        if self.afloat(&shot) {
+            self.grip()?;
+            self.resize(Size::One)?;
+            self.lift(-3000)?;
+            self.settle()?;
+            return self.check_stock();
+        }
         if !self.grounded(&shot) {
-            return Err("开始时应为正常形态、空手、没有对话".into());
+            return Err("开始时应为正常形态且空手，或已在飘浮，且没有对话".into());
         }
         self.select(self.slot)?;
+        // 拿着方块按住 ZL 会站到格子正中。偏着起飞，第一次平移会斜着走，核对不上。
+        self.take_out()?;
+        self.pad.hold(press(PadButton::Zl), 450)?;
+        self.stow()?;
         // 站久了会打瞌睡，第一次按键只会叫醒角色，因此没变身就再按一次。
         for attempt in 0..2 {
             if attempt == 1 {
@@ -111,7 +141,26 @@ impl Site {
         self.grip()?;
         // 刚变身时悬停得偏高，不先压到底，升一层会变成升两层。
         self.lift(-500)?;
+        self.settle()?;
         self.check_stock()
+    }
+
+    /// 刚变身还在下沉，会被算成走了路。等角色在画面里连续几帧不动，最多等两秒。
+    fn settle(&mut self) -> Result<(), String> {
+        let (mut at, shot) = self.eye.now()?;
+        let (mut then, mut calm) = (shot.floater(), 0);
+        let end = monotonic_ms() + 2000;
+        while calm < 4 && monotonic_ms() < end {
+            let (seen, shot) = self.eye.after(at)?;
+            at = seen;
+            let here = shot.floater();
+            let still = then
+                .zip(here)
+                .is_some_and(|(a, b)| (a.0 - b.0).abs().max((a.1 - b.1).abs()) <= 1);
+            calm = if still { calm + 1 } else { 0 };
+            then = here;
+        }
+        Ok(())
     }
 
     /// 取出方块。变身动画期间按键会被忽略，因此看不到就再按。
@@ -157,6 +206,8 @@ impl Site {
                 self.pad.hold(press(PadButton::B), 80)?;
             }
             if self.until(1500, |s| s.yes_chosen())?.is_none() {
+                // 头顶或脚边卡着方块时按 B 没有反应，降到底再来。
+                self.pad.hold(press(PadButton::L), 1500)?;
                 continue;
             }
             self.pad.hold(press(PadButton::A), 80)?;
@@ -200,12 +251,36 @@ impl Site {
         Err("切不到指定的块数".into())
     }
 
-    /// 切换批量放置的方向。
+    /// 从 `was` 块一口气按到 `want` 块，再核对一次。
+    fn switch(&mut self, was: Size, want: Size) -> Result<(), String> {
+        let taps = was.presses(want) as usize;
+        if taps == 0 {
+            return Ok(());
+        }
+        // 实测这样连按不会丢。
+        let tap = [(press(PadButton::Up), 80), (PadState::default(), 100)];
+        self.pad.begin(&tap.repeat(taps));
+        let memory = self.memory.clone();
+        let limit = 180 * taps as u64 + 700;
+        let seen = self.until(limit, |s| memory.size(s) == Some(want))?;
+        // 没到位就看着画面一下一下地按。
+        if seen.is_none() {
+            self.resize(want)?;
+        }
+        Ok(())
+    }
+
+    /// 切换批量放置的方向，返回预览变了多少。
     pub fn tilt(&mut self) -> Result<f32, String> {
         let before = self.eye.now()?.1.thumb();
         self.pad.hold(press(PadButton::Down), 80)?;
-        self.pad.hold(PadState::default(), 350)?;
-        Ok(self.eye.now()?.1.thumb().change(&before))
+        self.pad.hold(PadState::default(), 100)?;
+        let mut change = 0.0;
+        self.until(500, |s| {
+            change = s.thumb().change(&before);
+            change >= TURNED
+        })?;
+        Ok(change)
     }
 
     /// 从画面认出批量放置现在朝哪个方向。
@@ -257,13 +332,27 @@ impl Site {
         Ok(self.eye.now()?.1.thumb().shift(&before))
     }
 
-    /// 手持方块时按住 ZL 连走几格，朝向不变、对齐整格。
-    ///
-    /// 背景位移在途中逐帧累计：一次走两三格时首尾相差太大，直接比较会测错。
+    /// 单独平移几格，走完松开 ZL。
     pub fn dash(&mut self, dir: Dir, cells: i32) -> Result<Glide, String> {
+        let went = self.sweep(dir, cells, Side::Both, false, &mut Beat::default());
+        self.pad.hold(PadState::default(), 100)?;
+        went
+    }
+
+    /// 手持方块时按住 ZL 连走几格，朝向不变、对齐整格，走完仍按着 ZL。
+    ///
+    /// 走了几格由停稳后的画面与起步前比较得出，不看途中，免得逐帧的误差累加。
+    fn sweep(
+        &mut self,
+        dir: Dir,
+        cells: i32,
+        side: Side,
+        fresh: bool,
+        beat: &mut Beat,
+    ) -> Result<Glide, String> {
         let (begin, shot) = self.eye.now()?;
-        if !shot.slot_lit(self.active_slot()) {
-            return Err("平移前手里没有方块".into());
+        if !shot.pouch_visible() || !shot.slot_lit(self.active_slot()) {
+            return Err("平移前手里没有方块，或有对话、菜单遮挡".into());
         }
         let (from, before) = (shot.floater(), shot.thumb());
         let (x, y) = stick(dir, 1000);
@@ -272,34 +361,60 @@ impl Site {
             left: left(x, y).left,
             ..zl
         };
-        let mut parts = vec![(zl, 150)];
-        for _ in 0..cells {
-            parts.extend([(push, GLIDE), (zl, 200)]);
+        let mut parts = Vec::new();
+        if beat.held == 0 {
+            parts.push((zl, 250));
         }
-        let end = monotonic_ms() + parts.iter().map(|p| p.1).sum::<u64>() + 350;
+        for _ in 0..cells {
+            parts.extend([(push, GLIDE), (zl, REST)]);
+        }
+        if fresh {
+            parts.extend([(PadState::default(), 100), (zl, 200)]);
+        }
+        let end = monotonic_ms() + parts.iter().map(|p| p.1).sum::<u64>() + 100;
+        parts.push((zl, HOLD));
+        beat.held = end - 100 + HOLD;
         self.pad.begin(&parts);
-        let (mut at, mut mark, mut ground) = (begin, before.clone(), (0, 0));
+        let mut at = begin;
         // 逐帧跟着角色，免得终点附近别的蓝色宝可梦被当成自己。
-        let mut track = from;
+        let (mut track, mut lost) = (from, 0);
+        // 连走几格后镜头还会再跟一会儿，要等画面停稳，否则余下的位移会算进下一步。
+        let mut then = before.clone();
+        // 途中各帧，以及起步、停稳时是第几帧。
+        let (mut path, mut start, mut stop) = (vec![before.clone()], None, 0);
         loop {
             self.pad.check()?;
             let (seen, shot) = self.eye.after(at)?;
             at = seen;
             let now = shot.thumb();
-            let here = track.and_then(|t| shot.floater_near(t, 18));
+            // 跟丢了就逐帧放宽。
+            let here = track.and_then(|t| shot.floater_near(t, 18 + 6 * lost));
+            lost = if here.is_some() { 0 } else { (lost + 1).min(3) };
+            // 镜头跟得慢：角色在走而背景还没动，也不算停稳。
+            let rests = track
+                .zip(here)
+                .is_none_or(|(a, b)| (b.0 - a.0).abs().max((b.1 - a.1).abs()) <= 2);
             track = here.or(track);
-            let (dx, dy) = now.drift(&mark);
-            let last = at >= end;
-            // 攒够几个像素再换参照，否则缓慢移动会被逐帧舍入掉。
-            if last || dx.abs().max(dy.abs()) >= 4 {
-                ground = (ground.0 + dx, ground.1 + dy);
-                mark = now.clone();
+            let far = |v: (i32, i32)| v.0.abs().max(v.1.abs()) >= 5;
+            let shift = now.shift(&before);
+            // 刚拆完时起步会晚一点，还没动过不算停稳。
+            let gone = far(shift)
+                || from
+                    .zip(here)
+                    .is_none_or(|(a, b)| far((b.0 - a.0, b.1 - a.1)));
+            let calm = rests && now.shift(&then) == (0, 0);
+            path.push(now.clone());
+            if !calm {
+                start.get_or_insert(path.len() - 2);
+                stop = path.len() - 1;
             }
-            if last {
-                let body = from.zip(here).map(|(a, b)| (b.0 - a.0, b.1 - a.1));
+            let still = gone && calm;
+            then = now.clone();
+            if at >= end && (still || at >= end + CALM) {
                 return Ok(Glide {
-                    body,
-                    ground,
+                    body: from.zip(here).map(|(a, b)| [a, b]),
+                    votes: path[start.unwrap_or(0).midpoint(stop)].votes(&before, &now, side),
+                    shift,
                     change: now.change(&before),
                 });
             }
@@ -356,13 +471,41 @@ impl Site {
         self.pad.hold(PadState::default(), 300)
     }
 
+    /// 照脚本发键并逐帧存图，返回途中数量的变化，供标定节奏。
+    pub fn watch(&mut self, parts: &[(PadState, u64)]) -> Result<String, String> {
+        let begin = monotonic_ms();
+        let end = begin + parts.iter().map(|p| p.1).sum::<u64>() + 300;
+        self.pad.begin(parts);
+        let (mut at, mut said, mut last) = (begin, Vec::new(), None);
+        while at < end {
+            self.pad.check()?;
+            let (seen, shot) = self.eye.after(at)?;
+            at = seen;
+            let count = self.memory.read(&shot.count_glyphs(self.active_slot()));
+            if count.is_some() && count != last {
+                said.push(format!("{}ms:{}", at - begin, count.unwrap_or_default()));
+                last = count;
+            }
+            let name = format!("play-{:06}.jpg", self.began.elapsed().as_millis());
+            self.eye.keep(self.log_dir.join(name));
+        }
+        // 数量以最后读到的为准，免得后续动作按旧数核对。
+        if let Some(n) = last {
+            self.stacks[self.active] = n;
+        }
+        Ok(said.join(" "))
+    }
+
     pub fn shoot(&mut self, name: &str) -> Result<(), String> {
         let (_, shot) = self.eye.now()?;
         self.save(name, &shot);
         Ok(())
     }
 
-    /// 从第 `from` 步起按计划飞完，`sky` 须是走完前面各步的样子。搭建时手持方块，拆除时空手贴着方块往前吃。
+    /// 从第 `from` 步起按计划飞完，`sky` 须是走完前面各步的样子。
+    ///
+    /// 始终手持方块、朝画面深处。ZL 只在换块数、换方向和升降时松开；每放一次、每拆一块都等数量
+    /// 变对，每次平移都核对走了几格，对不上立即停下。
     pub fn fly(
         &mut self,
         phase: &str,
@@ -370,25 +513,24 @@ impl Site {
         steps: &[Fly],
         from: usize,
     ) -> Result<Sky, Halt> {
-        let mut tilt = None;
-        if steps[from..]
+        // 计划从平铺、一次一块开始算。
+        let turns = steps[from..]
             .iter()
-            .any(|s| matches!(s, Fly::Stamp(size, _) if *size != Size::One))
-        {
-            // 正对着墙时预览被挡住，认不出来就留到第一次批量放置前再认。
-            tilt = self.which_tilt().ok();
-        }
-        // 上次对齐整格之后往哪边推过，以及拆之前还要先飞几格。
-        let (mut pushed, mut ahead) = (None, 0);
-        let mut since = None;
-        let low = steps.iter().any(|s| matches!(s, Fly::Eat(..)));
-        if low {
-            // 一次多块的预览会盖住角色，看不清走了几格。
-            self.resize(Size::One)
-                .map_err(|why| self.stopped(from, why))?;
-        }
+            .any(|s| matches!(s, Fly::Stamp(size, ..) if *size != Size::One));
+        let ready = if turns {
+            self.which_tilt()
+                .and_then(|now| self.turn_to(now, sky.hand.tilt))
+        } else {
+            Ok(())
+        };
+        ready
+            .and_then(|()| self.resize(sky.hand.size))
+            .map_err(|why| self.stopped(from, why))?;
+        // 中途接着做时 ZL 是松开的，预览从头对。
+        sky.hand.off = None;
+        let mut beat = Beat::default();
         for (index, &step) in steps.iter().enumerate().skip(from) {
-            if index % 4 == 0 {
+            if index % 8 == 0 {
                 let left = self.energy().map_err(|why| self.stopped(index, why))?;
                 if left.yellow + left.blue < LOW {
                     return Err(self.stopped(
@@ -398,46 +540,10 @@ impl Site {
                 }
             }
             let begin = Instant::now();
-            let (height, tall) = (sky.at.y, top(&sky));
-            let dark = hidden(&sky.blocks, sky.at);
-            sky.apply(step).map_err(|why| Halt {
-                index,
-                why: why.into(),
-            })?;
-            let dark = dark || hidden(&sky.blocks, sky.at);
-            let next = steps.get(index + 1);
-            let done = match step {
-                Fly::Lift(_) => self.climb(height, sky.at.y, low),
-                Fly::Dash(dir, n) => match next {
-                    // 朝目标直走会自己贴上停住，不必单独走。
-                    Some(Fly::Eat(d, _)) if *d == dir => {
-                        ahead = n;
-                        Ok("并入下一步".into())
-                    }
-                    _ => {
-                        pushed = None;
-                        self.cruise(dir, n, height, tall, dark)
-                    }
-                },
-                Fly::Stamp(size, want) => self.stamp_as(size, want, &mut tilt),
-                Fly::Eat(dir, _) => {
-                    let skew = pushed.is_some_and(|d: Dir| d.across(dir));
-                    let bite = Bite {
-                        ahead,
-                        skew,
-                        sure: index > from && ahead == 0 && !skew,
-                        since: since.take(),
-                        keep: next == Some(&Fly::Dash(dir, 1))
-                            && matches!(steps.get(index + 2), Some(Fly::Eat(d, _)) if *d == dir),
-                    };
-                    ahead = 0;
-                    pushed = Some(dir);
-                    self.eat(dir, bite).map(|(how, begin)| {
-                        since = begin;
-                        how
-                    })
-                }
-            };
+            let was = sky.clone();
+            sky.apply(step)
+                .map_err(|why| self.stopped(index, why.into()))?;
+            let done = self.beat(&was, &sky, step, &mut beat);
             self.eye
                 .keep(self.log_dir.join(format!("{phase}-{index:05}.jpg")));
             let line = serde_json::json!({
@@ -452,21 +558,145 @@ impl Site {
                 return Err(self.stopped(index, why));
             }
         }
+        self.pad.release();
         Ok(sky)
     }
 
-    fn holds(&mut self) -> Result<bool, String> {
-        let (_, shot) = self.eye.now()?;
-        if !shot.pouch_visible() {
-            return Err("有对话或菜单遮挡".into());
+    /// 做一步，`was` 与 `sky` 是这一步前后的样子。
+    fn beat(&mut self, was: &Sky, sky: &Sky, step: Fly, beat: &mut Beat) -> Result<String, String> {
+        // 松开过 ZL，预览就回到起点层，再按键会落在别处。
+        if beat.held > 0 && monotonic_ms() + 200 > beat.held {
+            return Err("按住 ZL 等得太久，预览高度作废".into());
         }
-        Ok(shot.slot_lit(self.active_slot()))
+        let (size, tilt) = (sky.hand.size, sky.hand.tilt);
+        match step {
+            Fly::Lift(_) => {
+                self.pause(beat.step);
+                self.pad.release();
+                beat.held = 0;
+                beat.seat = None;
+                self.climb(sky.hang, was.at.y, sky.at.y)
+            }
+            Fly::Dash(dir, n) => {
+                self.pause(beat.step);
+                self.cruise(dir, n, was, sky, beat)
+            }
+            Fly::Stamp(..) | Fly::Eat(_) => {
+                let mut said = String::new();
+                if (size, tilt) != (was.hand.size, was.hand.tilt) {
+                    let begin = Instant::now();
+                    self.pause(beat.act + SETTLE);
+                    let waited = begin.elapsed().as_millis();
+                    self.pad.release();
+                    beat.held = 0;
+                    self.switch(was.hand.size, size)?;
+                    let sized = begin.elapsed().as_millis();
+                    if size != Size::One {
+                        self.turn_to(was.hand.tilt, tilt)?;
+                    }
+                    let turned = begin.elapsed().as_millis();
+                    said = format!("到 {waited} 毫秒收势，{sized} 换好块数，{turned} 换好方向");
+                }
+                // 重新按下 ZL，预览就从身体所在层算起。
+                let again = sky.hand.grips != was.hand.grips;
+                let off = sky.hand.off.ok_or("预览高度不明")?;
+                let taps = off - if again { 0 } else { was.hand.off.unwrap_or(0) };
+                let (button, rest, want) = match step {
+                    Fly::Eat(_) => {
+                        if self.stacks[self.active] >= STACK {
+                            return Err("这格已满，拆下的方块会进别的格，数不清".into());
+                        }
+                        (PadButton::Y, BITE, self.stacks[self.active] + 1)
+                    }
+                    _ => {
+                        let left = self.stacks[self.active].checked_sub(size.blocks());
+                        let left = left.filter(|&n| n > 0).ok_or("这格方块不足：至少留一块")?;
+                        (PadButton::A, STAMP, left)
+                    }
+                };
+                let have = self.stacks[self.active];
+                let fresh = again && beat.held > 0;
+                if self.strike(button, taps, fresh, rest, want, beat)? {
+                    return Ok(said);
+                }
+                // 上一下还没收势时按 Y 会被丢掉。数量确实没变，才从头再对准同一层敲一次；
+                // 放置不重来，免得叠上去。
+                if button == PadButton::Y
+                    && self.wait_count(self.active, have, 500)?
+                    && self.strike(button, off, true, rest, want, beat)?
+                {
+                    return Ok("重敲一次".into());
+                }
+                Err(format!("数量没有变成 {want}，放置或拆除没有成功"))
+            }
+        }
+    }
+
+    /// 按住 ZL 把预览移 `taps` 层，再按一下 `button`，返回数量是否变成了 `want`。`fresh` 时先松开重按。
+    fn strike(
+        &mut self,
+        button: PadButton,
+        taps: i32,
+        fresh: bool,
+        (again, away): (u64, u64),
+        want: u32,
+        beat: &mut Beat,
+    ) -> Result<bool, String> {
+        let zl = press(PadButton::Zl);
+        let with = |b| PadState {
+            buttons: zl.buttons.with(b),
+            ..zl
+        };
+        let mut parts = Vec::new();
+        if fresh {
+            parts.push((PadState::default(), 100));
+        }
+        if fresh || beat.held == 0 {
+            parts.push((zl, 300));
+        }
+        parts.extend(tapping(taps));
+        let lead: u64 = parts.iter().map(|p| p.1).sum();
+        // 上一下还没收势时已经可以改高度。
+        let tune = if parts.is_empty() { 0 } else { beat.tune };
+        self.pause(beat.act.saturating_sub(lead).max(tune));
+        parts.extend([(with(button), TAP), (zl, HOLD)]);
+        let hit = monotonic_ms() + lead;
+        self.pad.begin(&parts);
+        *beat = Beat {
+            held: hit + TAP + HOLD,
+            act: hit + again,
+            tune: hit + TUNE,
+            step: hit + away,
+            seat: beat.seat,
+        };
+        let limit = if button == PadButton::Y { 1500 } else { 2500 };
+        let done = self.wait_count(self.active, want, limit + lead)?;
+        if done {
+            self.stacks[self.active] = want;
+        }
+        Ok(done)
+    }
+
+    fn pause(&self, until: u64) {
+        sleep(Duration::from_millis(until.saturating_sub(monotonic_ms())));
+    }
+
+    /// 从 `now` 切到 `want` 方向。
+    fn turn_to(&mut self, mut now: Tilt, want: Tilt) -> Result<(), String> {
+        while now != want {
+            let change = self.tilt()?;
+            if change < TURNED {
+                return Err(format!("换方向后预览没有变化（{change:.1}%）"));
+            }
+            now = now.next();
+        }
+        Ok(())
     }
 
     /// 升降。没有整层对齐，因此按标定时长走，并核对画面朝相应方向移动。
-    fn climb(&mut self, from: i32, to: i32, low: bool) -> Result<String, String> {
+    fn climb(&mut self, hang: Hang, from: i32, to: i32) -> Result<String, String> {
         let n = to - from;
-        let ms = climb_ms(from, to, low) as i64 * i64::from(n.signum());
+        let ms = climb_ms(hang, from, to) as i64 * i64::from(n.signum());
         let shift = self.lift(ms)?;
         // 降到地面会被挡住，末段画面不再动。
         if shift.1 * n.signum() < (4 * n.abs()).min(16) {
@@ -480,185 +710,75 @@ impl Site {
         &mut self,
         dir: Dir,
         n: i32,
-        height: i32,
-        tall: i32,
-        dark: bool,
+        was: &Sky,
+        sky: &Sky,
+        beat: &mut Beat,
     ) -> Result<String, String> {
-        if !self.holds()? {
-            self.grip()?;
-        }
-        let went = self.dash(dir, n)?;
-        let said = match went.body {
-            Some(body) => {
-                let mut cells = walked(dir, body, went.ground, height, tall);
-                if dark {
-                    cells = zoomed(cells);
-                }
-                if !agrees(n, cells) {
-                    return Err(format!("应平移 {n} 格，画面估得 {cells:.1?} 格（{went}）"));
-                }
-                format!("估得 {cells:.1?} 格（{went}）")
-            }
-            // 角色被方块挡住时看不清，退而只看画面有没有大变。
-            None if went.change < MOVED => {
-                return Err(format!("平移后画面没有相应变化（{went}）"));
-            }
-            None => format!("角色看不清（{went}）"),
-        };
-        Ok(said)
-    }
-
-    fn stamp_as(
-        &mut self,
-        size: Size,
-        want: Tilt,
-        tilt: &mut Option<Tilt>,
-    ) -> Result<String, String> {
-        let mut now = match *tilt {
-            Some(now) => now,
-            None if size == Size::One => want,
-            None => self.which_tilt()?,
-        };
-        self.resize(size)?;
-        if size != Size::One {
-            while now != want {
-                let change = self.tilt()?;
-                if change < 2.0 {
-                    return Err(format!("换方向后预览没有变化（{change:.1}%）"));
-                }
-                now = now.next();
-            }
-            *tilt = Some(now);
-        }
-        let begin = monotonic_ms();
-        self.stamp(size)?;
-        sleep(Duration::from_millis(
-            (begin + SETTLE).saturating_sub(monotonic_ms()),
-        ));
-        Ok(String::new())
-    }
-
-    /// 空手时推一下摇杆，供转向。
-    pub fn nudge(&mut self, dir: Dir, ms: u64) -> Result<(), String> {
-        if self.holds()? {
-            self.stow()?;
-        }
-        let (x, y) = stick(dir, 1000);
-        self.pad.hold(left(x, y), ms.min(300))?;
-        self.pad.hold(PadState::default(), 400)
-    }
-
-    /// 空手时原地对齐到格子中央。
-    fn align(&mut self) -> Result<(), String> {
-        self.grip()?;
-        self.pad.hold(press(PadButton::Zl), 400)?;
-        self.stow()
-    }
-
-    /// 推着摇杆贴上方块，看到可拆提示才按 Y，以数量恰好加一为准。
-    ///
-    /// 同一方向连着拆时，上一块确认加一后一直推着，按固定节奏敲下一块，不等提示；
-    /// 平移刚由画面核对过位置时，也直接推一下就敲。
-    /// 这样始终只领先核对一块；数量没有加一就改回看着画面贴近。
-    pub fn eat(&mut self, dir: Dir, bite: Bite) -> Result<(String, Option<u64>), String> {
-        if self.stacks[self.active] >= STACK {
-            return Err("这格已满，拆下的方块会进别的格，数不清".into());
-        }
-        let (x, y) = stick(dir, 1000);
-        let push = left(x, y);
-        let chomp = PadState {
-            left: push.left,
-            ..press(PadButton::Y)
-        };
-        let want = self.stacks[self.active] + 1;
-        let mut how = None;
-        let mut begin = 0;
-        if bite.since.is_none() && self.holds()? {
-            self.stow()?;
-        }
-        if bite.since.is_some() || bite.sure {
-            let ready = match bite.since {
-                Some(last) => last + BITE + CELL,
-                None => {
-                    self.pad.begin(&[(push, 1000)]);
-                    monotonic_ms() + NUDGE
-                }
-            };
-            sleep(Duration::from_millis(ready.saturating_sub(monotonic_ms())));
-            begin = monotonic_ms();
-            self.pad.begin(&[(chomp, 80), (push, 2500)]);
-            if self.wait_count(self.active, want, 1700)? {
-                how = Some(
-                    if bite.sure {
-                        "对准就敲"
-                    } else {
-                        "接着敲"
-                    }
-                    .to_string(),
-                );
-            } else {
-                self.pad.release();
-            }
-        }
-        if how.is_none() {
-            let tries = self.nestle(dir, &bite)?;
-            begin = monotonic_ms();
-            let rest = if bite.keep { 2500 } else { 0 };
-            self.pad.begin(&[(chomp, 80), (push, rest)]);
-            if !self.wait_count(self.active, want, 2500)? {
-                return Err(format!("拆除后数量没有变成 {want}，可能拆到了别的东西"));
-            }
-            how = Some(format!("贴近 {tries} 次"));
-        }
-        self.stacks[self.active] = want;
-        self.pad.check()?;
-        if !bite.keep {
-            self.pad.release();
-            sleep(Duration::from_millis(
-                (begin + BITE).saturating_sub(monotonic_ms()),
-            ));
-        }
-        Ok((how.unwrap_or_default(), bite.keep.then_some(begin)))
-    }
-
-    /// 推到方块跟前，直到顶住且出现可拆提示。返回试了几次。
-    fn nestle(&mut self, dir: Dir, bite: &Bite) -> Result<u32, String> {
-        let (x, y) = stick(dir, 1000);
-        let reach = REACH + CELL * bite.ahead.unsigned_abs() as u64;
+        let side = lower_side(was, sky);
+        let dark = hidden(&was.blocks, was.at) || hidden(&sky.blocks, sky.at);
+        let nears: &[f32] = if dark { &[1.0, CLOSER] } else { &[1.0] };
         for attempt in 0..2 {
-            if bite.skew || attempt == 1 {
-                // 贴着墙边换方向会蹭着墙角滑出去；没贴上多半也是偏了。
-                self.align()?;
+            let went = self.sweep(dir, n, side, sky.hand.still, beat)?;
+            let Some(body) = went.body else {
+                beat.seat = None;
+                // 角色被方块挡住时看不清，退而只看画面有没有大变。
+                if went.change < MOVED {
+                    return Err(format!("平移后画面没有相应变化（{went}）"));
+                }
+                return Ok(format!("角色看不清（{went}）"));
+            };
+            // 留着日后再标定镜头。
+            self.note(serde_json::json!({
+                "body": body, "at": was.at, "height": was.hang.height(was.at.y), "dark": dark,
+                "votes": went.votes.iter().map(|v| (v.from, v.to, v.sure)).collect::<Vec<_>>(),
+            }));
+            // 角色会上下晃，中心能差六个像素，因此起点也试上次停稳处，终点也试惯常停下的高度。
+            let [from, to] = body;
+            let seat = beat.seat.replace(to);
+            let usual = match dir {
+                Dir::Away => Some(58),
+                Dir::Toward => Some(77),
+                _ => None,
+            };
+            let mut views = Vec::new();
+            for from in [Some(from), seat].into_iter().flatten() {
+                for to in [Some(to), usual.map(|v| (to.0, v))].into_iter().flatten() {
+                    for &near in nears {
+                        views.push(support(was, dir, [from, to], &went.votes, near));
+                    }
+                }
             }
-            let memory = self.memory.clone();
-            // 推得比看得久，松杆之后静止的画面才不会被当成顶住了。
-            self.pad.begin(&[(left(x, y), reach + 1000)]);
-            // 先推一会儿再看，免得把转向前的提示当成新的。
-            sleep(Duration::from_millis(250));
-            // 面前是空地时提示行同样写着“破坏”，对着的是地面。
-            // 推着摇杆却推不动，才说明有方块顶着。
-            let mut last: Option<(Thumb, Option<(i32, i32)>)> = None;
-            let mut stuck = false;
-            let seen = self.until(reach, |s| {
-                let (thumb, body) = (s.thumb(), s.floater());
-                stuck = last
-                    .as_ref()
-                    .is_some_and(|(l, was)| still(&thumb, l, body, *was));
-                last = Some((thumb, body));
-                stuck
-                    && s.pouch_visible()
-                    && TEXT_BREAK
-                        .iter()
-                        .any(|t| memory.shows(t, &s.hint_text()) == Some(true))
-            })?;
-            if seen.is_some() {
-                return Ok(attempt + 1);
+            let found = verdict(n, &views).copied();
+            let seen = found.unwrap_or(views[0]);
+            if found.is_some() {
+                return Ok(format!("各格数的支持 {seen:.2?}（{went}）"));
             }
-            self.pad.release();
-            if !stuck {
-                return Err("前面没有方块挡住，已经飞过头".into());
+            // 上一下还没收势时推杆会被忽略。确实一动没动才再推一次。
+            let [a, b] = body;
+            let still = |v: (i32, i32)| v.0.abs().max(v.1.abs()) <= 2;
+            let stuck = still((b.0 - a.0, b.1 - a.1)) && still(went.shift) && seen[0] > 0.5;
+            if attempt == 1 || !stuck {
+                return Err(format!(
+                    "应平移 {n} 格，画面不支持：各格数 {seen:.2?}（{went}）"
+                ));
             }
         }
-        Err("面前没有出现可拆的提示".into())
+        unreachable!("第二次必定返回")
     }
+}
+
+/// 按住 ZL，把预览调高（负数为调低）几层。
+fn tapping(taps: i32) -> Vec<(PadState, u64)> {
+    let zl = press(PadButton::Zl);
+    let key = PadState {
+        buttons: zl.buttons.with(if taps > 0 {
+            PadButton::Up
+        } else {
+            PadButton::Down
+        }),
+        ..zl
+    };
+    (0..taps.abs())
+        .flat_map(|_| [(key, TAP), (zl, TAP)])
+        .collect()
 }

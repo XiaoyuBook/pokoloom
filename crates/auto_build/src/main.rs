@@ -1,6 +1,6 @@
 //! `pokoloom-build`：按蓝图自动搭建，或拆除由同一蓝图搭成的建筑。
 use auto_build::{
-    air::{self, Size, Sky},
+    air::{self, Hang, Size, Sky},
     plan::{Cell, Column, Step, Structure, World},
     rig::{Eye, Pad},
     run::{
@@ -41,7 +41,8 @@ const HELP: &str = "\
 build 和 cycle：角色站在起点格的地面上，随身栏常驻显示，--slot 格放施工方块，
 拾回的方块超过 99 时会占用右边的空格。
 demolish：角色站在建筑顶层的 --at 格上。只会按蓝图逐块拆除，蓝图以外的方块不拆。
-fly-*：角色以正常形态站在 --start 格，当前能力为电磁飘浮；结束或停机时都会解除变身。
+fly-*：角色在 --start 格，正常形态或已在飘浮都行，当前能力为电磁飘浮。结束或停机时松开按键、
+      留在飘浮形态，会继续耗能；加 --land 则解除变身。能量快用完时总会解除。
 ";
 
 struct Args(Vec<String>);
@@ -163,14 +164,23 @@ fn run(command: &str, args: &Args) -> Result<(), String> {
             let start = args.column("--start")?.unwrap_or((0, -1));
             let fixed = fixed(args)?;
             let have = have(args)?;
-            for (name, steps) in [
-                ("搭建", air::build(&have, s.cells(), &fixed, start)?),
-                ("拆除", air::demolish(s.cells(), &fixed, start)?),
+            let build = air::build(&have, s.cells(), &fixed, start)?;
+            let demolish = air::demolish(s.cells(), &fixed, start)?;
+            let at = Cell {
+                x: start.0,
+                y: 0,
+                z: start.1,
+            };
+            for (name, blocks, steps, hang) in [
+                ("搭建", have, build, Hang::Over),
+                ("拆除", s.cells().clone(), demolish, Hang::Under),
             ] {
+                let mut sky = Sky::new(blocks, fixed.clone(), at);
+                sky.hang = hang;
                 println!(
                     "{name}：{} 步，预计 {:.0} 秒",
                     steps.len(),
-                    air::seconds(&steps)
+                    air::seconds(&sky, &steps)
                 );
                 if args.flag("--steps") {
                     for (i, step) in steps.iter().enumerate() {
@@ -284,9 +294,13 @@ fn on_site(command: &str, args: &Args) -> Result<(), String> {
     )?;
     let result = if flies {
         let result = soar(&mut site, &s, args, builds, demolishes, from);
-        // 不论成败都恢复正常形态：悬停会一直消耗能量。
-        let landed = site.land();
-        result.and(landed)
+        // 默认留在飘浮形态，好接着施工。悬停会一直耗能，要收工就加 --land。
+        let rested = if args.flag("--land") {
+            site.land()
+        } else {
+            site.rest()
+        };
+        result.and(rested)
     } else {
         work(&mut site, &s, args, builds, demolishes, from)
     };
@@ -337,11 +351,7 @@ fn soar(
     if builds {
         blocks = have.clone();
         let begin = Instant::now();
-        let mut sky = Sky {
-            blocks,
-            fixed: fixed.clone(),
-            at,
-        };
+        let mut sky = Sky::new(blocks, fixed.clone(), at);
         for &step in build.get(..from).ok_or("--from-step 超出计划")? {
             sky.apply(step)?;
         }
@@ -360,7 +370,7 @@ fn soar(
     if demolishes {
         // 单独拆除时可从中断处继续，前面各步已拆的先从账上去掉。
         let skip = if builds { 0 } else { from };
-        let mut sky = Sky { blocks, fixed, at };
+        let mut sky = Sky::new(blocks, fixed, at).under();
         for &step in demolish.get(..skip).ok_or("--from-step 超出计划")? {
             sky.apply(step)?;
         }

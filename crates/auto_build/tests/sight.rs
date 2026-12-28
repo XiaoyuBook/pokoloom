@@ -282,3 +282,16 @@ fn the_floater_is_its_body_and_not_its_magnet() {
     let (x, y) = c.shot().floater().expect("认得出角色");
     assert!((x - 135).abs() <= 2 && (y - 77).abs() <= 3, "({x}, {y})");
 }
+
+/// 实机：角色一下移开两格，原处放置冒的烟里有一小团同色，跟踪粘在烟上，走两格被估成不到一格。
+#[test]
+fn a_puff_left_behind_is_not_the_body() {
+    let mut c = Canvas::new();
+    let hood = [218, 190, 213];
+    c.fill(890, 400, 140, 110, hood);
+    c.fill(940, 600, 32, 32, hood);
+    let shot = c.shot();
+    assert_eq!(shot.floater_near((119, 77), 18), None);
+    let (x, y) = shot.floater_near((119, 77), 30).expect("放宽后认得出");
+    assert!((x - 120).abs() <= 2 && (y - 57).abs() <= 3, "({x}, {y})");
+}

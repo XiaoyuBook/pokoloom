@@ -2,15 +2,55 @@
 //!
 //! 用法：hover <串口> <memory.json> <记录目录> <随身栏第几格> <现有数量> <动作...>
 //! 动作：pitch:毫秒、size:1|4|9、tilt、left|right|away|toward、rise:毫秒、sink:毫秒、
+//! play:按键（写法同 trace，用 + 连写，途中逐帧存图，Y 合计不超过 400 毫秒）、
 //! dash:方向,格数、stamp（放一次）、stow（收起）、grip（取出）、shot:名称。
 
 use auto_build::{
     air::Size,
     plan::Dir,
     rig::{Eye, Pad},
-    run::{Site, fly::Bite},
+    run::Site,
 };
+use input_port::manual::{PadButton, PadState, StickPosition};
 use std::process::ExitCode;
+
+fn parse(token: &str) -> Option<(PadState, u64)> {
+    let (what, ms) = token.rsplit_once(':')?;
+    let ms: u64 = ms.parse().ok().filter(|&n| n <= 3000)?;
+    let (keys, stick) = what.split_once('@').unwrap_or((what, ""));
+    let mut pad = PadState::default();
+    for key in keys.split('&').filter(|k| !matches!(*k, "" | "wait")) {
+        pad.buttons = pad.buttons.with(match key {
+            "A" => PadButton::A,
+            "B" => PadButton::B,
+            "Y" => PadButton::Y,
+            "ZL" => PadButton::Zl,
+            "ZR" => PadButton::Zr,
+            "X" => PadButton::X,
+            "L" => PadButton::L,
+            "R" => PadButton::R,
+            "UP" => PadButton::Up,
+            "DOWN" => PadButton::Down,
+            "LEFT" => PadButton::Left,
+            "RIGHT" => PadButton::Right,
+            _ => return None,
+        });
+    }
+    if !stick.is_empty() {
+        let v: Vec<i16> = stick
+            .split(',')
+            .map(|n| n.parse().ok().filter(|n| (-1000..=1000).contains(n)))
+            .collect::<Option<_>>()?;
+        pad.left = StickPosition {
+            x: *v.first()?,
+            y: *v.get(1)?,
+        };
+        if v.len() == 4 {
+            pad.right = StickPosition { x: v[2], y: v[3] };
+        }
+    }
+    Some((pad, ms))
+}
 
 fn act(site: &mut Site, op: &str) -> Result<String, String> {
     let (name, arg) = op.split_once(':').unwrap_or((op, ""));
@@ -44,11 +84,21 @@ fn act(site: &mut Site, op: &str) -> Result<String, String> {
             let n = |s: &str| s.parse::<u32>().map_err(|_| "数字无效".to_string());
             site.dash(dir, n(cells)?.clamp(1, 3) as i32)?.to_string()
         }
-        "eat" => site.eat(way(arg), Bite::default())?.0,
-        "nudge" => {
-            let (dir, ms) = arg.split_once(',').ok_or("nudge:方向,毫秒")?;
-            site.nudge(way(dir), ms.parse().map_err(|_| "数字无效")?)?;
-            String::new()
+        "play" => {
+            let parts = arg
+                .split('+')
+                .map(parse)
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| format!("无法识别 {op}"))?;
+            let bites: u64 = parts
+                .iter()
+                .filter(|(pad, _)| pad.buttons.contains(PadButton::Y))
+                .map(|(_, ms)| ms)
+                .sum();
+            if bites > 400 {
+                return Err("Y 会拆东西，合计不超过 400 毫秒".into());
+            }
+            site.watch(&parts)?
         }
         "rise" => show(site.lift(i64::from(number()?.min(3000)))?),
         "sink" => show(site.lift(-i64::from(number()?.min(3000)))?),
@@ -56,6 +106,10 @@ fn act(site: &mut Site, op: &str) -> Result<String, String> {
             let size = site.size()?;
             site.stamp(size)?;
             format!("剩 {}", site.stock())
+        }
+        "land" => {
+            site.land()?;
+            String::new()
         }
         "stow" => {
             site.stow()?;
@@ -81,6 +135,7 @@ fn run() -> Result<(), String> {
     let pad = Pad::open(port)?;
     let mut site = Site::new(pad, eye, memory.into(), out.into(), slot - 1, vec![stock])?;
     let work = (|| {
+        site.pitch(500)?;
         site.take_off()?;
         for (i, op) in ops.iter().enumerate() {
             let begin = std::time::Instant::now();
@@ -93,8 +148,7 @@ fn run() -> Result<(), String> {
     if work.is_err() {
         let _ = site.shoot("halt");
     }
-    // 不论成败都恢复正常形态：悬停会一直消耗能量。
-    let landed = site.land();
+    let landed = site.rest();
     let closed = site.pad.close();
     work.and(landed).and(closed)
 }

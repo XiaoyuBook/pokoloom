@@ -194,12 +194,17 @@ impl Shot {
     /// 离 `from` 最近且不超过 `limit` 的角色位置，供移动途中逐帧跟踪。
     pub fn floater_near(&self, from: (i32, i32), limit: i32) -> Option<(i32, i32)> {
         let far = |c: (i32, i32)| (c.0 - from.0).pow(2) + (c.1 - from.1).pow(2);
-        let mut near = self.blues();
-        near.retain(|b| far(b.0) <= limit * limit);
-        // 身旁的磁铁也有一小块蓝，离得可能更近，先按大小排除。
-        let most = near.iter().map(|b| b.1).max()?;
+        let near = self.blues();
+        // 身旁的磁铁、放置冒的烟也有一小块蓝，离得可能更近，先按大小排除。
+        // 比大小的范围要更宽：角色可能刚好移出 `limit`，那时宁可说看不到。
+        let wide = (limit + 16).pow(2);
+        let most = near
+            .iter()
+            .filter(|b| far(b.0) <= wide)
+            .map(|b| b.1)
+            .max()?;
         near.into_iter()
-            .filter(|b| b.1 * 3 > most)
+            .filter(|b| far(b.0) <= limit * limit && b.1 * 3 > most)
             .map(|b| b.0)
             .min_by_key(|&c| far(c))
     }
@@ -547,6 +552,22 @@ impl std::fmt::Display for Energy {
     }
 }
 
+/// 背景上一小块从哪里移到了哪里，缩略像素；`sure` 越大越有把握。
+#[derive(Clone, Copy, Debug)]
+pub struct Vote {
+    pub from: (i32, i32),
+    pub to: (i32, i32),
+    pub sure: f32,
+}
+
+/// 看画面哪一侧。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Side {
+    Left,
+    Both,
+    Right,
+}
+
 /// 缩略灰度图。
 #[derive(Clone)]
 pub struct Thumb(Vec<f32>);
@@ -595,38 +616,67 @@ impl Thumb {
         100.0 * hits as f32 / n.max(1) as f32
     }
 
-    /// 飘浮时地面相对 `earlier` 平移了多少缩略像素。
+    /// 飘浮时 `side` 一侧的背景从 `first` 到 `last` 各移到了哪里；`self` 是途中的一张。
     ///
     /// 只看角色两侧、深度相近的一条：中间的角色和预览不随地面动，远处又动得比近处少。
-    pub fn drift(&self, earlier: &Self) -> (i32, i32) {
+    /// 从途中那张取小块，分别往前、往后找：各只有一半路程，不容易出画，也不容易认错。
+    pub fn votes(&self, first: &Self, last: &Self, side: Side) -> Vec<Vote> {
+        let xs = match side {
+            Side::Left => 4..74,
+            Side::Right => 164..234,
+            Side::Both => 4..234,
+        };
+        let mut votes = Vec::new();
+        for x in xs.step_by(14).filter(|x| !(74..164).contains(x)) {
+            for y in [42, 54, 66, 78] {
+                let ((from, a), (to, b)) = (self.find(first, x, y), self.find(last, x, y));
+                votes.push(Vote {
+                    from,
+                    to,
+                    sure: a.min(b),
+                });
+            }
+        }
+        votes
+    }
+
+    /// 本图左上角在 `(x0, y0)` 的一小块在 `other` 里的中心位置，以及有多大把握。
+    fn find(&self, other: &Self, x0: i32, y0: i32) -> ((i32, i32), f32) {
         let cost = |dx: i32, dy: i32, step: usize| {
             let (mut sum, mut n) = (0.0f32, 0u32);
-            for y in (44..92).step_by(step) {
-                for x in (4..74).chain(178..236).step_by(step) {
-                    let (px, py) = (x - dx, y - dy);
-                    if (0..TW as i32).contains(&px) && (12..98).contains(&py) {
-                        let now = self.0[y as usize * TW + x as usize];
-                        let then = earlier.0[py as usize * TW + px as usize];
-                        sum += (now - then).abs().min(25.0);
+            for y in (y0..y0 + 14).step_by(step) {
+                for x in (x0..x0 + 16).step_by(step) {
+                    let (px, py) = (x + dx, y + dy);
+                    if (2..TW as i32 - 2).contains(&px) && (12..100).contains(&py) {
+                        sum += (other.at(px, py) - self.at(x, y)).abs().min(25.0);
                         n += 1;
                     }
                 }
             }
-            (sum / n.max(1) as f32 * 1000.0) as i64
+            (n > 0).then(|| sum / n as f32)
         };
-        let mut best = (cost(0, 0, 2), 0, 0);
-        for dy in (-24..=24).step_by(2) {
-            for dx in (-28..=28).step_by(2) {
-                best = best.min((cost(dx, dy, 2), dx, dy));
+        let (mut best, mut total, mut n) = ((f32::MAX, 0, 0), 0.0, 0);
+        for dy in (-32..=32).step_by(2) {
+            for dx in (-44..=44).step_by(2) {
+                let Some(c) = cost(dx, dy, 2) else { continue };
+                // 一样像时取动得少的。
+                let c = c + 0.01 * (dx.abs() + dy.abs()) as f32;
+                total += c;
+                n += 1;
+                if c < best.0 {
+                    best = (c, dx, dy);
+                }
             }
         }
+        let sure = total / n.max(1) as f32 - best.0 - 2.0;
         let (_, x, y) = best;
-        let fine = (-1..=1).flat_map(|b| (-1..=1).map(move |a| (a, b)));
-        let (_, x, y) = fine
-            .map(|(a, b)| (cost(x + a, y + b, 1), x + a, y + b))
-            .min()
-            .expect("有候选");
-        (x, y)
+        let mut fine = (f32::MAX, 0, 0);
+        for (a, b) in (-1..=1).flat_map(|b| (-1..=1).map(move |a| (a, b))) {
+            if let Some(c) = cost(x + a, y + b, 1).filter(|&c| c < fine.0) {
+                fine = (c, x + a, y + b);
+            }
+        }
+        ((x0 + 8 + fine.1, y0 + 7 + fine.2), sure)
     }
 
     /// 从 `earlier` 到本图，背景整体平移了多少缩略像素。镜头跟着角色走，因此走一格背景会移约 25。
