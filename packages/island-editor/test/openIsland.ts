@@ -26,10 +26,12 @@ export function closeAll(): void {
 
 export function open(
   session = EditorSession.island(sampleCatalog),
-  options: Parameters<typeof fakeBrowser>[0] = {},
+  options: Parameters<typeof fakeBrowser>[0] & {
+    readonly size?: { readonly width: number; readonly height: number };
+  } = {},
 ) {
   const browser = fakeBrowser(options);
-  const size = { width: 1200, height: 700 };
+  const size = { width: options.size?.width ?? 1200, height: options.size?.height ?? 700 };
   const host = document.body.appendChild(document.createElement("div"));
   Object.defineProperty(host, "clientWidth", { get: () => size.width });
   Object.defineProperty(host, "clientHeight", { get: () => size.height });
