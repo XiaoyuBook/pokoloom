@@ -295,3 +295,80 @@ fn a_puff_left_behind_is_not_the_body() {
     let (x, y) = shot.floater_near((119, 77), 30).expect("放宽后认得出");
     assert!((x - 120).abs() <= 2 && (y - 57).abs() <= 3, "({x}, {y})");
 }
+
+/// 画一个飘浮的角色：白天、傍晚、夜里各用实机量到的颜色。
+fn scene([grass, path, hood, body]: [[u8; 3]; 4]) -> Canvas {
+    let mut c = Canvas::new();
+    c.fill(0, 0, WIDTH, 800, grass);
+    c.fill(300, 300, 700, 480, path);
+    c.fill(900, 500, 130, 70, hood);
+    c.fill(910, 570, 110, 50, body);
+    c
+}
+
+/// 反例：晚霞里帽兜近乎白色、身体发青，按白天的颜色认不出，开工前就停。
+#[test]
+fn the_floater_is_found_in_every_light() {
+    for (name, colors) in [
+        (
+            "白天",
+            [
+                [140, 175, 70],
+                [215, 190, 130],
+                [218, 190, 213],
+                [110, 180, 220],
+            ],
+        ),
+        (
+            "傍晚",
+            [
+                [185, 200, 45],
+                [255, 183, 75],
+                [229, 192, 186],
+                [164, 196, 185],
+            ],
+        ),
+        (
+            "夜里",
+            [
+                [60, 120, 70],
+                [169, 143, 177],
+                [192, 181, 249],
+                [122, 176, 250],
+            ],
+        ),
+    ] {
+        let found = scene(colors).shot().floater();
+        let (x, y) = found.unwrap_or_else(|| panic!("{name}认不出角色"));
+        assert!(
+            (x - 120).abs() <= 2 && (y - 69).abs() <= 4,
+            "{name} ({x}, {y})"
+        );
+    }
+}
+
+/// 反例：夜里沙块也发蓝、水面更蓝，都不能当成角色。
+#[test]
+fn sand_and_water_at_night_are_not_the_floater() {
+    let mut c = Canvas::new();
+    c.fill(0, 0, WIDTH, 800, [60, 120, 70]);
+    c.fill(880, 480, 100, 100, [146, 154, 218]);
+    c.fill(1080, 480, 100, 100, [30, 40, 215]);
+    assert_eq!(c.shot().floater(), None);
+}
+
+/// 反例：夜里光线十几秒就变几级，整片都“不同”，认不出 4 块预览的摆放方向。
+#[test]
+fn a_change_of_light_is_not_a_preview() {
+    let scene = |light: u8, preview: bool| {
+        let mut c = Canvas::new();
+        c.fill(0, 0, WIDTH, 800, [90 + light; 3]);
+        if preview {
+            c.fill(1100, 250, 90, 260, [130 + light; 3]);
+        }
+        c.shot().thumb()
+    };
+    let one = scene(0, false);
+    assert!(scene(8, false).beside(&one, (120, 69)) < 1.0);
+    assert!(scene(8, true).beside(&one, (120, 69)) > 8.0);
+}

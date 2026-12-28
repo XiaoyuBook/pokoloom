@@ -215,13 +215,26 @@ impl Shot {
     /// 因此两种颜色合起来算；草地、泥路和方块都没有这两种颜色。
     fn blues(&self) -> Vec<((i32, i32), i32)> {
         let color = |x: i32, y: i32| self.rgb(x * 8 + 4, y * 8 + 4).map(i32::from);
+        let light = self.light();
         let hood = |x: i32, y: i32| {
             let [r, g, b] = color(x, y);
-            g > 150 && r > g + 14 && b > g + 10
+            match light {
+                Light::Day => g > 150 && r > g + 14 && b > g + 10,
+                // 晚霞里帽兜近乎白色，泥路和草地几乎没有蓝。
+                Light::Dusk => b > 145 && r > g + 8 && r < b + 75,
+                // 夜里泥路也是淡紫色，只是没有帽兜这么蓝。
+                Light::Night => b > 205 && b > g + 42 && r > 165 && r > g - 6,
+            }
         };
         let blue = |x: i32, y: i32| {
             let [r, g, b] = color(x, y);
-            (b > 150 && b > r + 45 && b > g + 8) || hood(x, y)
+            let body = match light {
+                Light::Dusk => b > 130 && b > r + 14 && g > r + 20,
+                Light::Day => b > 150 && b > r + 45 && b > g + 8,
+                // 夜里沙块也发蓝，但绿和红差不多；水面深蓝，几乎没有绿。
+                Light::Night => b > 180 && b > r + 60 && b > g + 8 && g > r + 28,
+            };
+            body || hood(x, y)
         };
         let mut left: BTreeSet<(i32, i32)> = (30..96)
             .flat_map(|y| (76..164).map(move |x| (x, y)))
@@ -242,13 +255,36 @@ impl Shot {
             }
             // 太小多半是花或反光，大片纯蓝是水面。
             let hooded = blob.iter().filter(|c| hood(c.0, c.1)).count() * 4 > blob.len();
-            if (5..=if hooded { 450 } else { 260 }).contains(&blob.len()) {
+            // 夜里帽兜的阴影也算身体，整个角色都是一团蓝。
+            let whole = hooded || light == Light::Night;
+            if (5..=if whole { 450 } else { 260 }).contains(&blob.len()) {
                 let n = blob.len() as i32;
                 let (x, y) = blob.iter().fold((0, 0), |s, c| (s.0 + c.0, s.1 + c.1));
                 found.push(((x / n, y / n), n));
             }
         }
         found
+    }
+
+    /// 现在是什么光线。游戏按主机时钟换光，从画面整体的红蓝之比看得出来：
+    /// 实测夜里 0.5～0.9，白天 1.2～2.3，傍晚 2.4 以上。白天飞在海面上也会偏蓝，但亮得多；
+    /// 白天满眼草地时红蓝比也高，但红不会多过绿。
+    fn light(&self) -> Light {
+        let (mut red, mut green, mut blue, mut n) = (0, 0, 0, 0);
+        for (x, y) in (6..96).flat_map(|y| (4..236).map(move |x| (x, y))) {
+            let [r, g, b] = self.rgb(x * 8 + 4, y * 8 + 4).map(u32::from);
+            n += 1;
+            red += r;
+            green += g;
+            blue += b;
+        }
+        if red * 20 < blue * 21 && green < 150 * n {
+            Light::Night
+        } else if red * 5 > blue * 11 && red > green {
+            Light::Dusk
+        } else {
+            Light::Day
+        }
     }
 
     /// 供判断角色是否移动的八分之一灰度图。
@@ -270,6 +306,14 @@ impl Shot {
         }
         Thumb(px)
     }
+}
+
+/// 游戏里的光线。同一样东西在不同光线下颜色差得很远。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Light {
+    Day,
+    Dusk,
+    Night,
 }
 
 fn spread(p: [u8; 3]) -> u8 {
@@ -605,15 +649,19 @@ impl Thumb {
     }
 
     /// 角色右前方一列与 `other` 相比，明显不同的面积百分比。
+    ///
+    /// 傍晚和夜里光线一直在变，十几秒就能差出好几级，因此先扣掉这一列整体的明暗变化。
     pub fn beside(&self, other: &Self, (x, y): (i32, i32)) -> f32 {
-        let (mut hits, mut n) = (0, 0);
-        for y in (y - 40).max(0)..y - 2 {
-            for x in x + 14..x + 32 {
-                hits += i32::from((self.at(x, y) - other.at(x, y)).abs() > 5.0);
-                n += 1;
-            }
-        }
-        100.0 * hits as f32 / n.max(1) as f32
+        let mut apart: Vec<f32> = ((y - 40).max(0)..y - 2)
+            .flat_map(|y| (x + 14..x + 32).map(move |x| (x, y)))
+            .map(|(x, y)| self.at(x, y) - other.at(x, y))
+            .collect();
+        apart.sort_by(f32::total_cmp);
+        let Some(&drift) = apart.get(apart.len() / 2) else {
+            return 0.0;
+        };
+        let hits = apart.iter().filter(|d| (*d - drift).abs() > 5.0).count();
+        100.0 * hits as f32 / apart.len() as f32
     }
 
     /// 飘浮时 `side` 一侧的背景从 `first` 到 `last` 各移到了哪里；`self` 是途中的一张。

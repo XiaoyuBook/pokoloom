@@ -287,7 +287,19 @@ impl Site {
     ///
     /// 方向会留到下次变身，停机或手动操作后账上记的就不可靠。只有侧立时右边一列没有预览，
     /// 因此把三个方向各看一遍，与只放一块时最像的就是侧立。转满一圈，方向不变。
+    ///
+    /// 云影恰好扫过时会认不出，过一会儿再看，仍认不出才停。
     pub fn which_tilt(&mut self) -> Result<Tilt, String> {
+        for _ in 0..2 {
+            if let Ok(tilt) = self.guess_tilt() {
+                return Ok(tilt);
+            }
+            self.pad.check()?;
+        }
+        self.guess_tilt()
+    }
+
+    fn guess_tilt(&mut self) -> Result<Tilt, String> {
         self.resize(Size::One)?;
         let shot = self.eye.now()?.1;
         let at = shot.floater().unwrap_or((120, 69));
