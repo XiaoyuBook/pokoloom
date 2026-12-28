@@ -372,3 +372,17 @@ fn a_change_of_light_is_not_a_preview() {
     assert!(scene(8, false).beside(&one, (120, 69)) < 1.0);
     assert!(scene(8, true).beside(&one, (120, 69)) > 8.0);
 }
+
+/// 反例：白天站在红屋顶和木地板之间，画面整体偏暖而被当成傍晚；脚下青绿色石阶也像傍晚的角色，
+/// 两者连成一大片，超过大小上限后就认不出角色。
+#[test]
+fn a_red_roof_by_day_is_not_dusk() {
+    let mut c = Canvas::new();
+    c.fill(0, 0, WIDTH, 800, [225, 160, 60]);
+    c.fill(0, 0, 700, 800, [225, 25, 45]);
+    c.fill(780, 420, 330, 360, [126, 165, 148]);
+    c.fill(900, 500, 130, 70, [218, 190, 213]);
+    c.fill(910, 570, 110, 50, [110, 180, 220]);
+    let (x, y) = c.shot().floater().expect("认得出角色");
+    assert!((x - 120).abs() <= 2 && (y - 69).abs() <= 4, "({x}, {y})");
+}

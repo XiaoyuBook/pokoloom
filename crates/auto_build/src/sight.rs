@@ -193,8 +193,18 @@ impl Shot {
 
     /// 离 `from` 最近且不超过 `limit` 的角色位置，供移动途中逐帧跟踪。
     pub fn floater_near(&self, from: (i32, i32), limit: i32) -> Option<(i32, i32)> {
+        let light = self.light();
+        // 白天满眼红屋顶和木地板时也像晚霞，按傍晚找不到就再按白天找。
+        self.floater_in(light, from, limit).or_else(|| {
+            (light == Light::Dusk)
+                .then(|| self.floater_in(Light::Day, from, limit))
+                .flatten()
+        })
+    }
+
+    fn floater_in(&self, light: Light, from: (i32, i32), limit: i32) -> Option<(i32, i32)> {
         let far = |c: (i32, i32)| (c.0 - from.0).pow(2) + (c.1 - from.1).pow(2);
-        let near = self.blues();
+        let near = self.blues(light);
         // 身旁的磁铁、放置冒的烟也有一小块蓝，离得可能更近，先按大小排除。
         // 比大小的范围要更宽：角色可能刚好移出 `limit`，那时宁可说看不到。
         let wide = (limit + 16).pow(2);
@@ -213,9 +223,8 @@ impl Shot {
     ///
     /// 角色身体下半部是浅蓝色，上半部的帽兜是浅紫色，低头时会盖住大半个身体，
     /// 因此两种颜色合起来算；草地、泥路和方块都没有这两种颜色。
-    fn blues(&self) -> Vec<((i32, i32), i32)> {
+    fn blues(&self, light: Light) -> Vec<((i32, i32), i32)> {
         let color = |x: i32, y: i32| self.rgb(x * 8 + 4, y * 8 + 4).map(i32::from);
-        let light = self.light();
         let hood = |x: i32, y: i32| {
             let [r, g, b] = color(x, y);
             match light {
