@@ -43,8 +43,9 @@ pub const SLOW_DISK_DROP_THRESHOLD: u64 = 30;
 pub const FINALIZE_TIMEOUT_MS: u64 = 2_000;
 /// Normal capture stop timeout (unchanged on normal exit and Ctrl+C).
 pub const CAPTURE_STOP_TIMEOUT_MS: u64 = 2_000;
-/// Close-window teardown target budget from the instant `CTRL_CLOSE_EVENT` /
-/// `CTRL_LOGOFF_EVENT` / `CTRL_SHUTDOWN_EVENT` arrives:
+/// Close-window teardown target budget from the instant `CTRL_CLOSE_EVENT`
+/// arrives. Logoff/shutdown events use the same budget if they arrive at all,
+/// which Windows does not guarantee (see `console_shutdown`):
 /// `4,200 ms < 4,500 ms` close-handler wait cap `< 5,000 ms` Windows OS limit.
 pub const CLOSE_TEARDOWN_BUDGET_MS: u64 = 4_200;
 /// Per-stage cap for `capture.stop` ONLY on the console-close path.

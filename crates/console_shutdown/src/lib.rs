@@ -1,4 +1,4 @@
-//! Shared Ctrl+C and Windows console close/logoff/shutdown coordination for
+//! Shared Ctrl+C and Windows console-close coordination for
 //! PokoLoom CLI tools (`pokoloom-input`, `pokoloom-record`, `pokoloom-vision`).
 //!
 //! On Windows, `ctrlc` 3.5 returns `TRUE` immediately from its `HandlerRoutine`
@@ -11,6 +11,14 @@
 //! - triggers the same stop flow and waits boundedly (strictly below Windows's
 //!   5-second `CTRL_CLOSE_EVENT` limit) for main-thread teardown to finish on
 //!   `CTRL_CLOSE_EVENT`, `CTRL_LOGOFF_EVENT`, and `CTRL_SHUTDOWN_EVENT`.
+//!
+//! **Logoff and shutdown are NOT covered in practice.** Per Microsoft
+//! documentation, only services receive `CTRL_LOGOFF_EVENT` /
+//! `CTRL_SHUTDOWN_EVENT`, and a console program that has loaded `user32.dll` or
+//! `gdi32.dll` does not receive them. They are handled here only in case they
+//! arrive; callers must not promise key release or finalization on
+//! logoff/shutdown. Supporting them would need a hidden window handling
+//! `WM_QUERYENDSESSION` / `WM_ENDSESSION`.
 //!
 //! On non-Windows platforms, it delegates to `ctrlc` (`termination` feature)
 //! and compiles without Windows dependencies.
@@ -28,8 +36,8 @@ use std::{
 pub mod test_conpty;
 
 /// Windows OS timeout for `CTRL_CLOSE_EVENT` per Microsoft `HandlerRoutine`
-/// documentation (~5 seconds; `CTRL_LOGOFF_EVENT` / `CTRL_SHUTDOWN_EVENT`
-/// allow up to ~20 s for services, often shorter for interactive apps).
+/// documentation (5 seconds; `CTRL_LOGOFF_EVENT` is also 5 seconds, and
+/// `CTRL_SHUTDOWN_EVENT` is 20 seconds for services, 5 for other processes).
 pub const WINDOWS_CTRL_CLOSE_OS_LIMIT: Duration = Duration::from_secs(5);
 
 /// Default upper bound the Windows close/logoff/shutdown handler waits for the
@@ -44,9 +52,9 @@ pub enum ShutdownEvent {
     Interrupt,
     /// Windows `CTRL_CLOSE_EVENT` (console window closed).
     ConsoleClose,
-    /// Windows `CTRL_LOGOFF_EVENT` (user logging off).
+    /// Windows `CTRL_LOGOFF_EVENT`. Normally delivered only to services.
     Logoff,
-    /// Windows `CTRL_SHUTDOWN_EVENT` (system shutting down).
+    /// Windows `CTRL_SHUTDOWN_EVENT`. Normally delivered only to services.
     Shutdown,
 }
 
