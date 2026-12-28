@@ -2342,3 +2342,181 @@ fn defect2_stale_tmp_recovers_and_windows_manifest_lock_returns_failed() {
         let _ = fs::remove_dir_all(&out);
     }
 }
+
+/// Property (#65): Even when `Interrupt` is NOT raised (normal `quit`), key
+/// release (`console.close()`) MUST complete strictly before disk finalize
+/// begins and MUST NOT wait on a stalled `frames.bin` writer.
+#[test]
+fn release_completes_before_stalled_disk_finalize_starts() {
+    struct StallAfterFirstFrame {
+        inner: fs::File,
+        flushes: usize,
+        gate: Arc<(Mutex<bool>, Condvar)>,
+    }
+    impl Write for StallAfterFirstFrame {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if self.flushes >= 2 {
+                let (lock, cv) = &*self.gate;
+                let mut done = lock.lock().unwrap();
+                while !*done {
+                    done = cv.wait(done).unwrap();
+                }
+            }
+            self.inner.write(buf)
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            self.inner.flush()?;
+            self.flushes += 1;
+            Ok(())
+        }
+    }
+
+    let out = temp_out("release_before_stalled_disk");
+    let limits = controller_limits();
+    let mut config = base_config(out.clone(), Route::Controller, limits);
+    config.slow_disk_drop_threshold = u64::MAX;
+    config.finalize_timeout = Duration::from_millis(800);
+
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    let gate_for_writer = gate.clone();
+    let link = SimLink::realtime(Duration::from_millis(15));
+    let closed_at: Arc<Mutex<Option<Instant>>> = Arc::new(Mutex::new(None));
+    let closed_at_for_connect = closed_at.clone();
+    let watch_join: Arc<Mutex<Option<thread::JoinHandle<()>>>> = Arc::new(Mutex::new(None));
+    let watch_join_for_connect = watch_join.clone();
+
+    let session_started = Instant::now();
+    let code = run_session(
+        config,
+        open_sim_video(VideoFault::None),
+        move || {
+            let port = InputPort::connect_with(
+                ConnectOptions {
+                    device: DeviceKind::TwinJoy,
+                    port: "sim".into(),
+                    route: Route::Controller,
+                    limits,
+                },
+                link.transport(),
+                link,
+            )?;
+            let status = port.status();
+            let slot = closed_at_for_connect.clone();
+            *watch_join_for_connect.lock().unwrap() = Some(thread::spawn(move || {
+                let mut v = status.get().version;
+                while let Some(next) = status.wait_newer(v, Duration::from_secs(5)) {
+                    v = next.version;
+                    if matches!(next.link, input_port::status::LinkState::Ended { .. }) {
+                        *slot.lock().unwrap() = Some(Instant::now());
+                        break;
+                    }
+                }
+            }));
+            Ok(port)
+        },
+        move |dir, manifest, lim| {
+            let gate = gate_for_writer.clone();
+            BoundedRecorder::open_dir_with_writer(dir, manifest, lim, None, move |file| {
+                Box::new(StallAfterFirstFrame {
+                    inner: file,
+                    flushes: 0,
+                    gate,
+                })
+            })
+        },
+        CommandSource::Commands(vec!["steer 50 0 60".into(), "quit".into()]),
+        Interrupt::default(),
+    );
+    let session_finished = Instant::now();
+    if let Some(h) = watch_join.lock().unwrap().take() {
+        h.join().unwrap();
+    }
+    let (lock, cv) = &*gate;
+    *lock.lock().unwrap() = true;
+    cv.notify_all();
+
+    assert_eq!(code, FAILED);
+    let closed = closed_at
+        .lock()
+        .unwrap()
+        .expect("input port must close during teardown");
+    let finalize_tail = session_finished.saturating_duration_since(closed);
+    // `finalize_timeout` is 800 ms; because `console.close()` runs BEFORE
+    // `finalize_recording`, at least ~600 ms of stalled finalize MUST occur
+    // AFTER the input port already closed! Moving `console.close()` after
+    // `finalize_recording` makes `finalize_tail` ~0 ms and fails immediately.
+    assert!(
+        finalize_tail >= Duration::from_millis(500),
+        "input port closed too late (total={:?}, after_close={finalize_tail:?}) — \
+         release must precede disk finalize!",
+        session_finished.saturating_duration_since(session_started)
+    );
+    let manifest = read_manifest(&out).unwrap();
+    assert_eq!(manifest.status, SessionStatus::Failed);
+    assert_eq!(manifest.error.as_deref(), Some("FINALIZE_TIMEOUT"));
+    let _ = fs::remove_dir_all(&out);
+}
+
+/// Property (#65): Interrupt/close triggered before connecting skips hardware
+/// connection and records an honest `Failed` (`INTERRUPTED`) manifest;
+/// `console_close` events pass the export whitelist cleanly.
+#[test]
+fn console_close_before_connect_skips_input_and_preserves_export_whitelist() {
+    // 1) Pre-connect close skips connect_input entirely.
+    let out_pre = temp_out("pre_connect_close");
+    let limits = controller_limits();
+    let config = base_config(out_pre.clone(), Route::Controller, limits);
+    let interrupt = Interrupt::default();
+    interrupt.raise_close();
+    let connected = Arc::new(AtomicBool::new(false));
+    let connected_flag = connected.clone();
+    let code = run_session(
+        config,
+        open_sim_video(VideoFault::None),
+        move || {
+            connected_flag.store(true, Ordering::SeqCst);
+            panic!("connect_input must not run after pre-connect close");
+        },
+        open_default_recorder,
+        CommandSource::Commands(vec!["steer 50 0 100".into()]),
+        interrupt,
+    );
+    assert_eq!(code, FAILED);
+    assert!(!connected.load(Ordering::SeqCst));
+    let manifest = read_manifest(&out_pre).unwrap();
+    assert_eq!(manifest.status, SessionStatus::Failed);
+    assert_eq!(manifest.error.as_deref(), Some("INTERRUPTED"));
+    let _ = fs::remove_dir_all(&out_pre);
+
+    // 2) In-session console_close records `source: "console_close"` and passes export whitelist.
+    let out_close = temp_out("in_session_console_close");
+    let config = base_config(out_close.clone(), Route::Controller, limits);
+    let link = SimLink::realtime(Duration::from_millis(15));
+    let interrupt = Interrupt::default();
+    let irq = interrupt.clone();
+    let dir_watch = out_close.clone();
+    let trigger = thread::spawn(move || {
+        wait_for_action_accepted(&dir_watch, Duration::from_secs(3));
+        thread::sleep(Duration::from_millis(50));
+        irq.raise_close();
+    });
+    let code = run_session(
+        config,
+        open_sim_video(VideoFault::None),
+        connect_sim_link(link, Route::Controller, limits),
+        open_default_recorder,
+        CommandSource::Commands(vec!["steer 50 0 2000".into()]),
+        interrupt,
+    );
+    trigger.join().unwrap();
+    assert_eq!(code, FAILED);
+    let events = read_events(&out_close);
+    assert!(
+        events
+            .iter()
+            .any(|e| e["kind"] == "emergency_stop" && e["source"] == "console_close"),
+        "{events:?}"
+    );
+    assert_export_preserves_all_events(&out_close, "in_session_console_close");
+    let _ = fs::remove_dir_all(&out_close);
+}

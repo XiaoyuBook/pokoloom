@@ -899,3 +899,95 @@ fn zero_recorded_frames_exit_nonzero() {
         video_hub::SessionStatus::Failed
     );
 }
+
+#[cfg(windows)]
+#[test]
+fn vision_record_handles_ctrl_c_and_console_close_in_timed_and_interactive_modes() {
+    use console_shutdown::test_conpty::ConPtyChild;
+    use std::{
+        thread,
+        time::{Duration, Instant},
+    };
+
+    const TIMEOUT: Duration = Duration::from_secs(6);
+    let bin = Path::new(CLI_BIN);
+
+    for (mode, interactive) in [("timed", false), ("interactive", true)] {
+        for trigger in ["ctrl_c", "close"] {
+            let root = temp_dir(&format!("vision_{mode}_{trigger}"));
+            let rec = root.join("rec");
+            let mut args = vec![
+                "record",
+                "--backend",
+                "synthetic",
+                "--width",
+                "160",
+                "--height",
+                "120",
+                "--fps",
+                "30",
+                "--out",
+                rec.to_str().unwrap(),
+            ];
+            if !interactive {
+                args.extend(["--duration-secs", "60"]);
+            }
+            let mut child = ConPtyChild::spawn(bin, &args, &[]).unwrap();
+            // Keep stdin open for interactive mode to prove Ctrl+C / close
+            // unblocks main without waiting for stdin EOF.
+            let marker = if interactive {
+                "交互标注已就绪"
+            } else {
+                "准备录制"
+            };
+            child
+                .wait_stderr_contains(marker, TIMEOUT)
+                .unwrap_or_else(|e| panic!("{mode}/{trigger}: {e}"));
+            // Wait until frames.bin has received actual frames so recording is Live.
+            let frames_path = rec.join("frames.bin");
+            let wait_start = Instant::now();
+            while wait_start.elapsed() < Duration::from_secs(5) {
+                if std::fs::metadata(&frames_path).is_ok_and(|m| m.len() > 128) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(15));
+            }
+            assert!(
+                std::fs::metadata(&frames_path).is_ok_and(|m| m.len() > 128),
+                "{mode}/{trigger}: synthetic frames did not start"
+            );
+
+            let triggered_at = Instant::now();
+            if trigger == "ctrl_c" {
+                child.send_ctrl_c().unwrap();
+            } else {
+                child.trigger_console_close();
+            }
+
+            let (exit, out_text, err_text) = child.wait_exit_and_collect(TIMEOUT);
+            let elapsed = triggered_at.elapsed();
+            assert!(
+                exit.is_some(),
+                "{mode}/{trigger}: pokoloom-vision did not stop within 6s;\nout={out_text}\nerr={err_text}"
+            );
+            assert!(
+                elapsed < Duration::from_secs(5),
+                "{mode}/{trigger}: took too long ({elapsed:?})"
+            );
+            if trigger == "ctrl_c" {
+                assert_eq!(exit, Some(0), "{mode}/{trigger}: expected exit 0");
+            }
+            let manifest = video_hub::recording::read_manifest(&rec).unwrap();
+            assert_eq!(
+                manifest.status,
+                video_hub::SessionStatus::Complete,
+                "{mode}/{trigger}: manifest={manifest:?}"
+            );
+            assert!(
+                manifest.written_frames > 0,
+                "{mode}/{trigger}: written_frames=0"
+            );
+            let _ = std::fs::remove_dir_all(&root);
+        }
+    }
+}

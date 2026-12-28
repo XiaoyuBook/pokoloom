@@ -5,7 +5,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { EditorSession, Plan, vec } from "../src/core";
 import { Looks } from "../src/render/Looks";
 import { Quality } from "../src/render/Quality";
-import { Skins } from "../src/render/Skins";
+import { SKIN_SIDE, Skins } from "../src/render/Skins";
 import { createStage } from "../src/render/world/stage";
 import { sampleCatalog } from "./helpers";
 import { type Island, closeAll, open, slowDown } from "./openIsland";
@@ -304,6 +304,35 @@ describe("画质", () => {
     expect(pieceTriangles(island)).toBe(1799 * 108);
   });
 
+  it("替换规划时重置简化滞回状态，新规划按自身数量重新评估倒角", () => {
+    const brickPlan = (count: number) => {
+      const plan = new Plan(sampleCatalog, { min: vec(0, 0, 0), size: vec(32, 4, 32) });
+      const drafts = Array.from({ length: count }, (_, i) => ({
+        placeableId: "blk_brick",
+        at: vec(i % 32, Math.floor(i / 1024), Math.floor((i % 1024) / 32)),
+        rotation: 0 as const,
+      }));
+      expect(plan.commit([], drafts).problems).toEqual([]);
+      return plan;
+    };
+    const session = new EditorSession(brickPlan(2000));
+    const island = open(session, { ...SHARP, calm: true });
+    island.run(0.2);
+    expect(pieceTriangles(island)).toBe(2000 * 12);
+
+    // 新规划有 1700 块（落在 1600..2000 滞回区间内）：不得继承旧规划的简化状态。
+    session.replace(brickPlan(1700));
+    island.run(0.2);
+    expect(pieceTriangles(island)).toBe(1700 * 108);
+
+    // 从俯瞰（简化态）替换为单地块 1700 块规划时同样重置滞回状态。
+    session.replace(EditorSession.island(sampleCatalog).state.plan);
+    island.run(0.2);
+    session.replace(brickPlan(1700));
+    island.run(0.2);
+    expect(pieceTriangles(island)).toBe(1700 * 108);
+  });
+
   it("距离阈值与双向滞回：地块内拉远超过 1.4 倍切 12 面，滞回区间内不抖动，拉近到 1.2 倍以下恢复 108 面", () => {
     // 24×4×24 小规划无俯瞰，只测试距离阈值与滞回。
     const session = EditorSession.empty(sampleCatalog, vec(24, 4, 24));
@@ -365,6 +394,31 @@ describe("画质", () => {
     expect(pieceTriangles(island)).toBe(12);
   });
 
+  it("首次拿到画布尺寸并完成取景之前，不因占位距离提前切到 12 面", () => {
+    const plan = new Plan(sampleCatalog, { min: vec(0, 0, 0), size: vec(24, 4, 24) });
+    expect(plan.commit([], [{ placeableId: "blk_brick", at: vec(12, 0, 12), rotation: 0 }]).problems).toEqual([]);
+    const session = new EditorSession(plan);
+    const setSimple = vi.spyOn(Looks.prototype, "setSimple");
+    const island = open(session, { ...SHARP, calm: true, size: { width: 0, height: 0 } });
+
+    // 初始化和首次布局前，占位半径不能触发距离降级。
+    expect(setSimple).not.toHaveBeenCalledWith(true);
+    expect(pieceTriangles(island)).toBe(108);
+
+    // 首次拿到尺寸前哪怕拉近镜头触发近距钳制（near=7 > 占位半径 * 1.4），也不应降到 12 面。
+    island.view.zoom(0.9);
+    island.run(0.1);
+    expect(pieceTriangles(island)).toBe(108);
+
+    // 首次拿到有效尺寸完成取景后保持 108 面，再拉远才正常触发 12 面。
+    island.resize(1200, 700);
+    island.run(0.1);
+    expect(pieceTriangles(island)).toBe(108);
+    island.view.zoom(1.5);
+    island.run(0.1);
+    expect(pieceTriangles(island)).toBe(12);
+  });
+
   it("画质档位 bevel 在前两档保留倒角，从第 2 档（索引 2）起切 12 面", () => {
     const quality = new Quality(false);
     const tiers = [quality.tier];
@@ -397,9 +451,8 @@ describe("画质", () => {
     expect(pieceTriangles(island)).toBe(12);
   });
 
-  it("切换高低面数时复用已上传的方块图标贴图层号，不重复占用贴图槽位", async () => {
-    const brick = sampleCatalog.placeables.get("blk_brick")!;
-    // 构造符合 cubeFaces 轮廓的 72×72 方块图标像素。
+  /** 构造符合 cubeFaces 轮廓的 72×72 纯色方块图标像素。 */
+  const cubeIconPixels = (rgb: readonly [number, number, number]) => {
     const silhouette: readonly (readonly [number, number])[] = [
       [14, 11.7], [46.7, 8.7], [63.3, 22], [62.7, 56.7], [57.5, 60.3], [25, 65], [9.5, 49.5], [9.5, 16.3],
     ];
@@ -415,10 +468,15 @@ describe("画质", () => {
     const data = new Uint8Array(side * side * 4);
     for (let y = 0; y < side; y++) {
       for (let x = 0; x < side; x++) {
-        if (within(x + 0.5, y + 0.5)) data.set([200, 120, 80, 255], (y * side + x) * 4);
+        if (within(x + 0.5, y + 0.5)) data.set([...rgb, 255], (y * side + x) * 4);
       }
     }
-    const pixels = { width: side, height: side, data };
+    return { width: side, height: side, data };
+  };
+
+  it("切换高低面数时复用已上传的方块图标贴图层号，不重复占用贴图槽位", async () => {
+    const brick = sampleCatalog.placeables.get("blk_brick")!;
+    const pixels = cubeIconPixels([200, 120, 80]);
     // 仅给 2 层槽位（正好够一个方块的 side+top 两层）；若切换时不复用，第 2 次切换就会爆槽退回 skin=0。
     const skins = new Skins(2);
     const addSpy = vi.spyOn(skins, "add");
@@ -462,6 +520,94 @@ describe("画质", () => {
         expect(look.skin).toBe(detailed.skin);
       }
       expect(addSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      looks.dispose();
+      skins.dispose();
+      prop.dispose();
+      ghostProp.dispose();
+    }
+  });
+
+  it("换素材包时清空图标层号缓存，新包重新上传贴图且不与旧层号冲突", async () => {
+    const brick = sampleCatalog.placeables.get("blk_brick")!;
+    const tile = sampleCatalog.placeables.get("blk_paint_tile")!;
+    const red = cubeIconPixels([220, 40, 40]);
+    const green = cubeIconPixels([40, 200, 60]);
+    const blue = cubeIconPixels([40, 80, 220]);
+    const skins = new Skins(4);
+    const addSpy = vi.spyOn(skins, "add");
+    const prop = new MeshBasicMaterial();
+    const ghostProp = new MeshBasicMaterial();
+    const waiters = new Map<string, () => void>();
+    const waitFor = (id: string) =>
+      new Promise<void>((resolve) => {
+        waiters.set(id, resolve);
+      });
+    const looks = new Looks(
+      {
+        stage: createStage(),
+        skins,
+        prop,
+        ghostProp,
+        ghost: { tone: { value: new Color() }, blocked: { value: 0 } },
+      },
+      (changed) => {
+        for (const id of changed) {
+          waiters.get(id)?.();
+          waiters.delete(id);
+        }
+      },
+    );
+    const iconPack = (name: string, entries: ReadonlyMap<string, ReturnType<typeof cubeIconPixels>>) => ({
+      name,
+      assets: new Map(),
+      issues: [],
+      icons: {
+        pixels: async (key: string) => entries.get(key) ?? null,
+        dispose() {},
+      } as unknown as NonNullable<Parameters<Looks["use"]>[0]>["icons"],
+    });
+    const layerCenter = (skin: number) => {
+      const layer = skin - 1;
+      const offset = (layer * SKIN_SIDE * SKIN_SIDE + (SKIN_SIDE / 2) * SKIN_SIDE + SKIN_SIDE / 2) * 4;
+      const bytes = skins.texture.value.image.data as Uint8Array;
+      return [bytes[offset]!, bytes[offset + 1]!, bytes[offset + 2]!] as const;
+    };
+    try {
+      looks.use(iconPack("pack-a", new Map([[brick.assetKey, red]])));
+      const aBrickReady = waitFor(brick.id);
+      looks.of(brick);
+      await aBrickReady;
+      const aBrick = looks.of(brick);
+      expect(aBrick.skin).toBe(1);
+      expect(addSpy).toHaveBeenCalledTimes(1);
+      expect(layerCenter(aBrick.skin)[0]).toBeGreaterThan(layerCenter(aBrick.skin)[2]);
+
+      // 换成新素材包后先加载 tile 占用层 0，再加载 brick 必须重新上传到独立层号而非复用旧层 0。
+      looks.use(
+        iconPack(
+          "pack-b",
+          new Map([
+            [tile.assetKey, green],
+            [brick.assetKey, blue],
+          ]),
+        ),
+      );
+      const bTileReady = waitFor(tile.id);
+      looks.of(tile);
+      await bTileReady;
+      const bTile = looks.of(tile);
+      expect(bTile.skin).toBe(1);
+      expect(addSpy).toHaveBeenCalledTimes(2);
+
+      const bBrickReady = waitFor(brick.id);
+      looks.of(brick);
+      await bBrickReady;
+      const bBrick = looks.of(brick);
+      expect(bBrick.skin).toBe(3);
+      expect(bBrick.skin).not.toBe(bTile.skin);
+      expect(addSpy).toHaveBeenCalledTimes(3);
+      expect(layerCenter(bBrick.skin)[2]).toBeGreaterThan(layerCenter(bBrick.skin)[0]);
     } finally {
       looks.dispose();
       skins.dispose();
