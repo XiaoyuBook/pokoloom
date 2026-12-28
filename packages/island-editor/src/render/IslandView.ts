@@ -398,17 +398,22 @@ export class IslandView {
   }
   /**
    * 从附近几个方位里挑一个，看得清地块、不被山挡住。
-   * 现在的方位能看清 `enough`（满分 1）就不换。
+   * 现在的方位能看清 `enough`（满分 1）就不换；一旦换方位，尽量挑能看清八成以上的角度。
    */
   #openAzimuth(plot: Plot, polar: number, azimuth: number, enough: number): number {
     const { min, size } = this.#seen.plan.bounds;
     const { terrain } = this.#world;
-    const spots = Array.from({ length: 64 }, (_, i) => {
-      const x = Math.floor(plot.x - min.x + ((i % 8) + 0.5) * (plot.width / 8));
-      const z = Math.floor(plot.z - min.z + (Math.floor(i / 8) + 0.5) * (plot.depth / 8));
-      const at = new Vector3(x + 0.5, terrain.standing(x, z) + 0.05, z + 0.5);
-      return { at, wet: terrain.waterAt(x, z) > terrain.height(x, z) };
-    });
+    const [x0, z0] = [plot.x - min.x, plot.z - min.z];
+    const spots: { readonly at: Vector3; readonly wet: boolean }[] = [];
+    for (let dz = 0; dz < plot.depth; dz++) {
+      for (let dx = 0; dx < plot.width; dx++) {
+        // 棋盘格覆盖地块每一行每一列，避免海岸和山坡台阶在稀疏网格上漏检。
+        if ((dx + dz) % 2 !== 0) continue;
+        const [x, z] = [x0 + dx, z0 + dz];
+        const at = new Vector3(x + 0.5, terrain.standing(x, z) + 0.05, z + 0.5);
+        spots.push({ at, wet: terrain.waterAt(x, z) > terrain.height(x, z) });
+      }
+    }
     // 水面到处看得见，不能抵作陆地看得清。
     const land = spots.filter((s) => !s.wet);
     const goals = land.length > 0 ? land : spots;
@@ -425,7 +430,7 @@ export class IslandView {
     for (const turn of [0, 0.7, -0.7, 1.4, -1.4, 2.2, -2.2, Math.PI]) {
       const clear = seen(turn);
       if (clear > best.clear) best = { turn, clear };
-      if (clear >= enough) break;
+      if (clear >= (turn === 0 ? enough : Math.max(enough, 0.8))) break;
     }
     return azimuth + best.turn;
   }
@@ -750,8 +755,8 @@ export class IslandView {
       Math.abs(plot.x - from.x) < plot.width &&
       Math.abs(plot.z - from.z) < plot.depth;
     if (!beside) {
-      // 从别的地块跳过来时尽量不转方位，免得认不清方向。
-      const open = this.#openAzimuth(plot, PLOT_POLAR, azimuth, from ? 0.5 : 0.8);
+      // 从别的地块跳过来时尽量不转方位，免得认不清方向；但挡住四成以上陆地时仍换方位。
+      const open = this.#openAzimuth(plot, PLOT_POLAR, azimuth, from ? 0.6 : 0.8);
       return this.#compose(PLOT_POLAR, open);
     }
     if (this.#composed && !this.#rig.touched) {
