@@ -3015,15 +3015,16 @@ mod tests {
         }
     }
 
-    /// 议题 #71：残帧单独计数，不进入判断和录像；持续收到残帧等同断流。
-    #[test]
-    fn truncated_samples_are_counted_and_treated_as_missing_video() {
-        let good = encode_test_jpeg(64, 48, 3).to_vec();
-        let cut = good[..good.len() / 2].to_vec();
-        let mut samples = vec![good];
-        samples.extend(std::iter::repeat_n(cut, 25));
-        let manifest = record_samples("truncated", samples, false, |hub, recorder| {
-            wait_until("残帧计数", || recorder.stats().incomplete_frames == 25);
+    /// 一帧完整画面之后持续送入 `bad`：只计数，不进入判断和录像，等同断流。
+    fn check_bad_samples_are_missing_video(name: &str, bad: Vec<u8>) {
+        let mut samples = vec![encode_test_jpeg(64, 48, 3).to_vec()];
+        samples.extend(std::iter::repeat_n(bad, 25));
+        let manifest = record_samples(name, samples, false, |hub, recorder| {
+            // 被误收的帧计入无法确认；等全部样本处理完再核对计数。
+            wait_until("样本处理完", || {
+                let stats = recorder.stats();
+                stats.incomplete_frames + stats.unverified_frames == 25
+            });
             assert_eq!(hub.latest(1).unwrap().frame_seq, 1);
             let received = hub.snapshot.load().updated;
             let at = |ms| {
@@ -3043,18 +3044,46 @@ mod tests {
         assert_eq!(manifest.dropped_frames, 0);
     }
 
-    /// 全部是残帧时没有首帧，录像不得显示为完成。
-    #[test]
-    fn only_truncated_samples_never_become_live_or_complete() {
-        let good = encode_test_jpeg(64, 48, 3);
-        let cut = good[..good.len() - 2].to_vec();
-        let manifest = record_samples("all_truncated", vec![cut; 5], false, |hub, recorder| {
-            wait_until("残帧计数", || recorder.stats().incomplete_frames == 5);
+    /// 只收到 `bad` 时没有首帧，录像不得显示为完成。
+    fn check_bad_samples_never_become_live(name: &str, bad: Vec<u8>) {
+        let manifest = record_samples(name, vec![bad; 5], false, |hub, recorder| {
+            wait_until("样本处理完", || {
+                let stats = recorder.stats();
+                stats.incomplete_frames + stats.unverified_frames == 5
+            });
             assert_eq!(hub.latest(1).err(), Some(VideoError::NoFrames));
             assert_eq!(hub.status(1), Ok(CaptureStatus::WaitingForFirstFrame));
         });
         assert_eq!(manifest.status, crate::SessionStatus::Failed);
         assert_eq!(manifest.incomplete_frames, Some(5));
+        assert_eq!(manifest.unverified_frames, Some(0));
+    }
+
+    /// 议题 #71：残帧单独计数，不进入判断和录像；持续收到残帧等同断流。
+    #[test]
+    fn truncated_samples_are_counted_and_treated_as_missing_video() {
+        let good = encode_test_jpeg(64, 48, 3);
+        check_bad_samples_are_missing_video("truncated", good[..good.len() / 2].to_vec());
+    }
+
+    #[test]
+    fn only_truncated_samples_never_become_live_or_complete() {
+        let good = encode_test_jpeg(64, 48, 3);
+        check_bad_samples_never_become_live("all_truncated", good[..good.len() - 2].to_vec());
+    }
+
+    /// 议题 #71：文件头段间多出字节、扫描数据被截断，但结束标记仍在。
+    /// 不得退回容错解码，把补灰的画面当作可用帧。
+    #[test]
+    fn damaged_header_samples_are_counted_and_treated_as_missing_video() {
+        let bad = crate::pixels::damaged_header_jpeg(&encode_test_jpeg(64, 48, 3));
+        check_bad_samples_are_missing_video("damaged_header", bad);
+    }
+
+    #[test]
+    fn only_damaged_header_samples_never_become_live_or_complete() {
+        let bad = crate::pixels::damaged_header_jpeg(&encode_test_jpeg(64, 48, 3));
+        check_bad_samples_never_become_live("all_damaged_header", bad);
     }
 
     /// 结束标记仍在但中间丢了数据：读取像素时拒绝，并补记为残帧。

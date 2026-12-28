@@ -245,7 +245,7 @@ fn jpeg_decoder_options() -> DecoderOptions {
 
 /// 沿标记段检查 JPEG 是否传到了结束标记，不解码像素。按段长跳过各段，因此缩略图里的标记不算数；
 /// 熵编码数据中的 `FF 00` 与重启标记也不会被误认。结束标记之后的填充字节忽略。
-/// 只能发现尾部缺失：中间丢数据但结束标记仍在的帧要到严格解码时才会被拒绝。
+/// 只能发现尾部缺失：中间丢数据但结束标记仍在的帧，多数在解析帧头或严格解码时被拒绝，不保证全部发现。
 #[cfg(any(windows, test))]
 fn jpeg_reaches_end(data: &[u8]) -> bool {
     if !data.starts_with(&[0xff, 0xd8]) {
@@ -289,8 +289,9 @@ fn jpeg_reaches_end(data: &[u8]) -> bool {
     false
 }
 
-/// 采集回调路径处理 MJPG：没有传到结束标记的帧返回 `InvalidFrame`，由回调计数后丢弃。完整的帧先用 `zune-jpeg` 只解析帧头获取宽高并复制压缩字节，避免无人读像素时每帧解码。
-/// 帧头解析失败时调用原 `Pixels::from_image` 路径，保留完全一致的容错行为与错误值。
+/// 采集回调路径处理 MJPG：没有传到结束标记的帧返回 `InvalidFrame`，由回调计数后丢弃。传到结束标记的帧用 `zune-jpeg` 只解析帧头获取宽高并复制压缩字节，避免无人读像素时每帧解码。
+/// 帧头不能严格解析或宽高为零时同样返回 `InvalidFrame`，不退回 `Pixels::from_image`：容错解码会补灰，
+/// 结果又以已解码像素发布，绕过读取时的严格解码。严格解码使用同一套帧头解析，改走它也不会多接受任何帧。
 #[cfg(any(windows, test))]
 pub(crate) fn parse_mjpg(bytes: &[u8]) -> Result<CapturedPixels, VideoError> {
     if !jpeg_reaches_end(bytes) {
@@ -311,7 +312,17 @@ pub(crate) fn parse_mjpg(bytes: &[u8]) -> Result<CapturedPixels, VideoError> {
             data: Arc::from(bytes),
         });
     }
-    Pixels::from_image(bytes, Some(ImageFormat::Jpeg)).map(CapturedPixels::Raw)
+    Err(VideoError::InvalidFrame)
+}
+
+/// 议题 #71 的最小反例：在 DHT 前插入 8 个零字节，扫描数据只留开头，结束标记仍在。
+/// 容错解码会接受它，并把缺失的画面补成灰色。
+#[cfg(test)]
+pub(crate) fn damaged_header_jpeg(jpeg: &[u8]) -> Vec<u8> {
+    let marker = |code| jpeg.windows(2).position(|w| w == [0xff, code]).unwrap();
+    let (dht, sos) = (marker(0xc4), marker(0xda));
+    let head = [&jpeg[..dht], &[0; 8], &jpeg[dht..sos + 40]].concat();
+    [&head[..], &[0xff, 0xd9]].concat()
 }
 
 /// `image 0.25.10` 内部使用同一版 `zune-jpeg`，标准完整的 YCbCr 流直接解出 RGBA 与先解 RGB

@@ -115,6 +115,82 @@ fn marker_walk_handles_restart_stuffing_fill_and_multiple_scans() {
     assert!(!jpeg_reaches_end(&[0xff, 0xd8, 0xff, 0xd9]));
 }
 
+/// 文件头受损但结束标记仍在：容错解码会接受并补灰，采集入口必须返回 `InvalidFrame`。
+#[test]
+fn damaged_header_with_end_marker_is_rejected_at_capture_entry() {
+    let jpeg = synthetic_jpeg(64, 48, 80);
+    let damaged = damaged_header_jpeg(&jpeg);
+    assert!(jpeg_reaches_end(&damaged));
+    let tolerant = Pixels::from_image(&damaged, Some(ImageFormat::Jpeg)).unwrap();
+    assert!(tolerant.bytes.ends_with(&[128, 128, 128, 255].repeat(64)));
+    // 标记齐全但没有任何表和尺寸，容错解码同样失败，错误值也要统一。
+    let headerless = [0xff, 0xd8, 0xff, 0xda, 0x00, 0x02, 0x11, 0xff, 0xd9];
+    assert!(jpeg_reaches_end(&headerless));
+    for sample in [&damaged[..], &headerless] {
+        assert_eq!(parse_mjpg(sample).err(), Some(VideoError::InvalidFrame));
+    }
+}
+
+/// 去掉 `skip` 段，并把 `insert` 放到文件开头标记之后。
+fn rebuild_header(jpeg: &[u8], skip: &[u8], insert: &[u8]) -> Vec<u8> {
+    let mut out = [&jpeg[..2], insert].concat();
+    let mut pos = 2;
+    while jpeg[pos + 1] != 0xda {
+        let end = pos + 2 + usize::from(u16::from_be_bytes([jpeg[pos + 2], jpeg[pos + 3]]));
+        if !skip.contains(&jpeg[pos + 1]) {
+            out.extend(&jpeg[pos..end]);
+        }
+        pos = end;
+    }
+    out.extend(&jpeg[pos..]);
+    out
+}
+
+/// 拒收受损文件头时不能误伤合法但少见的头部。每种都要能进入采集入口，并与原图解出相同像素。
+#[test]
+fn uncommon_but_valid_headers_are_accepted_and_decode_identically() {
+    let color = synthetic_jpeg(64, 48, 80);
+    let luma: Vec<u8> = (0..64 * 48).map(|i| (i * 29) as u8).collect();
+    let mut gray = Vec::new();
+    JpegEncoder::new_with_quality(&mut gray, 80)
+        .encode(&luma, 64, 48, ExtendedColorType::L8)
+        .unwrap();
+    let avi1 = [&[0xff, 0xe0, 0x00, 0x10][..], b"AVI1\0", &[0; 9]].concat();
+    // 段内容里的结束标记、注释段、值为零的重启间隔，以及标记前的 FF 填充。
+    let extras = [
+        &[0xff, 0xef, 0x00, 0x06, 0xff, 0xd9, 0xff, 0xd9][..],
+        &[0xff, 0xfe, 0x00, 0x04, 0x68, 0x69],
+        &[0xff, 0xdd, 0x00, 0x04, 0x00, 0x00],
+        &[0xff; 9],
+    ]
+    .concat();
+    for (kind, jpeg) in [("彩色", color), ("灰度", gray)] {
+        let expected = materialize(&jpeg, 64, 48).unwrap();
+        for (name, skip, insert) in [
+            ("原样", &[][..], &[][..]),
+            ("省略 DHT", &[0xc4], &[]),
+            ("省略 DHT 和 JFIF", &[0xc4, 0xe0], &[]),
+            ("AVI1 且省略 DHT", &[0xc4, 0xe0], &avi1),
+            ("附加段与填充", &[], &extras),
+        ] {
+            let sample = rebuild_header(&jpeg, skip, insert);
+            assert!(
+                matches!(
+                    parse_mjpg(&sample),
+                    Ok(CapturedPixels::Jpeg {
+                        width: 64,
+                        height: 48,
+                        ..
+                    })
+                ),
+                "{kind} {name}：合法帧被拒收"
+            );
+            let frame = materialize(&sample, 64, 48).unwrap_or_else(|| panic!("{kind} {name}"));
+            assert_eq!(frame.bytes, expected.bytes, "{kind} {name}");
+        }
+    }
+}
+
 fn materialize(jpeg: &[u8], width: u32, height: u32) -> Option<Arc<RawFrame>> {
     PendingJpeg::new("test", 1, 1, 1, width, height, Arc::from(jpeg)).materialize()
 }

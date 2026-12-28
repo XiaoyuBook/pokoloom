@@ -242,9 +242,10 @@ pub(crate) fn check_capture(
     frame
 }
 
-/// MF 和 DirectShow 都要保留 JPEG 解码器给出的 RGBA 原字节和解码错误。
+/// MF 和 DirectShow 都要保留 JPEG 解码器给出的 RGBA 原字节。
+/// `capture_entry`：`read` 是否为采集回调入口。入口对残缺数据和受损文件头一律返回 `InvalidFrame`，
+/// 直接解码则保留解码器的容错结果与原错误。
 #[cfg(test)]
-/// `capture_entry`：`read` 是否为采集回调入口。入口先拒收残缺数据，直接解码则保留解码器原错误。
 pub(crate) fn check_mjpg(
     capture_entry: bool,
     read: impl Fn(&mut [u8]) -> Result<Pixels, VideoError>,
@@ -266,14 +267,29 @@ pub(crate) fn check_mjpg(
         assert_eq!(frame.pixel_format, PixelFormat::Rgba8);
         assert_eq!(frame.planes[0].stride, width as usize * 4);
     }
-    let mut broken = [0xff, 0xd8, 0xff];
-    let error = image::load_from_memory_with_format(&broken, ImageFormat::Jpeg).unwrap_err();
+    // 依次为：没有传到结束标记；标记齐全但文件头缺少尺寸和各种表。
+    for broken in [
+        &[0xff, 0xd8, 0xff][..],
+        &[0xff, 0xd8, 0xff, 0xda, 0x00, 0x02, 0x11, 0xff, 0xd9],
+    ] {
+        let error = image::load_from_memory_with_format(broken, ImageFormat::Jpeg).unwrap_err();
+        let expected = if capture_entry {
+            VideoError::InvalidFrame
+        } else {
+            crate::worker::backend(error)
+        };
+        assert_eq!(read(&mut broken.to_vec()).err(), Some(expected));
+    }
+    // 文件头受损但容错解码能补出画面：只有直接解码可以接受，采集入口必须拒收。
+    let mut damaged =
+        crate::pixels::damaged_header_jpeg(&crate::LatestFrameHub::encode_test_jpeg(64, 48, 7));
+    let result = read(&mut damaged).map(|pixels| (pixels.width, pixels.height));
     let expected = if capture_entry {
-        VideoError::InvalidFrame
+        Err(VideoError::InvalidFrame)
     } else {
-        crate::worker::backend(error)
+        Ok((64, 48))
     };
-    assert_eq!(read(&mut broken).err(), Some(expected));
+    assert_eq!(result, expected);
 }
 
 #[test]
