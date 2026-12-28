@@ -9,10 +9,12 @@ use std::{
     num::NonZeroUsize,
     path::{Path, PathBuf},
     process::ExitCode,
-    sync::Arc,
+    sync::{Arc, mpsc},
     thread,
     time::{Duration, Instant},
 };
+
+use console_shutdown::ShutdownHandle;
 
 use video_hub::{
     ActionKind, BoundedRecorder, CaptureSource, CaptureStatus, EvalPartition, FreezeWindow,
@@ -77,6 +79,7 @@ fn print_usage() {
         p [备注]  标注 Place 动作
         c [备注]  标注 CameraShift 动作
         q         停止录制并落盘
+      按 Ctrl+C 或关闭控制台窗口也会停止采集并正常收尾落盘（关闭窗口等待有上限）。
 
   pokoloom-vision calibrate --out <LOCAL_DIR> (--image <PNG> | --recording <DIR> [--frame-seq <N>]) [矩形参数] [--locator-mask <PNG>]
       从本机单帧画面裁取局部标定模板并写入本地忽略目录（严禁提交入仓）。
@@ -188,6 +191,12 @@ fn cmd_record(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let out_dir = out_dir.ok_or("record 必须提供 --out <DIR>")?;
+    let shutdown_guard =
+        console_shutdown::install(|_, _| {}).map_err(|e| format!("无法接管停止信号: {e}"))?;
+    let shutdown = shutdown_guard.handle();
+    if shutdown.is_triggered() {
+        return Err("已收到停止信号，未开始录制".into());
+    }
     let limits = RecordingLimits {
         max_buffered_frames: max_frames_buf,
         max_buffered_bytes: max_bytes_mb.saturating_mul(1024 * 1024),
@@ -227,28 +236,46 @@ fn cmd_record(args: &[String]) -> Result<(), Box<dyn std::error::Error>> {
             }
         })),
     )?;
-    eprintln!(
+    let _ = writeln!(
+        io::stderr(),
         "准备录制 -> {} (backend={backend}, session={session_id}, route={route:?}, tier={tier:?})",
         out_dir.display()
     );
-    run_record(capture, source, recorder, duration_secs)
+    let _ = io::stderr().flush();
+    let res = run_record(capture, source, recorder, duration_secs, shutdown);
+    let _ = io::stdout().flush();
+    let _ = io::stderr().flush();
+    drop(shutdown_guard);
+    res
 }
+
+const CLOSE_TEARDOWN_BUDGET_MS: u64 = 4_200;
+const CLOSE_CAPTURE_STOP_CAP_MS: u64 = 500;
+const CLOSE_MANIFEST_RESERVE_MS: u64 = 300;
+const CLOSE_FINALIZE_DRAIN_CAP_MS: u64 = 2_000;
 
 fn run_record(
     mut capture: VideoCapture,
     source: Box<dyn CaptureSource>,
     recorder: BoundedRecorder,
     duration_secs: Option<u64>,
+    shutdown: ShutdownHandle,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let hub = capture.hub();
     let generation = hub.generation();
     let mut guard = None;
     let run = (|| -> Result<(), Box<dyn std::error::Error>> {
         guard = Some(hub.attach_recorder(generation, &recorder)?);
+        if shutdown.is_triggered() {
+            return Ok(());
+        }
         capture.start(source, 5000)?;
         if let Some(secs) = duration_secs {
             let start = Instant::now();
             while start.elapsed() < Duration::from_secs(secs) {
+                if shutdown.is_triggered() {
+                    break;
+                }
                 if let CaptureStatus::Failed(error) = hub.status(generation)? {
                     return Err(error.into());
                 }
@@ -258,11 +285,45 @@ fn run_record(
                 thread::sleep(Duration::from_millis(50));
             }
         } else {
-            eprintln!("交互标注已就绪：输入 m=Move / p=Place / c=CameraShift / q=停止录制");
+            let _ = writeln!(
+                io::stderr(),
+                "交互标注已就绪：输入 m=Move / p=Place / c=CameraShift / q=停止录制"
+            );
+            let _ = io::stderr().flush();
             let clock = SystemVideoClock;
-            let stdin = io::stdin();
-            for line in stdin.lock().lines() {
-                let line = line?;
+            let (tx, rx) = mpsc::channel::<io::Result<String>>();
+            thread::spawn(move || {
+                let stdin = io::stdin();
+                for line in stdin.lock().lines() {
+                    if tx.send(line).is_err() {
+                        break;
+                    }
+                }
+            });
+            loop {
+                if shutdown.is_triggered() {
+                    break;
+                }
+                if let CaptureStatus::Failed(error) = hub.status(generation)? {
+                    return Err(error.into());
+                }
+                if recorder.stats().last_error.is_some() {
+                    break;
+                }
+                let line = match rx.recv_timeout(Duration::from_millis(50)) {
+                    Ok(Ok(line)) => line,
+                    Ok(Err(err)) => {
+                        if shutdown.is_triggered() {
+                            break;
+                        }
+                        return Err(err.into());
+                    }
+                    Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                };
+                if shutdown.is_triggered() {
+                    break;
+                }
                 let trimmed = line.trim();
                 if trimmed.is_empty() {
                     continue;
@@ -277,17 +338,29 @@ fn run_record(
                     "q" | "quit" | "exit" => break,
                     "m" | "move" => {
                         let ev = recorder.record_action(ActionKind::Move, &clock, note)?;
-                        eprintln!("已标注 Move: event_id={} at_ms={}", ev.event_id, ev.at_ms);
+                        let _ = writeln!(
+                            io::stderr(),
+                            "已标注 Move: event_id={} at_ms={}",
+                            ev.event_id,
+                            ev.at_ms
+                        );
                     }
                     "p" | "place" => {
                         let ev = recorder.record_action(ActionKind::Place, &clock, note)?;
-                        eprintln!("已标注 Place: event_id={} at_ms={}", ev.event_id, ev.at_ms);
+                        let _ = writeln!(
+                            io::stderr(),
+                            "已标注 Place: event_id={} at_ms={}",
+                            ev.event_id,
+                            ev.at_ms
+                        );
                     }
                     "c" | "camera" => {
                         let ev = recorder.record_action(ActionKind::CameraShift, &clock, note)?;
-                        eprintln!(
+                        let _ = writeln!(
+                            io::stderr(),
                             "已标注 CameraShift: event_id={} at_ms={}",
-                            ev.event_id, ev.at_ms
+                            ev.event_id,
+                            ev.at_ms
                         );
                     }
                     other => {
@@ -296,9 +369,11 @@ fn run_record(
                             &clock,
                             note,
                         )?;
-                        eprintln!(
+                        let _ = writeln!(
+                            io::stderr(),
                             "已标注 Custom({other}): event_id={} at_ms={}",
-                            ev.event_id, ev.at_ms
+                            ev.event_id,
+                            ev.at_ms
                         );
                     }
                 }
@@ -310,17 +385,41 @@ fn run_record(
     if let Err(err) = run {
         recorder.mark_failed(err.to_string());
     }
-    // stop 会换代，必须先读本代末态。故障与正常退出均走同一排空路径。
+    // stop 会换代，必须先读本代末态。故障、中断与正常退出均走同一排空路径。
     let status = hub.status(generation);
     if !matches!(status, Ok(CaptureStatus::Live)) {
         recorder.mark_failed(format!("录制结束时采集不可用: {status:?}"));
     }
-    if let Err(err) = capture.stop(2000) {
+    let stop_timeout_ms = match shutdown.close_started_at() {
+        Some(close_at) => {
+            let pre_manifest =
+                Duration::from_millis(CLOSE_TEARDOWN_BUDGET_MS - CLOSE_MANIFEST_RESERVE_MS)
+                    .saturating_sub(Instant::now().saturating_duration_since(close_at));
+            pre_manifest
+                .min(Duration::from_millis(CLOSE_CAPTURE_STOP_CAP_MS))
+                .as_millis()
+                .min(u128::from(u64::MAX)) as u64
+        }
+        None => 2000,
+    };
+    if let Err(err) = capture.stop(stop_timeout_ms) {
         recorder.mark_failed(err.to_string());
     }
     drop(guard);
-    let stats = recorder.finish()?;
-    println!("{}", serde_json::to_string_pretty(&stats)?);
+    let stats = match shutdown.close_started_at() {
+        Some(close_at) => {
+            let pre_manifest =
+                Duration::from_millis(CLOSE_TEARDOWN_BUDGET_MS - CLOSE_MANIFEST_RESERVE_MS)
+                    .saturating_sub(Instant::now().saturating_duration_since(close_at));
+            let drain = pre_manifest.min(Duration::from_millis(CLOSE_FINALIZE_DRAIN_CAP_MS));
+            let deadline = close_at + Duration::from_millis(CLOSE_TEARDOWN_BUDGET_MS);
+            recorder.finish_bounded_with_deadline(drain, Some(deadline), |_| {})?
+        }
+        None => recorder.finish()?,
+    };
+    let summary = serde_json::to_string_pretty(&stats)?;
+    let _ = writeln!(io::stdout(), "{summary}");
+    let _ = io::stdout().flush();
     if let Some(error) = stats.last_error {
         return Err(error.into());
     }
@@ -720,12 +819,64 @@ mod tests {
             )
             .unwrap();
             let start = Instant::now();
-            assert!(run_record(capture, Box::new(source), recorder, Some(secs)).is_err());
+            assert!(
+                run_record(
+                    capture,
+                    Box::new(source),
+                    recorder,
+                    Some(secs),
+                    ShutdownHandle::detached()
+                )
+                .is_err()
+            );
             assert!(start.elapsed() < Duration::from_secs(8));
             let manifest = read_manifest(&dir).unwrap();
             assert_eq!(manifest.written_frames, 3);
             assert_eq!(manifest.status, video_hub::SessionStatus::Failed);
             assert!(manifest.error.is_some());
+            let _ = fs::remove_dir_all(&dir);
         }
+    }
+
+    #[test]
+    fn shutdown_handle_stops_timed_recording_cleanly_with_complete_manifest() {
+        use console_shutdown::{Coordinator, ShutdownEvent};
+
+        let capture = VideoCapture::new(NonZeroUsize::MIN, 15, 80).unwrap();
+        let source = SyntheticSource::color_bars("test", 1, 80, 48, 30, Fault::None).unwrap();
+        let dir = env::temp_dir().join(format!(
+            "pokoloom_vision_shutdown_{}_{}",
+            std::process::id(),
+            video_hub::monotonic_us()
+        ));
+        let recorder = BoundedRecorder::open_dir(
+            &dir,
+            RecordingManifest::new("shut", "test", InputRoute::Gamepad, SuiteTier::MustPass),
+            RecordingLimits::default(),
+            None,
+        )
+        .unwrap();
+        let coord = Coordinator::new(Duration::from_secs(2), |_, _| {});
+        let handle = ShutdownHandle::from_coordinator(coord.clone());
+        let trigger_coord = coord.clone();
+        let frames_path = dir.join("frames.bin");
+        let trigger = thread::spawn(move || {
+            let wait = Instant::now();
+            while wait.elapsed() < Duration::from_secs(3) {
+                if fs::metadata(&frames_path).is_ok_and(|m| m.len() > 128) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            let _ = trigger_coord.handle_event(ShutdownEvent::Interrupt);
+        });
+        let started = Instant::now();
+        run_record(capture, Box::new(source), recorder, Some(60), handle).unwrap();
+        trigger.join().unwrap();
+        assert!(started.elapsed() < Duration::from_secs(5));
+        let manifest = read_manifest(&dir).unwrap();
+        assert_eq!(manifest.status, video_hub::SessionStatus::Complete);
+        assert!(manifest.written_frames > 0);
+        let _ = fs::remove_dir_all(&dir);
     }
 }

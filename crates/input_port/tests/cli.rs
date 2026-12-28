@@ -164,3 +164,91 @@ fn the_other_board_runs_the_same_script() {
     let (code, text) = run("mouse", "status\n");
     assert_eq!(code, Some(2), "{text}");
 }
+
+#[cfg(windows)]
+#[test]
+fn console_close_and_ctrl_c_release_both_boards_in_hidden_console() {
+    use console_shutdown::test_conpty::ConPtyChild;
+    use std::{path::Path, thread};
+
+    const TIMEOUT: Duration = Duration::from_secs(6);
+    let bin = Path::new(env!("CARGO_BIN_EXE_pokoloom-input"));
+
+    // 1) CTRL_CLOSE_EVENT during held action on TwinJoy and EasyCon.
+    for (device, expected_release) in [
+        ("twinjoy", "线程已停止发令；固件已处理松键"),
+        ("easycon", "线程已停止发令；松键已写入串口，固件未确认"),
+    ] {
+        let args = [
+            "--sim",
+            "--device",
+            device,
+            "--route",
+            "controller",
+            "--place-button",
+            "A",
+            "--place-hold-ms",
+            "45",
+            "--max-move-ms",
+            "60000",
+            "--max-axis",
+            "900",
+            "--max-nudge",
+            "12000",
+            "--mouse-gain",
+            "240",
+        ];
+        let mut child = ConPtyChild::spawn(bin, &args, &[]).unwrap();
+        child.write_stdin(b"steer 500 0 60000\n").unwrap();
+        child
+            .wait_stdout_contains("动作 1：已受理，等待执行", TIMEOUT)
+            .unwrap();
+        thread::sleep(Duration::from_millis(40));
+        let closed_at = Instant::now();
+        child.trigger_console_close();
+        let (code, text, err_text) = child.wait_exit_and_collect(TIMEOUT);
+        assert!(code.is_some(), "{device}: stdout={text}\nstderr={err_text}");
+        assert!(closed_at.elapsed() < Duration::from_secs(5), "{device}");
+        assert!(text.contains("动作 1：被中断"), "{device}: {text}");
+        assert!(text.contains(expected_release), "{device}: {text}");
+    }
+
+    // 2) CTRL_C_EVENT preserves existing behavior and exit code 0, including
+    //    when launched under `CREATE_NEW_PROCESS_GROUP` (inherited ignore-Ctrl+C).
+    const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+    for extra_flags in [0u32, CREATE_NEW_PROCESS_GROUP] {
+        let args: Vec<&str> = LIMITS.split_whitespace().collect();
+        let mut child = ConPtyChild::spawn_with_flags(bin, &args, &[], extra_flags).unwrap();
+        child.write_stdin(b"steer 50 0 60000\n").unwrap();
+        child
+            .wait_stdout_contains("动作 1：已受理，等待执行", TIMEOUT)
+            .unwrap();
+        thread::sleep(Duration::from_millis(40));
+        child.send_ctrl_c().unwrap();
+        let (code, text, err_text) = child.wait_exit_and_collect(TIMEOUT);
+        assert_eq!(
+            code,
+            Some(0),
+            "flags={extra_flags:#x} stdout={text}\nstderr={err_text}"
+        );
+        assert!(text.contains("动作 1：被中断"), "{text}");
+        assert!(text.contains("线程已停止发令；固件已处理松键"), "{text}");
+    }
+
+    // 3) CTRL_C_EVENT followed by CTRL_CLOSE_EVENT still confirms release cleanly.
+    {
+        let args: Vec<&str> = LIMITS.split_whitespace().collect();
+        let mut child = ConPtyChild::spawn(bin, &args, &[]).unwrap();
+        child.write_stdin(b"steer 50 0 60000\n").unwrap();
+        child
+            .wait_stdout_contains("动作 1：已受理，等待执行", TIMEOUT)
+            .unwrap();
+        thread::sleep(Duration::from_millis(40));
+        child.send_ctrl_c().unwrap();
+        thread::sleep(Duration::from_millis(10));
+        child.trigger_console_close();
+        let (code, text, err_text) = child.wait_exit_and_collect(TIMEOUT);
+        assert!(code.is_some(), "stdout={text}\nstderr={err_text}");
+        assert!(text.contains("线程已停止发令；固件已处理松键"), "{text}");
+    }
+}
