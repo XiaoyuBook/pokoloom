@@ -151,3 +151,23 @@ fn world_rejects_overwriting_and_unsafe_steps() {
     w.apply(Step::BreakFront(next)).unwrap();
     assert!(w.apply(Step::BreakFront(next)).is_err());
 }
+
+/// 反例：编辑器里 z 朝向近侧，施工时 z 朝远处。直接照搬会把建筑搭成前后镜像，
+/// 前后对称的房子看不出来。
+#[test]
+fn a_blueprint_is_not_built_as_its_mirror_image() {
+    // 编辑器复位视角里：近侧一排四格，左端往远处再伸两格；网格不从 0 开始。
+    let boxes = |x: u32, z: u32, w: u32, d: u32| {
+        format!(
+            r#"{{"placeable_id":"blk_brick","bounds":{{"min":{{"width_x":{x},"height_y":0,"depth_z":{z}}},"size":{{"width_x":{w},"height_y":1,"depth_z":{d}}}}},"rotation_deg":0,"paint":[]}}"#
+        )
+    };
+    let text = format!(
+        r#"{{"schema_version":"1.0.0","catalog_ref":{{"catalog_id":"pokopia-original-sample","catalog_version":"1.0.0-sample"}},"bounds":{{"min":{{"width_x":2,"height_y":0,"depth_z":5}},"size":{{"width_x":4,"height_y":1,"depth_z":3}}}},"fills":[{},{}],"entities":[],"zones":[]}}"#,
+        boxes(2, 7, 4, 1),
+        boxes(2, 5, 1, 2)
+    );
+    let cells = Structure::cells_of(&Blueprint::from_json_str(&text).unwrap()).unwrap();
+    let want = boxed(4, 1, 3, |x, _, z| z == 0 || x == 0);
+    assert_eq!(cells, want);
+}

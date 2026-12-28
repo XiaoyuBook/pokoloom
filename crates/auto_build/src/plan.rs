@@ -418,7 +418,9 @@ impl Structure {
         Ok(Self { cells, layers })
     }
 
-    /// 展开蓝图中的填充。实体、保留区等首版不处理，遇到即拒绝，不静默忽略。
+    /// 展开蓝图中的填充，换成现场坐标：近侧左角为 `(0, 0)`，x 向右，z 朝远处。
+    ///
+    /// 蓝图的 z 朝向近侧（见编辑器说明的“坐标”），方向相反，要翻过来，否则会搭成镜像。实体、保留区等首版不处理，遇到即拒绝，不静默忽略。
     pub fn cells_of(blueprint: &Blueprint) -> Result<BTreeSet<Cell>, PlanError> {
         let no = |why: &str| Err(PlanError::Unsupported(why.into()));
         if !blueprint.entities.is_empty() {
@@ -429,6 +431,9 @@ impl Structure {
         }
         let mut cells = BTreeSet::new();
         let min = &blueprint.bounds.min;
+        let near = i32::try_from(blueprint.bounds.size.depth_z)
+            .map_err(|_| PlanError::Unsupported("坐标越界".into()))?
+            - 1;
         for fill in &blueprint.fills {
             if fill.placeable_id != blueprint.fills[0].placeable_id || !fill.paint.is_empty() {
                 return no("含有多种材料或涂装");
@@ -445,7 +450,7 @@ impl Structure {
                 cells.insert(Cell {
                     x: axis(p.width_x, min.width_x)?,
                     y: axis(p.height_y, min.height_y)?,
-                    z: axis(p.depth_z, min.depth_z)?,
+                    z: near - axis(p.depth_z, min.depth_z)?,
                 });
             }
         }

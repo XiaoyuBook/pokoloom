@@ -23,7 +23,7 @@
         "min": {
           "width_x": 0,
           "height_y": 0,
-          "depth_z": 0
+          "depth_z": 4
         },
         "size": {
           "width_x": 2,
@@ -40,7 +40,7 @@
         "min": {
           "width_x": 3,
           "height_y": 0,
-          "depth_z": 0
+          "depth_z": 4
         },
         "size": {
           "width_x": 2,
@@ -57,7 +57,7 @@
         "min": {
           "width_x": 0,
           "height_y": 2,
-          "depth_z": 0
+          "depth_z": 4
         },
         "size": {
           "width_x": 5,
@@ -74,7 +74,7 @@
         "min": {
           "width_x": 0,
           "height_y": 0,
-          "depth_z": 4
+          "depth_z": 0
         },
         "size": {
           "width_x": 5,

@@ -16,7 +16,7 @@
 | `anchor` | 可选蓝图定位点，省略时取 `bounds.min`。显式指定时每轴都须满足 `min ≤ anchor < min + size`。 |
 | `fills`、`entities`、`zones` | 必填数组，允许为空，分别表示填充、实体、意图区 |
 
-点和尺寸均按 `width_x / height_y / depth_z` 表达，单位为一格。点为非负 u32，尺寸为正 u32；各轴用受检加法计算上界。盒为半开区间 `[min, min + size)`，只有三个轴都存在正长度交集才重叠。以下沿 x 轴切片，另两轴相同：
+点和尺寸均按 `width_x / height_y / depth_z` 表达，单位为一格。面对建筑正面时，x 向右，y 向上，z 朝向自己（近侧 z 最大），编辑器与自动施工都按此方向。点为非负 u32，尺寸为正 u32；各轴用受检加法计算上界。盒为半开区间 `[min, min + size)`，只有三个轴都存在正长度交集才重叠。以下沿 x 轴切片，另两轴相同：
 
 ```mermaid
 flowchart LR
