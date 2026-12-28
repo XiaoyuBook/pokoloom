@@ -22,7 +22,9 @@ pub struct Cell {
 pub type Column = (i32, i32);
 
 /// 以镜头为准的四个方向。施工期间镜头的水平朝向保持不变。
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, serde::Serialize)]
+#[derive(
+    Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, serde::Deserialize, serde::Serialize,
+)]
 pub enum Dir {
     Away,
     Right,
@@ -416,6 +418,16 @@ impl Structure {
             layers.push((layer, order));
         }
         Ok(Self { cells, layers })
+    }
+
+    /// 只有方块、没有正常形态的施工顺序，供飘浮施工使用：不要求每层连成一片。
+    ///
+    /// 不能再用来取起点或正常形态的计划。
+    pub fn bare(cells: BTreeSet<Cell>) -> Self {
+        Self {
+            cells,
+            layers: Vec::new(),
+        }
     }
 
     /// 展开蓝图中的填充，换成现场坐标：近侧左角为 `(0, 0)`，x 向右，z 朝远处。

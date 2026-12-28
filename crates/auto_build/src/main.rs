@@ -13,6 +13,7 @@ use auto_build::{
     sight::{SLOTS, Shot},
 };
 use loom_core::blueprint::Blueprint;
+mod batch_cli;
 use std::{collections::BTreeSet, path::PathBuf, process::ExitCode, sync::Arc, time::Instant};
 
 const HELP: &str = "\
@@ -30,7 +31,18 @@ const HELP: &str = "\
   pokoloom-build fly-plan --blueprint <文件> [--steps] [现场参数]
   pokoloom-build fly-build | fly-demolish | fly-cycle <实机参数> [现场参数]
                           （用电磁飘浮施工；后两个须加 --allow-demolish）
+  pokoloom-build batch-plan --blueprint <文件> [分趟参数] [现场参数]
+                          （大图纸要分几趟、每趟多少块、多久、多少能量；只看不写）
+  pokoloom-build batch-next --blueprint <文件> --progress <文件> [--new]
+                          [--doubt placed|empty] [--have-out <文件>] [分趟参数] [现场参数]
+                          （安排下一趟并记进进度文件；第一次加 --new）
+  pokoloom-build fly-build <实机参数> --progress <文件> --start x,z [现场参数]
+                          （做安排好的这一趟，每确认一步就记一步）
 
+分趟参数：[--stock <每趟带的各格数量>]（默认 10 格各 99）
+          [--energy <出发时的能量%>]（默认 100） [--reserve <留出的能量%>]（默认 25）
+          不给 --start 时，每趟自动挑建筑近侧或左右两侧离墙两格的出发格。
+          batch-plan 可用 --progress 或 --have 给出已放好的方块。
 实机参数：--blueprint <文件> --port <串口> --memory <文件> --out <记录目录>
           --slot <随身栏第几格> --stock <数量[,右边一格的数量...]>
           --confirm-real-device
@@ -171,8 +183,12 @@ fn image(args: &Args) -> Result<Shot, String> {
 }
 
 fn run(command: &str, args: &Args) -> Result<(), String> {
-    if args.flag("--field") && !command.starts_with("fly-") {
-        return Err("--field 只用于 fly-* 命令".into());
+    let batch = command.starts_with("batch-");
+    if args.flag("--field") && !command.starts_with("fly-") && !batch {
+        return Err("--field 只用于 fly-* 和 batch-* 命令".into());
+    }
+    if args.flag("--progress") && command != "fly-build" && !batch {
+        return Err("--progress 只用于 batch-* 和 fly-build".into());
     }
     match command {
         "plan" => {
@@ -272,6 +288,8 @@ fn run(command: &str, args: &Args) -> Result<(), String> {
             );
             Ok(())
         }
+        "batch-plan" => batch_cli::plan(args),
+        "batch-next" => batch_cli::next(args),
         "build" | "demolish" | "cycle" => on_site(command, args),
         "fly-build" | "fly-demolish" | "fly-cycle" => on_site(command, args),
         _ => {
@@ -294,7 +312,9 @@ fn on_site(command: &str, args: &Args) -> Result<(), String> {
     if demolishes && !args.flag("--allow-demolish") {
         return Err("拆除默认关闭，须加 --allow-demolish".into());
     }
-    let s = if flies {
+    let s = if args.flag("--progress") {
+        batch_cli::drawing(args)?.1
+    } else if flies {
         structure_from(args, None)?
     } else {
         structure(args)?
@@ -338,7 +358,11 @@ fn on_site(command: &str, args: &Args) -> Result<(), String> {
         None => None,
     };
     let result = if flies {
-        let result = soar(&mut site, &s, args, builds, demolishes, from);
+        let result = if args.flag("--progress") {
+            batch_cli::fly(&mut site, args, from)
+        } else {
+            soar(&mut site, &s, args, builds, demolishes, from)
+        };
         // 默认留在飘浮形态，好接着施工。悬停会一直耗能，要收工就加 --land。
         let rested = if args.flag("--land") {
             site.land()

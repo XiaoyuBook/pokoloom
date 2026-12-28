@@ -13,7 +13,7 @@ use std::{
 };
 
 /// 一次放几块。
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
 pub enum Size {
     One,
     Four,
@@ -50,7 +50,7 @@ impl Size {
 }
 
 /// 批量放置的方向，按下方向键依次切换。换块数时保持不变。
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
 pub enum Tilt {
     /// 平铺。
     Flat,
@@ -265,11 +265,11 @@ pub fn climb_ms(hang: Hang, from: i32, to: i32) -> u64 {
 /// 角色所在的一格。
 pub type Spot = Cell;
 
-const fn spot(x: i32, y: i32, z: i32) -> Spot {
+pub(crate) const fn spot(x: i32, y: i32, z: i32) -> Spot {
     Cell { y, z, x }
 }
 
-#[derive(Clone, Copy, Debug, Eq, PartialEq, serde::Serialize)]
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq, serde::Deserialize, serde::Serialize)]
 pub enum Fly {
     /// 升（正）或降（负）几层。
     Lift(i32),
@@ -327,7 +327,7 @@ pub struct Hand {
 }
 
 /// 预览最多能离开身体所在层几层。
-const SPAN: i32 = 2;
+pub(crate) const SPAN: i32 = 2;
 
 impl Sky {
     /// 降到底以后，要升几层才回到账上的高度。正下方有方块时降不到地面，说不清实际高度。
@@ -500,7 +500,7 @@ pub fn lower_side(was: &Sky, now: &Sky) -> Side {
     }
 }
 
-fn beside(at: Spot, dir: Dir) -> Spot {
+pub(crate) fn beside(at: Spot, dir: Dir) -> Spot {
     let (x, z) = dir.from((at.x, at.z));
     spot(x, at.y, z)
 }
@@ -533,10 +533,10 @@ fn touches(blocks: &BTreeSet<Cell>, c: Cell) -> bool {
 }
 
 /// 各动作的实测耗时，毫秒。
-const LIFT: u32 = 600;
-const LAYER: u32 = 500;
-const START: u32 = 500;
-const CELL: u32 = 450;
+pub(crate) const LIFT: u32 = 600;
+pub(crate) const LAYER: u32 = 500;
+pub(crate) const START: u32 = 500;
+pub(crate) const CELL: u32 = 450;
 /// 按一下十字键。
 const TAP: u32 = 120;
 /// 同一处连着放、连着拆的间隔。
@@ -555,7 +555,7 @@ const TURN: u32 = 450;
 /// 刚放完就换，要多等这么久。
 const SETTLE: u32 = 400;
 /// 每有一步停在墙后面，折合多少耗时。
-const BLIND: u32 = 1500;
+pub(crate) const BLIND: u32 = 1500;
 
 /// 换成这样放要转几次方向；只放一块时不必转。
 fn turns(sky: &Sky, size: Size, tilt: Tilt) -> u32 {
@@ -593,23 +593,27 @@ fn charge(sky: &Sky, step: Fly) -> u32 {
     }
 }
 
+/// 刚做完 `last`，从 `sky` 再走一步要多久，毫秒，含等上一步收势。
+pub(crate) fn toll(sky: &Sky, last: Option<Fly>, step: Fly) -> u32 {
+    let wait = match (last, step) {
+        (Some(Fly::Eat(_)), Fly::Dash(..) | Fly::Lift(_)) => STUCK,
+        (Some(Fly::Stamp(..)), Fly::Stamp(size, tilt, _))
+            if size != sky.hand.size || turns(sky, size, tilt) > 0 =>
+        {
+            SETTLE
+        }
+        _ => 0,
+    };
+    charge(sky, step) + wait
+}
+
 /// 照 `steps` 走完预计多少毫秒，不可行时为 `None`。
 fn cost(sky: &Sky, steps: &[Fly]) -> Option<u32> {
     let mut sky = sky.clone();
-    let (mut sum, mut stuck, mut placed) = (0, false, false);
+    let (mut sum, mut last) = (0, None);
     for &step in steps {
-        sum += charge(&sky, step);
-        if stuck && matches!(step, Fly::Dash(..) | Fly::Lift(_)) {
-            sum += STUCK;
-        }
-        if let Fly::Stamp(size, tilt, _) = step
-            && placed
-            && (size != sky.hand.size || turns(&sky, size, tilt) > 0)
-        {
-            sum += SETTLE;
-        }
-        stuck = matches!(step, Fly::Eat(_));
-        placed = matches!(step, Fly::Stamp(..));
+        sum += toll(&sky, last, step);
+        last = Some(step);
         sky.apply(step).ok()?;
     }
     Some(sum)
@@ -683,7 +687,7 @@ fn routes(sky: &Sky, goals: &[Spot]) -> HashMap<Spot, Vec<Fly>> {
 /// 合并相邻的同向移动，从第 `y` 层出发。
 ///
 /// 贴地时镜头低，走两格画面移动太多，认不出走了多远，因此不合并。
-fn merge(steps: Vec<Fly>, mut y: i32) -> Vec<Fly> {
+pub(crate) fn merge(steps: Vec<Fly>, mut y: i32) -> Vec<Fly> {
     let mut out: Vec<Fly> = Vec::new();
     for step in steps {
         if let Fly::Lift(n) = step {
@@ -699,7 +703,7 @@ fn merge(steps: Vec<Fly>, mut y: i32) -> Vec<Fly> {
 }
 
 /// 一次最多平移几格。走三格时，两格与三格从画面上分不清。
-const REACH: i32 = 2;
+pub(crate) const REACH: i32 = 2;
 
 /// 可重复的伪随机数，只用来尝试不同的拼法。
 struct Dice(u64);

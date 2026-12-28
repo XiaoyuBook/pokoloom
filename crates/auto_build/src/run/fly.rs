@@ -585,6 +585,10 @@ impl Site {
             if let Err(why) = done {
                 return Err(self.stopped(index, why));
             }
+            // 画面确认过才记进度；记不下来就停，免得断电后重复放。
+            if let Some(Err(why)) = self.book.as_mut().map(|b| b.confirm(index)) {
+                return Err(self.stopped(index, why));
+            }
         }
         self.pad.release();
         Ok(sky)

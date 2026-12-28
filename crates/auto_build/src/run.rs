@@ -63,6 +63,8 @@ pub struct Site {
     /// 已推出、还没由画面确认的平移：方向与走之前的画面。拆除时由紧接着的一锤补核对。
     unproven: Option<(Dir, Thumb)>,
     pub pace: Pace,
+    /// 分趟施工时的进度文件，飘浮搭建每确认一步就记一步。
+    pub book: Option<crate::book::Book>,
 }
 
 /// 进度：第一个尚未确认完成的步骤，以及失败原因。
@@ -104,6 +106,7 @@ impl Site {
             dusty: true,
             unproven: None,
             pace: Pace::default(),
+            book: None,
         })
     }
 

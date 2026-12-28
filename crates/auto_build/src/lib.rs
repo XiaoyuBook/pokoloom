@@ -3,6 +3,8 @@
 //! [`plan`] 只做几何推演，[`field`] 从场地算出禁飞的格子，[`pouch`] 记各格数量，都不碰设备；[`sight`] 只读画面；[`run`] 把两者接到按键与视频上。
 #![forbid(unsafe_code)]
 pub mod air;
+pub mod batch;
+pub mod book;
 pub mod field;
 pub mod film;
 pub mod ledger;
