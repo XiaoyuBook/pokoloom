@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::air::{Fly, Hang, Size, Sky, Tilt, climb_ms, hidden, lower_side, support, verdict};
+use crate::locate::{Match, Scene, confirm, judge, look};
 use crate::pouch::{gained, pick};
 use crate::sight::{Side, Vote};
 
@@ -151,6 +152,47 @@ impl Site {
         self.lift(-500)?;
         self.settle()?;
         self.check_stock()
+    }
+
+    /// 看画面认出角色在场地哪一格，`given` 是人给的格子。镜头须已调好，角色已降到底。
+    ///
+    /// 连看三张，至少两张认出同一格，而且没有一张认成别的，才算认出。
+    pub fn locate(&mut self, scene: &Scene, given: Option<Column>) -> Result<Match, String> {
+        let mut found: Option<Match> = None;
+        let (mut hits, mut why) = (0, String::new());
+        let (mut at, _) = self.eye.now()?;
+        for n in 0..3 {
+            let (seen, shot) = self.eye.after(at + 250)?;
+            at = seen;
+            self.save(&format!("locate-{n}"), &shot);
+            let all = look(&shot, scene);
+            let sure = all.clone().and_then(|all| judge(scene, &all));
+            let result = match given {
+                Some(cell) => all.and_then(|all| confirm(scene.field, &all, cell)),
+                None => sure.clone(),
+            };
+            self.note(serde_json::json!({
+                "phase": "locate", "index": n, "ok": result.is_ok(),
+                "detail": match &result { Ok(m) => m.to_string(), Err(e) => e.clone() },
+            }));
+            // 有一张明确认成别的格，就不靠另外两张放行。
+            if let (Some(cell), Ok(m), Err(why)) = (given, &sure, &result)
+                && m.cell != cell
+            {
+                return Err(why.clone());
+            }
+            match result {
+                Ok(m) if found.is_some_and(|f| f.cell != m.cell) => {
+                    return Err("几张画面认出的格子不一样".into());
+                }
+                Ok(m) => {
+                    found = Some(m);
+                    hits += 1;
+                }
+                Err(e) => why = e,
+            }
+        }
+        found.filter(|_| hits >= 2).ok_or(why)
     }
 
     /// 刚变身还在下沉，会被算成走了路。等角色在画面里连续几帧不动，最多等两秒。

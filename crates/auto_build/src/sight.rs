@@ -197,6 +197,38 @@ impl Shot {
         self.floater_near((120, 73), 26)
     }
 
+    /// 飘浮角色中心的缩略坐标，比 [`Self::floater`] 稳，供从单张画面定位。
+    ///
+    /// 日落前后帽兜被照成白色，只按颜色找会剩下身子边缘一条蓝，中心能偏五个像素。
+    /// 这里先按颜色找到大概位置，再取整个角色轮廓的上下左右。夜里颜色不偏，也分不开泥路，照旧。
+    pub fn floater_outline(&self) -> Option<(i32, i32)> {
+        let (cx, cy) = self.floater()?;
+        if self.light() == Light::Night {
+            return Some((cx, cy));
+        }
+        let (mut xs, mut ys) = (Vec::new(), Vec::new());
+        for (x, y) in (cy - 17..=cy + 10).flat_map(|y| (cx - 15..=cx + 15).map(move |x| (x, y))) {
+            let [r, _, b] = self.rgb(x * 8 + 4, y * 8 + 4).map(i32::from);
+            // 角色从头到脚都不缺蓝，草地、泥路和手上的预览都缺。
+            if b > 110 && b * 100 > r * 78 {
+                xs.push(x);
+                ys.push(y);
+            }
+        }
+        // 两头各去掉二十分之一，免得花和雨点把轮廓撑大。
+        let middle = |mut v: Vec<i32>| {
+            v.sort_unstable();
+            let cut = v.len() / 20;
+            (v[cut] + v[v.len() - 1 - cut]) as f32 / 2.0
+        };
+        if xs.len() < 40 {
+            return Some((cx, cy));
+        }
+        // 按颜色求的是面积中心，下半身占得多，比轮廓的正中低 3.5 个像素。
+        let (x, y) = (middle(xs) + 0.5, middle(ys) + 3.5);
+        Some((x.round() as i32, y.round() as i32))
+    }
+
     /// 离 `from` 最近且不超过 `limit` 的角色位置，供移动途中逐帧跟踪。
     pub fn floater_near(&self, from: (i32, i32), limit: i32) -> Option<(i32, i32)> {
         let light = self.light();
@@ -284,7 +316,7 @@ impl Shot {
     /// 现在是什么光线。游戏按主机时钟换光，从画面整体的红蓝之比看得出来：
     /// 实测夜里 0.5～0.9，白天 1.2～2.3，傍晚 2.4 以上。白天飞在海面上也会偏蓝，但亮得多；
     /// 白天满眼草地时红蓝比也高，但红不会多过绿。
-    fn light(&self) -> Light {
+    pub fn light(&self) -> Light {
         let (mut red, mut green, mut blue, mut n) = (0, 0, 0, 0);
         for (x, y) in (6..96).flat_map(|y| (4..236).map(move |x| (x, y))) {
             let [r, g, b] = self.rgb(x * 8 + 4, y * 8 + 4).map(u32::from);
@@ -300,6 +332,23 @@ impl Shot {
         } else {
             Light::Day
         }
+    }
+
+    /// 八分之一大小的偏红程度：红减绿占总亮度的几成。泥路高，草地低，云影和明暗影响不大。
+    pub fn tint(&self) -> Vec<f32> {
+        (0..TW * TH)
+            .map(|i| {
+                let (x, y) = ((i % TW * TS) as i32, (i / TW * TS) as i32);
+                let mut sum = [0i32; 3];
+                for (dx, dy) in (0..16).map(|k| (k % 4 * 2, k / 4 * 2)) {
+                    let p = self.rgb(x + dx, y + dy);
+                    for (s, v) in sum.iter_mut().zip(p) {
+                        *s += i32::from(v);
+                    }
+                }
+                (sum[0] - sum[1]) as f32 / sum.iter().sum::<i32>().max(1) as f32
+            })
+            .collect()
     }
 
     /// 供判断角色是否移动的八分之一灰度图。
@@ -324,8 +373,8 @@ impl Shot {
 }
 
 /// 游戏里的光线。同一样东西在不同光线下颜色差得很远。
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Light {
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Light {
     Day,
     Dusk,
     Night,

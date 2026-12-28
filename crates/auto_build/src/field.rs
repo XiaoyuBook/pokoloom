@@ -60,6 +60,8 @@ pub struct Field {
     clear: i32,
     /// 从近到远，每行从左到右。
     columns: Vec<Ground>,
+    /// 与 `columns` 对应，地面多高、是不是泥路，被占着的也有。没看清的没有。
+    soils: Vec<Option<(i32, bool)>>,
 }
 
 /// 原点坐标的上限，免得换算时溢出。
@@ -96,17 +98,20 @@ impl Field {
             return Err(bad("大小或 clear_layers".into()));
         }
         let mut columns = Vec::with_capacity(width * depth);
+        let mut soils = Vec::with_capacity(width * depth);
         // 文件里第一行最远。
         for (h, s) in raw.height.iter().zip(&raw.surface).rev() {
             if h.len() != width || s.len() != width {
                 return Err(bad("各行长度不一致".into()));
             }
             for (h, s) in h.bytes().zip(s.bytes()) {
-                columns.push(match (h, s) {
-                    (b'?', b'?') => Ground::Unknown,
-                    (b'0'..=b'9', b'g' | b'p') => Ground::Free(i32::from(h - b'0')),
+                let soil = match (h, s) {
+                    (b'?', b'?') => None,
+                    (b'0'..=b'9', b'g' | b'p') => Some((i32::from(h - b'0'), s == b'p')),
                     _ => return Err(bad("俯视图有不认识或互相矛盾的字".into())),
-                });
+                };
+                columns.push(soil.map_or(Ground::Unknown, |(h, _)| Ground::Free(h)));
+                soils.push(soil);
             }
         }
         let size = |n: usize| i32::try_from(n).map_err(|_| bad("太大".into()));
@@ -116,6 +121,7 @@ impl Field {
             depth: size(depth)?,
             clear: raw.clear_layers,
             columns,
+            soils,
         };
         for o in raw.obstacles {
             let fits = |start: i32, len: i32, low: i32, all: i32| {
@@ -150,6 +156,40 @@ impl Field {
     /// 场地以外一律未知。
     fn at(&self, c: Column) -> &Ground {
         self.index(c).map_or(&Ground::Unknown, |i| &self.columns[i])
+    }
+
+    /// 场地连同四周各 `more` 格以内的每一格。
+    pub(crate) fn around(&self, more: i32) -> impl Iterator<Item = Column> + '_ {
+        (-more..self.depth + more).flat_map(move |z| {
+            (-more..self.width + more).map(move |x| (self.origin.0 + x, self.origin.1 + z))
+        })
+    }
+
+    /// 这一列地面多高、是不是泥路，不管有没有被占着。没看清时没有。
+    pub(crate) fn soil(&self, c: Column) -> Option<(i32, bool)> {
+        self.soils[self.index(c)?]
+    }
+
+    /// 看清的地面里最多的高度。
+    pub(crate) fn common_height(&self) -> i32 {
+        let count = |h: i32| self.soils.iter().flatten().filter(|s| s.0 == h).count();
+        (0..=9).max_by_key(|&h| count(h)).unwrap_or(0)
+    }
+
+    /// 看清的地面最高处与最低处差多少。
+    pub(crate) fn steep(&self) -> i32 {
+        let heights = || self.soils.iter().flatten().map(|s| s.0);
+        heights().max().unwrap_or(0) - heights().min().unwrap_or(0)
+    }
+
+    /// 看清是空着的，站得了人。
+    pub(crate) fn open(&self, c: Column) -> bool {
+        matches!(self.at(c), Ground::Free(_))
+    }
+
+    /// 有东西占着。
+    pub(crate) fn taken(&self, c: Column) -> bool {
+        matches!(self.at(c), Ground::Taken(_))
     }
 
     /// 这一列能用时给出地面高度，否则说明原因。
