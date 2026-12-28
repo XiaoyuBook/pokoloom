@@ -204,3 +204,17 @@ fn water_beyond_the_field_does_not_hide_a_real_move() {
         assert!(air::verdict(wrong, &views(&known)).is_none(), "{wrong}");
     }
 }
+
+/// 飞回场地常落在 z=-5，从那里出发也要能搭拆。
+#[test]
+fn the_house_can_be_built_from_where_the_flight_lands() {
+    let field = Field::parse(SITE).unwrap();
+    for start in [(0, -5), (1, -5), (2, -5), (3, -5)] {
+        let laid = field.lay(&house(), (0, 0), start).unwrap();
+        // 走法与整栋相同，只算一小块，免得测试太慢。
+        air::build(&BTreeSet::new(), &row(3), &laid.fixed, laid.start).unwrap();
+        air::demolish(&row(3), &laid.fixed, laid.start).unwrap();
+    }
+    // 草叶占着的近侧格仍不能站。
+    assert!(refused(&house(), (0, 0), (5, -6)).contains("草"));
+}

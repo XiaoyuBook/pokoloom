@@ -1,7 +1,8 @@
 //! `pokoloom-build`：按蓝图自动搭建，或拆除由同一蓝图搭成的建筑。
 use auto_build::{
-    air::{self, Hang, Relief, Size, Sky},
+    air::{self, Fly, Hang, Relief, Size, Sky},
     field::{Field, Laid},
+    locate::{Scene, confirm, judge, lead, look},
     plan::{Cell, Column, Step, Structure, World},
     pouch::enough,
     rig::{Eye, Pad},
@@ -24,6 +25,10 @@ const HELP: &str = "\
                           （human：正常形态、空手、能力为电磁飘浮；
                             sizeN：飘浮持方块，提示行显示一次放 N 块）
   pokoloom-build probe    --memory <文件> --image <1080p 截图> [--slot n]
+  pokoloom-build locate   --image <1080p 截图> --field <文件> [--start x,z]
+                          [--have <文件> [--at x,z]]
+                          （认出飘浮的角色站在场地哪一格，认不准就报错；给了 --start 则核对。
+                            截图要求：手持一块、降到底、镜头已调到施工时的俯角）
   pokoloom-build build    <实机参数>
   pokoloom-build demolish <实机参数> --allow-demolish [--at x,z]
   pokoloom-build cycle    <实机参数> --allow-demolish
@@ -39,7 +44,9 @@ const HELP: &str = "\
           [--video <文件.avi>]（边施工边录像，720p、每秒 10 帧）
 现场参数：[--start x,z]（出发格，须在建筑外，以建筑近侧左角为 0,0）
           [--field <文件> --at x,z]（量好的场地，和建筑近侧左角所在的格；此时 --start
-          必填，--start 与 --avoid 都用场地坐标。障碍和没量过的格子不会飞进去）
+          与 --avoid 都用场地坐标，障碍和没量过的格子不会飞进去。施工时可不给 --start，
+          起飞后看画面认出；给了就核对，认不准或对不上都不开工。
+          fly-plan 和 --from-step 仍要给 --start）
           [--avoid \"x,z;x,z\"]（有草丛或家具、不能低飞的格）
           [--have <文件>]（现场已有的方块，[{\"x\":0,\"y\":0,\"z\":0}, …]）
 
@@ -122,34 +129,65 @@ fn fixed(args: &Args) -> Result<BTreeSet<Cell>, String> {
         .ok_or_else(|| "--avoid 应为 x,z;x,z".into())
 }
 
-/// 出发格、禁飞的格子、周围地面的高低（没量过则没有）。
-type Ground = (Column, BTreeSet<Cell>, Option<Arc<Relief>>);
+/// 量好的场地，和建筑近侧左角所在的格。
+struct Place {
+    field: Field,
+    at: Column,
+}
 
-/// 飘浮施工的出发格与禁飞的格子，都以建筑近侧左角为原点。
-fn ground(args: &Args, s: &Structure) -> Result<Ground, String> {
-    let avoid = fixed(args)?;
-    let start = args.column("--start")?;
-    let Some(path) = args.get("--field") else {
+fn field(args: &Args) -> Result<Field, String> {
+    let text = std::fs::read_to_string(args.need("--field")?)
+        .map_err(|e| format!("--field 不可读：{e}"))?;
+    Field::parse(&text)
+}
+
+fn place(args: &Args) -> Result<Option<Place>, String> {
+    if args.get("--field").is_none() {
         if args.flag("--field") || args.flag("--at") {
             return Err("--field 与 --at 须一起给出".into());
         }
-        return Ok((start.unwrap_or((0, -1)), avoid, None));
-    };
+        return Ok(None);
+    }
     let at = args
         .column("--at")?
         .ok_or("给了 --field 就要用 --at 指明建筑位置")?;
+    Ok(Some(Place {
+        field: field(args)?,
+        at,
+    }))
+}
+
+/// 把以建筑为原点的方块换成场地坐标。
+fn on_field(cells: &BTreeSet<Cell>, at: Column) -> BTreeSet<Cell> {
+    let there = |c: &Cell| Cell {
+        x: c.x + at.0,
+        z: c.z + at.1,
+        ..*c
+    };
+    cells.iter().map(there).collect()
+}
+
+/// 出发格、禁飞的格子、周围地面的高低（没量过则没有）。
+type Ground = (Column, BTreeSet<Cell>, Option<Arc<Relief>>);
+
+/// 飘浮施工的出发格与禁飞的格子，都以建筑近侧左角为原点。`start` 照命令行的坐标。
+fn ground(
+    args: &Args,
+    s: &Structure,
+    place: Option<&Place>,
+    start: Option<Column>,
+) -> Result<Ground, String> {
+    let avoid = fixed(args)?;
+    let Some(Place { field, at }) = place else {
+        return Ok((start.unwrap_or((0, -1)), avoid, None));
+    };
     let start = start.ok_or("给了 --field 就要用 --start 指明角色在场地哪一格")?;
-    let text = std::fs::read_to_string(path).map_err(|e| format!("--field 不可读：{e}"))?;
     let Laid {
         start,
         mut fixed,
         relief,
-    } = Field::parse(&text)?.lay(s.cells(), at, start)?;
-    fixed.extend(avoid.into_iter().map(|c| Cell {
-        x: c.x - at.0,
-        z: c.z - at.1,
-        ..c
-    }));
+    } = field.lay(s.cells(), *at, start)?;
+    fixed.extend(on_field(&avoid, (-at.0, -at.1)));
     Ok((start, fixed, Some(Arc::new(relief))))
 }
 
@@ -171,8 +209,8 @@ fn image(args: &Args) -> Result<Shot, String> {
 }
 
 fn run(command: &str, args: &Args) -> Result<(), String> {
-    if args.flag("--field") && !command.starts_with("fly-") {
-        return Err("--field 只用于 fly-* 命令".into());
+    if args.flag("--field") && command != "locate" && !command.starts_with("fly-") {
+        return Err("--field 只用于 locate 和 fly-* 命令".into());
     }
     match command {
         "plan" => {
@@ -200,7 +238,8 @@ fn run(command: &str, args: &Args) -> Result<(), String> {
         }
         "fly-plan" => {
             let s = structure_from(args, None)?;
-            let (start, fixed, _) = ground(args, &s)?;
+            let (start, fixed, _) =
+                ground(args, &s, place(args)?.as_ref(), args.column("--start")?)?;
             let have = have(args)?;
             let build = air::build(&have, s.cells(), &fixed, start)?;
             let demolish = air::demolish(s.cells(), &fixed, start)?;
@@ -226,6 +265,21 @@ fn run(command: &str, args: &Args) -> Result<(), String> {
                     }
                 }
             }
+            Ok(())
+        }
+        "locate" => {
+            let field = field(args)?;
+            let blocks = on_field(&have(args)?, args.column("--at")?.unwrap_or((0, 0)));
+            let scene = Scene::grounded(&field, &blocks);
+            let all = look(&image(args)?, &scene)?;
+            let found = match args.column("--start")? {
+                Some(given) => confirm(&field, &all, given)?,
+                None => judge(&scene, &all)?,
+            };
+            let next = lead(&all).map_or(String::new(), |(by, (x, z))| {
+                format!("，比第二像的 ({x},{z}) 多对上 {by:.1} 格")
+            });
+            println!("{found}{next}");
             Ok(())
         }
         "learn" => {
@@ -357,7 +411,16 @@ fn on_site(command: &str, args: &Args) -> Result<(), String> {
     result.and(closed)
 }
 
-/// 飘浮搭拆。角色从 `--start`（默认建筑左前方外一格）出发，镜头朝建筑。
+/// 从某一格出发的整套计划，以建筑近侧左角为原点。
+struct Job {
+    at: Cell,
+    fixed: BTreeSet<Cell>,
+    relief: Option<Arc<Relief>>,
+    build: Vec<Fly>,
+    demolish: Vec<Fly>,
+}
+
+/// 飘浮搭拆。镜头朝建筑，角色从 `--start` 出发；给了场地文件时，起飞后看画面认出或核对这一格。
 fn soar(
     site: &mut Site,
     s: &Structure,
@@ -368,37 +431,99 @@ fn soar(
 ) -> Result<(), String> {
     let stopped =
         |what: &str, h: Halt| format!("{what}停在第 {} 步：{}。请核对现场", h.index, h.why);
-    let (start, fixed, relief) = ground(args, s)?;
+    let place = place(args)?;
+    let given = args.column("--start")?;
     let have = have(args)?;
-    let build = if builds {
-        air::build(&have, s.cells(), &fixed, start)?
-    } else {
-        Vec::new()
-    };
     // 单独拆除时以现场实有的为准，不一定与蓝图一致。
     let down = if builds || have.is_empty() {
         s.cells()
     } else {
         &have
     };
-    let demolish = air::demolish(down, &fixed, start)?;
-    let at = Cell {
-        x: start.0,
-        y: 0,
-        z: start.1,
-    };
     let to = match args.get("--to-step") {
         Some(_) => args.number("--to-step")? as usize,
         None => usize::MAX,
     };
-    // 起飞前先算好取料够不够。
-    let mut ahead: Vec<_> = build.iter().skip(from).copied().collect();
-    if demolishes {
-        ahead.extend(demolish.iter().skip(if builds { 0 } else { from }));
-    }
-    enough(site.stacks(), &ahead)?;
+    let plan = |stacks: &[u32], start: Option<Column>| -> Result<Job, String> {
+        let (start, fixed, relief) = ground(args, s, place.as_ref(), start)?;
+        let build = if builds {
+            air::build(&have, s.cells(), &fixed, start)?
+        } else {
+            Vec::new()
+        };
+        let demolish = air::demolish(down, &fixed, start)?;
+        // 先算好取料够不够。
+        let mut ahead: Vec<_> = build.iter().skip(from).copied().collect();
+        if demolishes {
+            ahead.extend(demolish.iter().skip(if builds { 0 } else { from }));
+        }
+        enough(stacks, &ahead)?;
+        Ok(Job {
+            at: Cell {
+                x: start.0,
+                y: 0,
+                z: start.1,
+            },
+            fixed,
+            relief,
+            build,
+            demolish,
+        })
+    };
+    // 出发格要靠画面认的，起飞后才排得出计划；其余的起飞前就排好。
+    let ready = match (&place, given) {
+        (Some(_), None) if from > 0 => {
+            return Err("用 --from-step 接着做时，须用 --start 给出原来的出发格".into());
+        }
+        (Some(_), None) => None,
+        _ => Some(plan(site.stacks(), given)?),
+    };
+    // 此刻场上的方块和角色该在的格。
+    let now = match &ready {
+        Some(job) => {
+            let (blocks, steps) = if builds {
+                (&have, &job.build)
+            } else {
+                (down, &job.demolish)
+            };
+            let mut sky = Sky::new(blocks.clone(), job.fixed.clone(), job.at);
+            if !builds {
+                sky = sky.under();
+            }
+            for &step in steps.get(..from).ok_or("--from-step 超出计划")? {
+                sky.apply(step)?;
+            }
+            Some(sky)
+        }
+        None => None,
+    };
     site.pitch(500)?;
     site.take_off()?;
+    let mut found = None;
+    if let Some(Place { field, at }) = &place {
+        let blocks = match &now {
+            Some(sky) => &sky.blocks,
+            None if builds => &have,
+            None => down,
+        };
+        let blocks = on_field(blocks, *at);
+        let stand = now.as_ref().map(|sky| (sky.at.x + at.0, sky.at.z + at.1));
+        let seen = site
+            .locate(&Scene::grounded(field, &blocks), stand)
+            .map_err(|why| format!("认不准角色在哪一格，没有开工：{why}"))?;
+        println!("{} {seen}", if stand.is_some() { "核对" } else { "认出" });
+        found = Some(seen.cell);
+    }
+    let Job {
+        at,
+        fixed,
+        relief,
+        build,
+        demolish,
+    } = match ready {
+        Some(job) => job,
+        None => plan(site.stacks(), found)?,
+    };
     let energy = site.energy()?;
     println!("起飞，能量 {energy}");
     let mut blocks = down.clone();
