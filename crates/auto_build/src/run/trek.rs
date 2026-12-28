@@ -33,11 +33,17 @@ pub const fn dir(way: Way) -> Dir {
 /// 角色**移了多少：走了一格它总是顺着走的方向移一截，没走时不管镜头怎么动都是零。
 /// 草地、栅栏各处长得一样，个别小块会配错到别处，因此取居中的一块，不取平均。
 pub fn judge(dir: Dir, body: Option<[(i32, i32); 2]>, votes: &[Vote]) -> Seen {
+    slide(dir, body, votes).0
+}
+
+/// 同 [`judge`]，另给出背景相对角色居中移了多少缩略像素（供 [`paced`] 与上一步比较），
+/// 以及这一步是不是背景没动、只凭角色自己在画面里移而算走的。
+pub fn slide(dir: Dir, body: Option<[(i32, i32); 2]>, votes: &[Vote]) -> (Seen, i32, bool) {
     let (dx, dz) = dir.delta();
     let along = |(x, y): (i32, i32)| -x * dx + y * dz;
     let sure: Vec<_> = votes.iter().filter(|v| v.sure > 0.5).collect();
     if sure.len() < 8 {
-        return Seen::Unsure;
+        return (Seen::Unsure, 0, false);
     }
     let moved = |v: &Vote| (v.to.0 - v.from.0, v.to.1 - v.from.1);
     let own = body.map_or((0, 0), |[a, b]| (b.0 - a.0, b.1 - a.1));
@@ -65,11 +71,22 @@ pub fn judge(dir: Dir, body: Option<[(i32, i32); 2]>, votes: &[Vote]) -> Seen {
     let tight = part(flows.iter().filter(|a| (*a - mode).abs() <= 1).count());
     let flow = tight >= 0.4 && mode - along(own) >= 2 && still < 0.3;
     if (middle >= STEP && some >= 0.5 && !lone) || flow {
-        Seen::Went(1)
+        (Seen::Went(1), middle, still >= 0.7)
     } else if body.is_some() && still >= 0.7 && own.0.abs().max(own.1.abs()) <= STILL + 1 {
-        Seen::Went(0)
+        (Seen::Went(0), middle, false)
     } else {
-        Seen::Unsure
+        (Seen::Unsure, middle, false)
+    }
+}
+
+/// 拿这一步与同方向紧挨着的上一步比。顶着栅栏或台子推时镜头会蹭动两三个像素，单看够得上
+/// “走了”的线，却不到上一步的两成（实机：23、22 之后来一个 2，画面核对没走）；真走的相邻两步
+/// 最悬殊也有三成六（刚掉头时镜头追得猛，随后变小）。不到四分之一当作没走，不到三分之一说不准。
+pub fn paced(seen: Seen, slide: i32, last: Option<i32>) -> Seen {
+    match last {
+        Some(last) if seen == Seen::Went(1) && slide * 4 < last => Seen::Went(0),
+        Some(last) if seen == Seen::Went(1) && slide * 3 < last => Seen::Unsure,
+        _ => seen,
     }
 }
 
@@ -80,6 +97,12 @@ pub struct Rover<'a> {
     pub count: u32,
     /// 记在每行里的名字，例如这一段去哪。
     pub leg: String,
+    /// 同方向上一步走成时背景相对角色移了多少；换方向就清空。升降之后须另起一个。
+    pub pace: Option<i32>,
+    pub heading: Option<Way>,
+    /// 最近一次“背景没动、只凭角色自己移而算走”之后又发了几步。紧接着就被挡住时，那一步多半
+    /// 只是撞了一下墙（实机两次往返各因此多记一格），调用方应停下复核，不要升高了接着走。
+    pub solo: Option<u32>,
 }
 
 impl Craft for Rover<'_> {
@@ -92,7 +115,20 @@ impl Craft for Rover<'_> {
         let dir = dir(way);
         let begin = Instant::now();
         let went = self.site.dash(dir, 1)?;
-        let seen = judge(dir, went.body, &went.votes);
+        if self.heading != Some(way) {
+            self.heading = Some(way);
+            self.pace = None;
+        }
+        let (raw, slide, solo) = slide(dir, went.body, &went.votes);
+        let seen = paced(raw, slide, self.pace);
+        if seen == Seen::Went(1) {
+            self.pace = Some(slide);
+        }
+        self.solo = if solo && seen == Seen::Went(1) {
+            Some(0)
+        } else {
+            self.solo.map(|n| n + 1)
+        };
         let (_, shot) = self.site.eye.now()?;
         let energy = shot.energy();
         let name = format!("{}-{:03}", self.leg, self.count);
@@ -101,7 +137,7 @@ impl Craft for Rover<'_> {
             "phase": "trek", "leg": self.leg, "index": self.count, "way": format!("{way:?}"),
             "shift": went.shift, "body": went.body, "change": went.change,
             "votes": went.votes.iter().map(|v| (v.from, v.to, v.sure)).collect::<Vec<_>>(),
-            "seen": format!("{seen:?}"), "energy": [energy.yellow, energy.blue],
+            "seen": format!("{seen:?}"), "raw": format!("{raw:?}"), "slide": slide, "energy": [energy.yellow, energy.blue],
             "ms": begin.elapsed().as_millis() as u64,
         }));
         self.count += 1;
@@ -317,5 +353,35 @@ mod tests {
             judge(Dir::Away, Some([(120, 55), (119, 57)]), &each(&moves)),
             Seen::Went(1)
         );
+    }
+
+    #[test]
+    fn a_nudge_against_a_wall_is_not_a_step() {
+        // 实机反例：前两步背景相对角色移 23、22，第三步顶着栅栏只蹭动 3，随后两步纹丝不动。
+        // 旧判据把这 3 像素算成走了一格，回来少一格。
+        let nudge = slide(
+            Dir::Right,
+            Some([(136, 72), (135, 72)]),
+            &votes(30, (-3, 0)),
+        );
+        assert_eq!(nudge.0, Seen::Went(1));
+        assert_eq!(paced(nudge.0, nudge.1, Some(22)), Seen::Went(0));
+        // 实机另一处：15 之后来一个 4，随后被挡。说不准，停下。
+        assert_eq!(paced(Seen::Went(1), 4, Some(15)), Seen::Unsure);
+        // 真走的相邻两步最悬殊的几对，以及前面没有可比的：照旧。
+        for (last, now) in [(21, 9), (20, 8), (29, 11), (11, 4), (4, 3)] {
+            assert_eq!(paced(Seen::Went(1), now, Some(last)), Seen::Went(1));
+        }
+        assert_eq!(paced(Seen::Went(1), 3, None), Seen::Went(1));
+        assert_eq!(paced(Seen::Went(0), 0, Some(21)), Seen::Went(0));
+    }
+
+    #[test]
+    fn a_step_seen_only_in_the_body_is_flagged() {
+        // 实机：刚在中心门前降到底，掉头向南第一步，背景全没动，角色在画面里上移 15。
+        let (seen, _, solo) = slide(Dir::Away, Some([(122, 85), (120, 70)]), &votes(0, (0, 0)));
+        assert_eq!((seen, solo), (Seen::Went(1), true));
+        let (seen, _, solo) = slide(Dir::Away, Some(HERE), &votes(40, (0, 14)));
+        assert_eq!((seen, solo), (Seen::Went(1), false));
     }
 }

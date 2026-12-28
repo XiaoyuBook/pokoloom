@@ -28,6 +28,8 @@ const AFTER: f32 = 20.0;
 /// 被挡住时一回升多久、一趟最多升几回。
 const HOP_MS: i64 = 1500;
 const HOPS: u32 = 4;
+/// 升降之后等镜头停稳多久。
+const SETTLE_MS: u64 = 1500;
 
 struct Run<'a> {
     site: &'a mut Site,
@@ -46,6 +48,14 @@ fn pair(arg: &str) -> Result<(i32, i32), String> {
 }
 
 impl Run<'_> {
+    /// 升或降，然后松着键等镜头停稳。镜头还在上下回正时走下一步，背景的移动会被当成走了一格：
+    /// 实机有过一次，往返后差出一格。
+    fn lift(&mut self, ms: i64) -> Result<(i32, i32), String> {
+        let shift = self.site.lift(ms)?;
+        self.site.pad.hold(PadState::default(), SETTLE_MS)?;
+        Ok(shift)
+    }
+
     /// 走到 `to`。被高处挡住时画面确认过没动、位置仍准，就地升高一段再走，最多 [`HOPS`] 回。
     fn walk(&mut self, leg: &str, to: Spot) -> Result<String, String> {
         let mut from = self.at.ok_or("还不知道在哪一格，先 locate 或 at")?;
@@ -55,9 +65,13 @@ impl Run<'_> {
                 site: self.site,
                 count: self.steps,
                 leg: leg.into(),
+                pace: None,
+                heading: None,
+                solo: None,
             };
             let trip = walk_by(&mut rover, from, &[to], AFTER, 1);
             self.steps = rover.count;
+            let bumped = rover.solo.is_some_and(|n| n <= 3);
             sent += trip.sent;
             short += trip.short;
             let said = format!(
@@ -74,11 +88,19 @@ impl Run<'_> {
                     self.at = Some(trip.at);
                     return Err(format!("能量只剩 {:.0}%，停在 {}", left * 100.0, trip.at));
                 }
+                End::Blocked(way) if bumped => {
+                    self.at = None;
+                    return Err(format!(
+                        "朝 {way:?} 被挡住，而此前两步里有一步只有角色自己在动、背景没动，\
+                         多半只是撞了一下墙，位置可能差一格；记的是 {}，须重新认格（{said}）",
+                        trip.at
+                    ));
+                }
                 End::Blocked(_) if hops < HOPS => {
                     hops += 1;
                     self.at = Some(trip.at);
                     from = trip.at;
-                    self.site.lift(HOP_MS)?;
+                    self.lift(HOP_MS)?;
                 }
                 End::Blocked(way) => {
                     self.at = Some(trip.at);
@@ -156,8 +178,8 @@ impl Run<'_> {
                 let (east, south) = pair(arg)?;
                 self.walk("to", Spot::new(east, south))?
             }
-            "rise" => format!("背景平移 {:?}", self.site.lift(i64::from(ms()?))?),
-            "sink" => format!("背景平移 {:?}", self.site.lift(-i64::from(ms()?))?),
+            "rise" => format!("背景平移 {:?}", self.lift(i64::from(ms()?))?),
+            "sink" => format!("背景平移 {:?}", self.lift(-i64::from(ms()?))?),
             "wait" => {
                 self.site.pad.hold(PadState::default(), u64::from(ms()?))?;
                 String::new()
