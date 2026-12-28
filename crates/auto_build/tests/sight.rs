@@ -77,6 +77,10 @@ impl Canvas {
     fn shot(self) -> Shot {
         Shot::new(RgbaImage::new(WIDTH, HEIGHT, self.0).unwrap()).unwrap()
     }
+
+    fn shot_ref(&self) -> Shot {
+        Self(self.0.clone()).shot()
+    }
 }
 
 fn read(memory: &Memory, canvas: Canvas) -> Option<u32> {
@@ -404,4 +408,27 @@ fn a_red_roof_by_day_is_not_dusk() {
     c.fill(910, 570, 110, 50, [110, 180, 220]);
     let (x, y) = c.shot().floater().expect("认得出角色");
     assert!((x - 120).abs() <= 2 && (y - 69).abs() <= 4, "({x}, {y})");
+}
+
+/// 反例：角色身后的泥路和它的阴影露在随身栏上沿，颜色偏橙，曾被当成选中了别的格，
+/// 选格时来回按了一圈也选不到。泥路偏蓝的成分比选中标记多。
+#[test]
+fn a_dirt_path_behind_the_bar_is_not_the_selection_mark() {
+    let x = |slot: u32| 480 + 107 * slot;
+    let mut canvas = Canvas::new();
+    // 阳光下的泥路、云影里的泥路，各盖住两格的上沿。
+    canvas.fill(x(4) - 54, 850, 214, 60, [255, 220, 99]);
+    canvas.fill(x(6) - 54, 850, 160, 60, [245, 162, 86]);
+    assert_eq!(canvas.shot_ref().selected_slot(), None);
+    // 选中标记是橙色描边的倒三角，面积比泥路小得多。
+    for row in 0..12 {
+        canvas.fill(
+            x(SLOT) - 22 + 2 * row,
+            864 + 3 * row,
+            44 - 4 * row,
+            3,
+            [255, 136, 62],
+        );
+    }
+    assert_eq!(canvas.shot().selected_slot(), Some(SLOT));
 }

@@ -83,7 +83,8 @@ impl Shot {
             for y in 860..900 {
                 for x in cx - 24..cx + 24 {
                     let [r, g, b] = self.rgb(x, y);
-                    if r > 225 && (90..225).contains(&g) && b < 110 {
+                    // 泥路也偏橙，但蓝的成分在 85 以上；标记多在 70 以下。
+                    if r > 225 && (90..225).contains(&g) && b < 80 {
                         hits += 1;
                     }
                 }

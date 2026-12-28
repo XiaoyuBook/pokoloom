@@ -32,6 +32,7 @@ dependencies = [
  "loom_core",
  "serde",
  "serde_json",
+ "survey_run",
  "video_hub",
  "vision_ops",
 ]

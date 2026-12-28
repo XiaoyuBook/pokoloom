@@ -16,6 +16,7 @@ use std::{
 use video_hub::monotonic_ms;
 
 pub mod fly;
+pub mod trek;
 
 /// 学习用的画面文字名称。
 pub const TEXT_CRUSH: &str = "crush";

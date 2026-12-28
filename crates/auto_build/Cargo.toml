@@ -16,5 +16,6 @@ jpeg-encoder = "0.7.1"
 loom_core = { path = "../loom_core" }
 serde.workspace = true
 serde_json.workspace = true
+survey_run = { path = "../survey_run" }
 video_hub = { path = "../video_hub" }
 vision_ops = { path = "../vision_ops" }

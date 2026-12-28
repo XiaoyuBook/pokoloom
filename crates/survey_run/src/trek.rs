@@ -80,6 +80,13 @@ pub const STRIDE: i32 = 2;
 
 /// 依次经过 `via` 各点的平移。每一段先走南北、再走东西；要别的顺序就多给一个拐点。
 pub fn steps(from: Spot, via: &[Spot]) -> Vec<Step> {
+    steps_by(from, via, STRIDE)
+}
+
+/// 同 [`steps`]，每次最多走 `stride` 格。高空飞过没量过的地方时只能一格一格走：
+/// 那里分不清一格和两格，只分得清动了没有。
+pub fn steps_by(from: Spot, via: &[Spot], stride: i32) -> Vec<Step> {
+    let stride = stride.clamp(1, STRIDE);
     let mut out = Vec::new();
     let mut at = from;
     for &to in via {
@@ -91,7 +98,7 @@ pub fn steps(from: Spot, via: &[Spot]) -> Vec<Step> {
             let way = if far > 0 { plus } else { minus };
             let mut left = far.abs();
             while left > 0 {
-                let cells = left.min(STRIDE);
+                let cells = left.min(stride);
                 out.push(Step { way, cells });
                 left -= cells;
             }
@@ -168,13 +175,18 @@ const STUCK: u32 = 2;
 /// 从 `from` 依次经过 `via` 走到最后一点。`after` 是到了以后还要飘浮多少秒（降落、认格，
 /// 以及需要时的返回），出发前一并算进能量。
 pub fn walk(craft: &mut impl Craft, from: Spot, via: &[Spot], after: f32) -> Trip {
+    walk_by(craft, from, via, after, STRIDE)
+}
+
+/// 同 [`walk`]，每次最多走 `stride` 格。
+pub fn walk_by(craft: &mut impl Craft, from: Spot, via: &[Spot], after: f32, stride: i32) -> Trip {
     let mut trip = Trip {
         at: from,
         end: End::Arrived,
         sent: 0,
         short: 0,
     };
-    let plan = steps(from, via);
+    let plan = steps_by(from, via, stride);
     let left = match craft.energy() {
         Ok(left) => left,
         Err(why) => {
@@ -333,6 +345,19 @@ mod tests {
         }
         assert_eq!(at, Spot::new(4, -5));
         assert!(steps(CENTRE, &[CENTRE]).is_empty());
+    }
+
+    #[test]
+    fn one_cell_at_a_time_takes_one_push_per_cell() {
+        let mut craft = Fake::at(CENTRE, 1.0);
+        craft.faults = vec![(7, Fault::Drop(1))];
+        let trip = walk_by(&mut craft, CENTRE, &[site()], 20.0, 1);
+        assert_eq!(
+            (trip.end, trip.at, craft.truly),
+            (End::Arrived, site(), site())
+        );
+        assert_eq!((trip.sent, trip.short), (53, 1));
+        assert!(steps_by(CENTRE, &[site()], 1).iter().all(|s| s.cells == 1));
     }
 
     #[test]
