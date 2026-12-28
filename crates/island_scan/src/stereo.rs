@@ -332,6 +332,9 @@ pub struct Tuned {
     pub after: f32,
     /// 用了多少格。为 0 表示可用的格太少，没有调。
     pub anchors: usize,
+    /// 调后只看花样的相像程度，以及（标定时）地表与已知泥路对得上的格占多少。
+    pub like: f32,
+    pub surface: f32,
     /// 每张照片在选出的格上与其余照片平均有多像；一格也没比上的为 -1。
     pub each: Vec<f32>,
 }
@@ -359,14 +362,9 @@ impl Tuned {
 /// 两趟照片之间就差出零点几格，表现为同一趟的照片互相对得上、不同趟的对不上。
 /// 泥路格线能纠正一部分，但泥路少、地面不平的地方靠不上，所以再按花样挪一次。
 /// 整批照片一起平移是量不出来的，所以挪动的平均值保持为零，整体位置仍由记下的格决定。
-pub fn tune(frames: &[Frame], fit: &Fit, area: &Area) -> Tuned {
-    let untouched = |before: f32| Tuned {
-        fit: fit.clone(),
-        before,
-        after: before,
-        anchors: 0,
-        each: vec![],
-    };
+///
+/// `starts` 另给几个镜头当起点（焦距、俯角、离地、角色身体高），先挑其中在这些格上最好的一个再调。
+pub fn tune(frames: &[Frame], fit: &Fit, area: &Area, starts: &[[f64; 4]]) -> Tuned {
     let cells: Vec<(i32, i32)> = area.cells().collect();
     let found: Vec<Option<i32>> = spread_over(&cells, |&cell| {
         LEVELS
@@ -384,11 +382,50 @@ pub fn tune(frames: &[Frame], fit: &Fit, area: &Area) -> Tuned {
         .zip(found)
         .filter_map(|(c, l)| Some((*c, l?)))
         .collect();
+    let pace = anchors.len().div_ceil(60).max(1);
+    let anchors: Vec<_> = anchors.into_iter().step_by(pace).collect();
+    adjust(frames, fit, anchors, None, 1.0, starts)
+}
+
+/// 在已知的场地上标定镜头：`known` 给出一批格的高度（相对基准地面）和是不是泥路。
+///
+/// 与 [`tune`] 一样让隔得远的照片在这些格上尽量相像，另外要求按镜头取到的地表与已知的泥路对得上，
+/// 这样整体的位置和大小也定得住。镜头参数的起步步长比细调大四倍，起点差得远也找得回来。
+pub fn calibrate(
+    frames: &[Frame],
+    fit: &Fit,
+    known: &[((i32, i32), i32, bool)],
+    starts: &[[f64; 4]],
+) -> Tuned {
+    let pace = known.len().div_ceil(100).max(1);
+    let picked: Vec<_> = known.iter().step_by(pace).collect();
+    let anchors = picked.iter().map(|k| (k.0, k.1)).collect();
+    let mud = picked.iter().map(|k| k.2).collect();
+    let reach = if starts.is_empty() { 4.0 } else { 1.0 };
+    adjust(frames, fit, anchors, Some(mud), reach, starts)
+}
+
+fn adjust(
+    frames: &[Frame],
+    fit: &Fit,
+    anchors: Vec<((i32, i32), i32)>,
+    mud: Option<Vec<bool>>,
+    reach: f64,
+    starts: &[[f64; 4]],
+) -> Tuned {
+    let untouched = |before: f32| Tuned {
+        fit: fit.clone(),
+        before,
+        after: before,
+        anchors: 0,
+        like: 0.0,
+        surface: 0.0,
+        each: vec![],
+    };
     if anchors.len() < ANCHORS {
         return untouched(0.0);
     }
-    let pace = anchors.len().div_ceil(60);
-    let anchors: Vec<_> = anchors.into_iter().step_by(pace).collect();
+    let order: Vec<usize> = (0..anchors.len()).collect();
     let lens_of = |q: &[f64; 4]| Lens {
         focal: q[0],
         pitch: q[1],
@@ -413,13 +450,28 @@ pub fn tune(frames: &[Frame], fit: &Fit, area: &Area) -> Tuned {
     let far = |eyes: &[(f64, f64)], a: usize, b: usize| {
         (eyes[a].0 - eyes[b].0).hypot(eyes[a].1 - eyes[b].1) >= APART
     };
-    let score = |q: &[f64; 4], nudge: &[(f64, f64)]| -> f32 {
+    let parts = |q: &[f64; 4], nudge: &[(f64, f64)]| -> (f32, f32) {
         let Some(eyes) = pose(q, nudge) else {
-            return -1.0;
+            return (-1.0, 0.0);
         };
         let lens = lens_of(q);
-        let each = spread_over(&anchors, |&(cell, h)| {
+        let each = spread_over(&order, |&k| {
+            let (cell, h) = anchors[k];
             let tiles = tiles_at(&lens, &eyes, cell, h);
+            // 已知是不是泥路的格：按这个镜头取到的地表对不对。对了加半分。
+            let right = mud.as_ref().map_or(0.0, |mud| {
+                let mut kinds = [0u32; 5];
+                for (f, e) in frames.iter().zip(&eyes) {
+                    if let Some(t) = tile(f, &lens, *e, cell, f64::from(h), 0) {
+                        for (sum, k) in kinds.iter_mut().zip(t.kinds) {
+                            *sum += u32::from(k);
+                        }
+                    }
+                }
+                let all: u32 = kinds.iter().sum();
+                let muddy = kinds[1] * 2 > all;
+                if all > 0 && muddy == mud[k] { 0.5 } else { 0.0 }
+            });
             let (mut sum, mut pairs) = (0f32, 0f32);
             for (i, a) in tiles.iter().enumerate() {
                 for b in &tiles[i + 1..] {
@@ -429,9 +481,17 @@ pub fn tune(frames: &[Frame], fit: &Fit, area: &Area) -> Tuned {
                     }
                 }
             }
-            if pairs > 0.0 { sum / pairs } else { 0.0 }
+            (if pairs > 0.0 { sum / pairs } else { 0.0 }, right)
         });
-        each.iter().sum::<f32>() / each.len() as f32
+        let n = each.len() as f32;
+        (
+            each.iter().map(|e| e.0).sum::<f32>() / n,
+            each.iter().map(|e| e.1).sum::<f32>() / n,
+        )
+    };
+    let score = |q: &[f64; 4], nudge: &[(f64, f64)]| -> f32 {
+        let (like, right) = parts(q, nudge);
+        like + right
     };
     let mut q = [
         fit.lens.focal,
@@ -441,6 +501,14 @@ pub fn tune(frames: &[Frame], fit: &Fit, area: &Area) -> Tuned {
     ];
     let mut nudge = fit.nudge.clone();
     let before = score(&q, &nudge);
+    if let Some((top, start)) = starts
+        .iter()
+        .map(|t| (score(t, &nudge), *t))
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        && top > before
+    {
+        q = start;
+    }
     let mut best = before;
     for round in 0..3 {
         // 各张照片轮流对着其余照片挪位置。
@@ -452,8 +520,8 @@ pub fn tune(frames: &[Frame], fit: &Fit, area: &Area) -> Tuned {
             .iter()
             .map(|&(cell, h)| tiles_at(&lens, &eyes, cell, h))
             .collect();
-        let order: Vec<usize> = (0..frames.len()).collect();
-        let moves = spread_over(&order, |&i| {
+        let shots: Vec<usize> = (0..frames.len()).collect();
+        let moves = spread_over(&shots, |&i| {
             let gain = |d: (f64, f64)| -> f32 {
                 let eye = (eyes[i].0 + d.0, eyes[i].1 + d.1);
                 let mut sum = 0f32;
@@ -501,7 +569,7 @@ pub fn tune(frames: &[Frame], fit: &Fit, area: &Area) -> Tuned {
         }
         best = score(&q, &nudge);
         // 再调镜头。
-        let mut step = STEP.map(|s| s / f64::from(1 << round));
+        let mut step = STEP.map(|s| s * reach / f64::from(1 << round));
         for _ in 0..3 {
             let mut moved = true;
             while moved {
@@ -560,7 +628,10 @@ pub fn tune(frames: &[Frame], fit: &Fit, area: &Area) -> Tuned {
             if pairs > 0.0 { sum / pairs } else { -1.0 }
         })
         .collect();
+    let (like, right) = parts(&q, &nudge);
     Tuned {
+        like,
+        surface: right * 2.0,
         each,
         fit: Fit {
             lens,
@@ -612,6 +683,8 @@ mod tests {
             },
             before: 0.0,
             after: 0.0,
+            like: 0.0,
+            surface: 0.0,
             anchors: each.len(),
             each,
         }

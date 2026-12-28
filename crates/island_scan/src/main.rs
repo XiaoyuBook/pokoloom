@@ -6,7 +6,7 @@ use island_scan::{
     lens::Lens,
     mosaic::top_view,
     photo::Photo,
-    read::{Reading, Trust, read},
+    read::{Reading, Trust},
     site::{Site, compare, rows},
     stereo,
 };
@@ -15,6 +15,8 @@ use std::path::{Path, PathBuf};
 
 const USAGE: &str = "用法：pokoloom-scan stitch <清单.json> <照片目录> [选项]
       pokoloom-scan drift  <清单.json> <照片目录> [--lens ...]   不用泥路时各种对齐办法偏多少
+      pokoloom-scan calibrate <清单.json> <照片目录> --field <场地.json> [--base N] [--lens ...]
+                                                             在已知场地上标定镜头，末行可直接抄进 --lens
       pokoloom-scan edges  <清单.json> <照片目录> --lens ...     各张照片里角色和泥路边界落在哪
       pokoloom-scan pixel  <照片> \"u,v;u,v\"                    这些画面位置的平均颜色
   清单：{\"shots\":[{\"file\":\"文件名\",\"x\":角色所在格,\"z\":角色所在格}, ...]}
@@ -28,6 +30,8 @@ const USAGE: &str = "用法：pokoloom-scan stitch <清单.json> <照片目录> 
   --probe \"x,z;x,z\"       打印这些格在各个高度有几张照片对得上
   --truth \"x,z,高;...\"    与贴地实测的高度对照
   --tune 0                不按花样细调各张照片的位置和镜头
+  --starts \"焦距,俯角,离地,角色高;...\"  另给几个候选镜头，细调或标定时先挑最好的当起点
+  --force 1               整批被判为对不上也照样给读数，只供排查
   --pairs 高              配合 --probe，打印这个高度上照片两两有多像";
 
 /// 一次扫描拍下的照片清单。
@@ -73,6 +77,10 @@ struct Options {
     views: Option<PathBuf>,
     /// 探查时另打印这个高度上两两的相像程度。
     pairs: Option<i32>,
+    /// 整批被判为对不上也照样给读数，排查用。
+    force: bool,
+    /// 另给的候选镜头。
+    starts: Vec<[f64; 4]>,
     /// 不按花样细调位置和镜头。
     plain: bool,
     lens: Option<(Lens, f64)>,
@@ -108,6 +116,13 @@ fn options(args: &[String]) -> Result<Options, String> {
             "--out" => o.out = Some(value.into()),
             "--views" => o.views = Some(value.into()),
             "--tune" => o.plain = value == "0",
+            "--force" => o.force = value == "1",
+            "--starts" => {
+                for one in value.split(';') {
+                    let n = numbers::<f64>(one, 4)?;
+                    o.starts.push([n[0], n[1], n[2], n[3]]);
+                }
+            }
             "--pairs" => o.pairs = Some(numbers::<i32>(value, 1)?[0]),
             "--lens" => {
                 let v = numbers::<f64>(value, 4)?;
@@ -290,7 +305,7 @@ fn main() -> Result<(), String> {
     }
     let (command, plan, photos) = match &args[..] {
         [command, plan, photos, ..]
-            if command == "stitch" || command == "drift" || command == "edges" =>
+            if ["stitch", "drift", "edges", "calibrate"].contains(&command.as_str()) =>
         {
             (command, plan, photos)
         }
@@ -309,10 +324,37 @@ fn main() -> Result<(), String> {
 
     let fit = solve(&frames, o.lens)?;
     show_fit(&frames, &fit);
+    if command == "calibrate" {
+        let path = o.field.as_ref().ok_or("calibrate 需要 --field")?;
+        let text = std::fs::read_to_string(path).map_err(|e| format!("读不到场地文件：{e}"))?;
+        let site = Site::parse(&text)?;
+        let known: Vec<_> = site
+            .cells()
+            .filter_map(|(x, z)| site.at(x, z).map(|(h, mud)| ((x, z), h - o.base, mud)))
+            .collect();
+        let starts = o.starts.clone();
+        let tuned = stereo::calibrate(&frames, &fit, &known, &starts);
+        println!(
+            "按场地文件标定：用了 {} 格，得分 {:.3} → {:.3}；花样相像 {:.3}，地表对得上 {:.0}%",
+            tuned.anchors,
+            tuned.before,
+            tuned.after,
+            tuned.like,
+            tuned.surface * 100.0
+        );
+        show_fit(&frames, &tuned.fit);
+        let l = &tuned.fit.lens;
+        println!(
+            "--lens {:.1},{:.4},{:.3},{:.2}",
+            l.focal, l.pitch, l.height, tuned.fit.body_height
+        );
+        return Ok(());
+    }
     let area = o.area.unwrap_or_else(|| Area::around(&frames));
     let (frames, fit) = if !o.plain {
         let wide = Area::around(&frames);
-        let tuned = stereo::tune(&frames, &fit, &wide);
+        let starts = o.starts.clone();
+        let tuned = stereo::tune(&frames, &fit, &wide, &starts);
         println!(
             "按花样细调位置和镜头：用了 {} 格，相像程度 {:.3} → {:.3}",
             tuned.anchors, tuned.before, tuned.after
@@ -376,7 +418,7 @@ fn main() -> Result<(), String> {
             }
         }
     }
-    let reading = read(&frames, &fit, area);
+    let reading = island_scan::read::read_even_if(&frames, &fit, area, o.force);
     println!(
         "至少三张照片拍到 {} 格，其中看清 {} 格",
         reading.looked, reading.clear

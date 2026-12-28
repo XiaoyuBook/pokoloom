@@ -75,6 +75,11 @@ const SOUND: (usize, usize) = (1, 20);
 const REACH: i32 = 2;
 
 pub fn read(frames: &[Frame], fit: &Fit, area: Area) -> Reading {
+    read_even_if(frames, fit, area, false)
+}
+
+/// 同 [`read`]；`unsound` 为真时，整批被判为对不上也照样给出读数（`sound` 仍如实标出）。只供排查用。
+pub fn read_even_if(frames: &[Frame], fit: &Fit, area: Area, unsound: bool) -> Reading {
     let cells: Vec<(i32, i32)> = area.cells().collect();
     let heights: Vec<Option<Height>> = std::thread::scope(|scope| {
         let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 12));
@@ -150,7 +155,7 @@ pub fn read(frames: &[Frame], fit: &Fit, area: Area) -> Reading {
         .count();
     let clear = columns.iter().flatten().count();
     let sound = clear * SOUND.1 >= looked * SOUND.0;
-    if !sound {
+    if !sound && !unsound {
         columns.iter_mut().for_each(|c| *c = None);
     }
     let seen = columns.clone();

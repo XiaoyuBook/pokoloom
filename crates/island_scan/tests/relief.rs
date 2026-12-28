@@ -5,7 +5,7 @@ use island_scan::{
     lens::Lens,
     photo::Kind,
     read::{Reading, Trust, read},
-    stereo::tune,
+    stereo::{calibrate, tune},
     synth::World,
 };
 
@@ -218,7 +218,7 @@ fn stops_that_overshoot_are_tuned_back() {
     let frames = shots_off(&world, |c| c, |n| if n == 1 { -0.2 } else { 0.2 });
     let fit = solve(&frames, Some((LENS, BODY))).unwrap();
     let plain = read(&frames, &fit, AREA);
-    let tuned = tune(&frames, &fit, &AREA);
+    let tuned = tune(&frames, &fit, &AREA, &[]);
     assert!(tuned.anchors > 0, "没有可用的格");
     assert!(
         tuned.after > tuned.before + 0.1,
@@ -270,4 +270,51 @@ fn stops_that_overshoot_are_tuned_back() {
         "调前 {before}，调后 {}",
         clear(0)
     );
+}
+
+#[test]
+fn a_lens_that_is_off_is_calibrated_on_known_ground() {
+    // 镜头给得不准（俯角差 1.7 度、离地差 0.3 格）。拿地形本身当答案标定后，
+    // 俯角应当回到真值附近，按它读出的格无一读错。
+    let world = world();
+    let frames = shots(&world, |c| c);
+    let off = Lens {
+        pitch: LENS.pitch + 0.03,
+        height: LENS.height + 0.3,
+        ..LENS
+    };
+    let fit = solve(&frames, Some((off, BODY))).unwrap();
+    let known: Vec<_> = AREA
+        .cells()
+        .filter(|&(x, z)| z <= 9 && x <= 7)
+        .map(|(x, z)| {
+            (
+                (x, z),
+                world.height_at(x, z).unwrap(),
+                world.mud_at(x, z).unwrap(),
+            )
+        })
+        .collect();
+    let tuned = calibrate(&frames, &fit, &known, &[]);
+    assert!(
+        tuned.after > tuned.before,
+        "{} → {}",
+        tuned.before,
+        tuned.after
+    );
+    assert!(tuned.surface > 0.9, "地表只对上 {}", tuned.surface);
+    let lens = tuned.fit.lens;
+    eprintln!(
+        "标定后 {lens:?}，角色高 {:.2}，花样相像 {:.2}",
+        tuned.fit.body_height, tuned.like
+    );
+    assert!(
+        (lens.pitch - LENS.pitch).abs() < 0.012,
+        "俯角 {}",
+        lens.pitch
+    );
+    let reading = read(&frames, &tuned.fit, AREA);
+    let (wrong, clear) = check(&world, &reading);
+    assert!(wrong.is_empty(), "标定后看清的格里读错了：{wrong:?}");
+    assert!(clear(0) >= 60, "平地只看清 {} 格", clear(0));
 }
