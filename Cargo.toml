@@ -13,6 +13,9 @@ members = [
     "crates/auto_build",
     "crates/survey_run",
     "crates/island_scan",
+    "crates/island_map",
+    "crates/island_sim",
+    "crates/scan_route",
 ]
 
 [workspace.package]
@@ -35,4 +38,8 @@ opt-level = 2
 
 # 求镜头要反复投影几十万个点，不优化时测试太慢。
 [profile.dev.package.island_scan]
+opt-level = 2
+
+# 模拟扫描要拍上千张照片，不优化太慢。
+[profile.dev.package.island_sim]
 opt-level = 2
