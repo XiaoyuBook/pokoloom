@@ -513,6 +513,14 @@ impl Site {
         steps: &[Fly],
         from: usize,
     ) -> Result<Sky, Halt> {
+        // 起飞总是先降到底。中途接着做时须升回原来的高度，否则会对着别的层放或拆。
+        if from > 0 {
+            let up = sky.regain().map_err(|why| self.stopped(from, why.into()))?;
+            if up > 0 {
+                self.climb(sky.hang, 0, up)
+                    .map_err(|why| self.stopped(from, why))?;
+            }
+        }
         // 计划从平铺、一次一块开始算。
         let turns = steps[from..]
             .iter()

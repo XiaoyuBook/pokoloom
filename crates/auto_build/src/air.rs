@@ -312,6 +312,15 @@ pub struct Hand {
 const SPAN: i32 = 2;
 
 impl Sky {
+    /// 降到底以后，要升几层才回到账上的高度。正下方有方块时降不到地面，说不清实际高度。
+    pub fn regain(&self) -> Result<i32, &'static str> {
+        let under = |c: &Cell| (c.x, c.z) == (self.at.x, self.at.z) && c.y < self.at.y;
+        if self.blocks.iter().any(under) {
+            return Err("正下方有方块，中途接着做时无法确定高度");
+        }
+        Ok(self.at.y)
+    }
+
     pub fn new(blocks: BTreeSet<Cell>, fixed: BTreeSet<Cell>, at: Spot) -> Self {
         let hand = Hand {
             size: Size::One,
@@ -1034,6 +1043,30 @@ mod tests {
                 c.y == 4 || (wall && !door)
             })
             .collect()
+    }
+
+    /// 实机反例：拆到半空时断线，续做从地面直接敲，对着的是另一层。
+    #[test]
+    fn resuming_climbs_back_to_the_height_it_stopped_at() {
+        let (cells, start) = (block(3, 5, 6), (4, -4));
+        let steps = demolish(&cells, &BTreeSet::new(), start).unwrap();
+        let mut sky = Sky::new(cells, BTreeSet::new(), spot(start.0, 0, start.1)).under();
+        let mut aloft = 0;
+        for &step in &steps {
+            sky.apply(step).unwrap();
+            let clear = !(0..sky.at.y).any(|y| sky.blocks.contains(&spot(sky.at.x, y, sky.at.z)));
+            assert_eq!(sky.regain().ok(), clear.then_some(sky.at.y));
+            aloft += i32::from(clear && sky.at.y > 0);
+        }
+        assert!(aloft > 0, "计划里应有停在半空的步骤");
+    }
+
+    #[test]
+    fn resuming_above_a_block_is_refused() {
+        let mut sky = Sky::new(block(1, 1, 1), BTreeSet::new(), spot(0, 2, 0));
+        assert!(sky.regain().is_err());
+        sky.at = spot(1, 2, 0);
+        assert_eq!(sky.regain(), Ok(2));
     }
 
     /// 规划较慢，几个测试共用一份。
