@@ -11,6 +11,7 @@ import { onKeyDown, onKeyUp } from "./keys";
 import { PlaceLabels, PlotArrows, ProblemBubble } from "./Labels";
 import { LayerStaff } from "./LayerStaff";
 import { MiniMap } from "./MiniMap";
+import { SurveyLegend } from "./Survey";
 import { Palette } from "./Palette";
 import { insetsOf, useNarrow } from "./layout";
 import { useSession } from "./useSession";
@@ -246,6 +247,7 @@ export function IslandEditor({ session, host = browserHost, assetPack = null }: 
         <header className="pl-top" data-edge="top">
           <Whereabouts session={session} onLeave={leave} />
           <History session={session} />
+          <SurveyLegend session={session} onVisit={visit} />
           <div className="pl-group" role="group" aria-label="文件">
             <button type="button" className="pl-button" title="新建规划" onClick={startNew}>
               <Icon name="create" />

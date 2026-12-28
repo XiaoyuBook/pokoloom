@@ -3,6 +3,11 @@ import { type Box, type Vec3, contains, vec } from "./geometry";
 /** 每列最上面一格的材质。 */
 export const SURFACE = { turf: 0, sand: 1, soil: 2, rock: 3, path: 4 } as const;
 
+/**
+ * 每列的勘测状态。只有从扫描得到的地形才有；`unknown` 的列没有读数，`conflict` 的列前后读数矛盾。
+ */
+export const SURVEY = { clear: 0, unknown: 1, conflict: 2 } as const;
+
 export type DecorKind = "tree" | "palm" | "bush" | "flower" | "tuft" | "rock" | "lily" | "reed";
 
 /** 地形上的草木石头。只作装饰，规划物件占了它的位置时不再显示。 */
@@ -40,6 +45,8 @@ export interface TerrainData {
   readonly floor: number;
   readonly places: readonly Place[];
   readonly decor: readonly Decor[];
+  /** 每列的勘测状态（`SURVEY`），下标同 `ground`。示意地形和空白平台不填。 */
+  readonly survey?: Uint8Array;
 }
 
 /**
@@ -57,6 +64,7 @@ export class Terrain {
   readonly floor: number;
   readonly places: readonly Place[];
   readonly decor: readonly Decor[];
+  readonly survey: Uint8Array | null;
   /** 最高的地面，用来跳过不可能相交的检查。 */
   readonly peak: number;
 
@@ -71,6 +79,7 @@ export class Terrain {
     this.floor = data.floor;
     this.places = data.places;
     this.decor = data.decor;
+    this.survey = data.survey ?? null;
     this.peak = data.ground.reduce((a, b) => Math.max(a, b), 0);
   }
 
@@ -96,6 +105,11 @@ export class Terrain {
   }
   height(x: number, z: number): number {
     return this.inside(x, z) ? this.ground[z * this.width + x]! : this.floor;
+  }
+  /** 这一列的勘测状态。没有勘测数据的地形一律算看清，范围以外算未知。 */
+  surveyAt(x: number, z: number): number {
+    if (!this.survey) return SURVEY.clear;
+    return this.inside(x, z) ? this.survey[z * this.width + x]! : SURVEY.unknown;
   }
   /** 水面高度，没有水的列返回 0。 */
   waterAt(x: number, z: number): number {
