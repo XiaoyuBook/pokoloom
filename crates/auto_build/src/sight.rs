@@ -2,7 +2,8 @@
 //!
 //! 数字和文字的样子不随仓库发布，由程序在本机现场学习并存入本地配置，见 [`Memory`]。
 
-use std::collections::BTreeMap;
+use crate::air::Size;
+use std::collections::{BTreeMap, BTreeSet};
 use video_hub::RawFrame;
 use vision_ops::pixel::{ImageView, PixelFormat, Plane, Rect, RgbaImage};
 
@@ -55,7 +56,7 @@ impl Shot {
         &self.rgba
     }
 
-    fn rgb(&self, x: i32, y: i32) -> [u8; 3] {
+    pub fn rgb(&self, x: i32, y: i32) -> [u8; 3] {
         let i = (y as usize * WIDTH as usize + x as usize) * 4;
         let b = &self.rgba.bytes()[i..i + 3];
         [b[0], b[1], b[2]]
@@ -101,6 +102,7 @@ impl Shot {
                 bits.push(match ink {
                     Ink::Dark => p.iter().all(|&v| v < 135) && spread(p) < 45,
                     Ink::White => p.iter().all(|&v| v > 205),
+                    Ink::Pure => p.iter().all(|&v| v > 236),
                 });
             }
         }
@@ -125,6 +127,21 @@ impl Shot {
     /// 随身栏下方的按键提示。手持方块且能接受下一个操作时才显示固定的那一行。
     pub fn hint_text(&self) -> Mask {
         self.mask(rect(730, 1022, 450, 36), Ink::White)
+    }
+
+    /// 飘浮持方块时，提示行里“摆放数量”后面的数字。
+    pub fn size_glyph(&self) -> Mask {
+        self.mask(rect(986, 1024, 32, 32), Ink::Pure)
+    }
+
+    /// 确认框里“是”已选中（黄底）。
+    pub fn yes_chosen(&self) -> bool {
+        [(1440, 660), (1480, 672), (1440, 690)]
+            .into_iter()
+            .all(|(x, y)| {
+                let [r, g, b] = self.rgb(x, y);
+                r > 235 && g > 215 && b < 90
+            })
     }
 
     /// 指定格的黄色底盘是否点亮。格里有方块且点亮时，表示正拿在手里。
@@ -167,6 +184,68 @@ impl Shot {
         }
     }
 
+    /// 飘浮的角色在画面上的位置，缩略像素。被挡住看不清时返回 `None`。
+    ///
+    /// 附近别的蓝色宝可梦也会被找到，因此取最靠近画面中央的一团；镜头总是大致对着角色。
+    pub fn floater(&self) -> Option<(i32, i32)> {
+        self.floater_near((120, 73), 26)
+    }
+
+    /// 离 `from` 最近且不超过 `limit` 的角色位置，供移动途中逐帧跟踪。
+    pub fn floater_near(&self, from: (i32, i32), limit: i32) -> Option<(i32, i32)> {
+        let far = |c: (i32, i32)| (c.0 - from.0).pow(2) + (c.1 - from.1).pow(2);
+        let mut near = self.blues();
+        near.retain(|b| far(b.0) <= limit * limit);
+        // 身旁的磁铁也有一小块蓝，离得可能更近，先按大小排除。
+        let most = near.iter().map(|b| b.1).max()?;
+        near.into_iter()
+            .filter(|b| b.1 * 3 > most)
+            .map(|b| b.0)
+            .min_by_key(|&c| far(c))
+    }
+
+    /// 画面中部大小像角色身体的浅蓝色块的中心和面积。
+    ///
+    /// 角色身体下半部是浅蓝色，上半部的帽兜是浅紫色，低头时会盖住大半个身体，
+    /// 因此两种颜色合起来算；草地、泥路和方块都没有这两种颜色。
+    fn blues(&self) -> Vec<((i32, i32), i32)> {
+        let color = |x: i32, y: i32| self.rgb(x * 8 + 4, y * 8 + 4).map(i32::from);
+        let hood = |x: i32, y: i32| {
+            let [r, g, b] = color(x, y);
+            g > 150 && r > g + 14 && b > g + 10
+        };
+        let blue = |x: i32, y: i32| {
+            let [r, g, b] = color(x, y);
+            (b > 150 && b > r + 45 && b > g + 8) || hood(x, y)
+        };
+        let mut left: BTreeSet<(i32, i32)> = (30..96)
+            .flat_map(|y| (76..164).map(move |x| (x, y)))
+            .filter(|&(x, y)| blue(x, y))
+            .collect();
+        let mut found = Vec::new();
+        while let Some(first) = left.pop_first() {
+            let mut blob = vec![first];
+            let mut i = 0;
+            while i < blob.len() {
+                let (x, y) = blob[i];
+                for near in [(x + 1, y), (x - 1, y), (x, y + 1), (x, y - 1)] {
+                    if left.remove(&near) {
+                        blob.push(near);
+                    }
+                }
+                i += 1;
+            }
+            // 太小多半是花或反光，大片纯蓝是水面。
+            let hooded = blob.iter().filter(|c| hood(c.0, c.1)).count() * 4 > blob.len();
+            if (5..=if hooded { 450 } else { 260 }).contains(&blob.len()) {
+                let n = blob.len() as i32;
+                let (x, y) = blob.iter().fold((0, 0), |s, c| (s.0 + c.0, s.1 + c.1));
+                found.push(((x / n, y / n), n));
+            }
+        }
+        found
+    }
+
     /// 供判断角色是否移动的八分之一灰度图。
     pub fn thumb(&self) -> Thumb {
         let mut px = vec![0.0; TW * TH];
@@ -197,6 +276,8 @@ fn spread(p: [u8; 3]) -> u8 {
 enum Ink {
     Dark,
     White,
+    /// 纯白。浅色沙面最亮约 230，按普通白字取会和字连成一片。
+    Pure,
 }
 
 /// 二值小图。
@@ -417,6 +498,20 @@ impl Memory {
         true
     }
 
+    /// 飘浮时一次放几块。提示行没显示或分不清时返回 `None`。
+    pub fn size(&self, shot: &Shot) -> Option<Size> {
+        let seen = shot.size_glyph();
+        let mut scores = Size::ALL
+            .iter()
+            .filter_map(|&s| Some((self.texts.get(s.text())?.digit_score(&seen), s)))
+            .collect::<Vec<_>>();
+        scores.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let (top, size) = *scores.first()?;
+        let next = scores.get(1).map_or(0.0, |s| s.0);
+        (scores.len() == Size::ALL.len() && top >= SAME_DIGIT && top - next >= DIGIT_LEAD)
+            .then_some(size)
+    }
+
     pub fn learn_text(&mut self, name: &str, mask: Mask) {
         self.texts.insert(name.into(), mask);
     }
@@ -481,6 +576,57 @@ impl Thumb {
             }
         }
         100.0 * hits as f32 / n.max(1) as f32
+    }
+
+    fn at(&self, x: i32, y: i32) -> f32 {
+        let (x, y) = (x.clamp(0, TW as i32 - 1), y.clamp(0, TH as i32 - 1));
+        self.0[y as usize * TW + x as usize]
+    }
+
+    /// 角色右前方一列与 `other` 相比，明显不同的面积百分比。
+    pub fn beside(&self, other: &Self, (x, y): (i32, i32)) -> f32 {
+        let (mut hits, mut n) = (0, 0);
+        for y in (y - 40).max(0)..y - 2 {
+            for x in x + 14..x + 32 {
+                hits += i32::from((self.at(x, y) - other.at(x, y)).abs() > 5.0);
+                n += 1;
+            }
+        }
+        100.0 * hits as f32 / n.max(1) as f32
+    }
+
+    /// 飘浮时地面相对 `earlier` 平移了多少缩略像素。
+    ///
+    /// 只看角色两侧、深度相近的一条：中间的角色和预览不随地面动，远处又动得比近处少。
+    pub fn drift(&self, earlier: &Self) -> (i32, i32) {
+        let cost = |dx: i32, dy: i32, step: usize| {
+            let (mut sum, mut n) = (0.0f32, 0u32);
+            for y in (44..92).step_by(step) {
+                for x in (4..74).chain(178..236).step_by(step) {
+                    let (px, py) = (x - dx, y - dy);
+                    if (0..TW as i32).contains(&px) && (12..98).contains(&py) {
+                        let now = self.0[y as usize * TW + x as usize];
+                        let then = earlier.0[py as usize * TW + px as usize];
+                        sum += (now - then).abs().min(25.0);
+                        n += 1;
+                    }
+                }
+            }
+            (sum / n.max(1) as f32 * 1000.0) as i64
+        };
+        let mut best = (cost(0, 0, 2), 0, 0);
+        for dy in (-24..=24).step_by(2) {
+            for dx in (-28..=28).step_by(2) {
+                best = best.min((cost(dx, dy, 2), dx, dy));
+            }
+        }
+        let (_, x, y) = best;
+        let fine = (-1..=1).flat_map(|b| (-1..=1).map(move |a| (a, b)));
+        let (_, x, y) = fine
+            .map(|(a, b)| (cost(x + a, y + b, 1), x + a, y + b))
+            .min()
+            .expect("有候选");
+        (x, y)
     }
 
     /// 从 `earlier` 到本图，背景整体平移了多少缩略像素。镜头跟着角色走，因此走一格背景会移约 25。

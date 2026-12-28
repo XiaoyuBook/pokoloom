@@ -9,7 +9,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fmt;
 
 /// 方块格。`y` 为层，从 0 起；`x` 向画面右侧、`z` 向画面深处增大。
-#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, serde::Serialize)]
+#[derive(
+    Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd, serde::Deserialize, serde::Serialize,
+)]
 pub struct Cell {
     pub y: i32,
     pub z: i32,
@@ -30,6 +32,11 @@ pub enum Dir {
 
 impl Dir {
     pub const ALL: [Self; 4] = [Self::Away, Self::Right, Self::Toward, Self::Left];
+
+    /// 两个方向互相垂直。
+    pub const fn across(self, other: Self) -> bool {
+        (self.delta().0 == 0) != (other.delta().0 == 0)
+    }
 
     /// 该方向上一格的坐标增量 `(dx, dz)`。
     pub const fn delta(self) -> (i32, i32) {

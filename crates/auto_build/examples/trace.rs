@@ -4,7 +4,7 @@
 //! 按键写作 `A:80`、`wait:300`、`ZL@1000,0:200`（按住 ZL 推左摇杆）、`@0,0,0,-1000:1000`（左右摇杆）、`ZL&A:200`（同时按）。
 //! 用 `+` 连写的几段之间不松键，如 `A:80+ZL:150+ZL@1000,0:200`。
 //! 一次最多放两块、敲一锤，超出即拒绝：结果须先核对再继续。
-//! 按住 ZR 会自动连敲，走位稍有偏差就会打坏下面的地形，因此每锤须单独短按。
+//! 按住 ZR 会自动连敲，走位稍有偏差就会打坏下面的地形，因此每锤须单独短按；飘浮时的 Y 长按是回收，上限 0.8 秒。
 
 use auto_build::{
     rig::{Eye, Pad},
@@ -32,6 +32,13 @@ fn parse(token: &str) -> Option<(PadState, u64)> {
             "Y" => PadButton::Y,
             "ZL" => PadButton::Zl,
             "ZR" => PadButton::Zr,
+            "X" => PadButton::X,
+            "L" => PadButton::L,
+            "R" => PadButton::R,
+            "UP" => PadButton::Up,
+            "DOWN" => PadButton::Down,
+            "LEFT" => PadButton::Left,
+            "RIGHT" => PadButton::Right,
             _ => return None,
         });
     }
@@ -87,14 +94,16 @@ fn main() -> Result<(), String> {
     if most(&parts, PadButton::A) > AHEAD {
         return Err(format!("一次最多放 {AHEAD} 块"));
     }
-    let crushing: u64 = parts
-        .iter()
-        .flatten()
-        .filter(|(pad, _)| pad.buttons.contains(PadButton::Zr))
-        .map(|(_, ms)| ms)
-        .sum();
-    if crushing > 100 {
-        return Err("一次只能短按一下 ZR（合计不超过 100 毫秒）".into());
+    for (key, limit) in [(PadButton::Zr, 100), (PadButton::Y, 800)] {
+        let held: u64 = parts
+            .iter()
+            .flatten()
+            .filter(|(pad, _)| pad.buttons.contains(key))
+            .map(|(_, ms)| ms)
+            .sum();
+        if held > limit {
+            return Err(format!("ZR、Y 会拆东西，合计不超过 {limit} 毫秒"));
+        }
     }
     let memory = load_memory(Path::new(memory))?;
     std::fs::create_dir_all(out).map_err(|e| e.to_string())?;

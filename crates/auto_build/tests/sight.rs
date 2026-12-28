@@ -269,3 +269,16 @@ fn a_moving_camera_alone_is_not_a_broken_block() {
     assert!(still.change_after(&before, still.shift(&before)) < 1.0);
     assert!(broken.change_after(&before, broken.shift(&before)) > 5.5);
 }
+
+/// 帽兜压低时身体只露出两小条蓝色，不能把身旁更靠近画面中央的磁铁当成身体。
+#[test]
+fn the_floater_is_its_body_and_not_its_magnet() {
+    let mut c = Canvas::new();
+    let (hood, blue) = ([218, 190, 213], [110, 180, 220]);
+    c.fill(1000, 560, 160, 110, hood);
+    c.fill(1000, 670, 30, 30, blue);
+    c.fill(1130, 670, 30, 30, blue);
+    c.fill(950, 540, 30, 30, blue);
+    let (x, y) = c.shot().floater().expect("认得出角色");
+    assert!((x - 135).abs() <= 2 && (y - 77).abs() <= 3, "({x}, {y})");
+}

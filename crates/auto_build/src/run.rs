@@ -15,6 +15,8 @@ use std::{
 };
 use video_hub::monotonic_ms;
 
+pub mod fly;
+
 /// 学习用的画面文字名称。
 pub const TEXT_CRUSH: &str = "crush";
 pub const TEXT_IDLE: &str = "idle";
@@ -107,6 +109,10 @@ impl Site {
 
     pub fn stock(&self) -> u32 {
         self.stacks.iter().sum()
+    }
+
+    pub fn energy(&mut self) -> Result<crate::sight::Energy, String> {
+        Ok(self.eye.now()?.1.energy())
     }
 
     pub fn save(&self, name: &str, shot: &Shot) {

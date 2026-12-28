@@ -1,8 +1,13 @@
 //! `pokoloom-build`：按蓝图自动搭建，或拆除由同一蓝图搭成的建筑。
 use auto_build::{
-    plan::{Column, Step, Structure, World},
+    air::{self, Size, Sky},
+    plan::{Cell, Column, Step, Structure, World},
     rig::{Eye, Pad},
-    run::{Halt, STACK, Site, TEXT_CRUSH, TEXT_IDLE, load_memory, store_memory},
+    run::{
+        Halt, STACK, Site, TEXT_CRUSH, TEXT_IDLE,
+        fly::{TEXT_BREAK, TEXT_FLOAT, TEXT_HUMAN},
+        load_memory, store_memory,
+    },
     sight::{SLOTS, Shot},
 };
 use loom_core::blueprint::Blueprint;
@@ -13,20 +18,30 @@ const HELP: &str = "\
   pokoloom-build plan     --blueprint <文件> [--start x,z]
   pokoloom-build learn    --memory <文件> --image <1080p 截图>
                           （截图里须手持方块、没有遮挡，当前能力为碎岩）
+  pokoloom-build learn    ... --as human|size1|size4|size9
+                          （human：正常形态、空手、能力为电磁飘浮；
+                            sizeN：飘浮持方块，提示行显示一次放 N 块）
   pokoloom-build probe    --memory <文件> --image <1080p 截图> [--slot n]
   pokoloom-build build    <实机参数>
   pokoloom-build demolish <实机参数> --allow-demolish [--at x,z]
   pokoloom-build cycle    <实机参数> --allow-demolish
+  pokoloom-build fly-plan --blueprint <文件> [--steps] [现场参数]
+  pokoloom-build fly-build | fly-demolish | fly-cycle <实机参数> [现场参数]
+                          （用电磁飘浮施工；后两个须加 --allow-demolish）
 
 实机参数：--blueprint <文件> --port <串口> --memory <文件> --out <记录目录>
           --slot <随身栏第几格> --stock <数量[,右边一格的数量...]>
           --confirm-real-device
           [--device <采集设备>] [--start x,z] [--from-step n]
           [--to-step n]（只做到第 n 步之前，用于分段核对）
+现场参数：[--start x,z]（出发格，须在建筑外）
+          [--avoid \"x,z;x,z\"]（有草丛或家具、不能低飞的格）
+          [--have <文件>]（现场已有的方块，[{\"x\":0,\"y\":0,\"z\":0}, …]）
 
 build 和 cycle：角色站在起点格的地面上，随身栏常驻显示，--slot 格放施工方块，
 拾回的方块超过 99 时会占用右边的空格。
 demolish：角色站在建筑顶层的 --at 格上。只会按蓝图逐块拆除，蓝图以外的方块不拆。
+fly-*：角色以正常形态站在 --start 格，当前能力为电磁飘浮；结束或停机时都会解除变身。
 ";
 
 struct Args(Vec<String>);
@@ -71,13 +86,43 @@ fn main() -> ExitCode {
 }
 
 fn structure(args: &Args) -> Result<Structure, String> {
+    structure_from(args, args.column("--start")?)
+}
+
+/// 飘浮的出发格在建筑外，由飘浮规划自己检查，因此这里可以不给起点。
+fn structure_from(args: &Args, start: Option<Column>) -> Result<Structure, String> {
     let text = std::fs::read_to_string(args.need("--blueprint")?)
         .map_err(|e| format!("蓝图不可读：{e}"))?;
     let blueprint = Blueprint::from_json_str(&text).map_err(|e| format!("蓝图无效：{e:?}"))?;
-    let start = args.column("--start")?;
     Structure::cells_of(&blueprint)
         .and_then(|cells| Structure::new(cells, start))
         .map_err(|e| e.to_string())
+}
+
+/// `--avoid x,z;x,z`：场地上不能碰的东西，如花草树苗，贴地时绕开。
+fn fixed(args: &Args) -> Result<BTreeSet<Cell>, String> {
+    args.get("--avoid")
+        .into_iter()
+        .flat_map(|v| v.split(';'))
+        .map(|c| {
+            let (x, z) = c.split_once(',')?;
+            Some(Cell {
+                x: x.trim().parse().ok()?,
+                y: 0,
+                z: z.trim().parse().ok()?,
+            })
+        })
+        .collect::<Option<_>>()
+        .ok_or_else(|| "--avoid 应为 x,z;x,z".into())
+}
+
+/// `--have`：现场已有的方块，形如 `[{"x":0,"y":0,"z":0}]`，只补其余的。
+fn have(args: &Args) -> Result<BTreeSet<Cell>, String> {
+    let Some(path) = args.get("--have") else {
+        return Ok(BTreeSet::new());
+    };
+    let text = std::fs::read_to_string(path).map_err(|e| format!("--have 不可读：{e}"))?;
+    serde_json::from_str(&text).map_err(|e| format!("--have 格式不对：{e}"))
 }
 
 fn image(args: &Args) -> Result<Shot, String> {
@@ -113,12 +158,52 @@ fn run(command: &str, args: &Args) -> Result<(), String> {
             }
             Ok(())
         }
+        "fly-plan" => {
+            let s = structure_from(args, None)?;
+            let start = args.column("--start")?.unwrap_or((0, -1));
+            let fixed = fixed(args)?;
+            let have = have(args)?;
+            for (name, steps) in [
+                ("搭建", air::build(&have, s.cells(), &fixed, start)?),
+                ("拆除", air::demolish(s.cells(), &fixed, start)?),
+            ] {
+                println!(
+                    "{name}：{} 步，预计 {:.0} 秒",
+                    steps.len(),
+                    air::seconds(&steps)
+                );
+                if args.flag("--steps") {
+                    for (i, step) in steps.iter().enumerate() {
+                        println!("{i} {step:?}");
+                    }
+                }
+            }
+            Ok(())
+        }
         "learn" => {
             let path = PathBuf::from(args.need("--memory")?);
             let mut memory = load_memory(&path)?;
             let shot = image(args)?;
-            memory.learn_text(TEXT_CRUSH, shot.ability_text());
-            memory.learn_text(TEXT_IDLE, shot.hint_text());
+            match args.get("--as") {
+                None => {
+                    memory.learn_text(TEXT_CRUSH, shot.ability_text());
+                    memory.learn_text(TEXT_IDLE, shot.hint_text());
+                }
+                Some("human") => {
+                    memory.learn_text(TEXT_FLOAT, shot.ability_text());
+                    memory.learn_text(TEXT_HUMAN, shot.hint_text());
+                }
+                Some(name) if TEXT_BREAK.contains(&name) => {
+                    memory.learn_text(name, shot.hint_text());
+                }
+                Some(name) => {
+                    let size = Size::ALL
+                        .into_iter()
+                        .find(|s| s.text() == name)
+                        .ok_or("--as 应为 human、size1、size4 或 size9")?;
+                    memory.learn_text(size.text(), shot.size_glyph());
+                }
+            }
             store_memory(&path, &memory)
         }
         "probe" => {
@@ -126,17 +211,21 @@ fn run(command: &str, args: &Args) -> Result<(), String> {
             let shot = image(args)?;
             let slot = shot.selected_slot();
             println!(
-                "随身栏 {}，选中 {slot:?}，数量 {:?}，手持第 {:?} 格，碎岩 {:?}，可操作 {:?}，能量 {}",
+                "随身栏 {}，选中 {slot:?}，数量 {:?}，手持第 {:?} 格，碎岩 {:?}，飘浮 {:?}，正常形态 {:?}，一次放 {:?}，可操作 {:?}，能量 {}",
                 shot.pouch_visible(),
                 memory.read(&shot.count_glyphs(args.number("--slot").unwrap_or(4) - 1)),
                 shot.held_slot(0..SLOTS).map(|s| s + 1),
                 memory.is_text(TEXT_CRUSH, &shot.ability_text()),
+                memory.is_text(TEXT_FLOAT, &shot.ability_text()),
+                memory.shows(TEXT_HUMAN, &shot.hint_text()),
+                memory.size(&shot),
                 memory.shows(TEXT_IDLE, &shot.hint_text()),
                 shot.energy(),
             );
             Ok(())
         }
         "build" | "demolish" | "cycle" => on_site(command, args),
+        "fly-build" | "fly-demolish" | "fly-cycle" => on_site(command, args),
         _ => {
             print!("{HELP}");
             Ok(())
@@ -145,6 +234,10 @@ fn run(command: &str, args: &Args) -> Result<(), String> {
 }
 
 fn on_site(command: &str, args: &Args) -> Result<(), String> {
+    let (flies, command) = match command.strip_prefix("fly-") {
+        Some(rest) => (true, rest),
+        None => (false, command),
+    };
     let builds = command != "demolish";
     let demolishes = command != "build";
     if !args.flag("--confirm-real-device") {
@@ -153,7 +246,11 @@ fn on_site(command: &str, args: &Args) -> Result<(), String> {
     if demolishes && !args.flag("--allow-demolish") {
         return Err("拆除默认关闭，须加 --allow-demolish".into());
     }
-    let s = structure(args)?;
+    let s = if flies {
+        structure_from(args, None)?
+    } else {
+        structure(args)?
+    };
     let stacks = args
         .need("--stock")?
         .split(',')
@@ -162,6 +259,7 @@ fn on_site(command: &str, args: &Args) -> Result<(), String> {
         .ok_or("--stock 应为各格数量，如 98 或 99,40，每格 1 到 99")?;
     let blocks = s.cells().len() as u32;
     let usable = stacks.iter().sum::<u32>() - stacks.len() as u32;
+    let blocks = blocks - have(args)?.len() as u32;
     if builds && usable < blocks && args.get("--from-step").is_none() {
         return Err(format!(
             "需要 {blocks} 块，现有各格各留一块后可用 {usable} 块"
@@ -184,9 +282,101 @@ fn on_site(command: &str, args: &Args) -> Result<(), String> {
         slot - 1,
         stacks,
     )?;
-    let result = work(&mut site, &s, args, builds, demolishes, from);
+    let result = if flies {
+        let result = soar(&mut site, &s, args, builds, demolishes, from);
+        // 不论成败都恢复正常形态：悬停会一直消耗能量。
+        let landed = site.land();
+        result.and(landed)
+    } else {
+        work(&mut site, &s, args, builds, demolishes, from)
+    };
     let closed = site.pad.close();
     result.and(closed)
+}
+
+/// 飘浮搭拆。角色从 `--start`（默认建筑左前方外一格）出发，镜头朝建筑。
+fn soar(
+    site: &mut Site,
+    s: &Structure,
+    args: &Args,
+    builds: bool,
+    demolishes: bool,
+    from: usize,
+) -> Result<(), String> {
+    let stopped =
+        |what: &str, h: Halt| format!("{what}停在第 {} 步：{}。请核对现场", h.index, h.why);
+    let start = args.column("--start")?.unwrap_or((0, -1));
+    let fixed = fixed(args)?;
+    let have = have(args)?;
+    let build = if builds {
+        air::build(&have, s.cells(), &fixed, start)?
+    } else {
+        Vec::new()
+    };
+    // 单独拆除时以现场实有的为准，不一定与蓝图一致。
+    let down = if builds || have.is_empty() {
+        s.cells()
+    } else {
+        &have
+    };
+    let demolish = air::demolish(down, &fixed, start)?;
+    let at = Cell {
+        x: start.0,
+        y: 0,
+        z: start.1,
+    };
+    let to = match args.get("--to-step") {
+        Some(_) => args.number("--to-step")? as usize,
+        None => usize::MAX,
+    };
+    site.pitch(500)?;
+    site.take_off()?;
+    let energy = site.energy()?;
+    println!("起飞，能量 {energy}");
+    let mut blocks = down.clone();
+    if builds {
+        blocks = have.clone();
+        let begin = Instant::now();
+        let mut sky = Sky {
+            blocks,
+            fixed: fixed.clone(),
+            at,
+        };
+        for &step in build.get(..from).ok_or("--from-step 超出计划")? {
+            sky.apply(step)?;
+        }
+        let end = site
+            .fly("build", sky, &build[..to.min(build.len())], from)
+            .map_err(|h| stopped("搭建", h))?;
+        let energy = site.energy()?;
+        println!(
+            "搭建完成：现有 {} 块，用时 {:.1} 秒，剩余 {}，能量 {energy}",
+            end.blocks.len(),
+            begin.elapsed().as_secs_f32(),
+            site.stock()
+        );
+        blocks = end.blocks;
+    }
+    if demolishes {
+        // 单独拆除时可从中断处继续，前面各步已拆的先从账上去掉。
+        let skip = if builds { 0 } else { from };
+        let mut sky = Sky { blocks, fixed, at };
+        for &step in demolish.get(..skip).ok_or("--from-step 超出计划")? {
+            sky.apply(step)?;
+        }
+        let begin = Instant::now();
+        let end = site
+            .fly("demolish", sky, &demolish[..to.min(demolish.len())], skip)
+            .map_err(|h| stopped("拆除", h))?;
+        let energy = site.energy()?;
+        println!(
+            "拆除完成：还剩 {} 块，用时 {:.1} 秒，手上 {}，能量 {energy}",
+            end.blocks.len(),
+            begin.elapsed().as_secs_f32(),
+            site.stock()
+        );
+    }
+    Ok(())
 }
 
 fn work(
