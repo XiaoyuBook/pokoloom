@@ -3,6 +3,7 @@ use auto_build::{
     air::{self, Hang, Relief, Size, Sky},
     field::{Field, Laid},
     plan::{Cell, Column, Step, Structure, World},
+    pouch::enough,
     rig::{Eye, Pad},
     run::{
         Halt, STACK, Site, TEXT_CRUSH, TEXT_IDLE,
@@ -307,7 +308,7 @@ fn on_site(command: &str, args: &Args) -> Result<(), String> {
     let blocks = s.cells().len() as u32;
     let usable = stacks.iter().sum::<u32>() - stacks.len() as u32;
     let blocks = blocks - have(args)?.len() as u32;
-    if builds && usable < blocks && args.get("--from-step").is_none() {
+    if builds && !flies && usable < blocks && args.get("--from-step").is_none() {
         return Err(format!(
             "需要 {blocks} 块，现有各格各留一块后可用 {usable} 块"
         ));
@@ -387,6 +388,12 @@ fn soar(
         Some(_) => args.number("--to-step")? as usize,
         None => usize::MAX,
     };
+    // 起飞前先算好取料够不够。
+    let mut ahead: Vec<_> = build.iter().skip(from).copied().collect();
+    if demolishes {
+        ahead.extend(demolish.iter().skip(if builds { 0 } else { from }));
+    }
+    enough(site.stacks(), &ahead)?;
     site.pitch(500)?;
     site.take_off()?;
     let energy = site.energy()?;

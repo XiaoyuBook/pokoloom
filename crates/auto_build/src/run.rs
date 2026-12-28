@@ -107,6 +107,11 @@ impl Site {
         })
     }
 
+    /// 各格数量。
+    pub fn stacks(&self) -> &[u32] {
+        &self.stacks
+    }
+
     pub fn stock(&self) -> u32 {
         self.stacks.iter().sum()
     }
