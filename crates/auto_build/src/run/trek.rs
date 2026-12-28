@@ -192,6 +192,7 @@ const RISES: i32 = 8;
 /// 贴地时相对位移至少这么多才算走了一格；背景只移这么点算顶着墙。
 const WALKED: i32 = 8;
 const NUDGE: i32 = 3;
+const PUSHED: i32 = 8;
 const SINKS: i32 = 14;
 
 impl Felt {
@@ -212,9 +213,11 @@ impl Rover<'_> {
             let seen = self.step(way, 1)?;
             let (slide, drift) = self.last;
             let went = seen == Seen::Went(1) && slide >= WALKED;
-            // 顶着高墙时镜头会被推着挪七八个像素，角色跟着挪，两者相对不动。背景没量出来（负数）时不认。
+            // 顶着高墙时镜头会被推着挪七八个像素，角色跟着挪，两者相对不动。背景没量出来（负数）
+            // 或挪得更多时不认：实机有一步各小块位移乱成一片、居中恰好相对不动，其实走了，
+            // 当成被挡后高度和位置都错了一格。
             let held = seen == Seen::Went(0)
-                || (seen == Seen::Unsure && drift >= 0 && slide.abs() <= NUDGE);
+                || (seen == Seen::Unsure && (0..=PUSHED).contains(&drift) && slide.abs() <= NUDGE);
             if went {
                 break;
             } else if !held {
