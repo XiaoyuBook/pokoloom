@@ -68,6 +68,7 @@ impl Run<'_> {
                 pace: None,
                 heading: None,
                 solo: None,
+                seat: None,
             };
             let trip = walk_by(&mut rover, from, &[to], AFTER, 1);
             self.steps = rover.count;
