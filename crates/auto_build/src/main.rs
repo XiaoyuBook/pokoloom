@@ -34,6 +34,7 @@ const HELP: &str = "\
           --confirm-real-device
           [--device <采集设备>] [--start x,z] [--from-step n]
           [--to-step n]（只做到第 n 步之前，用于分段核对）
+          [--video <文件.avi>]（边施工边录像，720p、每秒 10 帧）
 现场参数：[--start x,z]（出发格，须在建筑外）
           [--avoid \"x,z;x,z\"]（有草丛或家具、不能低飞的格）
           [--have <文件>]（现场已有的方块，[{\"x\":0,\"y\":0,\"z\":0}, …]）
@@ -292,6 +293,10 @@ fn on_site(command: &str, args: &Args) -> Result<(), String> {
         slot - 1,
         stacks,
     )?;
+    let filming = match args.get("--video") {
+        Some(path) => Some(site.eye.film(path.as_ref())?),
+        None => None,
+    };
     let result = if flies {
         let result = soar(&mut site, &s, args, builds, demolishes, from);
         // 默认留在飘浮形态，好接着施工。悬停会一直耗能，要收工就加 --land。
@@ -305,6 +310,10 @@ fn on_site(command: &str, args: &Args) -> Result<(), String> {
         work(&mut site, &s, args, builds, demolishes, from)
     };
     let closed = site.pad.close();
+    // 录像写坏了只提示，不算施工失败。
+    if let Some(Err(why)) = filming.map(|f| f.finish()) {
+        eprintln!("{why}");
+    }
     result.and(closed)
 }
 

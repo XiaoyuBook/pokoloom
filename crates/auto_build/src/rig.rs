@@ -1,6 +1,6 @@
 //! 按键与视频装置：独立线程按固定间隔续发当前按键，视频侧只交出动作之后采到的新画面。
 
-use crate::sight::Shot;
+use crate::{film::Film, sight::Shot};
 use input_port::{
     manual::{Buttons, PadButton, PadState, Snapshot, StickPosition},
     port::{DeviceKind, InputPort, SharedOptions},
@@ -9,7 +9,10 @@ use input_port::{
 use std::{
     collections::VecDeque,
     num::NonZeroUsize,
-    sync::{Arc, Condvar, Mutex},
+    sync::{
+        Arc, Condvar, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     thread::{JoinHandle, sleep, spawn},
     time::{Duration, Instant},
 };
@@ -203,6 +206,36 @@ pub fn right(x: i16, y: i16) -> PadState {
     }
 }
 
+/// 录像的画面大小。
+const FILM: (u32, u32) = (1280, 720);
+
+/// 正在录的像，用完须 `finish`。
+pub struct Filming {
+    stop: Arc<AtomicBool>,
+    work: Option<JoinHandle<std::io::Result<()>>>,
+}
+
+impl Filming {
+    pub fn finish(mut self) -> Result<(), String> {
+        self.end()
+    }
+
+    fn end(&mut self) -> Result<(), String> {
+        self.stop.store(true, Ordering::Relaxed);
+        match self.work.take().map(JoinHandle::join) {
+            None | Some(Ok(Ok(()))) => Ok(()),
+            Some(Ok(Err(e))) => Err(format!("录像没有写完整：{e}")),
+            Some(Err(_)) => Err("录像线程异常退出".into()),
+        }
+    }
+}
+
+impl Drop for Filming {
+    fn drop(&mut self) {
+        let _ = self.end();
+    }
+}
+
 /// 常驻的 1080p 视频流。
 pub struct Eye {
     capture: VideoCapture,
@@ -275,6 +308,40 @@ impl Eye {
             }
             sleep(Duration::from_millis(5));
         }
+    }
+
+    /// 从现在起在后台把画面录进 `path`，与施工各看各的，互不等待。
+    pub fn film(&self, path: &std::path::Path) -> Result<Filming, String> {
+        let e = |e: std::io::Error| format!("录像不可写：{e}");
+        let file = std::io::BufWriter::new(std::fs::File::create(path).map_err(e)?);
+        let mut film = Film::new(file, FILM, 100).map_err(e)?;
+        let mut frames = self.capture.hub().subscribe();
+        let stop = Arc::new(AtomicBool::new(false));
+        let done = stop.clone();
+        let work = spawn(move || {
+            // 视频中断时也走到收尾，已录的部分仍能播放。
+            while !done.load(Ordering::Relaxed) {
+                match frames.try_next() {
+                    Ok(Some(raw)) => {
+                        let jpg = Shot::from_raw(&raw)
+                            .and_then(|s| s.image().resize_box(FILM.0, FILM.1).ok())
+                            .and_then(|i| vision_ops::pixel::encode_jpeg(&i, 75).ok());
+                        if let Some(jpg) = jpg
+                            && !film.push(raw.captured_at_ms, &jpg)?
+                        {
+                            break;
+                        }
+                    }
+                    Ok(None) => sleep(Duration::from_millis(10)),
+                    Err(_) => break,
+                }
+            }
+            film.finish().map(drop)
+        });
+        Ok(Filming {
+            stop,
+            work: Some(work),
+        })
     }
 
     /// 在后台把最近用过的画面存成 JPEG，不耽误施工。
