@@ -3,7 +3,8 @@
 //! 用法：trace <串口> <memory.json> <记录目录> <随身栏第几格> <按键...>
 //! 按键写作 `A:80`、`wait:300`、`ZL@1000,0:200`（按住 ZL 推左摇杆）、`@0,0,0,-1000:1000`（左右摇杆）、`ZL&A:200`（同时按）。
 //! 用 `+` 连写的几段之间不松键，如 `A:80+ZL:150+ZL@1000,0:200`。
-//! 一次最多放两块，超出即拒绝：结果须先核对再继续。
+//! 一次最多放两块、敲一锤，超出即拒绝：结果须先核对再继续。
+//! 按住 ZR 会自动连敲，走位稍有偏差就会打坏下面的地形，因此每锤须单独短按。
 
 use auto_build::{
     rig::{Eye, Pad},
@@ -50,12 +51,12 @@ fn parse(token: &str) -> Option<(PadState, u64)> {
     Some((pad, ms))
 }
 
-/// 最多会放几块。放置动画至少 800 ms，按住 A 不放即使连续放置也不会更快。
-fn most_placed(parts: &[Vec<(PadState, u64)>]) -> usize {
+/// 按住这个键最多会放或敲几块。动画至少 800 ms，按住不放即使连续动作也不会更快。
+fn most(parts: &[Vec<(PadState, u64)>], key: PadButton) -> usize {
     let (mut blocks, mut held) = (0, 0);
     for group in parts {
         for (pad, ms) in group {
-            if pad.buttons.contains(PadButton::A) {
+            if pad.buttons.contains(key) {
                 held += ms;
             } else {
                 blocks += held.div_ceil(800);
@@ -83,8 +84,17 @@ fn main() -> Result<(), String> {
                 .ok_or_else(|| format!("无法识别 {k}"))
         })
         .collect::<Result<Vec<_>, _>>()?;
-    if most_placed(&parts) > AHEAD {
+    if most(&parts, PadButton::A) > AHEAD {
         return Err(format!("一次最多放 {AHEAD} 块"));
+    }
+    let crushing: u64 = parts
+        .iter()
+        .flatten()
+        .filter(|(pad, _)| pad.buttons.contains(PadButton::Zr))
+        .map(|(_, ms)| ms)
+        .sum();
+    if crushing > 100 {
+        return Err("一次只能短按一下 ZR（合计不超过 100 毫秒）".into());
     }
     let memory = load_memory(Path::new(memory))?;
     std::fs::create_dir_all(out).map_err(|e| e.to_string())?;
@@ -118,12 +128,13 @@ fn main() -> Result<(), String> {
                 at = seen;
                 let t = shot.thumb();
                 println!(
-                    "{:5} 帧 数量 {:?} 手持 {} 可操作 {:?} 对首帧 {:.1} 对上帧 {:.1}",
+                    "{:5} 帧 数量 {:?} 手持 {} 可操作 {:?} 对首帧 {:.1} 平移 {:?} 对上帧 {:.1}",
                     at.saturating_sub(begin),
                     memory.read(&shot.count_glyphs(slot - 1)),
                     shot.slot_lit(slot - 1),
                     memory.shows(TEXT_IDLE, &shot.hint_text()),
                     t.change(&first),
+                    t.shift(&first),
                     last.as_ref().map_or(0.0, |l| t.change(l)),
                 );
                 last = Some(t);

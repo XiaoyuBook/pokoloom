@@ -1,8 +1,8 @@
 //! 连续施工账本：领先画面的块数有上限，对不上立即报错。
 
 use auto_build::{
-    ledger::{LEAD, Ledger, Verdict, stepped},
-    plan::Dir,
+    ledger::{LEAD, Ledger, Verdict, may_lead, stepped},
+    plan::{Cell, Dir, Step},
 };
 
 const STILL: (i32, i32) = (0, 0);
@@ -87,4 +87,26 @@ fn walking_moves_the_background_the_other_way() {
         assert!(!stepped(dir, (-shift.0, -shift.1)), "{dir:?} 走反");
         assert!(!stepped(dir, STILL), "{dir:?} 没动");
     }
+}
+
+/// 反例：转向后的第一格镜头不跟，背景不动，先敲就没有依据核对是否走到。
+#[test]
+fn crushing_leads_only_where_the_ground_is_known_to_move() {
+    let hit = Step::BreakFront(Cell { x: 0, y: 0, z: 0 });
+    let away = Step::Move(Dir::Away);
+    let steps = [
+        Step::Turn(Dir::Away),
+        away,
+        hit,
+        away,
+        hit,
+        Step::Move(Dir::Left),
+        hit,
+        Step::Move(Dir::Left),
+        Step::Move(Dir::Left),
+        hit,
+        away,
+    ];
+    let led: Vec<_> = (0..=steps.len()).filter(|&i| may_lead(&steps, i)).collect();
+    assert_eq!(led, [3]);
 }

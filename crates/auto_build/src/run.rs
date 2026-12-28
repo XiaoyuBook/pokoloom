@@ -1,9 +1,9 @@
 //! 执行循环：每个改变方块的动作都先核对画面、再按键、再核对结果，任何一步对不上就停。
 
-use crate::ledger::{Ledger, Verdict, stepped};
+use crate::ledger::{Ledger, Verdict, may_lead, stepped};
 use crate::plan::{Cell, Column, Dir, Look, Step, World};
 use crate::rig::{Eye, Pad, left, press, right};
-use crate::sight::{Memory, SLOTS, Shot};
+use crate::sight::{Memory, SLOTS, Shot, Thumb};
 use input_port::manual::{PadButton, PadState};
 use std::{
     collections::BTreeSet,
@@ -27,6 +27,8 @@ const TURNED: f32 = 8.0;
 const BUSY: u64 = 1500;
 /// 连续施工时推杆走一格的时长。太短走不到，太长会多走一格。
 const PUSH: u64 = 350;
+/// 走完一格后，等画面显示出走动或停稳的上限。画面有约 0.3 秒延迟。
+const WALK: u64 = BUSY;
 /// 等一块方块减数的上限。过了这么久输出会自行松开。
 const HOLD: u64 = 1500;
 /// 相邻两帧的变化低于这个比例算停稳。
@@ -56,6 +58,8 @@ pub struct Site {
     look: Option<Look>,
     /// 上一个动作是放置或拆除，可能还扬着尘。
     dusty: bool,
+    /// 已推出、还没由画面确认的平移：方向与走之前的画面。拆除时由紧接着的一锤补核对。
+    unproven: Option<(Dir, Thumb)>,
     pub pace: Pace,
 }
 
@@ -96,6 +100,7 @@ impl Site {
             facing: None,
             look: None,
             dusty: true,
+            unproven: None,
             pace: Pace::default(),
         })
     }
@@ -230,6 +235,11 @@ impl Site {
     /// 动作前的共同条件：没有对话或菜单，手持方块，数量与账面一致。
     /// 数字跳动时个别帧读不清，因此最多看一秒，仍不成立才报错。
     fn ready(&mut self) -> Result<Shot, String> {
+        self.settled(true)
+    }
+
+    /// 同 `ready`；`idle` 为假时不等提示行，只用于刚走完一格之后。
+    fn settled(&mut self, idle: bool) -> Result<Shot, String> {
         let begin = monotonic_ms();
         let (mut at, mut shot) = self.eye.now()?;
         loop {
@@ -239,6 +249,9 @@ impl Site {
                 let read = self.memory.read(&shot.count_glyphs(self.active_slot()));
                 let want = self.stacks[self.active];
                 if read == Some(want) {
+                    if !idle {
+                        return Ok(shot);
+                    }
                     // 上一个动作没做完时，按键会被忽略，或只剩摇杆生效。
                     // 提示行出现才算能接受操作；对话气泡可能一直挡着它，等够时间也放行。
                     let idle = self.memory.shows(TEXT_IDLE, &shot.hint_text());
@@ -323,7 +336,16 @@ impl Site {
             }
             let begin = Instant::now();
             world.apply(step).map_err(|why| halt(index, why.into()))?;
-            let done = self.act(step);
+            let done = match step {
+                // 推完就敲，挥锤期间补核对走动。
+                Step::Move(dir) if index > from + 1 && may_lead(steps, index) => {
+                    self.push(dir).map(|before| {
+                        self.unproven = Some((dir, before));
+                        "已推，随下一锤核对".into()
+                    })
+                }
+                _ => self.act(step),
+            };
             self.dusty = step.target().is_some();
             self.eye
                 .keep(self.log_dir.join(format!("{phase}-{index:05}.jpg")));
@@ -338,7 +360,9 @@ impl Site {
             });
             self.note(line);
             if let Err(why) = done {
-                return Err(self.stopped(index, why));
+                // 上一步平移还没得到证实时，从那一步算起。
+                let doubt = usize::from(self.unproven.is_some());
+                return Err(self.stopped(index - doubt, why));
             }
         }
         Ok(world)
@@ -488,7 +512,10 @@ impl Site {
                 Ok(String::new())
             }
             Step::Turn(dir) => self.turn(dir),
-            Step::Move(dir) => self.translate(dir),
+            Step::Move(dir) => {
+                let before = self.push(dir)?;
+                self.walked(dir, &before)
+            }
             Step::PlaceUnder(_) => {
                 let detail = self.place()?;
                 self.pad.hold(PadState::default(), self.pace.rise)?;
@@ -553,6 +580,12 @@ impl Site {
     ///
     /// 手持方块时按住 ZL 平移会对齐到整格；空手时只是普通横移，因此施工全程都拿着方块。
     fn translate(&mut self, dir: Dir) -> Result<String, String> {
+        let before = self.push(dir)?;
+        self.walked(dir, &before)
+    }
+
+    /// 推出一格，返回走之前的画面。提示行出现后才推，否则 ZL 会被忽略，变成转身走路。
+    fn push(&mut self, dir: Dir) -> Result<Thumb, String> {
         let before = self.ready()?.thumb();
         let (x, y) = stick(dir, 1000);
         let zl = press(PadButton::Zl);
@@ -567,14 +600,28 @@ impl Site {
             ),
             (zl, 200),
         ])?;
-        // 画面有约 0.3 秒延迟，按键刚结束时看到的可能还是走之前的样子。
-        sleep(Duration::from_millis(100));
-        let now = self.ready()?.thumb();
-        let (shift, change) = (now.shift(&before), now.change(&before));
-        if !stepped(dir, shift) && change < MOVED {
-            return Err(format!(
-                "平移后画面没有相应变化（{shift:?}，{change:.1}%），可能被挡住"
-            ));
+        Ok(before)
+    }
+
+    /// 核对刚推出的一格确实走到了。
+    fn walked(&mut self, dir: Dir, before: &Thumb) -> Result<String, String> {
+        // 背景已按该方向移动，就说明走到了，不必等提示行重新出现。
+        // 转向后的第一格镜头可能不跟，改为提示行回来、停稳后看变化面积。
+        let memory = self.memory.clone();
+        let (mut shift, mut change) = ((0, 0), 0.0);
+        let seen = self.until(WALK, |s| {
+            let now = s.thumb();
+            (shift, change) = (now.shift(before), now.change(before));
+            stepped(dir, shift)
+                || (change >= MOVED && memory.shows(TEXT_IDLE, &s.hint_text()) == Some(true))
+        })?;
+        if seen.is_none() {
+            // 提示行可能一直被对话气泡挡着，时限内没等到也以变化面积为准。
+            if change < MOVED {
+                return Err(format!(
+                    "平移后画面没有相应变化（{shift:?}，{change:.1}%），可能被挡住"
+                ));
+            }
         }
         Ok(format!("平移 {shift:?}，变化 {change:.1}%"))
     }
@@ -597,21 +644,40 @@ impl Site {
     /// 拆一块，以面前方块从画面上消失为准。
     ///
     /// 不在高处拾取掉落物：按 Y 会让角色自己走过去，可能掉下建筑。
+    ///
+    /// 上一步平移尚未核对时先敲再补核对，因此最多领先一锤；看不到走动就停。
+    /// 只短按：按住 ZR 会自动连敲，来不及核对就打到下面。
     fn crush(&mut self) -> Result<String, String> {
-        let shot = self.ready()?;
+        let shot = self.settled(self.unproven.is_none())?;
         if self.memory.is_text(TEXT_CRUSH, &shot.ability_text()) != Some(true) {
             return Err("当前能力不是碎岩，或尚未学习该名称".into());
         }
         // 不凭读数停机；真用完时方块不会消失，由下面的核对发现。
         let energy = shot.energy();
-        let before = shot.thumb();
+        let begin = monotonic_ms();
         self.pad.hold(press(PadButton::Zr), 80)?;
-        self.pad.hold(PadState::default(), self.pace.crush)?;
+        // 方块在按下约 0.7 秒后才从画面上消失，这时看到的还是拆除前的样子。
+        let (_, shot) = self.eye.after(begin + 250)?;
+        let before = shot.thumb();
+        sleep(Duration::from_millis(
+            (begin + 80 + self.pace.crush).saturating_sub(monotonic_ms()),
+        ));
+        let memory = self.memory.clone();
         // 只看变化是否持续，不要求画面停稳：伙伴可能一直在旁边飞。
+        // 提示行此时应当还没回来，否则说明这一锤没有生效。
         let (mut change, mut lasting) = (0.0, 0);
+        let (mut walk, from) = ((0, 0), self.unproven.as_ref().map(|u| &u.1).cloned());
         let gone = self.until(2000, |s| {
-            change = s.thumb().change(&before);
-            lasting = if change > GONE { lasting + 1 } else { 0 };
+            let now = s.thumb();
+            walk = from.as_ref().map_or((0, 0), |from| now.shift(from));
+            // 镜头可能还在跟上刚才那一步，先对齐背景再比较。
+            change = now.change_after(&before, now.shift(&before));
+            let busy = memory.shows(TEXT_IDLE, &s.hint_text()) != Some(true);
+            lasting = if busy && change > GONE {
+                lasting + 1
+            } else {
+                0
+            };
             lasting >= 3
         })?;
         if gone.is_none() {
@@ -619,7 +685,17 @@ impl Site {
                 "按下碎岩后方块没有消失（变化 {change:.1}%，能量 {energy}），能量可能已用完"
             ));
         }
-        Ok(format!("变化 {change:.1}%，能量 {energy}"))
+        let Some((dir, _)) = self.unproven else {
+            return Ok(format!("变化 {change:.1}%，能量 {energy}"));
+        };
+        // 敲碎本身就会让画面大变，因此这里只认背景平移，不看变化面积。
+        if !stepped(dir, walk) {
+            return Err(format!("敲之前的平移没有走到（{walk:?}），已多敲一锤"));
+        }
+        self.unproven = None;
+        Ok(format!(
+            "变化 {change:.1}%，能量 {energy}，补核对平移 {walk:?}"
+        ))
     }
 
     /// 拆完落到地面后，走几个点位按住 Y 把散落的方块吸回来，最后回到出发格。

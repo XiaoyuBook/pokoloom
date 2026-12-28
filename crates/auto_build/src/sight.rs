@@ -453,6 +453,7 @@ impl std::fmt::Display for Energy {
 }
 
 /// 缩略灰度图。
+#[derive(Clone)]
 pub struct Thumb(Vec<f32>);
 
 impl Thumb {
@@ -461,15 +462,25 @@ impl Thumb {
     /// 镜头跟随有缓冲，有时平移一格画面几乎不动、只有角色和预览框移动，因此看变化面积而非整体平移；
     /// 雨滴等细小变化只占很少面积。
     pub fn change(&self, other: &Self) -> f32 {
+        self.change_after(other, (0, 0))
+    }
+
+    /// 同 `change`，但先扣除背景整体平移，镜头还在移动时也能比较。
+    pub fn change_after(&self, other: &Self, (dx, dy): (i32, i32)) -> f32 {
         let (mut hits, mut n) = (0, 0);
-        for y in 36..106 {
-            for x in 60..172 {
-                let i = y * TW + x;
-                hits += i32::from((self.0[i] - other.0[i]).abs() > 9.0);
+        for y in 36..106i32 {
+            for x in 60..172i32 {
+                let (px, py) = (x - dx, y - dy);
+                if !(0..TW as i32).contains(&px) || !(0..TH as i32).contains(&py) {
+                    continue;
+                }
+                let now = self.0[y as usize * TW + x as usize];
+                let then = other.0[py as usize * TW + px as usize];
+                hits += i32::from((now - then).abs() > 9.0);
                 n += 1;
             }
         }
-        100.0 * hits as f32 / n as f32
+        100.0 * hits as f32 / n.max(1) as f32
     }
 
     /// 从 `earlier` 到本图，背景整体平移了多少缩略像素。镜头跟着角色走，因此走一格背景会移约 25。

@@ -242,3 +242,30 @@ fn a_companion_effect_does_not_hide_the_block_in_hand() {
     assert_eq!(shot.held_slot(SLOT..SLOT + 1), Some(SLOT));
     assert_eq!(shot.held_slot(5..6), None);
 }
+
+/// 反例：走完一格马上敲时镜头还在跟上，直接比较会把背景移动误当成方块消失。
+#[test]
+fn a_moving_camera_alone_is_not_a_broken_block() {
+    let scene = |dx: u32, block: bool| {
+        let mut canvas = Canvas::new();
+        for i in 0..60u32 {
+            let shade = 40 + (i * 37 % 150) as u8;
+            canvas.fill(
+                300 + i * 211 % 1300 - dx,
+                100 + i * 97 % 700,
+                60,
+                40,
+                [shade; 3],
+            );
+        }
+        if block {
+            canvas.fill(800 - dx, 300, 300, 260, [250, 140, 30]);
+        }
+        canvas.shot().thumb()
+    };
+    let before = scene(0, true);
+    let (still, broken) = (scene(64, true), scene(64, false));
+    assert!(still.change(&before) > 5.5, "不对齐就会误判");
+    assert!(still.change_after(&before, still.shift(&before)) < 1.0);
+    assert!(broken.change_after(&before, broken.shift(&before)) > 5.5);
+}
