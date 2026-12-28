@@ -1,0 +1,151 @@
+//! 一张高空照片，以及从颜色认泥路、认角色的规则。
+
+use crate::lens::CENTER;
+use std::path::Path;
+
+/// 照片。取色坐标按 1920×1080 计，实际分辨率可以不同。
+#[derive(Clone)]
+pub struct Photo {
+    width: usize,
+    height: usize,
+    rgb: Vec<u8>,
+    /// 实际像素与 1920 宽的比。
+    scale: f64,
+}
+
+/// 泥路：偏橙的亮色。门槛按采集卡默认颜色、白天光线标定。
+pub fn is_mud([r, g, b]: [u8; 3]) -> bool {
+    r > 205 && g > 165 && b > 95 && b < 215 && u16::from(r) > u16::from(g) + 8
+}
+
+/// 角色身体：发白而略偏蓝紫。白栅栏之类也会中，要靠位置和大小再挑。
+fn is_body([r, g, b]: [u8; 3]) -> bool {
+    b > 205 && r > 175 && g > 175 && u16::from(b) + 6 >= u16::from(r).max(u16::from(g))
+}
+
+impl Photo {
+    /// `rgb` 每像素三字节，逐行排列。
+    pub fn new(width: usize, height: usize, rgb: Vec<u8>) -> Result<Self, String> {
+        if width == 0 || height == 0 || rgb.len() != width * height * 3 {
+            return Err("照片大小与数据不符".into());
+        }
+        Ok(Self {
+            width,
+            height,
+            rgb,
+            scale: width as f64 / (CENTER.0 * 2.0),
+        })
+    }
+
+    pub fn load(path: &Path) -> Result<Self, String> {
+        let bytes = std::fs::read(path).map_err(|e| format!("读不到照片：{e}"))?;
+        let image =
+            vision_ops::pixel::decode_image(&bytes).map_err(|e| format!("照片解不开：{e}"))?;
+        let rgb = image
+            .bytes()
+            .chunks_exact(4)
+            .flat_map(|p| [p[0], p[1], p[2]])
+            .collect();
+        Self::new(image.width() as usize, image.height() as usize, rgb)
+    }
+
+    /// 画面外返回 `None`。
+    pub fn rgb(&self, u: f64, v: f64) -> Option<[u8; 3]> {
+        let (x, y) = ((u * self.scale).floor(), (v * self.scale).floor());
+        if x < 0.0 || y < 0.0 || x >= self.width as f64 || y >= self.height as f64 {
+            return None;
+        }
+        let at = (y as usize * self.width + x as usize) * 3;
+        Some([self.rgb[at], self.rgb[at + 1], self.rgb[at + 2]])
+    }
+
+    /// 周围五点的平均色，抹掉压缩噪点。
+    pub fn soft(&self, u: f64, v: f64) -> Option<[f32; 3]> {
+        let mut sum = [0f32; 3];
+        for (a, b) in [(0.0, 0.0), (3.0, 0.0), (0.0, 3.0), (-3.0, 0.0), (0.0, -3.0)] {
+            let p = self.rgb(u + a, v + b)?;
+            for k in 0..3 {
+                sum[k] += f32::from(p[k]) / 5.0;
+            }
+        }
+        Some(sum)
+    }
+
+    /// 角色身体在画面上的中心。镜头总是大致对着角色，因此只在画面中部找。
+    pub fn body(&self) -> Option<(f64, f64)> {
+        let mut at = (CENTER.0, CENTER.1 + 80.0);
+        let mut found = None;
+        for reach in [330.0, 200.0, 130.0, 110.0, 110.0] {
+            let (mut su, mut sv, mut n) = (0.0, 0.0, 0.0);
+            let mut v = at.1 - reach;
+            while v <= at.1 + reach {
+                let mut u = at.0 - reach;
+                while u <= at.0 + reach {
+                    if !covered(u, v, None) && self.rgb(u, v).is_some_and(is_body) {
+                        su += u;
+                        sv += v;
+                        n += 1.0;
+                    }
+                    u += 4.0;
+                }
+                v += 4.0;
+            }
+            // 身体约 150 像素宽，按 4 像素取样至少有几百点。
+            if n < 120.0 {
+                return found;
+            }
+            at = (su / n, sv / n);
+            found = Some(at);
+        }
+        found
+    }
+}
+
+/// 画面上不是地面的部分：随身栏、能力盘、按键提示，以及角色和手里方块的预览。
+pub fn covered(u: f64, v: f64, body: Option<(f64, f64)>) -> bool {
+    // 随身栏、能力盘、最下面一行按键提示。
+    let hud = (u > 370.0 && u < 1540.0 && v > 855.0 && v < 1010.0)
+        || (u > 1530.0 && v > 815.0)
+        || (u > 590.0 && u < 1320.0 && v >= 1010.0);
+    let actor =
+        body.is_some_and(|(bu, bv)| (u - bu).abs() < 300.0 && v > bv - 260.0 && v < bv + 130.0);
+    hud || actor || !(6.0..1914.0).contains(&u) || !(6.0..1074.0).contains(&v)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn colors() {
+        assert!(is_mud([240, 205, 150]));
+        assert!(!is_mud([90, 190, 60]));
+        assert!(!is_mud([235, 232, 250]));
+        assert!(is_body([235, 232, 250]));
+        assert!(!is_body([240, 205, 150]));
+    }
+
+    #[test]
+    fn finds_the_body_near_the_middle() {
+        let (w, h) = (480usize, 270usize);
+        let mut rgb = vec![80u8; w * h * 3];
+        for y in 150..180 {
+            for x in 225..265 {
+                rgb[(y * w + x) * 3..][..3].copy_from_slice(&[235, 232, 250]);
+            }
+        }
+        let photo = Photo::new(w, h, rgb).unwrap();
+        let (u, v) = photo.body().unwrap();
+        assert!(
+            (u - 980.0).abs() < 8.0 && (v - 660.0).abs() < 8.0,
+            "{u} {v}"
+        );
+        assert!(
+            Photo::new(w, h, vec![80u8; w * h * 3])
+                .unwrap()
+                .body()
+                .is_none()
+        );
+        assert!(covered(960.0, 900.0, None) && !covered(300.0, 300.0, Some((960.0, 620.0))));
+    }
+}

@@ -11,6 +11,7 @@ members = [
     "crates/loom_core",
     "crates/pokoloom_record",
     "crates/auto_build",
+    "crates/island_scan",
 ]
 
 [workspace.package]
@@ -29,4 +30,8 @@ specta-typescript = "=0.0.15"
 
 # 施工规划的测试计算量大，不优化要跑半分钟以上。
 [profile.dev.package.auto_build]
+opt-level = 2
+
+# 求镜头要反复投影几十万个点，不优化时测试太慢。
+[profile.dev.package.island_scan]
 opt-level = 2
