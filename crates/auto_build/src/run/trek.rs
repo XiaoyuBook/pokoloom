@@ -43,7 +43,7 @@ pub fn slide(dir: Dir, body: Option<[(i32, i32); 2]>, votes: &[Vote]) -> (Seen, 
     let along = |(x, y): (i32, i32)| -x * dx + y * dz;
     let sure: Vec<_> = votes.iter().filter(|v| v.sure > 0.5).collect();
     if sure.len() < 8 {
-        return (Seen::Unsure, 0, false, 0);
+        return (Seen::Unsure, 0, false, -1);
     }
     let moved = |v: &Vote| (v.to.0 - v.from.0, v.to.1 - v.from.1);
     let own = body.map_or((0, 0), |[a, b]| (b.0 - a.0, b.1 - a.1));
@@ -97,7 +97,7 @@ pub fn paced(seen: Seen, slide: i32, drift: i32, last: Option<i32>) -> Seen {
     match (seen, last) {
         (Seen::Went(1), Some(last)) if slide * 4 < last => Seen::Went(0),
         (Seen::Went(1), Some(last)) if slide * 3 < last => Seen::Unsure,
-        (Seen::Unsure, Some(last)) if drift * 4 < last => Seen::Went(0),
+        (Seen::Unsure, Some(last)) if drift >= 0 && drift * 4 < last => Seen::Went(0),
         _ => seen,
     }
 }
@@ -212,7 +212,9 @@ impl Rover<'_> {
             let seen = self.step(way, 1)?;
             let (slide, drift) = self.last;
             let went = seen == Seen::Went(1) && slide >= WALKED;
-            let held = seen == Seen::Went(0) || (seen == Seen::Unsure && drift <= NUDGE);
+            // 顶着高墙时镜头会被推着挪七八个像素，角色跟着挪，两者相对不动。背景没量出来（负数）时不认。
+            let held = seen == Seen::Went(0)
+                || (seen == Seen::Unsure && drift >= 0 && slide.abs() <= NUDGE);
             if went {
                 break;
             } else if !held {
