@@ -55,7 +55,7 @@ pub struct Match {
 
 /// 看地面用的镜头。焦距取高空量场地时求出的 1290 像素，其余由白天、傍晚各一段施工记录和
 /// 几张贴地画面拟合。[`crate::air`] 里那套照平移的远近标定，拿来看单张画面会随高度偏开。
-const EYE: Lens = Lens {
+pub(crate) const EYE: Lens = Lens {
     focus: 161.0,
     pitch: 0.75,
     above: 3.935,
@@ -82,7 +82,7 @@ impl Match {
 
 /// 镜头跟稳后，角色中心在缩略画面里的高低范围。悬停开工时在 61 到 68；连续后退之后会低到 88，
 /// 那时镜头与角色的相对位置变了，前后会差出大半格，有过一次认错。
-const REST: std::ops::RangeInclusive<i32> = 55..=78;
+pub(crate) const REST: std::ops::RangeInclusive<i32> = 55..=78;
 
 /// 错一格抵得上对几格。
 const WRONG: f32 = 3.0;

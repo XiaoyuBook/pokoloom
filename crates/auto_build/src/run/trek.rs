@@ -7,11 +7,13 @@ use super::*;
 use crate::sight::Vote;
 use survey_run::trek::{Craft, Seen, Way};
 
-/// 走了一格，背景的一小块顺着走的方向至少移这么多缩略像素。
-const WENT: i32 = 5;
-/// 没走动时一小块最多移这么多。
+/// 走了一格，背景各小块相对角色居中的位移至少这么多缩略像素，且多数小块不少于 [`SOME`]。
+/// 实机 16 步：贴地 14 到 30，升 1940 毫秒后多为 13 到 28，镜头正在调整时低到 6。
+const STEP: i32 = 3;
+const SOME: i32 = 2;
+/// 没走动时最多移这么多。
 const STILL: i32 = 2;
-/// 镜头没跟上时，角色自己在画面里至少移这么多才算走了一格；它的中心会晃几个像素。
+/// 背景没动时，角色自己在画面里至少移这么多才算走了一格。
 const BODY: i32 = 8;
 
 /// 镜头朝南时各方向对应的推杆。
@@ -24,10 +26,12 @@ pub const fn dir(way: Way) -> Dir {
     }
 }
 
-/// 推了一格之后走了没有。镜头跟着角色，背景朝反方向移；画面纵轴向下。
+/// 推了一格之后走了没有。画面纵轴向下，走向远处时背景下移。
 ///
-/// 背景整体位移在近处靠不住（近大远小，各处移得不一样多），因此看各小块：多数顺着走的方向
-/// 移了才算走了，几乎都没动才算没走。镜头有时不跟，这时背景不动而角色自己在画面里移了一格。
+/// 镜头有时紧跟角色，有时只跟一部分，有时不跟，所以单看背景或单看角色都不行（实机高空一步：
+/// 背景没动，角色在画面里下移 14 像素；紧接着一步：背景移 6，角色没动）。看背景各小块**相对
+/// 角色**移了多少：走了一格它总是顺着走的方向移一截，没走时不管镜头怎么动都是零。
+/// 草地、栅栏各处长得一样，个别小块会配错到别处，因此取居中的一块，不取平均。
 pub fn judge(dir: Dir, body: Option<[(i32, i32); 2]>, votes: &[Vote]) -> Seen {
     let (dx, dz) = dir.delta();
     let along = |(x, y): (i32, i32)| -x * dx + y * dz;
@@ -35,22 +39,23 @@ pub fn judge(dir: Dir, body: Option<[(i32, i32); 2]>, votes: &[Vote]) -> Seen {
     if sure.len() < 8 {
         return Seen::Unsure;
     }
-    let part = |ok: &dyn Fn((i32, i32)) -> bool| {
-        let n = sure
-            .iter()
-            .filter(|v| ok((v.to.0 - v.from.0, v.to.1 - v.from.1)));
-        n.count() as f32 / sure.len() as f32
-    };
-    let went = part(&|d| along(d) >= WENT);
-    let back = part(&|d| along(d) <= -WENT);
-    let still = part(&|d| d.0.abs().max(d.1.abs()) <= STILL);
-    // 角色在画面里朝走的方向移了多少：背景往后退，角色往前走，符号相反。
-    let own = body.map(|[a, b]| -along((b.0 - a.0, b.1 - a.1)));
-    match own {
-        _ if went >= 0.5 && back < 0.15 => Seen::Went(1),
-        Some(own) if still >= 0.8 && own >= BODY => Seen::Went(1),
-        Some(own) if still >= 0.8 && own.abs() < BODY / 2 => Seen::Went(0),
-        _ => Seen::Unsure,
+    let moved = |v: &Vote| (v.to.0 - v.from.0, v.to.1 - v.from.1);
+    let own = body.map_or((0, 0), |[a, b]| (b.0 - a.0, b.1 - a.1));
+    let mut rel: Vec<i32> = sure.iter().map(|v| along(moved(v)) - along(own)).collect();
+    rel.sort_unstable();
+    let middle = rel[rel.len() / 2];
+    let part = |n: usize| n as f32 / sure.len() as f32;
+    let some = part(rel.iter().filter(|&&r| r >= SOME).count());
+    let quiet = |v: &&&Vote| moved(v).0.abs().max(moved(v).1.abs()) <= STILL;
+    let still = part(sure.iter().filter(quiet).count());
+    // 背景没动、只有角色在画面里移时，要移得够多才算：它的中心自己会晃五六个像素。
+    let lone = still >= 0.7 && middle < BODY;
+    if middle >= STEP && some >= 0.5 && !lone {
+        Seen::Went(1)
+    } else if body.is_some() && still >= 0.7 && own.0.abs().max(own.1.abs()) <= STILL + 1 {
+        Seen::Went(0)
+    } else {
+        Seen::Unsure
     }
 }
 
@@ -130,6 +135,18 @@ mod tests {
             judge(Dir::Left, Some(HERE), &votes(30, (12, 0))),
             Seen::Went(1)
         );
+        // 实机反例：横移时 29 块顺着移、10 块配错到反方向，仍是走了一格。
+        let mut side = votes(39, (-14, 7));
+        for v in &mut side[..10] {
+            v.to.0 = v.from.0 + 29;
+        }
+        assert_eq!(judge(Dir::Right, Some(HERE), &side), Seen::Went(1));
+        // 实机反例：28 块顺着移、6 块配错到反方向、6 块不动，仍是走了一格。
+        let mut noisy = votes(34, (0, 20));
+        for v in &mut noisy[..6] {
+            v.to.1 = v.from.1 - 17;
+        }
+        assert_eq!(judge(Dir::Away, Some(HERE), &noisy), Seen::Went(1));
         // 角色被挡住看不见时，背景够清楚也认。
         assert_eq!(judge(Dir::Away, None, &votes(33, (0, 9))), Seen::Went(1));
     }
@@ -140,6 +157,31 @@ mod tests {
             assert_eq!(judge(dir, Some(HERE), &votes(0, (0, 0))), Seen::Went(0));
             assert_eq!(judge(dir, Some(HERE), &votes(3, (13, 9))), Seen::Went(0));
         }
+    }
+
+    /// 反例：高空向后一格，镜头只跟了一点，背景各块移 2 像素，角色在画面里下移 12 像素。
+    #[test]
+    fn the_camera_following_only_partly_is_still_a_step() {
+        let body = Some([(136, 63), (131, 75)]);
+        assert_eq!(
+            judge(Dir::Toward, body, &votes(30, (-2, -2))),
+            Seen::Went(1)
+        );
+    }
+
+    /// 反例：高空向后一格，镜头正在调整，背景只移了 6 像素上下，角色没动；确实走了一格。
+    #[test]
+    fn a_small_but_shared_slide_is_a_step() {
+        let body = Some([(121, 77), (121, 77)]);
+        assert_eq!(judge(Dir::Toward, body, &votes(32, (2, -6))), Seen::Went(1));
+    }
+
+    /// 没走时镜头自己在动（上一步没跟完，这一步才跟上）：背景和角色一起移，不算走。
+    #[test]
+    fn the_camera_catching_up_is_not_a_step() {
+        let body = Some([(121, 60), (121, 72)]);
+        assert_eq!(judge(Dir::Toward, body, &votes(36, (0, 12))), Seen::Unsure);
+        assert_eq!(judge(Dir::Away, body, &votes(36, (0, 12))), Seen::Unsure);
     }
 
     /// 反例：连续后退之后往前走一格，镜头没有跟，背景一点没动，角色自己在画面里上移了 20 像素。
@@ -184,5 +226,64 @@ mod tests {
             let (east, south) = way.delta();
             assert_eq!(dir(way).delta(), (-east, south));
         }
+    }
+
+    /// 一批小块各自的位移。
+    fn each(moves: &[(i32, i32)]) -> Vec<Vote> {
+        moves
+            .iter()
+            .enumerate()
+            .map(|(i, m)| {
+                let from = (10 + 5 * i as i32, 50);
+                Vote {
+                    from,
+                    to: (from.0 + m.0, from.1 + m.1),
+                    sure: 3.0,
+                }
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_step_over_low_ground_far_below_still_counts() {
+        // 实机反例：升空后飞到低处上空，地面离得远，四十块里多数只移二到六像素，
+        // 旧门槛（居中五像素）判成看不准，其实走了。
+        let mut moves = vec![(0, -2); 9];
+        moves.extend(vec![(0, -4); 12]);
+        moves.extend(vec![(0, -6); 10]);
+        moves.extend(vec![(0, -9); 5]);
+        moves.extend([(-33, 13), (-28, 29), (-23, 2), (42, 29)]);
+        assert_eq!(
+            judge(Dir::Toward, Some([(120, 81), (120, 81)]), &each(&moves)),
+            Seen::Went(1)
+        );
+    }
+
+    #[test]
+    fn a_step_with_a_tree_sweeping_past_still_counts() {
+        // 实机反例：近处树冠进画面，十几块配到别处，剩下二十多块顺着移三到十几像素。
+        let mut moves = vec![(-3, -4); 8];
+        moves.extend(vec![(3, -8); 12]);
+        moves.extend(vec![(-6, -14); 3]);
+        moves.extend(vec![(0, 0); 3]);
+        moves.extend(vec![(26, 14); 7]);
+        moves.extend(vec![(-10, 13); 7]);
+        assert_eq!(
+            judge(Dir::Toward, Some([(120, 82), (120, 82)]), &each(&moves)),
+            Seen::Went(1)
+        );
+    }
+
+    #[test]
+    fn being_blocked_shows_as_nothing_moving() {
+        // 实机：被高处挡住时四十块里三十多块纹丝不动，个别配错。
+        let mut moves = vec![(0, -1); 20];
+        moves.extend(vec![(1, -1); 12]);
+        moves.extend(vec![(2, -2); 4]);
+        moves.extend([(-30, 27), (-23, 10), (13, 21), (37, -6)]);
+        assert_eq!(
+            judge(Dir::Toward, Some([(120, 88), (119, 87)]), &each(&moves)),
+            Seen::Went(0)
+        );
     }
 }
