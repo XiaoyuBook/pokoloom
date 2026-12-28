@@ -28,32 +28,78 @@ fn dates_are_checked() {
     assert!(day(1) < day(2) && Date::new(2025, 12, 31).unwrap() < day(1));
 }
 
+/// 场地文件里写明的一格：岛坐标、高度、地表、是否被占。期望值都从文件算，场地重量后不用改测试。
+struct Known {
+    at: Pos,
+    reading: Reading,
+}
+
+fn known_cells() -> (Vec<Known>, usize) {
+    let v: Value = serde_json::from_str(FIELD).unwrap();
+    let num = |v: &Value| i32::try_from(v.as_i64().unwrap()).unwrap();
+    let (east, south) = (num(&v["anchor"]["east"]), num(&v["anchor"]["south"]));
+    let (ox, oz) = (num(&v["origin"]["x"]), num(&v["origin"]["z"]));
+    let rows = |key: &str| {
+        let rows = v[key].as_array().unwrap().iter();
+        rows.map(|r| r.as_str().unwrap().chars().collect::<Vec<_>>())
+            .collect::<Vec<_>>()
+    };
+    let (height, surface) = (rows("height"), rows("surface"));
+    let obstacles = v["obstacles"].as_array().unwrap();
+    let taken = |x: i32, z: i32| {
+        obstacles.iter().any(|o| {
+            let (x0, z0) = (num(&o["x"]), num(&o["z"]));
+            (x0..x0 + num(&o["width"])).contains(&x) && (z0..z0 + num(&o["depth"])).contains(&z)
+        })
+    };
+    let mut out = Vec::new();
+    // 第一行最远（z 最大），每行从 x 最小写起。
+    for (i, row) in height.iter().enumerate() {
+        for (j, c) in row.iter().enumerate() {
+            let Some(h) = c.to_digit(10) else { continue };
+            let x = ox + i32::try_from(j).unwrap();
+            let z = oz + i32::try_from(height.len() - 1 - i).unwrap();
+            out.push(Known {
+                at: Pos::new(east - x, south + z),
+                reading: Reading {
+                    height: i16::try_from(h).unwrap(),
+                    surface: Surface::from_letter(surface[i][j]).unwrap(),
+                    occupied: taken(x, z),
+                },
+            });
+        }
+    }
+    (out, obstacles.len())
+}
+
 #[test]
 fn field_file_imports_at_island_coordinates() {
     let map = import_field(FIELD, day(27), false).unwrap();
+    let (known, objects) = known_cells();
+    assert!(known.len() > 100, "场地文件应有上百格");
     let c = map.coverage();
-    assert_eq!((c.clear, c.unclear, c.conflict, c.manual), (187, 0, 0, 0));
-    // 场地 (x, z) 在锚点以东 -7 - x、以南 46 + z。场地左下角 (-5,-4) 没看清；
-    // 泥路上的 (1,-4) 是文件最后一行第 7 个字。
-    assert_eq!(map.get(Pos::new(-7 + 5, 46 - 4)), Cell::Unseen);
-    let path = map.get(Pos::new(-7 - 1, 46 - 4));
     assert_eq!(
-        path,
-        Cell::Seen {
-            reading: Reading {
-                height: 4,
-                surface: Surface::Path,
-                occupied: false
+        (c.clear, c.unclear, c.conflict, c.manual),
+        (known.len(), 0, 0, 0)
+    );
+    // 场地 (x, z) 在锚点以东 -7 - x、以南 46 + z；文件里写明的每一格都落在对应位置，读数相同。
+    for k in &known {
+        assert_eq!(
+            map.get(k.at),
+            Cell::Seen {
+                reading: k.reading,
+                date: day(27),
+                manual: false
             },
-            date: day(27),
-            manual: false
-        }
-    );
-    // 最远一行最右边三格高 3。
-    assert_eq!(
-        map.get(Pos::new(-7 - 12, 46 + 9)).reading().unwrap().height,
-        3
-    );
+            "{:?}",
+            k.at
+        );
+    }
+    // 文件里没写明的格都没有进模型。
+    assert_eq!(map.cells().count(), known.len());
+    // 泥路上的 (1,-4)。
+    let path = map.get(Pos::new(-7 - 1, 46 - 4)).reading().unwrap();
+    assert_eq!((path.height, path.surface), (4, Surface::Path));
     // 霓虹招牌占 (0,11)、(1,11) 两格。
     for x in [0, 1] {
         assert!(
@@ -69,23 +115,23 @@ fn field_file_imports_at_island_coordinates() {
             .unwrap()
             .occupied
     );
-    let occupied = map
-        .cells()
-        .filter(|(_, c)| c.reading().is_some_and(|r| r.occupied))
-        .count();
-    assert_eq!(occupied, 48, "22 件占用物共占 48 格");
-    assert_eq!(map.objects.len(), 22);
-    let (lo, hi) = map.bounds().unwrap();
-    assert_eq!(
-        (lo, hi),
-        (Pos::new(-7 - 12, 46 - 4), Pos::new(-7 + 5, 46 + 11))
+    assert!(known.iter().any(|k| k.reading.occupied));
+    assert_eq!(map.objects.len(), objects);
+    let lo = Pos::new(
+        known.iter().map(|k| k.at.east).min().unwrap(),
+        known.iter().map(|k| k.at.south).min().unwrap(),
     );
+    let hi = Pos::new(
+        known.iter().map(|k| k.at.east).max().unwrap(),
+        known.iter().map(|k| k.at.south).max().unwrap(),
+    );
+    assert_eq!(map.bounds().unwrap(), (lo, hi));
 }
 
 #[test]
 fn field_file_survives_the_round_trip() {
     let map = import_field(FIELD, day(27), true).unwrap();
-    assert_eq!(map.coverage().manual, 187);
+    assert_eq!(map.coverage().manual, known_cells().0.len());
     // 先过一遍岛模型文件，再导回场地文件，内容与原件逐项相同。
     let reloaded = IslandMap::from_json(&map.to_json()).unwrap();
     assert_eq!(reloaded, map);
