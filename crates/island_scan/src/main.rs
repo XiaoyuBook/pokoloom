@@ -1,3 +1,5 @@
+mod drift;
+
 use island_scan::{
     fit::{Area, Fit, Frame, solve},
     lens::Lens,
@@ -10,6 +12,7 @@ use serde::Deserialize;
 use std::path::{Path, PathBuf};
 
 const USAGE: &str = "用法：pokoloom-scan stitch <清单.json> <照片目录> [选项]
+      pokoloom-scan drift  <清单.json> <照片目录> [--lens ...]   不用泥路时各种对齐办法偏多少
   清单：{\"shots\":[{\"file\":\"文件名\",\"x\":角色所在格,\"z\":角色所在格}, ...]}
   --base N                读数的基准地面在场地文件里的高度，默认 0
   --field <场地.json>     与已有的场地文件对照
@@ -222,12 +225,18 @@ fn write_out(path: &Path, fit: &Fit, reading: &Reading, base: i32) -> Result<(),
 
 fn main() -> Result<(), String> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let (plan, photos) = match &args[..] {
-        [command, plan, photos, ..] if command == "stitch" => (plan, photos),
+    let (command, plan, photos) = match &args[..] {
+        [command, plan, photos, ..] if command == "stitch" || command == "drift" => {
+            (command, plan, photos)
+        }
         _ => return Err(USAGE.into()),
     };
     let o = options(&args[3..])?;
     let frames = load(Path::new(plan), Path::new(photos))?;
+    if command == "drift" {
+        return drift::run(&frames, o.lens);
+    }
+
     let fit = solve(&frames, o.lens)?;
     show_fit(&frames, &fit);
     let area = o.area.unwrap_or_else(|| Area::around(&frames));

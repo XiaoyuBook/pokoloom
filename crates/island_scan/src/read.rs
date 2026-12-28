@@ -32,7 +32,7 @@ const INSET: f64 = 0.42;
 
 /// 草：绿得明显。按比例而不按差值，阴影里的草也算。
 /// 石壁、土墙、海面、宝可梦和多数摆设都不是。
-fn is_grass([r, g, b]: [f32; 3]) -> bool {
+pub(crate) fn is_grass([r, g, b]: [f32; 3]) -> bool {
     g > 60.0 && g > r * 1.15 && g > b * 1.25
 }
 
