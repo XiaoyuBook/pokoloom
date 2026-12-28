@@ -221,8 +221,9 @@ impl Rover<'_> {
             if went {
                 break;
             } else if !held {
-                return Err(format!(
-                    "平移后看不准走了几格（{seen:?}，相对移 {slide}，背景移 {drift}）"
+                return Err(self.back_down(
+                    rises,
+                    format!("平移后看不准走了几格（{seen:?}，相对移 {slide}，背景移 {drift}）"),
                 ));
             } else if stuck == 0 {
                 stuck = 1;
@@ -232,26 +233,43 @@ impl Rover<'_> {
                 rises += 1;
                 stuck = 0;
             } else {
-                return Err(format!("朝 {way:?} 升了 {rises} 回仍被挡住"));
+                return Err(self.back_down(rises, format!("朝 {way:?} 升了 {rises} 回仍被挡住")));
             }
         }
+        let drop = self.seat()?;
+        let (_, shot) = self.site.eye.now()?;
+        let name = format!("{}-{:03}-seat", self.leg, self.count.saturating_sub(1));
+        self.site.save(&name, &shot);
+        self.site.note(serde_json::json!({
+            "phase": "feel", "shot": name, "leg": self.leg, "way": format!("{way:?}"),
+            "rises": rises, "drop": drop,
+        }));
+        Ok(Felt { rises, drop })
+    }
+
+    /// 分段往下降到背景不动为止，返回背景一共移了多少像素。
+    fn seat(&mut self) -> Result<i32, String> {
         let mut drop = 0;
         for _ in 0..SINKS {
             let moved = self.site.lift(-SINK_MS)?.1.abs();
             if moved < SEATED {
                 self.site.pad.hold(PadState::default(), 600)?;
-                let (_, shot) = self.site.eye.now()?;
-                let name = format!("{}-{:03}-seat", self.leg, self.count.saturating_sub(1));
-                self.site.save(&name, &shot);
-                self.site.note(serde_json::json!({
-                    "phase": "feel", "shot": name, "leg": self.leg, "way": format!("{way:?}"),
-                    "rises": rises, "drop": drop,
-                }));
-                return Ok(Felt { rises, drop });
+                return Ok(drop);
             }
             drop += moved;
         }
         Err(format!("降了 {SINKS} 段还没到底，背景已移 {drop} 像素"))
+    }
+
+    /// 放弃这一格之前先降回地面：升过就不能把人留在半空贴着墙。降不回去的照实写进原因里。
+    fn back_down(&mut self, rises: i32, why: String) -> String {
+        if rises == 0 {
+            return why;
+        }
+        match self.seat() {
+            Ok(drop) => format!("{why}；已降回地面（背景移 {drop} 像素）"),
+            Err(e) => format!("{why}；没能降回地面：{e}"),
+        }
     }
 }
 
