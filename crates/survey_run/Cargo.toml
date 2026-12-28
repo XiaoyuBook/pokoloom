@@ -10,3 +10,6 @@ publish.workspace = true
 island_map = { path = "../island_map" }
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+island_scan = { path = "../island_scan" }

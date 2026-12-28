@@ -697,6 +697,7 @@ name = "survey_run"
 version = "0.1.0"
 dependencies = [
  "island_map",
+ "island_scan",
  "serde",
  "serde_json",
 ]
