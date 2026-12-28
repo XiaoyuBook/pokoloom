@@ -113,8 +113,17 @@ fn check_reading(world: &World, frames: &[Frame], fit: &Fit) {
             "{cell:?} {column:?}"
         );
     }
-    assert!(reading.at(4, 0).unwrap().mud() && !reading.at(5, 0).unwrap().mud());
-    assert!(reading.at(5, 5).unwrap().mud() && !reading.at(3, 9).unwrap().mud());
+    // 有读数的格，泥路与否要对；泥路至少读出一半。
+    let (mut mud, mut read_mud) = (0, 0);
+    for (x, z) in area.cells() {
+        let truth = world.mud_at(x, z).unwrap();
+        mud += usize::from(truth);
+        if let Some(c) = reading.at(x, z) {
+            assert_eq!(c.mud(), truth, "({x},{z})");
+            read_mud += usize::from(truth);
+        }
+    }
+    assert!(read_mud * 2 >= mud, "泥路 {mud} 格只读出 {read_mud} 格");
 
     // 写成场地文件那样的字符行，再按场地文件对照，应当与逐格比较的结论一致。
     let (height, surface) = rows(&reading, 4);

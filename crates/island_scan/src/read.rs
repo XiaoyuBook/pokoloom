@@ -178,11 +178,12 @@ pub fn read(frames: &[Frame], fit: &Fit, area: Area) -> Reading {
         }
         // 自己那点不够数的证据要正好指向某个邻格的高度才猜它；指向别处就不猜，留空。
         // 自己一点花样都没有（平滑的路面）时，邻格都一样高才跟着猜。
-        let own = heights[i].as_ref().map(|h| h.best.level);
+        // 证据只在一个方向上拉开的也不猜：台阶下沿被挡住的格就是这样被当成上面一层的。
+        let own = heights[i].as_ref().map(|h| (h.best.level, h.spread_out()));
         let height = match (own, &votes[..]) {
             (_, []) => continue,
             (None, [(only, _)]) => *only,
-            (Some(o), v) if v.iter().any(|v| v.0 == o) => o,
+            (Some((o, true)), v) if v.iter().any(|v| v.0 == o) => o,
             _ => continue,
         };
         let look = stereo::level(frames, &fit.lens, &fit.eyes, (x, z), height);

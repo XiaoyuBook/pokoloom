@@ -5,7 +5,7 @@
 //! 也不要求顶面是草或泥路，石面、土面一样能读。
 
 use crate::{
-    fit::Frame,
+    fit::{Area, Fit, Frame, eye_from_body},
     lens::Lens,
     photo::{Kind, kind},
 };
@@ -93,6 +93,15 @@ pub fn tile(
 
 /// 两片花样有多像：1 为一样，0 为不相干。允许错开 `SLIP` 个点以内找齐，取最像的。
 pub fn alike(a: &Tile, b: &Tile) -> f32 {
+    compare(a, b, true)
+}
+
+/// 同 [`alike`]，但不找齐：位置差一点就不像。细调位置和镜头时用。
+fn exact(a: &Tile, b: &Tile) -> f32 {
+    compare(a, b, false)
+}
+
+fn compare(a: &Tile, b: &Tile, slip: bool) -> f32 {
     let window =
         |t: &Tile, di: usize, dj: usize, k: usize| t.value[(dj + k / GRID) * SIDE + di + k % GRID];
     let stat = |t: &Tile, di: usize, dj: usize| {
@@ -106,8 +115,9 @@ pub fn alike(a: &Tile, b: &Tile) -> f32 {
     };
     let (ma, sa) = stat(a, SLIP, SLIP);
     let mut best = -1f32;
-    for dj in 0..=2 * SLIP {
-        for di in 0..=2 * SLIP {
+    let slips = if slip { 0..=2 * SLIP } else { SLIP..=SLIP };
+    for dj in slips.clone() {
+        for di in slips.clone() {
             let (mb, sb) = stat(b, di, dj);
             let dot = (0..GRID * GRID)
                 .map(|k| (window(a, SLIP, SLIP, k) - ma) * (window(b, di, dj, k) - mb))
@@ -134,6 +144,10 @@ pub struct Level {
     pub kinds: [u32; 5],
     /// 所有取得到这块面的照片看到的各种地表各有多少点。
     pub every: [u32; 5],
+    /// 对得上的那些照片是第几张。
+    pub members: Vec<usize>,
+    /// 对得上的那些照片的镜头，东西向和南北向各拉开多少格。
+    pub spread: (f64, f64),
 }
 
 /// 起伏不到这么多的不比：没有花样。
@@ -217,7 +231,19 @@ pub fn level(
             *sum += u32::from(k);
         }
     }
+    let members: Vec<usize> = group.iter().map(|&i| tiles[i].view).collect();
+    let wide = |pick: fn(&(f64, f64)) -> f64| {
+        let at = members.iter().map(|&n| pick(&eyes[n]));
+        at.clone().fold(f64::MIN, f64::max) - at.fold(f64::MAX, f64::min)
+    };
+    let spread = if members.is_empty() {
+        (0.0, 0.0)
+    } else {
+        (wide(|e| e.0), wide(|e| e.1))
+    };
     Level {
+        members,
+        spread,
         level,
         looks,
         views,
@@ -240,18 +266,30 @@ pub struct Height {
 }
 
 impl Height {
-    /// 算不算看清了：对得上的照片够多、占有花样的照片一半以上（照片少时要占四分之三以上），
-    /// 别的高度没有一个能有它一半。
+    /// 算不算看清了：有花样的照片里四分之三以上互相对得上，别的高度没有一个能有它一半，
+    /// 而且对得上的照片在东西、南北两个方向上都拉得开。
+    ///
+    /// 只在一个方向上拉开的照片分不清与这个方向平行的边：高度猜错时花样只沿着这条边滑，
+    /// 看上去照样对得上。同一列的照片对着东西向的台阶边、同一排的照片对着南北向的路边，都会这样。
+    /// 台阶下沿被挡住的格就是这么被读成上面一层的。
     pub fn clear(&self) -> bool {
         let b = &self.best;
-        let many = b.agree >= AGREE && b.agree * 2 >= b.views;
-        let nearly_all = b.agree >= 3 && b.agree * 4 >= b.views * 3;
-        (many || nearly_all) && self.rival * 2 <= b.agree
+        b.agree >= 3
+            && b.agree * MOST.1 >= b.views * MOST.0
+            && self.rival * 2 <= b.agree
+            && self.spread_out()
+    }
+
+    /// 对得上的照片在东西、南北两个方向上是否都拉得开。
+    pub fn spread_out(&self) -> bool {
+        self.best.spread.0 >= WIDE && self.best.spread.1 >= WIDE
     }
 }
 
-/// 至少这么多张照片互相对得上才算看清。
-const AGREE: usize = 5;
+/// 有花样的照片里至少这么大一部分（分子、分母）互相对得上才算看清。
+const MOST: (usize, usize) = (3, 4);
+/// 对得上的照片在东西、南北方向各至少拉开这么多格才算看清。
+const WIDE: f64 = 2.5;
 
 /// 逐层试，取对得上的照片最多的高度。一个高度也没有三张对得上时返回 `None`。
 pub fn height(
@@ -277,4 +315,313 @@ pub fn height(
         .max()
         .unwrap_or(0);
     Some(Height { best, rival })
+}
+
+/// 细调时每次改多少：焦距、俯角、离地、角色身体高。
+const STEP: [f64; 4] = [16.0, 0.008, 0.12, 0.12];
+/// 细调时每张照片的位置最多再挪这么多格。
+const SHIFT: f64 = 0.35;
+/// 至少要这么多格可用才细调。
+const ANCHORS: usize = 12;
+
+/// 细调的结果。
+pub struct Tuned {
+    pub fit: Fit,
+    /// 调前、调后，隔得远的照片在选出的格上平均有多像。
+    pub before: f32,
+    pub after: f32,
+    /// 用了多少格。为 0 表示可用的格太少，没有调。
+    pub anchors: usize,
+    /// 每张照片在选出的格上与其余照片平均有多像；一格也没比上的为 -1。
+    pub each: Vec<f32>,
+}
+
+impl Tuned {
+    /// 哪些照片可用。与其余照片的相像程度不到中间那张的一半的不用：
+    /// 多半是刚转弯、镜头还没跟稳时拍的，位置怎么挪都对不上，留着只会拖累别的照片。
+    pub fn usable(&self) -> Vec<bool> {
+        let mut sorted: Vec<f32> = self.each.iter().copied().filter(|e| *e >= 0.0).collect();
+        sorted.sort_by(f32::total_cmp);
+        let Some(&middle) = sorted.get(sorted.len() / 2) else {
+            return vec![true; self.each.len()];
+        };
+        self.each
+            .iter()
+            .map(|e| *e < 0.0 || *e * 2.0 >= middle)
+            .collect()
+    }
+}
+
+/// 用花样把各张照片的位置和镜头再调准：挑一批已经大致对得上的格，在它们各自的高度上，
+/// 让隔得远的照片两两尽量相像。
+///
+/// 记下的“角色在哪一格”并不总是准的：飞到位时会冲过头一点，往南飞和往北飞冲的方向相反，
+/// 两趟照片之间就差出零点几格，表现为同一趟的照片互相对得上、不同趟的对不上。
+/// 泥路格线能纠正一部分，但泥路少、地面不平的地方靠不上，所以再按花样挪一次。
+/// 整批照片一起平移是量不出来的，所以挪动的平均值保持为零，整体位置仍由记下的格决定。
+pub fn tune(frames: &[Frame], fit: &Fit, area: &Area) -> Tuned {
+    let untouched = |before: f32| Tuned {
+        fit: fit.clone(),
+        before,
+        after: before,
+        anchors: 0,
+        each: vec![],
+    };
+    let cells: Vec<(i32, i32)> = area.cells().collect();
+    let found: Vec<Option<i32>> = spread_over(&cells, |&cell| {
+        LEVELS
+            .map(|h| level(frames, &fit.lens, &fit.eyes, cell, h))
+            .filter(|l| l.agree >= 4 && l.spread.0 >= WIDE && l.spread.1 >= WIDE)
+            .max_by(|a, b| {
+                (a.agree, a.score)
+                    .partial_cmp(&(b.agree, b.score))
+                    .expect("不是数")
+            })
+            .map(|l| l.level)
+    });
+    let anchors: Vec<((i32, i32), i32)> = cells
+        .iter()
+        .zip(found)
+        .filter_map(|(c, l)| Some((*c, l?)))
+        .collect();
+    if anchors.len() < ANCHORS {
+        return untouched(0.0);
+    }
+    let pace = anchors.len().div_ceil(60);
+    let anchors: Vec<_> = anchors.into_iter().step_by(pace).collect();
+    let lens_of = |q: &[f64; 4]| Lens {
+        focal: q[0],
+        pitch: q[1],
+        height: q[2],
+    };
+    let pose = |q: &[f64; 4], nudge: &[(f64, f64)]| -> Option<Vec<(f64, f64)>> {
+        frames
+            .iter()
+            .zip(nudge)
+            .map(|(f, n)| eye_from_body(f, &lens_of(q), q[3]).map(|e| (e.0 + n.0, e.1 + n.1)))
+            .collect()
+    };
+    let tiles_at = |lens: &Lens, eyes: &[(f64, f64)], cell: (i32, i32), h: i32| -> Vec<Tile> {
+        frames
+            .iter()
+            .zip(eyes)
+            .enumerate()
+            .filter_map(|(n, (f, e))| tile(f, lens, *e, cell, f64::from(h), n))
+            .filter(|t| t.rough >= ROUGH)
+            .collect()
+    };
+    let far = |eyes: &[(f64, f64)], a: usize, b: usize| {
+        (eyes[a].0 - eyes[b].0).hypot(eyes[a].1 - eyes[b].1) >= APART
+    };
+    let score = |q: &[f64; 4], nudge: &[(f64, f64)]| -> f32 {
+        let Some(eyes) = pose(q, nudge) else {
+            return -1.0;
+        };
+        let lens = lens_of(q);
+        let each = spread_over(&anchors, |&(cell, h)| {
+            let tiles = tiles_at(&lens, &eyes, cell, h);
+            let (mut sum, mut pairs) = (0f32, 0f32);
+            for (i, a) in tiles.iter().enumerate() {
+                for b in &tiles[i + 1..] {
+                    if far(&eyes, a.view, b.view) {
+                        sum += exact(a, b).max(0.0);
+                        pairs += 1.0;
+                    }
+                }
+            }
+            if pairs > 0.0 { sum / pairs } else { 0.0 }
+        });
+        each.iter().sum::<f32>() / each.len() as f32
+    };
+    let mut q = [
+        fit.lens.focal,
+        fit.lens.pitch,
+        fit.lens.height,
+        fit.body_height,
+    ];
+    let mut nudge = fit.nudge.clone();
+    let before = score(&q, &nudge);
+    let mut best = before;
+    for round in 0..3 {
+        // 各张照片轮流对着其余照片挪位置。
+        let Some(eyes) = pose(&q, &nudge) else {
+            return untouched(before);
+        };
+        let lens = lens_of(&q);
+        let others: Vec<Vec<Tile>> = anchors
+            .iter()
+            .map(|&(cell, h)| tiles_at(&lens, &eyes, cell, h))
+            .collect();
+        let order: Vec<usize> = (0..frames.len()).collect();
+        let moves = spread_over(&order, |&i| {
+            let gain = |d: (f64, f64)| -> f32 {
+                let eye = (eyes[i].0 + d.0, eyes[i].1 + d.1);
+                let mut sum = 0f32;
+                for (&(cell, h), rest) in anchors.iter().zip(&others) {
+                    let Some(mine) = tile(&frames[i], &lens, eye, cell, f64::from(h), i) else {
+                        continue;
+                    };
+                    if mine.rough < ROUGH {
+                        continue;
+                    }
+                    for b in rest.iter().filter(|b| b.view != i && far(&eyes, i, b.view)) {
+                        sum += exact(&mine, b).max(0.0);
+                    }
+                }
+                sum
+            };
+            let mut top = (gain((0.0, 0.0)), (0.0, 0.0));
+            for (reach, pace) in [(3i32, 0.1), (2, 0.04), (2, 0.015)] {
+                let from = top.1;
+                for a in -reach..=reach {
+                    for b in -reach..=reach {
+                        let d = (from.0 + f64::from(a) * pace, from.1 + f64::from(b) * pace);
+                        let g = gain(d);
+                        if g > top.0 * 1.002 {
+                            top = (g, d);
+                        }
+                    }
+                }
+            }
+            top.1
+        });
+        let n = moves.len() as f64;
+        let mean = moves
+            .iter()
+            .fold((0.0, 0.0), |s, m| (s.0 + m.0 / n, s.1 + m.1 / n));
+        for ((now, m), start) in nudge.iter_mut().zip(&moves).zip(&fit.nudge) {
+            let total = (
+                now.0 + m.0 - mean.0 - start.0,
+                now.1 + m.1 - mean.1 - start.1,
+            );
+            *now = (
+                start.0 + total.0.clamp(-SHIFT, SHIFT),
+                start.1 + total.1.clamp(-SHIFT, SHIFT),
+            );
+        }
+        best = score(&q, &nudge);
+        // 再调镜头。
+        let mut step = STEP.map(|s| s / f64::from(1 << round));
+        for _ in 0..3 {
+            let mut moved = true;
+            while moved {
+                moved = false;
+                // 离地和角色身体高、俯角和离地互相牵连，单动一样常常不见好，所以也成对地动。
+                let ways: [[f64; 4]; 8] = [
+                    [1.0, 0.0, 0.0, 0.0],
+                    [0.0, 1.0, 0.0, 0.0],
+                    [0.0, 0.0, 1.0, 0.0],
+                    [0.0, 0.0, 0.0, 1.0],
+                    [0.0, 0.0, 1.0, 1.0],
+                    [0.0, 1.0, 1.0, 0.0],
+                    [0.0, 1.0, -1.0, 0.0],
+                    [1.0, 0.0, 1.0, 0.0],
+                ];
+                for way in ways {
+                    for sign in [-1.0, 1.0] {
+                        let mut t = q;
+                        for k in 0..4 {
+                            t[k] += sign * way[k] * step[k];
+                        }
+                        let s = score(&t, &nudge);
+                        if s > best + 1e-4 {
+                            (q, best, moved) = (t, s, true);
+                        }
+                    }
+                }
+            }
+            step = step.map(|s| s / 2.0);
+        }
+    }
+    let Some(eyes) = pose(&q, &nudge) else {
+        return untouched(before);
+    };
+    // 各张照片与其余照片平均有多像。
+    let lens = lens_of(&q);
+    let all: Vec<Vec<Tile>> = anchors
+        .iter()
+        .map(|&(cell, h)| tiles_at(&lens, &eyes, cell, h))
+        .collect();
+    let each: Vec<f32> = (0..frames.len())
+        .map(|i| {
+            let (mut sum, mut pairs) = (0f32, 0f32);
+            for tiles in &all {
+                let Some(mine) = tiles.iter().find(|t| t.view == i) else {
+                    continue;
+                };
+                for b in tiles
+                    .iter()
+                    .filter(|b| b.view != i && far(&eyes, i, b.view))
+                {
+                    sum += exact(mine, b).max(0.0);
+                    pairs += 1.0;
+                }
+            }
+            if pairs > 0.0 { sum / pairs } else { -1.0 }
+        })
+        .collect();
+    Tuned {
+        each,
+        fit: Fit {
+            lens,
+            eyes,
+            body_height: q[3],
+            miss: fit.miss,
+            nudge,
+        },
+        before,
+        after: best,
+        anchors: anchors.len(),
+    }
+}
+
+/// 分给几个线程各算一部分，结果按原来的顺序。
+fn spread_over<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {
+    let threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 12));
+    let per = items.len().div_ceil(threads).max(1);
+    std::thread::scope(|scope| {
+        let jobs: Vec<_> = items
+            .chunks(per)
+            .map(|chunk| {
+                let work = &work;
+                scope.spawn(move || chunk.iter().map(work).collect::<Vec<_>>())
+            })
+            .collect();
+        jobs.into_iter()
+            .flat_map(|j| j.join().expect("读格线程"))
+            .collect()
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tuned(each: Vec<f32>) -> Tuned {
+        Tuned {
+            fit: Fit {
+                lens: Lens {
+                    focal: 1300.0,
+                    pitch: 0.8,
+                    height: 9.0,
+                },
+                eyes: vec![],
+                body_height: 5.0,
+                miss: 0.0,
+                nudge: vec![],
+            },
+            before: 0.0,
+            after: 0.0,
+            anchors: each.len(),
+            each,
+        }
+    }
+
+    #[test]
+    fn a_photo_far_below_the_rest_is_dropped() {
+        // 中间那张是 0.20；不到它一半的不用，没比上的（-1）不因此丢掉。
+        let t = tuned(vec![0.22, 0.20, 0.08, 0.18, -1.0, 0.11, 0.24]);
+        assert_eq!(t.usable(), [true, true, false, true, true, true, true]);
+        assert!(tuned(vec![]).usable().is_empty());
+    }
 }
