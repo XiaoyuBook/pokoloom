@@ -5,9 +5,11 @@ import {
   PACK_MANIFEST,
   type Rotation,
   type SiteObservation,
+  readField,
   tile,
   vec,
 } from "../src";
+import fieldFile from "../../../examples/field_test_site.json?raw";
 import { hamlet } from "./hamlet";
 
 export const SCENES = {
@@ -16,6 +18,7 @@ export const SCENES = {
   empty: "空平台",
   village: "有建筑",
   site: "有现场核对结果（模拟）",
+  field: "施工场地（实地量出）",
   stress: "20,000 个方块",
 } as const;
 export type SceneName = keyof typeof SCENES;
@@ -23,6 +26,7 @@ export type SceneName = keyof typeof SCENES;
 export function buildScene(name: SceneName, catalog: Catalog): EditorSession {
   if (name === "stress") return stress(catalog);
   if (name === "island") return EditorSession.island(catalog);
+  if (name === "field") return EditorSession.field(catalog, readField(fieldFile));
   if (name === "hamlet") return hamlet(catalog);
   const session = EditorSession.empty(catalog, vec(24, 8, 24));
   if (name !== "empty") village(session);

@@ -60,6 +60,15 @@ const session = EditorSession.island(readCatalog(catalogJson));
 - 地形不写进蓝图。打开的蓝图恰好是 160×64×160、又没有物件埋在地里时，按在岛上规划的显示，否则当作空白平台。蓝图是否有效与地形无关，判定始终与 `loom_core` 一致。
 - 改动地形的生成方式会让已保存的规划埋进地里或悬空。`test/terrain.test.ts` 固定了它的校验值。
 
+## 实地量出来的地
+
+`EditorSession.field(catalog, readField(text))` 打开一块在游戏里量过的地，示例是 [`examples/field_test_site.json`](../../examples/field_test_site.json)，演示页选「施工场地（实地量出）」。
+
+- `height`、`surface` 是俯视图，第一行最远。高度以宝可梦中心门前的地面为 0，与编辑器的 y 相同。没看清的格子写 `?`，打开后没有地面，现场状态是未知。
+- `obstacles` 是栅栏、草木、家具等占着地面的东西，当成高一层的地形，规划时压上去会报重叠。它们的实际高度没有量，上方算未知。
+- 场地坐标的 z 朝远处，与编辑器相反，用 `toEditor(x, z)` 换算。
+- 这份数据只代表量的那一刻。地形不写进蓝图，施工前仍须重新核对现场。
+
 ## 坐标
 
 x 向右，y 向上，z 朝向复位视角的近侧。物件的 `at` 是旋转后占地的最小角。角度按俯视顺时针计算，Three.js 绕 y 的正角是逆时针，所以换算时取负，只在 `src/render/orientation.ts` 处理一次。
