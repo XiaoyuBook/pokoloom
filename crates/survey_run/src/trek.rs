@@ -145,6 +145,9 @@ pub enum End {
     Refused(String),
     /// 途中能量低于下限，停在 `Trip::at`，位置是准的。应就近降到地面。
     Low(f32),
+    /// 朝这个方向连着几次都没走动，多半被高处挡住。画面确认过没动，停在 `Trip::at`，位置是准的；
+    /// 可以升高一些再走。
+    Blocked(Way),
     /// 位置不再有把握。`Trip::at` 是最后一次确认的格，须重新认格，不能接着走。
     Lost(String),
     /// 设备出错。同样须先确认松键、重新认格。
@@ -165,7 +168,10 @@ pub struct Trip {
 impl Trip {
     /// 位置是否仍然可信。
     pub fn sure(&self) -> bool {
-        matches!(self.end, End::Arrived | End::Refused(_) | End::Low(_))
+        matches!(
+            self.end,
+            End::Arrived | End::Refused(_) | End::Low(_) | End::Blocked(_)
+        )
     }
 }
 
@@ -234,10 +240,7 @@ pub fn walk_by(craft: &mut impl Craft, from: Spot, via: &[Spot], after: f32, str
                 trip.short += 1;
                 stuck = if went == 0 { stuck + 1 } else { 0 };
                 if stuck >= STUCK {
-                    trip.end = End::Lost(format!(
-                        "朝 {:?} 连着 {STUCK} 次没走动，可能被挡住",
-                        step.way
-                    ));
+                    trip.end = End::Blocked(step.way);
                     return trip;
                 }
             }
@@ -421,7 +424,9 @@ mod tests {
         let mut craft = Fake::at(CENTRE, 1.0);
         craft.walls = vec![Spot::new(0, 5)];
         let trip = walk(&mut craft, CENTRE, &[site()], 20.0);
-        assert!(matches!(trip.end, End::Lost(_)));
+        // 没走动是画面确认过的，位置仍然可信，升高后可以接着走。
+        assert_eq!(trip.end, End::Blocked(Way::South));
+        assert!(trip.sure());
         assert_eq!((trip.at, craft.truly), (Spot::new(0, 4), Spot::new(0, 4)));
         assert_eq!(craft.calls, 4);
     }

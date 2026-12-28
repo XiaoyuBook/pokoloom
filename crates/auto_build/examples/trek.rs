@@ -25,6 +25,9 @@ use survey_run::trek::{End, Spot, Way, walk_by};
 
 /// 到了以后还要飘浮多久：降到底、认格。出发前一并算进能量。
 const AFTER: f32 = 20.0;
+/// 被挡住时一回升多久、一趟最多升几回。
+const HOP_MS: i64 = 1500;
+const HOPS: u32 = 4;
 
 struct Run<'a> {
     site: &'a mut Site,
@@ -43,35 +46,51 @@ fn pair(arg: &str) -> Result<(i32, i32), String> {
 }
 
 impl Run<'_> {
+    /// 走到 `to`。被高处挡住时画面确认过没动、位置仍准，就地升高一段再走，最多 [`HOPS`] 回。
     fn walk(&mut self, leg: &str, to: Spot) -> Result<String, String> {
-        let from = self.at.ok_or("还不知道在哪一格，先 locate 或 at")?;
-        let mut rover = Rover {
-            site: self.site,
-            count: self.steps,
-            leg: leg.into(),
-        };
-        let trip = walk_by(&mut rover, from, &[to], AFTER, 1);
-        self.steps = rover.count;
-        let said = format!(
-            "到 {}，发 {} 步，少走 {} 次",
-            trip.at, trip.sent, trip.short
-        );
-        match trip.end {
-            End::Arrived => {
-                self.at = Some(trip.at);
-                Ok(said)
-            }
-            End::Refused(why) => Err(why),
-            End::Low(left) => {
-                self.at = Some(trip.at);
-                Err(format!("能量只剩 {:.0}%，停在 {}", left * 100.0, trip.at))
-            }
-            End::Lost(why) | End::Broke(why) => {
-                self.at = None;
-                Err(format!(
-                    "{why}；最后确认的位置 {}，须重新认格（{said}）",
-                    trip.at
-                ))
+        let mut from = self.at.ok_or("还不知道在哪一格，先 locate 或 at")?;
+        let (mut sent, mut short, mut hops) = (0, 0, 0);
+        loop {
+            let mut rover = Rover {
+                site: self.site,
+                count: self.steps,
+                leg: leg.into(),
+            };
+            let trip = walk_by(&mut rover, from, &[to], AFTER, 1);
+            self.steps = rover.count;
+            sent += trip.sent;
+            short += trip.short;
+            let said = format!(
+                "到 {}，发 {sent} 步，少走 {short} 次，升高 {hops} 回",
+                trip.at
+            );
+            match trip.end {
+                End::Arrived => {
+                    self.at = Some(trip.at);
+                    return Ok(said);
+                }
+                End::Refused(why) => return Err(why),
+                End::Low(left) => {
+                    self.at = Some(trip.at);
+                    return Err(format!("能量只剩 {:.0}%，停在 {}", left * 100.0, trip.at));
+                }
+                End::Blocked(_) if hops < HOPS => {
+                    hops += 1;
+                    self.at = Some(trip.at);
+                    from = trip.at;
+                    self.site.lift(HOP_MS)?;
+                }
+                End::Blocked(way) => {
+                    self.at = Some(trip.at);
+                    return Err(format!("朝 {way:?} 一直被挡住，停在 {}（{said}）", trip.at));
+                }
+                End::Lost(why) | End::Broke(why) => {
+                    self.at = None;
+                    return Err(format!(
+                        "{why}；最后确认的位置 {}，须重新认格（{said}）",
+                        trip.at
+                    ));
+                }
             }
         }
     }

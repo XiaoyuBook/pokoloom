@@ -50,7 +50,21 @@ pub fn judge(dir: Dir, body: Option<[(i32, i32); 2]>, votes: &[Vote]) -> Seen {
     let still = part(sure.iter().filter(quiet).count());
     // 背景没动、只有角色在画面里移时，要移得够多才算：它的中心自己会晃五六个像素。
     let lone = still >= 0.7 && middle < BODY;
-    if middle >= STEP && some >= 0.5 && !lone {
+    // 飞得高时一格只移三四个像素，角色轮廓抖一两个像素就过不了上面的线。这时看有没有一大批
+    // 小块朝走的方向移了几乎一样多：被挡住时背景纹丝不动，凑不出这样一批。
+    let flows: Vec<i32> = sure
+        .iter()
+        .map(|v| moved(v))
+        .filter(|m| (m.0 * dz + m.1 * dx).abs() <= 4)
+        .map(along)
+        .filter(|a| *a >= STEP)
+        .collect();
+    let mode = (STEP..=40)
+        .max_by_key(|m| flows.iter().filter(|a| (*a - m).abs() <= 1).count())
+        .unwrap_or(STEP);
+    let tight = part(flows.iter().filter(|a| (*a - mode).abs() <= 1).count());
+    let flow = tight >= 0.4 && mode - along(own) >= 2 && still < 0.3;
+    if (middle >= STEP && some >= 0.5 && !lone) || flow {
         Seen::Went(1)
     } else if body.is_some() && still >= 0.7 && own.0.abs().max(own.1.abs()) <= STILL + 1 {
         Seen::Went(0)
@@ -284,6 +298,24 @@ mod tests {
         assert_eq!(
             judge(Dir::Toward, Some([(120, 88), (119, 87)]), &each(&moves)),
             Seen::Went(0)
+        );
+    }
+
+    #[test]
+    fn a_step_seen_from_very_high_counts_when_many_blocks_agree() {
+        // 实机反例：升 3 秒后在低地上空，一格只移 4 像素，角色轮廓又下移 2 像素，
+        // 相对位移只剩 2，旧判据判成看不准。十七八块移得一模一样，其余是云、海和路过的宝可梦。
+        let mut moves = vec![(-2, 4); 10];
+        moves.extend(vec![(2, 4); 5]);
+        moves.extend(vec![(3, 4); 3]);
+        moves.extend(vec![(0, 0); 5]);
+        moves.extend(vec![(1, 1); 2]);
+        moves.extend([(-66, 0), (-35, -1), (-35, 35), (-32, -31), (-27, -30)]);
+        moves.extend([(-19, 24), (-15, -30), (-1, 32), (0, 18), (7, 14)]);
+        moves.extend([(10, -18), (13, 25), (21, 0), (24, -4), (35, 24)]);
+        assert_eq!(
+            judge(Dir::Away, Some([(120, 55), (119, 57)]), &each(&moves)),
+            Seen::Went(1)
         );
     }
 }
