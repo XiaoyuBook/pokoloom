@@ -760,11 +760,19 @@ impl Site {
                 Dir::Toward => Some(77),
                 _ => None,
             };
+            // 场地量过就先按量到的高低看；周围大多没量过时看不出来，再当平地看。
+            let flat = Sky {
+                relief: None,
+                ..was.clone()
+            };
+            let known = was.relief.is_some().then_some(was);
             let mut views = Vec::new();
-            for from in [Some(from), seat].into_iter().flatten() {
-                for to in [Some(to), usual.map(|v| (to.0, v))].into_iter().flatten() {
-                    for &near in nears {
-                        views.push(support(was, dir, [from, to], &went.votes, near));
+            for was in known.into_iter().chain([&flat]) {
+                for from in [Some(from), seat].into_iter().flatten() {
+                    for to in [Some(to), usual.map(|v| (to.0, v))].into_iter().flatten() {
+                        for &near in nears {
+                            views.push(support(was, dir, [from, to], &went.votes, near));
+                        }
                     }
                 }
             }

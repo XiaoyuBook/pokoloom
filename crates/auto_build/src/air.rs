@@ -9,6 +9,7 @@ use crate::sight::{Side, Vote};
 use std::{
     cmp::{Ordering, Reverse},
     collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet},
+    sync::Arc,
 };
 
 /// 一次放几块。
@@ -107,7 +108,9 @@ impl Lens {
     }
 
     /// 从 `eye` 看过去，画面上一点落在多高处：方块上，否则地面。
-    fn hits(&self, at: (i32, i32), eye: [f32; 3], blocks: &BTreeSet<Cell>) -> Option<f32> {
+    ///
+    /// 场地量过时按量到的高低算，落在没量过的地方就不知道多高。
+    fn hits(&self, at: (i32, i32), eye: [f32; 3], sky: &Sky) -> Option<f32> {
         const STRIDE: f32 = 0.04;
         let [x, down, z] = self.aims(at);
         if down <= 0.05 {
@@ -116,15 +119,23 @@ impl Lens {
         for i in 0.. {
             let far = i as f32 * STRIDE;
             let y = eye[1] - down * far;
-            if y <= 0.0 {
-                break;
-            }
-            let (x, z) = (eye[0] + x * far, eye[2] + z * far);
-            if blocks.contains(&spot(x.round() as i32, y as i32, z.round() as i32)) {
+            let x = (eye[0] + x * far).round() as i32;
+            let z = (eye[2] + z * far).round() as i32;
+            if y > 0.0 && sky.blocks.contains(&spot(x, y as i32, z)) {
                 return Some(y);
             }
+            let ground = match &sky.relief {
+                None => Some(0),
+                Some(relief) => relief.get(&(x, z)).copied(),
+            };
+            match ground {
+                // 低处取地面本身；高出来的可能看到的是侧面。
+                Some(h) if y <= h as f32 => return Some(if h > 0 { y } else { h as f32 }),
+                None if y <= 0.0 => return None,
+                _ => {}
+            }
         }
-        Some(0.0)
+        None
     }
 
     /// 画面上一点在低于镜头 `down` 的水平面上落在哪里：相对镜头的横与深。
@@ -138,8 +149,8 @@ impl Lens {
 ///
 /// 角色在画面里的位移加上镜头的位移才是走的路；镜头的位移由背景各小块反推。同一小块若在不同高度，
 /// 算出的路程差很多，因此从镜头照账上的方块投射过去，看它究竟落在地面还是哪一处方块上。
-/// `near` 是镜头离角色的远近，平时为 1。账上没有的水面比地面低，算出来只有一半左右，
-/// 因此看各格数得到的支持，不取平均。
+/// `near` 是镜头离角色的远近，平时为 1。场地没量过时一律当平地，水面比地面低，算出来只有
+/// 一半左右，因此看各格数得到的支持，不取平均。
 pub fn support(was: &Sky, dir: Dir, body: [(i32, i32); 2], votes: &[Vote], near: f32) -> [f32; 5] {
     let (dx, dz) = dir.delta();
     let (dx, dz) = (dx as f32, dz as f32);
@@ -150,17 +161,19 @@ pub fn support(was: &Sky, dir: Dir, body: [(i32, i32); 2], votes: &[Vote], near:
     let up = LENS.above * near + LENS.waist + was.hang.height(was.at.y);
     let eye = [was.at.x as f32 - b0[0], up, was.at.z as f32 - b0[1]];
     let sure = || votes.iter().filter(|v| v.sure > 0.5);
-    let all: f32 = sure().map(|v| v.sure.min(6.0)).sum();
     // 每一小块说角色沿推杆方向、垂直方向各走了多远。
     let went: Vec<_> = sure()
         .filter_map(|v| {
-            let down = up - LENS.hits(v.from, eye, &was.blocks)?;
+            let down = up - LENS.hits(v.from, eye, was)?;
             let (a, b) = (LENS.lands(v.from, down)?, LENS.lands(v.to, down)?);
             let x = a[0] - b[0] + b1[0] - b0[0];
             let z = a[1] - b[1] + b1[1] - b0[1];
             Some((x * dx + z * dz, x * dz + z * dx, v.sure.min(6.0)))
         })
         .collect();
+    // 不知道落在多高处的不算数；但算数的太少时，比例也不能虚高。
+    let all: f32 = sure().map(|v| v.sure.min(6.0)).sum();
+    let all = went.iter().map(|w| w.2).sum::<f32>().max(all / 2.0);
     let tally = |lean: f32| {
         let mut hits = [0.0; 5];
         for &(along, aside, weight) in &went {
@@ -287,11 +300,16 @@ pub fn cover(at: Spot, size: Size, tilt: Tilt) -> Vec<Cell> {
 pub struct Sky {
     pub blocks: BTreeSet<Cell>,
     /// 场地上原有的东西，如花草树苗，不能碰。
-    pub fixed: BTreeSet<Cell>,
+    pub fixed: Arc<BTreeSet<Cell>>,
     pub at: Spot,
+    /// 量过的地面比出发格高多少，不在里面的是没量过；`None` 时周围都当平地。
+    pub relief: Option<Arc<Relief>>,
     pub hang: Hang,
     pub hand: Hand,
 }
+
+/// 各列地面比出发格高多少。
+pub type Relief = HashMap<Column, i32>;
 
 /// 手上预览的样子。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -321,7 +339,7 @@ impl Sky {
         Ok(self.at.y)
     }
 
-    pub fn new(blocks: BTreeSet<Cell>, fixed: BTreeSet<Cell>, at: Spot) -> Self {
+    pub fn new(blocks: BTreeSet<Cell>, fixed: impl Into<Arc<BTreeSet<Cell>>>, at: Spot) -> Self {
         let hand = Hand {
             size: Size::One,
             tilt: Tilt::Flat,
@@ -332,8 +350,9 @@ impl Sky {
         };
         Self {
             blocks,
-            fixed,
+            fixed: fixed.into(),
             at,
+            relief: None,
             hang: Hang::Over,
             hand,
         }
@@ -1482,7 +1501,7 @@ mod tests {
             let votes: Vec<Vote> = (0..60)
                 .filter_map(|_| {
                     let from = (dice.roll(240) as i32, 42 + dice.roll(50) as i32);
-                    let top = LENS.hits(from, was, &sky.blocks)?;
+                    let top = LENS.hits(from, was, &sky)?;
                     let [x, z] = LENS.lands(from, up - top)?;
                     let to = shows(now, [was[0] + x, top, was[2] + z]);
                     Some(Vote {

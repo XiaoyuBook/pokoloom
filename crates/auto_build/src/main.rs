@@ -1,6 +1,7 @@
 //! `pokoloom-build`：按蓝图自动搭建，或拆除由同一蓝图搭成的建筑。
 use auto_build::{
-    air::{self, Hang, Size, Sky},
+    air::{self, Hang, Relief, Size, Sky},
+    field::{Field, Laid},
     plan::{Cell, Column, Step, Structure, World},
     rig::{Eye, Pad},
     run::{
@@ -11,7 +12,7 @@ use auto_build::{
     sight::{SLOTS, Shot},
 };
 use loom_core::blueprint::Blueprint;
-use std::{collections::BTreeSet, path::PathBuf, process::ExitCode, time::Instant};
+use std::{collections::BTreeSet, path::PathBuf, process::ExitCode, sync::Arc, time::Instant};
 
 const HELP: &str = "\
 用法：
@@ -35,7 +36,9 @@ const HELP: &str = "\
           [--device <采集设备>] [--start x,z] [--from-step n]
           [--to-step n]（只做到第 n 步之前，用于分段核对）
           [--video <文件.avi>]（边施工边录像，720p、每秒 10 帧）
-现场参数：[--start x,z]（出发格，须在建筑外）
+现场参数：[--start x,z]（出发格，须在建筑外，以建筑近侧左角为 0,0）
+          [--field <文件> --at x,z]（量好的场地，和建筑近侧左角所在的格；此时 --start
+          必填，--start 与 --avoid 都用场地坐标。障碍和没量过的格子不会飞进去）
           [--avoid \"x,z;x,z\"]（有草丛或家具、不能低飞的格）
           [--have <文件>]（现场已有的方块，[{\"x\":0,\"y\":0,\"z\":0}, …]）
 
@@ -118,6 +121,37 @@ fn fixed(args: &Args) -> Result<BTreeSet<Cell>, String> {
         .ok_or_else(|| "--avoid 应为 x,z;x,z".into())
 }
 
+/// 出发格、禁飞的格子、周围地面的高低（没量过则没有）。
+type Ground = (Column, BTreeSet<Cell>, Option<Arc<Relief>>);
+
+/// 飘浮施工的出发格与禁飞的格子，都以建筑近侧左角为原点。
+fn ground(args: &Args, s: &Structure) -> Result<Ground, String> {
+    let avoid = fixed(args)?;
+    let start = args.column("--start")?;
+    let Some(path) = args.get("--field") else {
+        if args.flag("--field") || args.flag("--at") {
+            return Err("--field 与 --at 须一起给出".into());
+        }
+        return Ok((start.unwrap_or((0, -1)), avoid, None));
+    };
+    let at = args
+        .column("--at")?
+        .ok_or("给了 --field 就要用 --at 指明建筑位置")?;
+    let start = start.ok_or("给了 --field 就要用 --start 指明角色在场地哪一格")?;
+    let text = std::fs::read_to_string(path).map_err(|e| format!("--field 不可读：{e}"))?;
+    let Laid {
+        start,
+        mut fixed,
+        relief,
+    } = Field::parse(&text)?.lay(s.cells(), at, start)?;
+    fixed.extend(avoid.into_iter().map(|c| Cell {
+        x: c.x - at.0,
+        z: c.z - at.1,
+        ..c
+    }));
+    Ok((start, fixed, Some(Arc::new(relief))))
+}
+
 /// `--have`：现场已有的方块，形如 `[{"x":0,"y":0,"z":0}]`，只补其余的。
 fn have(args: &Args) -> Result<BTreeSet<Cell>, String> {
     let Some(path) = args.get("--have") else {
@@ -136,6 +170,9 @@ fn image(args: &Args) -> Result<Shot, String> {
 }
 
 fn run(command: &str, args: &Args) -> Result<(), String> {
+    if args.flag("--field") && !command.starts_with("fly-") {
+        return Err("--field 只用于 fly-* 命令".into());
+    }
     match command {
         "plan" => {
             let s = structure(args)?;
@@ -162,8 +199,7 @@ fn run(command: &str, args: &Args) -> Result<(), String> {
         }
         "fly-plan" => {
             let s = structure_from(args, None)?;
-            let start = args.column("--start")?.unwrap_or((0, -1));
-            let fixed = fixed(args)?;
+            let (start, fixed, _) = ground(args, &s)?;
             let have = have(args)?;
             let build = air::build(&have, s.cells(), &fixed, start)?;
             let demolish = air::demolish(s.cells(), &fixed, start)?;
@@ -328,8 +364,7 @@ fn soar(
 ) -> Result<(), String> {
     let stopped =
         |what: &str, h: Halt| format!("{what}停在第 {} 步：{}。请核对现场", h.index, h.why);
-    let start = args.column("--start")?.unwrap_or((0, -1));
-    let fixed = fixed(args)?;
+    let (start, fixed, relief) = ground(args, s)?;
     let have = have(args)?;
     let build = if builds {
         air::build(&have, s.cells(), &fixed, start)?
@@ -361,6 +396,7 @@ fn soar(
         blocks = have.clone();
         let begin = Instant::now();
         let mut sky = Sky::new(blocks, fixed.clone(), at);
+        sky.relief = relief.clone();
         for &step in build.get(..from).ok_or("--from-step 超出计划")? {
             sky.apply(step)?;
         }
@@ -380,6 +416,7 @@ fn soar(
         // 单独拆除时可从中断处继续，前面各步已拆的先从账上去掉。
         let skip = if builds { 0 } else { from };
         let mut sky = Sky::new(blocks, fixed, at).under();
+        sky.relief = relief;
         for &step in demolish.get(..skip).ok_or("--from-step 超出计划")? {
             sky.apply(step)?;
         }
