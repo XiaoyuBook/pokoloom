@@ -243,6 +243,25 @@ fn a_companion_effect_does_not_hide_the_block_in_hand() {
     assert_eq!(shot.held_slot(5..6), None);
 }
 
+/// 反例：随身栏往下弯，第 5 格的底盘比第 4 格低几个像素，下半又被绿光盖住，换过去后被当成没拿起来。
+#[test]
+fn a_lit_slot_is_seen_wherever_the_bar_bends() {
+    for low in [950, 953, 956, 960] {
+        let mut canvas = Canvas::new();
+        canvas.fill(250, 880, 1300, 130, [241, 241, 243]);
+        let x = 480 + 107 * 4;
+        for (dx, dy) in (-42..=42i32).flat_map(|dx| (-42..=0i32).map(move |dy| (dx, dy))) {
+            if dx * dx + dy * dy <= 42 * 42 {
+                canvas.fill((x + dx) as u32, (low + dy) as u32, 1, 1, [255, 246, 10]);
+            }
+        }
+        let shot = canvas.shot();
+        assert!(shot.slot_lit(4), "底盘中心在 {low}");
+        assert_eq!(shot.held_slot(0..4), None);
+        assert_eq!(shot.held_slot(5..9), None);
+    }
+}
+
 /// 反例：走完一格马上敲时镜头还在跟上，直接比较会把背景移动误当成方块消失。
 #[test]
 fn a_moving_camera_alone_is_not_a_broken_block() {

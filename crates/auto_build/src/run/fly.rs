@@ -2,6 +2,7 @@
 
 use super::*;
 use crate::air::{Fly, Hang, Size, Sky, Tilt, climb_ms, hidden, lower_side, support, verdict};
+use crate::pouch::{gained, pick};
 use crate::sight::{Side, Vote};
 
 /// 右下角能力名为“电磁飘浮”。
@@ -104,6 +105,13 @@ impl Site {
             return Err("当前能力不是电磁飘浮，或尚未学习该名称".into());
         }
         if self.afloat(&shot) {
+            // 上次可能停在别的格。
+            let stay = self.holding(&shot).or(shot.selected_slot());
+            if let Some(i) = stay.and_then(|s| s.checked_sub(self.slot))
+                && (i as usize) < self.stacks.len()
+            {
+                self.active = i as usize;
+            }
             self.grip()?;
             self.resize(Size::One)?;
             self.lift(-3000)?;
@@ -603,6 +611,25 @@ impl Site {
             }
             Fly::Stamp(..) | Fly::Eat(_) => {
                 let mut said = String::new();
+                // 手上这格不够就换一格。换格要松开 ZL，预览得从头对。
+                let moved = match step {
+                    Fly::Stamp(..) => {
+                        let to = pick(&self.stacks, self.active, size.blocks())
+                            .ok_or("各格方块都不足：每格至少留一块")?;
+                        let moved = to != self.active;
+                        if moved {
+                            self.pause(beat.act + SETTLE);
+                            self.pad.release();
+                            beat.held = 0;
+                            self.reach(to)?;
+                            // 换格后仍是原来的块数，下面再按需要切换。
+                            self.resize(was.hand.size)?;
+                            said = format!("换到第 {} 格；", self.active_slot() + 1);
+                        }
+                        moved
+                    }
+                    _ => false,
+                };
                 if (size, tilt) != (was.hand.size, was.hand.tilt) {
                     let begin = Instant::now();
                     self.pause(beat.act + SETTLE);
@@ -615,51 +642,119 @@ impl Site {
                         self.turn_to(was.hand.tilt, tilt)?;
                     }
                     let turned = begin.elapsed().as_millis();
-                    said = format!("到 {waited} 毫秒收势，{sized} 换好块数，{turned} 换好方向");
+                    said += &format!("到 {waited} 毫秒收势，{sized} 换好块数，{turned} 换好方向");
                 }
                 // 重新按下 ZL，预览就从身体所在层算起。
                 let again = sky.hand.grips != was.hand.grips;
                 let off = sky.hand.off.ok_or("预览高度不明")?;
-                let taps = off - if again { 0 } else { was.hand.off.unwrap_or(0) };
-                let (button, rest, want) = match step {
-                    Fly::Eat(_) => {
-                        if self.stacks[self.active] >= STACK {
-                            return Err("这格已满，拆下的方块会进别的格，数不清".into());
-                        }
-                        (PadButton::Y, BITE, self.stacks[self.active] + 1)
+                let taps = off
+                    - if again || moved {
+                        0
+                    } else {
+                        was.hand.off.unwrap_or(0)
+                    };
+                let (button, rest) = match step {
+                    Fly::Eat(_) if self.stacks.iter().all(|&n| n >= STACK) => {
+                        return Err("各格都已满，拆下的方块会进别的格，数不清".into());
                     }
-                    _ => {
-                        let left = self.stacks[self.active].checked_sub(size.blocks());
-                        let left = left.filter(|&n| n > 0).ok_or("这格方块不足：至少留一块")?;
-                        (PadButton::A, STAMP, left)
-                    }
+                    Fly::Eat(_) => (PadButton::Y, BITE),
+                    _ => (PadButton::A, STAMP),
                 };
-                let have = self.stacks[self.active];
+                let need = size.blocks();
                 let fresh = again && beat.held > 0;
-                if self.strike(button, taps, fresh, rest, want, beat)? {
+                if self.strike(button, taps, fresh, rest, need, beat)? {
                     return Ok(said);
                 }
                 // 上一下还没收势时按 Y 会被丢掉。数量确实没变，才从头再对准同一层敲一次；
                 // 放置不重来，免得叠上去。
                 if button == PadButton::Y
-                    && self.wait_count(self.active, have, 500)?
-                    && self.strike(button, off, true, rest, want, beat)?
+                    && self.wait_same(500)?
+                    && self.strike(button, off, true, rest, need, beat)?
                 {
                     return Ok("重敲一次".into());
                 }
-                Err(format!("数量没有变成 {want}，放置或拆除没有成功"))
+                Err(format!(
+                    "数量没有按预期变化（原为 {:?}），放置或拆除没有成功",
+                    self.stacks
+                ))
             }
         }
     }
 
-    /// 按住 ZL 把预览移 `taps` 层，再按一下 `button`，返回数量是否变成了 `want`。`fresh` 时先松开重按。
+    /// 手持方块时换到第 `to` 格，方块一直拿在手里。经过的各格也是同种方块。
+    ///
+    /// 实机：松开 ZL 的同时按方向键会被吞掉，因此先歇一下；每按一次都看选中了哪格，没动才再按。
+    pub fn reach(&mut self, to: usize) -> Result<(), String> {
+        let want = self.slot + to as u32;
+        self.pad.hold(PadState::default(), 150)?;
+        for _ in 0..3 * SLOTS {
+            let shot = self
+                .until(1500, |s| {
+                    s.pouch_visible() && s.selected_slot().is_some_and(|i| s.slot_lit(i))
+                })?
+                .ok_or("换格时手里没有方块，或有对话、菜单遮挡")?;
+            let now = shot.selected_slot().expect("已核对");
+            if now == want {
+                self.active = to;
+                return self.check_stock();
+            }
+            let (key, next) = if now < want {
+                (PadButton::Right, now + 1)
+            } else {
+                (PadButton::Left, now - 1)
+            };
+            self.pad.hold(press(key), 80)?;
+            self.until(600, |s| s.selected_slot() == Some(next) && s.slot_lit(next))?;
+        }
+        Err("没有换到指定的随身栏格".into())
+    }
+
+    /// 等到各格数量与账面一致。
+    fn wait_same(&mut self, limit_ms: u64) -> Result<bool, String> {
+        let (memory, slot, want) = (self.memory.clone(), self.slot, self.stacks.clone());
+        let seen = self.until(limit_ms, |s| {
+            s.pouch_visible()
+                && (slot..)
+                    .zip(&want)
+                    .all(|(i, &n)| memory.read(&s.count_glyphs(i)) == Some(n))
+        })?;
+        Ok(seen.is_some())
+    }
+
+    /// 等拆下的一块进到某一格，记到账上。
+    fn wait_gain(&mut self, limit_ms: u64) -> Result<bool, String> {
+        // 只有一格时顺便学没见过的数字。
+        if let [n] = self.stacks[..] {
+            let done = self.wait_count(0, n + 1, limit_ms)?;
+            self.stacks[0] += u32::from(done);
+            return Ok(done);
+        }
+        let (memory, slot, was) = (self.memory.clone(), self.slot, self.stacks.clone());
+        let mut found = None;
+        let seen = self.until(limit_ms, |s| {
+            let now: Vec<_> = (slot..)
+                .take(was.len())
+                .map(|i| memory.read(&s.count_glyphs(i)))
+                .collect();
+            found = gained(&was, &now);
+            s.pouch_visible() && found.is_some()
+        })?;
+        let Some(i) = found.filter(|_| seen.is_some()) else {
+            return Ok(false);
+        };
+        self.stacks[i] += 1;
+        Ok(true)
+    }
+
+    /// 按住 ZL 把预览移 `taps` 层，再按一下 `button`，返回数量是否如期变化：按 Y 时某一格多一块，
+    /// 否则手上这格少 `need` 块。`fresh` 时先松开重按。
     fn strike(
         &mut self,
         button: PadButton,
         taps: i32,
         fresh: bool,
         (again, away): (u64, u64),
-        want: u32,
+        need: u32,
         beat: &mut Beat,
     ) -> Result<bool, String> {
         let zl = press(PadButton::Zl);
@@ -689,8 +784,11 @@ impl Site {
             step: hit + away,
             seat: beat.seat,
         };
-        let limit = if button == PadButton::Y { 1500 } else { 2500 };
-        let done = self.wait_count(self.active, want, limit + lead)?;
+        if button == PadButton::Y {
+            return self.wait_gain(1500 + lead);
+        }
+        let want = self.stacks[self.active] - need;
+        let done = self.wait_count(self.active, want, 2500 + lead)?;
         if done {
             self.stacks[self.active] = want;
         }

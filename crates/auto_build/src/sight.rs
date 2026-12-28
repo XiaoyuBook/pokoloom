@@ -145,18 +145,24 @@ impl Shot {
     }
 
     /// 指定格的黄色底盘是否点亮。格里有方块且点亮时，表示正拿在手里。
+    ///
+    /// 随身栏往下弯，各格高低差几个像素，因此上下多试几处。没亮的格里没有这种黄色。
     pub fn slot_lit(&self, slot: u32) -> bool {
         const N: i32 = 24;
         let cx = (SLOT_FIRST_X + SLOT_STEP_X * slot as i32) as f32;
-        let yellow = (0..N)
-            .filter(|i| {
-                let a = (*i as f32 * 360.0 / N as f32).to_radians();
-                let (x, y) = (cx + 40.0 * a.cos(), 950.0 + 40.0 * a.sin());
-                let [r, g, b] = self.rgb(x as i32, y as i32);
-                r > 225 && g > 200 && b < 120
-            })
-            .count();
-        yellow as i32 * 3 > N
+        let yellow = |cy: f32| {
+            (0..N)
+                .filter(|i| {
+                    let a = (*i as f32 * 360.0 / N as f32).to_radians();
+                    let (x, y) = (cx + 40.0 * a.cos(), cy + 40.0 * a.sin());
+                    let [r, g, b] = self.rgb(x as i32, y as i32);
+                    r > 225 && g > 200 && b < 120
+                })
+                .count()
+        };
+        (938..=965)
+            .step_by(3)
+            .any(|cy| yellow(cy as f32) as i32 * 3 > N)
     }
 
     /// 指定各格中，方块正拿在手里的那一格。
