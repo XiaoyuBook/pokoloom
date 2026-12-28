@@ -1,6 +1,23 @@
 //! 施工录像：把采集画面写成 Motion JPEG 的 AVI，常见播放器都能直接打开。
 
+use jpeg_encoder::{ColorType, Encoder, SamplingFactor};
 use std::io::{self, Seek, SeekFrom, Write};
+use vision_ops::pixel::RgbaImage;
+
+/// 压成一帧。色度须减半采样（4:2:0）：Windows 自带的解码器遇到 4:4:4 会把颜色读串行。
+pub fn still(image: &RgbaImage) -> Option<Vec<u8>> {
+    let (width, height) = (
+        image.width().try_into().ok()?,
+        image.height().try_into().ok()?,
+    );
+    let mut jpeg = Vec::new();
+    let mut encoder = Encoder::new(&mut jpeg, 80);
+    encoder.set_sampling_factor(SamplingFactor::F_2_2);
+    encoder
+        .encode(image.bytes(), width, height, ColorType::Rgba)
+        .ok()?;
+    Some(jpeg)
+}
 
 /// 单个文件的上限，留在各播放器都认的 2 GB 以内。
 const FULL: u64 = 1_900_000_000;
@@ -148,6 +165,20 @@ mod tests {
 
     fn word(file: &[u8], at: usize) -> usize {
         u32::from_le_bytes(file[at..at + 4].try_into().unwrap()) as usize
+    }
+
+    #[test]
+    fn colour_is_stored_the_way_players_expect() {
+        let image = RgbaImage::new(32, 16, [40, 90, 200, 255].repeat(32 * 16)).unwrap();
+        let jpeg = still(&image).unwrap();
+        // 帧头里依次是：标记、长度、位深、高、宽、分量数，再是各分量的编号、采样、量化表。
+        let head = jpeg.windows(2).position(|w| w == [0xff, 0xc0]).unwrap();
+        let sampling = [11, 14, 17].map(|i| jpeg[head + i]);
+        assert_eq!(sampling, [0x22, 0x11, 0x11]);
+        let back = vision_ops::pixel::decode_image(&jpeg).unwrap();
+        for (got, want) in back.bytes()[..3].iter().zip([40u8, 90, 200]) {
+            assert!(got.abs_diff(want) < 6, "{got} {want}");
+        }
     }
 
     #[test]

@@ -1,6 +1,9 @@
 //! 按键与视频装置：独立线程按固定间隔续发当前按键，视频侧只交出动作之后采到的新画面。
 
-use crate::{film::Film, sight::Shot};
+use crate::{
+    film::{self, Film},
+    sight::Shot,
+};
 use input_port::{
     manual::{Buttons, PadButton, PadState, Snapshot, StickPosition},
     port::{DeviceKind, InputPort, SharedOptions},
@@ -325,7 +328,7 @@ impl Eye {
                     Ok(Some(raw)) => {
                         let jpg = Shot::from_raw(&raw)
                             .and_then(|s| s.image().resize_box(FILM.0, FILM.1).ok())
-                            .and_then(|i| vision_ops::pixel::encode_jpeg(&i, 75).ok());
+                            .and_then(|i| film::still(&i));
                         if let Some(jpg) = jpg
                             && !film.push(raw.captured_at_ms, &jpg)?
                         {
