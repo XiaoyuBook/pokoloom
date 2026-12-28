@@ -26,7 +26,9 @@ const USAGE: &str = "用法：pokoloom-scan stitch <清单.json> <照片目录> 
   --scale N               俯视图每格多少像素，默认 32
   --lens 焦距,俯角,离地,角色高   镜头已知时不再求
   --probe \"x,z;x,z\"       打印这些格在各个高度有几张照片对得上
-  --truth \"x,z,高;...\"    与贴地实测的高度对照";
+  --truth \"x,z,高;...\"    与贴地实测的高度对照
+  --tune 0                不按花样细调各张照片的位置和镜头
+  --pairs 高              配合 --probe，打印这个高度上照片两两有多像";
 
 /// 一次扫描拍下的照片清单。
 #[derive(Deserialize)]
@@ -69,6 +71,10 @@ struct Options {
     field: Option<PathBuf>,
     out: Option<PathBuf>,
     views: Option<PathBuf>,
+    /// 探查时另打印这个高度上两两的相像程度。
+    pairs: Option<i32>,
+    /// 不按花样细调位置和镜头。
+    plain: bool,
     lens: Option<(Lens, f64)>,
     probe: Vec<(i32, i32)>,
     truth: Vec<(i32, i32, i32)>,
@@ -101,6 +107,8 @@ fn options(args: &[String]) -> Result<Options, String> {
             "--field" => o.field = Some(value.into()),
             "--out" => o.out = Some(value.into()),
             "--views" => o.views = Some(value.into()),
+            "--tune" => o.plain = value == "0",
+            "--pairs" => o.pairs = Some(numbers::<i32>(value, 1)?[0]),
             "--lens" => {
                 let v = numbers::<f64>(value, 4)?;
                 o.lens = Some((
@@ -191,6 +199,7 @@ fn write_views(
         ("up1", 1, false),
         ("up2", 2, false),
         ("down1", -1, false),
+        ("down2", -2, false),
         ("mud", 0, true),
     ] {
         let (w, h, bytes) = top_view(frames, &fit.lens, &fit.eyes, area, scale, level, mud);
@@ -301,15 +310,71 @@ fn main() -> Result<(), String> {
     let fit = solve(&frames, o.lens)?;
     show_fit(&frames, &fit);
     let area = o.area.unwrap_or_else(|| Area::around(&frames));
+    let (frames, fit) = if !o.plain {
+        let wide = Area::around(&frames);
+        let tuned = stereo::tune(&frames, &fit, &wide);
+        println!(
+            "按花样细调位置和镜头：用了 {} 格，相像程度 {:.3} → {:.3}",
+            tuned.anchors, tuned.before, tuned.after
+        );
+        show_fit(&frames, &tuned.fit);
+        let usable = tuned.usable();
+        for ((f, e), ok) in frames.iter().zip(&tuned.each).zip(&usable) {
+            if !ok {
+                println!(
+                    "  角色在 {:?} 的照片与其余照片对不上（相像 {e:.2}），不用",
+                    f.cell
+                );
+            }
+        }
+        let mut fit = tuned.fit;
+        let mut keep = usable.iter();
+        fit.eyes.retain(|_| *keep.next().expect("一张一个"));
+        let mut keep = usable.iter();
+        fit.nudge.retain(|_| *keep.next().expect("一张一个"));
+        let frames: Vec<Frame> = frames
+            .into_iter()
+            .zip(&usable)
+            .filter_map(|(f, ok)| ok.then_some(f))
+            .collect();
+        (frames, fit)
+    } else {
+        (frames, fit)
+    };
     for &cell in &o.probe {
         print!("{cell:?} 各层 对得上/有花样/相像：");
         for h in stereo::LEVELS {
             let l = stereo::level(&frames, &fit.lens, &fit.eyes, cell, h);
             if l.agree > 0 {
-                print!("  {}:{}/{}/{:.2}", h + o.base, l.agree, l.views, l.score);
+                print!(
+                    "  {}:{}/{}/{:.2}[{:.0}x{:.0}]",
+                    h + o.base,
+                    l.agree,
+                    l.views,
+                    l.score,
+                    l.spread.0,
+                    l.spread.1
+                );
             }
         }
         println!();
+        if let Some(level) = o.pairs {
+            let tiles: Vec<_> = frames
+                .iter()
+                .zip(&fit.eyes)
+                .enumerate()
+                .filter_map(|(n, (f, e))| {
+                    stereo::tile(f, &fit.lens, *e, cell, f64::from(level - o.base), n)
+                })
+                .collect();
+            for a in &tiles {
+                print!("    {:?} 起伏 {:.1}：", frames[a.view].cell, a.rough);
+                for b in &tiles {
+                    print!(" {:3.0}", stereo::alike(a, b) * 100.0);
+                }
+                println!();
+            }
+        }
     }
     let reading = read(&frames, &fit, area);
     println!(
