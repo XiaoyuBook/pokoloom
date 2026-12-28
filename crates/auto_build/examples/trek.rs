@@ -12,6 +12,9 @@
 //!   shot:名称         存一张画面
 //!   wait:毫秒         松着键等
 //!   pitch:毫秒        镜头俯角先推到头，再往回推这么久；每次启动默认做一次 pitch:500
+//!                     不发 pitch 时程序自己管：升高之后 go / to 用垂直俯视（pitch:0），
+//!                     locate / feel / land 之前换回 pitch:500。发过一次 pitch 之后全由脚本自己管。
+//!                     要在高处用斜的镜头拍照，就在 shot 之前自己发 pitch:500。
 //!   yaw:毫秒 / yawl:毫秒  镜头向右 / 向左水平转；转过之后方向键对应的东南西北跟着变，账要自己换算
 //!   land              解除变身
 
@@ -41,7 +44,17 @@ struct Run<'a> {
     /// 贴地量高差时脚下这格的高度，以及同方向上一步背景移了多少。
     level: Option<i32>,
     pace: Option<(Way, i32)>,
+    /// 镜头俯角现在是 `pitch` 的多少毫秒；`auto` 为假时由脚本自己管，程序不再替它换。
+    view: u64,
+    auto: bool,
+    /// 这次运行里净升了多少毫秒。大于零才算在高处。
+    aloft: i64,
 }
+
+/// 赶路用的俯角：推到头垂直往下看。这是硬限位，每次都一样；实机上这样走没有出过“看不准”。
+const VIEW_DOWN: u64 = 0;
+/// 认格、量高差用的俯角，认格的标定是按它做的。
+const VIEW_SLANT: u64 = 500;
 
 /// 量高差的标定：升一回合几层、降一层背景移几像素。
 const RISE_LAYERS: f32 = 1.0;
@@ -59,6 +72,15 @@ fn pair(arg: &str) -> Result<(i32, i32), String> {
 impl Run<'_> {
     /// 升或降，然后松着键等镜头停稳。镜头还在上下回正时走下一步，背景的移动会被当成走了一格：
     /// 实机有过一次，往返后差出一格。
+    /// 把俯角换成 `ms`；脚本自己发过 pitch 之后不再替它换。
+    fn look(&mut self, ms: u64) -> Result<(), String> {
+        if self.auto && self.view != ms {
+            self.site.pitch(ms)?;
+            self.view = ms;
+        }
+        Ok(())
+    }
+
     fn lift(&mut self, ms: i64) -> Result<(i32, i32), String> {
         let shift = self.site.lift(ms)?;
         self.site.pad.hold(PadState::default(), SETTLE_MS)?;
@@ -136,6 +158,11 @@ impl Run<'_> {
                 .filter(|&n| n <= 3000)
                 .ok_or(format!("毫秒数无效：{op}"))
         };
+        match name {
+            "go" | "to" if self.aloft > 0 => self.look(VIEW_DOWN)?,
+            "locate" | "feel" | "land" => self.look(VIEW_SLANT)?,
+            _ => {}
+        }
         Ok(match name {
             "locate" => {
                 let blocks = BTreeSet::new();
@@ -239,10 +266,21 @@ impl Run<'_> {
                 let (east, south) = pair(arg)?;
                 self.walk("to", Spot::new(east, south))?
             }
-            "rise" => format!("背景平移 {:?}", self.lift(i64::from(ms()?))?),
-            "sink" => format!("背景平移 {:?}", self.lift(-i64::from(ms()?))?),
+            "rise" => {
+                let by = i64::from(ms()?);
+                self.aloft += by;
+                format!("背景平移 {:?}", self.lift(by)?)
+            }
+            "sink" => {
+                let by = i64::from(ms()?);
+                self.aloft = (self.aloft - by).max(0);
+                format!("背景平移 {:?}", self.lift(-by)?)
+            }
             "pitch" => {
-                self.site.pitch(u64::from(ms()?))?;
+                let to = u64::from(ms()?);
+                self.site.pitch(to)?;
+                self.view = to;
+                self.auto = false;
                 String::new()
             }
             "yaw" => {
@@ -289,6 +327,9 @@ fn run() -> Result<(), String> {
             steps: 0,
             level: None,
             pace: None,
+            view: VIEW_SLANT,
+            auto: true,
+            aloft: 0,
         };
         for (i, op) in ops.iter().enumerate() {
             let begin = Instant::now();

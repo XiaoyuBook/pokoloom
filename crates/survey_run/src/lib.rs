@@ -7,5 +7,6 @@ pub mod bridge;
 pub mod check;
 pub mod energy;
 pub mod model;
+pub mod relocate;
 pub mod scan;
 pub mod trek;
