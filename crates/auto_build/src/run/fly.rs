@@ -115,7 +115,10 @@ impl Site {
             }
             self.grip()?;
             self.resize(Size::One)?;
-            self.lift(-3000)?;
+            // 默认先降到地面，从已知高度开始；停在没量过的地面上空时不能盲降，由环境变量关掉。
+            if std::env::var_os("POKOLOOM_KEEP_HEIGHT").is_none() {
+                self.lift(-3000)?;
+            }
             self.settle()?;
             return self.check_stock();
         }
@@ -530,6 +533,13 @@ impl Site {
         self.pad.hold(right(0, -1000), 1000)?;
         self.pad.hold(PadState::default(), 60)?;
         self.pad.hold(right(0, 1000), ms)?;
+        self.pad.hold(PadState::default(), 300)
+    }
+
+    /// 把镜头水平转一段：`ms` 为正向右推右摇杆，为负向左。转多少度要看画面核对，不靠时长保证。
+    pub fn yaw(&mut self, ms: i64) -> Result<(), String> {
+        let push = if ms > 0 { 1000 } else { -1000 };
+        self.pad.hold(right(push, 0), ms.unsigned_abs())?;
         self.pad.hold(PadState::default(), 300)
     }
 

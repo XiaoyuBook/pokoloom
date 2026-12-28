@@ -11,6 +11,8 @@
 //!   rise:毫秒 sink:毫秒   升、降
 //!   shot:名称         存一张画面
 //!   wait:毫秒         松着键等
+//!   pitch:毫秒        镜头俯角先推到头，再往回推这么久；每次启动默认做一次 pitch:500
+//!   yaw:毫秒 / yawl:毫秒  镜头向右 / 向左水平转；转过之后方向键对应的东南西北跟着变，账要自己换算
 //!   land              解除变身
 
 use auto_build::{
@@ -239,6 +241,18 @@ impl Run<'_> {
             }
             "rise" => format!("背景平移 {:?}", self.lift(i64::from(ms()?))?),
             "sink" => format!("背景平移 {:?}", self.lift(-i64::from(ms()?))?),
+            "pitch" => {
+                self.site.pitch(u64::from(ms()?))?;
+                String::new()
+            }
+            "yaw" => {
+                self.site.yaw(i64::from(ms()?))?;
+                String::new()
+            }
+            "yawl" => {
+                self.site.yaw(-i64::from(ms()?))?;
+                String::new()
+            }
             "wait" => {
                 self.site.pad.hold(PadState::default(), u64::from(ms()?))?;
                 String::new()
