@@ -183,6 +183,63 @@ describe("打开文件", () => {
     expect(paper().queryByText(/仍显示/)).toBeNull();
   });
 
+  it("换了一份蓝图以后，不再提上一份没有新建成", async () => {
+    desktop(FURNITURE, { close_blueprint: crash, open_blueprint: () => opened(GROUND) });
+    await start();
+    const form = await askForNew();
+    await submit(form);
+    expect(await paper().findByText(/没有新建/)).toBeTruthy();
+    await press("取消");
+    await press("换一份蓝图");
+    await waitFor(() => expect(ticket("plan").textContent).toMatch(/^100件/));
+    expect(paper().queryByText(/没有新建/)).toBeNull();
+  });
+
+  it("没能恢复上次的内容：只打开蓝图时仍写明，打开了素材目录才不再提", async () => {
+    desktop(EMPTY, { restore_recent: crash, open_blueprint: () => opened(ORPHAN), open_catalog: () => opened(FURNITURE) });
+    await start();
+    expect(await screen.findByText(/没有恢复上次打开的内容/)).toBeTruthy();
+    await press("打开蓝图");
+    await waitFor(() => expect(ticket("plan").textContent).toContain("还缺素材目录"));
+    expect(paper().getByText(/没有恢复上次打开的内容/)).toBeTruthy();
+    await press("打开素材目录");
+    await waitFor(() => expect(ticket("plan").textContent).not.toContain("还缺素材目录"));
+    expect(paper().queryByText(/没有恢复上次打开的内容/)).toBeNull();
+  });
+
+  it.each<[string, () => unknown, string]>([
+    ["文件有问题", () => ({ status: "failed", failure: { fileName: "坏.json", code: "invalid_json", detail: "第 3 行" } }), "invalid_json：第 3 行"],
+    ["后端没有响应", crash, "Error: 内部错误"],
+  ])("没有打开时，技术信息里写着具体的原因，反馈时能抄下来：%s", async (_, reply, detail) => {
+    desktop(FURNITURE, { open_blueprint: reply });
+    await start();
+    await openLetter("plan");
+    await press("换一份蓝图");
+    const summary = await paper().findByText("技术信息");
+    expect(summary.closest("details")!.querySelector("code")!.textContent).toBe(detail);
+  });
+
+  it("正在选文件或保存时，信纸上写明在做什么，新建、保存和打开都不能点", async () => {
+    const [choosing, packing, saving] = [pending(), pending(), pending()];
+    desktop(FURNITURE, { open_catalog: choosing.reply, open_asset_pack: packing.reply, save_blueprint: saving.reply });
+    await start();
+    await openLetter("plan");
+    const cover = () => within(letter()!.querySelector("header")!).getByRole("status").textContent;
+    const stopped = () => paper().getAllByRole<HTMLButtonElement>("button").filter((one) => one.disabled).map((one) => one.textContent);
+    expect([cover(), ...stopped()]).toEqual(["已保存"]);
+    await press("换一份素材目录");
+    expect([cover(), ...stopped()]).toEqual(["已保存", "保存", "新建", "换一份蓝图", "正在打开…", "选择素材包文件夹"]);
+    await choosing.finish(CANCELLED);
+    await press("选择素材包文件夹");
+    expect([cover(), ...stopped()]).toEqual(["已保存", "保存", "新建", "换一份蓝图", "换一份素材目录", "正在打开…"]);
+    await packing.finish(null);
+    edit();
+    await press("保存");
+    expect([cover(), ...stopped()]).toEqual(["正在保存…", "正在保存…", "新建", "正在保存…", "正在保存…", "选择素材包文件夹"]);
+    await saving.finish(CANCELLED);
+    expect([cover(), ...stopped()]).toEqual(["有未保存的改动"]);
+  });
+
   it("对话框打开期间不能再开一个", async () => {
     const dialog = pending();
     const { names } = desktop(EMPTY, { open_blueprint: dialog.reply });
@@ -299,6 +356,15 @@ describe("出了问题，写着原因的信纸自己翻出来", () => {
     expect(ticket("plan").getAttribute("aria-expanded")).toBe("true");
   });
 
+  it("自己翻出来的信纸收起后，焦点在票签上，用键盘的人接着用得了", async () => {
+    desktop(EMPTY, { restore_recent: crash });
+    await start();
+    expect(await screen.findByText(/没有恢复上次打开的内容/)).toBeTruthy();
+    await userEvent.keyboard("{Escape}");
+    expect(letter()).toBeNull();
+    expect(document.activeElement).toBe(ticket("plan"));
+  });
+
   it("启动时后端没有响应，打开软件就看到原因", async () => {
     desktop(EMPTY, { get_snapshot: crash });
     await start();
@@ -329,6 +395,15 @@ describe("出了问题，写着原因的信纸自己翻出来", () => {
     expect(await paper().findByText("不是有效的 JSON 文件")).toBeTruthy();
   });
 
+  it("正在填新建规划时，打开的蓝图不能在岛上编辑，也说明原因", async () => {
+    desktop(CATALOG, { open_blueprint: () => opened(BLOCKED) });
+    await start();
+    await askForNew();
+    await userEvent.click(ring());
+    expect(await screen.findByText("这份蓝图不能在岛上编辑")).toBeTruthy();
+    expect(paper().queryByRole("form")).toBeNull();
+  });
+
   it("正在填新建规划时换成了别的蓝图，表单就收起来，再换一份也不会又自己出来", async () => {
     let next = BLOCKED;
     desktop(CATALOG, { open_blueprint: () => opened(next) });
@@ -356,11 +431,35 @@ describe("出了问题，写着原因的信纸自己翻出来", () => {
     expect(await paper().findByText("磁盘空间不足")).toBeTruthy();
   });
 
+  it("新建的是空白平台时，信纸和岛上都这样写，不叫我的岛", async () => {
+    desktop(CATALOG, { close_blueprint: () => CATALOG });
+    await start();
+    const form = await askForNew();
+    await userEvent.click(within(form).getByRole("radio", { name: /空白平台/ }));
+    await submit(form);
+    await waitFor(() => expect(paper().queryByRole("form")).toBeNull());
+    expect(paper().getByRole("heading", { level: 2 }).textContent).toBe("空白平台");
+    expect(screen.getByRole("region", { name: "空白平台" })).toBeTruthy();
+    expect(document.body.textContent).not.toContain("我的岛");
+  });
+
   it("新建没有成功时说明原因", async () => {
     desktop(FURNITURE, { close_blueprint: crash });
     await start();
     await submit(await askForNew());
     expect(await paper().findByText(/桌面后端没有响应/)).toBeTruthy();
+  });
+
+  it("新建没有成功时，信纸已经收起了也会翻出来", async () => {
+    let fail!: (error: unknown) => void;
+    desktop(FURNITURE, { close_blueprint: () => new Promise((_, reject) => (fail = reject)) });
+    await start();
+    await submit(await askForNew());
+    await closeLetter();
+    expect(letter()).toBeNull();
+    await act(async () => fail(new Error("内部错误")));
+    expect(await screen.findByText(/桌面后端没有响应/)).toBeTruthy();
+    expect(letter()).not.toBeNull();
   });
 
   it("蓝图不能在岛上编辑，新建又没有成功时，也说明原因", async () => {
@@ -515,6 +614,14 @@ describe("校验结果", () => {
     expect(paper().getByText("保存成文件后，这里会有校验结果、平面图和材料数量。")).toBeTruthy();
   });
 
+  it("还没有蓝图文件时，信纸封面上也写还没有保存，不写已保存", async () => {
+    desktop(CATALOG);
+    await start();
+    await openLetter("plan");
+    expect(paper().getByText("还没有保存成文件")).toBeTruthy();
+    expect(paper().queryByText("已保存")).toBeNull();
+  });
+
   it("岛上有没保存的改动时，写明结论说的是文件里的内容", async () => {
     desktop(FURNITURE);
     await start();
@@ -534,6 +641,17 @@ describe("校验结果", () => {
     await showPlan(plan);
     expect(paper().getByText("79,228,162,458,924,105,385,300,197,375")).toBeTruthy();
     expect(paper().getByRole("img", { name: /第 0 层/ })).toBeTruthy();
+  });
+
+  it("同类错误正好全列出来了，就不说另有几处", async () => {
+    const errors = Array.from({ length: 20 }, (_, i) => ({ code: "out_of_bounds", path: `entities[${i}]`, detail: "" }));
+    const check = { ...broken.check, errors, errorCount: 20 };
+    desktop(refused({ ...broken, check }, (file) => void (file.entities[0]!.at.width_x = 50)));
+    await start();
+    await openSheet("drawing");
+    expect(paper().getByText("发现 20 处错误")).toBeTruthy();
+    expect(letter()!.querySelectorAll(".pl-app-problem li")).toHaveLength(20);
+    expect(paper().queryByText(/另有|只列出前/)).toBeNull();
   });
 
   it("同类错误太多时只列一部分，写明的处数与列出的一致", async () => {
@@ -624,6 +742,14 @@ describe("平面图", () => {
     }
     // 裁的只是图，范围照实写。
     expect(paper().getByText("160 × 64 × 160 格")).toBeTruthy();
+  });
+
+  it("只有一个方向裁掉了空白，也写明只画出有东西的一片", async () => {
+    await showPlan(planOf([part({ min: [0, 0, 80], size: [160, 1, 40] })], { bounds: ISLAND }));
+    const [x, z] = range();
+    expect(x).toEqual([0, 160]);
+    expect(z![1] - z![0]).toBeLessThan(160);
+    expect(paper().getByText(/只画出有东西的这一片/)).toBeTruthy();
   });
 
   it("东西铺满整个范围时不裁，也不说只画了一片", async () => {
@@ -812,6 +938,14 @@ describe("材料和明细", () => {
     expect(paper().getByText("内容较多，只画出前 500 处，共 1,345 处。")).toBeTruthy();
   });
 
+  it("明细里角度是 0 也写出来，目录里没有名字的写编号", async () => {
+    await showPlan(planOf([part({ rotationDeg: 0 }), part({ label: "认不出的", name: null, placeableId: "furn_unknown", rotationDeg: 90 })]));
+    const rows = within(paper().getByRole("region", { name: "蓝图明细" })).getAllByRole("row").slice(1);
+    const cells = rows.map((row) => within(row).getAllByRole("cell").map((cell) => cell.textContent));
+    expect(cells.map((row) => row.at(-1))).toEqual(["0°", "90°"]);
+    expect(cells.map((row) => row[1])).toEqual(["旋转长椅", "furn_unknown"]);
+  });
+
   it("全都列出来了，就不说只列了一部分", async () => {
     await showPlan(furniture.blueprint as unknown as BlueprintView);
     const rows = paper().getByRole("region", { name: "蓝图明细" }).querySelectorAll("tbody tr");
@@ -964,6 +1098,26 @@ describe("素材目录", () => {
     expect(paper().getByText(`${wanted.length} 个结果`)).toBeTruthy();
   });
 
+  it("没有分类的条目选「未分类」找得到；打分类的名字、不管大小写都查得到", async () => {
+    const changed = entries.map((e, i) => (i < 2 ? { ...e, category: null, name: `${e.name} DX` } : e));
+    desktop(snapshot({ ...furniture, catalog: { ...furniture.catalog, entries: changed } }, furnitureFile));
+    await start();
+    await openSheet("catalog");
+    const category = paper().getByRole("combobox", { name: "分类" });
+    await userEvent.selectOptions(category, within(category).getByRole("option", { name: "未分类（2）" }));
+    expect(paper().getByText("2 个结果")).toBeTruthy();
+    await userEvent.selectOptions(category, within(category).getByRole("option", { name: "全部" }));
+    for (const [words, name, total] of [
+      ["料理", /田园浓汤/, entries.filter((e) => `${e.name}${e.category}`.includes("料理")).length],
+      ["dx", /红砖方块 DX/, 2],
+    ] as const) {
+      await userEvent.clear(search());
+      await userEvent.type(search(), words);
+      expect(paper().getByText(`${total} 个结果`)).toBeTruthy();
+      expect(paper().getByRole("rowheader", { name })).toBeTruthy();
+    }
+  });
+
   it("只看可摆放的，数目与封面上写的一致", async () => {
     desktop(FURNITURE);
     await start();
@@ -975,6 +1129,47 @@ describe("素材目录", () => {
     expect(paper().queryByText("不可摆放")).toBeNull();
     const cover = paper().getByText(/种可摆放物件/).textContent;
     expect(cover).toContain(`${placeable} 种可摆放物件，${entries.length - placeable} 种物品`);
+  });
+
+  it("往下翻过以后，行号仍对得上；换了查找词、分类或勾选，都从第一条看起", async () => {
+    const many = Array.from({ length: 300 }, (_, i) => ({ ...entries[0]!, id: `item_${i + 1}`, category: i < 200 ? "多的" : "少的" }));
+    desktop(snapshot({ ...furniture, catalog: { ...furniture.catalog, entries: many } }, furnitureFile));
+    await start();
+    await openSheet("catalog");
+    const region = () => paper().getByRole("region", { name: "素材条目" });
+    const down = () => {
+      region().scrollTop = 53 * 100;
+      fireEvent.scroll(region());
+    };
+    for (const change of [
+      () => userEvent.type(search(), "item"),
+      () => userEvent.selectOptions(paper().getByRole("combobox", { name: "分类" }), "多的"),
+      () => userEvent.click(paper().getByRole("checkbox", { name: "只看可摆放" })),
+    ]) {
+      down();
+      const first = region().querySelector("tbody code")!;
+      const nth = Number(first.textContent.replace("item_", ""));
+      expect(nth).toBeGreaterThan(50);
+      // 第一行是表头。
+      expect(first.closest("tr")!.getAttribute("aria-rowindex")).toBe(String(nth + 1));
+      await change();
+      expect(region().scrollTop).toBe(0);
+    }
+  });
+
+  it("能不能自动施工照实写：样本只供离线测试，实机核验过的才算开放，没开放的写未开放", async () => {
+    const [sample, checked, closed] = entries.filter((e) => e.placeable !== null);
+    const placeable = (e: (typeof entries)[number], patch: object) => ({ ...e, placeable: { ...e.placeable!, ...patch } });
+    const three = [
+      placeable(sample!, { autoBuildSupported: true, verification: "sample_declared" }),
+      placeable(checked!, { autoBuildSupported: true, verification: "hardware_l4" }),
+      placeable(closed!, { autoBuildSupported: false, verification: "hardware_l4" }),
+    ];
+    desktop(snapshot({ ...furniture, catalog: { ...furniture.catalog, entries: three } }, furnitureFile));
+    await start();
+    await openSheet("catalog");
+    const rows = within(paper().getByRole("region", { name: "素材条目" })).getAllByRole("row").slice(1);
+    expect(rows.map((row) => within(row).getAllByRole("cell").at(-1)!.textContent)).toEqual(["仅离线测试", "数据已开放", "未开放"]);
   });
 
   it("换了素材目录，从头开始查找", async () => {
@@ -1064,6 +1259,18 @@ describe("素材包图标", () => {
     fireEvent.scroll(region());
   };
   const lost = { kind: "pack", ...failed("我的图标", "pack_not_readable") } as const;
+
+  it("选上以后素材包又读不出来，信纸上说明原因", async () => {
+    let reads = 0;
+    const readOnce = (args: Record<string, unknown>) => {
+      if (++reads > 1) throw "pack_not_readable";
+      return read(args);
+    };
+    desktop(many, { restore_recent: () => restored({ pack: 3 }), read_asset_pack_file: readOnce });
+    await start();
+    await openLetter("plan");
+    expect(await paper().findByText(/^素材包没有载入：素材包文件夹打不开/)).toBeTruthy();
+  });
 
   it("恢复上次的素材包，只读取看得见的图标，收起后全部释放", async () => {
     const { calls } = desktop(many, { restore_recent: () => restored({ pack: 3 }), read_asset_pack_file: read });
@@ -1264,6 +1471,71 @@ describe("素材包图标", () => {
     expect(paper().queryByText("素材包文件夹打不开")).toBeNull();
   });
 
+  it.each([
+    ["素材目录", EMPTY, "open_catalog"],
+    ["蓝图", CATALOG, "open_blueprint"],
+  ] as const)("正在选文件时，票签上的圈不能再点：%s", async (_, now, command) => {
+    const dialog = pending();
+    desktop(now, { [command]: dialog.reply });
+    await start();
+    const mark = () => ring() as HTMLButtonElement;
+    expect(mark().disabled).toBe(false);
+    await userEvent.click(mark());
+    expect(mark().disabled).toBe(true);
+    await dialog.finish(CANCELLED);
+    expect(mark().disabled).toBe(false);
+  });
+
+  it("上次的还没读完，自己先打开了一份目录，就不再说正在打开上次的", async () => {
+    const late = pending();
+    desktop(EMPTY, { restore_recent: late.reply, open_catalog: () => opened(CATALOG) });
+    await launchEarly();
+    await openLetter("plan");
+    expect(paper().getByText(/正在打开上次的素材目录/)).toBeTruthy();
+    await press("打开素材目录");
+    expect(await paper().findByText(furniture.catalog.fileName)).toBeTruthy();
+    expect(paper().queryByText(/正在打开上次的素材目录/)).toBeNull();
+    await late.finish(restored({}));
+  });
+
+  it("本来没有素材包时，没有选成也不说仍使用原来的", async () => {
+    let reply: () => unknown = () => null;
+    desktop(FURNITURE, { open_asset_pack: () => reply() });
+    await start();
+    await openLetter("plan");
+    await press("选择素材包文件夹");
+    expect(await paper().findByText(/没有选择文件夹/)).toBeTruthy();
+    expect(paper().queryByText(/原来的素材包/)).toBeNull();
+    reply = crash;
+    await press("选择素材包文件夹");
+    expect(await paper().findByText("桌面后端没有响应")).toBeTruthy();
+    expect(paper().queryByText(/原来的素材包/)).toBeNull();
+  });
+
+  it("正在做别的文件操作时，也不能停用素材包", async () => {
+    const dialog = pending();
+    desktop(many, {
+      restore_recent: () => restored({ pack: 3 }),
+      read_asset_pack_file: read,
+      open_blueprint: dialog.reply,
+    });
+    await start();
+    await openLetter("plan");
+    await paper().findByText("测试图标");
+    expect(button("停用素材包").disabled).toBe(false);
+    await press("打开蓝图");
+    expect(button("停用素材包").disabled).toBe(true);
+    await dialog.finish(CANCELLED);
+    expect(button("停用素材包").disabled).toBe(false);
+  });
+
+  it("什么都还没打开时，信纸上不写岛的名字", async () => {
+    desktop(EMPTY);
+    await start();
+    await openLetter("plan");
+    expect(paper().getByRole("heading", { level: 2 }).textContent).toBe("蓝图和素材目录");
+  });
+
   it("晚到的素材目录会显示出来", async () => {
     const late = pending();
     let now = EMPTY;
@@ -1301,6 +1573,26 @@ describe("素材包图标", () => {
     expect(snapshots()).toBe(before);
     expect(ticket("plan").textContent).toMatch(/^0件.*改动没保存$/);
     expect(document.querySelector(".pl-island .pl-status")!.textContent).toContain("还没放东西，改动没保存");
+  });
+
+  it("正在取恢复出来的蓝图时，用户又打开了别的目录，晚到的那份不得换掉它", async () => {
+    const late = pending();
+    const slow = pending();
+    let now: unknown = EMPTY;
+    let asked = 0;
+    desktop(EMPTY, {
+      restore_recent: late.reply,
+      get_snapshot: () => (++asked === 2 ? slow.reply() : now),
+      open_catalog: () => opened((now = CATALOG) as Snapshot),
+    });
+    await launchEarly();
+    await late.finish(restored({ catalog: true, blueprint: true }));
+    expect(asked).toBe(2);
+    await userEvent.click(ring());
+    await waitFor(() => expect(ticket("plan").textContent).toMatch(/^0件.*还没有保存成文件$/));
+    await slow.finish(FURNITURE);
+    await settle();
+    expect(ticket("plan").textContent).toMatch(/^0件.*还没有保存成文件$/);
   });
 
   it("旧素材包清单还在读取时用户换了包，晚到的旧包不得盖住新选的", async () => {

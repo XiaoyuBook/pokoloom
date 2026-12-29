@@ -1,3 +1,4 @@
+import { emit } from "@tauri-apps/api/event";
 import { EditorSession, readCatalog, vec } from "@pokoloom/island-editor/core";
 import type { ControllerClient } from "@pokoloom/virtual-gamepad";
 import { MockControllerClient } from "@pokoloom/virtual-gamepad/mock";
@@ -184,6 +185,17 @@ describe("岛上的规划", () => {
     expect(leaves()).toBe(true);
   });
 
+  it("关闭保护没有启动起来时也提醒，并拦住刷新", async () => {
+    desktop(FURNITURE, {
+      begin_close_session: () => {
+        throw new Error("断开");
+      },
+    });
+    await begin();
+    expect(await screen.findByText(/暂时不能确认改动有没有保存/)).toBeTruthy();
+    expect(leaves()).toBe(false);
+  });
+
   it("只在有未保存的改动时拦住刷新", async () => {
     desktop(FURNITURE, { save_blueprint: () => SAVED });
     await begin();
@@ -194,6 +206,22 @@ describe("岛上的规划", () => {
     await click("保存");
     await within(letter()!).findByText("已保存");
     expect(leaves()).toBe(true);
+  });
+
+  it("关窗口时后端来问有没有没保存的改动，照岛上此刻的样子回答", async () => {
+    const { calls } = desktop(FURNITURE, { confirm_close_state: () => undefined, save_blueprint: () => SAVED });
+    /** 后端问一次，界面答的是什么。 */
+    const asked = async (token: number) => {
+      await act(() => emit("pokoloom://close-check", { token }));
+      return calls.filter(([name]) => name === "confirm_close_state").at(-1)?.[1];
+    };
+    await begin();
+    expect(await asked(1)).toMatchObject({ token: 1, epoch: 1, unsaved: false });
+    edit();
+    expect(await asked(2)).toMatchObject({ token: 2, epoch: 1, unsaved: true });
+    await click("保存蓝图", mark());
+    await waitFor(() => expect(mark().textContent).toBe("已存"));
+    expect(await asked(3)).toMatchObject({ token: 3, epoch: 1, unsaved: false });
   });
 
   it("目录不匹配时说明原因，仍可查看平面图和新建", async () => {
@@ -302,6 +330,18 @@ describe("询问没保存的改动", () => {
     expect(names()).toEqual(["get_snapshot", ...commands]);
   });
 
+  it("一弹出来焦点就在「保存」上，直接按回车是保存，不会丢下改动", async () => {
+    const { names } = desktop(FURNITURE, { save_blueprint: () => SAVED, open_blueprint: opened(GROUND) });
+    await begin();
+    edit();
+    await openLetter("plan");
+    await click("换一份蓝图");
+    expect(focused()).toBe("保存");
+    await userEvent.keyboard("{Enter}");
+    await waitFor(() => expect(written().textContent).toBe("100 件，都还在纸上"));
+    expect(names()).toEqual(["get_snapshot", "save_blueprint", "open_blueprint"]);
+  });
+
   it("除了急停，别的都够不着，按 F 也不互换", async () => {
     desktop(FURNITURE);
     const client = await beginConnected();
@@ -364,6 +404,24 @@ describe("询问没保存的改动", () => {
     expect(names()).toEqual(["get_snapshot", "save_blueprint"]);
     expect(written().textContent).toBe("还没放东西，改动没保存");
     expect(focused()).toBe("换一份蓝图");
+  });
+
+  it("选了保存，却在选存到哪里时取消了：改动没有存下来，不能接着打开，仍在问", async () => {
+    const { names } = desktop(FURNITURE, {
+      save_blueprint: () => ({ status: "cancelled" }),
+      open_blueprint: opened(GROUND),
+    });
+    await begin();
+    edit();
+    await openLetter("plan");
+    await click("换一份蓝图");
+    await answer("保存");
+    await waitFor(() => expect(names()).toContain("save_blueprint"));
+    await act(async () => {});
+    expect(question()).toBeTruthy();
+    expect(within(letter()!).queryByText("正在保存…")).toBeNull();
+    expect(names()).toEqual(["get_snapshot", "save_blueprint"]);
+    expect(written().textContent).toBe("还没放东西，改动没保存");
   });
 
   it("选了不保存但取消选文件时，改动仍在", async () => {
@@ -510,6 +568,36 @@ describe("文件操作期间", () => {
     expect(locked()).toBe(false);
     expect(editor().contains(document.activeElement)).toBe(true);
     expect(focused()).toBe("打开素材目录");
+  });
+});
+
+describe("文件操作结束后的焦点", () => {
+  /** 在岛上进到一个地块，物件列表里有「打开素材目录」。 */
+  async function onPlot(reply: () => unknown) {
+    const made = vi.spyOn(EditorSession, "island");
+    desktop(EMPTY, { open_catalog: reply });
+    await begin();
+    act(() => (made.mock.results[0]!.value as EditorSession).enterPlot(98, 86));
+    return within(editor()).getByRole("button", { name: "打开素材目录" });
+  }
+
+  it("等的时候已经去看别的了，不把焦点抢回岛上", async () => {
+    const waiting = pending();
+    await userEvent.click(await onPlot(waiting.reply));
+    expect(document.activeElement).toBe(document.body);
+    await openLetter("device");
+    expect(letter()!.contains(document.activeElement)).toBe(true);
+    await waiting.finish({ status: "cancelled" });
+    expect(letter()!.contains(document.activeElement)).toBe(true);
+  });
+
+  it("自己早就离开了岛，从票签上打开文件，结束后焦点不会又回到岛上", async () => {
+    const waiting = pending();
+    const inside = await onPlot(waiting.reply);
+    act(() => inside.focus());
+    await click("打开素材目录", mark());
+    await waiting.finish({ status: "cancelled" });
+    expect(editor().contains(document.activeElement)).toBe(false);
   });
 });
 
@@ -753,6 +841,50 @@ describe("小图和票签", () => {
     expect(mark().querySelector(".pl-postmark-band path")).not.toBeNull();
     await click("换一份蓝图");
     await waitFor(() => expect(mark().textContent).toBe("已保存蓝图成文件"));
+  });
+
+  it("在岛上每放一件，蓝图票签上的件数就加一，不只是第一件", async () => {
+    const made = vi.spyOn(EditorSession, "island");
+    desktop(blank());
+    await begin();
+    const session = made.mock.results.at(-1)!.value as EditorSession;
+    act(() => session.enterPlot(98, 86));
+    act(() => session.choose("blk_brick"));
+    const counts = [97, 98, 99].map((x) => {
+      act(() => session.hover(vec(x, 6, 86)));
+      act(() => void session.apply());
+      return ticket("plan").textContent!.match(/\d+件/)?.[0];
+    });
+    expect(counts).toEqual(["1件", "2件", "3件"]);
+  });
+
+  it("邮戳上盖的是这一次保存的时刻，不是上一次的", async () => {
+    const made = vi.spyOn(EditorSession, "island");
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      desktop(blank(), { save_blueprint: () => SAVED });
+      await begin();
+      const session = made.mock.results.at(-1)!.value as EditorSession;
+      const save = async (time: string) => {
+        vi.setSystemTime(new Date(`2026-01-02T${time}:00`));
+        await click("保存蓝图", mark());
+        await waitFor(() => expect(mark().textContent).toContain("已保存"));
+        // 时刻是画出来的数字，不是文字，只能比较画得一样不一样。
+        return mark().querySelector(".pl-postmark-band")!.innerHTML;
+      };
+      act(() => {
+        session.enterPlot(98, 86);
+        session.choose("blk_brick");
+        session.hover(vec(98, 6, 86));
+        session.apply();
+        session.leavePlot();
+      });
+      const first = await save("09:30");
+      act(() => session.undo());
+      expect(await save("21:45")).not.toBe(first);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("蓝图票签跟着编辑走：改了就能保存，保存时写着正在保存，存好盖上邮戳", async () => {

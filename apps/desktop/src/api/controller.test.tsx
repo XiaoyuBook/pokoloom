@@ -11,7 +11,7 @@ import { closeLetter, lead, letter, openLetter, openSheet, swap, ticket } from "
 import { CaptureController } from "./capture";
 import { DEVICES, DeviceController } from "./controller";
 import { PadController } from "./pad";
-import type { DeviceKind, GamepadView } from "./types";
+import type { DeviceKind, GamepadView, HostLink } from "./types";
 
 let backend: FakeBackend;
 let devices: DeviceController;
@@ -225,6 +225,17 @@ describe("设备界面", () => {
     expect(connect().disabled).toBe(false);
     expect(new Set(backend.names())).toEqual(new Set(["gamepad_ports"]));
     expect(session.getView().controller.connection).toBe("disconnected");
+  });
+
+  it("换了设备类型，端口要重新选，不会拿上一种的端口去连", async () => {
+    await show();
+    await pick("twinjoy");
+    await pickPort("COM3");
+    expect(connect().disabled).toBe(false);
+    await pick("easycon");
+    await group("串口").findByRole("button", { name: "COM3" });
+    expect(pressed("串口")).toEqual([]);
+    expect(connect().disabled).toBe(true);
   });
 
   it("端口拔掉后刷新，不会留着旧选择，插回来也要重新选", async () => {
@@ -807,6 +818,27 @@ describe("设备界面", () => {
     expect(lines().filter((line) => line.includes("（COM12）"))).toEqual([expect.stringMatching(/立即拔掉开发板的电/)]);
   });
 
+  it("两块同样的板先后急停都没松键，字条不把后一块说成前一块", async () => {
+    await show();
+    await pick("easycon");
+    await backend.push(EASYCON_READY);
+    backend.replies.gamepad_ended = () => "unconfirmed";
+    const stop = async (port: string) => {
+      await userEvent.click(stopButton());
+      const release = { ...EASYCON_LOST.release!, cause: "emergencyStop" } as const;
+      const others = backend.gamepad.unreleased.map((old) => ({ ...old, latest: false }));
+      await backend.push({ connection: "stopped", capabilities: null, release, unreleased: [...others, { ...release, port, latest: true }] });
+    };
+    await stop("COM3");
+    expect(lines()).toEqual([expect.stringMatching(/^「伊机控」（COM3）/)]);
+    await backend.push({ connection: "connecting" });
+    await stop("COM12");
+    expect(lines()).toEqual([
+      expect.stringMatching(/^「伊机控」（COM12）/),
+      expect.stringMatching(/^之前用的「伊机控」（COM3）/),
+    ]);
+  });
+
   it("收起了结果再重新连接，途中仍收着；途中在浮窗又停了一次，话一样也重新展开", async () => {
     await show();
     await pick("easycon");
@@ -908,6 +940,54 @@ describe("设备界面", () => {
     expect(document.activeElement).toBe(document.body);
   });
 
+  it.each([
+    ["没有连接", { connection: "disconnected" }, "连接", "连接"],
+    ["正在连接", { connection: "connecting", device: "twinjoy" }, "稍候", "稍候"],
+    ["已经连上", READY, "已连接", "已连"],
+    ["自动施工占用", { ...READY, occupied: true }, "施工中", "施工"],
+    ["急停之后", { connection: "stopped", device: "twinjoy" }, "重连", "重连"],
+  ] satisfies [string, Partial<GamepadView>, string, string][])("票签上的圈或邮戳写着眼下的情况，缩小了也一样：%s", async (_, state, big, small) => {
+    await show();
+    await backend.push(state);
+    // 邮戳上的情况写在最后，前面是串口。
+    const words = () => ticket("device").parentElement!.querySelector(".pl-app-ticket-mark")!.textContent!.replace(/^串口/, "");
+    expect(words()).toBe(big);
+    await swap();
+    expect(words()).toBe(small);
+  });
+
+  it("邮戳上盖的是这一次连上的时刻，不是第一次的", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    try {
+      await show();
+      // 时刻是画出来的数字，不是文字，只能比较画得一样不一样。
+      const drawn = async (time: string) => {
+        vi.setSystemTime(new Date(`2026-01-02T${time}:00`));
+        await backend.ready();
+        const mark = ticket("device").closest(".pl-app-ticket")!.querySelector(".pl-postmark-band")!.innerHTML;
+        await backend.push({ connection: "disconnected", capabilities: null });
+        return mark;
+      };
+      const first = await drawn("09:30");
+      expect(await drawn("21:45")).not.toBe(first);
+      expect(await drawn("09:30")).toBe(first);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.each([
+    ["正在连接", { connection: "connecting", device: "twinjoy" }],
+    ["自动施工占用中", { ...READY, occupied: true }],
+    ["急停后已停用", { connection: "stopped", device: "twinjoy" }],
+  ] satisfies [string, Partial<GamepadView>][])("信纸封面上写着设备现在的状态：%s", async (words, state) => {
+    await show();
+    const cover = () => letter()!.querySelector("header")!.textContent;
+    expect(cover()).not.toContain(words);
+    await backend.push(state);
+    expect(cover()).toContain(words);
+  });
+
   it("控制方式：连接前先选好，连接后立即切换，下次沿用", async () => {
     await show();
     await pick("simulatedTwinjoy");
@@ -963,6 +1043,69 @@ describe("设备界面", () => {
     expect(backend.sent("gamepad_set_mode")).toEqual([{ mode: "pointer" }]);
   });
 
+  it("急停还没有结果时不能重新连接，有了结果才行", async () => {
+    await show();
+    await pick("simulatedTwinjoy");
+    await backend.ready({ device: "simulatedTwinjoy" });
+    let answer!: (result: string) => void;
+    backend.replies.gamepad_ended = () => new Promise((resolve) => (answer = resolve));
+    await userEvent.click(stopButton());
+    const again = () => within(letter()!).getByRole<HTMLButtonElement>("button", { name: "重新连接" });
+    expect(again().disabled).toBe(true);
+    await act(async () => answer("firmwareProcessed"));
+    expect(again().disabled).toBe(false);
+  });
+
+  it("急停以后换控制方式，重新连接就用新的", async () => {
+    await show();
+    await pick("simulatedTwinjoy");
+    await backend.ready({ device: "simulatedTwinjoy" });
+    await userEvent.click(stopButton());
+    await userEvent.click(pointer());
+    expect(pressed("控制方式")).toEqual(["键盘和鼠标"]);
+    await click("重新连接");
+    await waitFor(() => expect(backend.sent("gamepad_connect")).toMatchObject([{ mode: "pointer" }]));
+  });
+
+  it("在浮窗上换的控制方式，断开以后还是它，再连接也用它", async () => {
+    await show();
+    await pick("simulatedTwinjoy");
+    await backend.ready({ device: "simulatedTwinjoy" });
+    await backend.push({ mode: "pointer" });
+    await backend.push({ connection: "disconnected", capabilities: null });
+    expect(pressed("控制方式")).toEqual(["键盘和鼠标"]);
+    await userEvent.click(connect());
+    expect(backend.sent("gamepad_connect")).toMatchObject([{ mode: "pointer" }]);
+  });
+
+  it("连着时换的控制方式，下次打开软件还是它", async () => {
+    await show();
+    await backend.ready();
+    // 连上时是键盘，后来在浮窗或信纸上换的。
+    await backend.push({ mode: "pointer" });
+    cleanup();
+    session.dispose();
+    backend = new FakeBackend();
+    await show();
+    expect(pressed("控制方式")).toEqual(["键盘和鼠标"]);
+  });
+
+  it("还没选设备时也能先选控制方式", async () => {
+    await show();
+    expect(pressed("设备类型")).toEqual([]);
+    await userEvent.click(pointer());
+    expect(pressed("控制方式")).toEqual(["键盘和鼠标"]);
+  });
+
+  it("换控制方式没有成功时说明，不会按了没有反应", async () => {
+    await show();
+    await backend.ready();
+    backend.replies.gamepad_set_mode = () => Promise.reject("device_busy");
+    await userEvent.click(pointer());
+    expect(await within(letter()!).findByText("操作没有完成，请再试一次。")).toBeTruthy();
+    expect(pressed("控制方式")).toEqual(["键盘"]);
+  });
+
   it("设备报告没有的控制方式不能选，说明原因，有的照样能选", async () => {
     await show();
     for (const only of ["gamepad", "pointer"] as const) {
@@ -996,6 +1139,32 @@ describe("设备界面", () => {
     expect(stopButton().disabled).toBe(false);
     await userEvent.click(stopButton());
     expect(backend.sent("gamepad_end")).toEqual([{ emergency: true }]);
+  });
+
+  it.each([
+    ["左右都连上", {}, "左右手柄都已连接"],
+    ["都没连上", { leftReady: false, rightReady: false }, "还没有连接，按键不会生效"],
+    ["双手柄合用，只连上左边", { rightReady: false }, "只连接了左手柄，右手柄的按键不会生效"],
+    ["双手柄合用，只连上右边", { leftReady: false }, "只连接了右手柄，左手柄的按键不会生效"],
+    ["不知道握法，只连上左边", { rightReady: false, grip: null }, "只连接了左手柄，右手柄的按键不会生效"],
+    ["只用右手柄", { leftReady: false, grip: "right" }, "右手柄已连接"],
+    ["正在配对", { pairing: true }, "开发板正在配对，请不要按键"],
+    ["正在唤醒", { waking: true }, "正在唤醒"],
+    ["断开了主机", { paused: true }, "已断开，在「设备操作」里选「重连主机」恢复"],
+  ] satisfies [string, Partial<HostLink>, string][])("主机的情况照实写：%s", async (_, host, words) => {
+    await show();
+    await backend.ready({ host: { ...READY.host!, ...host } });
+    expect(within(letter()!).getByText(/^主机：/).textContent).toBe(`主机：${words}`);
+  });
+
+  it("再点一次同一项设备操作，就收回询问", async () => {
+    await show();
+    await backend.ready();
+    await userEvent.click(screen.getByText("设备操作"));
+    await click("唤醒主机");
+    expect(screen.getByRole("group", { name: "确认唤醒主机" })).toBeTruthy();
+    await userEvent.click(screen.getByRole("button", { name: "唤醒主机", pressed: true }));
+    expect(screen.queryByRole("group", { name: "确认唤醒主机" })).toBeNull();
   });
 
   it("影响主机连接的操作先说明后果，确认后才发送", async () => {

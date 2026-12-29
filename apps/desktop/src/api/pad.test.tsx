@@ -158,6 +158,20 @@ describe("主窗口", () => {
     expect(backend.names()).not.toContain("pad_open");
   });
 
+  it("设备信纸上写的用法，跟着控制方式变", async () => {
+    await show();
+    await openLetter("device");
+    const usage = () => within(letter()!).getByText(/键盘还给电脑。$/).textContent;
+    const click = () => within(screen.getByLabelText("在浮窗上")).getAllByRole("definition")[0]!.textContent;
+    expect(usage()).not.toContain("Tab");
+    await backend.push({ mode: "pointer" });
+    expect(usage()).toContain("按 Tab 或单击浮窗，再把鼠标也交给主机。");
+    await backend.pushPad({ open: true, grab: "keys" });
+    expect(click()).toBe("把鼠标交给主机");
+    await backend.push({ mode: "gamepad" });
+    expect(click()).toBe("暂停或继续");
+  });
+
   it("浮窗开着时设备断了，点一下手柄仍是关闭浮窗", async () => {
     await show();
     await backend.pushPad({ open: true, grab: "paused", notice: "notConnected" });
@@ -243,6 +257,17 @@ describe("主窗口", () => {
     expect(backend.sent("pad_place")).toEqual([{ size: PAD_SIZES.l, reset }]);
   });
 
+  it("有一次设置没用上，后来用上了，就不再留着那句失败", async () => {
+    await show();
+    await openLetter("device");
+    backend.replies.pad_configure = () => Promise.reject("internal");
+    await userEvent.click(size("大"));
+    await waitFor(() => expect(slip()).not.toBeNull());
+    delete backend.replies.pad_configure;
+    await userEvent.click(size("小"));
+    await waitFor(() => expect(slip()).toBeNull());
+  });
+
   // 刚打开或正在切换模式时已经是暂停的，但接下来后端会自动接管键盘，所以也要说。
   const TAKING: [string, Partial<PadView>][] = [
     ["键盘归主机", { open: true, grab: "keys", notice: null }],
@@ -293,6 +318,19 @@ describe("主窗口", () => {
     expect(await pausedBy(within(letter()!).getByRole("heading", { level: 2 }))).toEqual(new Set());
   });
 
+  it("取状态期间收到的推送，不会被较旧的答复盖掉", async () => {
+    let answer!: (view: PadView) => void;
+    await show(READY, { pad_state: () => new Promise((resolve) => (answer = resolve)) });
+    const old = backend.pad;
+    await waitFor(() => expect(answer).toBeTruthy());
+    await backend.pushPad({ open: true, grab: "keys" });
+    await act(async () => answer(old));
+    // 浮窗开着。写成没开，再点就关不掉它，Esc 也不管用。
+    expect(isPressed(padButton())).toBe(true);
+    await userEvent.click(padButton());
+    expect(backend.names()).toEqual(["pad_close"]);
+  });
+
   it("鼠标归主机时每秒几十次的移动不惊动主窗口", async () => {
     await show();
     await backend.pushPad({ open: true, grab: "all" });
@@ -336,6 +374,52 @@ describe("主窗口", () => {
     expect(await grab({ open: true, grab: "keys" }, "gamepad")).toEqual([]);
     await backend.push({ occupied: true });
     expect(await grab({ open: true, grab: "paused" }, "gamepad")).toEqual([]);
+  });
+
+  it("游戏铺满时，画面底下写着键盘归谁；键盘归主机时才列键位，列的是正在用的那套", async () => {
+    await show(LOST, { capture_frame: () => new ArrayBuffer(0) });
+    const capture: CaptureView = { version: 5, generation: 1, phase: "live", source: "obsWindow", error: null, unreleased: false };
+    await act(() => emit("capture", capture));
+    await swap();
+    const foot = () => within(document.querySelector<HTMLElement>(".pl-app-foot")!);
+    const keys = () => {
+      const list = foot().queryByLabelText("键位");
+      return list && [...list.children].map((row) => `${row.querySelector("dd")!.textContent} ${row.querySelector("dt")!.textContent}`);
+    };
+    expect(foot().getByRole("status").textContent).toBe("连上设备，就能在这里操作主机。");
+    await backend.ready();
+    expect(foot().getByRole("status").textContent).toBe("点「手柄」，用键盘操作主机。");
+    expect(keys()).toBeNull();
+    await backend.pushPad({ open: true, grab: "keys" });
+    expect(foot().getByRole("status").textContent).toBe("键盘归主机");
+    expect(keys()).toEqual(["左摇杆 W A S D", "右摇杆 ↑ ← ↓ →", "A L", "B K", "X I", "Y J"]);
+    await backend.push({ mode: "pointer" });
+    expect(keys()!.slice(2)).toEqual(["A E", "B Q", "X R", "Y F"]);
+    // 没有设键的不列。
+    await openSheet("keys");
+    await click(/^A：/);
+    await click("清除");
+    expect(keys()!.slice(2)).toEqual(["B Q", "X R", "Y F"]);
+    // 画面停了，看不到按下去的结果。
+    await act(() => emit("capture", { ...capture, version: 6, phase: "stalled" }));
+    expect(foot().getByRole("status").textContent).toBe("画面已停，先不要继续操作。");
+    expect(keys()).toBeNull();
+    await act(() => emit("capture", { ...capture, version: 7 }));
+    expect(keys()).not.toBeNull();
+    // 键盘还给了电脑，这些键就不归主机了。
+    await backend.pushPad({ grab: "paused" });
+    expect(keys()).toBeNull();
+  });
+
+  it("画面底下的说明，写的是单击以后真会做的事", async () => {
+    await show(READY, { capture_frame: film() });
+    await act(() => emit("capture", LIVE));
+    await watching();
+    await click("让游戏画面做主角");
+    await backend.pushPad({ open: true, grab: "paused" });
+    expect(screen.getByText(/^单击画面/).textContent).toBe("单击画面继续操作。");
+    await backend.push({ mode: "pointer" });
+    expect(screen.getByText(/^单击画面/).textContent).toBe("单击画面，把鼠标交给主机。");
   });
 
   // 这时底下写着「先不要继续操作」，看不到主机在做什么。
@@ -418,6 +502,21 @@ describe("主窗口", () => {
     await backend.pushPad({ stopping: false });
     expect(stopButton().dataset.holding).toBeUndefined();
     expect(backend.names()).toEqual([]);
+  });
+
+  it("两种控制方式各有一套键位：键位图上是正在用的那套，改的也是它", async () => {
+    await show();
+    await openSheet("keys");
+    expect(within(letter()!).getByText("只用键盘时")).toBeTruthy();
+    expect(button(/^A：/).getAttribute("aria-label")).toBe("A：L，点击修改");
+    await backend.push({ mode: "pointer" });
+    expect(within(letter()!).getByText("用键盘和鼠标时")).toBeTruthy();
+    expect(button(/^A：/).getAttribute("aria-label")).toBe("A：E，点击修改");
+    await click(/^A：/);
+    await press("u");
+    expect(button(/^A：/).getAttribute("aria-label")).toBe("A：U，点击修改");
+    await backend.push({ mode: "gamepad" });
+    expect(button(/^A：/).getAttribute("aria-label")).toBe("A：L，点击修改");
   });
 
   it("录新键位时按 F 是在选键，不互换主次；F 已经有用时先问", async () => {
@@ -518,6 +617,23 @@ describe("悬浮窗", () => {
     expect(screen.getByRole("alert").textContent).toMatch(/收不到键盘和鼠标/);
   });
 
+  it("一说画好了后端就会接管键盘，这个变化不会漏掉", async () => {
+    backend = new FakeBackend("pad");
+    backend.setGamepad(READY);
+    backend.setPad({ ...KEYS, grab: "paused" });
+    // 后端先答复，紧接着就推送「键盘归主机」。
+    backend.replies.pad_ready = () => {
+      const answer = backend.pad;
+      void emit("pad", backend.setPad({ grab: "keys" }));
+      return answer;
+    };
+    const devices = new DeviceController({ follow: true });
+    session = new GamepadSession(devices);
+    await devices.started;
+    render(<FloatingPad session={session} pad={new PadOverlay()} />);
+    expect(await screen.findByText("键盘归主机")).toBeTruthy();
+  });
+
   it("后端每问一次就回应一次，迟到的旧状态不理会", async () => {
     await show();
     const asked = () => backend.sent("pad_alive").length;
@@ -604,6 +720,38 @@ describe("悬浮窗", () => {
     expect(backend.names()).not.toContain("pad_enter");
   });
 
+  it("松手以后，悬浮窗不再跟着鼠标走", async () => {
+    await show();
+    const answers: (() => void)[] = [];
+    backend.replies.pad_drag = () => new Promise<void>((resolve) => answers.push(resolve));
+    const at = (x: number) => ({ pointerId: 1, button: 0, screenX: x, screenY: 0 });
+    fireEvent.pointerDown(root(), at(0));
+    for (let x = 1; x <= 200; x++) fireEvent.pointerMove(root(), at(x));
+    fireEvent.pointerUp(root(), at(200));
+    // 每个请求都把窗口挪到光标此刻的位置。除了开头的一次，松手后最多再挪一次。
+    do {
+      answers.shift()?.();
+      await act(async () => {});
+    } while (answers.length > 0);
+    expect(backend.sent("pad_drag")).toEqual([{ start: true }, { start: false }]);
+  });
+
+  it("有一次没挪成，后面照样拖得动", async () => {
+    await show();
+    const drag = async () => {
+      fireEvent.pointerDown(root(), { pointerId: 1, button: 0, screenX: 0, screenY: 0 });
+      fireEvent.pointerMove(root(), { pointerId: 1, button: 0, screenX: 50, screenY: 0 });
+      fireEvent.pointerUp(root(), { pointerId: 1, button: 0, screenX: 50, screenY: 0 });
+      await act(async () => {});
+    };
+    backend.replies.pad_drag = () => Promise.reject("internal");
+    await drag();
+    backend.calls.length = 0;
+    delete backend.replies.pad_drag;
+    await drag();
+    expect(backend.sent("pad_drag")).toEqual([{ start: true }, { start: false }]);
+  });
+
   it("用户拖到哪里就记住哪里，下次从那里打开；窗口自己挪的不算，右键放回去就当没有拖过", async () => {
     await show();
     const moved = async (x: number, y: number) => {
@@ -637,6 +785,13 @@ describe("悬浮窗", () => {
     fireEvent.pointerDown(root(), { pointerId: 1, button: 2 });
     fireEvent.pointerUp(root(), { pointerId: 1, button: 2 });
     expect(backend.sent("pad_place")).toEqual([{ size: PAD_SIZES.s, reset: true }]);
+  });
+
+  it("只换大小、不换主题，悬浮窗也跟着变", async () => {
+    await show();
+    localStorage.setItem("pokoloom.pad", JSON.stringify({ ...DEFAULT_SETTINGS, size: "l" }));
+    act(() => void window.dispatchEvent(new StorageEvent("storage", { key: "pokoloom.pad" })));
+    expect(root().dataset.size).toBe("l");
   });
 
   it("设备没有的键画成虚线，断线后也不变", async () => {

@@ -308,7 +308,62 @@ describe("选来源", () => {
     await click("刷新来源");
     expect(within(letter()!).queryByRole("alert")).toBeNull();
     expect(letter()!.textContent).not.toContain("没有列出来源");
-    expect(screen.getByRole("button", { name: /窗口投影/ })).toBeTruthy();
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: /窗口投影/ }).disabled).toBe(false);
+  });
+
+  it("正在查找来源时不能选旧的，也不能再查一次；查完才能选", async () => {
+    await show();
+    await finish(openLetter("picture"));
+    let asked = 0;
+    let done!: (groups: SourceGroup[]) => void;
+    backend.replies.capture_sources = () => (asked++, new Promise((resolve) => (done = resolve)));
+    const again = within(letter()!).getByRole<HTMLButtonElement>("button", { name: "刷新来源" });
+    const source = screen.getByRole<HTMLButtonElement>("button", { name: /窗口投影/ });
+    await finish(userEvent.click(again));
+    expect(again.textContent).toBe("正在查找…");
+    expect([again.disabled, source.disabled]).toEqual([true, true]);
+    await finish(userEvent.click(again));
+    await finish(userEvent.click(source));
+    expect(asked).toBe(1);
+    expect(backend.started).toEqual([]);
+    await act(async () => done(GROUPS));
+    expect([again.disabled, screen.getByRole<HTMLButtonElement>("button", { name: /窗口投影/ }).disabled]).toEqual([false, false]);
+  });
+
+  it("第一次没能开始，再选时开始了又中断，说的是这一次的原因", async () => {
+    await show();
+    await finish(openLetter("picture"));
+    const start = backend.replies.capture_start!;
+    backend.replies.capture_start = () => {
+      throw "source_outdated";
+    };
+    await click(/秘密采集卡/);
+    expect(within(letter()!).getByRole("alert").textContent).toMatch(/来源列表已经变化/);
+    backend.replies.capture_start = start;
+    await click(/秘密采集卡/);
+    await backend.pushCapture({ phase: "failed", error: "capture_device_unavailable" });
+    expect(within(letter()!).getByRole("alert").textContent).toMatch(/采集卡没有打开/);
+  });
+
+  it("没找到投影窗口时说明怎么开；找到了就提醒 OBS 占着采集卡时选它", async () => {
+    const listed = GROUPS.map((group) => ({ ...group, failed: false }));
+    backend.groups = listed.map((group) => (group.kind === "obsWindow" ? { ...group, items: [] } : group));
+    await show();
+    await finish(openLetter("picture"));
+    const advice = () => within(letter()!).getAllByRole("status").at(-1)!.textContent;
+    expect(advice()).toMatch(/没有找到 OBS 投影窗口.*选「窗口投影」/);
+    backend.groups = listed;
+    await click("刷新来源");
+    expect(advice()).toBe("OBS 正在使用采集卡时，请选 OBS 窗口。");
+  });
+
+  it("中断以后信纸封面也写已中断，不像从来没有连过", async () => {
+    await show();
+    await finish(openLetter("picture"));
+    await click(/秘密采集卡/);
+    await backend.pushCapture({ phase: "failed", error: "frames_stopped" });
+    expect(within(letter()!).getByText("已中断")).toBeTruthy();
+    expect(within(letter()!).queryByText(/连上采集卡，就能看到/)).toBeNull();
   });
 
   it("查不到投影窗口属于哪个程序时，说明要用相同权限运行", async () => {
@@ -757,6 +812,39 @@ describe.each(LEADS)("新旧：游戏画面%s", (_, who) => {
       expect(within(letter()!).getByText("测试画面已停")).toBeTruthy();
     }
   });
+});
+
+it("画面卡住了，后端还说正常，这时单击画面也不会把键盘交给主机", async () => {
+  await play("game");
+  await backend.pushPad({ grab: "paused" });
+  await finish(userEvent.click(canvas()));
+  expect(backend.sent("pad_enter")).toEqual([{ grab: "keys" }]);
+  await pass(1300);
+  expectStopped();
+  await finish(userEvent.click(canvas()));
+  expect(backend.sent("pad_enter")).toHaveLength(1);
+});
+
+it("画面票签右上角的圈，写的是眼下该做什么；中断后不像从来没连过", async () => {
+  const ring = () => ticket("picture").parentElement!.querySelector(".pl-app-ticket-mark")!.textContent;
+  await show();
+  expect(ring()).toBe("选来源");
+  await backend.pushCapture({ phase: "opening", source: "obsWindow", generation: 1 });
+  expect(ring()).toBe("稍候");
+  await backend.pushCapture({ phase: "stalled" });
+  expect(ring()).toBe("已停");
+  await backend.pushCapture({ phase: "stopping" });
+  expect(ring()).toBe("稍候");
+  await backend.pushCapture({ phase: "failed", error: "source_lost" });
+  expect(ring()).toBe("重选");
+  expect(ticket("picture").textContent).toBe("OBS 窗口已中断");
+});
+
+it("有设备没释放时，读屏软件从票签上也听得到", async () => {
+  await show();
+  await backend.pushCapture({ unreleased: true });
+  // 贴在上沿的那条提醒，读屏软件不念。
+  expect(screen.getByRole("button", { name: /游戏画面.*有设备未释放/ })).toBe(ticket("picture"));
 });
 
 it("打开和等首帧用了很久，刚出画面时不说显示不出来", async () => {

@@ -137,6 +137,18 @@ describe("外壳", () => {
     expect(asked.filter((name) => !name.endsWith("_state") && !lists.includes(name))).toEqual([]);
   });
 
+  it("上次的岛还没读完时写明正在打开，不先铺一座空的", async () => {
+    const backend = new FakeBackend();
+    const { promise, resolve } = Promise.withResolvers<unknown>();
+    backend.replies.restore_recent = () => promise;
+    launch();
+    await act(() => vi.dynamicImportSettled());
+    expect(screen.getByText("正在打开上次的岛…")).toBeTruthy();
+    expect(screen.queryByRole("application")).toBeNull();
+    await act(async () => resolve({ catalog: false, blueprint: false, pack: null, problems: [] }));
+    expect(await screen.findByRole("application")).toBeTruthy();
+  });
+
   it("自动建造和背包盘点标明开发中，虚拟手柄真的能用", async () => {
     const backend = await boot({ linked: true });
     await openLetter("plan");
@@ -186,6 +198,16 @@ describe("昼夜", () => {
     expect(theme()).toBe("dark");
     change(true);
     expect(theme()).toBe("light");
+  });
+
+  it("昼夜按钮的提示写着现在是什么、再按会换成什么", async () => {
+    computer(false);
+    launch();
+    for (const [now, next] of [["随系统", "白天"], ["白天", "夜晚"], ["夜晚", "随系统"]]) {
+      const button = await sky();
+      expect(button.title).toBe(`昼夜：${now}。单击换成${next}`);
+      await userEvent.click(button);
+    }
   });
 
   it("在岛的右侧换：写到根节点并记住，之后不再跟随系统", async () => {
@@ -420,6 +442,99 @@ describe("互换", () => {
   });
 });
 
+it("岛和游戏画面跟着窗口大小变，最小化时不变", async () => {
+  let size = { width: 1600, height: 900 };
+  const watching = new Set<() => void>();
+  vi.stubGlobal(
+    "ResizeObserver",
+    class {
+      readonly run: () => void;
+      constructor(run: () => void) {
+        this.run = run;
+      }
+      observe() {
+        watching.add(this.run);
+      }
+      unobserve() {}
+      disconnect() {}
+    },
+  );
+  vi.spyOn(Element.prototype, "clientWidth", "get").mockImplementation(() => size.width);
+  vi.spyOn(Element.prototype, "clientHeight", "get").mockImplementation(() => size.height);
+  const resize = (width: number, height: number) =>
+    act(async () => {
+      size = { width, height };
+      for (const run of watching) run();
+    });
+  const island = () => {
+    const { width, height } = document.querySelector<HTMLElement>('[data-card="island"]')!.style;
+    return `${width} ${height}`;
+  };
+  await boot();
+  expect(island()).toBe("1600px 900px");
+  await resize(1000, 700);
+  expect(island()).toBe("1000px 700px");
+  await resize(0, 0);
+  expect(island()).toBe("1000px 700px");
+});
+
+it("窗口窄时票签缩成一小排，不去挤右下角的手柄和急停", async () => {
+  vi.stubGlobal("matchMedia", (query: string) => ({
+    matches: query === "(max-width: 899px), (max-height: 619px)",
+    addEventListener() {},
+    removeEventListener() {},
+  }));
+  await boot({ plan: ISLAND });
+  expect(ticket("device").querySelector("b")!.textContent).toBe("设备");
+});
+
+describe("换完以后", () => {
+  afterEach(() => {
+    Reflect.deleteProperty(Element.prototype, "animate");
+  });
+  /** jsdom 没有动画。这里的一直播着，直到测试让它们播完。 */
+  function slowMotion() {
+    const playing = new Set<() => void>();
+    const animate = () => {
+      const { promise: finished, resolve, reject } = Promise.withResolvers<void>();
+      playing.add(resolve);
+      const cancel = () => {
+        playing.delete(resolve);
+        reject(new DOMException("取消了", "AbortError"));
+      };
+      return { finished, cancel };
+    };
+    Object.defineProperty(Element.prototype, "animate", { configurable: true, value: animate });
+    return () => act(async () => playing.forEach((finish) => finish()));
+  }
+  const moving = () => document.querySelectorAll("[data-moving]").length;
+
+  it("系统设了减少动画时直接换好，不播动画", async () => {
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      matches: query === "(prefers-reduced-motion: reduce)",
+      addEventListener() {},
+      removeEventListener() {},
+    }));
+    await boot({ live: true });
+    slowMotion();
+    await swap();
+    expect(lead()).toBe("game");
+    expect(moving()).toBe(0);
+  });
+
+  it("还没有游戏画面时，换过去再换回来，岛也算换完了", async () => {
+    await boot();
+    const finish = slowMotion();
+    for (const last of ["game", "island"]) {
+      await swap();
+      expect(lead()).toBe(last);
+      expect(moving()).toBe(1);
+      await finish();
+      expect(moving()).toBe(0);
+    }
+  });
+});
+
 describe("信纸", () => {
   it("同一时间只开一张：点别的票签换一张，再点同一枚就收起", async () => {
     desktop(FURNITURE);
@@ -470,6 +585,17 @@ describe("信纸", () => {
     expect(slot.isConnected).toBe(false);
     await closeLetter();
     expect(document.activeElement).toBe(ticket("picture"));
+  });
+
+  it.each([
+    ["drawing", "plan"],
+    ["catalog", "plan"],
+    ["keys", "device"],
+  ] as const)("大信纸开着时，抽高的是它来的那枚票签：%s", async (sheet, from) => {
+    desktop(FURNITURE);
+    await start();
+    await openSheet(sheet);
+    expect([...document.querySelectorAll("[data-open] > [data-ticket]")]).toEqual([ticket(from)]);
   });
 
   it("大信纸开着时，看得出是从哪枚票签来的；票签不算展开，点它翻回自己那张", async () => {
@@ -700,6 +826,13 @@ describe("急停", () => {
     await backend.ready();
     press();
     expect(backend.sent("gamepad_end")).toHaveLength(1);
+  });
+
+  it("鼠标停在急停上时，提示说的是眼下的情况", async () => {
+    const backend = await boot();
+    expect(stop().title).toBe("连接输入设备后才能使用");
+    await backend.ready();
+    expect(stop().title).toMatch(/^松开全部按键.*按住 Esc 一秒/);
   });
 
   it("右键和中键不停", async () => {
@@ -949,6 +1082,18 @@ describe("在主窗口里按住 Esc", () => {
     await act(async () => {});
     pass(5000);
     expect(backend.sent("gamepad_end")).toHaveLength(1);
+  });
+
+  it("按住 Esc 的时候松开别的键，照样计时，满一秒就急停", async () => {
+    const backend = await boot({ linked: true });
+    freeze();
+    send("keyDown");
+    pass(500);
+    // 刚才还按着方向键，现在松开了，Esc 没有松。
+    send("keyUp", { key: "w", code: "KeyW" });
+    expect(holding()).toBe(true);
+    pass(500);
+    expect(backend.sent("gamepad_end")).toEqual([{ emergency: true }]);
   });
 
   it("浮窗那边按住时，这里的按钮也看得出来", async () => {
