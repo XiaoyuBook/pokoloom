@@ -89,7 +89,7 @@ export function standee(
 
   // 正反面取图标的颜色，侧边是白的。
   const [position, normal] = [board.getAttribute("position"), board.getAttribute("normal")];
-  const [color, paint] = [new Float32Array(position.count * 3), new Float32Array(position.count * 3)];
+  const [color, paint] = [new Float32Array(position.count * 3), new Float32Array(position.count * 4)];
   const span = (1 + PAD * 2) * Math.max(icon.width, icon.height);
   for (let i = 0; i < position.count; i++) {
     if (Math.abs(normal.getZ(i)) > 0.99) {
@@ -97,13 +97,13 @@ export function standee(
       const py = bottom - (position.getY(i) - floor) / scale;
       color[i * 3] = (px + (span - icon.width) / 2) / span;
       color[i * 3 + 1] = (py + (span - icon.height) / 2) / span;
-      paint[i * 3 + 2] = CARD;
+      paint[i * 4 + 2] = CARD;
     } else {
       color.fill(1, i * 3, i * 3 + 3);
     }
   }
   board.setAttribute("color", new BufferAttribute(color, 3));
-  board.setAttribute("paint", new BufferAttribute(paint, 3));
+  board.setAttribute("paint", new BufferAttribute(paint, 4));
   board.setIndex(Array.from({ length: position.count }, (_, i) => i));
   if (mount === "wall") return board;
 

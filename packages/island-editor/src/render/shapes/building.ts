@@ -8,6 +8,7 @@ import {
   GLASS,
   GLOW,
   Model,
+  PANE,
   type Size,
   WOOD,
   along,
@@ -192,7 +193,7 @@ export const BUILDING = {
   },
   /** 厚框里嵌一整块玻璃，大窗加一道窗棂。 */
   window({ w, h }, tile) {
-    const m = new Model().box([w - 0.1, h - 0.1, 0.06], [0, 0.05, 0], GLASS, 0.02);
+    const m = new Model().box([w - 0.1, h - 0.1, 0.06], [0, 0.05, 0], PANE, 0.02);
     const t = 0.15;
     for (const y of [0, h - t]) m.box([w, t, 0.24], [0, y, 0], main(1.02, tile, 0.6), 0.05);
     for (const x of [-1, 1]) m.box([t, h - 0.04, 0.24], [x * (w / 2 - t / 2), 0.02, 0], main(0.96, tile, 0.6), 0.05);

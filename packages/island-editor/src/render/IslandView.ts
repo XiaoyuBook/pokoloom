@@ -41,6 +41,8 @@ import { Portraits } from "./Portraits";
 import { Quality, isSoftware } from "./Quality";
 import { Skins } from "./Skins";
 import { SUN, World } from "./world/World";
+import { nearest } from "./world/lamps";
+import { Daylight } from "./world/light";
 import { POP_SECONDS, propMaterial } from "./world/propMaterial";
 import { createStage } from "./world/stage";
 import { paintTiles } from "./world/tiles";
@@ -86,8 +88,11 @@ export class IslandView {
   readonly #quality: Quality;
   readonly #scene = new Scene();
   readonly #rig = new CameraRig();
-  readonly #sun = new DirectionalLight("#fff3dc", 2.75);
-  readonly #stage = createStage();
+  readonly #light = new Daylight();
+  readonly #sun = new DirectionalLight();
+  readonly #sky = new HemisphereLight();
+  readonly #around = new AmbientLight();
+  readonly #stage = createStage(this.#light);
   readonly #tiles = paintTiles();
   readonly #skins: Skins;
   readonly #ghost = { tone: { value: new Color(MARK.danger) }, blocked: { value: 0 } };
@@ -113,6 +118,11 @@ export class IslandView {
   #plotRadius = 1;
   /** 云退开、地块以外淡化的程度。 */
   #near = 0;
+  /** 是不是夜里，画面随后慢慢变过去。 */
+  #dark = false;
+  /** 灯有增减，或者镜头挪远了，要重新挑哪些灯照亮周围。 */
+  #lampsStale = true;
+  #lampsFrom = new Vector3();
   /** 最近一次自动取景的角度。面板或窗口大小变化后按它重新取景。 */
   #composed: { readonly polar: number; readonly azimuth: number } | null = null;
   /** 岛的外轮廓，取景用。 */
@@ -177,14 +187,20 @@ export class IslandView {
     this.#overlay = new Overlay(this.#looks, this.#ghost);
     this.#pieces = new Pieces(this.#looks, this.#overlay.frames, (piece) => this.#style(piece));
 
+    // 直接引用，昼夜变化时跟着变。
+    this.#sun.color = this.#light.color.sun;
+    this.#sky.color = this.#light.color.above;
+    this.#sky.groundColor = this.#light.color.below;
+    this.#around.color = this.#light.color.around;
+    this.#shine(0);
     this.#sun.castShadow = true;
     this.#sun.shadow.bias = -0.0006;
     this.#sun.shadow.normalBias = 0.05;
     this.#scene.add(
       this.#sun,
       this.#sun.target,
-      new HemisphereLight("#cfeaff", "#c9b48a", 1.7),
-      new AmbientLight("#fff8ec", 0.6),
+      this.#sky,
+      this.#around,
       this.#pieces.group,
       this.#overlay.group,
       this.#plane.mesh,
@@ -279,6 +295,20 @@ export class IslandView {
   setGreenery(shown: boolean): void {
     this.#green = this.#world.green = shown;
     this.#shadowsChanged();
+  }
+  /** 夜里灯和窗户亮起来。第一帧之前直接到位，之后慢慢天黑或天亮。 */
+  setNight(night: boolean): void {
+    this.#dark = night;
+    if (this.#last === 0) this.#shine(night ? 1 : 0);
+    this.invalidate();
+  }
+  #shine(night: number): void {
+    this.#stage.night.value = night;
+    this.#light.blend(night);
+    const { power } = this.#light;
+    this.#sun.intensity = power.sun;
+    this.#sky.intensity = power.sky;
+    this.#around.intensity = power.around;
   }
   /** 把网页元素钉在三维位置上，坐标是规划里的，可以有小数。`toward` 和 `weight` 见 {@link Pins}。 */
   pin(element: HTMLElement, at: Vec3, toward?: Vec3, weight = 0): () => void {
@@ -547,6 +577,7 @@ export class IslandView {
     if (this.#lively) time.value += dt;
     this.#world.update(time.value, this.#near);
     if (this.#crowded) this.#clearRoom();
+    if (this.#stage.night.value > 0) this.#lightLamps();
 
     this.portraits.draw(this.#renderer);
     this.#renderer.render(this.#scene, this.#rig.camera);
@@ -593,6 +624,8 @@ export class IslandView {
     grid.value = toward(grid.value, plot && snap === "surface" ? 1 : 0);
     this.#near = toward(this.#near, plot ? 1 : 0);
     frameOn.value = toward(frameOn.value, this.#visiting ? 1 : 0, Math.min(1, step * 2.2));
+    const night = toward(this.#stage.night.value, this.#dark ? 1 : 0, this.#calm.matches ? 1 : step * 0.5);
+    if (night !== this.#stage.night.value) this.#shine(night);
     return moving;
   }
   #steer(dt: number): boolean {
@@ -666,9 +699,21 @@ export class IslandView {
     camera.updateProjectionMatrix();
     this.#shadowsChanged();
   }
+  /** 物件有增减时都会经过这里。 */
   #shadowsChanged(): void {
+    this.#lampsStale = true;
     this.#renderer.shadowMap.needsUpdate = true;
     this.invalidate();
+  }
+
+  /** 灯多的时候只点亮镜头附近的，镜头挪远了再换一批。 */
+  #lightLamps(): void {
+    const { target } = this.#rig.pose;
+    if (!this.#lampsStale && target.distanceTo(this.#lampsFrom) < 6) return;
+    this.#lampsStale = false;
+    this.#lampsFrom.copy(target);
+    const { lamps, lampCount } = this.#stage;
+    lampCount.value = nearest(this.#pieces.lamps.values(), target, lamps.value);
   }
 
   // ---- 状态同步 ----
@@ -721,7 +766,7 @@ export class IslandView {
         this.#scene.remove(this.#world.group);
         this.#world.dispose();
       }
-      this.#world = new World(terrain, this.#stage, this.#tiles, this.#prop);
+      this.#world = new World(terrain, this.#stage, this.#light, this.#tiles, this.#prop);
       this.#world.green = this.#green;
       this.#scene.add(this.#world.group);
       this.#outline = this.#coast();

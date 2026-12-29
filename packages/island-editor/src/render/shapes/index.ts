@@ -3,7 +3,7 @@ import type { Vec3 } from "../../core";
 import { BUILD, type Shape } from "./kinds";
 import { type Builder, withSimpleBoxes } from "./model";
 
-export { BUILD, LEAFY, type Mount, OVERHANGING, type Shape, type ShapeKind, VIVID } from "./kinds";
+export { BUILD, LEAFY, LUMINOUS, type Mount, OVERHANGING, type Shape, type ShapeKind, VIVID } from "./kinds";
 export { defaultAccent, defaultColor, shapeOf } from "./names";
 
 /** 确定了纹理的形体。相同的物件共用一份几何体。 */

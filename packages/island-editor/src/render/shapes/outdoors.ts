@@ -5,8 +5,8 @@ import {
   type Builder,
   CREAM,
   DARK,
-  GLASS,
   Model,
+  PANE,
   WATER,
   WOOD,
   corners,
@@ -233,7 +233,7 @@ export const OUTDOORS = {
     const tall = Math.min(1.8, wall * 0.78);
     const wide = Math.min(1.5, iw * 0.42);
     m.arch(wide + 0.26, tall + 0.14, 0.16, [0, 0.12, front + 0.02], fixed("#fffdf6"));
-    m.arch(wide, tall, 0.2, [0, 0.12, front + 0.03], GLASS);
+    m.arch(wide, tall, 0.2, [0, 0.12, front + 0.03], PANE);
     if (w > 2.8) for (const x of [-1, 1]) casement(m, x * iw * 0.34, wall * 0.42, front);
     return m.build();
   },
@@ -296,7 +296,7 @@ export const OUTDOORS = {
       }
       flame.computeVertexNormals();
       const tone = mixed(low, high);
-      m.add(flame.translate(0, top / 2, 0), { color: (at) => tone(at.y / top), sway: 1 });
+      m.add(flame.translate(0, top / 2, 0), { color: (at) => tone(at.y / top), sway: 1, lit: 1 });
     }
     return m.build();
   },
@@ -345,7 +345,7 @@ function entrance(m: Model, wide: number, tall: number, z: number): void {
 /** 浅色窗框的方窗，`y` 是窗台的高度。 */
 function casement(m: Model, x: number, y: number, z: number): void {
   m.box([0.72, 0.72, 0.12], [x, y, z + 0.02], fixed("#fffaf0"), 0.035)
-    .box([0.54, 0.54, 0.16], [x, y + 0.09, z + 0.02], fixed("#8fd3ea", "glass"), 0.02)
+    .box([0.54, 0.54, 0.16], [x, y + 0.09, z + 0.02], { ...PANE, color: "#8fd3ea" }, 0.02)
     .box([0.05, 0.56, 0.2], [x, y + 0.08, z + 0.01], fixed("#fffaf0"), 0.01)
     .box([0.56, 0.05, 0.2], [x, y + 0.335, z + 0.01], fixed("#fffaf0"), 0.01)
     .box([0.82, 0.08, 0.2], [x, y - 0.04, z + 0.04], WOOD, 0.02);

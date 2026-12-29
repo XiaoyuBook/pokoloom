@@ -34,7 +34,7 @@ const GHOST = /* glsl */ `
 
 /**
  * 草木和物件共用的材质，只用于实例化绘制。顶点属性：
- * `color` 是颜色；`paint` 依次为随实例颜色变化的程度、摆动的程度、表面的编号。
+ * `color` 是颜色；`paint` 依次为随实例颜色变化的程度、摆动的程度、表面的编号、天黑以后发光的程度。
  * 编号的整数部分是细节纹理加一，小数部分是明显的程度；为负时，这个实例有图标贴图就用贴图。
  * `CARD` 表示立牌的正反面，`color` 的前两项是贴图坐标。
  * `paint` 的第一项为负时，改随实例的点缀色变化。
@@ -51,9 +51,10 @@ export function propMaterial(
     let v = splice(shader.vertexShader, "common", (c) => `${c}
       ${STAGE_VERTEX}
       attribute vec3 color;
-      attribute vec3 paint;
+      attribute vec4 paint;
       attribute vec3 info;
       varying vec3 vShade;
+      varying float vLit;
       varying vec2 vCard;
       flat varying vec2 vSkin;
       flat varying float vTile;
@@ -73,6 +74,7 @@ export function propMaterial(
         }
         vShade = (card ? vec3(1.0) : color) * mix(vec3(1.0), dye, abs(paint.x));
         vCard = color.xy;
+        vLit = paint.w;
         // 第一项是层号加一，第二项表示直接按贴图坐标取色。
         vSkin = paint.z < 0.0 ? vec2(info.y, card ? 1.0 : 0.0) : vec2(0.0);
         vTile = card ? 0.0 : abs(paint.z);
@@ -98,6 +100,7 @@ export function propMaterial(
     let f = splice(shader.fragmentShader, "common", (c) => `${c}
       ${STAGE_FRAGMENT}
       varying vec3 vShade;
+      varying float vLit;
       varying vec2 vCard;
       flat varying vec2 vSkin;
       flat varying float vTile;
@@ -149,7 +152,9 @@ export function propMaterial(
       diffuseColor.rgb = shade;
       ${ghost ? GHOST : ""}`);
     f = splice(f, "aomap_fragment", (c) => `${c}
-      reflectedLight.directDiffuse *= cloudShade(vWorld.xz);`);
+      reflectedLight.directDiffuse *= cloudShade(vWorld.xz);
+      reflectedLight.directDiffuse += diffuseColor.rgb * lampLight();
+      totalEmissiveRadiance += LAMP * (0.7 + 0.6 * diffuseColor.rgb) * vLit * night;`);
     f = splice(f, "opaque_fragment", (c) => `
       outgoingLight = stageLight(outgoingLight, vRoot, false, 0.0);
       ${c}`);

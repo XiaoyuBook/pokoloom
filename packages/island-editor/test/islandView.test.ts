@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { InstancedMesh, Matrix4, Quaternion, Vector3 } from "three";
+import { DirectionalLight, InstancedMesh, Matrix4, Quaternion, Vector3 } from "three";
 import { afterEach, describe, expect, it } from "vitest";
 import { EditorSession, Plan, vec } from "../src/core";
 import { sampleCatalog } from "./helpers";
@@ -110,5 +110,44 @@ describe("IslandView 资源生命周期与交互回归", () => {
     const { frames } = drawn(island);
     expect(frames).toHaveLength(2);
     expect(frames[0]!.style).not.toBe(frames[1]!.style);
+  });
+});
+
+describe("昼夜", () => {
+  const sun = ({ scene }: ReturnType<typeof open>) => {
+    let power = NaN;
+    scene.traverse((o) => {
+      if (o instanceof DirectionalLight) power = o.intensity;
+    });
+    return power;
+  };
+
+  it("打开时就是夜里则直接到位；之后切换逐渐过渡，到位后停下来", () => {
+    const island = open(EditorSession.empty(sampleCatalog, vec(8, 3, 8)));
+    const day = sun(island);
+    island.view.setNight(true);
+    island.run(0.15);
+    const dusk = sun(island);
+    expect(dusk).toBeLessThan(day);
+    island.run(4);
+    const night = sun(island);
+    expect(night).toBeLessThan(dusk);
+    island.run(1);
+    expect(sun(island)).toBe(night);
+    island.view.setNight(false);
+    island.run(5);
+    expect(sun(island)).toBe(day);
+
+    const dark = open(EditorSession.empty(sampleCatalog, vec(8, 3, 8)), { night: true });
+    expect(sun(dark)).toBe(night);
+  });
+
+  it("关掉之后再切换不报错", () => {
+    const { view, run } = open(EditorSession.empty(sampleCatalog, vec(8, 3, 8)));
+    view.dispose();
+    expect(() => {
+      view.setNight(true);
+      run(0.5);
+    }).not.toThrow();
   });
 });

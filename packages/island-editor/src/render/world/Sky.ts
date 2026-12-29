@@ -1,7 +1,6 @@
 import {
   BackSide,
   BufferGeometry,
-  Color,
   Group,
   IcosahedronGeometry,
   InstancedMesh,
@@ -13,7 +12,7 @@ import {
   SphereGeometry,
   Vector3,
 } from "three";
-import type { Stage } from "./stage";
+import type { Daylight } from "./light";
 
 const CLOUDS = 11;
 
@@ -26,7 +25,7 @@ export class Sky {
     [];
   readonly #center: Vector3;
 
-  constructor(stage: Stage, sun: Vector3, center: Vector3, reach: number, sea: number) {
+  constructor({ color }: Daylight, sun: Vector3, center: Vector3, reach: number, sea: number) {
     this.#center = center;
     this.#dome = new Mesh(
       new SphereGeometry(3000, 32, 16),
@@ -35,9 +34,10 @@ export class Sky {
         depthWrite: false,
         depthTest: false,
         uniforms: {
-          haze: stage.haze,
-          zenith: { value: new Color("#4fb2ec") },
-          middle: { value: new Color("#a4daf4") },
+          haze: { value: color.haze },
+          zenith: { value: color.zenith },
+          middle: { value: color.middle },
+          disc: { value: color.disc },
           sun: { value: sun.clone().normalize() },
         },
         vertexShader: /* glsl */ `
@@ -52,13 +52,14 @@ export class Sky {
           uniform vec3 haze;
           uniform vec3 zenith;
           uniform vec3 middle;
+          uniform vec3 disc;
           uniform vec3 sun;
           void main() {
             vec3 d = normalize(vDirection);
             vec3 c = mix(haze, middle, smoothstep(0.0, 0.22, d.y));
             c = mix(c, zenith, smoothstep(0.16, 0.85, d.y));
             float s = max(dot(d, sun), 0.0);
-            c += vec3(1.0, 0.92, 0.74) * (pow(s, 12.0) * 0.16 + pow(s, 340.0) * 0.9);
+            c += disc * (pow(s, 12.0) * 0.16 + pow(s, 340.0) * 0.9);
             gl_FragColor = vec4(c, 1.0);
             #include <tonemapping_fragment>
             #include <colorspace_fragment>
@@ -94,13 +95,10 @@ export class Sky {
         });
       }
     }
-    const material = new MeshLambertMaterial({
-      color: "#ffffff",
-      emissive: "#cfe6f2",
-      emissiveIntensity: 0.55,
-      transparent: true,
-      opacity: 0.94,
-    });
+    const material = new MeshLambertMaterial({ emissiveIntensity: 0.55, transparent: true, opacity: 0.94 });
+    // 直接引用，昼夜变化时跟着变。从参数传进去会复制一份。
+    material.color = color.cloud;
+    material.emissive = color.cloudGlow;
     this.#clouds = new InstancedMesh(new IcosahedronGeometry(1, 3), material, this.#puffs.length);
     this.#clouds.frustumCulled = false;
     this.#clouds.renderOrder = 6;

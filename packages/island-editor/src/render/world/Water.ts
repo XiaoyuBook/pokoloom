@@ -1,6 +1,5 @@
 import {
   BufferGeometry,
-  Color,
   DataTexture,
   Float32BufferAttribute,
   Group,
@@ -14,6 +13,7 @@ import {
 } from "three";
 import type { Terrain } from "../../core";
 import { SHORE_MARGIN, SHORE_REACH, shoreMap } from "./shoreMap";
+import type { Daylight } from "./light";
 import type { Stage } from "./stage";
 
 /** 水面比方块顶面低一点，岸边因此有一道台阶。 */
@@ -25,7 +25,7 @@ export class Water {
   readonly group = new Group();
   readonly #owned: { dispose(): void }[] = [];
 
-  constructor(terrain: Terrain, stage: Stage, sun: Vector3) {
+  constructor(terrain: Terrain, stage: Stage, { color }: Daylight, sun: Vector3) {
     const map = shoreMap(terrain);
     const shores = new DataTexture(map.data, map.width, map.height, RGFormat, UnsignedByteType);
     shores.magFilter = shores.minFilter = LinearFilter;
@@ -42,10 +42,12 @@ export class Water {
         },
         floorY: { value: terrain.floor },
         sun: { value: sun.clone().normalize() },
-        shallow: { value: new Color("#aaf0dd") },
-        middle: { value: new Color("#62d6da") },
-        deep: { value: new Color("#3fa6da") },
-        far: { value: new Color("#86cdec") },
+        shallow: { value: color.shallow },
+        middle: { value: color.water },
+        deep: { value: color.deep },
+        far: { value: color.far },
+        spray: { value: color.foam },
+        disc: { value: color.disc },
       },
       vertexShader: VERTEX,
       fragmentShader: FRAGMENT,
@@ -184,6 +186,8 @@ const FRAGMENT = /* glsl */ `
   uniform vec3 middle;
   uniform vec3 deep;
   uniform vec3 far;
+  uniform vec3 spray;
+  uniform vec3 disc;
 
   float hash21(vec2 p) {
     vec3 q = fract(vec3(p.xyx) * 0.1031);
@@ -219,9 +223,9 @@ const FRAGMENT = /* glsl */ `
       float along = abs(dFdx(at.x)) + abs(dFdy(at.x)) > abs(dFdx(at.y)) + abs(dFdy(at.y)) ? at.x : at.y;
       float streak = noise21(vec2(along * 5.0, vWorld.y * 0.7 + time * 3.2));
       streak = streak * 0.65 + noise21(vec2(along * 11.0, vWorld.y * 1.3 + time * 4.6)) * 0.35;
-      vec3 c = mix(middle, vec3(0.93, 0.99, 1.0), smoothstep(0.4, 0.72, streak) * 0.85);
+      vec3 c = mix(middle, spray * vec3(0.93, 0.99, 1.0), smoothstep(0.4, 0.72, streak) * 0.85);
       float foot = smoothstep(0.62, 1.0, vFlow.z + streak * 0.2);
-      gl_FragColor = vec4(mix(c, vec3(1.0), foot * 0.8), 0.93);
+      gl_FragColor = vec4(mix(c, spray, foot * 0.8), 0.93);
     } else {
       vec2 st = (at + ${SHORE_MARGIN.toFixed(1)}) / extent;
       vec2 map = texture2D(shores, clamp(st, 0.0, 1.0)).rg * 255.0;
@@ -253,14 +257,14 @@ const FRAGMENT = /* glsl */ `
       float still = vFlow.x > floorY + 4.5 && shore < 4.0 && depth < 2.5 ? 0.35 : 1.0;
       foam = max(foam * 0.85, crest * 0.6 * still);
       foam = max(foam, smoothstep(0.35, 0.85, vFlow.z * (0.6 + noise21(at * 4.0 - time * 1.6) * 0.8)));
-      c = mix(c, vec3(1.0), clamp(foam, 0.0, 1.0));
+      c = mix(c, spray, clamp(foam, 0.0, 1.0));
 
       // 天光倒影和零星的闪光。
       float graze = pow(1.0 - max(toEye.y, 0.0), 4.0);
       c = mix(c, haze, graze * 0.62);
       vec3 ripple = normalize(vec3(n1 - 0.5, 3.4, n2 - 0.5));
       float glint = pow(max(dot(reflect(-sun, ripple), toEye), 0.0), 90.0);
-      c += vec3(1.0, 0.96, 0.86) * glint * 0.5 * near;
+      c += disc * glint * 0.5 * near;
       c = mix(c, haze, smoothstep(500.0, 2200.0, away));
 
       float outside = smoothstep(-0.02, 0.35, toRect(at, plot)) * focus;

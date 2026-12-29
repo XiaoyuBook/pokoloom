@@ -1,9 +1,11 @@
 import { Color, type Material, Vector4 } from "three";
+import { LAMPS } from "./lamps";
+import { Daylight } from "./light";
 
 /**
  * 地形、方块和草木共用的画面参数。同一份 uniform 传给所有材质，改一处全部生效。
  */
-export function createStage() {
+export function createStage(light = new Daylight()) {
   return {
     /** 水流、云和草木用的时间，不需要动的时候停住。 */
     time: { value: 0 },
@@ -21,7 +23,12 @@ export function createStage() {
     /** 高于它的部分不画，用来看内部。 */
     ceiling: { value: 1e4 },
     line: { value: new Color("#ffffff") },
-    haze: { value: new Color("#dff1f6") },
+    haze: { value: light.color.haze },
+    /** 0 是白天，1 是夜晚。夜里灯和窗户会亮。 */
+    night: { value: 0 },
+    /** 夜里照亮周围的灯，见 `lamps.ts`。 */
+    lamps: { value: Array.from({ length: LAMPS }, () => new Vector4()) },
+    lampCount: { value: 0 },
     /** 云影与草木摆动的幅度，画质降低或减少动态效果时为 0。 */
     breeze: { value: 1 },
   };
@@ -46,6 +53,9 @@ export const STAGE_FRAGMENT = /* glsl */ `
   uniform float ceiling;
   uniform vec3 line;
   uniform vec3 haze;
+  uniform float night;
+  uniform vec4 lamps[${LAMPS}];
+  uniform int lampCount;
   uniform float breeze;
 
   float hash21(vec2 p) {
@@ -68,6 +78,21 @@ export const STAGE_FRAGMENT = /* glsl */ `
     vec2 p = at * 0.021 + vec2(time * 0.012, time * 0.005);
     float c = noise21(p) * 0.65 + noise21(p * 2.3 + 11.0) * 0.35;
     return 1.0 - 0.17 * smoothstep(0.52, 0.74, c) * breeze;
+  }
+  /** 灯火的颜色，线性空间。 */
+  const vec3 LAMP = vec3(1.0, 0.6, 0.25);
+  /** 夜里附近的灯照过来的光。背着灯的面也有一点，不会死黑。 */
+  vec3 lampLight() {
+    if (night < 0.01) return vec3(0.0);
+    vec3 facing = normalize(vFace);
+    float sum = 0.0;
+    for (int i = 0; i < lampCount; i++) {
+      vec3 to = lamps[i].xyz - vWorld;
+      float away = max(length(to), 1e-3);
+      float fade = max(0.0, 1.0 - away / lamps[i].w);
+      sum += fade * fade * (0.35 + 0.65 * max(dot(facing, to / away), 0.0));
+    }
+    return LAMP * min(sum, 1.2) * 1.45 * night;
   }
   /** 点到矩形两组对边的距离，矩形内为负。 */
   vec2 toSides(vec2 at, vec4 rect) {

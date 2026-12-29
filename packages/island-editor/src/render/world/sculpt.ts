@@ -26,6 +26,8 @@ export interface Finish {
   readonly skinned?: boolean;
   /** 随风摆动的程度，越高处摆得越多。 */
   readonly sway?: number;
+  /** 天黑以后自己发光的程度，0 到 1。 */
+  readonly lit?: number;
 }
 
 /** 纹理编号与程度合成一个数：整数部分是编号加一，小数部分是程度。 */
@@ -35,7 +37,7 @@ export function finish(geometry: BufferGeometry, how: Finish): BufferGeometry {
   geometry.deleteAttribute("uv");
   const g = geometry.index ? geometry : mergeVertices(geometry);
   const [position, normal] = [g.getAttribute("position"), g.getAttribute("normal")];
-  const [colors, paint] = [new Float32Array(position.count * 3), new Float32Array(position.count * 3)];
+  const [colors, paint] = [new Float32Array(position.count * 3), new Float32Array(position.count * 4)];
   const code = how.tile === undefined ? 0 : packTile(tileIndex(how.tile), how.grain);
   const tile = how.skinned ? -code : code;
   const plain = typeof how.color === "string" ? new Color(how.color) : null;
@@ -44,10 +46,10 @@ export function finish(geometry: BufferGeometry, how: Finish): BufferGeometry {
     at.fromBufferAttribute(position, i);
     up.fromBufferAttribute(normal, i);
     (plain ?? (how.color as Shade)(at, up)).toArray(colors, i * 3);
-    paint.set([how.tint ?? 0, how.sway ?? 0, tile], i * 3);
+    paint.set([how.tint ?? 0, how.sway ?? 0, tile, how.lit ?? 0], i * 4);
   }
   g.setAttribute("color", new BufferAttribute(colors, 3));
-  g.setAttribute("paint", new BufferAttribute(paint, 3));
+  g.setAttribute("paint", new BufferAttribute(paint, 4));
   return g;
 }
 

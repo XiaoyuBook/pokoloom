@@ -32,12 +32,15 @@ export const fixed = (color: string, tile?: Tile, grain?: number): Finish => ({
   ...surface(tile, grain),
   color,
 });
-export const GLOW = fixed("#ffe9a6");
+/** 灯光，天黑以后发亮。 */
+export const GLOW: Finish = { ...fixed("#ffe9a6"), lit: 1 };
 export const CREAM = fixed("#fbf5e6");
 export const DARK = fixed("#5c5560");
 export const BRASS = fixed("#f3d07a");
 export const WOOD = fixed("#b98755", "plank");
 export const GLASS = fixed("#c3d9ea", "glass");
+/** 窗玻璃，天黑以后透出屋里的灯光。 */
+export const PANE: Finish = { ...GLASS, lit: 0.62 };
 /** 墙面和衬布：浅色，只带一点主色。 */
 export const PALE: Finish = { ...main(), tint: 0.14, color: "#f6eedd" };
 export const WATER = fixed("#7fdbe2", "glass", 0.5);

@@ -93,6 +93,7 @@ export function terrainMaterial(stage: Stage, tiles: DataArrayTexture): MeshLamb
         float open = vCell.w / 255.0;
         reflectedLight.indirectDiffuse *= ao * open;
         reflectedLight.directDiffuse *= mix(1.0, ao, 0.55) * mix(1.0, open, 0.5) * cloudShade(vWorld.xz);
+        reflectedLight.directDiffuse += diffuseColor.rgb * ao * lampLight();
       }`);
     f = splice(f, "opaque_fragment", (c) => `
       outgoingLight = stageLight(outgoingLight, vWorld.xz, flatTop, 1.0);

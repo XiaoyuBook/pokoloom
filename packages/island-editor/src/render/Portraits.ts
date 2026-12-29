@@ -95,9 +95,10 @@ export class Portraits {
     const { domElement: canvas, shadowMap } = renderer;
     const context = this.#canvas.getContext("2d");
     if (this.#waiting.size === 0 || !context || Math.min(canvas.width, canvas.height) < SIDE) return;
-    const { ceiling, focus, breeze } = this.#stage;
-    const kept = [ceiling.value, focus.value, breeze.value] as const;
-    [ceiling.value, focus.value, breeze.value] = [1e4, 0, 0];
+    // 缩略图总在白天，夜里也看得清颜色。
+    const { ceiling, focus, breeze, night } = this.#stage;
+    const kept = [ceiling.value, focus.value, breeze.value, night.value] as const;
+    [ceiling.value, focus.value, breeze.value, night.value] = [1e4, 0, 0, 0];
     // 这里不画阴影，主画面要更新的阴影留到主画面再画。
     const shadows = shadowMap.needsUpdate;
     shadowMap.needsUpdate = false;
@@ -123,7 +124,7 @@ export class Portraits {
     const { width, height } = canvas;
     renderer.setViewport(0, 0, width / renderer.getPixelRatio(), height / renderer.getPixelRatio());
     shadowMap.needsUpdate = shadows;
-    [ceiling.value, focus.value, breeze.value] = kept;
+    [ceiling.value, focus.value, breeze.value, night.value] = kept;
     if (this.#waiting.size > 0) this.#invalidate();
   }
 

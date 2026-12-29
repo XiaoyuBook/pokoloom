@@ -28,6 +28,8 @@ export function open(
   session = EditorSession.island(sampleCatalog),
   options: Parameters<typeof fakeBrowser>[0] & {
     readonly size?: { readonly width: number; readonly height: number };
+    /** 第一帧之前就是夜里。 */
+    readonly night?: boolean;
   } = {},
 ) {
   const browser = fakeBrowser(options);
@@ -43,6 +45,7 @@ export function open(
   )!;
   adding.mockRestore();
   opened.add(view);
+  if (options.night) view.setNight(true);
   browser.run(0.1);
   const canvas = host.querySelector("canvas")!;
 

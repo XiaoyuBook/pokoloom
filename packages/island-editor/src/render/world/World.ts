@@ -3,6 +3,7 @@ import type { Terrain } from "../../core";
 import { Greenery } from "./Greenery";
 import { Sky } from "./Sky";
 import { Water } from "./Water";
+import type { Daylight } from "./light";
 import type { Stage } from "./stage";
 import { cutGeometry, terrainGeometries } from "./terrainGeometry";
 import { terrainMaterial } from "./terrainMaterial";
@@ -25,6 +26,7 @@ export class World {
   constructor(
     readonly terrain: Terrain,
     stage: Stage,
+    light: Daylight,
     tiles: DataArrayTexture,
     prop: Material,
   ) {
@@ -37,10 +39,10 @@ export class World {
       this.group.add(mesh);
     }
     this.#greenery = new Greenery(terrain, prop);
-    this.#water = new Water(terrain, stage, SUN);
+    this.#water = new Water(terrain, stage, light, SUN);
     const { width, depth, sea } = terrain;
     this.#sky = new Sky(
-      stage,
+      light,
       SUN,
       new Vector3(width / 2, 0, depth / 2),
       Math.hypot(width, depth) / 2,
