@@ -380,3 +380,27 @@ fn failed_teaching_keeps_neither_digit() {
     assert!(!m.teach(&glyphs(12), 14));
     assert!(before == serde_json::to_vec(&m).unwrap());
 }
+
+#[test]
+fn repair_tens_are_unknown_not_blank() {
+    let mut m = taught();
+    let x = 480 + 107 * SLOT + 7;
+    for n in [39, 49, 59, 69, 89, 99] {
+        for (y, w, h) in [(if n == 39 { 966 } else { 973 }, 6, 1), (960, 20, 34)] {
+            let mut c = Canvas::new().count(n, 0, 3);
+            c.fill(x, y, w, h, INK);
+            let pair = c.shot().count_glyphs(SLOT);
+            assert_eq!(m.read(&pair), None, "{n}");
+            for mem in [&mut m, &mut Memory::default()] {
+                let old = serde_json::to_value(&*mem).unwrap();
+                assert!(!mem.teach(&pair, n));
+                assert_eq!(serde_json::to_value(&*mem).unwrap(), old);
+            }
+        }
+    }
+    for noise in 1..12 {
+        let mut c = Canvas::new().count(9, 0, 3);
+        c.fill(x + 4, 970, noise, 1, INK);
+        assert_eq!(read(&m, c), None);
+    }
+}

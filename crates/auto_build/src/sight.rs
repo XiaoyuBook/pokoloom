@@ -402,6 +402,19 @@ impl Mask {
 
     /// 去掉碰到边框的连通块：图标描边和相邻数位会从边上伸进来，数字本身不碰边。
     fn inner(&self) -> Self {
+        self.strip_border().0
+    }
+
+    fn count_ink(&self) -> Option<usize> {
+        if self.width != 20 || self.bits.len() != 680 {
+            return None;
+        }
+        let (clean, damaged) = self.strip_border();
+        (!damaged).then(|| clean.ink())
+    }
+
+    fn strip_border(&self) -> (Self, bool) {
+        let mut damaged = false;
         let (w, h) = (self.width as usize, self.bits.len() / self.width as usize);
         let mut bits = self.bits.clone();
         let mut edge: Vec<(usize, usize)> = (0..h)
@@ -412,16 +425,21 @@ impl Mask {
             if !std::mem::take(&mut bits[y * w + x]) {
                 continue;
             }
+            // 库存窗仅允许外三像素独立描边；整笔被清掉不能当作空白。
+            damaged |= (3..=16).contains(&x) && (3..=30).contains(&y);
             for ny in y.saturating_sub(1)..(y + 2).min(h) {
                 for nx in x.saturating_sub(1)..(x + 2).min(w) {
                     edge.push((nx, ny));
                 }
             }
         }
-        Self {
-            width: self.width,
-            bits,
-        }
+        (
+            Self {
+                width: self.width,
+                bits,
+            },
+            damaged,
+        )
     }
 
     /// 两个数字的笔画互相覆盖的程度：允许数像素平移，且每一笔允许偏一像素。
@@ -580,8 +598,10 @@ impl Memory {
     }
     /// 最像且明显领先于其他数字时才给出读数。
     fn digit(&self, glyph: &Mask) -> Option<u8> {
-        if glyph.inner().ink() < 12 {
-            return Some(BLANK);
+        match glyph.count_ink()? {
+            0 => return Some(BLANK),
+            1..12 => return None,
+            _ => {}
         }
         let mut scores: Vec<_> = self
             .digits
@@ -626,6 +646,9 @@ impl Memory {
             (count / 10) as u8
         };
         for (glyph, digit) in glyphs.iter().zip([tens, (count % 10) as u8]) {
+            let Some(ink) = glyph.count_ink() else {
+                return false;
+            };
             if digit == BLANK {
                 if self.digit(glyph) != Some(BLANK) {
                     return false;
@@ -637,9 +660,7 @@ impl Memory {
                 Some(_) => return false,
                 None => {
                     // 学新数字的前提是它与每个已学数字都不同，否则多半是画面没有变化。
-                    if glyph.inner().ink() < 30
-                        || self.digits.values().any(|m| m.likeness(glyph) >= 0.85)
-                    {
+                    if ink < 30 || self.digits.values().any(|m| m.likeness(glyph) >= 0.85) {
                         return false;
                     }
                     self.digits.insert(digit, glyph.clone());

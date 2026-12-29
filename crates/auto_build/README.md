@@ -72,7 +72,7 @@ pokoloom-build learn --memory $m --target-calib calibrations/targets.json
 pokoloom-build probe --memory $m --image captures/front.png --slot 4 --view normal-front
 ```
 
-1. 让随身栏常驻。用手持方块、空闲、能力为碎岩的截图学基础提示。用人工独立确认的 1–99 数量反复执行 `--slot N --count N`（例如 10、23、45、67、89 五张）覆盖 0–9。旧配置升级不继承旧数字；执行期只读。槽号从 1 到 10，库存如 `99,40`，自指定格向右连续、同一种材料，每格留一块。材料图标与数量须先人工核实。
+1. 让随身栏常驻。用手持方块、空闲、能力为碎岩的截图学基础提示。用人工独立确认的 1–99 数量反复执行 `--slot N --count N`（例如 10、23、45、67、89 五张）覆盖 0–9。数字粘边侵入核心区、遮挡或少量残墨拒判，不能当作空白十位。旧配置升级不继承旧数字；执行期只读。槽号从 1 到 10，库存如 `99,40`，自指定格向右连续、同一种材料，每格留一块。材料图标与数量须先人工核实。
 2. 飘浮另用 `learn --memory ... --image ... --as 名称` 学习：`human`（人形空手且能力为电磁飘浮）、`size1/size4/size9`（分别录入）、`land_dialog`（完整解除确认框，选中“是”）、`break_hand`（持物可拆），`break_empty` 仅为空手诊断。不得用空手提示代替持物。
 3. `targets.json` 是本地像素标定，不提供游戏样本。根键：`latency_ms`（实测延迟 300–1500）、`front_offsets`（依次朝远、右、近、左的四个不同偏移）、`normal_front`、`normal_under`、`float`。后三个对象均需以下字段，坐标均为 1080p 整数像素 [x,y]：
    - `origin` 是空/占用采样中心，朝前加朝向偏移，飘浮时是相对角色与镜头投影的偏移。`after_place`、`after_break` 是动作后同一格中心的相对修正，脚下视角须实测升降差。`neighbors` 是 3–12 个相对中心的邻格、邻层对照偏移，`tolerance` 为 1–8，候选中心间距须大于两倍容差加 8。
