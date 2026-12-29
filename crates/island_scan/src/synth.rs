@@ -19,7 +19,17 @@ pub struct World {
     pub stone: Vec<bool>,
     /// 每格的花样都一样（游戏里的草地贴图大致如此），而不是处处不同。
     pub tiled: bool,
+    /// 高出邻格的顶面往低的邻格上方探出多少格，探出的边上是一条深色的线
+    /// （游戏里台阶的边就是这样：从正上方看，上面一层的边线落在下面那格里零点一格左右）。
+    pub lip: f64,
+    /// 这些格的正中立着一道南北向的栅栏，比顶面高出不到一格。
+    pub rails: Vec<(i32, i32)>,
+    /// 崖壁是灰色的岩壁，花纹是一层层横纹，沿着崖壁走不变（游戏里的崖壁就是这样），而不是处处不同的土色。
+    pub banded: bool,
 }
+
+/// 栅栏的半宽和高，格。
+const RAIL: (f64, f64) = (0.09, 0.8);
 
 const SEA: i32 = -3;
 /// 角色身体的半径，格。
@@ -51,6 +61,9 @@ impl World {
             mud: vec![false; width * depth],
             stone: vec![false; width * depth],
             tiled: false,
+            lip: 0.0,
+            rails: vec![],
+            banded: false,
         }
     }
 
@@ -163,8 +176,63 @@ impl World {
             let (tx, tz) = (edge(o[0], d[0], cell.0), edge(o[2], d[2], cell.1));
             let out = tx.min(tz);
             let top = f64::from(self.height_at(cell.0, cell.1).unwrap_or(SEA));
+            let within = |s: f64| s >= t && s <= out;
+            // 高的邻格探出来的边。
+            if self.lip > 0.0 && d[1] < 0.0 {
+                for (dx, dz) in [(1, 0), (-1, 0), (0, 1), (0, -1)] {
+                    let next = (cell.0 + dx, cell.1 + dz);
+                    let over = f64::from(self.height_at(next.0, next.1).unwrap_or(SEA));
+                    let s = (over - o[1]) / d[1];
+                    if over <= top || !within(s) {
+                        continue;
+                    }
+                    let (x, z) = (o[0] + d[0] * s, o[2] + d[2] * s);
+                    let gap = 0.5
+                        - f64::from(dx) * (x - f64::from(cell.0))
+                        - f64::from(dz) * (z - f64::from(cell.1));
+                    if gap <= self.lip {
+                        let color = if gap > self.lip - 0.05 {
+                            [50, 70, 120]
+                        } else {
+                            self.top(next, x, z)
+                        };
+                        return Some((s, color));
+                    }
+                }
+            }
+            // 栅栏：一块立着的薄板。
+            if self.rails.contains(&cell) {
+                let low = [f64::from(cell.0) - RAIL.0, top, f64::from(cell.1) - 0.5];
+                let high = [
+                    f64::from(cell.0) + RAIL.0,
+                    top + RAIL.1,
+                    f64::from(cell.1) + 0.5,
+                ];
+                let (mut near, mut far) = (t, out.min(1e9));
+                for k in 0..3 {
+                    if d[k].abs() < 1e-12 {
+                        if o[k] < low[k] || o[k] > high[k] {
+                            near = f64::INFINITY;
+                        }
+                        continue;
+                    }
+                    let (a, b) = ((low[k] - o[k]) / d[k], (high[k] - o[k]) / d[k]);
+                    near = near.max(a.min(b));
+                    far = far.min(a.max(b));
+                }
+                if near <= far {
+                    let (y, z) = (o[1] + d[1] * near, o[2] + d[2] * near);
+                    let n = noise((z * 6.0).floor() as i64, (y * 3.0).floor() as i64 + 57);
+                    return Some((near, tint([150.0, 108.0, 70.0], [40.0, 34.0, 26.0], n)));
+                }
+            }
             if o[1] + d[1] * t <= top && t > 0.0 {
                 let (x, y, z) = (o[0] + d[0] * t, o[1] + d[1] * t, o[2] + d[2] * t);
+                if self.banded {
+                    // 灰色的岩壁，颜色与石面相近。
+                    let n = noise(7, (y * 5.0).floor() as i64 + 31);
+                    return Some((t, tint([150.0, 146.0, 152.0], [24.0, 24.0, 24.0], n)));
+                }
                 let n = noise(
                     ((x + z) * 4.0).floor() as i64,
                     (y * 4.0).floor() as i64 + 31,

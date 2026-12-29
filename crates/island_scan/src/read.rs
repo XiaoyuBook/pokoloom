@@ -71,6 +71,11 @@ fn pick(counts: [u32; 6]) -> Kind {
 /// 至少三张照片拍到的格里至少这么大一部分（分子、分母）看清了，这批照片才算对得上。
 const SOUND: (usize, usize) = (1, 20);
 
+/// 垂直往下拍时，紧挨着的邻格高出这么多级以上，这格就算在崖脚下，要另外核对。
+const CLIFF: i32 = 2;
+/// 崖脚下的格：跨着崖壁走向隔开的照片对，至少要有顺着崖壁走向隔开的照片对这么像。
+const FACE: f32 = 0.8;
+
 /// 没看清的格往外找这么多圈看清了的邻格。
 const REACH: i32 = 2;
 
@@ -115,6 +120,40 @@ pub fn read_even_if(frames: &[Frame], fit: &Fit, area: Area, unsound: bool) -> R
             })
         })
         .collect();
+    // 垂直往下拍时，读出来紧挨在高崖脚下的格要另外核对。高台边上那排格如果顶面读不出（立着栅栏、灌木），
+    // 低处一侧的照片看到的就是崖壁；崖壁的花纹顺着崖壁走不变，顺着崖壁排开的照片在哪个高度上都互相很像，
+    // 这排格就被读成崖脚的高度，看上去正是“高崖脚下的一格”。真是崖脚下的地面时，跨着崖壁方向隔开的照片
+    // 和顺着崖壁排开的照片一样像；看到的是崖壁时，跨着的明显不如顺着的。跨着的一对也没有就无从核对，不算看清。
+    if stereo::upright(fit.lens.pitch) {
+        let before = columns.clone();
+        for (i, &(x, z)) in cells.iter().enumerate() {
+            let Some(own) = before[i] else {
+                continue;
+            };
+            let under = |dx: i32, dz: i32| {
+                area.index(x + dx, z + dz)
+                    .and_then(|n| before[n])
+                    .is_some_and(|c| c.height >= own.height + CLIFF)
+            };
+            let (east_west, north_south) =
+                (under(1, 0) || under(-1, 0), under(0, 1) || under(0, -1));
+            if !east_west && !north_south {
+                continue;
+            }
+            let [same_column, other_column, same_row, other_row] =
+                stereo::sides(frames, &fit.lens, &fit.eyes, (x, z), own.height);
+            let holds = |along: Option<f32>, across: Option<f32>| match (along, across) {
+                (_, None) => false,
+                (None, Some(_)) => true,
+                (Some(along), Some(across)) => across >= along * FACE,
+            };
+            if (east_west && !holds(same_column, other_column))
+                || (north_south && !holds(same_row, other_row))
+            {
+                columns[i] = None;
+            }
+        }
+    }
     // 四周八格里没有两格看清了且同高的：孤零零的一两格，多半量到的是摆设、宝可梦的顶，不是地面。
     // 真的是单独一格垫高的地面也会被归到这里，那就标没看清，不冒充。
     // 去掉一格后，靠它撑着的邻格也可能不够数了，所以反复做到不再变。

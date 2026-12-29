@@ -507,3 +507,105 @@ fn a_batch_with_nothing_to_tune_on_keeps_one_verdict_per_photo() {
     assert_eq!(tuned.anchors, 0);
     assert_eq!(tuned.usable(), vec![true; frames.len()]);
 }
+
+/// 垂直往下、三列每两格一张，站位从 z=1 到 z=17。
+fn down_shots(world: &World, down: &Lens) -> Vec<Frame> {
+    let mut frames = vec![];
+    for x in [-1, 3, 7] {
+        for k in 0..9 {
+            let z = 1 + 2 * k;
+            let eye = (f64::from(x), f64::from(z) - 0.65);
+            let photo = world.shoot(
+                down,
+                eye,
+                Some((f64::from(x), f64::from(z), BODY)),
+                (640, 360),
+            );
+            frames.push(Frame::new(photo, (x, z)).expect("角色在画面里"));
+        }
+    }
+    frames
+}
+
+const DOWN: Lens = Lens {
+    focal: 1330.0,
+    pitch: std::f64::consts::FRAC_PI_2,
+    height: 11.1,
+    yaw: 0.0,
+};
+
+/// 读一片，返回看清的格数和其中读错的。
+fn seen(world: &World, frames: &[Frame], area: Area) -> (usize, Vec<String>) {
+    let fit = solve(frames, Some((DOWN, BODY))).unwrap();
+    let reading = read(frames, &fit, area);
+    assert!(reading.sound, "整批被判为对不上");
+    let (mut wrong, mut clear) = (vec![], 0);
+    for (x, z) in reading.area.cells() {
+        let Some(c) = reading.at(x, z).filter(|c| c.trust == Trust::Seen) else {
+            continue;
+        };
+        clear += 1;
+        if Some(c.height) != world.height_at(x, z) {
+            wrong.push(format!("({x},{z}) 读成 {}", c.height));
+        }
+    }
+    (clear, wrong)
+}
+
+#[test]
+fn the_edge_line_of_an_upper_step_does_not_lift_the_cell_below_it() {
+    // 实拍遇到的：上面一层的边线从正上方看落在下面那格里零点一格左右。在上面一层的高度上，
+    // 这条线在每张照片里都对得上，而下面那格自己的地面被台阶挡掉一部分、各张挡得不一样，对不上，
+    // 于是下面那格被读成上面一层。看清的格里不许有这种。
+    let mut world = World::flat(-12, -12, 40, 40);
+    world.lip = 0.12;
+    for z in -12..=27 {
+        for x in -12..=27 {
+            // 东面一块高一级的台地，边在站位以东六格开外；南面再低一级。
+            let height = match (x, z) {
+                (13.., ..=8) => 1,
+                (_, 12..) => -1,
+                _ => 0,
+            };
+            world.set(x, z, height, (3..=4).contains(&x));
+        }
+    }
+    let frames = down_shots(&world, &DOWN);
+    let area = Area {
+        x0: -4,
+        z0: 2,
+        width: 22,
+        depth: 16,
+    };
+    let (clear, wrong) = seen(&world, &frames, area);
+    eprintln!("带边线的台阶：看清 {clear} 格");
+    assert!(wrong.is_empty(), "看清的格里读错了：{wrong:?}");
+    assert!(clear >= 120, "只看清 {clear} 格");
+}
+
+#[test]
+fn a_fence_on_the_brink_is_not_read_as_the_foot_of_the_cliff() {
+    // 实拍遇到的：高台边上那一排格立着栅栏，格自己的高度上各张照片看到的栅栏错开、对不上；
+    // 低处一侧的照片看到的是崖壁，崖壁是一层层横纹，顺着崖壁排开的照片怎么看都一样，
+    // 于是这排格被读成崖脚的高度。看清的格里不许有这种。
+    let mut world = World::flat(-12, -12, 40, 40);
+    world.banded = true;
+    for z in -12..=27 {
+        for x in -12..=27 {
+            // 起飞的高台在东面，站位下面是低三级的洼地。
+            world.set(x, z, if x >= 9 { 0 } else { -3 }, false);
+        }
+    }
+    world.rails = (4..=14).map(|z| (9, z)).collect();
+    let frames = down_shots(&world, &DOWN);
+    let area = Area {
+        x0: -4,
+        z0: 2,
+        width: 18,
+        depth: 16,
+    };
+    let (clear, wrong) = seen(&world, &frames, area);
+    eprintln!("崖边栅栏：看清 {clear} 格");
+    assert!(wrong.is_empty(), "看清的格里读错了：{wrong:?}");
+    assert!(clear >= 200, "只看清 {clear} 格");
+}

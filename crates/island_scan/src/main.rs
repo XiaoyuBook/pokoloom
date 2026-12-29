@@ -511,6 +511,16 @@ fn main() -> Result<(), String> {
             }
         }
         println!();
+        if stereo::upright(fit.lens.pitch) {
+            print!("    各层 两两平均/对数：");
+            for h in stereo::levels(&fit.lens) {
+                let l = stereo::level(&frames, &fit.lens, &fit.eyes, cell, h);
+                if l.far > 0 {
+                    print!("  {}:{:.2}/{}", h + o.base, l.mean, l.far);
+                }
+            }
+            println!();
+        }
         if let Some(level) = o.pairs {
             let tiles: Vec<_> = frames
                 .iter()

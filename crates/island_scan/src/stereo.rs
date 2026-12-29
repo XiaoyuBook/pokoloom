@@ -93,21 +93,40 @@ pub fn tile(
 
 /// 两片花样有多像：1 为一样，0 为不相干。允许错开 `SLIP` 个点以内找齐，取最像的。
 pub fn alike(a: &Tile, b: &Tile) -> f32 {
-    compare(a, b, true)
+    compare(a, b, true, WHOLE)
+}
+
+/// 同 [`alike`]，但西、东、北、南四个半格各比各的。
+fn alike_halves(a: &Tile, b: &Tile) -> [f32; 4] {
+    HALVES.map(|h| compare(a, b, true, h))
 }
 
 /// 同 [`alike`]，但不找齐：位置差一点就不像。细调位置和镜头时用。
 fn exact(a: &Tile, b: &Tile) -> f32 {
-    compare(a, b, false)
+    compare(a, b, false, WHOLE)
 }
 
-fn compare(a: &Tile, b: &Tile, slip: bool) -> f32 {
-    let window =
-        |t: &Tile, di: usize, dj: usize, k: usize| t.value[(dj + k / GRID) * SIDE + di + k % GRID];
+/// 比哪一块：左上角（列、行）和宽、高，都按点数。
+type Part = (usize, usize, usize, usize);
+const WHOLE: Part = (0, 0, GRID, GRID);
+/// 西、东、北、南四个半格。
+const HALVES: [Part; 4] = [
+    (0, 0, GRID / 2, GRID),
+    (GRID / 2, 0, GRID / 2, GRID),
+    (0, 0, GRID, GRID / 2),
+    (0, GRID / 2, GRID, GRID / 2),
+];
+
+fn compare(a: &Tile, b: &Tile, slip: bool, part: Part) -> f32 {
+    let (i0, j0, w, h) = part;
+    let count = w * h;
+    let window = |t: &Tile, di: usize, dj: usize, k: usize| {
+        t.value[(dj + j0 + k / w) * SIDE + di + i0 + k % w]
+    };
     let stat = |t: &Tile, di: usize, dj: usize| {
-        let n = (GRID * GRID) as f32;
-        let mean = (0..GRID * GRID).map(|k| window(t, di, dj, k)).sum::<f32>() / n;
-        let var = (0..GRID * GRID)
+        let n = count as f32;
+        let mean = (0..count).map(|k| window(t, di, dj, k)).sum::<f32>() / n;
+        let var = (0..count)
             .map(|k| (window(t, di, dj, k) - mean).powi(2))
             .sum::<f32>()
             / n;
@@ -119,10 +138,10 @@ fn compare(a: &Tile, b: &Tile, slip: bool) -> f32 {
     for dj in slips.clone() {
         for di in slips.clone() {
             let (mb, sb) = stat(b, di, dj);
-            let dot = (0..GRID * GRID)
+            let dot = (0..count)
                 .map(|k| (window(a, SLIP, SLIP, k) - ma) * (window(b, di, dj, k) - mb))
                 .sum::<f32>();
-            best = best.max(dot / ((GRID * GRID) as f32 * sa * sb));
+            best = best.max(dot / (count as f32 * sa * sb));
         }
     }
     best
@@ -277,6 +296,75 @@ pub fn level(
     }
 }
 
+/// 某格在某高度上，隔得够远的照片两两相像程度的平均，西、东、北、南四个半格各算各的。
+fn halves(
+    frames: &[Frame],
+    lens: &Lens,
+    eyes: &[(f64, f64)],
+    cell: (i32, i32),
+    level: i32,
+) -> [f32; 4] {
+    let tiles: Vec<Tile> = frames
+        .iter()
+        .zip(eyes)
+        .enumerate()
+        .filter_map(|(n, (f, e))| tile(f, lens, *e, cell, f64::from(level), n))
+        .filter(|t| t.rough >= ROUGH)
+        .collect();
+    let (mut sum, mut pairs) = ([0f32; 4], 0f32);
+    for (i, a) in tiles.iter().enumerate() {
+        for b in &tiles[i + 1..] {
+            let (p, q) = (eyes[a.view], eyes[b.view]);
+            if (p.0 - q.0).hypot(p.1 - q.1) >= APART {
+                for (s, one) in sum.iter_mut().zip(alike_halves(a, b)) {
+                    *s += one;
+                }
+                pairs += 1.0;
+            }
+        }
+    }
+    sum.map(|s| s / pairs.max(1.0))
+}
+
+/// 某格在某高度上，隔得够远的照片两两相像程度的平均，按两张照片的镜头怎么隔开分四类：
+/// 同一列的、跨列的、同一排的、跨排的。没有这类照片对的为 `None`。
+pub fn sides(
+    frames: &[Frame],
+    lens: &Lens,
+    eyes: &[(f64, f64)],
+    cell: (i32, i32),
+    level: i32,
+) -> [Option<f32>; 4] {
+    let tiles: Vec<Tile> = frames
+        .iter()
+        .zip(eyes)
+        .enumerate()
+        .filter_map(|(n, (f, e))| tile(f, lens, *e, cell, f64::from(level), n))
+        .filter(|t| t.rough >= ROUGH)
+        .collect();
+    let (mut sum, mut pairs) = ([0f32; 4], [0f32; 4]);
+    for (i, a) in tiles.iter().enumerate() {
+        for b in &tiles[i + 1..] {
+            let (p, q) = (eyes[a.view], eyes[b.view]);
+            let (dx, dz) = ((p.0 - q.0).abs(), (p.1 - q.1).abs());
+            if dx.hypot(dz) < APART {
+                continue;
+            }
+            let like = alike(a, b);
+            for (k, yes) in [dx < 1.0, dx >= WIDE, dz < 1.0, dz >= WIDE]
+                .into_iter()
+                .enumerate()
+            {
+                if yes {
+                    sum[k] += like;
+                    pairs[k] += 1.0;
+                }
+            }
+        }
+    }
+    [0, 1, 2, 3].map(|k| (pairs[k] > 0.0).then(|| sum[k] / pairs[k]))
+}
+
 /// 试哪些高度（相对基准地面）。
 pub const LEVELS: std::ops::RangeInclusive<i32> = -8..=8;
 /// 垂直往下拍时试的高度。垂直读法用来扫场地以外的地方，海边的沙滩比起飞的地面低十级以上
@@ -299,6 +387,8 @@ pub struct Height {
     pub lead: Option<f32>,
     /// 垂直往下拍、平均不够但剔掉个别照片后其余的很一致：直接算看清。
     pub firm: bool,
+    /// 垂直往下拍时，看着对得上、其实对上的不是这格自己的顶面（见 [`height`]）：不算看清。
+    pub borrowed: bool,
 }
 
 impl Height {
@@ -310,6 +400,9 @@ impl Height {
     /// 台阶下沿被挡住的格就是这么被读成上面一层的。
     pub fn clear(&self) -> bool {
         let b = &self.best;
+        if self.borrowed {
+            return false;
+        }
         if self.firm {
             return true;
         }
@@ -343,6 +436,16 @@ const FLAT: (f32, f32) = (0.25, 0.12);
 const FLAT_GROUP: f32 = 0.6;
 /// 垂直往下拍时至少要有这么多对照片可比。
 const FLAT_PAIRS: usize = 4;
+
+/// 垂直往下拍时，一格的每个半格单独看，读出的高度最多可以比别的高度差这么多。
+///
+/// 台阶上面一层的边线，从正上方看落在下面那格里零点一格左右。在上面一层的高度上这条线每张照片都对得上，
+/// 而下面那格自己的地面被台阶挡掉一条、各张挡得不一样，于是整格算下来上面一层的高度赢了。
+/// 但这时对得上的只有带线的那半格，另外半格在它自己的高度上像得多。真看清的格四个半格都认同一个高度。
+/// 实拍五批 441 格看清的格里，读错的两格这个差是 -0.59 和 -0.40，其余最差 -0.19。
+const HALF: f32 = 0.25;
+/// 半格与哪几个高度比：按整格平均排在最前面的这么多个。
+const RIVALS: usize = 4;
 
 /// 有花样的照片里至少这么大一部分（分子、分母）互相对得上才算看清。
 const MOST: (usize, usize) = (3, 4);
@@ -378,7 +481,21 @@ pub fn height(
                     .iter()
                     .any(|l| l.level == near as i32 && l.far >= FLAT_PAIRS)
         };
+        // 这一层只是整格算下来赢了，有半格明显更认别的层：对上的是邻格探过来的边线，不是这格的顶面。
+        let lopsided = |level: i32| {
+            let own = halves(frames, lens, eyes, cell, level);
+            ranked
+                .iter()
+                .take(RIVALS)
+                .filter(|l| l.level != level)
+                .map(|l| halves(frames, lens, eyes, cell, l.level))
+                .any(|other| own.iter().zip(other).any(|(o, r)| *o < r - HALF))
+        };
         let mut best = (*ranked.first()?).clone();
+        // 互相很像的那一伙照片全在同一列（或同一排），别的照片与它们不像：高度猜错时花样只沿这条线滑，
+        // 这一伙之间照样对得上，说明不了高度。实拍遇到过：高台边上立着栅栏的格，自己的高度上各张对不上，
+        // 低处只有一列照片看得到崖壁（一层层横纹），在崖脚的高度上这一列互相很像，整格被读成崖脚。
+        let in_a_line = best.agree >= 3 && (best.spread.0 < 1.0 || best.spread.1 < 1.0);
         let lead = if ruled_out(best.level) {
             best.mean - ranked.get(1).map_or(0.0, |l| l.mean)
         } else {
@@ -387,12 +504,17 @@ pub fn height(
         // 不剔除谁，所以地表按所有有花样的照片算，对得上的张数就是有花样的张数。
         best.kinds = best.every;
         best.agree = best.views;
-        let flat = Height {
+        let mut flat = Height {
             best,
             rival: 0,
             lead: Some(lead),
             firm: false,
+            borrowed: false,
         };
+        if flat.clear() {
+            flat.borrowed = in_a_line || lopsided(flat.best.level);
+            return Some(flat);
+        }
         // 有一两张照片位置记错时（实拍遇到过：一列最南面两张与其余全对不上），平均被它们拉低。
         // 这时退一步用斜拍的办法：剔掉对不上的，剩下至少四张、占五分之三以上、互相很像、两个方向拉得开，也算看清。
         let group = all.iter().filter(|l| l.agree >= 4).max_by(|a, b| {
@@ -400,9 +522,7 @@ pub fn height(
                 .partial_cmp(&(b.agree, b.score))
                 .expect("不是数")
         });
-        if !flat.clear()
-            && let Some(g) = group
-        {
+        if let Some(g) = group {
             let rival = all
                 .iter()
                 .filter(|l| l.level != g.level)
@@ -421,6 +541,7 @@ pub fn height(
                     rival,
                     lead: None,
                     firm: true,
+                    borrowed: lopsided(g.level),
                 });
             }
         }
@@ -446,6 +567,7 @@ pub fn height(
         rival,
         lead: None,
         firm: false,
+        borrowed: false,
     })
 }
 
