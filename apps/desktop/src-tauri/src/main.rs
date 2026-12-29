@@ -11,7 +11,7 @@ use pokoloom_desktop::close::BUTTONS;
 use pokoloom_desktop::error_codes::{self, DesktopIssueCode};
 use pokoloom_desktop::gamepad::{DeviceKind, Mode, Release, SystemBackend, View};
 use pokoloom_desktop::pad::{self, Grab, Notice, Pad, PadView, SystemSource};
-use pokoloom_desktop::placement::{Area, place};
+use pokoloom_desktop::placement::{Area, covers_hand, place};
 use pokoloom_desktop::shell::{Closing, Dialogs, Restored, Shell, Warning};
 use pokoloom_desktop::view::Snapshot;
 use pokoloom_desktop::workspace::{OpenOutcome, SaveOutcome};
@@ -422,6 +422,20 @@ fn put(window: &WebviewWindow, size: (f64, f64), at: Option<(i32, i32)>) -> taur
         None => Ok(()),
     }
 }
+/// 主窗口挪动或改变大小以后，悬浮窗可能正好压在它的急停上，这时让开。
+fn uncover_hand(app: &AppHandle) -> tauri::Result<()> {
+    let Some(pad) = app.get_webview_window(PAD) else {
+        return Ok(());
+    };
+    let main = app.get_webview_window(MAIN);
+    match (canvas(&pad), main.as_ref().and_then(canvas)) {
+        (Some(at), Some(main)) if covers_hand(at, main) => {
+            let size = pad.outer_size()?.to_logical::<f64>(at.scale);
+            put(&pad, (size.width, size.height), Some((at.x, at.y)))
+        }
+        _ => Ok(()),
+    }
+}
 fn screen(monitor: &Monitor) -> Area {
     let area = monitor.work_area();
     Area {
@@ -590,6 +604,11 @@ fn main() {
                 api.prevent_close();
                 let shell = window.state::<Shared>();
                 shell.close_requested(ClosingWindow(window.clone()));
+            }
+            (MAIN, WindowEvent::Moved(_) | WindowEvent::Resized(_)) => {
+                if let Err(error) = uncover_hand(window.app_handle()) {
+                    eprintln!("悬浮窗没能让开急停：{error}");
+                }
             }
             (PAD, WindowEvent::Moved(_) | WindowEvent::Resized(_)) => {
                 let shown = window.get_webview_window(PAD);

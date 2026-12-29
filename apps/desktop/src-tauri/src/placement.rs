@@ -48,6 +48,14 @@ impl Area {
     }
 }
 
+/// 在 `pad` 处的悬浮窗，有没有盖住主窗口右下角的「手柄」按钮和急停。
+pub fn covers_hand(pad: Area, main: Area) -> bool {
+    let (left, top) = main.inward(HAND);
+    let (right, bottom) = main.inward((0.0, 0.0));
+    let (pad_right, pad_bottom) = pad.inward((0.0, 0.0));
+    i64::from(pad.x) < right && pad_right > left && i64::from(pad.y) < bottom && pad_bottom > top
+}
+
 /// 返回窗口左上角的位置，整个窗口都在同一块屏幕里。`screens` 不能为空，第一块是默认的。
 ///
 /// `wanted` 是上次的位置。没有上次、那块屏幕已经不在，或者会盖住主窗口的急停时，弹在主窗口的
@@ -66,21 +74,23 @@ pub fn place(
         })?;
         Some((screen, screen.fit((x, y), size)))
     };
-    let covers_hand = |(screen, (x, y)): &(&Area, (i32, i32))| {
-        main.is_some_and(|main| {
-            let [width, height] = screen.real(size);
-            let (left, top) = main.inward(HAND);
-            let (right, bottom) = main.inward((0.0, 0.0));
-            let (x, y) = (i64::from(*x), i64::from(*y));
-            x < right && x + width > left && y < bottom && y + height > top
-        })
+    let covered = |&(screen, (x, y)): &(&Area, (i32, i32))| {
+        let [width, height] = screen.real(size).map(|length| length as u32);
+        let pad = Area {
+            x,
+            y,
+            width,
+            height,
+            ..*screen
+        };
+        main.is_some_and(|main| covers_hand(pad, main))
     };
     let above_hand = || {
         let away = (ABOVE_HAND.0, HAND.1 + ABOVE_HAND.1);
         visible(main?.inward((size.0 + away.0, size.1 + away.1)))
     };
     let kept = wanted.and_then(|(x, y)| visible((x.into(), y.into())));
-    let kept = kept.filter(|at| !covers_hand(at)).or_else(above_hand);
+    let kept = kept.filter(|at| !covered(at)).or_else(above_hand);
     kept.map(|(_, at)| at).or_else(|| {
         let screen = screens.first()?;
         let at = screen.inward((size.0 + MARGIN, size.1 + MARGIN));
@@ -157,6 +167,15 @@ mod tests {
                         let last = (x, y);
                         let at = place(Some(last), Some(main), size, &[MAIN, LEFT]).unwrap();
                         assert!(!covers(at, size), "{main:?} {size:?} {last:?} → {at:?}");
+                        // 主窗口后来才挪过来的，也看得出来。
+                        let pad = Area {
+                            x,
+                            y,
+                            width: edge(size.0) as u32,
+                            height: edge(size.1) as u32,
+                            ..screen
+                        };
+                        assert_eq!(covers_hand(pad, main), covers(last, size), "{pad:?}");
                         // 没有盖住、又完整可见的，不挪动。
                         if inside(last, size, &screen) && !covers(last, size) {
                             assert_eq!(at, last);

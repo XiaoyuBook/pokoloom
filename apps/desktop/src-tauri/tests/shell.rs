@@ -1372,6 +1372,28 @@ fn the_window_keeps_browser_shortcuts_off() {
     }
 }
 
+/// 1366×768 或放大到 150% 的笔记本上，默认大小的窗口比屏幕还高，右下角的急停会落在屏幕外面。
+#[test]
+fn the_main_window_opens_inside_the_screen() {
+    let config = Path::new(env!("CARGO_MANIFEST_DIR")).join("tauri.conf.json");
+    let config: Value = serde_json::from_str(&fs::read_to_string(config).unwrap()).unwrap();
+    let main = &config["app"]["windows"][0];
+    assert_eq!(main["label"], "main");
+    assert_eq!(main["center"], true);
+    // 标题栏按 100% 估高，放大时会估矮，留出的高度就是补这一段的。
+    assert!(main["preventOverflow"]["height"].as_u64().unwrap() >= 32);
+}
+
+/// 悬浮窗总在最前面。打开时会避开急停，主窗口后来挪到它底下时，也要让开。
+#[test]
+fn the_pad_gives_way_when_the_main_window_moves() {
+    let main = source("src/main.rs");
+    let moved = "(MAIN, WindowEvent::Moved(_) | WindowEvent::Resized(_)) => {";
+    let (_, handler) = main.split_once(moved).unwrap();
+    let (handler, _) = handler.split_once("(PAD,").unwrap();
+    assert!(handler.contains("uncover_hand(window.app_handle())"));
+}
+
 /// PR #43 P1 最小反例（TwinJoy 与伊机控双路径）：关窗完成松键后、等待采集释放期间，
 /// 不得重新打开手柄或采集（避免伊机控静默退出丢失提醒），急停仍立即可用，且 destroy 失败后门禁恢复并允许重试关闭。
 fn closing_while_capture_releases_blocks_reopen_and_recovers_on_failed_destroy<B: Board>() {
