@@ -265,6 +265,7 @@ fn survey(reading: &Reading, base: i32, day: &str, free: bool, shot: &[(i32, i32
             Kind::Mud => "path",
             Kind::Stone => "rock",
             Kind::Water => "water",
+            Kind::Sand => "sand",
             Kind::Other => continue,
         };
         cells.push(serde_json::json!({
@@ -383,6 +384,16 @@ fn main() -> Result<(), String> {
     let mut o = options(&args[3..])?;
     let frames = load(Path::new(plan), Path::new(photos))?;
     if command == "down" {
+        // 一格要算看清，拍到它的照片在东西、南北两个方向上都得拉开；所有站排成一条线就一格也读不出。
+        let wide = |pick: fn(&Frame) -> i32| {
+            let at = frames.iter().map(pick);
+            at.clone().max().unwrap_or(0) - at.min().unwrap_or(0)
+        };
+        if wide(|f| f.cell.0) < 3 || wide(|f| f.cell.1) < 3 {
+            return Err(
+                "站位只排成一列（或一排），读不出高度：至少要两列，推荐三列，列距 3–4 格".into(),
+            );
+        }
         // 垂直往下拍、升 1940 毫秒时在施工场地上标定的镜头；水平偏角每批不同，由细调自己找。
         o.lens.get_or_insert((
             Lens {
@@ -485,7 +496,7 @@ fn main() -> Result<(), String> {
     };
     for &cell in &o.probe {
         print!("{cell:?} 各层 对得上/有花样/相像：");
-        for h in stereo::LEVELS {
+        for h in stereo::levels(&fit.lens) {
             let l = stereo::level(&frames, &fit.lens, &fit.eyes, cell, h);
             if l.agree > 0 {
                 print!(
@@ -525,7 +536,7 @@ fn main() -> Result<(), String> {
     );
     if !reading.sound {
         println!(
-            "这批照片互相对不上（镜头没求准，或拍摄时角色还在动），一格也不算看清，读数不可用。"
+            "这批照片互相对不上（镜头没求准、清单里的站位与实际不符，或拍摄时角色还在动），一格也不算看清，读数不可用。"
         );
     }
     show_reading(&reading, o.base);

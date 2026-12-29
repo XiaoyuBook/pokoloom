@@ -30,7 +30,7 @@ pub struct Tile {
     pub view: usize,
     value: Vec<f32>,
     /// 这一格里（不含多取的边）各种地表各有多少点，按 `Kind::ALL` 的顺序。
-    pub kinds: [u16; 5],
+    pub kinds: [u16; 6],
     /// 起伏有多大（细花样的标准差）；太小说明这片没有花样可比。
     pub rough: f32,
 }
@@ -46,7 +46,7 @@ pub fn tile(
     view: usize,
 ) -> Option<Tile> {
     let mut raw = Vec::with_capacity(SIDE * SIDE);
-    let mut kinds = [0u16; 5];
+    let mut kinds = [0u16; 6];
     let pace = SPAN / GRID as f64;
     for j in 0..SIDE {
         for i in 0..SIDE {
@@ -141,9 +141,9 @@ pub struct Level {
     /// 对得上的那些照片，各自与隔得远的同伙有多像，取平均。
     pub score: f32,
     /// 对得上的那些照片在这一格里看到的各种地表各有多少点，按 `Kind::ALL` 的顺序。
-    pub kinds: [u32; 5],
+    pub kinds: [u32; 6],
     /// 所有取得到这块面的照片看到的各种地表各有多少点。
-    pub every: [u32; 5],
+    pub every: [u32; 6],
     /// 对得上的那些照片是第几张。
     pub members: Vec<usize>,
     /// 对得上的那些照片的镜头，东西向和南北向各拉开多少格。
@@ -176,7 +176,7 @@ pub fn level(
         .filter_map(|(n, (f, e))| tile(f, lens, *e, cell, f64::from(level), n))
         .collect();
     let looks = all.len();
-    let mut every = [0u32; 5];
+    let mut every = [0u32; 6];
     for t in &all {
         for (sum, k) in every.iter_mut().zip(t.kinds) {
             *sum += u32::from(k);
@@ -245,7 +245,7 @@ pub fn level(
         group.clear();
         score = 0.0;
     }
-    let mut kinds = [0u32; 5];
+    let mut kinds = [0u32; 6];
     for &i in &group {
         for (sum, k) in kinds.iter_mut().zip(tiles[i].kinds) {
             *sum += u32::from(k);
@@ -279,6 +279,14 @@ pub fn level(
 
 /// 试哪些高度（相对基准地面）。
 pub const LEVELS: std::ops::RangeInclusive<i32> = -8..=8;
+/// 垂直往下拍时试的高度。垂直读法用来扫场地以外的地方，海边的沙滩比起飞的地面低十级以上
+/// （实拍：场地正南的沙滩比场地低 10 到 11 级），所以往下多试。
+pub const DEEP: std::ops::RangeInclusive<i32> = -16..=8;
+
+/// 这个镜头该试哪些高度。
+pub fn levels(lens: &Lens) -> std::ops::RangeInclusive<i32> {
+    if upright(lens.pitch) { DEEP } else { LEVELS }
+}
 
 /// 一格读出的高度。
 #[derive(Clone, Debug)]
@@ -348,12 +356,34 @@ pub fn height(
     eyes: &[(f64, f64)],
     cell: (i32, i32),
 ) -> Option<Height> {
-    let all: Vec<Level> = LEVELS.map(|h| level(frames, lens, eyes, cell, h)).collect();
+    let all: Vec<Level> = levels(lens)
+        .map(|h| level(frames, lens, eyes, cell, h))
+        .collect();
     if upright(lens.pitch) {
         let mut ranked: Vec<&Level> = all.iter().filter(|l| l.far >= FLAT_PAIRS).collect();
         ranked.sort_by(|a, b| b.mean.total_cmp(&a.mean));
+        // 草地的花样大致逐格重复。地面其实在离镜头一半远的地方时，把它当成两倍远来取样，
+        // 各张照片取到的点正好差整数格（站位之间隔的都是偶数格），照样对得上。
+        // 所以一个高度要算数，离镜头一半远的那个高度必须也有足够的照片可比、并且输给了它；
+        // 那个高度没法比（比如正好被角色挡住）时，不能排除是它，不算看清。实拍遇到过：
+        // 场地上的三格被读成低十一级，正好是镜头离地的两倍。
+        let ruled_out = |level: i32| {
+            let half = (lens.height + f64::from(level)) / 2.0;
+            let near = half.round();
+            // 只管新放宽出来的那段深处：原来的范围里真实高度几乎总是可比的，实拍核对过没有读错。
+            LEVELS.contains(&level)
+                || (half - near).abs() > 0.3
+                || !levels(lens).contains(&(near as i32))
+                || all
+                    .iter()
+                    .any(|l| l.level == near as i32 && l.far >= FLAT_PAIRS)
+        };
         let mut best = (*ranked.first()?).clone();
-        let lead = best.mean - ranked.get(1).map_or(0.0, |l| l.mean);
+        let lead = if ruled_out(best.level) {
+            best.mean - ranked.get(1).map_or(0.0, |l| l.mean)
+        } else {
+            0.0
+        };
         // 不剔除谁，所以地表按所有有花样的照片算，对得上的张数就是有花样的张数。
         best.kinds = best.every;
         best.agree = best.views;
@@ -379,7 +409,8 @@ pub fn height(
                 .map(|l| l.agree)
                 .max()
                 .unwrap_or(0);
-            if g.agree * 5 >= g.views * 3
+            if ruled_out(g.level)
+                && g.agree * 5 >= g.views * 3
                 && g.score >= FLAT_GROUP
                 && rival * 2 <= g.agree
                 && g.spread.0 >= WIDE
@@ -475,7 +506,7 @@ impl Tuned {
 pub fn tune(frames: &[Frame], fit: &Fit, area: &Area, starts: &[[f64; 4]]) -> Tuned {
     let cells: Vec<(i32, i32)> = area.cells().collect();
     let found: Vec<Option<i32>> = spread_over(&cells, |&cell| {
-        LEVELS
+        levels(&fit.lens)
             .map(|h| level(frames, &fit.lens, &fit.eyes, cell, h))
             .filter(|l| l.agree >= 4 && l.spread.0 >= WIDE && l.spread.1 >= WIDE)
             .max_by(|a, b| {
@@ -528,7 +559,8 @@ fn adjust(
         anchors: 0,
         like: 0.0,
         surface: 0.0,
-        each: vec![],
+        // 没比过，一张一个“没比上”；留空的话按张数来取的地方会崩。
+        each: vec![-1.0; frames.len()],
     };
     if anchors.len() < ANCHORS {
         return untouched(0.0);
@@ -572,7 +604,7 @@ fn adjust(
             let tiles = tiles_at(&lens, &eyes, cell, h);
             // 已知是不是泥路的格：按这个镜头取到的地表对不对。对了加半分。
             let right = mud.as_ref().map_or(0.0, |mud| {
-                let mut kinds = [0u32; 5];
+                let mut kinds = [0u32; 6];
                 for (f, e) in frames.iter().zip(&eyes) {
                     if let Some(t) = tile(f, &lens, *e, cell, f64::from(h), 0) {
                         for (sum, k) in kinds.iter_mut().zip(t.kinds) {

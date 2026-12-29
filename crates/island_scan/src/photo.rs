@@ -37,16 +37,19 @@ pub enum Kind {
     /// 石面、石壁、土面：发灰，没什么颜色。
     Stone,
     Water,
+    /// 沙滩：很浅的米黄，比泥路浅得多。
+    Sand,
     /// 摆设、宝可梦、植物，或者认不出的。
     Other,
 }
 
 impl Kind {
-    pub const ALL: [Kind; 5] = [
+    pub const ALL: [Kind; 6] = [
         Kind::Grass,
         Kind::Mud,
         Kind::Stone,
         Kind::Water,
+        Kind::Sand,
         Kind::Other,
     ];
 }
@@ -55,7 +58,10 @@ impl Kind {
 pub fn kind(c: [f32; 3]) -> Kind {
     let [r, g, b] = c;
     let (high, low) = (r.max(g).max(b), r.min(g).min(b));
-    if is_mud(c.map(|v| v as u8)) {
+    if r > 238.0 && g > 220.0 && b > 172.0 && b < 205.0 && r - b < 80.0 {
+        // 实拍沙滩约 (250, 232, 188)；泥路约 (225, 176, 110)，绿和蓝都低得多。
+        Kind::Sand
+    } else if is_mud(c.map(|v| v as u8)) {
         Kind::Mud
     } else if g > 140.0 && b > 140.0 && r < g * 0.62 && (g - b).abs() < 45.0 {
         Kind::Water

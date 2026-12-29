@@ -54,13 +54,13 @@ impl Reading {
 /// 哪种地表占到这么多才算数，否则算“其他”。
 const MOST: f64 = 0.5;
 
-fn pick(counts: [u32; 5]) -> Kind {
+fn pick(counts: [u32; 6]) -> Kind {
     let total: u32 = counts.iter().sum();
     let (which, most) = counts
         .iter()
         .enumerate()
         .max_by_key(|(_, n)| **n)
-        .expect("五种");
+        .expect("六种");
     if total > 0 && f64::from(*most) >= f64::from(total) * MOST {
         Kind::ALL[which]
     } else {
