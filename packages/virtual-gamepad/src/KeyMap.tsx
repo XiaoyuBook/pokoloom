@@ -54,6 +54,7 @@ export function KeyMap({ session, mode, settings, onChange, onRecording }: KeyMa
     return () => onRecording?.(false);
   }, [recording, onRecording]);
   useRecorder(recording ? prompt.action : null, bindings, setPrompt, bind);
+  useEscape(prompt?.kind === "conflict", () => setPrompt(null));
   // 换到另一种模式，正在问的事就不算数了。
   useEffect(() => setPrompt(null), [mode]);
 
@@ -141,6 +142,21 @@ function useRecorder(
       window.removeEventListener("keydown", onKeyDown, true);
       window.removeEventListener("blur", cancel);
     };
+  });
+}
+
+/** 正在问用户时，Esc 只收回这个问题，不会连外面的信纸一起收走。 */
+function useEscape(asking: boolean, onEscape: () => void): void {
+  useEffect(() => {
+    if (!asking) return;
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== "Escape") return;
+      event.preventDefault();
+      event.stopPropagation();
+      onEscape();
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
   });
 }
 

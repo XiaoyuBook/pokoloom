@@ -76,6 +76,22 @@ describe("改键位", () => {
     expect(settings.keys.gamepad).toMatchObject({ a: "KeyK", x: "KeyI" });
   });
 
+  it("正在问要不要抢过来时，按 Esc 只收回这个问题，外面的信纸不会跟着收走", () => {
+    show();
+    fireEvent.click(key("a"));
+    type("KeyK");
+    const outside = vi.fn();
+    document.body.addEventListener("keydown", outside);
+    const press = (init: KeyboardEventInit) => fireEvent.keyDown(document.activeElement!, init);
+    press({ key: "Tab", code: "Tab" });
+    expect(outside).toHaveBeenCalledTimes(1);
+    press({ key: "Escape", code: "Escape" });
+    document.body.removeEventListener("keydown", outside);
+    expect(outside).toHaveBeenCalledTimes(1);
+    expect(says()).toMatch(/^点手柄上的键/);
+    expect(settings).toEqual(DEFAULT_SETTINGS);
+  });
+
   it("留给电脑的键不接受，可以接着换一个", () => {
     show();
     fireEvent.click(key("a"));
