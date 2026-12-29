@@ -87,7 +87,7 @@ impl Dialogs for SystemDialogs {
     }
 }
 
-/// 恢复上次的素材目录和素材包，与 `get_snapshot` 分开，慢的时候不挡住界面。
+/// 恢复上次的素材目录、蓝图和素材包，与 `get_snapshot` 分开，慢的时候不挡住界面。
 #[tauri::command]
 async fn restore_recent(shell: State<'_, Shared>) -> Result<Restored, String> {
     let shell = Shared::clone(&shell);
@@ -126,12 +126,7 @@ async fn open_blueprint(
 #[tauri::command]
 async fn close_blueprint(shell: State<'_, Shared>) -> Result<Snapshot, String> {
     let shell = Shared::clone(&shell);
-    blocking(move || {
-        let mut workspace = shell.workspace();
-        workspace.close_blueprint();
-        workspace.snapshot()
-    })
-    .await
+    blocking(move || shell.close_blueprint()).await
 }
 
 #[tauri::command]

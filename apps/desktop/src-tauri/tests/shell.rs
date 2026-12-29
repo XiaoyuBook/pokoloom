@@ -377,22 +377,64 @@ fn a_pack_is_replaced_and_remembered_only_after_it_is_kept() {
     assert_eq!(manifest(&restarted, pack).unwrap(), "甲".as_bytes());
 }
 
+/// 保存到选好的位置。没有连接设备时使用。
+struct Saves(PathBuf);
+impl Dialogs for Saves {
+    fn pick_json(&self, _: &str) -> Result<Option<PathBuf>, String> {
+        Ok(None)
+    }
+    fn save_json(&self, _: &str, _: &str) -> Result<Option<PathBuf>, String> {
+        Ok(Some(self.0.clone()))
+    }
+    fn pick_folder(&self, _: &str) -> Result<Option<PathBuf>, String> {
+        Ok(None)
+    }
+}
+fn plan(shell: &Shell) -> Option<String> {
+    shell.workspace().view().blueprint.map(|b| b.file_name)
+}
+
+/// 打开软件，看到的就是上次的岛：最后打开或保存的那张蓝图，连同它的目录。
 #[test]
-fn an_opened_catalog_is_remembered_and_a_blueprint_is_not() {
+fn the_last_catalog_and_plan_come_back_after_a_restart() {
     let (rig, files) = (Rig::<SimLink>::new(), Files::new());
     let shell = files.start(&rig);
     let opened = shell.open_catalog(&Picks(files.at("目录.json"))).unwrap();
     assert_eq!(json(opened)["status"], "opened");
-    shell.open_blueprint(&Picks(repo(BLUEPRINT))).unwrap();
     // 打不开的不会取代记住的那一份。
     let failed = shell.open_catalog(&Picks(repo(BLUEPRINT))).unwrap();
     assert_eq!(json(failed)["status"], "failed");
+    let restored = files.start(&rig).restore_recent();
+    assert!(restored.catalog && !restored.blueprint && restored.problems.is_empty());
 
-    let restarted = files.start(&rig);
-    let restored = restarted.restore_recent();
-    assert!(restored.catalog && restored.problems.is_empty());
-    assert_eq!(catalog(&restarted).as_deref(), Some("目录.json"));
-    assert!(restarted.workspace().view().blueprint.is_none());
+    fs::copy(repo(BLUEPRINT), files.at("我的岛.json")).unwrap();
+    shell
+        .open_blueprint(&Picks(files.at("我的岛.json")))
+        .unwrap();
+    let failed = shell.open_blueprint(&Picks(files.at("没有.json"))).unwrap();
+    assert_eq!(json(failed)["status"], "failed");
+    let last = |expected: &str| {
+        let restarted = files.start(&rig);
+        let restored = restarted.restore_recent();
+        assert!(restored.catalog && restored.blueprint);
+        assert!(restored.problems.is_empty());
+        assert_eq!(catalog(&restarted).as_deref(), Some("目录.json"));
+        assert_eq!(plan(&restarted).as_deref(), Some(expected));
+    };
+    last("我的岛.json");
+
+    let text = fs::read_to_string(files.at("我的岛.json")).unwrap();
+    let cancelled = shell.save_blueprint(&Picks(files.at("没存")), &text);
+    assert_eq!(json(cancelled.unwrap())["status"], "cancelled");
+    last("我的岛.json");
+    let saved = shell.save_blueprint(&Saves(files.at("新家.json")), &text);
+    assert_eq!(json(saved.unwrap())["status"], "saved");
+    last("新家.json");
+
+    // 新建的还没有文件，没保存就退出时，下次仍回到上次保存的岛。
+    let snapshot = shell.close_blueprint();
+    assert!(snapshot.workspace.blueprint.is_none());
+    last("新家.json");
 }
 
 /// 停用后旧编号都读不到，之后的编号也不会与它们相同；下次启动不再读取。
@@ -493,9 +535,10 @@ fn file_operations_never_deadlock() {
     let (rig, files) = (Rig::<SimLink>::new(), Files::new());
     let shell = files.start(&rig);
     type Work = fn(&Shell, &Files);
-    let works: [Work; 6] = [
+    let works: [Work; 7] = [
         |shell, files| drop(shell.open_catalog(&Picks(files.at("目录.json")))),
         |shell, _| drop(shell.open_blueprint(&Picks(repo(BLUEPRINT)))),
+        |shell, _| drop(shell.close_blueprint()),
         |shell, files| {
             if let Ok(Some(id)) = shell.open_asset_pack(&Picks(files.at("甲"))) {
                 let _ = shell.keep_asset_pack(id);
