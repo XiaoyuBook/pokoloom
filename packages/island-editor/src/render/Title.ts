@@ -48,9 +48,9 @@ export function layoutTitle(
   }
   // 其余的名字横着写。写不下先缩小，再折成两行，还写不下就省略。
   const room = Math.min(width * 0.34, 440 * scale);
-  const large = Math.max(20, Math.min(72 * scale, (72 * scale * room) / Math.max(1, measure(name, 72 * scale))));
-  const size = Math.max(large, 38 * scale);
-  const lines = large >= size ? [name] : wrap(name, room, (text) => measure(text, size));
+  const fits = Math.min(72 * scale, (72 * scale * room) / Math.max(1, measure(name, 72 * scale)));
+  const size = Math.max(fits, 38 * scale, 20);
+  const lines = fits >= size ? [name] : wrap(name, room, (text) => measure(text, size));
   return {
     marks: lines.map((text, i) => ({
       text,
@@ -64,20 +64,22 @@ export function layoutTitle(
   };
 }
 
-/** 最多两行，优先在空格、连字符或下划线处换行。 */
+/** 最多两行，优先在空格、连字符或下划线处换行。按看到的字来切，不会把表情切成两半。 */
 function wrap(name: string, room: number, measure: (text: string) => number): string[] {
-  const fit = (text: string): number => {
-    let count = text.length;
-    while (count > 1 && measure(text.slice(0, count)) > room) count--;
-    return count;
+  const letters = Array.from(new Intl.Segmenter().segment(name), ({ segment }) => segment);
+  const part = (from: number, to?: number) => letters.slice(from, to).join("").trim();
+  /** 从 `from` 起，连同 `end` 最多写得下到哪里。 */
+  const fit = (from: number, end = "") => {
+    let to = letters.length;
+    while (to > from + 1 && measure(part(from, to) + end) > room) to--;
+    return to;
   };
-  const most = fit(name);
-  const breakAt = Math.max(...[" ", "-", "_"].map((mark) => name.lastIndexOf(mark, most - 1))) + 1;
+  const most = fit(0);
+  const breakAt = Math.max(...[" ", "-", "_"].map((mark) => letters.lastIndexOf(mark, most - 1))) + 1;
   const first = breakAt > most / 3 ? breakAt : most;
-  const rest = name.slice(first).trim();
-  if (!rest) return [name.slice(0, first)];
-  const second = fit(rest);
-  return [name.slice(0, first).trim(), second < rest.length ? `${rest.slice(0, second - 1)}…` : rest];
+  const lines = [part(0, first)];
+  if (part(first)) lines.push(fit(first) < letters.length ? `${part(first, fit(first, "…"))}…` : part(first));
+  return lines;
 }
 
 type Watcher = (edge: { readonly right: number; readonly bottom: number }) => void;

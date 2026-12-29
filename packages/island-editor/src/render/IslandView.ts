@@ -36,7 +36,7 @@ import { FRAME, MARK } from "./materials";
 import { Overlay } from "./Overlay";
 import type { AssetPack } from "./packLoader";
 import { Pieces } from "./Pieces";
-import { Pins } from "./Pins";
+import { type Note, Pins } from "./Pins";
 import { Portraits } from "./Portraits";
 import { Quality, isSoftware } from "./Quality";
 import { Skins } from "./Skins";
@@ -347,6 +347,11 @@ export class IslandView {
       unpin();
       this.invalidate();
     };
+  }
+  /** 画面上固定印着说明的地方，地名会避开它。 */
+  keepClear(note: Note | null): void {
+    this.#pins.keepClear(note);
+    this.invalidate();
   }
   /** 镜头方位变化时调用，开始时先调用一次。 */
   watchAzimuth(listener: (azimuth: number) => void): () => void {

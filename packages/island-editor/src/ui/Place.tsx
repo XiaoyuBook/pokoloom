@@ -1,4 +1,4 @@
-import { type CSSProperties, useEffect, useState } from "react";
+import { type CSSProperties, useEffect, useRef, useState } from "react";
 import { type EditorSession, placeNear } from "../core";
 import { Icon, Numeral } from "../paper";
 import type { IslandView } from "../render/IslandView";
@@ -44,6 +44,21 @@ export function Place({
   const plot = useSession(session, (s) => s.plot);
   const [edge, setEdge] = useState({ right: 0, bottom: 0 });
   useEffect(() => view?.watchTitle(setEdge), [view]);
+  const note = useRef<HTMLDivElement>(null);
+  // 岛名和窗口的大小变了，说明的位置也会变，要重新告诉地名避开哪里。
+  useEffect(() => {
+    const element = note.current;
+    if (!view || !element) return;
+    const watch = new ResizeObserver(() => {
+      const { offsetLeft: left, offsetTop: top, offsetWidth: width, offsetHeight: height } = element;
+      view.keepClear({ left, top, width, height });
+    });
+    watch.observe(element);
+    return () => {
+      watch.disconnect();
+      view.keepClear(null);
+    };
+  }, [view, edge, plot]);
   const { name } = plan.terrain;
 
   if (!plot) {
@@ -55,7 +70,7 @@ export function Place({
         <h2 className={view ? "pl-unseen" : "pl-name"}>
           <BigName>{title}</BigName>
         </h2>
-        <div className="pl-note pl-printed">
+        <div ref={note} className="pl-note pl-printed">
           <Status session={session} />
           {view && <p>点岛上任意一处，去那里建造</p>}
           <p>{name ? "地形是示意的，不是你岛上的实际地形" : "地面是空白的，不代表实际地形"}</p>

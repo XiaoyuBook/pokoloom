@@ -118,6 +118,42 @@ describe("画面与规划", () => {
 });
 
 describe("钉在画面上的按钮", () => {
+  it("地名和印在画面上的说明重叠时不显示，说明移开就回来；焦点在上面的一直显示", () => {
+    const { view, run, pixel } = open();
+    const at = vec(80, 8, 80);
+    const { x, y } = pixel(at);
+    const name = () => {
+      const mark = document.body.appendChild(document.createElement("button"));
+      Object.defineProperties(mark, { offsetWidth: { value: 60 }, offsetHeight: { value: 20 } });
+      view.pin(mark, at);
+      return mark;
+    };
+    const plain = name();
+    const seen = (left: number, top: number) => {
+      view.keepClear({ left, top, width: 200, height: 40 });
+      run(0.05);
+      return plain.style.visibility === "visible";
+    };
+    // 地名以底边中点定位，占 (x ± 30, y - 20 … y)。
+    const around: [string, number, number, boolean][] = [
+      ["正压着", x - 100, y - 30, false],
+      ["压着左边一截", x - 220, y - 30, false],
+      ["压着下边一截", x - 100, y - 10, false],
+      ["在左边", x - 231, y - 30, true],
+      ["在上边", x - 100, y - 61, true],
+      ["在下边", x - 100, y + 1, true],
+    ];
+    expect(around.map(([where, left, top]) => [where, seen(left, top)])).toEqual(around.map(([where, , , shown]) => [where, shown]));
+    expect(seen(x - 100, y - 30)).toBe(false);
+    plain.focus();
+    expect(seen(x - 100, y - 30)).toBe(true);
+    plain.blur();
+    expect(seen(x - 100, y - 30)).toBe(false);
+    view.keepClear(null);
+    run(0.05);
+    expect(plain.style.visibility).toBe("visible");
+  });
+
   it("转到画面外就看不见，但焦点还在上面，转回来接着能用", () => {
     const { session, view, run } = open();
     session.enterPlot(98, 86);
@@ -314,6 +350,7 @@ describe("关掉画面", () => {
     const late: Record<string, (island: Island) => () => void> = {
       取消对地名的指向: ({ view }) => view.hint(80, 80),
       取下地名: ({ view }) => view.pin(document.createElement("i"), vec(80, 8, 80)),
+      说明移开: ({ view }) => () => view.keepClear(null),
       停用素材包: ({ view }) => () => view.setPack(null),
       松开方向键: ({ view }) => () => view.drive("left", false),
       不再显示缩略图: ({ view, session }) => {

@@ -1,12 +1,20 @@
 import { type PerspectiveCamera, Vector3 } from "three";
 import type { Insets } from "./CameraRig";
-import { declutter } from "./declutter";
+import { type Label, declutter } from "./declutter";
 
 interface Pin {
   readonly at: Vector3;
   /** 元素要指向的另一个位置，例如箭头所指的方向。 */
   readonly toward: Vector3 | null;
   readonly weight: number;
+}
+
+/** 画面上固定的一块，单位是像素。 */
+export interface Note {
+  readonly left: number;
+  readonly top: number;
+  readonly width: number;
+  readonly height: number;
 }
 
 /** 箭头按钮的半径。 */
@@ -20,6 +28,7 @@ const EDGE = 19;
  */
 export class Pins {
   readonly #pins = new Map<HTMLElement, Pin>();
+  #note: Label | null = null;
   #changed = true;
 
   /** 返回的函数用来取下。 */
@@ -30,6 +39,18 @@ export class Pins {
       this.#pins.delete(element);
       this.#changed = true;
     };
+  }
+  /** 固定印在画面上的说明。文字和它重叠时不显示，焦点所在的除外。 */
+  keepClear(note: Note | null): void {
+    this.#note = note && {
+      x: note.left + note.width / 2,
+      y: note.top + note.height,
+      width: note.width,
+      height: note.height,
+      weight: Number.MAX_VALUE,
+      depth: 0,
+    };
+    this.#changed = true;
   }
   /** 镜头直接换了位置，下一帧重新摆放。 */
   touch(): void {
@@ -65,7 +86,8 @@ export class Pins {
         ...project(at),
       };
     });
-    const texts = declutter(spots.filter((s) => !s.toward && s.inView));
+    const labels = spots.filter((s) => !s.toward && s.inView);
+    const texts = declutter<Label>(this.#note ? [this.#note, ...labels] : labels);
     for (const spot of spots) {
       const { element, toward, focused, x, y } = spot;
       const covered =

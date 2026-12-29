@@ -23,6 +23,7 @@ const view = vi.hoisted(() => ({
   pin: vi.fn((_: HTMLElement, __: Vec3) => () => {}),
   watchAzimuth: vi.fn(() => () => {}),
   watchTitle: vi.fn(() => () => {}),
+  keepClear: vi.fn(),
   surfaceAt: () => 6,
   screenAxes: () => ({ right: { x: 1, y: 0, z: 0 }, down: { x: 0, y: 0, z: 1 } }),
   portraits: { acquire: () => () => {}, peek: () => null },
@@ -71,6 +72,7 @@ afterEach(async () => {
   await act(async () => root.unmount());
   container.remove();
   vi.unstubAllGlobals();
+  vi.restoreAllMocks();
   vi.clearAllMocks();
 });
 
@@ -96,6 +98,31 @@ describe("从全岛到地块", () => {
     expect(session.state.plot).toBeNull();
     expect(button("中央草地，规划了 1 个物件")).toBeDefined();
     expect(button("南沙滩")).toBeDefined();
+  });
+
+  it("俯瞰时告诉画面说明写在哪里，地名会避开；进了地块就不再占着", async () => {
+    const box = { offsetLeft: 28, offsetTop: 150, offsetWidth: 240, offsetHeight: 75 };
+    for (const [name, value] of Object.entries(box)) {
+      vi.spyOn(HTMLElement.prototype, name as keyof typeof box, "get").mockImplementation(function (this: HTMLElement) {
+        return this.classList.contains("pl-note") ? value : 0;
+      });
+    }
+    // 浏览器开始量一个元素时，会先告诉一次它现在多大。
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(readonly tell: () => void) {}
+        observe() {
+          this.tell();
+        }
+        disconnect() {}
+      },
+    );
+    await click("南沙滩");
+    await click("全岛");
+    expect(view.keepClear).toHaveBeenLastCalledWith({ left: 28, top: 150, width: 240, height: 75 });
+    await click("南沙滩");
+    expect(view.keepClear).toHaveBeenLastCalledWith(null);
   });
 
   it("只用键盘也能走完：进地块、挪光标、放下、撤销、返回", async () => {
