@@ -30,14 +30,18 @@ fn main() -> Result<(), String> {
         match pair {
             [key, value] if key == "--lens" => {
                 let n: Vec<f64> = value.split(',').filter_map(|v| v.parse().ok()).collect();
-                let [focal, pitch, height, body] = n[..] else {
-                    return Err("--lens 要四个数".into());
+                let ([focal, pitch, height, body], yaw) =
+                    (&n[..4.min(n.len())], n.get(4).copied().unwrap_or(0.0))
+                else {
+                    return Err("--lens 要四个或五个数".into());
                 };
+                let (focal, pitch, height, body) = (*focal, *pitch, *height, *body);
                 known = Some((
                     Lens {
                         focal,
                         pitch,
                         height,
+                        yaw,
                     },
                     body,
                 ));

@@ -34,13 +34,18 @@ fn main() -> Result<(), String> {
         );
     };
     let n: Vec<f64> = lens.split(',').filter_map(|v| v.parse().ok()).collect();
-    let (true, [focal, pitch, height, body]) = (flag == "--lens", &n[..]) else {
-        return Err("--lens 要四个数".into());
+    let (true, [focal, pitch, height, body], yaw) = (
+        flag == "--lens" && (4..=5).contains(&n.len()),
+        &n[..4.min(n.len())],
+        n.get(4).copied().unwrap_or(0.0),
+    ) else {
+        return Err("--lens 要四个或五个数".into());
     };
     let lens = Lens {
         focal: *focal,
         pitch: *pitch,
         height: *height,
+        yaw,
     };
     let (old, new) = (load(old_plan, old_dir)?, load(new_plan, new_dir)?);
     let eye = |f: &Frame| {
