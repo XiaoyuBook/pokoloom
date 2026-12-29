@@ -45,19 +45,35 @@ pub fn tile(
     level: f64,
     view: usize,
 ) -> Option<Tile> {
+    tile_at(frame, lens, eye, center(cell), level, view)
+}
+
+fn center(cell: (i32, i32)) -> (f64, f64) {
+    (f64::from(cell.0), f64::from(cell.1))
+}
+
+/// 同 [`tile`]，但取样的方块可以不正对着格子，`at` 是它的中心。
+fn tile_at(
+    frame: &Frame,
+    lens: &Lens,
+    eye: (f64, f64),
+    at: (f64, f64),
+    level: f64,
+    view: usize,
+) -> Option<Tile> {
     let mut raw = Vec::with_capacity(SIDE * SIDE);
     let mut kinds = [0u16; 6];
     let pace = SPAN / GRID as f64;
     for j in 0..SIDE {
         for i in 0..SIDE {
-            let x = f64::from(cell.0) + (i as f64 + 0.5 - SIDE as f64 / 2.0) * pace;
-            let z = f64::from(cell.1) + (j as f64 + 0.5 - SIDE as f64 / 2.0) * pace;
+            let x = at.0 + (i as f64 + 0.5 - SIDE as f64 / 2.0) * pace;
+            let z = at.1 + (j as f64 + 0.5 - SIDE as f64 / 2.0) * pace;
             let (u, v) = lens.project(x - eye.0, z - eye.1, lens.height - level)?;
             if !frame.open(u, v) {
                 return None;
             }
             let c = frame.photo.soft(u, v)?;
-            if (x - f64::from(cell.0)).abs() < 0.42 && (z - f64::from(cell.1)).abs() < 0.42 {
+            if (x - at.0).abs() < 0.42 && (z - at.1).abs() < 0.42 {
                 let which = Kind::ALL
                     .iter()
                     .position(|k| *k == kind(c))
@@ -365,6 +381,154 @@ pub fn sides(
     [0, 1, 2, 3].map(|k| (pairs[k] > 0.0).then(|| sum[k] / pairs[k]))
 }
 
+/// 核对有没有别的高度冒充时，真实高度往上、往下考虑到哪里。比读数试的范围宽：范围以外的地面也会冒充。
+const DISGUISED: std::ops::RangeInclusive<i32> = -32..=9;
+/// 两处花样相隔的格数离整数差到这么多以内，逐格重复的花样就对得上。
+const WHOLE_CELLS: f64 = 0.15;
+/// 隔得远的照片对里至少这么大一部分（分子、分母）能靠重复对上，这个真实高度才冒充得了。
+const ENOUGH: (usize, usize) = (1, 5);
+/// 按冒充的说法应当一样像的两组照片，实际不到这个比例，就说明不是冒充。
+const UNLIKE: f32 = 0.6;
+/// 按冒充的说法应当不像的，实际到了这个比例，也说明不是冒充。
+const AS_LIKE: f32 = 0.7;
+
+/// 这个读数会不会是冒充的：地面其实在另一个高度 `T`，只因花样逐格重复才在读出的高度上对得上。
+/// 只在垂直往下拍时用。有一个 `T` 既没有比输、也排除不掉，就返回真。
+///
+/// 把真实高度在 `T` 的地面当成在读出的高度来取样，两张照片取到的其实是地面上不同的两处，
+/// 相隔“两次站位的间隔 ×（1 − 镜头离 `T` 的距离 ÷ 镜头离读数的距离）”。站位间隔都是偶数格，
+/// 所以两倍远、三分之二远时这个数正好是整数，花样一格一重复就对得上；三分之四远时只有相隔四格的照片对得上。
+///
+/// `T` 有足够的照片可比、而且明显输了的，不用再管。没法比的（地面高，离镜头近，拍到它的照片少），
+/// 不能当它输了，要从手头的照片里找反证，找到一条就算排除：
+///
+/// 1. 按 `T` 算不该对上的照片对，也一样对得上；
+/// 2. 甲照片在这格看到的那一处，按 `T` 算在乙照片里应当在哪里是知道的。到那里去看，却不像；
+/// 3. 花样在读出的高度上本来就是一格一重复。冒充的不会这样：按错的距离算，重复的间隔也跟着错。
+///    `T` 比读数远时反过来看：按 `T` 算的一格挪过去，花样不重复。
+fn disguised(
+    frames: &[Frame],
+    lens: &Lens,
+    eyes: &[(f64, f64)],
+    cell: (i32, i32),
+    won: &Level,
+    views: Option<&[usize]>,
+    all: &[Level],
+) -> bool {
+    let at = center(cell);
+    let level = f64::from(won.level);
+    let far = lens.height - level;
+    let look = |view: usize, dx: f64, dz: f64| {
+        tile_at(
+            &frames[view],
+            lens,
+            eyes[view],
+            (at.0 + dx, at.1 + dz),
+            level,
+            view,
+        )
+    };
+    let tiles: Vec<Tile> = (0..frames.len())
+        .filter(|n| views.is_none_or(|v| v.contains(n)))
+        .filter_map(|n| look(n, 0.0, 0.0))
+        .filter(|t| t.rough >= ROUGH)
+        .collect();
+    // 看过去没有花样的，与有花样的不像。
+    let like = |a: &Tile, b: &Tile| {
+        if a.rough >= ROUGH && b.rough >= ROUGH {
+            alike(a, b)
+        } else {
+            0.0
+        }
+    };
+    let mean = |all: &[f32]| all.iter().sum::<f32>() / all.len().max(1) as f32;
+    // 隔得够远的照片对：站位的间隔，和在读出的高度上有多像。
+    let mut pairs: Vec<((f64, f64), f32)> = vec![];
+    for (i, a) in tiles.iter().enumerate() {
+        for b in &tiles[i + 1..] {
+            let (p, q) = (eyes[a.view], eyes[b.view]);
+            let gap = (p.0 - q.0, p.1 - q.1);
+            if gap.0.hypot(gap.1) >= APART {
+                pairs.push((gap, alike(a, b)));
+            }
+        }
+    }
+    // 同一张照片里挪开 `step` 格，花样有多像。东西、南北两个方向都要重复，所以取较小的；有一个方向看不到为 `None`。
+    let repeats = |step: f64| -> Option<f32> {
+        let along = |dx: f64, dz: f64| {
+            let each: Vec<f32> = tiles
+                .iter()
+                .flat_map(|t| [(t, 1.0), (t, -1.0)])
+                .filter_map(|(t, way)| Some(like(t, &look(t.view, dx * way, dz * way)?)))
+                .collect();
+            (!each.is_empty()).then(|| mean(&each))
+        };
+        Some(along(step, 0.0)?.min(along(0.0, step)?))
+    };
+    let own = std::cell::OnceCell::new();
+    DISGUISED.filter(|t| *t != won.level).any(|truth| {
+        let near = lens.height - f64::from(truth);
+        if near < 1.0 {
+            return false;
+        }
+        // 冒充得好时，真实高度上只是略逊一筹（离得远，画面小，花样糊一些），所以不只要输，还要明显不像。
+        let lost = all.iter().any(|l| {
+            l.level == truth
+                && l.far >= FLAT_PAIRS
+                && l.mean + FLAT.1 <= won.mean
+                && l.mean < won.mean * UNLIKE
+        });
+        if lost {
+            return false;
+        }
+        // 按这个真实高度算，哪些照片对取到的两处正好差整数格（同一处不算），哪些不是。
+        let (mut whole, mut broken) = (vec![], vec![]);
+        for (gap, like) in &pairs {
+            let off = [gap.0, gap.1].map(|g| g * (1.0 - near / far));
+            if off.iter().all(|o| (o - o.round()).abs() < WHOLE_CELLS) {
+                if off.iter().any(|o| o.round() != 0.0) {
+                    whole.push(*like);
+                }
+            } else {
+                broken.push(*like);
+            }
+        }
+        if whole.is_empty() || whole.len() * ENOUGH.1 < pairs.len() * ENOUGH.0 {
+            return false;
+        }
+        let seen = mean(&whole);
+        if broken.len() >= FLAT_PAIRS && mean(&broken) >= seen * AS_LIKE {
+            return false;
+        }
+        let mut elsewhere = vec![];
+        for mine in &tiles {
+            for other in tiles.iter().filter(|t| t.view != mine.view) {
+                let (p, q) = (eyes[mine.view], eyes[other.view]);
+                let (dx, dz) = (
+                    (q.0 - p.0) * (far / near - 1.0),
+                    (q.1 - p.1) * (far / near - 1.0),
+                );
+                // 挪得太少就还是这一格，说明不了什么。
+                if dx.hypot(dz) < 0.5 {
+                    continue;
+                }
+                if let Some(there) = look(mine.view, dx, dz) {
+                    elsewhere.push(like(&there, other));
+                }
+            }
+        }
+        if elsewhere.len() >= FLAT_PAIRS && mean(&elsewhere) < seen * UNLIKE {
+            return false;
+        }
+        if near < far {
+            !own.get_or_init(|| repeats(1.0))
+                .is_some_and(|r| r >= seen * AS_LIKE)
+        } else {
+            !repeats(far / near).is_some_and(|r| r < seen * UNLIKE)
+        }
+    })
+}
+
 /// 试哪些高度（相对基准地面）。
 pub const LEVELS: std::ops::RangeInclusive<i32> = -8..=8;
 /// 垂直往下拍时试的高度。垂直读法用来扫场地以外的地方，海边的沙滩比起飞的地面低十级以上
@@ -465,22 +629,6 @@ pub fn height(
     if upright(lens.pitch) {
         let mut ranked: Vec<&Level> = all.iter().filter(|l| l.far >= FLAT_PAIRS).collect();
         ranked.sort_by(|a, b| b.mean.total_cmp(&a.mean));
-        // 草地的花样大致逐格重复。地面其实在离镜头一半远的地方时，把它当成两倍远来取样，
-        // 各张照片取到的点正好差整数格（站位之间隔的都是偶数格），照样对得上。
-        // 所以一个高度要算数，离镜头一半远的那个高度必须也有足够的照片可比、并且输给了它；
-        // 那个高度没法比（比如正好被角色挡住）时，不能排除是它，不算看清。实拍遇到过：
-        // 场地上的三格被读成低十一级，正好是镜头离地的两倍。
-        let ruled_out = |level: i32| {
-            let half = (lens.height + f64::from(level)) / 2.0;
-            let near = half.round();
-            // 只管新放宽出来的那段深处：原来的范围里真实高度几乎总是可比的，实拍核对过没有读错。
-            LEVELS.contains(&level)
-                || (half - near).abs() > 0.3
-                || !levels(lens).contains(&(near as i32))
-                || all
-                    .iter()
-                    .any(|l| l.level == near as i32 && l.far >= FLAT_PAIRS)
-        };
         // 这一层只是整格算下来赢了，有半格明显更认别的层：对上的是邻格探过来的边线，不是这格的顶面。
         let lopsided = |level: i32| {
             let own = halves(frames, lens, eyes, cell, level);
@@ -496,11 +644,7 @@ pub fn height(
         // 这一伙之间照样对得上，说明不了高度。实拍遇到过：高台边上立着栅栏的格，自己的高度上各张对不上，
         // 低处只有一列照片看得到崖壁（一层层横纹），在崖脚的高度上这一列互相很像，整格被读成崖脚。
         let in_a_line = best.agree >= 3 && (best.spread.0 < 1.0 || best.spread.1 < 1.0);
-        let lead = if ruled_out(best.level) {
-            best.mean - ranked.get(1).map_or(0.0, |l| l.mean)
-        } else {
-            0.0
-        };
+        let lead = best.mean - ranked.get(1).map_or(0.0, |l| l.mean);
         // 不剔除谁，所以地表按所有有花样的照片算，对得上的张数就是有花样的张数。
         best.kinds = best.every;
         best.agree = best.views;
@@ -512,7 +656,9 @@ pub fn height(
             borrowed: false,
         };
         if flat.clear() {
-            flat.borrowed = in_a_line || lopsided(flat.best.level);
+            flat.borrowed = in_a_line
+                || lopsided(flat.best.level)
+                || disguised(frames, lens, eyes, cell, &flat.best, None, &all);
             return Some(flat);
         }
         // 有一两张照片位置记错时（实拍遇到过：一列最南面两张与其余全对不上），平均被它们拉低。
@@ -529,8 +675,7 @@ pub fn height(
                 .map(|l| l.agree)
                 .max()
                 .unwrap_or(0);
-            if ruled_out(g.level)
-                && g.agree * 5 >= g.views * 3
+            if g.agree * 5 >= g.views * 3
                 && g.score >= FLAT_GROUP
                 && rival * 2 <= g.agree
                 && g.spread.0 >= WIDE
@@ -541,7 +686,8 @@ pub fn height(
                     rival,
                     lead: None,
                     firm: true,
-                    borrowed: lopsided(g.level),
+                    borrowed: lopsided(g.level)
+                        || disguised(frames, lens, eyes, cell, g, Some(&g.members), &all),
                 });
             }
         }
