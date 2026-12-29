@@ -134,8 +134,10 @@ function useHeldEscape(enabled: boolean, onHeld: () => void): boolean {
   const [holding, setHolding] = useState(false);
   const act = useRef(onHeld);
   act.current = onHeld;
-  /** 这一次按住已经停过了，松开之前不再算。 */
+  /** 这一次按住已经停过了，不再停。 */
   const spent = useRef(false);
+  /** 上一次看见 Esc 按着的时刻。 */
+  const seen = useRef(0);
   useEffect(() => {
     if (!enabled) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -151,8 +153,11 @@ function useHeldEscape(enabled: boolean, onHeld: () => void): boolean {
       act.current();
     };
     const down = (event: KeyboardEvent) => {
-      if (!isEscape(event) || timer !== undefined || event.ctrlKey || event.altKey || event.metaKey) return;
-      if (!event.repeat) spent.current = false;
+      if (!isEscape(event)) return;
+      // 在别的窗口里或断线时松开，这里收不到。按住时系统会不停地重复，隔了一阵才又看见，就是松开过。
+      if (!event.repeat || event.timeStamp - seen.current > 2 * HOLD_MS) spent.current = false;
+      seen.current = event.timeStamp;
+      if (timer !== undefined || event.ctrlKey || event.altKey || event.metaKey) return;
       // 第一下可能没传到页面，比如先收起了下拉列表，所以从看见的那一下算起，不管是不是重复的。
       if (spent.current) return;
       since = event.timeStamp;

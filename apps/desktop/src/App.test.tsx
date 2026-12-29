@@ -995,6 +995,33 @@ describe("在主窗口里按住 Esc", () => {
     expect(backend.sent("gamepad_end")).toHaveLength(1);
   });
 
+  it.each<[string, (backend: FakeBackend) => unknown]>([
+    ["切到别的窗口以后", () => send("blur")],
+    [
+      "断线的时候",
+      async (backend) => {
+        await backend.push(LOST);
+        send("keyUp");
+        await backend.ready();
+      },
+    ],
+  ])("停过一次，%s才松开：下一次按住，第一下没传到页面也照样停", async (_, release) => {
+    const backend = await boot({ linked: true });
+    freeze();
+    send("keyDown");
+    pass(1000);
+    expect(backend.sent("gamepad_end")).toHaveLength(1);
+    await act(async () => {});
+    await release(backend);
+    pass(60_000);
+    for (let i = 0; i < 10; i++) {
+      send("keyDown", { repeat: true });
+      expect(holding()).toBe(true);
+      pass(100);
+    }
+    expect(backend.sent("gamepad_end")).toHaveLength(2);
+  });
+
   it("正用输入法打字时按住也停：第一下的名字是 Process，后面才是 Escape", async () => {
     const backend = await boot({ linked: true });
     freeze();
