@@ -16,7 +16,11 @@
 //!                     locate / feel / land 之前换回 pitch:500。发过一次 pitch 之后全由脚本自己管。
 //!                     要在高处用斜的镜头拍照，就在 shot 之前自己发 pitch:500。
 //!   yaw:毫秒 / yawl:毫秒  镜头向右 / 向左水平转；转过之后方向键对应的东南西北跟着变，账要自己换算
+//!   fly:左右,前后,毫秒  不按 ZL 推左摇杆自由飞这么久（各 -1000…1000，前为正）；飞完位置不再可信，须重新认格
 //!   land              解除变身
+//!
+//! 能量：每个动作之前都读一次，低于 `survey_run::deck::GROUND` 就落地并结束，后面的动作一个也不发；
+//! 启动时已经低于它，只接受单独一个 land。自由飞也只从这里发，不要在程序外另发摇杆。
 
 use auto_build::{
     field::Field,
@@ -26,7 +30,10 @@ use auto_build::{
 };
 use input_port::manual::PadState;
 use std::{collections::BTreeSet, process::ExitCode, time::Instant};
-use survey_run::trek::{End, Spot, Way, walk_by};
+use survey_run::{
+    deck::{Deck, GROUND, Halt, drive},
+    trek::{End, Spot, Way, walk_by},
+};
 
 /// 到了以后还要飘浮多久：降到底、认格。出发前一并算进能量。
 const AFTER: f32 = 20.0;
@@ -295,6 +302,22 @@ impl Run<'_> {
                 self.site.pad.hold(PadState::default(), u64::from(ms()?))?;
                 String::new()
             }
+            "fly" => {
+                let bad = || format!("fly:左右,前后,毫秒：{op}");
+                let mut parts = arg.split(',').map(|p| p.trim().parse::<i32>());
+                let (Some(Ok(x)), Some(Ok(y)), Some(Ok(ms)), None) =
+                    (parts.next(), parts.next(), parts.next(), parts.next())
+                else {
+                    return Err(bad());
+                };
+                if x.abs() > 1000 || y.abs() > 1000 || !(1..=3000).contains(&ms) {
+                    return Err(bad());
+                }
+                // 自由飞不对齐整格，也没有逐步核对，账到此为止。
+                self.at = None;
+                self.site.coast(x as i16, y as i16, ms as u64)?;
+                String::new()
+            }
             "land" => {
                 self.site.land()?;
                 String::new()
@@ -302,6 +325,21 @@ impl Run<'_> {
             "shot" => String::new(),
             _ => return Err(format!("无法识别 {op}")),
         })
+    }
+}
+
+impl Deck for Run<'_> {
+    fn left(&mut self) -> Result<f32, String> {
+        let e = self.site.energy()?;
+        Ok(e.yellow + e.blue)
+    }
+
+    fn act(&mut self, op: &str) -> Result<String, String> {
+        Run::act(self, op)
+    }
+
+    fn land(&mut self) -> Result<(), String> {
+        self.site.land()
     }
 }
 
@@ -318,6 +356,17 @@ fn run() -> Result<(), String> {
     let pad = Pad::open(port)?;
     let mut site = Site::new(pad, eye, memory.into(), out.into(), slot - 1, vec![stock])?;
     let work = (|| {
+        let left = site.energy()?;
+        let left = left.yellow + left.blue;
+        if left < GROUND && ops.iter().any(|op| op != "land") {
+            // 上一次停在高处也好、已在地面也好，都先确保落地，再拒绝。
+            site.land()?;
+            return Err(format!(
+                "能量只有 {:.0}%，低于 {:.0}%：已确认落地，不执行脚本",
+                left * 100.0,
+                GROUND * 100.0
+            ));
+        }
         site.pitch(500)?;
         site.take_off()?;
         let mut run = Run {
@@ -331,22 +380,40 @@ fn run() -> Result<(), String> {
             auto: true,
             aloft: 0,
         };
-        for (i, op) in ops.iter().enumerate() {
-            let begin = Instant::now();
-            let said = run.act(op);
+        let mut begin = Instant::now();
+        let done = drive(&mut run, ops, |run, i, op, said| {
             let energy = run
                 .site
                 .energy()
                 .map_or("能量读不到".into(), |e| e.to_string());
-            let tag = op.replace([':', ','], "");
-            run.site.shoot(&format!("op{i:02}-{tag}"))?;
-            let said = said?;
+            let _ = run
+                .site
+                .shoot(&format!("op{i:02}-{}", op.replace([':', ','], "")));
             println!(
                 "{i:02} {op} {said} {}ms {energy}",
                 begin.elapsed().as_millis()
             );
-        }
-        Ok(())
+            begin = Instant::now();
+        });
+        done.map_err(|halt| match halt {
+            Halt::Low { before, left } => format!(
+                "能量只剩 {:.0}%，低于 {:.0}%：已落地，第 {before} 个动作起都没有执行",
+                left * 100.0,
+                GROUND * 100.0
+            ),
+            Halt::Stuck { before, left, why } => format!(
+                "能量只剩 {:.0}%，落地没成（{why}）：第 {before} 个动作起都没有执行，须人工处理",
+                left * 100.0
+            ),
+            Halt::Failed { at, why, landed } => match landed {
+                None => format!("{why}（第 {at} 个动作）"),
+                Some(Ok(())) => format!("{why}（第 {at} 个动作）；能量已低，已落地"),
+                Some(Err(e)) => format!("{why}（第 {at} 个动作）；能量已低，落地没成：{e}"),
+            },
+            Halt::Blind { before, why } => {
+                format!("读不到能量（{why}）：第 {before} 个动作起都没有执行")
+            }
+        })
     })();
     if let Err(why) = &work {
         println!("停下：{why}");

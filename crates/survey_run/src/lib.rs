@@ -5,6 +5,7 @@
 #![forbid(unsafe_code)]
 pub mod bridge;
 pub mod check;
+pub mod deck;
 pub mod energy;
 pub mod model;
 pub mod relocate;

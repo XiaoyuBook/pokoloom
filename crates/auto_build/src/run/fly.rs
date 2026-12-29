@@ -543,6 +543,12 @@ impl Site {
         self.pad.hold(PadState::default(), 300)
     }
 
+    /// 不按 ZL 推左摇杆自由飞一段，然后松开等停稳。飞多远只能事后认格核对。
+    pub fn coast(&mut self, x: i16, y: i16, ms: u64) -> Result<(), String> {
+        self.pad.hold(left(x, y), ms)?;
+        self.pad.hold(PadState::default(), 1500)
+    }
+
     /// 照脚本发键并逐帧存图，返回途中数量的变化，供标定节奏。
     pub fn watch(&mut self, parts: &[(PadState, u64)]) -> Result<String, String> {
         let begin = monotonic_ms();
