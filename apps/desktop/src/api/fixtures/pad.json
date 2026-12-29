@@ -10,6 +10,17 @@
     "open": true,
     "version": 0
   },
+  "away": {
+    "beat": 0,
+    "grab": "paused",
+    "moved": {
+      "x": 120,
+      "y": -45
+    },
+    "notice": "away",
+    "open": true,
+    "version": 0
+  },
   "closed": {
     "beat": 0,
     "grab": "paused",
@@ -40,6 +51,17 @@
       "y": 0
     },
     "notice": null,
+    "open": true,
+    "version": 0
+  },
+  "lost": {
+    "beat": 0,
+    "grab": "paused",
+    "moved": {
+      "x": 120,
+      "y": -45
+    },
+    "notice": "lost",
     "open": true,
     "version": 0
   }

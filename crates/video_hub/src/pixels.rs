@@ -140,6 +140,8 @@ impl PendingJpeg {
 #[derive(Clone)]
 pub(crate) enum Captured {
     Raw(Arc<RawFrame>),
+    // 仅 Windows 采集后端与测试会构造；消费端在各平台共用，故保留变体。
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     Jpeg(Arc<PendingJpeg>),
 }
 

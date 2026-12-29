@@ -2365,7 +2365,9 @@ mod tests {
 
     #[test]
     fn pending_mjpg_scaled_preview_matches_full_decode_dimensions_psnr_and_fallback() {
-        use image::{ExtendedColorType, ImageFormat, codecs::jpeg::JpegEncoder};
+        #[cfg(windows)]
+        use image::ImageFormat;
+        use image::{ExtendedColorType, codecs::jpeg::JpegEncoder};
 
         // 合成 1080p 平滑渐变 JPEG，检验各档位缩小解码与全解码+缩放的尺寸一致性和 PSNR >= 30 dB。
         let jpeg_1080p: Arc<[u8]> = {
