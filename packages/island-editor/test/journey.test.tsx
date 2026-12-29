@@ -11,6 +11,9 @@ const view = vi.hoisted(() => ({
   setGreenery: vi.fn(),
   setInsets: vi.fn(),
   setPack: vi.fn(),
+  setNight: vi.fn(),
+  setTitle: vi.fn(),
+  setScale: vi.fn(),
   resetCamera: vi.fn(),
   topView: vi.fn(),
   zoom: vi.fn(),
@@ -19,6 +22,7 @@ const view = vi.hoisted(() => ({
   hint: vi.fn(() => () => {}),
   pin: vi.fn((_: HTMLElement, __: Vec3) => () => {}),
   watchAzimuth: vi.fn(() => () => {}),
+  watchTitle: vi.fn(() => () => {}),
   surfaceAt: () => 6,
   screenAxes: () => ({ right: { x: 1, y: 0, z: 0 }, down: { x: 0, y: 0, z: 1 } }),
   portraits: { acquire: () => () => {}, peek: () => null },
@@ -163,16 +167,16 @@ describe("从全岛到地块", () => {
 
   it("新建默认在示意小岛上，也可以选空白平台，换掉的规划能撤销找回", async () => {
     const before = session.state.plan;
-    const form = container.querySelector("dialog form")!;
-    const submit = () =>
-      act(async () => {
-        form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }));
-      });
+    const form = () => container.querySelector<HTMLFormElement>("form")!;
+    const submit = () => act(async () => form().requestSubmit());
+    await click("新建");
     await submit();
     expect(session.state.plan).not.toBe(before);
     expect(session.state.plan.terrain.name).toBe("示意小岛");
     expect(session.state.plot).toBeNull();
-    const blank = [...form.querySelectorAll("label")].find((l) => l.textContent!.includes("空白平台"))!;
+    expect(form()).toBeNull();
+    await click("新建");
+    const blank = [...form().querySelectorAll("label")].find((l) => l.textContent!.includes("空白平台"))!;
     await act(async () => blank.click());
     await submit();
     expect(session.state.plan.bounds.size).toEqual(vec(24, 8, 24));
@@ -182,13 +186,33 @@ describe("从全岛到地块", () => {
     expect(session.state.plan).toBe(before);
   });
 
+  it("新建的表单不挡住别的按钮，Esc 收起，规划不变", async () => {
+    const before = session.state.plan;
+    await click("新建");
+    const usable = buttons().filter((b) => !b.disabled && !b.closest("[inert]")).map(nameOf);
+    for (const name of ["打开", "保存", "复位", "中央草地"]) expect(usable).toContain(name);
+    expect(document.activeElement?.closest("form")).not.toBeNull();
+    await key("Escape");
+    expect(container.querySelector("form")).toBeNull();
+    expect(session.state.plan).toBe(before);
+  });
+
   it("现场核对接入后，图例区分计划、现场已确认占用和未知", async () => {
-    expect(container.querySelector(".pl-status")?.textContent).toContain("画面里的都是计划，未接入现场核对");
+    expect(container.querySelector(".pl-status")?.textContent).toContain("还没放东西");
+    await click("中央草地");
+    await act(async () => {
+      session.choose("blk_brick");
+      session.hover(vec(98, 6, 86));
+      session.apply();
+    });
+    // 没有核对过现场，都只算画在纸上。
+    expect(container.querySelector(".pl-status")?.textContent).toContain("1 件，都还在纸上");
     await act(async () =>
       session.setSite({ confirmed: [{ min: vec(0, 0, 0), size: vec(1, 1, 1) }], empty: [] }),
     );
     const legend = container.querySelector(".pl-legend")!.textContent!;
     for (const word of ["计划", "现场已确认占用", "未知"]) expect(legend).toContain(word);
+    expect(container.querySelector(".pl-status")?.textContent).not.toContain("都还在纸上");
   });
 
   it("很大的平台没有地名，说明地面是空白的", async () => {
@@ -209,13 +233,13 @@ describe("快捷键", () => {
   };
 
   it("不管刚才点了哪个按钮，按了什么键，快捷键都还有用", async () => {
-    // 这几个会打开系统的窗口。
+    // 这几个会打开系统的窗口，或者把焦点放进表单。
     const opensWindow = /^(新建|打开|保存|素材包)$/;
     const keys = fc.constantFrom("Escape", "Delete", "Enter", "ArrowRight", "x", "v", "PageUp");
     const press = async (step: number | string) => {
       if (typeof step === "string") return key(step);
       const usable = buttons().filter(
-        (b) => !b.disabled && !b.closest("[inert], [hidden], dialog") && !opensWindow.test(nameOf(b)),
+        (b) => !b.disabled && !b.closest("[inert], [hidden]") && !opensWindow.test(nameOf(b)),
       );
       const b = usable[step % usable.length]!;
       b.focus();
@@ -273,16 +297,14 @@ describe("快捷键", () => {
     expect(placed()).toEqual([session.state.cursor]);
   });
 
-  it("编辑器被外层锁住、有对话框开着，或者焦点在别处时，按键不起作用", async () => {
+  it("编辑器被外层锁住，或者焦点在别处时，按键不起作用", async () => {
     await click("中央草地");
     await key("x");
     expect(session.state.tool).toBe("erase");
     (document.activeElement as HTMLElement).blur();
     const outside = document.body.appendChild(document.createElement("input"));
-    const dialog = container.querySelector("dialog")!;
     const states: [on: () => void, off: () => void][] = [
       [() => container.setAttribute("inert", ""), () => container.removeAttribute("inert")],
-      [() => dialog.setAttribute("open", ""), () => dialog.removeAttribute("open")],
       [() => outside.focus(), () => outside.blur()],
     ];
     for (const [on, off] of states) {

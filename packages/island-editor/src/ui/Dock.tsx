@@ -1,12 +1,13 @@
+import type { CSSProperties } from "react";
 import type { EditorSession, IconStore, Tool } from "../core";
+import { Icon, Numeral } from "../paper";
 import type { IslandView } from "../render/IslandView";
-import { Icon } from "./Icon";
 import { ItemPicture } from "./ItemPicture";
 import { useSession } from "./useSession";
 
 const holding = (tool: Tool) => tool === "place" || tool === "area";
 
-/** 快捷栏：从岛上切下来的一条地，格子嵌在土里，拿在手上的那格升起来。 */
+/** 快捷栏：九枚连着的邮票，拿在手上的那枚撕起来一点。 */
 export function Hotbar({
   session,
   icons,
@@ -23,19 +24,24 @@ export function Hotbar({
     <ol className="pl-hotbar" aria-label="快捷栏">
       {slots.map((id, i) => {
         const p = id === null ? undefined : catalog.placeables.get(id);
+        const chosen = p !== undefined && p.id === held;
         return (
           <li key={i}>
             <button
               type="button"
-              className="pl-slot"
+              className="pl-stamp pl-slot"
               disabled={!p}
-              aria-pressed={p !== undefined && p.id === held}
+              aria-pressed={chosen}
               aria-label={p ? `第 ${i + 1} 格，${p.name}` : `第 ${i + 1} 格，空`}
               title={p ? `${p.name}（${i + 1}）` : "从物件列表里选过的会放到这里"}
               onClick={() => p && session.choose(p.id)}
             >
-              {p && <ItemPicture placeable={p} icons={icons} view={view} />}
-              <kbd>{i + 1}</kbd>
+              <span className="pl-face" data-tone={chosen ? "yellow" : undefined}>
+                {p && <ItemPicture placeable={p} icons={icons} view={view} />}
+                <Numeral size={12} weight={20}>
+                  {i + 1}
+                </Numeral>
+              </span>
             </button>
           </li>
         );
@@ -44,18 +50,30 @@ export function Hotbar({
   );
 }
 
-/** 快捷栏上方的一行：手上拿着什么、选中了什么，或当前工具怎么用。 */
+/** 快捷栏上方的一枚：手上拿着什么、选中了什么，或当前工具怎么用。 */
 export function Hand({ session }: { session: EditorSession }) {
   const tool = useSession(session, (s) => s.tool);
   const selected = useSession(session, (s) => s.selection.size);
-  if (selected > 0) return <Selection session={session} />;
-  if (holding(tool)) return <Held session={session} />;
+  // 拿着的东西在第几格，这一枚就停在那一格上面。
+  const slot = useSession(session, (s) => (holding(s.tool) ? s.slots.indexOf(s.placeableId) : -1));
+  const kind = selected > 0 ? "selection" : holding(tool) ? "held" : "tip";
   return (
-    <p className="pl-hand">
-      {tool === "select"
-        ? "点物件选中，拖动搬走。按住 Shift 拖动可以框选一片"
-        : "点物件，或按住拖过去，从规划里擦掉"}
-    </p>
+    <div
+      className="pl-stamp pl-hand"
+      style={{ "--pl-slot": kind === "held" && slot >= 0 ? slot : 3 } as CSSProperties}
+    >
+      {kind === "selection" ? (
+        <Selection session={session} />
+      ) : kind === "held" ? (
+        <Held session={session} />
+      ) : (
+        <p className="pl-face">
+          {tool === "select"
+            ? "点物件选中，拖动搬走。按住 Shift 拖动可以框选一片"
+            : "点物件，或按住拖过去，从规划里擦掉"}
+        </p>
+      )}
+    </div>
   );
 }
 
@@ -65,24 +83,22 @@ function Held({ session }: { session: EditorSession }) {
   const tool = useSession(session, (s) => s.tool);
   const rotation = useSession(session, (s) => s.rotation);
   const repeat = useSession(session, (s) => s.repeat);
+  const preview = useSession(session, (s) => s.preview);
   const fresh = useSession(session, (s) => s.plan.pieces.size === 0 && !s.corner);
   const p = id === null ? undefined : catalog.placeables.get(id);
-  if (!p) return <p className="pl-hand">先从物件列表里选一样</p>;
-  const { x, y, z } = p.size;
+  if (!p) return <p className="pl-face">先从物件列表里选一样</p>;
   return (
-    <div className="pl-hand">
+    <div className="pl-face" data-tone="yellow">
       <strong>{p.name}</strong>
-      <span className="pl-num" title="宽 × 高 × 深">
-        {x}×{y}×{z}
-      </span>
+      <Size title="宽 × 高 × 深">{p.size}</Size>
       <button
         type="button"
-        className="pl-hand-button pl-num"
+        className="pl-hand-button"
         title="顺时针旋转 90°（R）"
         onClick={() => session.rotate()}
       >
         <Icon name="rotate" />
-        {rotation}°
+        <Numeral size={12}>{`${rotation}°`}</Numeral>
       </button>
       {tool === "area" && (
         <span className="pl-stepper" role="group" aria-label="叠放层数">
@@ -95,23 +111,37 @@ function Held({ session }: { session: EditorSession }) {
           >
             −
           </button>
-          <output className="pl-num">{repeat}</output>
-          <button
-            type="button"
-            aria-label="多叠一层"
-            onClick={() => session.setRepeat(repeat + 1)}
-          >
+          <output>
+            <Numeral size={13}>{repeat}</Numeral>
+          </output>
+          <button type="button" aria-label="多叠一层" onClick={() => session.setRepeat(repeat + 1)}>
             +
           </button>
           层
         </span>
       )}
-      {fresh && (
+      {preview?.kind === "area" && (
+        <span className="pl-hand-area">
+          铺满 <Size title="正在拉出的范围">{preview.box.size}</Size>
+        </span>
+      )}
+      {fresh && preview?.kind !== "area" && (
         <span className="pl-hand-tip">
           {tool === "area" ? "在地面拖出一片，松手铺满" : "点地面放下，按住拖动连着放"}
         </span>
       )}
     </div>
+  );
+}
+
+function Size({ title, children: { x, y, z } }: {
+  title: string;
+  children: { readonly x: number; readonly y: number; readonly z: number };
+}) {
+  return (
+    <span title={title}>
+      <Numeral size={12}>{`${x}×${y}×${z}`}</Numeral>
+    </span>
   );
 }
 
@@ -124,7 +154,7 @@ function Selection({ session }: { session: EditorSession }) {
   const placeable = only && plan.catalog.placeables.get(only.placeableId);
   const box = only && plan.boxOf(only);
   return (
-    <section className="pl-hand pl-selection" aria-label="已选物件">
+    <section className="pl-face pl-selection" data-tone="yellow" aria-label="已选物件">
       <strong>{placeable?.name ?? `已选 ${selection.size.toLocaleString("en")} 个物件`}</strong>
       {only && box && (
         <dl className="pl-num">
@@ -171,6 +201,37 @@ function Selection({ session }: { session: EditorSession }) {
         </button>
       </span>
     </section>
+  );
+}
+
+/** 撤销和重做。俯瞰时没有可撤销的就不出现。 */
+export function History({ session, always }: { session: EditorSession; always: boolean }) {
+  useSession(session, (s) => s.revision);
+  useSession(session, (s) => s.plan);
+  if (!always && !session.canUndo && !session.canRedo) return null;
+  return (
+    <div className="pl-stamp pl-history" role="group" aria-label="历史">
+      <div className="pl-face">
+        <button
+          type="button"
+          aria-label="撤销"
+          title="撤销（Ctrl+Z）"
+          disabled={!session.canUndo}
+          onClick={() => session.undo()}
+        >
+          <Icon name="undo" />
+        </button>
+        <button
+          type="button"
+          aria-label="重做"
+          title="重做（Ctrl+Shift+Z）"
+          disabled={!session.canRedo}
+          onClick={() => session.redo()}
+        >
+          <Icon name="redo" />
+        </button>
+      </div>
+    </div>
   );
 }
 

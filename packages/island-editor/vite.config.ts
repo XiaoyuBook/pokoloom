@@ -54,6 +54,7 @@ export default defineConfig(({ mode }) => ({
               index: "src/index.ts",
               "core/index": "src/core/index.ts",
               "icons/index": "src/icons/index.ts",
+              "paper/index": "src/paper/index.ts",
             },
             formats: ["es"],
             cssFileName: "style",

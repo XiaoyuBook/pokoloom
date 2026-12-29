@@ -180,13 +180,13 @@ describe("物件列表与图标", () => {
     it("上千种物件只渲染看得见的部分，滚到哪里显示哪里", async () => {
       expect(rows().length).toBeLessThan(40);
       expect(container.querySelector(".pl-palette")!.textContent).toContain("1,800 种物件");
-      await scroll(46 * 900);
+      await scroll(44 * 900);
       expect(rows().length).toBeLessThan(40);
       const shown = rows().map((row) => Number(row.dataset.row));
       expect(shown).toContain(900);
       // 第一行保留着键盘位置。
       expect(shown[0]).toBe(0);
-      await scroll(46 * COUNT);
+      await scroll(44 * COUNT);
       expect(rows().at(-1)!.dataset.row).toBe(String(COUNT - 1));
     });
 
@@ -204,7 +204,7 @@ describe("物件列表与图标", () => {
     });
 
     it("按分类筛选并回到开头", async () => {
-      await scroll(46 * 1500);
+      await scroll(44 * 1500);
       await change("select", "未分类");
       expect(list().scrollTop).toBe(0);
       expect(container.querySelector(".pl-palette")!.textContent).toContain("600 种物件");
@@ -245,7 +245,7 @@ describe("物件列表与图标", () => {
       await flush();
       expect(images().length).toBe(rows().length);
       expect(reads.length).toBeLessThan(40);
-      await scroll(46 * 1000);
+      await scroll(44 * 1000);
       await flush();
       expect(images().length).toBe(rows().length);
       expect(reads.length).toBeLessThan(80);

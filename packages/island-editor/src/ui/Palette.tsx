@@ -2,13 +2,13 @@ import { type KeyboardEvent, useEffect, useMemo, useRef, useState } from "react"
 import { ROTATIONS, type EditorSession, type IconStore, type Limits, type Placeable } from "../core";
 import { footprintThumbnail, useVisibleRows } from "../icons";
 import type { IslandView } from "../render/IslandView";
-import { Icon } from "./Icon";
+import { Icon } from "../paper";
 import { ItemPicture } from "./ItemPicture";
 import { useSession } from "./useSession";
 
 export { footprintThumbnail };
 
-const ROW = 46;
+const ROW = 44;
 
 export function fitsLimits(p: Placeable, limits: Limits): boolean {
   const rotations = p.allowedRotations ?? ROTATIONS;
@@ -86,21 +86,23 @@ export function Palette({ session, icons, view, onChoose }: Props) {
 
   return (
     <div className="pl-palette">
-      <div className="pl-palette-find">
-        <input
-          type="search"
-          className="pl-input"
-          placeholder="名称、编号或分类"
-          aria-label="查找物件"
-          value={query}
-          onChange={(e) => {
-            setQuery(e.target.value);
-            restart();
-          }}
-        />
+      <div className="pl-fold pl-palette-find">
+        <label className="pl-palette-search">
+          <Icon name="find" />
+          <input
+            type="search"
+            className="pl-input"
+            placeholder="名称、编号或分类"
+            aria-label="查找物件"
+            value={query}
+            onChange={(e) => {
+              setQuery(e.target.value);
+              restart();
+            }}
+          />
+        </label>
         <div className="pl-select">
           <select
-            className="pl-input"
             aria-label="分类"
             value={category}
             onChange={(e) => {
@@ -115,13 +117,13 @@ export function Palette({ session, icons, view, onChoose }: Props) {
               </option>
             ))}
           </select>
+          <p className="pl-muted" role="status">
+            {found.length > 0
+              ? `${found.length.toLocaleString("en")} 种物件`
+              : "没有找到，换个词试试"}
+          </p>
           <Icon name="down" />
         </div>
-        <p className="pl-muted" role="status">
-          {found.length > 0
-            ? `${found.length.toLocaleString("en")} 种物件`
-            : "没有找到，换个词试试"}
-        </p>
       </div>
       <div className="pl-palette-list" ref={rows.ref} onKeyDown={onKeyDown}>
         <ul ref={list} aria-label="物件" style={{ height: found.length * ROW }}>

@@ -40,6 +40,7 @@ import { Pins } from "./Pins";
 import { Portraits } from "./Portraits";
 import { Quality, isSoftware } from "./Quality";
 import { Skins } from "./Skins";
+import { Title } from "./Title";
 import { SUN, World } from "./world/World";
 import { nearest } from "./world/lamps";
 import { Daylight } from "./world/light";
@@ -57,6 +58,8 @@ const ENTER_AT = 0.45;
 const LEAVE_AT = 2.1;
 /** 环境动画的帧间隔。没有操作这么久之后停下来，单位为秒。 */
 const AMBIENT_STEP = 1 / 31;
+/** 缩成小图时画得慢一些。 */
+const SMALL_STEP = 1 / 12;
 const REST_AFTER = 45;
 /** 取景时四角上方留出的高度，放得下一层楼。 */
 const HEADROOM = 5;
@@ -103,6 +106,7 @@ export class IslandView {
   readonly #pieces: Pieces;
   readonly #plane = new LayerPlane();
   readonly #pins = new Pins();
+  readonly #title = new Title(this.#stage);
   #insets: Insets = { left: 0, right: 0, top: 0, bottom: 0 };
   #green = true;
   readonly #gestures: Gestures;
@@ -113,6 +117,8 @@ export class IslandView {
   #world!: World;
   #seen: SessionState;
   #size = { width: 1, height: 1 };
+  /** 显示时缩小到多少。 */
+  #scale = 1;
   /** 俯瞰和当前地块刚好看全时的距离。 */
   #homeRadius = 1;
   #plotRadius = 1;
@@ -264,6 +270,7 @@ export class IslandView {
     this.#pieces.clear();
     this.#overlay.dispose();
     this.#plane.dispose();
+    this.#title.dispose();
     this.#looks.dispose();
     this.#world.dispose();
     for (const o of [this.#prop, this.#ghostProp, this.#tiles, this.#skins, this.#sun]) o.dispose();
@@ -309,6 +316,24 @@ export class IslandView {
     this.#sun.intensity = power.sun;
     this.#sky.intensity = power.sky;
     this.#around.intensity = power.around;
+  }
+  /** 俯瞰时印在海面上的大字。 */
+  setTitle(name: string): void {
+    this.#title.draw(name, this.#size, this.#renderer.getPixelRatio(), this.#font());
+    this.invalidate();
+  }
+  /** 大字的右边和下边到哪里，单位为像素。旁边的说明从这里排起。 */
+  watchTitle(listener: (edge: { readonly right: number; readonly bottom: number }) => void): () => void {
+    return this.#title.watch(listener);
+  }
+  /** 整个画面被缩小显示时的比例，1 为原样。构图不变，画的像素和帧数跟着减下来。 */
+  setScale(scale: number): void {
+    if (scale === this.#scale) return;
+    this.#scale = scale;
+    this.#applyQuality();
+  }
+  #font(): string {
+    return getComputedStyle(this.#host).fontFamily || "sans-serif";
   }
   /** 把网页元素钉在三维位置上，坐标是规划里的，可以有小数。`toward` 和 `weight` 见 {@link Pins}。 */
   pin(element: HTMLElement, at: Vec3, toward?: Vec3, weight = 0): () => void {
@@ -551,7 +576,7 @@ export class IslandView {
     const now = this.#clock();
     const gap = now - this.#last;
     const urgent = this.#urgent;
-    if (!urgent && gap < AMBIENT_STEP) {
+    if (!urgent && gap < (this.#scale < 1 ? SMALL_STEP : AMBIENT_STEP)) {
       this.#request = requestAnimationFrame(this.#tick);
       return;
     }
@@ -623,6 +648,7 @@ export class IslandView {
     focus.value = toward(focus.value, plot && wide ? 1 : 0);
     grid.value = toward(grid.value, plot && snap === "surface" ? 1 : 0);
     this.#near = toward(this.#near, plot ? 1 : 0);
+    this.#stage.inkOn.value = toward(this.#stage.inkOn.value, plot ? 0 : 1, step * 0.6);
     frameOn.value = toward(frameOn.value, this.#visiting ? 1 : 0, Math.min(1, step * 2.2));
     const night = toward(this.#stage.night.value, this.#dark ? 1 : 0, this.#calm.matches ? 1 : step * 0.5);
     if (night !== this.#stage.night.value) this.#shine(night);
@@ -641,7 +667,11 @@ export class IslandView {
 
   #applyQuality(): void {
     const { ratio, shadows } = this.#quality.tier;
-    this.#renderer.setPixelRatio(Math.min(devicePixelRatio, ratio));
+    const density = Math.min(devicePixelRatio, ratio) * this.#scale;
+    if (density !== this.#renderer.getPixelRatio()) {
+      this.#renderer.setPixelRatio(density);
+      this.#title.redraw(this.#size, density, this.#font());
+    }
     const { shadow } = this.#sun;
     if (shadow.mapSize.x !== shadows) {
       shadow.mapSize.set(shadows, shadows);
@@ -674,6 +704,7 @@ export class IslandView {
     const first = this.#size.width === 1;
     this.#size = { width, height };
     this.#renderer.setSize(width, height, false);
+    this.#title.redraw(this.#size, this.#renderer.getPixelRatio(), this.#font());
     this.#rig.resize(width, height);
     // 第一次有了尺寸才能取景。
     if (first) this.#settle();

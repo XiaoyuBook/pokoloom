@@ -14,7 +14,7 @@ import {
 import type { Terrain } from "../../core";
 import { SHORE_MARGIN, SHORE_REACH, shoreMap } from "./shoreMap";
 import type { Daylight } from "./light";
-import type { Stage } from "./stage";
+import { INK_FRAGMENT, type Stage } from "./stage";
 
 /** 水面比方块顶面低一点，岸边因此有一道台阶。 */
 const WATER_DROP = 0.24;
@@ -41,6 +41,7 @@ export class Water {
           value: new Vector2(terrain.width + SHORE_MARGIN * 2, terrain.depth + SHORE_MARGIN * 2),
         },
         floorY: { value: terrain.floor },
+        sea: { value: terrain.sea },
         sun: { value: sun.clone().normalize() },
         shallow: { value: color.shallow },
         middle: { value: color.water },
@@ -181,6 +182,7 @@ const FRAGMENT = /* glsl */ `
   uniform sampler2D shores;
   uniform vec2 extent;
   uniform float floorY;
+  uniform float sea;
   uniform vec3 sun;
   uniform vec3 shallow;
   uniform vec3 middle;
@@ -188,6 +190,7 @@ const FRAGMENT = /* glsl */ `
   uniform vec3 far;
   uniform vec3 spray;
   uniform vec3 disc;
+  ${INK_FRAGMENT}
 
   float hash21(vec2 p) {
     vec3 q = fract(vec3(p.xyx) * 0.1031);
@@ -286,5 +289,7 @@ const FRAGMENT = /* glsl */ `
     }
     #include <tonemapping_fragment>
     #include <colorspace_fragment>
+    // 岛名只印在海面上，岛上的溪流和瀑布不印。
+    if (vFlow.y < 0.5 && vFlow.x < sea + 0.01) gl_FragColor = printed(gl_FragColor);
   }
 `;

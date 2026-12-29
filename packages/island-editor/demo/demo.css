@@ -1,23 +1,29 @@
-/* 演示页外壳。组件样式不依赖这里；浅色数值与桌面软件一致，用于检查组件。 */
-:root[data-theme="light"] {
-  --pl-bg: #e8edeb;
-  --pl-surface: #f6f9f8;
-  --pl-surface-2: #dae2df;
-  --pl-text: #16211f;
-  --pl-muted: #4a5b58;
-  --pl-border: #b3c0bc;
-  --pl-accent: #0b6451;
-  --pl-plan: #7a4f00;
-  --pl-danger: #b3202a;
+/* 演示页外壳。组件的默认颜色就是白天，这里只补夜晚的一套，数值与桌面软件一致。 */
+:root {
   color-scheme: light;
 }
-:root {
+:root[data-theme="dark"] {
   color-scheme: dark;
+  --pl-bg: #11143f;
+  --pl-surface: #191d5a;
+  --pl-surface-2: #262b78;
+  --pl-text: #eef0ff;
+  --pl-muted: #aeb5f2;
+  --pl-border: #434aa6;
+  --pl-accent: #cfd5ff;
+  --pl-plan: #ffd257;
+  --pl-danger: #ff5c66;
+  --pl-print: #e3e8ff;
+  --pl-halo: #14174f;
+  --pl-edge: #dce1ff;
+  --pl-blue: #2a2fb4;
+  --pl-on-spot: #14174f;
+  --pl-drop: 2 6 40;
 }
 body {
   margin: 0;
   font-family:
-    "HarmonyOS Sans SC", "Noto Sans SC", "Noto Sans CJK SC", "Microsoft YaHei", sans-serif;
+    "Microsoft YaHei UI", "PingFang SC", "Noto Sans CJK SC", sans-serif;
 }
 #root {
   display: flex;
@@ -30,8 +36,8 @@ body {
   align-items: center;
   gap: 4px 14px;
   padding: 4px 12px;
-  background: var(--pl-bg, #12181b);
-  color: var(--pl-muted, #8fa09c);
+  background: var(--pl-bg, #e9ecf9);
+  color: var(--pl-muted, #565aa6);
   font-size: 12px;
 }
 .demo-bar select {

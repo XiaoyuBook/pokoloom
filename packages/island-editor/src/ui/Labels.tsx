@@ -1,7 +1,7 @@
 import { type ReactNode, useEffect, useMemo, useRef } from "react";
 import { type EditorSession, type Vec3, landmarks, vec } from "../core";
 import type { IslandView } from "../render/IslandView";
-import { Icon } from "./Icon";
+import { Icon, Numeral } from "../paper";
 import { useSession } from "./useSession";
 
 interface Props {
@@ -81,11 +81,12 @@ export function PlaceLabels({
             onBlur={leave}
             onClick={() => onVisit(at.x, at.z)}
           >
-            {name && <span className="pl-place-name">{name}</span>}
+            {name && <span className="pl-place-name pl-printed">{name}</span>}
             {count > 0 && (
-              <span className="pl-built pl-num">
-                <Icon name="place" />
-                {count.toLocaleString("en")}
+              <span className="pl-stamp pl-built">
+                <span className="pl-face" data-tone="blue">
+                  <Numeral size={17}>{count.toLocaleString("en")}</Numeral>
+                </span>
               </span>
             )}
           </button>
@@ -124,12 +125,12 @@ export function PlotArrows({ session, view }: Props) {
           <Pin key={name} view={view} at={vec(x, y, z)} toward={vec(x + dx * 3, y, z + dz * 3)}>
             <button
               type="button"
-              className="pl-hop"
+              className="pl-hop pl-printed"
               aria-label={`挪到${name}边`}
               title="挪到这边继续建"
               onClick={() => session.shiftPlot(dx * HOP, dz * HOP)}
             >
-              <Icon name="forward" />
+              <Icon name="forward" size={30} />
             </button>
           </Pin>
         );

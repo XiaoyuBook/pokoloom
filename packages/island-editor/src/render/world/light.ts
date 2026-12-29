@@ -1,4 +1,4 @@
-import { Color } from "three";
+import { Color, Vector3 } from "three";
 
 /** 依次为白天和夜晚。夜里偏蓝、压暗，海水、草地和沙滩仍分得清。 */
 const COLORS = {
@@ -28,6 +28,12 @@ const POWERS = {
   around: [0.6, 0.75],
 } as const;
 
+/** 印岛名的墨色。直接就是显示出来的颜色，与界面上的 `--pl-print` 相同。 */
+const INKS = ["#1a1d85", "#e3e8ff"].map((c) => {
+  const [r, g, b] = [1, 3, 5].map((i) => Number.parseInt(c.slice(i, i + 2), 16) / 255);
+  return new Vector3(r, g, b);
+}) as [Vector3, Vector3];
+
 type Name = keyof typeof COLORS;
 const NAMES = Object.keys(COLORS) as Name[];
 const ENDS = new Map(NAMES.map((name) => [name, COLORS[name].map((c) => new Color(c)) as [Color, Color]]));
@@ -36,6 +42,7 @@ const ENDS = new Map(NAMES.map((name) => [name, COLORS[name].map((c) => new Colo
 export class Daylight {
   readonly color = Object.fromEntries(NAMES.map((name) => [name, new Color(COLORS[name][0])])) as Record<Name, Color>;
   readonly power = { sun: 0, sky: 0, around: 0 };
+  readonly ink = new Vector3();
 
   constructor() {
     this.blend(0);
@@ -48,5 +55,6 @@ export class Daylight {
       const [day, dark] = POWERS[name];
       this.power[name] = day + (dark - day) * night;
     }
+    this.ink.lerpVectors(...INKS, night);
   }
 }

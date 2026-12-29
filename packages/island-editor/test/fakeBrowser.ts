@@ -66,6 +66,7 @@ function flatContext(): CanvasRenderingContext2D {
     createImageData: image,
     createLinearGradient: () => ({ addColorStop() {} }),
     createRadialGradient: () => ({ addColorStop() {} }),
+    measureText: (text: string) => ({ width: text.length * 10 }),
   };
   return new Proxy(answers, {
     get: (known, key) => known[key as string] ?? (() => undefined),

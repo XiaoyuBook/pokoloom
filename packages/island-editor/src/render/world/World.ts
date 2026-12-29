@@ -42,6 +42,7 @@ export class World {
     this.#water = new Water(terrain, stage, light, SUN);
     const { width, depth, sea } = terrain;
     this.#sky = new Sky(
+      stage,
       light,
       SUN,
       new Vector3(width / 2, 0, depth / 2),

@@ -1,4 +1,4 @@
-import { Color, type Material, Vector4 } from "three";
+import { Color, type Material, type Texture, Vector3, Vector4 } from "three";
 import { LAMPS } from "./lamps";
 import { Daylight } from "./light";
 
@@ -31,6 +31,14 @@ export function createStage(light = new Daylight()) {
     lampCount: { value: 0 },
     /** 云影与草木摆动的幅度，画质降低或减少动态效果时为 0。 */
     breeze: { value: 1 },
+    /** 印在海面上的岛名，见 `Title.ts`。`inkBox` 是它在画面上的左、上、宽、高，单位为网页像素。 */
+    inkMap: { value: null as Texture | null },
+    inkBox: { value: new Vector4(0, 0, 1, 1) },
+    inkOn: { value: 0 },
+    /** 墨色，是最后显示出来的颜色，不再经过色调映射。 */
+    ink: { value: light.ink },
+    /** 画面的宽和高（像素），以及每个网页像素画几个像素。 */
+    screen: { value: new Vector3(1, 1, 1) },
   };
 }
 export type Stage = ReturnType<typeof createStage>;
@@ -131,6 +139,26 @@ export const STAGE_FRAGMENT = /* glsl */ `
       color = mix(color, line, outline(at, frame, max(0.16, px * 1.5), px) * frameOn);
     }
     return color;
+  }
+`;
+
+/** 海面和天空的片元着色器在最后调用 `printed`，把岛名按屏幕位置印上去。 */
+export const INK_FRAGMENT = /* glsl */ `
+  uniform sampler2D inkMap;
+  uniform vec4 inkBox;
+  uniform float inkOn;
+  uniform vec3 ink;
+  uniform vec3 screen;
+
+  vec4 printed(vec4 color) {
+    if (inkOn <= 0.0) return color;
+    vec2 at = vec2(gl_FragCoord.x, screen.y - gl_FragCoord.y) / screen.z;
+    at = (at - inkBox.xy) / inkBox.zw;
+    if (at.x < 0.0 || at.y < 0.0 || at.x > 1.0 || at.y > 1.0) return color;
+    float amount = texture2D(inkMap, vec2(at.x, 1.0 - at.y)).a * inkOn;
+    // 底下的水光透出来一点，字像是印在水面上。
+    float wet = dot(color.rgb, vec3(0.3, 0.58, 0.12));
+    return vec4(mix(color.rgb, ink * (0.88 + wet * 0.24), amount * 0.96), max(color.a, amount));
   }
 `;
 

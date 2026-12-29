@@ -13,6 +13,7 @@ import {
   Vector3,
 } from "three";
 import type { Daylight } from "./light";
+import { INK_FRAGMENT, type Stage } from "./stage";
 
 const CLOUDS = 11;
 
@@ -25,7 +26,7 @@ export class Sky {
     [];
   readonly #center: Vector3;
 
-  constructor({ color }: Daylight, sun: Vector3, center: Vector3, reach: number, sea: number) {
+  constructor(stage: Stage, { color }: Daylight, sun: Vector3, center: Vector3, reach: number, sea: number) {
     this.#center = center;
     this.#dome = new Mesh(
       new SphereGeometry(3000, 32, 16),
@@ -34,7 +35,7 @@ export class Sky {
         depthWrite: false,
         depthTest: false,
         uniforms: {
-          haze: { value: color.haze },
+          ...stage,
           zenith: { value: color.zenith },
           middle: { value: color.middle },
           disc: { value: color.disc },
@@ -54,6 +55,7 @@ export class Sky {
           uniform vec3 middle;
           uniform vec3 disc;
           uniform vec3 sun;
+          ${INK_FRAGMENT}
           void main() {
             vec3 d = normalize(vDirection);
             vec3 c = mix(haze, middle, smoothstep(0.0, 0.22, d.y));
@@ -63,6 +65,7 @@ export class Sky {
             gl_FragColor = vec4(c, 1.0);
             #include <tonemapping_fragment>
             #include <colorspace_fragment>
+            gl_FragColor = printed(gl_FragColor);
           }
         `,
       }),

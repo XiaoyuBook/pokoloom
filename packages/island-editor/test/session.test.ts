@@ -2,7 +2,7 @@ import { beforeEach, describe, expect, it } from "vitest";
 import { EditorSession, SiteIndex, vec } from "../src/core";
 import { sampleCatalog } from "./helpers";
 import * as fc from "fast-check";
-import { markExportedIfCurrent } from "../src/ui/IslandEditor";
+import { markExportedIfCurrent } from "../src/ui/Files";
 
 let session: EditorSession;
 const pieces = () => [...session.state.plan.pieces.values()];

@@ -25,7 +25,7 @@ type KeyPress = Pick<KeyboardEvent, "key" | "ctrlKey" | "metaKey" | "altKey" | "
 
 const back = (v: Vec3) => vec(0 - v.x, 0, 0 - v.z);
 const typing = (e: KeyPress) =>
-  (e.target as HTMLElement).closest("input, textarea, select, dialog") !== null;
+  (e.target as HTMLElement).closest("input, textarea, select") !== null;
 
 /** 编辑器的快捷键。`inView` 表示焦点在三维画面上，方向键和回车只在这时有用。 */
 export function onKeyDown(

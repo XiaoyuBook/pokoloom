@@ -2,7 +2,16 @@
 import { act } from "react";
 import { type Root, createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { type EditorHost, EditorSession, ISLAND_SIZE, IslandEditor, demoIsland, vec } from "../src";
+import {
+  type EditorHost,
+  EditorSession,
+  ISLAND_SIZE,
+  IslandEditor,
+  NewPlanForm,
+  type Plan,
+  demoIsland,
+  vec,
+} from "../src";
 import { sampleCatalog } from "./helpers";
 
 // jsdom 没有 WebGL，这里同时验证三维画面不可用时，规划仍能编辑和保存。
@@ -79,10 +88,10 @@ describe("编辑器界面", () => {
     });
     host.saveBlueprint.mockResolvedValueOnce(false);
     await click("保存");
-    expect(container.querySelector(".pl-status")?.textContent).toContain("未保存");
+    expect(container.querySelector(".pl-status")?.textContent).toContain("改动没保存");
     host.saveBlueprint.mockResolvedValueOnce(true);
     await click("保存");
-    expect(container.querySelector(".pl-status")?.textContent).not.toContain("未保存");
+    expect(container.querySelector(".pl-status")?.textContent).not.toContain("改动没保存");
   });
 
   it("保存期间又有改动时，仍算未保存", async () => {
@@ -98,7 +107,7 @@ describe("编辑器界面", () => {
   });
 
   it("尺寸按宽、高、深的顺序显示", async () => {
-    expect(container.querySelector(".pl-status")?.textContent).toContain("6×3×6");
+    expect(container.querySelector<HTMLElement>(".pl-status p")?.title).toContain("6×3×6");
     expect(button("石灯笼（普通款）").textContent).toContain("1×2×1");
     await act(async () => {
       session.choose("decor_stone_dup");
@@ -109,23 +118,55 @@ describe("编辑器界面", () => {
     expect(container.querySelector(".pl-selection")?.textContent).toContain("宽 1 高 2 深 1");
   });
 
-  it("宿主接管新建时，当前会话保持不变", async () => {
-    const newPlan = vi.fn<NonNullable<EditorHost["newPlan"]>>(async () => {});
-    await act(async () => root.render(<IslandEditor session={session} host={{ ...host, newPlan }} />));
+  it("新建表单交出规划，会话本身不变；宿主拒绝时写出原因", async () => {
+    const created: Plan[] = [];
+    let refuse = false;
+    const onCreate = (plan: Plan) => {
+      if (refuse) throw new Error("先保存再新建");
+      created.push(plan);
+    };
+    await act(async () =>
+      root.render(<NewPlanForm session={session} onCreate={onCreate} onCancel={() => {}} />),
+    );
     const { plan } = session.state;
-    const form = container.querySelector("dialog form")!;
-    const submit = () =>
-      act(async () => form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true })));
+    const form = container.querySelector("form")!;
+    const submit = () => act(async () => form.requestSubmit());
     await submit();
-    expect(newPlan.mock.lastCall![0].bounds.size).toEqual(ISLAND_SIZE);
-    expect(newPlan.mock.lastCall![0].terrain).toBe(demoIsland());
+    expect(created.at(-1)!.bounds.size).toEqual(ISLAND_SIZE);
+    expect(created.at(-1)!.terrain).toBe(demoIsland());
 
     const blank = [...form.querySelectorAll("label")].find((l) => l.textContent!.includes("空白平台"))!;
     await act(async () => blank.click());
     await submit();
-    expect(newPlan.mock.lastCall![0].bounds.size).toEqual(vec(24, 8, 24));
-    expect(newPlan.mock.lastCall![0].terrain).not.toBe(demoIsland());
+    expect(created.at(-1)!.bounds.size).toEqual(vec(24, 8, 24));
+    expect(created.at(-1)!.terrain).not.toBe(demoIsland());
     expect(session.state.plan).toBe(plan);
+
+    refuse = true;
+    await submit();
+    expect(created).toHaveLength(2);
+    expect(form.querySelector('[role="alert"]')?.textContent).toBe("先保存再新建");
+  });
+
+  it("宿主自己提供文件操作时，没有这几个按钮", async () => {
+    expect(["新建", "打开", "保存", "素材包"].every((name) => button(name))).toBe(true);
+    await act(async () => root.render(<IslandEditor session={session} host={null} />));
+    expect(["新建", "打开", "保存", "素材包"].some((name) => button(name))).toBe(false);
+    expect(button("撤销")).toBeDefined();
+  });
+
+  it("缩成小图时整个编辑器不接受操作，放大后照旧", async () => {
+    const show = (scale: number) =>
+      act(async () => root.render(<IslandEditor session={session} host={host} scale={scale} />));
+    const frame = container.querySelector(".pl-island-frame")!;
+    await show(0.2);
+    expect(frame.hasAttribute("inert")).toBe(true);
+    await key(document.body, "x");
+    expect(session.state.tool).toBe("place");
+    await show(1);
+    expect(frame.hasAttribute("inert")).toBe(false);
+    await key(document.body, "x");
+    expect(session.state.tool).toBe("erase");
   });
 
   it("旧导出完成后不清掉新编辑的脏标记", async () => {
@@ -177,46 +218,8 @@ describe("编辑器界面", () => {
     });
     root = createRoot(container);
     await mount();
-    expect(container.querySelector(".pl-status")?.textContent).toContain("1 个物件");
+    expect(container.querySelector(".pl-status")?.textContent).toContain("1 件");
     await click("撤销");
     expect(session.state.plan.pieces.size).toBe(0);
-  });
-
-  it("弹出新建模态框前等待 beforeModal，关闭或卸载时释放封锁", async () => {
-    const events: string[] = [];
-    HTMLDialogElement.prototype.showModal = () => void events.push("showModal");
-    let allow = false;
-    const beforeModal = vi.fn(async () => {
-      events.push("beforeModal");
-      if (!allow) throw new Error("未确认松键");
-      return () => void events.push("release");
-    });
-    await act(async () => root.render(<IslandEditor session={session} host={{ ...host, beforeModal }} />));
-    await click("新建");
-    expect(events).toEqual(["beforeModal"]);
-    expect(container.querySelector(".pl-message")?.textContent).toContain("未确认松键");
-
-    allow = true;
-    await click("新建");
-    expect(events).toEqual(["beforeModal", "beforeModal", "showModal"]);
-    // 对话框打开期间不提前释放，关闭后才释放。
-    await act(async () => {
-      container.querySelector("dialog")!.dispatchEvent(new Event("close"));
-    });
-    expect(events).toEqual(["beforeModal", "beforeModal", "showModal", "release"]);
-
-    // 打开期间卸载组件也必须释放封锁。
-    await click("新建");
-    expect(events).toEqual(["beforeModal", "beforeModal", "showModal", "release", "beforeModal", "showModal"]);
-    await act(async () => root.unmount());
-    expect(events).toEqual([
-      "beforeModal",
-      "beforeModal",
-      "showModal",
-      "release",
-      "beforeModal",
-      "showModal",
-      "release",
-    ]);
   });
 });

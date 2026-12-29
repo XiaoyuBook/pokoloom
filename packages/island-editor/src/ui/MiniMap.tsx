@@ -58,7 +58,7 @@ export function MiniMap({ session, view, onVisit }: Props) {
   const { min, size } = plan.bounds;
   return (
     <div
-      className="pl-map"
+      className="pl-face pl-minimap"
       title="点一下，去那里建造"
       onPointerDown={(e) => {
         if (e.button !== 0) return;
@@ -69,7 +69,7 @@ export function MiniMap({ session, view, onVisit }: Props) {
         if (e.buttons & 1) go(e);
       }}
     >
-      <div className="pl-map-disc" ref={disc}>
+      <div className="pl-minimap-disc" ref={disc}>
         <canvas
           ref={canvas}
           width={size.x}

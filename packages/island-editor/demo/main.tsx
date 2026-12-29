@@ -28,11 +28,11 @@ const initial = <T extends string>(key: string, options: object, fallback: T): T
 function Demo() {
   const [scene, setScene] = useState<SceneName>(initial("scene", scenes, "island"));
   const [pack, setPack] = useState(initial("pack", PACKS, Object.keys(PACKS)[0]!));
-  const [light, setLight] = useState(query.get("theme") !== "dark");
+  const [night, setNight] = useState(query.get("theme") === "dark");
   // 平台上的几个场景用的是样本目录里的物件。
   const catalog = (scene === "island" || scene === "hamlet") && local ? local.catalog : sample;
   const session = useMemo(() => buildScene(scene, catalog), [scene, catalog]);
-  document.documentElement.dataset.theme = light ? "light" : "dark";
+  document.documentElement.dataset.theme = night ? "dark" : "light";
   Object.assign(window, { session });
   return (
     <>
@@ -59,12 +59,18 @@ function Demo() {
           </select>
         </label>
         <label>
-          <input type="checkbox" checked={light} onChange={(e) => setLight(e.target.checked)} />{" "}
-          浅色
+          <input type="checkbox" checked={night} onChange={(e) => setNight(e.target.checked)} />{" "}
+          夜晚
         </label>
       </div>
       <div className="demo-editor">
-        <IslandEditor session={session} assetPack={PACKS[pack as keyof typeof PACKS]!.source} />
+        <IslandEditor
+          session={session}
+          assetPack={PACKS[pack as keyof typeof PACKS]!.source}
+          title={query.get("title") ?? undefined}
+          night={night}
+          scale={Number(query.get("scale") ?? 1)}
+        />
       </div>
     </>
   );
