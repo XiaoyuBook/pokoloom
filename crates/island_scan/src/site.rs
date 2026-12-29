@@ -133,6 +133,7 @@ pub fn rows(reading: &Reading, base: i32) -> (Vec<String>, Vec<String>) {
                         Kind::Mud => 'p',
                         Kind::Stone => 's',
                         Kind::Water => 'w',
+                        Kind::Sand => 'a',
                         Kind::Other => 'o',
                     });
                 }

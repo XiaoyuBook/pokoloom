@@ -475,7 +475,15 @@ pub fn solve(frames: &[Frame], known: Option<(Lens, f64)>) -> Result<Fit, String
                 .1
         }
     };
-    for round in 0..3 {
+    // 垂直往下拍、镜头已知时不按泥路挪位置：这一步假定地面都在基准高度，垂直读法要去的地方
+    // （多级台地、海边）不是这样，泥路也少，按它挪只会把各张照片的位置推到上限（实拍遇到过）。
+    // 垂直时角色就在镜头正下方，凭角色推出的位置本来就准，剩下的零点几格由按花样细调去找。
+    let rounds = if known.is_some_and(|k| crate::stereo::upright(k.0.pitch)) {
+        0
+    } else {
+        3
+    };
+    for round in 0..rounds {
         let lens = lens_of(&q, yaw);
         let eyes = eyes_of(frames, &q, yaw, &nudge).ok_or("角色位置落不到地面")?;
         let seen: Vec<Seen> = fine

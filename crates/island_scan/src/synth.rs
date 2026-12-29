@@ -17,6 +17,8 @@ pub struct World {
     pub mud: Vec<bool>,
     /// 石面。
     pub stone: Vec<bool>,
+    /// 每格的花样都一样（游戏里的草地贴图大致如此），而不是处处不同。
+    pub tiled: bool,
 }
 
 const SEA: i32 = -3;
@@ -48,6 +50,7 @@ impl World {
             height: vec![0; width * depth],
             mud: vec![false; width * depth],
             stone: vec![false; width * depth],
+            tiled: false,
         }
     }
 
@@ -85,11 +88,20 @@ impl World {
             return [70, 200, 215];
         };
         // 细纹加大块的深浅，草地才有可供比对的花样。
+        let (x, z) = if self.tiled {
+            (x - f64::from(cell.0) + 0.5, z - f64::from(cell.1) + 0.5)
+        } else {
+            (x, z)
+        };
         let fine = noise((x * 5.0).floor() as i64, (z * 5.0).floor() as i64);
-        let blot = noise(
-            (x * 1.3 + 7.0).floor() as i64,
-            (z * 1.3).floor() as i64 + 99,
-        );
+        let blot = if self.tiled {
+            noise((x * 2.6).floor() as i64, (z * 2.6).floor() as i64 + 99)
+        } else {
+            noise(
+                (x * 1.3 + 7.0).floor() as i64,
+                (z * 1.3).floor() as i64 + 99,
+            )
+        };
         if self.mud[i] {
             tint([238.0, 206.0, 152.0], [6.0, 6.0, 6.0], fine)
         } else if self.stone[i] {

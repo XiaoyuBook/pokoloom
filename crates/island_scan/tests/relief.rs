@@ -382,3 +382,128 @@ fn straight_down_shots_read_some_of_the_row_right_below_a_step() {
     assert!(clear >= 110, "只看清 {clear} 格");
     assert!(edge >= 6, "台阶下沿两排只看清 {edge} 格");
 }
+
+#[test]
+fn straight_down_shots_read_a_beach_far_below_where_the_character_took_off() {
+    // 实拍遇到的情形：从场地起飞往南拍，北面还是起飞的高度，南面是比它低十一级的沙滩，泥路一直通下去。
+    // 两条性质：一、垂直且镜头已知时各张照片的位置只凭角色推出，不按“地面都在基准高度”的泥路格线去挪
+    // （低处的泥路投到基准面上对不上格线，挪了反而错）；二、低十一级的地面也读得出，不被高度范围截掉。
+    let down = Lens {
+        focal: 1330.0,
+        pitch: std::f64::consts::FRAC_PI_2,
+        height: 11.1,
+        yaw: 0.0,
+    };
+    let mut world = World::flat(-12, -12, 34, 40);
+    for z in -12..=27 {
+        for x in -12..=21 {
+            let height = if z >= 8 { -11 } else { 0 };
+            world.set(x, z, height, (3..=4).contains(&x));
+        }
+    }
+    let mut frames = vec![];
+    for x in [-1, 3, 7] {
+        for k in 0..9 {
+            let z = 1 + 2 * k;
+            let eye = (f64::from(x), f64::from(z) - 0.65);
+            let photo = world.shoot(
+                &down,
+                eye,
+                Some((f64::from(x), f64::from(z), BODY)),
+                (640, 360),
+            );
+            frames.push(Frame::new(photo, (x, z)).expect("角色在画面里"));
+        }
+    }
+    let fit = solve(&frames, Some((down, BODY))).unwrap();
+    assert!(
+        fit.nudge.iter().all(|n| *n == (0.0, 0.0)),
+        "垂直时不该按泥路挪位置：{:?}",
+        fit.nudge
+    );
+    let area = Area {
+        x0: -4,
+        z0: 2,
+        width: 14,
+        depth: 18,
+    };
+    let reading = read(&frames, &fit, area);
+    assert!(reading.sound, "整批被判为对不上");
+    let (mut wrong, mut low) = (vec![], 0);
+    for (x, z) in area.cells() {
+        let Some(c) = reading.at(x, z).filter(|c| c.trust == Trust::Seen) else {
+            continue;
+        };
+        if Some(c.height) != world.height_at(x, z) {
+            wrong.push(format!("({x},{z}) 读成 {}", c.height));
+        }
+        low += usize::from(c.height == -11);
+    }
+    eprintln!("垂直：低十一级的沙滩看清 {low} 格");
+    assert!(wrong.is_empty(), "看清的格里读错了：{wrong:?}");
+    assert!(low >= 30, "低十一级的地面只看清 {low} 格");
+}
+
+#[test]
+fn grass_that_repeats_every_cell_is_not_read_as_twice_as_far_away() {
+    // 每格花样都一样的平地。把地面当成离镜头两倍远来取样时，各张照片取到的点正好差整数格，
+    // 花样照样对得上；而且远处看得更宽，照片拍不到真实高度的边上几格，在“两倍远”上反而有足够的照片。
+    // 性质：真实高度没法比的格不许读成两倍远的高度。
+    let down = Lens {
+        focal: 1330.0,
+        pitch: std::f64::consts::FRAC_PI_2,
+        height: 11.0,
+        yaw: 0.0,
+    };
+    let mut world = World::flat(-30, -30, 70, 70);
+    world.tiled = true;
+    let mut frames = vec![];
+    for x in [-1, 3] {
+        for k in 0..6 {
+            let z = 1 + 2 * k;
+            let eye = (f64::from(x), f64::from(z) - 0.65);
+            let photo = world.shoot(
+                &down,
+                eye,
+                Some((f64::from(x), f64::from(z), BODY)),
+                (640, 360),
+            );
+            frames.push(Frame::new(photo, (x, z)).expect("角色在画面里"));
+        }
+    }
+    let fit = solve(&frames, Some((down, BODY))).unwrap();
+    let area = Area {
+        x0: -16,
+        z0: -6,
+        width: 36,
+        depth: 26,
+    };
+    // 整批是否算对得上不在这条性质里，所以不管它，只看有没有哪格被当成看清却读错。
+    let reading = island_scan::read::read_even_if(&frames, &fit, area, true);
+    let wrong: Vec<String> = area
+        .cells()
+        .filter_map(|(x, z)| {
+            let c = reading.at(x, z).filter(|c| c.trust == Trust::Seen)?;
+            (c.height != 0).then(|| format!("({x},{z}) 读成 {}", c.height))
+        })
+        .collect();
+    assert!(wrong.is_empty(), "看清的格里读错了：{wrong:?}");
+}
+
+#[test]
+fn a_batch_with_nothing_to_tune_on_keeps_one_verdict_per_photo() {
+    // 一格可用来细调的都没有时（实拍遇到过：给的水平偏角方向反了，照片全对不上），
+    // “哪些照片可用”仍然要一张一个；原来给出空表，调用的地方按张数去取就崩了。
+    let world = world();
+    let frames = shots(&world, |c| c);
+    let fit = solve(&frames, Some((LENS, BODY))).unwrap();
+    let nowhere = Area {
+        x0: 0,
+        z0: 0,
+        width: 0,
+        depth: 0,
+    };
+    let tuned = tune(&frames, &fit, &nowhere, &[]);
+    assert_eq!(tuned.anchors, 0);
+    assert_eq!(tuned.usable(), vec![true; frames.len()]);
+}
