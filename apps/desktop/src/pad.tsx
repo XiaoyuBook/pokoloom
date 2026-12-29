@@ -3,7 +3,7 @@ import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { DeviceController, PadOverlay } from "./api";
 import { FloatingPad } from "./components/FloatingPad";
-import "./styles.css";
+import "./pad.css";
 
 // 悬浮窗的入口，见 `pad.html`。主窗口的入口是 `main.tsx`。
 const devices = new DeviceController({ follow: true });

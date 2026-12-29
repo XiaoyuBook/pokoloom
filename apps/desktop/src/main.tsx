@@ -4,8 +4,6 @@ import { createRoot } from "react-dom/client";
 import { App } from "./App";
 import { CaptureController, DeviceController, PadController } from "./api";
 import { limitContextMenu } from "./contextMenu";
-import "@pokoloom/island-editor/style.css";
-import "@pokoloom/virtual-gamepad/style.css";
 import "./styles.css";
 
 // 整个应用只建一次。重新渲染不影响设备连接。

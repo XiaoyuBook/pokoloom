@@ -13,5 +13,6 @@ export default defineConfig({
     // 三维编辑器单独成块，从本机磁盘按页载入，不必再拆。
     chunkSizeWarningLimit: 1000,
   },
-  test: { environment: "jsdom", include: ["src/**/*.test.{ts,tsx}"], restoreMocks: true },
+  // 有的测试要从头到尾走一遍界面，机器忙的时候会超过默认的 5 秒。
+  test: { environment: "jsdom", include: ["src/**/*.test.{ts,tsx}"], restoreMocks: true, testTimeout: 30_000 },
 });

@@ -21,7 +21,7 @@ export interface Theme {
   readonly choose: (choice: ThemeChoice) => void;
 }
 
-/** 主题写在根节点的 `data-theme` 上，变量见 `styles.css`。每个窗口各用一次，在一处更换，其他窗口跟着变。 */
+/** 主题写在根节点的 `data-theme` 上，变量见 `theme.css`。每个窗口各用一次，在一处更换，其他窗口跟着变。 */
 export function useTheme(): Theme {
   const [choice, setChoice] = useState(stored);
   const day = useMedia("(prefers-color-scheme: light)");

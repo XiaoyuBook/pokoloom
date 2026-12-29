@@ -1,0 +1,64 @@
+/*
+ * 全软件统一的颜色变量。变量名是与组件包的约定，不可改。
+ * 蓝图是群青的，游戏画面是丁香紫的，设备和手柄是薄荷绿的。
+ * 黄色表示选中的、拿在手上的，和要留意的；红色表示急停和出错。
+ */
+:root {
+  color-scheme: light;
+  --pl-bg: #e9ecf9;
+  --pl-surface: #ffffff;
+  --pl-surface-2: #edf0fb;
+  --pl-text: #1a1d85;
+  --pl-muted: #565aa6;
+  --pl-border: #c5caec;
+  --pl-accent: #1a1d85;
+  --pl-plan: #8a5300;
+  --pl-danger: #d8031c;
+  --pl-ok: #0b6b45;
+
+  /* 直接印在画面上的墨，和它外面的一圈白 */
+  --pl-print: #1a1d85;
+  --pl-halo: #ffffff;
+  /* 贴上去的东西的白边 */
+  --pl-edge: #ffffff;
+  --pl-blue: #1a1d85;
+  --pl-on-blue: #ffffff;
+  --pl-lilac: #b9a6ff;
+  --pl-mint: #7ee2c4;
+  --pl-yellow: #ffc91f;
+  --pl-on-spot: #1a1d85;
+  --pl-stop: #d8031c;
+  /* 影子的颜色，写成 rgb 的三个数 */
+  --pl-drop: 20 26 92;
+  --pl-app-sea: #2fa6d8;
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --pl-bg: #11143f;
+  --pl-surface: #191d5a;
+  --pl-surface-2: #262b78;
+  --pl-text: #eef0ff;
+  --pl-muted: #aeb5f2;
+  --pl-border: #434aa6;
+  --pl-accent: #cfd5ff;
+  --pl-plan: #ffd257;
+  --pl-danger: #ff5c66;
+  --pl-ok: #7fe0b0;
+
+  --pl-print: #e3e8ff;
+  --pl-halo: #14174f;
+  --pl-edge: #dce1ff;
+  --pl-blue: #2a2fb4;
+  --pl-on-spot: #14174f;
+  --pl-drop: 2 6 40;
+  --pl-app-sea: #06386f;
+}
+
+body {
+  margin: 0;
+  overflow: hidden;
+  background: var(--pl-app-sea);
+  color: var(--pl-text);
+  font: 14px/1.6 "Microsoft YaHei UI", "PingFang SC", "Noto Sans SC", system-ui, sans-serif;
+  -webkit-font-smoothing: antialiased;
+}

@@ -1,0 +1,11 @@
+/* 悬浮窗的样式全从这里引，原因见 `styles.css`。 */
+@import "@pokoloom/virtual-gamepad/style.css";
+@import "./theme.css";
+
+/* 悬浮窗只有手柄，窗口本身是透明的。 */
+.pl-app-floating {
+  background: none;
+}
+.pl-app-floating #root {
+  height: 100vh;
+}

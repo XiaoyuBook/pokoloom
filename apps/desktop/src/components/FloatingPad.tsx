@@ -1,6 +1,5 @@
 import { Pad } from "@pokoloom/virtual-gamepad";
 import type { GamepadSession } from "@pokoloom/virtual-gamepad";
-import "@pokoloom/virtual-gamepad/style.css";
 import { useEffect, useSyncExternalStore } from "react";
 import { savedSize } from "../api";
 import type { PadOverlay } from "../api";
