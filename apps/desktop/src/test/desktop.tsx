@@ -18,6 +18,9 @@ import ground from "../api/fixtures/ground.json";
 import padViews from "../api/fixtures/pad.json";
 import type { PaperId, TicketId } from "../desk/papers";
 
+// jsdom 不排版，说不出哪个位置上是谁。
+document.elementFromPoint = () => null;
+
 /** Rust 端返回的内容：界面数据来自生成的样例，编辑器数据取自仓库里的同一份文件。 */
 export function snapshot(workspace: unknown, blueprint: unknown): Snapshot {
   return { workspace: workspace as Workspace, editor: { catalog: catalogFile, blueprint } } as Snapshot;

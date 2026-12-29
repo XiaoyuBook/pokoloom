@@ -598,6 +598,52 @@ describe("急停", () => {
     expect(backend.sent("gamepad_end")).toHaveLength(2);
   });
 
+  describe("别的键正按着时，再按左键不会有新的「按下」，只在「移动」里报告", () => {
+    /** 真浏览器在这时发出的事件。`button` 是刚变的键，-1 表示没有变。 */
+    const chord = (target: Element, buttons: number, button: number, [clientX, clientY]: readonly number[] = [0, 0]) =>
+      fireEvent.pointerMove(target, { pointerType: "mouse", buttons, button, clientX, clientY });
+
+    it("右键按着，再按左键也停，松开时不再停一次", async () => {
+      const backend = await boot({ linked: true });
+      fireEvent.pointerDown(stop(), { pointerType: "mouse", button: 2, buttons: 2 });
+      expect(backend.names()).toEqual([]);
+      chord(stop(), 3, 0);
+      expect(backend.sent("gamepad_end")).toEqual([{ emergency: true }]);
+      await waitFor(() => expect(stop().textContent).toContain("可再按"));
+      chord(stop(), 3, -1);
+      chord(stop(), 2, 0);
+      expect(backend.sent("gamepad_end")).toHaveLength(1);
+    });
+
+    it("按着右键转镜头时，指针归岛接管，移过来按左键也停；按在别处不停", async () => {
+      const backend = await boot({ linked: true });
+      // 按钮里面的图案也算。
+      const face = stop().querySelector("svg");
+      vi.spyOn(document, "elementFromPoint").mockImplementation((x, y) => (x === 1226 && y === 746 ? face : view()));
+      chord(view(), 3, 0, [600, 746]);
+      expect(backend.names()).toEqual([]);
+      chord(view(), 3, 0, [1226, 746]);
+      expect(backend.sent("gamepad_end")).toEqual([{ emergency: true }]);
+    });
+
+    it("按着左键从上面拖过去不算", async () => {
+      const backend = await boot({ linked: true });
+      fireEvent.pointerDown(view(), { pointerType: "mouse", button: 0, buttons: 1 });
+      chord(stop(), 1, -1);
+      expect(backend.names()).toEqual([]);
+    });
+  });
+
+  it("没有设备时按不动，连上以后才行", async () => {
+    const backend = await boot();
+    const press = () => fireEvent.pointerDown(stop(), { button: 0, buttons: 1 });
+    press();
+    expect(backend.names()).toEqual([]);
+    await backend.ready();
+    press();
+    expect(backend.sent("gamepad_end")).toHaveLength(1);
+  });
+
   it("右键和中键不停", async () => {
     const backend = await boot({ linked: true });
     await userEvent.pointer([
@@ -617,23 +663,25 @@ describe("急停", () => {
     expect(backend.sent("gamepad_end")).toEqual([{ emergency: true }]);
   });
 
-  it.each<[string, () => unknown, RegExp]>([
-    ["固件回报已松键", () => "firmwareProcessed", /固件已处理松键.*请看游戏画面确认/],
-    ["只写出了指令", () => "hostWritten", /固件没有回应.*不能确定按键已松开/],
-    ["没能确认", () => "unconfirmed", /无法确认是否松键.*请立即断开设备电源/],
-    ["后端报错", () => Promise.reject("internal"), /无法确认是否松键.*请立即断开设备电源/],
-    ["设备还没打开过", () => null, /连接已取消.*没有发送过任何按键/],
-  ])("%s，如实说明；等待回应时不说已经松开", async (_, answer, words) => {
+  it.each<[string, () => unknown, RegExp, string]>([
+    ["固件回报已松键", () => "firmwareProcessed", /固件已处理松键.*请看游戏画面确认/, "已停"],
+    ["只写出了指令", () => "hostWritten", /固件没有回应.*不能确定按键已松开/, "没确认"],
+    ["没能确认", () => "unconfirmed", /无法确认是否松键.*请立即断开设备电源/, "没确认"],
+    ["后端报错", () => Promise.reject("internal"), /无法确认是否松键.*请立即断开设备电源/, "没确认"],
+    ["设备还没打开过", () => null, /连接已取消.*没有发送过任何按键/, "已停"],
+  ])("%s，如实说明；等待回应时不说已经松开", async (_, answer, words, brief) => {
     const backend = await boot({ linked: true });
     const { promise, resolve } = Promise.withResolvers<void>();
     backend.replies.gamepad_ended = () => promise.then(answer);
     await userEvent.click(stop());
-    expect(stop().textContent).toContain("正在发送");
+    expect(stop().textContent).toBe("急停正在发送");
     expect(results()).toHaveLength(1);
     expect(results()[0]!.textContent).toMatch(/^急停：正在等待设备回应.*还不能确定按键已松开/);
     await act(async () => resolve());
     expect(results()).toHaveLength(1);
     expect(results()[0]!.textContent).toMatch(words);
+    // 按钮上的字，也不能比字条说得更肯定。
+    expect(stop().textContent).toBe(`急停${brief}可再按`);
   });
 
   it("说明收成一行后，再急停一次会重新展开", async () => {
@@ -711,13 +759,60 @@ describe("在主窗口里按住 Esc", () => {
       send(leave);
       expect(holding()).toBe(false);
     }
-    // 切回来时手还没有松开，收到的都是重复的。
-    send("keyDown", { repeat: true });
     pass(5000);
     expect(backend.names()).toEqual([]);
     send("keyDown");
     pass(1000);
     expect(backend.sent("gamepad_end")).toHaveLength(1);
+  });
+
+  it.each<[string, () => void]>([
+    ["下拉列表开着，第一下只收起了它", () => {}],
+    [
+      "一直按着切回这个窗口",
+      () => {
+        send("keyDown");
+        pass(600);
+        send("blur");
+        pass(600);
+      },
+    ],
+  ])("%s：从看见的那一下算起，满一秒照样停，也只停一次", async (_, before) => {
+    const backend = await boot({ linked: true });
+    freeze();
+    before();
+    expect(holding()).toBe(false);
+    for (let i = 0; i < 10; i++) {
+      send("keyDown", { repeat: true });
+      expect(holding()).toBe(true);
+      expect(backend.names()).toEqual([]);
+      pass(100);
+    }
+    expect(backend.sent("gamepad_end")).toEqual([{ emergency: true }]);
+    await act(async () => {});
+    // 停过以后切走再切回来，手还没松开，也不再停。
+    send("blur");
+    for (let i = 0; i < 30; i++) {
+      send("keyDown", { repeat: true });
+      pass(100);
+    }
+    expect(backend.sent("gamepad_end")).toHaveLength(1);
+  });
+
+  it("正用输入法打字时按住也停：第一下的名字是 Process，后面才是 Escape", async () => {
+    const backend = await boot({ linked: true });
+    freeze();
+    send("keyDown", { key: "Process" });
+    expect(holding()).toBe(true);
+    pass(500);
+    send("keyDown", { repeat: true });
+    pass(500);
+    expect(backend.sent("gamepad_end")).toEqual([{ emergency: true }]);
+    // 打拼音的别的键也叫 Process，不能算。
+    await act(async () => {});
+    send("keyUp");
+    send("keyDown", { key: "Process", code: "KeyN" });
+    expect(holding()).toBe(false);
   });
 
   it.each<[string, KeyboardEventInit]>([

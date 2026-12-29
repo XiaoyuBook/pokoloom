@@ -298,7 +298,14 @@
     stroke-dashoffset: 0;
   }
 }
-.pl-app-estop:active:not(:disabled) {
+/* 系统要求减少动态效果时，还要看得出按了多久，所以不去掉，改成一格一格地走。 */
+@media (prefers-reduced-motion: reduce) {
+  .pl-app-estop[data-holding] .pl-app-estop-hold {
+    animation: pl-app-hold 1s steps(5, end) forwards !important;
+  }
+}
+/* 只缩图案，不缩按钮。能点的范围跟着缩，紧接着点在边上的那一下就落空了。 */
+.pl-app-estop:active:not(:disabled) > * {
   scale: 0.94;
 }
 .pl-app-estop:disabled {

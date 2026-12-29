@@ -1,6 +1,6 @@
 import { Icon } from "@pokoloom/island-editor/paper";
-import { describeConnection, describeStopButton } from "@pokoloom/virtual-gamepad";
-import type { GamepadSession } from "@pokoloom/virtual-gamepad";
+import { describeConnection, describeStop, describeStopButton, usePress } from "@pokoloom/virtual-gamepad";
+import type { GamepadSession, SessionView } from "@pokoloom/virtual-gamepad";
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { PadController } from "../api";
 import { issueMessage } from "../messages";
@@ -86,26 +86,19 @@ const HOLD_MS = 1000;
 function EmergencyStop({ gamepad, pad }: { gamepad: GamepadSession; pad: PadController }) {
   const view = useSyncExternalStore(gamepad.subscribe, gamepad.getView);
   const { stopping } = useSyncExternalStore(pad.subscribe, pad.getState);
-  const { disabled, busy, label } = describeStopButton(view);
+  const { disabled, busy } = describeStopButton(view);
   const stop = () => void gamepad.emergencyStop();
+  const press = usePress(!disabled, stop);
   const holding = useHeldEscape(!disabled, stop);
-  const words = disabled || busy ? [label] : describeConnection(view).state === "stopped" ? ["已停", "可再按"] : ["按住 Esc", "一秒"];
   return (
     <button
+      {...press}
       type="button"
       className="pl-app-estop"
       disabled={disabled}
       aria-busy={busy}
       data-holding={holding || stopping || undefined}
       title={disabled ? "连接输入设备后才能使用" : "松开全部按键，停用设备。按住 Esc 一秒也行"}
-      // 按下去就停，不等松开，手滑到外面也算。停用的按钮也收得到「按下」。
-      onPointerDown={({ button }) => {
-        if (button === 0 && !disabled) stop();
-      }}
-      // 键盘和读屏软件触发的点击没有「按下」这一步，次数是 0。鼠标的那一次已经停过了。
-      onClick={({ detail }) => {
-        if (detail === 0) stop();
-      }}
     >
       <svg viewBox="0 0 76 76" aria-hidden="true">
         <path className="pl-app-estop-focus" d="M20.2 -5H55.8L81 20.2V55.8L55.8 81H20.2L-5 55.8V20.2Z" />
@@ -114,18 +107,33 @@ function EmergencyStop({ gamepad, pad }: { gamepad: GamepadSession; pad: PadCont
         <path className="pl-app-estop-hold" pathLength={100} d="M38 7.5H50.6L68.5 25.4V50.6L50.6 68.5H25.4L7.5 50.6V25.4L25.4 7.5Z" />
       </svg>
       <strong>急停</strong>
-      {words.map((word) => (
+      {stopWords(view).map((word) => (
         <span key={word}>{word}</span>
       ))}
     </button>
   );
 }
 
+/** 「急停」下面写什么。没有固件的回报，就不说已经停了。 */
+function stopWords(view: SessionView): string[] {
+  const { disabled, busy, label } = describeStopButton(view);
+  if (disabled || busy) return [label];
+  if (describeConnection(view).state !== "stopped") return ["按住 Esc", "一秒"];
+  const result = describeStop(view)?.result;
+  // `none` 是设备还没有打开，什么都没有发出去。
+  return [result === "firmwareProcessed" || result === "none" ? "已停" : "没确认", "可再按"];
+}
+
+/** 输入法正在用键盘时，按键的名字是 Process，只能看位置。 */
+const isEscape = ({ key, code }: KeyboardEvent) => key === "Escape" || (key === "Process" && code === "Escape");
+
 /** 在本窗口里按住 Esc 满一秒。提前松开、切走窗口都重新算。 */
 function useHeldEscape(enabled: boolean, onHeld: () => void): boolean {
   const [holding, setHolding] = useState(false);
   const act = useRef(onHeld);
   act.current = onHeld;
+  /** 这一次按住已经停过了，松开之前不再算。 */
+  const spent = useRef(false);
   useEffect(() => {
     if (!enabled) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -137,11 +145,15 @@ function useHeldEscape(enabled: boolean, onHeld: () => void): boolean {
     };
     const finish = () => {
       cancel();
+      spent.current = true;
       act.current();
     };
-    const down = ({ key, repeat, ctrlKey, altKey, metaKey, timeStamp }: KeyboardEvent) => {
-      if (key !== "Escape" || repeat || timer !== undefined || ctrlKey || altKey || metaKey) return;
-      since = timeStamp;
+    const down = (event: KeyboardEvent) => {
+      if (!isEscape(event) || timer !== undefined || event.ctrlKey || event.altKey || event.metaKey) return;
+      if (!event.repeat) spent.current = false;
+      // 第一下可能没传到页面，比如先收起了下拉列表，所以从看见的那一下算起，不管是不是重复的。
+      if (spent.current) return;
+      since = event.timeStamp;
       setHolding(true);
       timer = setTimeout(finish, HOLD_MS);
     };
@@ -152,7 +164,9 @@ function useHeldEscape(enabled: boolean, onHeld: () => void): boolean {
       else cancel();
     };
     const up = (event: KeyboardEvent) => {
-      if (event.key === "Escape") end(event);
+      if (!isEscape(event)) return;
+      end(event);
+      spent.current = false;
     };
     addEventListener("keydown", down, true);
     addEventListener("keyup", up, true);

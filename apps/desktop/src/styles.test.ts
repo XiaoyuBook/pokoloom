@@ -177,6 +177,23 @@ it("字条有没有、有几张，都不会挤动画面、票签和急停", () =
   expect(values("pl-app-stage", "inset")).toEqual(["0px"]);
 });
 
+// 按着一个键的时候按钮要是缩小了，紧接着点在边上的左键就会落在外面。
+it("按下急停时，能点的范围不变", () => {
+  const own = rules.filter(({ selector }) => /\.pl-app-estop(::?[\w-]+(\([^)]*\))?)*$/.test(selector));
+  expect(own.length).toBeGreaterThan(3);
+  for (const { selector, style } of own) {
+    const moved = ["scale", "transform", "translate", "rotate", "zoom"].filter((name) => style.getPropertyValue(name) !== "");
+    expect(moved, selector).toEqual([]);
+  }
+});
+
+// 系统要求减少动态效果时，信纸和纸片上的动画都关掉。这一圈说的是按了多久，不能一起关掉。
+it("减少动态效果时，按住 Esc 的黄圈改成一格一格地走", () => {
+  const css = readFileSync("src/desk/desk.css", "utf8");
+  const calm = /@media \(prefers-reduced-motion: reduce\) \{\s*\.pl-app-estop\[data-holding\] \.pl-app-estop-hold \{([^}]*)\}/.exec(css);
+  expect(calm?.[1]).toMatch(/animation: pl-app-hold 1s steps\(\d+, end\) forwards !important;/);
+});
+
 // 字条排成一列占着一块地方，没有字的部分不能挡着下面。
 it("字条之外的空白不挡鼠标，字条自己可以点", () => {
   expect(values("pl-app-slips", "pointer-events")).toEqual(["none"]);
