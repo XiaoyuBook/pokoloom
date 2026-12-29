@@ -63,6 +63,25 @@ impl Shot {
     }
 
     /// 随身栏底板完整可见。对话框、背包或残缺画面都会使它不成立。
+    pub(crate) fn scene(&self) -> Vec<u8> {
+        (0..8)
+            .flat_map(|y| {
+                (0..12).map(move |x| {
+                    let mut sum = 0;
+                    for dy in 0..8 {
+                        for dx in 0..8 {
+                            sum += self
+                                .rgb(80 + 160 * x + dx, 100 + 92 * y + dy)
+                                .iter()
+                                .map(|&n| u32::from(n))
+                                .sum::<u32>();
+                        }
+                    }
+                    (sum / 192) as u8
+                })
+            })
+            .collect()
+    }
     pub fn pouch_visible(&self) -> bool {
         // 取各格之间的空隙，避开图标、数字和选中高亮。
         let spots = (0..SLOTS as i32 - 1).map(|i| SLOT_FIRST_X + SLOT_STEP_X * i + 54);
@@ -134,16 +153,20 @@ impl Shot {
         self.mask(rect(986, 1024, 32, 32), Ink::Pure)
     }
 
-    /// 确认框里“是”已选中（黄底）。
+    pub fn dialog(&self) -> Mask {
+        self.mask(rect(1240, 560, 360, 180), Ink::Dark)
+    }
     pub fn yes_chosen(&self) -> bool {
-        [(1440, 660), (1480, 672), (1440, 690)]
-            .into_iter()
-            .all(|(x, y)| {
+        (650..700)
+            .step_by(4)
+            .flat_map(|y| (1410..1510).step_by(4).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
                 let [r, g, b] = self.rgb(x, y);
                 r > 235 && g > 215 && b < 90
             })
+            .count()
+            > 180
     }
-
     /// 指定格的黄色底盘是否点亮。格里有方块且点亮时，表示正拿在手里。
     ///
     /// 随身栏往下弯，各格高低差几个像素，因此上下多试几处。没亮的格里没有这种黄色。
@@ -493,6 +516,10 @@ impl Mask {
 /// 现场学到的数字与文字。只保存在本机，不进仓库。
 #[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
 pub struct Memory {
+    #[serde(default)]
+    pub version: u8,
+    #[serde(default)]
+    pub target: Option<crate::target::TargetCalib>,
     digits: BTreeMap<u8, Mask>,
     texts: BTreeMap<String, Mask>,
 }
@@ -504,6 +531,53 @@ const DIGIT_LEAD: f32 = 0.15;
 const SAME_TEXT: f32 = 0.7;
 
 impl Memory {
+    pub fn upgrade(&mut self) {
+        if self.version != 2 {
+            self.digits.clear();
+            self.target = None;
+            self.version = 2;
+        }
+    }
+    fn complete(&self) -> bool {
+        self.digits.len() == 10
+            && (0..10).all(|i| {
+                self.digits
+                    .get(&i)
+                    .is_some_and(|m| m.width == 20 && m.bits.len() == 680)
+            })
+    }
+    pub fn validate(&self, fly: bool, demolish: bool) -> Result<(), String> {
+        if self.version != 2
+            || !self.complete()
+            || self
+                .digits
+                .iter()
+                .any(|(&d, m)| !(30..500).contains(&m.ink()) || self.digit(m) != Some(d))
+        {
+            return Err("须独立标定 v2 全部 0–9 数字且能彼此区分".into());
+        }
+        let mut names = if fly {
+            vec!["float", "human", "land_dialog", "size1", "size4", "size9"]
+        } else {
+            vec!["idle"]
+        };
+        if demolish {
+            names.push(if fly { "break_hand" } else { "crush" });
+        }
+        for name in names {
+            if !self
+                .texts
+                .get(name)
+                .is_some_and(|m| m.ink() > 10 && m.ink() < m.bits.len() * 9 / 10)
+            {
+                return Err(format!("缺少有效标定 {name}"));
+            }
+        }
+        self.target
+            .as_ref()
+            .ok_or("缺少 --target-calib")?
+            .validate()
+    }
     /// 最像且明显领先于其他数字时才给出读数。
     fn digit(&self, glyph: &Mask) -> Option<u8> {
         if glyph.inner().ink() < 12 {
@@ -522,6 +596,9 @@ impl Memory {
 
     /// 读出一位或两位数。任一数位认不出时返回 `None`。
     pub fn read(&self, glyphs: &[Mask; 2]) -> Option<u32> {
+        if self.version != 2 || !self.complete() {
+            return None;
+        }
         let ones = self.digit(&glyphs[1]).filter(|&d| d != BLANK)?;
         let tens = self.digit(&glyphs[0])?;
         let tens = if tens == BLANK { 0 } else { tens };
@@ -530,6 +607,7 @@ impl Memory {
 
     /// 在已知真实数量时补学未见过的数字。与已学内容矛盾时拒绝，返回是否一致。
     pub fn teach(&mut self, glyphs: &[Mask; 2], count: u32) -> bool {
+        self.upgrade();
         if !(1..=99).contains(&count) {
             return false;
         }
@@ -745,7 +823,14 @@ impl Thumb {
     /// 从 `earlier` 到本图，背景整体平移了多少缩略像素。镜头跟着角色走，因此走一格背景会移约 25。
     ///
     /// 逐点比较并给单点误差封顶，伙伴、烟尘等局部变化影响不了整体。
-    pub fn shift(&self, earlier: &Self) -> (i32, i32) {
+    pub fn shift(&self, earlier: &Self) -> Option<(i32, i32)> {
+        for t in [self, earlier] {
+            let p = &t.0[..TW * 108];
+            let avg = p.iter().sum::<f32>() / p.len() as f32;
+            if p.iter().map(|v| (v - avg).powi(2)).sum::<f32>() < 64. * p.len() as f32 {
+                return None;
+            }
+        }
         let cost = |dx: i32, dy: i32, step: usize| {
             let (mut sum, mut n) = (0.0f32, 0u32);
             for y in (8..108).step_by(step) {
@@ -761,19 +846,25 @@ impl Thumb {
             }
             (sum / n.max(1) as f32 * 1000.0) as i64
         };
-        let mut best = (cost(0, 0, 2), 0, 0);
-        for dy in (-34..=34).step_by(2) {
-            for dx in (-40..=40).step_by(2) {
-                best = best.min((cost(dx, dy, 3), dx, dy));
+        let score = |x: i32, y: i32| (cost(x, y, 3), x.abs() + y.abs(), x.abs(), y.abs(), x, y);
+        let mut scores = Vec::new();
+        for y in (-34..=34).step_by(2) {
+            for x in (-40..=40).step_by(2) {
+                scores.push(score(x, y));
             }
         }
-        let (_, x, y) = best;
-        let fine = (-1..=1).flat_map(|b| (-1..=1).map(move |a| (a, b)));
-        let (_, x, y) = fine
-            .map(|(a, b)| (cost(x + a, y + b, 2), x + a, y + b))
-            .min()
-            .expect("非空");
-        (x, y)
+        let &(_, _, _, _, x, y) = scores.iter().min()?;
+        let (c, d, _, _, x, y) = (-1..=1)
+            .flat_map(|a| (-1..=1).map(move |b| score(x + a, y + b)))
+            .min()?;
+        if d > 0 && score(0, 0).0 - c < 100
+            || scores
+                .iter()
+                .any(|&(v, _, _, _, a, b)| (a - x).abs().max((b - y).abs()) > 3 && v - c < 100)
+        {
+            return None;
+        }
+        Some((x, y))
     }
 }
 

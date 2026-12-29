@@ -1,95 +1,10 @@
 //! 用程序画出的点阵数字和色块核对读数逻辑，不含任何游戏画面。
 
 use auto_build::sight::{HEIGHT, Memory, Shot, WIDTH};
-use vision_ops::pixel::RgbaImage;
-
-const SLOT: u32 = 3;
-const INK: [u8; 3] = [60, 60, 60];
-
-struct Canvas(Vec<u8>);
-
-impl Canvas {
-    fn new() -> Self {
-        Self([245, 245, 245, 255].repeat((WIDTH * HEIGHT) as usize))
-    }
-
-    fn fill(&mut self, x: u32, y: u32, w: u32, h: u32, [r, g, b]: [u8; 3]) {
-        for y in y..y + h {
-            for x in x..x + w {
-                let i = ((y * WIDTH + x) * 4) as usize;
-                self.0[i..i + 3].copy_from_slice(&[r, g, b]);
-            }
-        }
-    }
-
-    /// 5×7 点阵数字，`(x, y)` 为左上角，每点占 2×3 像素，实画高度为 `t`。
-    fn digit(&mut self, digit: u32, x: u32, y: u32, t: u32) {
-        const FONT: [[u8; 7]; 10] = [
-            [
-                0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
-            ],
-            [
-                0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100,
-            ],
-            [
-                0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111,
-            ],
-            [
-                0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110,
-            ],
-            [
-                0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010,
-            ],
-            [
-                0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110,
-            ],
-            [
-                0b00110, 0b01000, 0b10000, 0b11110, 0b10001, 0b10001, 0b01110,
-            ],
-            [
-                0b11111, 0b00001, 0b00010, 0b00100, 0b00100, 0b01000, 0b01000,
-            ],
-            [
-                0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110,
-            ],
-            [
-                0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100,
-            ],
-        ];
-        for (row, bits) in (0..).zip(FONT[digit as usize]) {
-            for col in 0..5 {
-                if bits >> (4 - col) & 1 == 1 {
-                    self.fill(x + 2 * col, y + 3 * row, 2, t, INK);
-                }
-            }
-        }
-    }
-
-    fn count(mut self, count: u32, shift: u32, t: u32) -> Self {
-        let x = 480 + 107 * SLOT;
-        if count >= 10 {
-            self.digit(count / 10, x + 11 + shift, 966 + shift, t);
-        }
-        self.digit(count % 10, x + 29 + shift, 966 + shift, t);
-        self
-    }
-
-    fn shot(self) -> Shot {
-        Shot::new(RgbaImage::new(WIDTH, HEIGHT, self.0).unwrap()).unwrap()
-    }
-}
-
+mod support;
+use support::*;
 fn read(memory: &Memory, canvas: Canvas) -> Option<u32> {
     memory.read(&canvas.shot().count_glyphs(SLOT))
-}
-
-fn taught() -> Memory {
-    let mut memory = Memory::default();
-    for n in [10, 23, 45, 67, 89] {
-        let shot = Canvas::new().count(n, 0, 3).shot();
-        assert!(memory.teach(&shot.count_glyphs(SLOT), n), "学习 {n}");
-    }
-    memory
 }
 
 #[test]
@@ -199,9 +114,9 @@ fn shift_follows_the_ground_and_ignores_a_companion() {
         canvas.shot().thumb()
     };
     let start = scene(0, false);
-    assert_eq!(scene(0, true).shift(&start), (0, 0));
-    assert_eq!(scene(160, false).shift(&start), (-20, 0));
-    assert_eq!(scene(160, true).shift(&start), (-20, 0));
+    assert_eq!(scene(0, true).shift(&start), Some((0, 0)));
+    assert_eq!(scene(160, false).shift(&start), Some((-20, 0)));
+    assert_eq!(scene(160, true).shift(&start), Some((-20, 0)));
 }
 
 /// 反例：只认黄色时，黄色用完会被当成没有能量。
@@ -285,8 +200,8 @@ fn a_moving_camera_alone_is_not_a_broken_block() {
     let before = scene(0, true);
     let (still, broken) = (scene(64, true), scene(64, false));
     assert!(still.change(&before) > 5.5, "不对齐就会误判");
-    assert!(still.change_after(&before, still.shift(&before)) < 1.0);
-    assert!(broken.change_after(&before, broken.shift(&before)) > 5.5);
+    assert!(still.change_after(&before, still.shift(&before).unwrap()) < 1.0);
+    assert!(broken.change_after(&before, broken.shift(&before).unwrap()) > 5.5);
 }
 
 /// 帽兜压低时身体只露出两小条蓝色，不能把身旁更靠近画面中央的磁铁当成身体。
@@ -404,4 +319,54 @@ fn a_red_roof_by_day_is_not_dusk() {
     c.fill(910, 570, 110, 50, [110, 180, 220]);
     let (x, y) = c.shot().floater().expect("认得出角色");
     assert!((x - 120).abs() <= 2 && (y - 69).abs() <= 4, "({x}, {y})");
+}
+
+#[test]
+fn regression_partial_95() {
+    let mut m = Memory::default();
+    assert!(m.teach(&Canvas::new().count(95, 0, 3).shot().count_glyphs(SLOT), 95));
+    assert_eq!(read(&m, Canvas::new().count(94, 0, 3)), None);
+}
+#[test]
+fn regression_flat() {
+    for shade in [0, 60, 128, 245] {
+        let mut c = Canvas::new();
+        c.fill(0, 0, 1920, 1080, [shade; 3]);
+        let t = c.shot().thumb();
+        assert_eq!(t.shift(&t), None);
+    }
+}
+#[test]
+fn regression_fake_dialog() {
+    let mut c = Canvas::new();
+    for (x, y) in [(1440, 660), (1480, 672), (1440, 690)] {
+        c.fill(x, y, 1, 1, [255, 255, 0]);
+    }
+    assert!(!c.shot().yes_chosen());
+}
+#[test]
+fn cold_start_cannot_infer_want() {
+    for start in 4..=9 {
+        let mut m = Memory::default();
+        assert!(m.teach(
+            &Canvas::new().count(start, 0, 3).shot().count_glyphs(SLOT),
+            start
+        ));
+        let before = serde_json::to_vec(&m).unwrap();
+        for n in 1..=9 {
+            if n != start && n + 1 != start {
+                assert_eq!(read(&m, Canvas::new().count(n, 0, 3)), None);
+            }
+        }
+        assert_eq!(before, serde_json::to_vec(&m).unwrap());
+    }
+}
+#[test]
+fn stripes_are_ambiguous() {
+    let mut c = Canvas::new();
+    for x in (0..1920).step_by(32) {
+        c.fill(x, 0, 16, 1080, [220; 3]);
+    }
+    let t = c.shot().thumb();
+    assert_eq!(t.shift(&t), None);
 }

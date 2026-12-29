@@ -1,0 +1,1111 @@
+//! 唯一设备入口。
+use crate::{
+    rig::{Eye, Pad, combine},
+    run::Site,
+    sight::Memory,
+};
+use input_port::cli::Interrupt;
+use std::{
+    fs::File,
+    path::PathBuf,
+    time::{Duration, Instant},
+};
+struct Setup<'a> {
+    port: &'a str,
+    device: Option<&'a str>,
+    video: Option<&'a str>,
+    out: PathBuf,
+    slot: u32,
+    stock: Vec<u32>,
+    memory: Memory,
+    fly: bool,
+}
+fn devices(
+    set: Setup<'_>,
+    work: impl FnOnce(&mut Site) -> Result<(), String>,
+) -> Result<(), String> {
+    let (interrupt, guard) = Interrupt::install().map_err(|e| format!("无法安装急停：{e}"))?;
+    let log_dir = set.out.join(format!(
+        "run-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|_| "时钟异常")?
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&log_dir).map_err(|e| e.to_string())?;
+    let log = File::create_new(log_dir.join("steps.jsonl")).map_err(|e| e.to_string())?;
+    let file = set
+        .video
+        .map(File::create_new)
+        .transpose()
+        .map_err(|e| format!("录像不可写：{e}"))?;
+    if interrupt.is_raised() {
+        return Err("已中断".into());
+    }
+    let mut eye = Eye::open(set.device)?;
+    eye.now()?;
+    let pad = Pad::open(set.port, &mut eye, interrupt.clone())?;
+    let mut site = Site::new(pad, eye, set.memory, log_dir, log, set.slot, set.stock);
+    let mut film = None;
+    let result = (|| {
+        film = file
+            .map(|f| site.eye.film(f, interrupt.clone()))
+            .transpose()?;
+        site.pad.check()?;
+        work(&mut site)
+    })();
+    let result = if set.fly {
+        if crate::run::fly::default_landing(result.is_ok(), site.controlled) {
+            combine(
+                result,
+                site.land()
+                    .map_err(|e| format!("{e}，未确认解除变身，请人工复核")),
+            )
+        } else {
+            combine(result, Err("未确认解除变身，请人工复核".into()))
+        }
+    } else {
+        result
+    };
+    let mut result = combine(result, site.pad.close());
+    if let Some(r) = site.job.as_mut() {
+        if result.is_ok() || site.controlled || site.gather_home {
+            let saved = site
+                .eye
+                .now()
+                .and_then(|(_, s)| r.checkpoint(s.scene(), &site.stacks, r.gathering(), true));
+            result = combine(result, saved);
+        }
+        if result.is_err() {
+            result = combine(result, r.halted());
+        }
+    }
+    let end =
+        interrupt.close_started_at().unwrap_or_else(Instant::now) + Duration::from_millis(4400);
+    let result = combine(result, film.map_or(Ok(()), |f| f.finish(end)));
+    let result = combine(result, site.eye.finish(end));
+    use std::io::Write;
+    let _ = std::io::stderr().flush();
+    let _ = std::io::stdout().flush();
+    guard.finish();
+    result
+}
+
+use crate::{
+    air::{self, Hang, Relief, Size, Sky},
+    field::{Field, Laid},
+    plan::{Cell, Column, Step, Structure, World},
+    pouch::enough,
+    run::{
+        STACK, TEXT_CRUSH, TEXT_IDLE,
+        fly::{TEXT_BREAK, TEXT_FLOAT, TEXT_HUMAN},
+        load_memory, store_memory,
+    },
+    sight::{SLOTS, Shot},
+};
+use loom_core::blueprint::Blueprint;
+use std::{collections::BTreeSet, process::ExitCode, sync::Arc};
+
+const HELP: &str = "\
+用法：
+  pokoloom-build plan     --blueprint <文件> [--start x,z]
+  pokoloom-build learn    --memory <文件> --image <1080p 截图>
+                          （截图里须手持方块、没有遮挡，当前能力为碎岩）
+  pokoloom-build learn    ... --as human|size1|size4|size9
+                          （human：正常形态、空手、能力为电磁飘浮；
+                            sizeN：飘浮持方块，提示行显示一次放 N 块）
+  pokoloom-build probe    --memory <文件> --image <1080p 截图> [--slot n]
+  pokoloom-build build    <实机参数>
+  pokoloom-build demolish <实机参数> --allow-demolish [--at x,z]
+  pokoloom-build cycle    <实机参数> --allow-demolish
+  pokoloom-build fly-plan --blueprint <文件> [--steps] [现场参数]
+  pokoloom-build fly-build | fly-demolish | fly-cycle <实机参数> [现场参数]
+                          （用电磁飘浮施工；后两个须加 --allow-demolish）
+
+实机参数：--blueprint <文件> --port <串口> --memory <文件> --out <记录目录>
+          --slot <随身栏第几格> --stock <数量[,右边一格的数量...]>
+          --confirm-real-device
+          [--device <采集设备>] [--start x,z] [--from-step n]
+          [--to-step n]（只做到第 n 步之前，用于分段核对）
+          [--video <文件.avi>]（边施工边录像，720p、每秒 10 帧）
+现场参数：[--start x,z]（出发格，须在建筑外，以建筑近侧左角为 0,0）
+          [--field <文件> --at x,z]（量好的场地，和建筑近侧左角所在的格；此时 --start
+          必填，--start 与 --avoid 都用场地坐标。障碍和没量过的格子不会飞进去）
+          [--avoid \"x,z;x,z\"]（有草丛或家具、不能低飞的格）
+          [--have <文件>]（现场已有的方块，[{\"x\":0,\"y\":0,\"z\":0}, …]）
+
+拆除/续做：--record <job.jsonl> --confirm-site-reviewed；拆除另需 --allow-demolish。
+显式 --to-step 只执行当前阶段 [from,to)，--from-step 必须匹配记录。
+开工前 learn --image <图> --slot n --count n，独立学齐 0..9；learn --target-calib <文件>；
+--as land_dialog|break_hand|break_empty；probe --view normal-front|normal-under|float。
+飘浮默认恢复正常形态（--land 兼容）；急停时只松键归中，须人工复核。
+";
+
+struct Args(Vec<String>);
+
+impl Args {
+    fn flag(&self, name: &str) -> bool {
+        self.0.iter().any(|a| a == name)
+    }
+    fn get(&self, name: &str) -> Option<&str> {
+        let i = self.0.iter().position(|a| a == name)?;
+        self.0.get(i + 1).map(String::as_str)
+    }
+    fn need(&self, name: &str) -> Result<&str, String> {
+        self.get(name).ok_or_else(|| format!("缺少 {name}"))
+    }
+    fn number(&self, name: &str) -> Result<u32, String> {
+        self.need(name)?
+            .parse()
+            .map_err(|_| format!("{name} 应为非负整数"))
+    }
+    fn column(&self, name: &str) -> Result<Option<Column>, String> {
+        let Some(text) = self.get(name) else {
+            return Ok(None);
+        };
+        text.split_once(',')
+            .and_then(|(x, z)| Some((x.trim().parse().ok()?, z.trim().parse().ok()?)))
+            .map(Some)
+            .ok_or_else(|| format!("{name} 应写作 x,z"))
+    }
+}
+
+pub fn main() -> ExitCode {
+    let mut args = std::env::args().skip(1);
+    let command = args.next().unwrap_or_default();
+    match parse(&command, args.collect()).and_then(|args| run(&command, &args)) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("{e}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn structure(args: &Args) -> Result<Structure, String> {
+    structure_from(args, args.column("--start")?)
+}
+
+/// 飘浮的出发格在建筑外，由飘浮规划自己检查，因此这里可以不给起点。
+fn structure_from(args: &Args, start: Option<Column>) -> Result<Structure, String> {
+    let text = std::fs::read_to_string(args.need("--blueprint")?)
+        .map_err(|e| format!("蓝图不可读：{e}"))?;
+    let blueprint = Blueprint::from_json_str(&text).map_err(|e| format!("蓝图无效：{e:?}"))?;
+    let d = &blueprint.bounds.size;
+    if d.width_x > 128
+        || d.height_y > 64
+        || d.depth_z > 128
+        || u64::from(d.width_x) * u64::from(d.height_y) * u64::from(d.depth_z) > 16384
+    {
+        return Err("蓝图超出施工预算".into());
+    }
+    Structure::cells_of(&blueprint)
+        .and_then(|cells| Structure::new(cells, start))
+        .map_err(|e| e.to_string())
+}
+
+/// `--avoid x,z;x,z`：场地上不能碰的东西，如花草树苗，贴地时绕开。
+fn fixed(args: &Args) -> Result<BTreeSet<Cell>, String> {
+    args.get("--avoid")
+        .into_iter()
+        .flat_map(|v| v.split(';'))
+        .map(|c| {
+            let (x, z) = c.split_once(',')?;
+            Some(Cell {
+                x: x.trim().parse().ok()?,
+                y: 0,
+                z: z.trim().parse().ok()?,
+            })
+        })
+        .collect::<Option<_>>()
+        .ok_or_else(|| "--avoid 应为 x,z;x,z".into())
+}
+
+/// 出发格、禁飞的格子、周围地面的高低（没量过则没有）。
+type Ground = (Column, BTreeSet<Cell>, Option<Arc<Relief>>);
+
+/// 飘浮施工的出发格与禁飞的格子，都以建筑近侧左角为原点。
+fn ground(args: &Args, s: &Structure) -> Result<Ground, String> {
+    let avoid = fixed(args)?;
+    let start = args.column("--start")?;
+    if avoid
+        .iter()
+        .any(|c| c.x.unsigned_abs() > 2_000_000 || c.z.unsigned_abs() > 2_000_000)
+    {
+        return Err("--avoid 越界".into());
+    }
+    let Some(path) = args.get("--field") else {
+        if args.flag("--field") || args.flag("--at") {
+            return Err("--field 与 --at 须一起给出".into());
+        }
+        if start.is_some_and(|(x, z)| x.unsigned_abs() > 256 || z.unsigned_abs() > 256)
+            || avoid
+                .iter()
+                .any(|c| c.x.unsigned_abs() > 256 || c.z.unsigned_abs() > 256)
+        {
+            return Err("场地越界".into());
+        }
+        return Ok((start.unwrap_or((0, -1)), avoid, None));
+    };
+    let at = args
+        .column("--at")?
+        .ok_or("给了 --field 就要用 --at 指明建筑位置")?;
+    if at.0.unsigned_abs() > 2_000_000 || at.1.unsigned_abs() > 2_000_000 {
+        return Err("--at 越界".into());
+    }
+    let start = start.ok_or("给了 --field 就要用 --start 指明角色在场地哪一格")?;
+    let text = std::fs::read_to_string(path).map_err(|e| format!("--field 不可读：{e}"))?;
+    let Laid {
+        start,
+        mut fixed,
+        relief,
+    } = Field::parse(&text)?.lay(s.cells(), at, start)?;
+    fixed.extend(avoid.into_iter().map(|c| Cell {
+        x: c.x.checked_sub(at.0).expect("已限界"),
+        z: c.z.checked_sub(at.1).expect("已限界"),
+        ..c
+    }));
+    Ok((start, fixed, Some(Arc::new(relief))))
+}
+
+/// `--have`：现场已有的方块，形如 `[{"x":0,"y":0,"z":0}]`，只补其余的。
+fn have(args: &Args) -> Result<BTreeSet<Cell>, String> {
+    let Some(path) = args.get("--have") else {
+        return Ok(BTreeSet::new());
+    };
+    let text = std::fs::read_to_string(path).map_err(|e| format!("--have 不可读：{e}"))?;
+    let v: Vec<Cell> = serde_json::from_str(&text).map_err(|e| format!("--have 格式不对：{e}"))?;
+    let cells: Cells = v.iter().copied().collect();
+    if cells.len() != v.len() || cells.is_empty() {
+        return Err("--have 不得为空或重复".into());
+    }
+    Ok(cells)
+}
+
+fn image(args: &Args) -> Result<Shot, String> {
+    let bytes = std::fs::read(args.need("--image")?).map_err(|e| format!("截图不可读：{e}"))?;
+    vision_ops::pixel::decode_image(&bytes)
+        .ok()
+        .and_then(Shot::new)
+        .ok_or_else(|| "截图须为完整的 1080p 画面".into())
+}
+
+fn run(command: &str, args: &Args) -> Result<(), String> {
+    if args.flag("--field") && !command.starts_with("fly-") {
+        return Err("--field 只用于 fly-* 命令".into());
+    }
+    match command {
+        "plan" => {
+            let s = structure(args)?;
+            let build = s.build().map_err(|e| e.to_string())?;
+            let demolish = s.demolish(s.end()).map_err(|e| e.to_string())?;
+            for (name, steps) in [("搭建", &build), ("拆除", &demolish)] {
+                let of = |f: fn(&Step) -> bool| steps.iter().filter(|s| f(s)).count();
+                println!(
+                    "{name}：{} 步，方块 {}，平移 {}，转身 {}，镜头 {}",
+                    steps.len(),
+                    of(|s| s.target().is_some()),
+                    of(|s| matches!(s, Step::Move(_))),
+                    of(|s| matches!(s, Step::Turn(_))),
+                    of(|s| matches!(s, Step::Look(_))),
+                );
+            }
+            println!("起点 {:?}，搭完后在 {:?}", s.start(), s.end());
+            if args.flag("--steps") {
+                for (i, step) in build.iter().chain(&demolish).enumerate() {
+                    println!("{i} {step:?}");
+                }
+            }
+            Ok(())
+        }
+        "fly-plan" => {
+            let s = structure_from(args, None)?;
+            let (start, fixed, _) = ground(args, &s)?;
+            let have = have(args)?;
+            let build = air::build(&have, s.cells(), &fixed, start)?;
+            let demolish = air::demolish_targets(
+                s.cells(),
+                &s.cells().difference(&have).copied().collect(),
+                &fixed,
+                start,
+            )?;
+            let at = Cell {
+                x: start.0,
+                y: 0,
+                z: start.1,
+            };
+            for (name, blocks, steps, hang) in [
+                ("搭建", have, build, Hang::Over),
+                ("拆除", s.cells().clone(), demolish, Hang::Under),
+            ] {
+                let mut sky = Sky::new(blocks, fixed.clone(), at);
+                sky.hang = hang;
+                println!(
+                    "{name}：{} 步，预计 {:.0} 秒",
+                    steps.len(),
+                    air::seconds(&sky, &steps)
+                );
+                if args.flag("--steps") {
+                    for (i, step) in steps.iter().enumerate() {
+                        println!("{i} {step:?}");
+                    }
+                }
+            }
+            Ok(())
+        }
+        "learn" => {
+            let path = PathBuf::from(args.need("--memory")?);
+            let mut memory = load_memory(&path)?;
+            memory.upgrade();
+            if let Some(f) = args.get("--target-calib") {
+                let t: crate::target::TargetCalib =
+                    serde_json::from_slice(&std::fs::read(f).map_err(|e| e.to_string())?)
+                        .map_err(|e| e.to_string())?;
+                t.validate()?;
+                memory.target = Some(t);
+                return store_memory(&path, &memory);
+            }
+            if args.flag("--count") {
+                let slot = slot_index(args.number("--slot")?, 1)?;
+                let n = args.number("--count")?;
+                let s = image(args)?;
+                if !memory.teach(&s.count_glyphs(slot), n) {
+                    return Err("数量与样本冲突或超界".into());
+                }
+                return store_memory(&path, &memory);
+            }
+            let shot = image(args)?;
+            match args.get("--as") {
+                None => {
+                    memory.learn_text(TEXT_CRUSH, shot.ability_text());
+                    memory.learn_text(TEXT_IDLE, shot.hint_text());
+                }
+                Some("land_dialog") => {
+                    if !shot.yes_chosen() {
+                        return Err("请选择是".into());
+                    }
+                    memory.learn_text("land_dialog", shot.dialog());
+                }
+                Some("human") => {
+                    memory.learn_text(TEXT_FLOAT, shot.ability_text());
+                    memory.learn_text(TEXT_HUMAN, shot.hint_text());
+                }
+                Some(name) if TEXT_BREAK.contains(&name) => {
+                    memory.learn_text(name, shot.hint_text());
+                }
+                Some(name) => {
+                    let size = Size::ALL
+                        .into_iter()
+                        .find(|s| s.text() == name)
+                        .ok_or("--as 应为 human、size1、size4 或 size9")?;
+                    memory.learn_text(size.text(), shot.size_glyph());
+                }
+            }
+            store_memory(&path, &memory)
+        }
+        "probe" => {
+            let index = slot_index(
+                if args.flag("--slot") {
+                    args.number("--slot")?
+                } else {
+                    4
+                },
+                1,
+            )?;
+            let memory = load_memory(&PathBuf::from(args.need("--memory")?))?;
+            let shot = image(args)?;
+            if let Some(v) = args.get("--view") {
+                memory
+                    .target
+                    .as_ref()
+                    .ok_or("无目标标定")?
+                    .probe(&shot, v)?;
+            }
+            let slot = shot.selected_slot();
+            println!(
+                "随身栏 {}，选中 {slot:?}，数量 {:?}，手持第 {:?} 格，碎岩 {:?}，飘浮 {:?}，正常形态 {:?}，一次放 {:?}，可操作 {:?}，能量 {}",
+                shot.pouch_visible(),
+                memory.read(&shot.count_glyphs(index)),
+                shot.held_slot(0..SLOTS).map(|s| s + 1),
+                memory.is_text(TEXT_CRUSH, &shot.ability_text()),
+                memory.is_text(TEXT_FLOAT, &shot.ability_text()),
+                memory.shows(TEXT_HUMAN, &shot.hint_text()),
+                memory.size(&shot),
+                memory.shows(TEXT_IDLE, &shot.hint_text()),
+                shot.energy(),
+            );
+            Ok(())
+        }
+        "build" | "demolish" | "cycle" => on_site(command, args),
+        "fly-build" | "fly-demolish" | "fly-cycle" => on_site(command, args),
+        _ => {
+            print!("{HELP}");
+            Ok(())
+        }
+    }
+}
+
+use crate::{
+    air::Fly,
+    record::{self, Cells, Header, Record},
+};
+use serde_json::json;
+fn slot_index(n: u32, len: usize) -> Result<u32, String> {
+    n.checked_sub(1)
+        .filter(|&i| {
+            len > 0
+                && (i as usize)
+                    .checked_add(len)
+                    .is_some_and(|v| v <= SLOTS as usize)
+        })
+        .ok_or_else(|| "--slot 应为 1..=10，库存不得超出右端".into())
+}
+fn gate(real: bool, allow: bool, remove: bool) -> Result<(), String> {
+    if !real {
+        return Err("须加 --confirm-real-device".into());
+    }
+    if remove && !allow {
+        return Err("须加 --allow-demolish".into());
+    }
+    Ok(())
+}
+fn parse(command: &str, raw: Vec<String>) -> Result<Args, String> {
+    let short = command.strip_prefix("fly-").unwrap_or(command);
+    let mut names=match short{
+ "plan"=>"--blueprint --start --steps", "learn" if short==command=>"--memory --image --as --slot --count --target-calib", "probe" if short==command=>"--memory --image --slot --view",
+ "build"|"demolish"|"cycle"=>"--blueprint --start --port --memory --out --stock --slot --device --from-step --to-step --video --record --confirm-site-reviewed --confirm-real-device --allow-demolish --have --avoid --at --land",
+ ""|"help"|"--help"=>"",_=>return Err("未知命令".into())}.to_owned();
+    if command.starts_with("fly-") {
+        names.push_str(" --field --avoid --have --at");
+    }
+    let mut it = raw.iter();
+    let mut seen = BTreeSet::new();
+    while let Some(k) = it.next() {
+        if !names.split_whitespace().any(|v| v == k) || !seen.insert(k.as_str()) {
+            return Err(format!("未知或重复选项 {k}"));
+        }
+        if !matches!(
+            k.as_str(),
+            "--confirm-site-reviewed"
+                | "--confirm-real-device"
+                | "--allow-demolish"
+                | "--land"
+                | "--steps"
+        ) && it
+            .next()
+            .is_none_or(|v| v.starts_with("--") || v.trim().is_empty())
+        {
+            return Err(format!("{k} 缺值"));
+        }
+    }
+    if command == "learn"
+        && (seen.contains("--count") != seen.contains("--slot")
+            || ["--as", "--count", "--target-calib"]
+                .iter()
+                .filter(|&&f| seen.contains(f))
+                .count()
+                > 1
+            || seen.contains("--target-calib") == seen.contains("--image"))
+    {
+        return Err("标定参数冲突或不完整".into());
+    }
+    Ok(Args(raw))
+}
+
+enum Route {
+    Walk(World, Vec<Step>),
+    Fly(Sky, Vec<Fly>),
+}
+impl Route {
+    fn len(&self) -> usize {
+        match self {
+            Self::Fly(_, steps) => steps.len(),
+            Self::Walk(_, steps) => steps.len(),
+        }
+    }
+    fn describe(&self, phase: &str) -> Result<Vec<record::Step>, String> {
+        let mut v = Vec::new();
+        match self {
+            Self::Walk(w, steps) => {
+                let mut w = w.clone();
+                for (index, &s) in steps.iter().enumerate() {
+                    let pose = json!([w.at, w.feet, w.facing, w.look]);
+                    w.apply(s)?;
+                    v.push(record::Step {
+                        phase: phase.into(),
+                        index,
+                        pose,
+                        motion: json!(s),
+                        cells: s.target().into_iter().collect(),
+                    });
+                }
+            }
+            Self::Fly(sky, steps) => {
+                let mut w = sky.clone();
+                for (index, &s) in steps.iter().enumerate() {
+                    let pose = json!([w.at, w.hand.size, w.hand.tilt, w.hand.off]);
+                    let cells = match s {
+                        Fly::Stamp(n, t, y) => {
+                            air::cover(Cell { y, ..w.at }, n, t).into_iter().collect()
+                        }
+                        Fly::Eat(y) => Cells::from([Cell {
+                            x: w.at.x,
+                            y,
+                            z: w.at.z + 1,
+                        }]),
+                        _ => Cells::new(),
+                    };
+                    w.apply(s)?;
+                    v.push(record::Step {
+                        phase: phase.into(),
+                        index,
+                        pose,
+                        motion: json!(s),
+                        cells,
+                    });
+                }
+            }
+        }
+        Ok(v)
+    }
+    fn prefix(sky: &Sky, steps: &[Fly], n: usize) -> Result<Sky, String> {
+        let mut w = sky.clone();
+        for &s in steps.get(..n).ok_or("步骤越界")? {
+            w.apply(s)?;
+        }
+        Ok(w)
+    }
+    fn verify(&self, stock: &[u32], from: usize, to: usize, remove: bool) -> Result<(), String> {
+        match self {
+            Self::Fly(w, steps) => {
+                Self::prefix(w, steps, from)?.regain()?;
+                Self::prefix(w, steps, to)?.regain()?;
+                enough(stock, steps.get(from..to).ok_or("区间越界")?)
+            }
+            Self::Walk(_, steps) => {
+                let count = steps
+                    .get(from..to)
+                    .ok_or("区间越界")?
+                    .iter()
+                    .filter(|s| s.target().is_some())
+                    .count() as u32;
+                let room: u32 = stock
+                    .iter()
+                    .map(|&n| if remove { 99 - n } else { n - 1 })
+                    .sum();
+                if room < count {
+                    return Err("材料或回收空间不足".into());
+                }
+                Ok(())
+            }
+        }
+    }
+    fn execute(
+        &self,
+        site: &mut Site,
+        phase: &str,
+        from: usize,
+        to: usize,
+    ) -> Result<Option<World>, String> {
+        let fail = |h: crate::run::Halt| format!("{phase} 第 {} 步停机：{}", h.index, h.why);
+        match self {
+            Self::Walk(w, steps) => site
+                .run(phase, w.clone(), steps.get(..to).ok_or("越界")?, from)
+                .map(Some)
+                .map_err(fail),
+            Self::Fly(w, steps) => {
+                let sky = Self::prefix(w, steps, from)?;
+                site.fly(phase, sky, steps.get(..to).ok_or("越界")?, from)
+                    .map(|_| None)
+                    .map_err(fail)
+            }
+        }
+    }
+}
+fn interval(from: usize, to: Option<usize>, len: usize) -> Result<usize, String> {
+    let end = to.unwrap_or(len);
+    if from > end || end > len {
+        return Err(format!("须满足 --from-step <= --to-step <= {len}"));
+    }
+    Ok(end)
+}
+fn on_site(command: &str, args: &Args) -> Result<(), String> {
+    let fly = command.starts_with("fly-");
+    let cmd = command.strip_prefix("fly-").unwrap_or(command);
+    let remove = cmd != "build";
+    let independent = cmd == "demolish";
+    gate(
+        args.flag("--confirm-real-device"),
+        args.flag("--allow-demolish"),
+        remove,
+    )?;
+    let s = if fly {
+        structure_from(args, None)?
+    } else {
+        structure(args)?
+    };
+    let b = s.cells();
+    let h = have(args)?;
+    let (start, fixed, relief) = if fly {
+        ground(args, &s)?
+    } else {
+        if !h.is_empty() || args.flag("--avoid") {
+            return Err("正常形态不接受 --have 或 --avoid".into());
+        }
+        (s.start(), Cells::new(), None)
+    };
+    if !h.is_subset(b) || !fixed.is_disjoint(b) {
+        return Err("--have 越出蓝图或命中禁区".into());
+    }
+    let file = args.get("--record");
+    let from = args
+        .get("--from-step")
+        .map(|_| args.number("--from-step"))
+        .transpose()?
+        .unwrap_or(0) as usize;
+    let cut = args
+        .get("--to-step")
+        .map(|_| args.number("--to-step").map(|n| n as usize))
+        .transpose()?;
+    if cut.is_some_and(|n| from > n) {
+        return Err("--from-step 大于 --to-step".into());
+    }
+    if (independent || args.flag("--from-step")) && file.is_none() {
+        return Err("独立拆除和续做须 --record".into());
+    }
+    if file.is_some() && !args.flag("--confirm-site-reviewed") {
+        return Err("请复核场地、站位和姿态后加 --confirm-site-reviewed".into());
+    }
+    let stock = args
+        .need("--stock")?
+        .split(',')
+        .map(|v| {
+            v.trim()
+                .parse::<u32>()
+                .ok()
+                .filter(|n| (1..=STACK).contains(n))
+        })
+        .collect::<Option<Vec<_>>>()
+        .ok_or("--stock 每格须 1..=99")?;
+    let slot = slot_index(args.number("--slot")?, stock.len())?;
+    let out = PathBuf::from(args.need("--out")?);
+    let port = args.need("--port")?;
+    let memory = load_memory(&PathBuf::from(args.need("--memory")?))?;
+    let data = |p: &str| -> Result<serde_json::Value, String> {
+        serde_json::from_slice(&std::fs::read(p).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())
+    };
+    let binding = json!({"blueprint":data(args.need("--blueprint")?)?,"field":args.get("--field").map(data).transpose()?,"origin":if fly{args.column("--at")?}else{None},"cells":b,"start":start,"fixed":fixed,"fly":fly,"slot":slot,"calibration":memory});
+    let at = Cell {
+        x: start.0,
+        y: 0,
+        z: start.1,
+    };
+    let sky = |blocks: Cells| {
+        let mut w = Sky::new(blocks, fixed.clone(), at);
+        w.relief = relief.clone();
+        w
+    };
+    let make = |existing: &Cells| -> Result<Route, String> {
+        if !existing.is_subset(b) || !fly && !existing.is_empty() {
+            return Err("预存范围不合法".into());
+        }
+        if fly {
+            Ok(Route::Fly(
+                sky(existing.clone()),
+                air::build(existing, b, &fixed, start)?,
+            ))
+        } else {
+            Ok(Route::Walk(
+                World::new(Cells::new(), start, 0),
+                s.build().map_err(|e| e.to_string())?,
+            ))
+        }
+    };
+    let down = |targets: &Cells| -> Result<Route, String> {
+        if targets.is_empty() || !targets.is_subset(b) || !targets.is_disjoint(&fixed) {
+            return Err("拆除范围非法".into());
+        }
+        if fly {
+            Ok(Route::Fly(
+                sky(b.clone()).protect(targets).under(),
+                air::demolish_targets(b, targets, &fixed, start)?,
+            ))
+        } else {
+            if targets != b {
+                return Err("正常形态须有整图放置记录".into());
+            }
+            let pos = args.column("--at")?.unwrap_or(s.end());
+            if !independent && pos != s.end() {
+                return Err("cycle 拆除起点不符".into());
+            }
+            Ok(Route::Walk(
+                World::new(b.clone(), pos, b.last().ok_or("空蓝图")?.y + 1),
+                s.demolish(pos).map_err(|e| e.to_string())?,
+            ))
+        }
+    };
+    let mut build = None;
+    let mut demolish = None;
+    let record = if let Some(path) = file {
+        Some(Record::resume(
+            path.as_ref(),
+            &binding,
+            fly,
+            |existing| {
+                let r = make(existing)?;
+                let p = r.describe("build")?;
+                build = Some(r);
+                Ok(p)
+            },
+            |t| down(t)?.describe("demolish"),
+        )?)
+    } else {
+        if h == *b {
+            println!("无新增方块，不施工");
+            return Ok(());
+        }
+        build = Some(make(&h)?);
+        None
+    };
+    let build = build.ok_or("未生成计划")?;
+    let existing = record.as_ref().map_or(&h, |r| &r.existing);
+    if !independent && !h.is_empty() && &h != existing {
+        return Err("预存集合与记录不符".into());
+    }
+    let continuing = record.as_ref().is_some_and(|r| !r.targets.is_empty());
+    let built = record
+        .as_ref()
+        .is_some_and(|r| r.build_len == r.next() && !continuing);
+    if !remove && continuing || independent && !continuing && !built {
+        return Err("记录与阶段不符".into());
+    }
+    let doing_down = independent || continuing || built && remove;
+    if let Some(r) = &record {
+        let next = if doing_down && !continuing {
+            0
+        } else {
+            r.next()
+        };
+        if from != next || (!independent || continuing) && r.stock() != stock {
+            return Err(format!("须从记录当前阶段第 {next} 步续做且库存一致"));
+        }
+    }
+    let mut targets: Cells = b.difference(existing).copied().collect();
+    if independent && !h.is_empty() {
+        if !h.is_subset(&targets) {
+            return Err("--have 不是可拆集合".into());
+        }
+        targets = h.clone();
+    }
+    if continuing {
+        let known = &record.as_ref().unwrap().targets;
+        if independent && !h.is_empty() && known != &targets {
+            return Err("不得改变记录中的拆除范围".into());
+        }
+        targets = known.clone();
+    }
+    if remove && (doing_down || cut.is_none()) {
+        demolish = Some(down(&targets)?);
+    }
+    let primary = if doing_down {
+        demolish.as_ref().ok_or("缺拆除计划")?
+    } else {
+        &build
+    };
+    let to = interval(from, cut, primary.len())?;
+    let gathering = doing_down && !fly && from == primary.len() && cut.is_none();
+    if from == to && !gathering {
+        println!("空区间，不开设备");
+        return Ok(());
+    }
+    primary.verify(&stock, from, to, doing_down)?;
+    let build_plan = build.describe("build")?;
+    let remove_plan = demolish
+        .as_ref()
+        .map(|r| r.describe("demolish"))
+        .transpose()?;
+    if !doing_down && let Some(r) = &demolish {
+        let needed: u32 = build_plan[from..]
+            .iter()
+            .map(|s| s.cells.len() as u32)
+            .sum();
+        if stock.iter().map(|n| 99 - n).sum::<u32>() + needed < targets.len() as u32 {
+            return Err("回收空间不足".into());
+        }
+        if let Route::Fly(w, v) = r {
+            Route::prefix(w, v, v.len())?.regain()?;
+        }
+    }
+    memory.validate(fly, remove)?;
+    std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
+    let fresh = if record.is_none() {
+        Some(Record::new_file(&out.join("job.jsonl"))?)
+    } else {
+        None
+    };
+    let setup = Setup {
+        port,
+        device: args.get("--device"),
+        video: args.get("--video"),
+        out,
+        slot,
+        stock: stock.clone(),
+        memory,
+        fly,
+    };
+    devices(setup, move |site| {
+        site.check_stock()?;
+        let (_, image) = site.eye.now()?;
+        if !image.pouch_visible() {
+            return Err("现场界面不明".into());
+        }
+        site.job = Some(match record {
+            Some(r) => {
+                r.relocate(&image.scene())?;
+                r
+            }
+            None => Record::start(
+                fresh.ok_or("缺作业文件")?,
+                Header {
+                    binding,
+                    existing: h,
+                    stock,
+                    build: build_plan,
+                    fly,
+                },
+                site.eye.key()?,
+                image.scene(),
+            )?,
+        });
+        if !fly
+            && !site
+                .memory
+                .shows(TEXT_IDLE, &image.hint_text())
+                .unwrap_or(false)
+            && image.held_slot(0..SLOTS).is_some()
+        {
+            return Err("未确认可操作状态".into());
+        }
+        if fly {
+            site.pitch(500)?;
+            site.take_off()?;
+        } else {
+            site.wake()?;
+            site.take_out()?;
+        }
+        if !doing_down {
+            build.execute(site, "build", from, to)?;
+            if cut.is_some() {
+                println!("暂停：搭建已到 {to}，复核后继续");
+                return Ok(());
+            }
+            println!("搭建完成");
+        }
+        if let Some(route) = demolish {
+            let begin = if doing_down { from } else { 0 };
+            let end = if doing_down { to } else { route.len() };
+            if !continuing {
+                site.check_stock()?;
+                let stock = site.stacks().to_vec();
+                if !targets.is_subset(site.job()?.owned()) {
+                    return Err("缺少已确认放置".into());
+                }
+                site.job()?
+                    .add_remove(remove_plan.ok_or("无拆除计划")?, targets, stock, true)?;
+            }
+            let world = route.execute(site, "demolish", begin, end)?;
+            if cut.is_some() && (!fly || end < route.len()) {
+                println!("暂停：拆除已到 {end}，复核后继续");
+                return Ok(());
+            }
+            if let Some(w) = world {
+                site.gather(&w, b)?;
+            } else {
+                let stock = site.stacks().to_vec();
+                site.job()?.finish(&stock)?;
+            }
+            println!("回收完成");
+        }
+        Ok(())
+    })
+}
+#[derive(Debug)]
+enum Op {
+    Pitch(u64),
+    Wait(u64),
+    Shot,
+    Move(crate::plan::Dir),
+    Lift(i64),
+}
+fn calibration_op(fly: bool, s: &str) -> Result<Op, String> {
+    let (op, arg) = s.split_once(':').unwrap_or((s, ""));
+    let ms = || {
+        arg.parse::<u64>()
+            .ok()
+            .filter(|n| (1..=3000).contains(n))
+            .ok_or("时长须为 1..=3000")
+    };
+    use crate::plan::Dir;
+    Ok(match op {
+        "wait" => Op::Wait(ms()?),
+        "pitch" => Op::Pitch(ms()?),
+        "shot" if arg.chars().all(|c| c.is_alphanumeric() || c == '-') => Op::Shot,
+        "rise" if fly => Op::Lift(ms()? as i64),
+        "sink" if fly => Op::Lift(-(ms()? as i64)),
+        "left" | "right" | "away" | "toward" if fly && arg.is_empty() => Op::Move(match op {
+            "left" => Dir::Left,
+            "right" => Dir::Right,
+            "away" => Dir::Away,
+            _ => Dir::Toward,
+        }),
+        _ => return Err("标定禁止施工键、组合键、stamp、play 或未知操作".into()),
+    })
+}
+pub fn calibrate(fly: bool, args: Vec<String>) -> Result<(), String> {
+    let mut it = args.iter();
+    let mut seen = BTreeSet::new();
+    let mut pos = vec![];
+    for a in it.by_ref() {
+        if a.starts_with("--") {
+            if !matches!(a.as_str(), "--confirm-real-device" | "--allow-demolish")
+                || !seen.insert(a.as_str())
+            {
+                return Err("未知或重复开关".into());
+            }
+        } else {
+            pos.push(a);
+        }
+    }
+    gate(
+        seen.contains("--confirm-real-device"),
+        seen.contains("--allow-demolish"),
+        false,
+    )?;
+    let [port, path, out, slot, tail @ ..] = pos.as_slice() else {
+        return Err("参数不足".into());
+    };
+    let slot = slot_index(slot.parse().map_err(|_| "slot 无效")?, 1)?;
+    let (stock, tail) = if fly {
+        let (n, tail) = tail.split_first().ok_or("缺库存")?;
+        (
+            vec![
+                n.parse()
+                    .ok()
+                    .filter(|n| (1..=99).contains(n))
+                    .ok_or("库存无效")?,
+            ],
+            tail,
+        )
+    } else {
+        (vec![], tail)
+    };
+    let ops = tail
+        .iter()
+        .map(|s| calibration_op(fly, s))
+        .collect::<Result<Vec<_>, _>>()?;
+    if ops.is_empty() {
+        return Err("缺标定操作".into());
+    }
+    let memory = load_memory(std::path::Path::new(path))?;
+    if fly {
+        memory.validate(true, false)?;
+    }
+    devices(
+        Setup {
+            port,
+            device: None,
+            video: None,
+            out: PathBuf::from(out),
+            slot,
+            stock,
+            memory,
+            fly,
+        },
+        |s| {
+            if fly {
+                s.check_stock()?;
+                s.pitch(500)?;
+                s.take_off()?;
+            }
+            for (i, op) in ops.iter().enumerate() {
+                match op {
+                    Op::Shot => (),
+                    Op::Move(d) => {
+                        s.glide(*d)?;
+                    }
+                    Op::Lift(n) => {
+                        s.lift(*n)?;
+                    }
+                    Op::Pitch(n) => s.pitch(*n)?,
+                    Op::Wait(ms) => {
+                        let start = Instant::now();
+                        while start.elapsed() < Duration::from_millis(*ms) {
+                            s.pad.check()?;
+                            let (t, shot) = s.eye.now()?;
+                            println!(
+                                "{t} 数量 {:?}，手持 {}",
+                                s.memory.read(&shot.count_glyphs(slot)),
+                                shot.slot_lit(slot)
+                            );
+                        }
+                    }
+                }
+                s.shoot(&format!("sample-{i}"))?;
+            }
+            Ok(())
+        },
+    )
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn calibration_has_no_raw_output() {
+        for fly in [false, true] {
+            for t in [
+                "A:80",
+                "Y:80",
+                "ZR:80",
+                "wait:0",
+                "stamp",
+                "ZL&A:100",
+                "play:Y:300",
+                "play:Y:300+Y:300",
+                "rise:0",
+            ] {
+                assert!(calibration_op(fly, t).is_err());
+            }
+        }
+    }
+    #[test]
+    fn strict_options() {
+        for a in [
+            vec!["--port", "--confirm-real-device"],
+            vec!["--land", "--land"],
+            vec!["--invalid"],
+        ] {
+            assert!(parse("cycle", a.into_iter().map(String::from).collect()).is_err());
+        }
+        assert!(gate(true, false, true).is_err());
+        assert!(gate(false, true, true).is_err());
+        assert_eq!(slot_index(10, 1), Ok(9));
+        for n in [0, 11, u32::MAX] {
+            assert!(slot_index(n, 1).is_err());
+        }
+    }
+    #[test]
+    fn all_slices() {
+        for len in 0..20 {
+            for start in 0..=len + 1 {
+                for end in 0..=len + 1 {
+                    assert_eq!(
+                        interval(start, Some(end), len).is_ok(),
+                        start <= end && end <= len
+                    );
+                }
+            }
+        }
+    }
+}
