@@ -458,10 +458,23 @@ impl InputPort {
             options.device,
             options.port,
             automation,
-            false,
+            None,
             transport,
             clock,
         )
+    }
+    /// Construction cannot continue with one controller, or after reconnecting.
+    pub fn connect_shared_strict(name: String) -> Result<(Self, ManualGrant), ConnectError> {
+        let port = Self::launch(
+            DeviceKind::TwinJoy,
+            name,
+            None,
+            Some(true),
+            SystemSerialTransport::new(),
+            SystemClock,
+        )?;
+        let grant = ManualGrant(port.shared.clone());
+        Ok((port, grant))
     }
     /// One connection for both a person and automation, never at the same time.
     /// Starts on the manual side, so the console need not be connected yet.
@@ -480,7 +493,7 @@ impl InputPort {
             port,
             automation,
         } = options;
-        let port = Self::launch(device, port, automation, true, transport, clock)?;
+        let port = Self::launch(device, port, automation, Some(false), transport, clock)?;
         let grant = ManualGrant(port.shared.clone());
         Ok((port, grant))
     }
@@ -488,7 +501,7 @@ impl InputPort {
         device: DeviceKind,
         name: String,
         automation: Option<(Route, Limits)>,
-        manual: bool,
+        manual: Option<bool>,
         transport: impl SerialTransport,
         clock: impl Clock,
     ) -> Result<Self, ConnectError> {
@@ -497,10 +510,15 @@ impl InputPort {
             DeviceKind::TwinJoy => Desk::new(TwinJoy::CAPABILITIES, TwinJoy::stick),
             DeviceKind::EasyCon => Desk::new(EasyCon::CAPABILITIES, EasyCon::stick),
         });
-        let manual = manual.then(|| desk.clone());
+        let strict = manual == Some(true);
+        let manual = manual.map(|_| desk.clone());
         let device: Box<dyn Device> = match device {
             DeviceKind::TwinJoy => {
-                Box::new(TwinJoy::new(automation, manual).map_err(ConnectError::Policy)?)
+                let mut twin = TwinJoy::new(automation, manual).map_err(ConnectError::Policy)?;
+                if strict {
+                    twin.require_both();
+                }
+                Box::new(twin)
             }
             DeviceKind::EasyCon => {
                 Box::new(EasyCon::new(automation, manual).map_err(ConnectError::Policy)?)
