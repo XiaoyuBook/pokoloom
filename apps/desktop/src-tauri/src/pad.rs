@@ -121,6 +121,8 @@ pub struct PadView {
     pub moved: Moved,
     /// 每次变化时，悬浮窗都要调用 `Pad::alive`。
     pub beat: u64,
+    /// 正按着 Esc，按满一秒就急停。
+    pub stopping: bool,
 }
 
 /// 界面保存的键位。名称同 `pc_input::Key` 和 `gamepad::button`。
@@ -274,11 +276,13 @@ impl State {
 }
 
 type Notify = Box<dyn Fn(&PadView) + Send + Sync>;
+type Leave = Box<dyn Fn() + Send + Sync>;
 type Clock = Box<dyn Fn() -> Duration + Send + Sync>;
 struct Inner {
     gamepad: Gamepad,
     source: Box<dyn Source>,
     notify: Notify,
+    leave: Leave,
     clock: Clock,
     /// 自己开线程处理。测试里关掉，由测试调用 `Pad::step`。
     threaded: bool,
@@ -297,16 +301,18 @@ fn lock<T>(state: &Mutex<T>) -> MutexGuard<'_, T> {
 
 impl Pad {
     /// 连同 `Gamepad` 一起建好：设备状态的每次变化都先让悬浮手柄知道，再告诉界面。
-    /// 两个回调在状态变化时调用，可能来自任意线程。
+    /// `on_device` 和 `on_pad` 在状态变化时调用，可能来自任意线程。`on_leave` 在用户按 Esc
+    /// 要关掉悬浮窗时调用，这时已经全部松开并暂停，由调用方关窗口和调用 `close`。
     pub fn wire(
         backend: impl Backend,
         source: impl Source,
         on_device: impl Fn(&View) + Send + Sync + 'static,
         on_pad: impl Fn(&PadView) + Send + Sync + 'static,
+        on_leave: impl Fn() + Send + Sync + 'static,
     ) -> (Gamepad, Self) {
         let start = Instant::now();
-        let clock = Box::new(move || start.elapsed());
-        Self::wire_with(backend, source, on_device, on_pad, clock, true)
+        let (leave, clock) = (Box::new(on_leave), Box::new(move || start.elapsed()));
+        Self::wire_with(backend, source, on_device, on_pad, leave, clock, true)
     }
     /// 时间由 `clock` 给出，要由调用方不断调用 `step`，不开线程。
     pub fn wire_stepped(
@@ -314,15 +320,18 @@ impl Pad {
         source: impl Source,
         on_device: impl Fn(&View) + Send + Sync + 'static,
         on_pad: impl Fn(&PadView) + Send + Sync + 'static,
+        on_leave: impl Fn() + Send + Sync + 'static,
         clock: impl Fn() -> Duration + Send + Sync + 'static,
     ) -> (Gamepad, Self) {
-        Self::wire_with(backend, source, on_device, on_pad, Box::new(clock), false)
+        let (leave, clock) = (Box::new(on_leave), Box::new(clock));
+        Self::wire_with(backend, source, on_device, on_pad, leave, clock, false)
     }
     fn wire_with(
         backend: impl Backend,
         source: impl Source,
         on_device: impl Fn(&View) + Send + Sync + 'static,
         on_pad: impl Fn(&PadView) + Send + Sync + 'static,
+        leave: Leave,
         clock: Clock,
         threaded: bool,
     ) -> (Gamepad, Self) {
@@ -338,6 +347,7 @@ impl Pad {
             gamepad: gamepad.clone(),
             source: Box::new(source),
             notify: Box::new(on_pad),
+            leave,
             clock,
             threaded,
             state: Mutex::new(State {
@@ -574,7 +584,7 @@ impl Inner {
     }
     fn step(&self) -> Duration {
         let now = self.now();
-        let stop = {
+        let (stop, leave) = {
             let mut state = self.state();
             state.work = false;
             let before = state.mapper.phase();
@@ -588,7 +598,7 @@ impl Inner {
                 state.asked_at = now;
                 state.beat += 1;
             }
-            state.mapper.take_stop()
+            (state.mapper.take_stop(), state.mapper.take_leave())
         };
         if stop {
             self.gamepad.request_end(EndCause::EmergencyStop);
@@ -598,6 +608,10 @@ impl Inner {
         }
         self.wake();
         self.publish();
+        // 松开已经交给设备，这时才关。
+        if leave {
+            (self.leave)();
+        }
 
         let state = self.state();
         let repeat = !state.mapper.current().is_neutral();
@@ -670,6 +684,7 @@ impl Inner {
                 notice: state.notice,
                 moved,
                 beat: state.beat,
+                stopping: state.mapper.stopping(),
             };
             let changed = last != Some(&view);
             if changed {
@@ -735,7 +750,7 @@ mod tests {
             fn wake(&self) {}
         }
         let clock = || Duration::ZERO;
-        let (gamepad, pad) = Pad::wire_stepped(SystemBackend, Quiet, |_| {}, |_| {}, clock);
+        let (gamepad, pad) = Pad::wire_stepped(SystemBackend, Quiet, |_| {}, |_| {}, || {}, clock);
         let kind = DeviceKind::SimulatedTwinjoy;
         gamepad.connect(kind, String::new(), Mode::Gamepad).unwrap();
         while gamepad.state().connection == Connection::Connecting {

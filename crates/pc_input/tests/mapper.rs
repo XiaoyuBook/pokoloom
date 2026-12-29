@@ -57,6 +57,12 @@ fn config() -> Config {
     }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Asked {
+    Nothing,
+    Leave,
+    Stop,
+}
 /// 一双手：按真实系统的规矩发出事件，时间由测试推进。
 struct Hands {
     mapper: Mapper,
@@ -100,6 +106,15 @@ impl Hands {
     fn state(&mut self) -> PadState {
         self.steps();
         self.mapper.current()
+    }
+    /// Esc 要求做的事，取走后就没有了。
+    fn asked(&mut self) -> Asked {
+        match (self.mapper.take_stop(), self.mapper.take_leave()) {
+            (false, false) => Asked::Nothing,
+            (false, true) => Asked::Leave,
+            (true, false) => Asked::Stop,
+            (true, true) => panic!("急停和关闭只能有一个"),
+        }
     }
     fn motion(&mut self) -> (i32, i32) {
         std::iter::from_fn(|| self.mapper.take())
@@ -181,8 +196,9 @@ fn the_computer_keeps_shortcuts_unbound_keys_and_what_it_already_holds() {
     assert!(hands.key("KeyL", true));
 }
 
+/// 按下就暂停，一秒内松开是关闭，按满一秒是急停。
 #[test]
-fn escape_always_pauses_and_holding_it_stops() {
+fn escape_always_pauses_then_leaves_or_stops() {
     for (held_by_pc, shortcut) in [(false, false), (true, false), (false, true), (true, true)] {
         let mut hands = Hands::new(true, Phase::All);
         hands.key("KeyW", true);
@@ -197,20 +213,85 @@ fn escape_always_pauses_and_holding_it_stops() {
         assert_eq!(taken, !shortcut, "带 Ctrl 等的组合键仍交给电脑");
         assert_eq!(hands.mapper.phase(), Phase::Paused);
         assert_eq!(hands.steps(), [PadState::default()]);
+        assert_eq!(hands.mapper.stopping(), !shortcut);
         hands.wait(ms(999));
-        assert!(!hands.mapper.take_stop());
+        assert_eq!(hands.asked(), Asked::Nothing, "还没松开，也没按满一秒");
         hands.wait(ms(1));
-        assert_eq!(hands.mapper.take_stop(), !shortcut);
+        let stop = if shortcut {
+            Asked::Nothing
+        } else {
+            Asked::Stop
+        };
+        assert_eq!(hands.asked(), stop);
+        assert!(!hands.mapper.stopping());
         hands.wait(ms(5000));
-        assert!(!hands.mapper.take_stop(), "只报告一次");
+        assert_eq!(hands.key("Escape", false), !shortcut);
+        assert_eq!(
+            hands.asked(),
+            Asked::Nothing,
+            "只报告一次，急停之后也不再关闭"
+        );
     }
     let mut hands = Hands::new(false, Phase::Keys);
     hands.key("Escape", true);
     hands.wait(ms(900));
     assert!(hands.key("Escape", false));
+    assert_eq!(hands.asked(), Asked::Leave);
     hands.wait(ms(900));
-    assert!(!hands.mapper.take_stop());
+    assert_eq!(hands.asked(), Asked::Nothing);
     assert!(!hands.key("Escape", true), "暂停之后 Esc 归电脑");
+    assert!(!hands.key("Escape", false));
+    assert_eq!(hands.asked(), Asked::Nothing);
+}
+
+/// 处理线程来晚了，松开先到：按满了一秒就是急停，不能漏掉，更不能当成关闭。
+#[test]
+fn a_full_hold_stops_even_when_the_release_is_seen_first() {
+    for (held, asked) in [
+        (999, Asked::Leave),
+        (1000, Asked::Stop),
+        (30_000, Asked::Stop),
+    ] {
+        let mut hands = Hands::new(false, Phase::Keys);
+        hands.key("Escape", true);
+        hands.now += ms(held);
+        assert!(hands.key("Escape", false));
+        assert_eq!(hands.asked(), asked, "{held}");
+        hands.wait(ms(2000));
+        assert_eq!(hands.asked(), Asked::Nothing);
+    }
+}
+
+/// 按过 Esc 又要继续操作，或者已经收不到松开，都不再关闭；急停则一定会报告。
+#[test]
+fn only_the_latest_wish_counts_but_a_stop_is_never_taken_back() {
+    let returns: [fn(&mut Hands); 2] = [
+        |hands| hands.mapper.enter(Phase::Keys, hands.now),
+        |hands| hands.mapper.lost(),
+    ];
+    for again in returns {
+        for held in [500, 1500] {
+            let mut hands = Hands::new(false, Phase::Keys);
+            hands.key("Escape", true);
+            again(&mut hands);
+            hands.now += ms(held);
+            hands.key("Escape", false);
+            hands.wait(ms(2000));
+            assert_eq!(hands.asked(), Asked::Nothing, "还没松开就改了主意");
+
+            let mut hands = Hands::new(false, Phase::Keys);
+            hands.key("Escape", true);
+            hands.now += ms(held);
+            hands.key("Escape", false);
+            again(&mut hands);
+            let expected = if held < 1000 {
+                Asked::Nothing
+            } else {
+                Asked::Stop
+            };
+            assert_eq!(hands.asked(), expected);
+        }
+    }
 }
 
 #[test]
@@ -444,7 +525,7 @@ const MOUSE: [(MouseName, MouseInput); 4] = [
 /// 1. 电脑和主机各自看到的按下与松开都成对，谁也不会留下按住不放的键；
 /// 2. 主机上按着的，恰好是手此刻按着、并且仍然有效的那些；
 /// 3. 暂停时什么也不发，指针只在鼠标归主机时移动，位移一格不差；
-/// 4. Esc 永远暂停；鼠标只会因为 Tab 或明确的要求归主机。
+/// 4. Esc 永远暂停，之后恰好要求一次关闭或急停；鼠标只会因为 Tab 或明确的要求归主机。
 #[test]
 fn nothing_sticks_on_either_side() {
     const KEYS: [&str; 11] = [
@@ -464,6 +545,8 @@ fn nothing_sticks_on_either_side() {
         let mut down: HashMap<Held, bool> = HashMap::new();
         let mut active: Vec<Held> = Vec::new();
         let mut travelled = (0, 0);
+        // 从什么时候起按着 Esc，还算数。
+        let mut escape: Option<Duration> = None;
         let mut trace = Vec::new();
         for _ in 0..80 {
             let op = random.pick(100);
@@ -528,10 +611,24 @@ fn nothing_sticks_on_either_side() {
                     hands.steps();
                 }
                 75..=79 => {
-                    let before = phase;
-                    assert_eq!(hands.key("Escape", true), before != Phase::Paused);
-                    assert_eq!(hands.key("Escape", false), before != Phase::Paused);
-                    phase = Phase::Paused;
+                    let source = Held::Key("Escape");
+                    let press = !down.contains_key(&source);
+                    let taken = hands.key("Escape", press);
+                    let mut asked = Asked::Nothing;
+                    if press {
+                        assert_eq!(taken, phase != Phase::Paused, "{}", context(&trace));
+                        down.insert(source, !taken);
+                        escape = taken.then_some(hands.now);
+                        phase = Phase::Paused;
+                    } else {
+                        let pc = down.remove(&source).unwrap();
+                        assert_eq!(taken, !pc, "{}", context(&trace));
+                        // 按着的时候时间到了，已经在流逝的那一步急停过。
+                        if escape.take().is_some() {
+                            asked = Asked::Leave;
+                        }
+                    }
+                    assert_eq!(hands.asked(), asked, "{}", context(&trace));
                 }
                 80..=84 => {
                     let taken = hands.key("Tab", true);
@@ -553,6 +650,9 @@ fn nothing_sticks_on_either_side() {
                 85..=91 => {
                     let wanted = random.of(&[Phase::Paused, Phase::Keys, Phase::All, Phase::All]);
                     hands.mapper.enter(wanted, hands.now);
+                    if wanted != Phase::Paused {
+                        escape = None;
+                    }
                     phase = if wanted == Phase::All && !pointer {
                         Phase::Keys
                     } else {
@@ -576,11 +676,28 @@ fn nothing_sticks_on_either_side() {
                     hands.mapper.lost();
                     down.clear();
                     active.clear();
+                    escape = None;
                     phase = Phase::Paused;
                 }
-                _ => hands.wait(ms(random.pick(300))),
+                _ => {
+                    // 偶尔久一些，够按满一秒。
+                    let most = if random.pick(4) == 0 { 1500 } else { 300 };
+                    hands.wait(ms(random.pick(most)));
+                    let full = escape.is_some_and(|since| hands.now >= since + ms(1000));
+                    if full {
+                        escape = None;
+                    }
+                    let asked = if full { Asked::Stop } else { Asked::Nothing };
+                    assert_eq!(hands.asked(), asked, "{}", context(&trace));
+                }
             }
             assert_eq!(hands.mapper.phase(), phase, "{}", context(&trace));
+            assert_eq!(
+                hands.mapper.stopping(),
+                escape.is_some(),
+                "{}",
+                context(&trace)
+            );
             active.retain(|held| match held {
                 Held::Key(_) => phase != Phase::Paused,
                 Held::Mouse(_) => phase == Phase::All,

@@ -406,6 +406,8 @@ pub struct Rig<B> {
     answered: AtomicU64,
     /// 为真时页面卡住，不再回应。
     pub frozen: AtomicBool,
+    /// 悬浮手柄要求关掉过几次。
+    leaves: Arc<AtomicU64>,
     pub pushing: Arc<Pushing>,
 }
 /// 设备状态推送给界面的过程，可以让它卡住。
@@ -463,7 +465,9 @@ impl<B: Board> Rig<B> {
         let (views, pad_views) = (Arc::default(), Arc::default());
         let (hands, time) = (Hands::default(), Arc::new(AtomicU64::new(0)));
         let pushing = Arc::<Pushing>::default();
+        let leaves = Arc::<AtomicU64>::default();
         let (clock, gate, keep) = (time.clone(), pushing.clone(), log(&views));
+        let leaving = leaves.clone();
         let (gamepad, pad) = Pad::wire_stepped(
             bench.clone(),
             hands.clone(),
@@ -472,6 +476,9 @@ impl<B: Board> Rig<B> {
                 gate.pass();
             },
             log(&pad_views),
+            move || {
+                leaving.fetch_add(1, Ordering::SeqCst);
+            },
             move || {
                 if let Some(act) = BEFORE_CLOCK.take() {
                     act();
@@ -490,8 +497,12 @@ impl<B: Board> Rig<B> {
             rounds: AtomicU64::new(0),
             answered: AtomicU64::new(0),
             frozen: AtomicBool::new(false),
+            leaves,
             pushing,
         }
+    }
+    pub fn leaves(&self) -> u64 {
+        self.leaves.load(Ordering::SeqCst)
     }
     pub fn link(&self) -> B {
         self.bench.link.lock().unwrap().clone()
@@ -589,6 +600,12 @@ impl<B: Board> Rig<B> {
             self.link().advance(slice);
             left -= slice;
         }
+    }
+    /// 处理线程一直没有轮到，时间照样过去。
+    pub fn stall(&self, time: Duration) {
+        let micros = time.as_micros() as u64;
+        self.time.fetch_add(micros, Ordering::SeqCst);
+        self.link().advance(time);
     }
     pub fn now(&self) -> Duration {
         self.link().elapsed()

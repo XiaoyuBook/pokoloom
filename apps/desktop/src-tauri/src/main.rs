@@ -287,9 +287,13 @@ async fn pad_open(
     if app.get_webview_window(PAD).is_some() {
         return Ok(());
     }
-    open_pad_window(&app, size, place).map_err(|error| {
-        eprintln!("打不开悬浮窗：{error}");
+    let opened = open_pad_window(&app, size, place);
+    // 窗口还没建好，用户就又关掉了：关闭时找不到窗口，要在这里补上。
+    if opened.is_err() || !pad.state().open {
         close_pad(&app);
+    }
+    opened.map_err(|error| {
+        eprintln!("打不开悬浮窗：{error}");
         "pad_window_failed".into()
     })
 }
@@ -394,6 +398,16 @@ fn close_pad(app: &AppHandle) {
     if let Some(window) = app.get_webview_window(PAD)
         && let Err(error) = window.destroy()
     {
+        eprintln!("关闭悬浮窗失败：{error}");
+    }
+}
+/// 用户在悬浮手柄里按了 Esc。这时已经松开并暂停，关窗口交给主线程。
+fn leave_pad(app: &OnceLock<AppHandle>) {
+    let Some(app) = app.get() else {
+        return;
+    };
+    let here = app.clone();
+    if let Err(error) = app.run_on_main_thread(move || close_pad(&here)) {
         eprintln!("关闭悬浮窗失败：{error}");
     }
 }
@@ -532,11 +546,13 @@ fn main() {
     let app: Arc<OnceLock<AppHandle>> = Arc::default();
     let emitter = app.clone();
     let pad_emitter = app.clone();
+    let leaver = app.clone();
     let (gamepad, pad) = Pad::wire(
         SystemBackend,
         SystemSource,
         move |view| push(&emitter, "gamepad", view),
         move |view| push(&pad_emitter, "pad", view),
+        move || leave_pad(&leaver),
     );
     let emitter = app.clone();
     let capture = Capture::new(capture::SystemBackend, move |view| {
