@@ -48,6 +48,7 @@ fn raw_rgba_frame(generation: u64, seq: u64, at_ms: u64, fill: u8) -> Arc<RawFra
         width: w,
         height: h,
         pixel_format: PixelFormat::Rgba8,
+        integrity: video_hub::FrameIntegrity::Generated,
         planes: vec![PlaneLayout {
             offset: 0,
             stride: w as usize * 4,
@@ -440,6 +441,7 @@ fn streaming_reader_detects_corruption_truncation_bad_jpeg_and_seq_regression() 
         captured_at_ms: 100,
         width: 16,
         height: 12,
+        integrity: video_hub::FrameIntegrity::HeaderAndEndMarker,
         payload: RecordedPayload::Raw(raw_rgba_frame(1, 1, 100, 10)),
     };
     write_frame_record(&mut stream, &f1, &mut pack).unwrap();
@@ -471,6 +473,7 @@ fn streaming_reader_detects_corruption_truncation_bad_jpeg_and_seq_regression() 
         captured_at_ms: 100,
         width: 16,
         height: 12,
+        integrity: video_hub::FrameIntegrity::HeaderAndEndMarker,
         payload: RecordedPayload::Mjpg(Arc::from(vec![0xDE, 0xAD, 0xBE, 0xEF])),
     };
     write_frame_record(&mut bad_jpg_stream, &bad_jpg, &mut pack).unwrap();
@@ -492,6 +495,7 @@ fn streaming_reader_detects_corruption_truncation_bad_jpeg_and_seq_regression() 
         captured_at_ms: 200,
         width: 16,
         height: 12,
+        integrity: video_hub::FrameIntegrity::HeaderAndEndMarker,
         payload: RecordedPayload::Raw(raw_rgba_frame(1, 5, 200, 20)),
     };
     let f_seq4 = RecordedFrame {
@@ -502,6 +506,7 @@ fn streaming_reader_detects_corruption_truncation_bad_jpeg_and_seq_regression() 
         captured_at_ms: 220,
         width: 16,
         height: 12,
+        integrity: video_hub::FrameIntegrity::HeaderAndEndMarker,
         payload: RecordedPayload::Raw(raw_rgba_frame(1, 4, 220, 30)),
     };
     write_frame_record(&mut regressed, &f_seq5, &mut pack).unwrap();

@@ -171,6 +171,7 @@ pub(crate) fn frame(seq: u64) -> Arc<RawFrame> {
         width: 1,
         height: 1,
         pixel_format: PixelFormat::Gray8,
+        integrity: crate::FrameIntegrity::Generated,
         planes: vec![PlaneLayout {
             offset: 0,
             stride: 1,
@@ -659,6 +660,26 @@ fn rejected_samples_are_counted_without_delivery() {
     assert!(matches!(source.next_frame(0), Err(VideoError::NoFrames)));
     assert_eq!(source.take_incomplete_frames(), 2);
     assert_eq!(source.take_incomplete_frames(), 0);
-    assert!(source.raw_frames_unverified());
+    source.stop(3000).unwrap();
+}
+
+/// 直接读取像素时，严格解码失败的帧也计入残缺样本，且只计一次。
+#[test]
+fn direct_reads_count_frames_failing_strict_decode() {
+    let jpeg = crate::LatestFrameHub::encode_test_jpeg(64, 48, 3);
+    let sos = jpeg.windows(2).position(|w| w == [0xff, 0xda]).unwrap();
+    let hollow = [&jpeg[..sos + 40], &[0xff, 0xd9][..]].concat();
+    let mut source = NativeSource::open("hollow-test", 3000, move |inbox, cancel, ready| {
+        let captured = crate::pixels::parse_mjpg(&hollow).unwrap();
+        inbox.publish_captured(captured.into_captured("hollow", 1, 1, 1));
+        ready.send(Ok(())).unwrap();
+        cancel.wait(WAIT);
+        Ok(())
+    })
+    .unwrap();
+    for _ in 0..2 {
+        assert!(matches!(source.next_frame(0), Err(VideoError::NoFrames)));
+    }
+    assert_eq!(source.take_incomplete_frames(), 1);
     source.stop(3000).unwrap();
 }

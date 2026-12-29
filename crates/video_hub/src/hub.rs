@@ -15,8 +15,8 @@ use std::{
 use arc_swap::{ArcSwap, ArcSwapOption};
 
 use crate::{
-    CaptureCancellation, CaptureSource, CapturedFrame, FrameHub, FrameKey, FrameMeta, PinnedFrames,
-    PixelFormat, PublishHook, RawFrame, VideoError,
+    CaptureCancellation, CaptureSource, CapturedFrame, FrameHub, FrameIntegrity, FrameKey,
+    FrameMeta, PinnedFrames, PixelFormat, PublishHook, RawFrame, VideoError,
     pixels::{
         Captured, DEFAULT_PREVIEW_MAX_EDGE, PREVIEW_MAX_EDGE_TIERS, PendingJpeg, PreviewBuffer,
         preview_jpeg_from_pending, preview_jpeg_sized, preview_tier_index,
@@ -468,12 +468,14 @@ impl LatestFrameHub {
         }
     }
 
-    fn note_unverified_frame(&self, generation: u64) {
-        if let Some(slot) = self.recording_tap.lock().unwrap().as_ref()
-            && slot.generation == generation
-        {
-            slot.tap.on_unverified_frame();
+    /// 总线内解码 MJPG 的唯一入口。首次发现解码失败的路径按样本计一次残帧，记给该帧所属的代，
+    /// 与它是否仍是最新帧、是否已经换代无关。
+    fn materialize(&self, pending: &PendingJpeg) -> Option<Arc<RawFrame>> {
+        let decoded = pending.materialize_with_reuse(|| self.take_reusable_buffer());
+        if pending.claim_failure() {
+            self.note_incomplete_frames(pending.video_generation, 1);
         }
+        decoded
     }
 
     fn set_phase(&self, generation: u64, phase: Phase, updated: Instant) {
@@ -562,7 +564,7 @@ impl LatestFrameHub {
             {
                 return state;
             }
-            let decoded = pending.materialize_with_reuse(|| self.take_reusable_buffer());
+            let decoded = self.materialize(pending);
             let pending_received = pending.received.get().copied().unwrap_or(now);
             loop {
                 let current = self.snapshot.load();
@@ -620,9 +622,6 @@ impl LatestFrameHub {
                 if Arc::ptr_eq(&previous, &current) {
                     if let Some(old) = replaced {
                         self.recycle_frame(old);
-                    }
-                    if decoded.is_none() {
-                        self.note_incomplete_frames(expected_gen, 1);
                     }
                     return next;
                 }
@@ -806,15 +805,12 @@ impl LatestFrameHub {
                 .any(|hook| hook.generation == pending.video_generation)
             {
                 drop(hooks);
-                // 存在同步发布钩子时立即解码；失败则静默丢弃，与采集端解码失败不发布一致（可能留下诊断序号空洞）。
-                return match pending.materialize_with_reuse(|| self.take_reusable_buffer()) {
+                // 存在同步发布钩子时立即解码；失败则计为残帧并丢弃，与采集端解码失败不发布一致（可能留下诊断序号空洞）。
+                return match self.materialize(&pending) {
                     Some(frame) => {
                         self.publish_raw_at_with_mjpeg(frame, received, Some(pending.data.clone()))
                     }
-                    None => {
-                        self.note_incomplete_frames(pending.video_generation, 1);
-                        Ok(())
-                    }
+                    None => Ok(()),
                 };
             }
             loop {
@@ -915,6 +911,7 @@ impl LatestFrameHub {
                 captured_at_ms: pending.captured_at_ms,
                 width: pending.width,
                 height: pending.height,
+                integrity: FrameIntegrity::HeaderAndEndMarker,
             });
         }
         state
@@ -1255,9 +1252,10 @@ impl PreviewSubscription {
         }
         match &frame.backing {
             PreviewBacking::Raw(raw) => Ok(raw.clone()),
-            PreviewBacking::Pending(pending) => {
-                pending.materialize().ok_or(VideoError::InvalidFrame)
-            }
+            PreviewBacking::Pending(pending) => self
+                .hub
+                .materialize(pending)
+                .ok_or(VideoError::InvalidFrame),
         }
     }
 
@@ -1337,7 +1335,7 @@ fn encode_preview(hub: Weak<LatestFrameHub>, preview: Arc<Preview>, period: Dura
                         Ok((bytes, width, height)) => {
                             Some((bytes, width, height, PreviewBacking::Pending(pending)))
                         }
-                        Err(_) => pending.materialize().and_then(|raw| {
+                        Err(_) => hub.materialize(&pending).and_then(|raw| {
                             preview_jpeg_sized(&raw, max_edge, quality, &mut buffer)
                                 .ok()
                                 .map(|(bytes, width, height)| {
@@ -1473,11 +1471,7 @@ impl VideoCapture {
                                     header.video_generation = generation;
                                     Arc::new(header)
                                 };
-                                let published = hub.publish(frame);
-                                if published.is_ok() && source.raw_frames_unverified() {
-                                    hub.note_unverified_frame(generation);
-                                }
-                                published
+                                hub.publish(frame)
                             }
                             Captured::Jpeg(pending) => {
                                 let pending = if pending.video_generation == generation {
@@ -1610,6 +1604,9 @@ impl Drop for VideoCapture {
         self.preview_worker.thread().unpark();
     }
 }
+
+#[cfg(test)]
+mod integrity_tests;
 
 #[cfg(test)]
 mod tests {
@@ -2242,6 +2239,7 @@ mod tests {
                 width: w,
                 height: h,
                 pixel_format: crate::PixelFormat::Rgba8,
+                integrity: crate::FrameIntegrity::Generated,
                 planes: vec![crate::PlaneLayout {
                     offset: 0,
                     stride: w as usize * 4,
@@ -2337,11 +2335,18 @@ mod tests {
 
                 // 同时验证当前代与旧代的查询结果完全一致。
                 for query_gen in [generation, generation.saturating_sub(1)] {
-                    let meta_res = meta_hub.latest_meta_at(query_gen, now);
+                    let mut meta_res = meta_hub.latest_meta_at(query_gen, now);
                     let eager_res = eager_hub
                         .latest_at(query_gen, now)
                         .map(|frame| FrameMeta::of(&frame));
                     let _ = status_hub.status_at(query_gen, now);
+                    // 唯一允许的差别：latest 已严格解码，latest_meta 仍如实报告尚未解码。
+                    if let (Ok(meta), Ok(eager)) = (&mut meta_res, &eager_res)
+                        && meta.integrity == FrameIntegrity::HeaderAndEndMarker
+                    {
+                        assert_eq!(eager.integrity, FrameIntegrity::StrictDecoded);
+                        meta.integrity = eager.integrity;
+                    }
                     assert_eq!(
                         meta_res, eager_res,
                         "seed={seed} step={step} query_gen={query_gen} latest_meta 与 latest 不一致"
@@ -2889,7 +2894,7 @@ mod tests {
             Arc::new(
                 Pixels::from_image(&jpeg, Some(ImageFormat::Jpeg))
                     .unwrap()
-                    .frame("bench", 1, 1, 0),
+                    .frame("bench", 1, 1, 0, FrameIntegrity::Generated),
             )
         });
         let (_, reuse_calls, reuse_bytes) = allocations(&mut decode_reused);
@@ -2903,7 +2908,7 @@ mod tests {
                     let f = Arc::new(
                         Pixels::from_image(&jpeg, Some(ImageFormat::Jpeg))
                             .unwrap()
-                            .frame("bench", 1, 1, 0),
+                            .frame("bench", 1, 1, 0, FrameIntegrity::Generated),
                     );
                     black_box(f);
                     fresh[i] = start.elapsed().as_secs_f64() * 1000.0;
@@ -2960,10 +2965,6 @@ mod tests {
 
         fn take_incomplete_frames(&mut self) -> u64 {
             std::mem::take(&mut self.rejected)
-        }
-
-        fn raw_frames_unverified(&self) -> bool {
-            true
         }
 
         fn stop(&mut self, _: u64) -> Result<(), VideoError> {

@@ -57,6 +57,7 @@ fn write_rgba_recording(dir: &Path, specs: &[FrameSpec], complete: bool, events:
             width: 4,
             height: 4,
             pixel_format: PixelFormat::Rgba8,
+            integrity: video_hub::FrameIntegrity::Generated,
             planes: vec![PlaneLayout {
                 offset: 0,
                 stride: 16,
@@ -73,6 +74,7 @@ fn write_rgba_recording(dir: &Path, specs: &[FrameSpec], complete: bool, events:
                 captured_at_ms: spec.at_ms,
                 width: 4,
                 height: 4,
+                integrity: video_hub::FrameIntegrity::Generated,
                 payload: RecordedPayload::Raw(Arc::new(raw)),
             },
             &mut pack,
@@ -414,6 +416,7 @@ fn export_90_frames_of_1080p_nv12_succeeds_under_compressed_byte_budget() {
             width: w,
             height: h,
             pixel_format: PixelFormat::Nv12,
+            integrity: video_hub::FrameIntegrity::Generated,
             planes: vec![
                 PlaneLayout {
                     offset: 0,
@@ -436,6 +439,7 @@ fn export_90_frames_of_1080p_nv12_succeeds_under_compressed_byte_budget() {
                 captured_at_ms: seq * 16,
                 width: w,
                 height: h,
+                integrity: video_hub::FrameIntegrity::Generated,
                 payload: RecordedPayload::Raw(Arc::new(raw)),
             },
             &mut pack,
@@ -467,9 +471,13 @@ fn export_90_frames_of_1080p_nv12_succeeds_under_compressed_byte_budget() {
     assert_eq!(recovery.incomplete_frames, None);
     let summary = fs::read_to_string(out.join("summary.txt")).unwrap();
     assert!(summary.contains("RECORDING_INCOMPLETE_FRAMES: UNKNOWN"));
+    assert!(!old.contains("mjpg_header_and_end_marker_only_frames"));
+    assert!(summary.contains("RECORDING_MJPG_HEADER_AND_END_MARKER_ONLY_FRAMES: UNKNOWN"));
+    assert!(!summary.contains("NOTE: MJPG scan data was not checked"));
     let out_new = out.with_extension("new");
     let _ = fs::remove_dir_all(&out_new);
     manifest.incomplete_frames = Some(3);
+    manifest.mjpg_header_and_end_marker_only_frames = Some(7);
     fs::write(
         dir.join("manifest.json"),
         serde_json::to_vec_pretty(&manifest).unwrap(),
@@ -478,6 +486,14 @@ fn export_90_frames_of_1080p_nv12_succeeds_under_compressed_byte_budget() {
     export_window(&dir, 0, 20, &out_new).unwrap();
     let summary = fs::read_to_string(out_new.join("summary.txt")).unwrap();
     assert!(summary.contains("RECORDING_INCOMPLETE_FRAMES: 3"));
+    assert!(summary.contains("RECORDING_MJPG_HEADER_AND_END_MARKER_ONLY_FRAMES: 7"));
+    assert!(summary.contains("NOTE: MJPG scan data was not checked"));
+    let exported = fs::read_to_string(out_new.join("manifest.json")).unwrap();
+    let exported: serde_json::Value = serde_json::from_str(&exported).unwrap();
+    assert_eq!(
+        exported["recording_mjpg_header_and_end_marker_only_frames"],
+        7
+    );
     let _ = fs::remove_dir_all(&out_new);
     assert_eq!(recovery.frames.len() as u64, frame_count);
     let total_png_bytes: u64 = fs::read_dir(out.join("frames"))
@@ -1254,6 +1270,7 @@ fn repro_defect1_default_export_1080p_60_frames_noisy_and_gradient_succeeds() {
             width: w,
             height: h,
             pixel_format: PixelFormat::Rgba8,
+            integrity: video_hub::FrameIntegrity::Generated,
             planes: vec![PlaneLayout {
                 offset: 0,
                 stride: (w * 4) as usize,
@@ -1270,6 +1287,7 @@ fn repro_defect1_default_export_1080p_60_frames_noisy_and_gradient_succeeds() {
                 captured_at_ms: 1000 + seq * 16,
                 width: w,
                 height: h,
+                integrity: video_hub::FrameIntegrity::Generated,
                 payload: RecordedPayload::Raw(Arc::new(raw)),
             },
             &mut pack,
@@ -1544,6 +1562,7 @@ fn property_png_export_is_bit_exact_lossless_and_compresses_patterns() {
             width: w,
             height: h,
             pixel_format: format,
+            integrity: video_hub::FrameIntegrity::Generated,
             planes,
             bytes: Arc::new(bytes),
         };
@@ -1557,6 +1576,7 @@ fn property_png_export_is_bit_exact_lossless_and_compresses_patterns() {
                 captured_at_ms: 50,
                 width: w,
                 height: h,
+                integrity: video_hub::FrameIntegrity::Generated,
                 payload: RecordedPayload::Raw(Arc::new(raw)),
             },
             &mut pack,

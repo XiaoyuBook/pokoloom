@@ -7,8 +7,8 @@ use std::{
 };
 
 use crate::{
-    CaptureCancellation, CaptureSource, PixelFormat, PlaneLayout, RawFrame, VideoError,
-    monotonic_ms, pixels::Pixels, worker::backend,
+    CaptureCancellation, CaptureSource, FrameIntegrity, PixelFormat, PlaneLayout, RawFrame,
+    VideoError, monotonic_ms, pixels::Pixels, worker::backend,
 };
 
 /// 单张录制帧的文件编码。裸像素的行步长、平面偏移均以字节计。
@@ -48,6 +48,7 @@ pub enum Fault {
 
 /// 已打开的离线源。`stop` 后不可继续播放，重新构造即可重开。
 pub struct SyntheticSource {
+    integrity: FrameIntegrity,
     source_id: String,
     generation: u64,
     frames: Vec<(Duration, Pixels)>,
@@ -116,6 +117,7 @@ impl SyntheticSource {
             period(fps)?,
             true,
             fault,
+            FrameIntegrity::Generated,
         ))
     }
 
@@ -164,7 +166,7 @@ impl SyntheticSource {
                 },
             };
             pixels
-                .frame(&source_id, 1, generation, 0)
+                .frame(&source_id, 1, generation, 0, FrameIntegrity::Unverified)
                 .validate_layout()?;
             output.push((time, pixels));
             prev = Some(time);
@@ -173,8 +175,15 @@ impl SyntheticSource {
             .unwrap()
             .checked_add(interval)
             .ok_or(VideoError::InvalidFrame)?;
+        // 文件可能来自采集，图片又按容错方式解码，无法确认画面是否完整。
         Ok(Self::new(
-            source_id, generation, output, duration, looping, fault,
+            source_id,
+            generation,
+            output,
+            duration,
+            looping,
+            fault,
+            FrameIntegrity::Unverified,
         ))
     }
 
@@ -185,8 +194,10 @@ impl SyntheticSource {
         duration: Duration,
         looping: bool,
         fault: Fault,
+        integrity: FrameIntegrity,
     ) -> Self {
         Self {
+            integrity,
             source_id,
             generation,
             frames,
@@ -257,6 +268,7 @@ impl CaptureSource for SyntheticSource {
                 self.generation,
                 self.clock_ms
                     .saturating_add(u64::try_from(scheduled.as_millis()).unwrap_or(u64::MAX)),
+                self.integrity,
             ),
         ))
     }
@@ -321,6 +333,7 @@ mod tests {
             let second = source.next_frame(100).unwrap();
             let third = source.next_frame(100).unwrap();
             assert_eq!(&first.bytes[..4], &[30, 60, 90, 255]);
+            assert_eq!(first.integrity, FrameIntegrity::Unverified);
             assert_eq!(second.captured_at_ms - first.captured_at_ms, 7);
             assert_eq!(third.captured_at_ms - first.captured_at_ms, 17);
             if looping {

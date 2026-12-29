@@ -637,6 +637,24 @@ mod tests {
         let mut raw = vec![9u8; 64 * 48 * 3 / 2];
         let full = raw.len();
         assert!(locked_captured(nv12, raw.as_mut_ptr(), full).is_ok());
+        for (format, len) in [
+            (nv12, full),
+            (
+                Format {
+                    subtype: MF_VIDEO_FORMAT_YUY2,
+                    width: 32,
+                    ..mjpg
+                },
+                32 * 48 * 2,
+            ),
+        ] {
+            let captured = locked_captured(format, raw.as_mut_ptr(), len).unwrap();
+            let crate::pixels::Captured::Raw(frame) = captured.into_captured("test", 1, 1, 1)
+            else {
+                panic!("已解码格式不应走 MJPG 路径");
+            };
+            assert_eq!(frame.integrity, crate::FrameIntegrity::Unverified);
+        }
         assert!(locked_captured(nv12, raw.as_mut_ptr(), full - 1).is_err());
     }
 

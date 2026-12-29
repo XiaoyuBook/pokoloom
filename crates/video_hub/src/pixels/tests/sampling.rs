@@ -198,7 +198,7 @@ fn rgba_bilinear_bgr24_preserves_channels_and_matches_exact_at_same_size() {
             }],
             bytes: Arc::new([12_u8, 134, 245, 77].repeat(w * h)),
         }
-        .frame("solid", 1, 1, 0);
+        .frame("solid", 1, 1, 0, FrameIntegrity::Generated);
         for (tw, th) in [(1, 1), ((w as u32).div_ceil(2), (h as u32).div_ceil(2))] {
             let out = sampler.bgr_bilinear_at_size(&solid, tw, th).unwrap();
             assert_eq!(out, [245_u8, 134, 12].repeat((tw * th) as usize));

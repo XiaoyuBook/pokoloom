@@ -1,11 +1,11 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use image::{ExtendedColorType, ImageFormat, codecs::jpeg::JpegEncoder};
 use zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
 
-use crate::{PixelFormat, PlaneLayout, RawFrame, VideoError, worker::backend};
+use crate::{FrameIntegrity, PixelFormat, PlaneLayout, RawFrame, VideoError, worker::backend};
 
 #[cfg(test)]
 mod reference;
@@ -25,7 +25,12 @@ pub(crate) struct PendingJpeg {
     pub(crate) data: Arc<[u8]>,
     pub(crate) received: OnceLock<Instant>,
     pub(crate) decoded: OnceLock<Option<Arc<RawFrame>>>,
+    /// 解码失败是否已计入残缺样本。
+    failure_claimed: AtomicBool,
     pub(crate) decode_counter: Option<Arc<AtomicU64>>,
+    /// 测试在解码进行中插入动作（如发布新帧），以确定性地复现并发时序。
+    #[cfg(test)]
+    pub(crate) decode_gate: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl PendingJpeg {
@@ -49,7 +54,10 @@ impl PendingJpeg {
             data,
             received: OnceLock::new(),
             decoded: OnceLock::new(),
+            failure_claimed: AtomicBool::new(false),
             decode_counter: None,
+            #[cfg(test)]
+            decode_gate: None,
         }
     }
 
@@ -66,11 +74,22 @@ impl PendingJpeg {
             data: self.data.clone(),
             received: OnceLock::new(),
             decoded: OnceLock::new(),
+            failure_claimed: AtomicBool::new(false),
             decode_counter: self.decode_counter.clone(),
+            #[cfg(test)]
+            decode_gate: self.decode_gate.clone(),
         }
     }
 
+    /// 解码失败时，只有首个调用者得到 `true` 并负责计数。预览、定格和各读者可能先后甚至同时
+    /// 发现同一帧失败，且此时最新帧往往已被替换，因此记账跟着样本走，不看总线当前状态。
+    pub(crate) fn claim_failure(&self) -> bool {
+        matches!(self.decoded.get(), Some(None))
+            && !self.failure_claimed.swap(true, Ordering::Relaxed)
+    }
+
     /// 按需解码为 `RawFrame` 并校验布局。`OnceLock` 保证并发读者对同一帧只解码一次。
+    #[cfg(any(windows, test))]
     pub(crate) fn materialize(&self) -> Option<Arc<RawFrame>> {
         self.materialize_with_reuse(|| None)
     }
@@ -84,6 +103,10 @@ impl PendingJpeg {
             .get_or_init(|| {
                 if let Some(counter) = &self.decode_counter {
                     counter.fetch_add(1, Ordering::Relaxed);
+                }
+                #[cfg(test)]
+                if let Some(gate) = &self.decode_gate {
+                    gate();
                 }
                 // 只接受严格解码。退回容错解码会把缺失的画面补成灰色后当作可用画面。
                 let pixels = decode_jpeg_rgba_with_buf(&self.data, take_buf()).or_else(|| {
@@ -103,6 +126,7 @@ impl PendingJpeg {
                     self.frame_seq,
                     self.video_generation,
                     self.captured_at_ms,
+                    FrameIntegrity::StrictDecoded,
                 );
                 frame.frame_id = self.frame_id;
                 frame.validate_layout().ok()?;
@@ -150,9 +174,14 @@ impl CapturedPixels {
         at_ms: u64,
     ) -> Captured {
         match self {
-            Self::Raw(pixels) => {
-                Captured::Raw(Arc::new(pixels.frame(source_id, seq, generation, at_ms)))
-            }
+            // 驱动或系统直接给出像素，看不到原始压缩数据。
+            Self::Raw(pixels) => Captured::Raw(Arc::new(pixels.frame(
+                source_id,
+                seq,
+                generation,
+                at_ms,
+                FrameIntegrity::Unverified,
+            ))),
             Self::Jpeg {
                 width,
                 height,
@@ -186,7 +215,14 @@ pub(crate) fn share(bytes: Vec<u8>) -> Arc<Vec<u8>> {
 }
 
 impl Pixels {
-    pub(crate) fn frame(&self, source_id: &str, seq: u64, generation: u64, at_ms: u64) -> RawFrame {
+    pub(crate) fn frame(
+        &self,
+        source_id: &str,
+        seq: u64,
+        generation: u64,
+        at_ms: u64,
+        integrity: FrameIntegrity,
+    ) -> RawFrame {
         RawFrame {
             source_id: source_id.into(),
             frame_id: seq,
@@ -196,6 +232,7 @@ impl Pixels {
             width: self.width,
             height: self.height,
             pixel_format: self.format,
+            integrity,
             planes: self.planes.clone(),
             bytes: self.bytes.clone(),
         }
@@ -878,7 +915,7 @@ mod tests {
             planes,
             bytes: bytes.into(),
         }
-        .frame("bench", 1, 1, 0)
+        .frame("bench", 1, 1, 0, FrameIntegrity::Generated)
     }
 
     #[test]
@@ -1090,7 +1127,7 @@ mod tests {
                 planes,
                 bytes: Arc::new(bytes.to_vec()),
             }
-            .frame("test", 1, 1, 0)
+            .frame("test", 1, 1, 0, FrameIntegrity::Generated)
         };
         let bgra = make(
             PixelFormat::Bgra8,

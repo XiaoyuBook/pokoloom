@@ -352,6 +352,9 @@ impl CaptureSource for NativeSource {
                     if let Some(frame) = pending.materialize() {
                         return Ok(frame);
                     }
+                    if pending.claim_failure() {
+                        self.inbox.reject_frame();
+                    }
                     // 解码失败与采集端丢帧保持一致：不向调用方返回损坏帧，在剩余预算内继续等待下一帧。
                     budget = timeout.saturating_sub(started.elapsed());
                     if budget.is_zero() {
@@ -369,10 +372,6 @@ impl CaptureSource for NativeSource {
 
     fn take_incomplete_frames(&mut self) -> u64 {
         self.inbox.incomplete.swap(0, Ordering::Relaxed)
-    }
-
-    fn raw_frames_unverified(&self) -> bool {
-        true
     }
 
     fn stop(&mut self, timeout_ms: u64) -> Result<(), VideoError> {

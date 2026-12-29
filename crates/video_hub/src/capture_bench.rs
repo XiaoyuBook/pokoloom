@@ -8,7 +8,9 @@ use std::{
     },
 };
 
-use crate::{CaptureCancellation, CaptureSource, RawFrame, VideoError, worker::NativeSource};
+use crate::{
+    CaptureCancellation, CaptureSource, FrameIntegrity, RawFrame, VideoError, worker::NativeSource,
+};
 #[cfg(test)]
 use crate::{PixelFormat, PlaneLayout, pixels::Pixels};
 
@@ -196,7 +198,13 @@ pub fn capture_frame(
         )?,
         _ => return Err(VideoError::InvalidFrame),
     };
-    Ok(Arc::new(pixels.frame("bench", seq, 1, at_ms)))
+    Ok(Arc::new(pixels.frame(
+        "bench",
+        seq,
+        1,
+        at_ms,
+        FrameIntegrity::Unverified,
+    )))
 }
 
 /// 只在实际复制同内容的切片后记账。格式展开、解码和清零不计入复制。
@@ -234,7 +242,7 @@ pub(crate) fn check_capture(
 ) -> RawFrame {
     let reference: Arc<[u8]> = expected.into();
     let (pixels, stats) = sample(reference.len(), || read().unwrap());
-    let frame = pixels.frame("test", 1, 2, 3);
+    let frame = pixels.frame("test", 1, 2, 3, FrameIntegrity::Unverified);
     frame.validate_layout().unwrap();
     assert_eq!(&frame.bytes[..], &*reference);
     assert!(Arc::ptr_eq(&pixels.bytes, &frame.bytes));
@@ -308,7 +316,7 @@ fn shared_frame_keeps_the_original_pixel_buffer() {
             }],
             bytes: crate::pixels::share(bytes),
         };
-        let frame = pixels.frame("test", 1, 2, 3);
+        let frame = pixels.frame("test", 1, 2, 3, FrameIntegrity::Unverified);
         assert_eq!(frame.bytes.as_ptr(), source);
         assert_eq!(frame.bytes.len(), len);
         assert!(frame.bytes.iter().all(|&byte| byte == 91));
@@ -359,7 +367,13 @@ fn bench_shared_pixels_paired() {
 pub(crate) fn measure(name: &str, mut read: impl FnMut() -> Result<Pixels, VideoError>) {
     use std::{hint::black_box, time::Instant};
 
-    let mut capture = || Arc::new(read().unwrap().frame("bench", 1, 1, 0));
+    let mut capture = || {
+        Arc::new(
+            read()
+                .unwrap()
+                .frame("bench", 1, 1, 0, FrameIntegrity::Unverified),
+        )
+    };
     let first = capture();
     first.validate_layout().unwrap();
     let size = first.bytes.len();
