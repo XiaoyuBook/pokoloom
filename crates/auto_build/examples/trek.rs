@@ -9,6 +9,8 @@
 //!   go:S|N|W|E,格数   按住 ZL 一格一格走，每步看画面
 //!   to:东,南          走到岛坐标的这一格，先南北后东西
 //!   rise:毫秒 sink:毫秒   升、降
+//!   plumb             一直降到画面不再动，打印从按下到着地的毫秒数（量高用：从已知格升固定时长，
+//!                     飞到目标格上方再 plumb，着地时间之差除以每级毫秒数就是高差）
 //!   shot:名称         存一张画面
 //!   wait:毫秒         松着键等
 //!   pitch:毫秒        镜头俯角先推到头，再往回推这么久；每次启动默认做一次 pitch:500
@@ -167,7 +169,7 @@ impl Run<'_> {
         };
         match name {
             "go" | "to" if self.aloft > 0 => self.look(VIEW_DOWN)?,
-            "locate" | "feel" | "land" => self.look(VIEW_SLANT)?,
+            "locate" | "feel" | "land" | "plumb" => self.look(VIEW_SLANT)?,
             _ => {}
         }
         Ok(match name {
@@ -282,6 +284,16 @@ impl Run<'_> {
                 let by = i64::from(ms()?);
                 self.aloft = (self.aloft - by).max(0);
                 format!("背景平移 {:?}", self.lift(-by)?)
+            }
+            "plumb" => {
+                self.site.pad.hold(PadState::default(), 800)?;
+                let (took, shift) = self.site.plumb(15_000)?;
+                self.aloft = 0;
+                self.site.pad.hold(PadState::default(), SETTLE_MS)?;
+                if let Some(at) = self.at {
+                    println!("PLUMB {} {} {took}", at.east, at.south);
+                }
+                format!("降到底 {took} 毫秒，背景平移 {shift:?}")
             }
             "pitch" => {
                 let to = u64::from(ms()?);

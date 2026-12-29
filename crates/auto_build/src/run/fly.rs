@@ -511,6 +511,41 @@ impl Site {
         }
     }
 
+    /// 一直按着降，直到画面不再动，返回从按下到着地的毫秒数和途中背景位移。
+    /// 最多降 `max_ms`，到时还在动就报错（多半下面是水面或很深的地方）。
+    pub fn plumb(&mut self, max_ms: u64) -> Result<(u64, (i32, i32)), String> {
+        let (mut at, shot) = self.eye.now()?;
+        let mut mark = shot.thumb();
+        let begin = monotonic_ms();
+        self.pad.begin(&[(press(PadButton::L), max_ms)]);
+        let mut fall = survey_run::plumb::Fall::new(begin, 700, 2);
+        let mut sum = (0, 0);
+        loop {
+            self.pad.check()?;
+            let (seen, shot) = self.eye.after(at)?;
+            at = seen;
+            let now = shot.thumb();
+            let shift = now.shift(&mark);
+            match fall.see(at, shift) {
+                survey_run::plumb::Frame::Moving => {
+                    sum = (sum.0 + shift.0, sum.1 + shift.1);
+                    mark = now;
+                }
+                survey_run::plumb::Frame::Landed(ms) => {
+                    self.pad.release();
+                    self.pad.hold(PadState::default(), 300)?;
+                    return Ok((ms, sum));
+                }
+                survey_run::plumb::Frame::Waiting if at >= begin + max_ms => {
+                    self.pad.release();
+                    self.pad.hold(PadState::default(), 300)?;
+                    return Err(format!("降了 {max_ms} 毫秒画面还在动，没有着地"));
+                }
+                survey_run::plumb::Frame::Waiting => {}
+            }
+        }
+    }
+
     /// 放一次，数量须恰好减去当前档位的块数。
     pub fn stamp(&mut self, size: Size) -> Result<(), String> {
         let want = self.stacks[self.active]

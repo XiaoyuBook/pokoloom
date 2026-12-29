@@ -8,6 +8,7 @@ pub mod check;
 pub mod deck;
 pub mod energy;
 pub mod model;
+pub mod plumb;
 pub mod relocate;
 pub mod scan;
 pub mod trek;
