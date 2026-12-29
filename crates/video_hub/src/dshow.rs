@@ -28,8 +28,8 @@ use windows::{
 use windows_core::interface;
 
 use crate::{
-    CaptureCancellation, CaptureDevice, CaptureSource, DeviceMode, PixelFormat, PlaneLayout,
-    VideoError, mode_rank, monotonic_ms,
+    CaptureCancellation, CaptureDevice, CaptureSource, DeviceMode, FrameIntegrity, PixelFormat,
+    PlaneLayout, VideoError, mode_rank, monotonic_ms,
     pixels::{CapturedPixels, Pixels, parse_mjpg},
     worker::{Apartment, Inbox, NativeSource, Ready, TICK, backend, enumerate},
 };
@@ -367,20 +367,25 @@ impl ISampleGrabberCB_Impl for GrabberCallback_Impl {
                     *current
                 };
                 let length = sample.GetActualDataLength();
-                if let Ok(data) = sample.GetPointer()
-                    && !data.is_null()
-                    && length > 0
-                    && let Ok(captured) =
+                // 空样本与残帧一样拒收并计数，与 `msmf` 一致。
+                let captured = match sample.GetPointer() {
+                    Ok(data) if !data.is_null() && length > 0 => {
                         unpack_captured(format, slice::from_raw_parts(data, length as usize))
-                    && !self.cancel.is_cancelled()
-                {
-                    let sequence = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
-                    self.inbox.publish_captured(captured.into_captured(
-                        &self.id,
-                        sequence,
-                        self.generation,
-                        captured_at,
-                    ));
+                    }
+                    _ => Err(VideoError::InvalidFrame),
+                };
+                if !self.cancel.is_cancelled() {
+                    if let Ok(captured) = captured {
+                        let sequence = self.sequence.fetch_add(1, Ordering::Relaxed) + 1;
+                        self.inbox.publish_captured(captured.into_captured(
+                            &self.id,
+                            sequence,
+                            self.generation,
+                            captured_at,
+                        ));
+                    } else {
+                        self.inbox.reject_frame();
+                    }
                 }
             }
         }
@@ -513,7 +518,7 @@ fn run(
     }
 }
 
-/// 生产采集回调入口：MJPG 只解帧头获取宽高并复制压缩字节，其余格式与 `unpack` 一致。
+/// 生产采集回调入口：MJPG 只检查完整性、解帧头获取宽高并复制压缩字节，其余格式与 `unpack` 一致。
 fn unpack_captured(format: Format, bytes: &[u8]) -> Result<CapturedPixels, VideoError> {
     if format.subtype == MEDIASUBTYPE_MJPG {
         return parse_mjpg(bytes);
@@ -591,7 +596,9 @@ fn unpack(format: Format, bytes: &[u8]) -> Result<Pixels, VideoError> {
     };
     #[cfg(test)]
     crate::capture_bench::record_copy(bytes);
-    pixels.frame("", 0, 0, 0).validate_layout()?;
+    pixels
+        .frame("", 0, 0, 0, FrameIntegrity::Unverified)
+        .validate_layout()?;
     Ok(pixels)
 }
 
@@ -767,9 +774,43 @@ mod tests {
         }
     }
 
+    /// 议题 #71：DirectShow 回调入口必须拒收残缺样本。
+    #[test]
+    fn capture_rejects_truncated_samples() {
+        let jpeg = crate::LatestFrameHub::encode_test_jpeg(64, 48, 7);
+        let format = Format {
+            subtype: MEDIASUBTYPE_MJPG,
+            width: 64,
+            height: 48,
+            bottom_up: false,
+            size_image: jpeg.len() as u32,
+        };
+        assert!(unpack_captured(format, &jpeg).is_ok());
+        for len in [jpeg.len() - 2, jpeg.len() / 2] {
+            assert!(unpack_captured(format, &jpeg[..len]).is_err());
+        }
+        for (subtype, len) in [
+            (MEDIASUBTYPE_NV12, 64 * 48 * 3 / 2),
+            (MEDIASUBTYPE_YUY2, 64 * 48 * 2),
+        ] {
+            let raw = vec![9; len];
+            let format = Format {
+                subtype,
+                size_image: len as u32,
+                ..format
+            };
+            let captured = unpack_captured(format, &raw).unwrap();
+            let crate::pixels::Captured::Raw(frame) = captured.into_captured("test", 1, 1, 1)
+            else {
+                panic!("已解码格式不应走 MJPG 路径");
+            };
+            assert_eq!(frame.integrity, FrameIntegrity::Unverified);
+        }
+    }
+
     #[test]
     fn mjpg_preserves_decoded_bytes_and_errors() {
-        crate::capture_bench::check_mjpg(|input| {
+        crate::capture_bench::check_mjpg(false, |input| {
             let format = Format {
                 subtype: MEDIASUBTYPE_MJPG,
                 width: 1,
@@ -783,7 +824,7 @@ mod tests {
 
     #[test]
     fn mjpg_deferred_capture_preserves_decoded_bytes_and_errors() {
-        crate::capture_bench::check_mjpg(|input| {
+        crate::capture_bench::check_mjpg(true, |input| {
             let format = Format {
                 subtype: MEDIASUBTYPE_MJPG,
                 width: 1,

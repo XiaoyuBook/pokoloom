@@ -48,7 +48,8 @@ use windows::{
 };
 
 use crate::{
-    CaptureCancellation, CaptureSource, PixelFormat, PlaneLayout, RectPx, VideoError, monotonic_ms,
+    CaptureCancellation, CaptureSource, FrameIntegrity, PixelFormat, PlaneLayout, RectPx,
+    VideoError, monotonic_ms,
     pixels::Pixels,
     worker::{Inbox, NativeSource, Ready, TICK, backend},
 };
@@ -346,7 +347,14 @@ fn run(
                         |pixels| {
                             sequence += 1;
                             inbox.publish(Arc::new(
-                                pixels.frame(&name, sequence, generation, captured),
+                                // 窗口采集只有合成后的像素，看不到采集卡的原始数据。
+                                pixels.frame(
+                                    &name,
+                                    sequence,
+                                    generation,
+                                    captured,
+                                    FrameIntegrity::Unverified,
+                                ),
                             ));
                         },
                     )?;
@@ -563,7 +571,13 @@ mod tests {
                                 _ => Ok(()),
                             },
                             |pixels| {
-                                inbox.publish(Arc::new(pixels.frame("回放", 2, 1, at)));
+                                inbox.publish(Arc::new(pixels.frame(
+                                    "回放",
+                                    2,
+                                    1,
+                                    at,
+                                    FrameIntegrity::Unverified,
+                                )));
                                 // 放行读线程，复现下一轮窗口检查尚未执行的交错。
                                 assert!(cancel.wait(WAIT));
                             },

@@ -190,6 +190,20 @@ pub struct FrameKey {
     pub frame_id: u64,
 }
 
+/// 本帧的完整性核对到了哪一步。发布前随帧确定，发布后不再补记，读者可据此逐帧判断。
+/// 没有任何一档表示“保证完整”：无法确认时必须明确标出，不得默认当作完整。
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum FrameIntegrity {
+    /// 只拿到已解码的像素，看不到原始压缩数据，无法确认传输是否完整。
+    Unverified,
+    /// MJPG 只检查过文件头和结束标记，扫描数据尚未校验。
+    HeaderAndEndMarker,
+    /// MJPG 已通过严格解码。损坏后仍能按语法解出的帧无法识别，不保证画面无误。
+    StrictDecoded,
+    /// 由程序自己生成，没有采集传输环节。
+    Generated,
+}
+
 /// 帧的轻量元数据（不含像素缓冲）。读取它不会触发待解码 MJPG 的强制物化。
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct FrameMeta {
@@ -198,6 +212,8 @@ pub struct FrameMeta {
     pub captured_at_ms: u64,
     pub width: u32,
     pub height: u32,
+    /// 尚未解码的 MJPG 为 `HeaderAndEndMarker`，同一帧解码成功后变为 `StrictDecoded`。
+    pub integrity: FrameIntegrity,
 }
 
 impl FrameMeta {
@@ -209,6 +225,7 @@ impl FrameMeta {
             captured_at_ms: frame.captured_at_ms,
             width: frame.width,
             height: frame.height,
+            integrity: frame.integrity,
         }
     }
 }
@@ -227,6 +244,8 @@ pub struct RawFrame {
     pub width: u32,
     pub height: u32,
     pub pixel_format: PixelFormat,
+    /// 本帧的完整性核对程度，由产生像素的一方填写。
+    pub integrity: FrameIntegrity,
     /// NV12 依次为 Y、UV，其余格式仅有一个平面。
     pub planes: Vec<PlaneLayout>,
     /// 共享采集或解码得到的原始缓冲。按 `planes` 读取各行，长度和偏移均以字节计。
@@ -327,6 +346,12 @@ pub trait CaptureSource: Send {
             .map(|frame| CapturedFrame(pixels::Captured::Raw(frame)))
     }
 
+    /// 内部使用：取走上次调用以来因残缺或无法解析而被拒收的帧数。
+    #[doc(hidden)]
+    fn take_incomplete_frames(&mut self) -> u64 {
+        0
+    }
+
     /// 请求停止并释放源，等待上限为 `timeout_ms` 毫秒。已收取的释放结果可重复读取。
     /// 原生源已向读方交付具体故障而线程仍在收尾时，超时后可再次限时收取回执。
     /// 其余情况下停止到期即分离线程，重复调用返回 `StopTimedOut`。
@@ -356,6 +381,10 @@ impl<T: CaptureSource + ?Sized> CaptureSource for Box<T> {
 
     fn next_captured(&mut self, timeout_ms: u64) -> Result<CapturedFrame, VideoError> {
         (**self).next_captured(timeout_ms)
+    }
+
+    fn take_incomplete_frames(&mut self) -> u64 {
+        (**self).take_incomplete_frames()
     }
 
     fn stop(&mut self, timeout_ms: u64) -> Result<(), VideoError> {
@@ -472,6 +501,7 @@ mod tests {
             width: 4,
             height: 2,
             pixel_format: PixelFormat::Nv12,
+            integrity: crate::FrameIntegrity::Generated,
             planes: vec![
                 PlaneLayout {
                     offset: 0,

@@ -660,6 +660,9 @@ fn finalize_recording_with_deadline(
     });
     match res {
         Ok(stats) => {
+            for notice in stats.integrity_notices() {
+                let _ = writeln!(err_out, "{notice}");
+            }
             let ok = !manifest_invalid
                 && fault_code.is_none()
                 && stats.last_error.is_none()
@@ -1271,6 +1274,7 @@ mod tests {
             width: 2,
             height: 2,
             pixel_format: video_hub::PixelFormat::Rgba8,
+            integrity: video_hub::FrameIntegrity::Generated,
             planes: vec![video_hub::PlaneLayout {
                 offset: 0,
                 stride: 8,
@@ -1285,6 +1289,7 @@ mod tests {
             captured_at_ms: 10,
             width: 2,
             height: 2,
+            integrity: video_hub::FrameIntegrity::Generated,
             payload: video_hub::RecordedPayload::Raw(Arc::new(raw)),
         });
     }
@@ -1666,6 +1671,53 @@ mod tests {
                 serde_json::from_str(&std::fs::read_to_string(dir.join("manifest.json")).unwrap())
                     .unwrap();
             assert_eq!(parsed.status, SessionStatus::Complete);
+            assert_eq!(parsed.incomplete_frames, Some(0));
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+
+        // 6) 议题 #71：正常结束但含残帧，终端必须提示，清单必须记数
+        {
+            let dir = std::env::temp_dir().join(format!(
+                "pokoloom_record_fin_incomplete_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let recorder = BoundedRecorder::open_dir(
+                &dir,
+                RecordingManifest::new("ok", "synthetic", InputRoute::Gamepad, SuiteTier::MustPass),
+                RecordingLimits::default(),
+                None,
+            )
+            .unwrap();
+            write_one_frame(&recorder);
+            recorder.tap().on_incomplete_frames(4);
+            recorder.tap().on_frame(video_hub::RecordedFrame {
+                source_id: "synthetic".into(),
+                video_generation: 1,
+                frame_id: 2,
+                frame_seq: 2,
+                captured_at_ms: 20,
+                width: 16,
+                height: 12,
+                integrity: video_hub::FrameIntegrity::HeaderAndEndMarker,
+                payload: video_hub::RecordedPayload::Mjpg(
+                    video_hub::LatestFrameHub::encode_test_jpeg(16, 12, 1),
+                ),
+            });
+            let mut err_buf = Vec::new();
+            assert!(finalize_recording_with(
+                recorder,
+                Duration::from_secs(2),
+                None,
+                &[],
+                &mut err_buf
+            ));
+            let terminal = String::from_utf8(err_buf).unwrap();
+            assert!(terminal.contains("4 个残缺样本"));
+            assert!(terminal.contains("1 帧 MJPG 在录制时只检查了文件头和结束标记"));
+            let parsed = video_hub::recording::read_manifest(&dir).unwrap();
+            assert_eq!(parsed.incomplete_frames, Some(4));
+            assert_eq!(parsed.mjpg_header_and_end_marker_only_frames, Some(1));
             let _ = std::fs::remove_dir_all(&dir);
         }
     }
