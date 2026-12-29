@@ -86,7 +86,7 @@ export function DeviceLetter({ session, devices, pad, mode, onMode, onKeys, onCl
           {linked && port && <Numeral size={44}>{port}</Numeral>}
           <div className="pl-app-letter-line">
             <p>
-              {linked && device ? device.detail : "接上开发板，就能用电脑操作主机。"}
+              {linked && device ? device.detail : "接上开发板，就能用电脑操作主机。还没有在真机上验证过，请看着游戏画面操作。"}
               {state !== "disconnected" && state !== "connected" && <strong>{label}</strong>}
             </p>
             {linked && !halted && action}
@@ -151,7 +151,7 @@ function DevicePicker({ devices }: { devices: DeviceController }) {
               className="pl-app-pick"
               data-spare={!needsPort || undefined}
               aria-pressed={choice?.kind === kind}
-              onClick={() => devices.select({ kind, port: null })}
+              onClick={() => choice?.kind === kind || devices.select({ kind, port: null })}
             >
               <b>{name}</b>
               <small>{needsPort ? detail : "不连接硬件，用来熟悉界面"}</small>
@@ -160,29 +160,27 @@ function DevicePicker({ devices }: { devices: DeviceController }) {
         })}
       </div>
       {needsPort && (
-        <div className="pl-app-ports">
-          <div className="pl-app-actions" role="group" aria-label="串口">
-            {names.map((name) => (
-              <button
-                key={name}
-                type="button"
-                className="pl-app-port"
-                aria-pressed={choice.port === name}
-                onClick={() => devices.select({ ...choice, port: name })}
-              >
-                <Numeral size={20}>{name}</Numeral>
-              </button>
-            ))}
-            {ports.state === "listed" && names.length === 0 && <span>没有串口</span>}
+        <div className="pl-app-actions" role="group" aria-label="串口">
+          {names.map((name) => (
             <button
+              key={name}
               type="button"
-              className="pl-link"
-              disabled={ports.state === "loading"}
-              onClick={() => void refresh()}
+              className="pl-app-port"
+              aria-pressed={choice.port === name}
+              onClick={() => devices.select({ ...choice, port: name })}
             >
-              {ports.state === "loading" ? "正在查找…" : "刷新串口"}
+              <Numeral size={20}>{name}</Numeral>
             </button>
-          </div>
+          ))}
+          {ports.state === "listed" && names.length === 0 && <span>没有串口</span>}
+          <button
+            type="button"
+            className="pl-link"
+            disabled={ports.state === "loading"}
+            onClick={() => void refresh()}
+          >
+            {ports.state === "loading" ? "正在查找…" : "刷新串口"}
+          </button>
         </div>
       )}
       {choice && DEVICES[choice.kind].capabilities.holdsOnLinkLoss && (

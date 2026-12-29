@@ -141,12 +141,12 @@ export function playSwap(
 
 const PASTE_MS = 380;
 /** 画面第一次出现，贴到留好的位置上。 */
-export function playPaste(stage: HTMLElement, card: HTMLElement, layout: StageLayout, scale: number): () => void {
+export function playPaste(card: HTMLElement, layout: StageLayout, scale: number): () => void {
   if (still()) return () => {};
   const hit = 0.6;
   const pose = poseOf(layout.card, layout.paper, scale);
   const pasted = card.animate(landing(pose, layout.paper, scale, 0, hit), { duration: PASTE_MS });
-  return run([pasted], () => {}, () => knock(stage, layout.paper), PASTE_MS * hit);
+  return run([pasted], () => {}, () => knock(card.parentElement!, layout.paper), PASTE_MS * hit);
 }
 
 /** 小图收到窗口边上，或拿出来。`offset` 是原来的位置比现在靠右多少。 */

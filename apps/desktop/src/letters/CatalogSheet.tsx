@@ -115,7 +115,7 @@ function Entries({ catalog, icons }: { catalog: CatalogView; icons: IconPack["ic
         <span role="status">{count(found.length)} 个结果</span>
       </div>
       {found.length === 0 ? (
-        <p className="pl-app-empty">没有符合条件的条目，换个词试试。</p>
+        <p>没有符合条件的条目，换个词试试。</p>
       ) : (
         <div
           ref={rows.ref}

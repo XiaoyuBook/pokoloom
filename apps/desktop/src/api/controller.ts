@@ -17,7 +17,6 @@ import type { Capabilities, DeviceKind, GamepadView } from "./types";
 const KNOWN = reported as Record<"twinjoy" | "easycon", Capabilities>;
 
 export interface DeviceInfo {
-  readonly label: string;
   readonly needsPort: boolean;
   readonly name: string;
   readonly detail: string;
@@ -27,28 +26,24 @@ export interface DeviceInfo {
 /** 可以选择的设备。接入新设备时在这里和 Rust 端的 `DeviceKind` 各加一项。 */
 export const DEVICES: Record<DeviceKind, DeviceInfo> = {
   twinjoy: {
-    label: "TwinJoy 开发板",
     needsPort: true,
     name: "TwinJoy",
     detail: "一对 Joy-Con 2",
     capabilities: KNOWN.twinjoy,
   },
   easycon: {
-    label: "伊机控开发板（EasyCon）",
     needsPort: true,
     name: "伊机控",
-    detail: "普通手柄",
+    detail: "普通手柄（EasyCon）",
     capabilities: KNOWN.easycon,
   },
   simulatedTwinjoy: {
-    label: "模拟 TwinJoy（不连接硬件）",
     needsPort: false,
     name: "模拟 TwinJoy",
     detail: "按键不会发到任何主机",
     capabilities: KNOWN.twinjoy,
   },
   simulatedEasycon: {
-    label: "模拟伊机控（不连接硬件）",
     needsPort: false,
     name: "模拟伊机控",
     detail: "按键不会发到任何主机",
@@ -95,7 +90,7 @@ export interface DeviceChoice {
   readonly kind: DeviceKind;
   readonly port: string | null;
 }
-/** 手柄会话用不到、只有设备面板需要的部分。 */
+/** 手柄会话用不到、只有设备信纸和字条需要的部分。 */
 export interface DeviceState {
   readonly available: boolean;
   readonly choice: DeviceChoice | null;

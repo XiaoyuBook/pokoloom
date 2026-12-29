@@ -1,3 +1,4 @@
+import { EditorSession } from "@pokoloom/island-editor/core";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
@@ -328,6 +329,24 @@ describe("出了问题，写着原因的信纸自己翻出来", () => {
     expect(await paper().findByText("不是有效的 JSON 文件")).toBeTruthy();
   });
 
+  it("正在填新建规划时换成了别的蓝图，表单就收起来，再换一份也不会又自己出来", async () => {
+    let next = BLOCKED;
+    desktop(CATALOG, { open_blueprint: () => opened(next) });
+    await start();
+    await askForNew();
+    expect(paper().queryByRole("form")).not.toBeNull();
+    await userEvent.click(ring());
+    expect(await screen.findByText("这份蓝图不能在岛上编辑")).toBeTruthy();
+    expect(paper().queryByRole("form")).toBeNull();
+    next = GROUND;
+    await press("换一份蓝图");
+    await waitFor(() => expect(ticket("plan").textContent).toMatch(/^100件/));
+    expect(paper().queryByRole("form")).toBeNull();
+    // 再点「新建」，照样出来。
+    await askForNew();
+    expect(paper().queryByRole("form")).not.toBeNull();
+  });
+
   it("正在填新建规划时，保存没有成功也看得到原因", async () => {
     desktop(FURNITURE, { save_blueprint: () => failed("计划.json", "disk_full") });
     await start();
@@ -490,8 +509,10 @@ describe("校验结果", () => {
     await start();
     await openLetter("plan");
     expect(ticket("plan").textContent).toMatch(/^0件我的岛还没有保存成文件$/);
-    expect(document.body.textContent).not.toMatch(/错误|校验结果|尚未校验|未完整校验/);
+    expect(document.body.textContent).not.toMatch(/错误|尚未校验|未完整校验/);
     expect(paper().queryByRole("button", { name: "平面图、材料和明细" })).toBeNull();
+    // 不知道有这几样的人，也看得出去哪里找。
+    expect(paper().getByText("保存成文件后，这里会有校验结果、平面图和材料数量。")).toBeTruthy();
   });
 
   it("岛上有没保存的改动时，写明结论说的是文件里的内容", async () => {
@@ -813,6 +834,43 @@ describe("材料和明细", () => {
     it("不把画出来的说成这一层的总数", () => {
       expect(paper().queryByRole("img", { name: /本层有 500 处摆放/ })).toBeNull();
     });
+  });
+});
+
+describe("素材目录不能用来规划", () => {
+  /** 后端认得，编辑器不认得。 */
+  const strange = { ...catalogFile, schema_version: "9.0.0" } as unknown as Snapshot["editor"]["catalog"];
+
+  it.each([
+    ["没有蓝图时说是目录的问题", null, "这份素材目录不能用来规划"],
+    ["开着蓝图时，说的是这份蓝图不能编辑", furniture.blueprint, "这份蓝图不能在岛上编辑"],
+  ])("%s，写着是哪一份、为什么、怎么办", async (_, blueprint, title) => {
+    const { workspace } = snapshot({ ...furniture, blueprint }, null);
+    desktop({ workspace, editor: { catalog: strange, blueprint: blueprint && (furnitureFile as never) } });
+    await start();
+    // 不用点，信纸自己翻出来。
+    const problem = (await screen.findByText(title)).closest(".pl-app-problem")!;
+    expect(letter()!.contains(problem)).toBe(true);
+    expect(problem.textContent).toContain((blueprint ?? furniture.catalog).fileName);
+    expect(problem.textContent).toContain("素材目录的版本或坐标约定不受支持");
+    expect(problem.textContent).toMatch(/换(一份|用匹配的)素材目录/);
+    expect(letter()!.querySelectorAll(".pl-app-problem")).toHaveLength(1);
+  });
+
+  it("物件列表的位置写明没有物件可摆，点一下翻出写着原因的信纸", async () => {
+    const made = vi.spyOn(EditorSession, "island");
+    const { workspace } = snapshot({ ...furniture, blueprint: null }, null);
+    desktop({ workspace, editor: { catalog: strange, blueprint: null } });
+    await start();
+    await closeLetter();
+    // 没有三维画面，点不到岛上，直接让会话进地块。铺着的那座示意小岛是最后建的。
+    const sketch = made.mock.results.findLast((one) => one.type === "return")!.value as EditorSession;
+    act(() => sketch.enterPlot(98, 86));
+    const island = within(document.querySelector<HTMLElement>(".pl-island")!);
+    expect(island.getByText(/^打开的素材目录不能用来规划。/)).toBeTruthy();
+    expect(island.queryByText(/有了素材目录，才知道有哪些物件/)).toBeNull();
+    await userEvent.click(island.getByRole("button", { name: "看原因和办法" }));
+    expect(paper().getByText("这份素材目录不能用来规划")).toBeTruthy();
   });
 });
 

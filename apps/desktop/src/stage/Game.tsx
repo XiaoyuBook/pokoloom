@@ -8,7 +8,7 @@ import { useFrames } from "./useFrames";
 import type { Meter } from "./useFrames";
 
 /** 单击铺满的画面时做什么，`hint` 写在画面下方。 */
-export interface PictureClick {
+interface PictureClick {
   readonly hint: string;
   readonly run: () => void;
 }
@@ -48,6 +48,10 @@ function Picture({ capture, view, click }: { capture: CaptureController; view: C
     return () => capture.report(null);
   }, [capture, watched]);
 
+  const { fps, gap } = meter;
+  useEffect(() => capture.measure(live ? { fps, gap } : null), [capture, live, fps, gap]);
+  useEffect(() => () => capture.measure(null), [capture]);
+
   const cover = describeCover(view, live, meter);
   // 画过又停下来的，底下还是那张旧画面。
   const old = cover !== null && meter.drawn;
@@ -58,8 +62,8 @@ function Picture({ capture, view, click }: { capture: CaptureController; view: C
       name="游戏画面"
       value={
         live && (
-          <p title={`最长间隔 ${meter.gap} 毫秒`}>
-            <Numeral size={meter.fps > 99 ? 20 : 26}>{meter.fps}</Numeral>
+          <p>
+            <Numeral size={fps > 99 ? 20 : 26}>{fps}</Numeral>
             <small>帧/秒</small>
           </p>
         )
@@ -82,7 +86,10 @@ function Picture({ capture, view, click }: { capture: CaptureController; view: C
             {cover && (
               <p>
                 <strong>{cover.title}</strong>
-                {cover.detail}
+                {/* 大画面上一句一行，放不下才在句子里换行。 */}
+                {cover.detail.split(/(?<=。)/).map((sentence) => (
+                  <span key={sentence}>{sentence}</span>
+                ))}
               </p>
             )}
           </div>

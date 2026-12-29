@@ -6,13 +6,14 @@ import type { GamepadSession } from "@pokoloom/virtual-gamepad";
 import { useState, useSyncExternalStore } from "react";
 import type { ReactNode } from "react";
 import { isCapturing } from "../api";
-import type { BlueprintView, CaptureController, Check, DeviceController, DeviceState } from "../api";
+import type { BlueprintView, CaptureController, Check, DeviceController } from "../api";
 import { SOURCES, describeCapture } from "../components/capture";
 import { count } from "../format";
 import { usePieces } from "../stage/Island";
 import type { WorkspaceState } from "../useWorkspace";
 import { TICKET_OF, TONES } from "./papers";
 import type { PaperId, TicketId } from "./papers";
+import { useDevices } from "./useDevices";
 
 interface Props {
   files: WorkspaceState;
@@ -146,13 +147,11 @@ interface PlanTicketProps extends Shared {
 }
 function PlanTicket({ files, session, title, ...shared }: PlanTicketProps) {
   const { small } = shared;
-  const { available, busy, blocked, unsaved } = files;
+  const { available, busy, blocked, unsaved, savedAt } = files;
   const { catalog, blueprint } = files.workspace;
   const editing = files.session;
   const pieces = usePieces(session);
   const total = editing ? pieces : blueprint ? piecesIn(blueprint) : 0;
-  const saved = blueprint !== null && !unsaved;
-  const savedAt = useSince(saved ? blueprint : null);
   const idle = !available || busy !== null;
 
   let mark: ReactNode;
@@ -163,7 +162,9 @@ function PlanTicket({ files, session, title, ...shared }: PlanTicketProps) {
   } else if (editing && (unsaved || (!blueprint && pieces > 0))) {
     mark = <Action small={small} word="保存" what="蓝图" disabled={idle} onClick={() => void files.save()} />;
   } else if (blueprint) {
-    mark = <Postmark size={stamp(small)} top="蓝图" middle={savedAt} bottom="已保存" brief="已存" />;
+    // 只有这次运行里存过的，才知道是什么时候存的。
+    const lines = savedAt ? { middle: clock(savedAt), bottom: "已保存" } : { middle: "已保存", bottom: "成文件" };
+    mark = <Postmark size={stamp(small)} top="蓝图" {...lines} brief="已存" />;
   } else {
     mark = <Action small={small} word="打开" what="蓝图" disabled={idle} onClick={() => void files.open("blueprint")} />;
   }
@@ -275,34 +276,36 @@ function DeviceTicket({ gamepad, devices, ...shared }: Shared & {
 }) {
   const { small } = shared;
   const view = useSyncExternalStore(gamepad.subscribe, gamepad.getView);
-  const { choice } = useSyncExternalStore(devices?.subscribe ?? never, devices?.getDevices ?? noDevices);
+  const { choice } = useDevices(devices);
   const { state, label } = describeConnection(view);
   const { device, generation } = view.controller;
   const linked = state === "connected" || state === "occupied";
   const since = useSince(linked ? generation : null);
   const known = state !== "disconnected" && device !== null;
-  const ringed = state === "connecting" ? "稍候" : state === "stopped" ? "重连" : "连接";
-  // 小票上没有设备的名字。模拟的要写明，不能看着像真的。
-  const brief = state === "occupied" ? "施工" : device?.simulated ? "模拟" : "已连";
+  const waiting = state === "connecting" || view.stop?.phase === "pending";
+  const ringed = waiting ? "稍候" : state === "stopped" ? "重连" : "连接";
+  const brief = state === "occupied" ? "施工" : "已连";
+  const simulated = known && device.simulated;
   return (
     <Ticket
       {...shared}
       id="device"
       blank={state === "disconnected"}
       icon="chip"
-      name={small ? "设备" : known ? device.name : "输入设备"}
+      // 小票上写不下设备的名字。模拟的始终写明，停用以后也不能看着像真的。
+      name={small ? (simulated ? "模拟" : "设备") : known ? device.name : "输入设备"}
       stamped={linked}
       state={
         <>
           {label}
-          {small && device?.simulated && known && "（模拟设备）"}
+          {small && simulated && "（模拟设备）"}
         </>
       }
       mark={
         linked ? (
           <Postmark
             size={stamp(small)}
-            top={device?.simulated ? "模拟" : (choice?.port ?? "串口")}
+            top={simulated ? "模拟" : (choice?.port ?? "串口")}
             middle={since}
             bottom={state === "occupied" ? "施工中" : "已连接"}
             brief={brief}
@@ -311,22 +314,19 @@ function DeviceTicket({ gamepad, devices, ...shared }: Shared & {
           <Unmarked size={ring(small)}>{ringed}</Unmarked>
         )
       }
-      word={linked ? brief : state === "disconnected" ? "未连" : state === "stopped" ? "已停" : ringed}
+      // 停用的是设备。键松开了没有，由急停的字条来说。
+      word={linked ? brief : state === "disconnected" ? "未连" : waiting ? ringed : "停用"}
       title="连接开发板，操作主机"
     />
   );
 }
 
-const never = () => () => {};
-const NO_DEVICES: DeviceState = { available: false, choice: null, chosen: false, view: null };
-const noDevices = () => NO_DEVICES;
-
 /** 从什么时刻开始，盖在邮戳上。`what` 换了就重新记，为 null 时表示还没有。 */
-export function useSince(what: unknown): string {
+function useSince(what: unknown): string {
   const [mark, setMark] = useState<{ what: unknown; at: string }>({ what: null, at: "" });
   if (mark.what === what) return mark.at;
-  const next = { what, at: what === null ? "" : clock() };
+  const next = { what, at: what === null ? "" : clock(new Date()) };
   setMark(next);
   return next.at;
 }
-const clock = () => new Date().toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });
+const clock = (time: Date) => time.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit", hour12: false });

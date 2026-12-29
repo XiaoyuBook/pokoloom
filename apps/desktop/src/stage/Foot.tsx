@@ -3,7 +3,7 @@ import type { ControlMode, GamepadSession, PadSettings } from "@pokoloom/virtual
 import { useSyncExternalStore } from "react";
 import { isCapturing } from "../api";
 import type { CaptureController, PadController } from "../api";
-import { describeCapture } from "../components/capture";
+import { CaptureRate, describeCapture } from "../components/capture";
 import { useStage } from "./Stage";
 
 interface Props {
@@ -30,13 +30,19 @@ export function Foot({ gamepad, pad, capture, mode, hint }: Props) {
     : state.open
       ? (hint ?? describePad(view, state, false).label)
       : describeConnection(view).state === "connected"
-        ? "点「手柄」，用键盘操作主机。"
+        ? view.controller.device?.simulated
+          ? "点「手柄」试试，按键不会发到任何主机。"
+          : "点「手柄」，用键盘操作主机。"
         : "连上设备，就能在这里操作主机。";
   const { x, y, width, height } = layout.line;
   return (
     <div className="pl-app-foot" style={{ left: x, top: y, width, height }}>
       <p role="status">{text}</p>
-      {!stale && state.open && state.grab !== "paused" && <Keys mode={mode} settings={state.settings} />}
+      {!stale && state.open && state.grab !== "paused" ? (
+        <Keys mode={mode} settings={state.settings} />
+      ) : (
+        <CaptureRate capture={capture} />
+      )}
     </div>
   );
 }

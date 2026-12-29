@@ -70,10 +70,10 @@ export function desktop(start: Snapshot, replies: Record<string, Reply> = {}) {
 
 let gamepad: GamepadSession | undefined;
 /** 打开软件。给出 `client` 时用它代替真实设备，这时不能选择设备。 */
-export function launch(client: ControllerClient = new DeviceController()): RenderResult {
+export function launch(client: ControllerClient = new DeviceController(), capture = new CaptureController()): RenderResult {
   gamepad = new GamepadSession(client);
   const devices = client instanceof DeviceController ? client : undefined;
-  return render(<App gamepad={gamepad} devices={devices} pad={new PadController()} capture={new CaptureController()} />);
+  return render(<App gamepad={gamepad} devices={devices} pad={new PadController()} capture={capture} />);
 }
 /** 打开软件，等启动时的内容恢复完成，能打开文件了。 */
 export async function start(client?: ControllerClient): Promise<void> {
@@ -83,6 +83,21 @@ export async function start(client?: ControllerClient): Promise<void> {
     expect(button?.disabled ?? false).toBe(false);
     expect(document.querySelector(".pl-app-opening")).toBeNull();
   });
+}
+
+/** 让主机画面真的画得出来：每隔一小会儿来一帧。返回值用来答复 `capture_frame`。 */
+export function film(): () => Promise<ArrayBuffer> {
+  vi.stubGlobal("createImageBitmap", async () => ({ close() {} }));
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockImplementation(function (this: HTMLCanvasElement) {
+    return (this.ariaLabel === "主机画面" ? { clearRect() {}, drawImage() {} } : null) as never;
+  });
+  let seq = 0;
+  return async () => {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    const data = new Uint8Array(20);
+    new Uint32Array(data.buffer, 0, 4).set([++seq, 5, 1280, 720]);
+    return data.buffer;
+  };
 }
 
 /** 在测试文件开头调用一次：每个测试都从干净的窗口开始。 */

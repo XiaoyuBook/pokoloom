@@ -51,7 +51,7 @@ export function PlanDrawing({ plan }: { plan: BlueprintView }) {
   const partial = total > plan.parts.length;
 
   return (
-    <figure className="pl-app-sheet">
+    <figure>
       <div className="pl-app-layer">
         <label htmlFor={`${id}-layer`}>高度层 y</label>
         {height === 1 ? (

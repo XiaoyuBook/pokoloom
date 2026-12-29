@@ -51,6 +51,8 @@ export interface WorkspaceState extends EditorState {
   notices: Partial<Record<FileKind | "save" | "new" | "pack", Notice>>;
   /** 岛上有没写入文件的改动。 */
   unsaved: boolean;
+  /** 现在这份蓝图上次保存的时刻。打开的文件不知道是什么时候存的，为 null。 */
+  savedAt: Date | null;
   syncUncertain: boolean;
   question: UnsavedQuestion | null;
   assetPack: AssetPackSource | null;
@@ -76,13 +78,14 @@ const crashed = (error: unknown) => ({ type: "crashed", detail: String(error) })
 const never = () => () => {};
 
 /**
- * 当前打开的素材目录、蓝图和编辑会话。所有页面共用这一份：
+ * 当前打开的素材目录、蓝图和编辑会话。岛、票签和信纸共用这一份：
  * 已保存的内容以 Rust 端为准，会话里只多出还没保存的改动。
  */
 export function useWorkspace(): WorkspaceState {
   const [available] = useState(hasBackend);
   const [workspace, setWorkspace] = useState(EMPTY);
   const [editor, setEditor] = useState<EditorState>({ session: null, blocked: null });
+  const [savedAt, setSavedAt] = useState<Date | null>(null);
   const [busy, setBusy] = useState<WorkspaceState["busy"]>(available ? "start" : null);
   const [notices, setNotices] = useState<WorkspaceState["notices"]>({});
   const [question, setQuestion] = useState<UnsavedQuestion | null>(null);
@@ -140,6 +143,7 @@ export function useWorkspace(): WorkspaceState {
       shown = { catalog: workspace.catalog !== null, blueprint: workspace.blueprint !== null };
       setWorkspace(workspace);
       setEditor(state ?? startEditing(editor));
+      setSavedAt(null);
       note({ save: undefined, new: undefined });
     };
 
@@ -152,6 +156,7 @@ export function useWorkspace(): WorkspaceState {
       if (outcome.status === "failed") return { type: "failed", failure: outcome.failure };
       if (outcome.status === "cancelled") return CANCELLED;
       setWorkspace(outcome.workspace);
+      setSavedAt(new Date());
       note({ save: undefined });
       // 等待期间又改过的内容不在这份文件里。
       if (session.state.revision === revision) session.markExported();
@@ -374,6 +379,7 @@ export function useWorkspace(): WorkspaceState {
     busy,
     notices,
     unsaved,
+    savedAt,
     syncUncertain,
     question,
     assetPack,

@@ -4,6 +4,7 @@ import { emit } from "@tauri-apps/api/event";
 import { act, cleanup, createEvent, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import { CaptureController } from "./api";
 import type { CaptureView } from "./api";
 // 由 Rust 测试生成，见 src-tauri/tests/workspace.rs。
 import furniture from "./api/fixtures/furniture.json";
@@ -305,6 +306,33 @@ describe("互换", () => {
     expect(screen.getByText("4 件")).toBeTruthy();
   });
 
+  it("键盘归主机时按 F 是在操作主机，小图和信纸就不提它", async () => {
+    const backend = await boot({ live: true, linked: true });
+    const paper = await openLetter("picture");
+    const says = () => [flip()!.title, within(paper).getByText(/互换。$/).textContent];
+    const both = ["互换（F）", "点小图，或者按 F，岛和游戏画面就互换。"];
+    expect(says()).toEqual(both);
+    await backend.pushPad({ open: true, grab: "keys" });
+    expect(says()).toEqual(["互换", "点小图，岛和游戏画面就互换。"]);
+    await backend.pushPad({ grab: "paused" });
+    expect(says()).toEqual(both);
+  });
+
+  it("小图占着右上角多大一块，告诉了编辑器；收起来就只占一条边", async () => {
+    await boot({ live: true });
+    const stage = document.querySelector<HTMLElement>(".pl-app-stage")!;
+    const width = () => parseFloat(stage.style.getPropertyValue("--pl-keep-corner"));
+    const full = width();
+    expect(full).toBeGreaterThan(200);
+    await userEvent.click(button("收起游戏画面的小图"));
+    expect(width()).toBeLessThan(60);
+    await userEvent.click(button("拿出游戏画面的小图"));
+    expect(width()).toBe(full);
+    // 看游戏时，岛的镜头不动，占着的地方也不变。
+    await swap();
+    expect(width()).toBe(full);
+  });
+
   it("收起小图后点不到互换，F 仍能换；岛和游戏各记各的", async () => {
     await boot({ live: true });
     await userEvent.click(button("收起游戏画面的小图"));
@@ -321,6 +349,22 @@ describe("互换", () => {
     await userEvent.click(button("拿出游戏画面的小图"));
     await userEvent.click(button("让游戏画面做主角"));
     expect(lead()).toBe("game");
+  });
+
+  it("收起小图后停止采集，「贴邮票处」不会还缩在窗口边上；再连上时，画面也不用先拿出来", async () => {
+    await boot({ live: true });
+    const change = (patch: Partial<CaptureView>) => act(() => emit("capture", { ...LIVE, ...patch }));
+    const end = (version: number) => change({ version, phase: "idle", source: null });
+    const slot = () => button(/^贴邮票处/).style.cssText;
+    await userEvent.click(button("收起游戏画面的小图"));
+    await end(2);
+    const after = slot();
+    await change({ version: 3, generation: 2 });
+    expect(button("收起游戏画面的小图")).toBeTruthy();
+    expect(flip()).not.toBeNull();
+    // 没有收起过时，空位在哪里，就该在哪里。
+    await end(4);
+    expect(after).toBe(slot());
   });
 
   describe("动画还没播完时", () => {
@@ -345,6 +389,20 @@ describe("互换", () => {
           for (const finish of playing) finish();
         });
     }
+
+    it("还没画界面就知道正在采集，小图照样贴上来，贴住时四周弹出短线", async () => {
+      const finish = slowMotion();
+      const backend = new FakeBackend();
+      backend.replies.capture_state = () => LIVE;
+      backend.replies.capture_frame = () => new Promise(() => {});
+      const capture = new CaptureController();
+      await waitFor(() => expect(capture.getState().view.phase).toBe("live"));
+      launch(undefined, capture);
+      const knock = () => document.querySelector(".pl-app-stage > .pl-app-knock");
+      await waitFor(() => expect(knock()).not.toBeNull());
+      await finish();
+      expect(knock()).toBeNull();
+    });
 
     it.each([
       [5, "game", "让blueprint_rotating_furniture做主角"],
@@ -673,15 +731,20 @@ describe("急停", () => {
     const backend = await boot({ linked: true });
     const { promise, resolve } = Promise.withResolvers<void>();
     backend.replies.gamepad_ended = () => promise.then(answer);
+    // 小票签上放不下邮戳时写的两个字，看游戏时就有。
+    await swap();
+    const word = () => ticket("device").querySelector(".pl-app-ticket-word")!.textContent;
     await userEvent.click(stop());
     expect(stop().textContent).toBe("急停正在发送");
+    expect(word()).toBe("稍候");
     expect(results()).toHaveLength(1);
     expect(results()[0]!.textContent).toMatch(/^急停：正在等待设备回应.*还不能确定按键已松开/);
     await act(async () => resolve());
     expect(results()).toHaveLength(1);
     expect(results()[0]!.textContent).toMatch(words);
-    // 按钮上的字，也不能比字条说得更肯定。
+    // 按钮和票签上的字，也不能比字条说得更肯定。
     expect(stop().textContent).toBe(`急停${brief}可再按`);
+    expect(word()).toBe("停用");
   });
 
   it("说明收成一行后，再急停一次会重新展开", async () => {
@@ -920,7 +983,7 @@ describe("输入设备", () => {
     expect(client.getState().connection).toBe("connected");
     expect(within(screen.getByLabelText("设备状态")).getByText(/已连接.*模拟设备/)).toBeTruthy();
     await userEvent.click(stop());
-    expect(await screen.findByText("急停：无法确认是否松键")).toBeTruthy();
+    expect(await screen.findByText("「模拟设备」急停：无法确认是否松键")).toBeTruthy();
     expect(client.getState().connection).toBe("stopped");
     await openLetter("device");
     expect(screen.getAllByText(/无法确认是否松键/)).toHaveLength(1);

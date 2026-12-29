@@ -215,6 +215,8 @@ describe("选来源", () => {
     await finish(openLetter("picture"));
     const source = screen.getByRole<HTMLButtonElement>("button", { name: /窗口投影（秘密场景）/ });
     expect(source.disabled).toBe(false);
+    // 名字太长写不下时，全名在提示里。
+    expect(source.title).toMatch(/窗口投影（秘密场景）$/);
     expect(screen.getByText(/没能列出采集卡/)).toBeTruthy();
     await pass(1000);
     expect(backend.started).toEqual([]);
@@ -290,6 +292,23 @@ describe("选来源", () => {
     expect(within(letter()!).queryByRole("alert")).toBeNull();
     await click(/窗口投影/);
     expect(backend.started).toEqual([1]);
+  });
+
+  it("一个来源也没列出来时说明原因，不会一直写着「正在查找」；再刷新就能选", async () => {
+    const list = backend.replies.capture_sources!;
+    backend.replies.capture_sources = () => {
+      throw "internal";
+    };
+    await show();
+    await finish(openLetter("picture"));
+    expect(within(letter()!).getByRole("alert")).toBeTruthy();
+    expect(letter()!.textContent).not.toContain("正在查找");
+    expect(letter()!.textContent).toContain("没有列出来源");
+    backend.replies.capture_sources = list;
+    await click("刷新来源");
+    expect(within(letter()!).queryByRole("alert")).toBeNull();
+    expect(letter()!.textContent).not.toContain("没有列出来源");
+    expect(screen.getByRole("button", { name: /窗口投影/ })).toBeTruthy();
   });
 
   it("查不到投影窗口属于哪个程序时，说明要用相同权限运行", async () => {
@@ -464,7 +483,7 @@ describe("取画面", () => {
     expect(drawn).toBe(1);
 
     await backend.live("directShow");
-    expect(state()).toBe("正在采集");
+    expect(state()).toBe("正在载入画面");
     expect(within(cover()).getByText("正在载入画面")).toBeTruthy();
     expect(backend.asked[2]).toMatchObject({ generation: 2, after: 0 });
   });
@@ -523,6 +542,24 @@ describe("取画面", () => {
 });
 
 describe.each(LEADS)("新旧：游戏画面%s", (_, who) => {
+  it("第一帧画出来之前，哪里都不说正在采集或实时", async () => {
+    await operate(who);
+    await finish(openLetter("picture"));
+    await backend.live();
+    await pass(1000, () => {
+      expect(state()).toBe("正在载入画面");
+      expect(within(cover()).getByText("正在载入画面")).toBeTruthy();
+      expect(within(letter()!).getByText("正在载入画面")).toBeTruthy();
+      expect(document.body.textContent).not.toMatch(/正在采集|实时|帧\/秒/);
+    });
+    // 问的时候还没有，再问一次才有。
+    await answer(EMPTY);
+    await pass(150);
+    await answer(frame(1));
+    await pass(250);
+    expectLive();
+  });
+
   it("传输卡住超过 1 秒就压暗画面，三处一致地说明，即使后端仍说正常；有了新画面才恢复", async () => {
     await play(who);
     await finish(openLetter("picture"));
@@ -733,18 +770,36 @@ it("打开和等首帧用了很久，刚出画面时不说显示不出来", asyn
   });
 });
 
-it("画面一直在来时始终是实时，写明每秒几帧和最长间隔", async () => {
-  await play();
+it.each(LEADS)("游戏画面%s，一直在来就始终是实时，信纸里写明每秒几帧和最长间隔，停了就不写", async (_, who) => {
+  await play(who);
+  await finish(openLetter("picture"));
+  const rate = () => within(letter()!).queryByText(/帧\/秒/)?.textContent;
   for (let seq = 2; seq <= 30; seq++) {
     await pass(100, expectLive);
     await answer(frame(seq));
   }
   await pass(250);
-  expect(game().getByTitle("最长间隔 100 毫秒").textContent).toBe("10帧/秒");
+  expect(rate()).toBe("10 帧/秒，最长间隔 100 毫秒");
+  if (who === "island") expect(game().getByText("帧/秒").parentElement!.textContent).toBe("10帧/秒");
   await pass(150);
   await answer(frame(31));
   await pass(250);
-  expect(game().getByTitle("最长间隔 400 毫秒")).toBeTruthy();
+  expect(rate()).toMatch(/最长间隔 400 毫秒$/);
+  await pass(1000);
+  expectStopped();
+  expect(rate()).toBeUndefined();
+});
+
+it("游戏做主角时，底下那行写着键位；键盘在电脑这边，用不着键位时，写帧率和最长间隔", async () => {
+  await play("game");
+  await pass(100);
+  await answer(frame(2));
+  await pass(250);
+  expect(foot()).toContain("左摇杆");
+  expect(foot()).not.toContain("帧/秒");
+  await backend.pushPad({ grab: "paused" });
+  expect(foot()).not.toContain("左摇杆");
+  expect(foot()).toMatch(/\d+ 帧\/秒，最长间隔 \d+ 毫秒$/);
 });
 
 it("画面来得忽快忽慢、忽新忽旧时，只要有一处说正常，画面就是 1.25 秒内采集的", async () => {

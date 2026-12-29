@@ -1,3 +1,4 @@
+import type { EditorSession } from "@pokoloom/island-editor/core";
 import { useIconPack } from "@pokoloom/island-editor/icons";
 import type { IconPack } from "@pokoloom/island-editor/icons";
 import { Numeral } from "@pokoloom/island-editor/paper";
@@ -26,8 +27,9 @@ interface Props {
 export function PlanLetter({ files, title, onOpen, onClose }: Props) {
   const { session, blocked, busy, unsaved, workspace, available, notices } = files;
   const { catalog, blueprint } = workspace;
-  const [asked, setAsked] = useState(false);
-  const creating = asked && session !== null;
+  /** 点「新建」时岛上的那一份。它换成了别的，表单就收起来，不会过一会儿又自己出来。 */
+  const [asked, setAsked] = useState<EditorSession | null>(null);
+  const creating = session !== null && asked === session;
   const pieces = usePieces(session);
   const idle = !available || busy !== null;
   return (
@@ -61,17 +63,19 @@ export function PlanLetter({ files, title, onOpen, onClose }: Props) {
           <Suspense>
             <NewPlanForm
               session={session}
-              onCreate={(plan) => {
-                void files.newPlan(plan).then((notice) => notice || setAsked(false));
-              }}
-              onCancel={() => setAsked(false)}
+              onCreate={(plan) => void files.newPlan(plan)}
+              onCancel={() => setAsked(null)}
             >
               现在这份会关掉。有没保存的改动时，会先问你。
             </NewPlanForm>
           </Suspense>
         ) : (
           <>
-            {blueprint && catalog && blocked && <Blocked name={blueprint.fileName} reason={blocked} />}
+            {blueprint && blocked && (
+              <Problem title="这份蓝图不能在岛上编辑" name={blueprint.fileName} reason={blocked}>
+                仍可查看内容和校验结果。要继续编辑，请换用匹配的素材目录、换一份蓝图，或新建规划。
+              </Problem>
+            )}
             <div className="pl-app-actions">
               {session && (
                 <button type="button" className="pl-button pl-primary" disabled={idle} onClick={() => void files.save()}>
@@ -83,7 +87,7 @@ export function PlanLetter({ files, title, onOpen, onClose }: Props) {
                   type="button"
                   className="pl-button"
                   disabled={idle}
-                  onClick={() => (session ? setAsked(true) : void files.newPlan())}
+                  onClick={() => (session ? setAsked(session) : void files.newPlan())}
                 >
                   新建
                 </button>
@@ -99,6 +103,11 @@ export function PlanLetter({ files, title, onOpen, onClose }: Props) {
           <NoticeView notice={notices.new} what="没有新建" />
         </div>
       </Fold>
+      {session && !blueprint && (
+        <Fold title="校验">
+          <p className="pl-app-hint">保存成文件后，这里会有校验结果、平面图和材料数量。</p>
+        </Fold>
+      )}
       {blueprint && (
         <Fold title="校验">
           <p>
@@ -123,9 +132,14 @@ export function PlanLetter({ files, title, onOpen, onClose }: Props) {
 
 /** 还没有素材目录时排在最前面：没有它，别的都做不了。 */
 function CatalogFold({ files, onOpen }: { files: WorkspaceState; onOpen: (paper: PaperId) => void }) {
-  const { catalog } = files.workspace;
+  const { catalog, blueprint } = files.workspace;
   return (
     <Fold title="素材目录">
+      {catalog && !blueprint && files.blocked && (
+        <Problem title="这份素材目录不能用来规划" name={catalog.fileName} reason={files.blocked}>
+          请换一份素材目录。
+        </Problem>
+      )}
       {catalog ? (
         <p>
           <span className="pl-app-file">{catalog.fileName}</span>，{count(catalog.entries.length)} 个条目。
@@ -134,9 +148,7 @@ function CatalogFold({ files, onOpen }: { files: WorkspaceState; onOpen: (paper:
           </button>
         </p>
       ) : (
-        <p>
-          {files.blocked ?? "先打开素材目录，才知道有哪些物件、各占几格。打开后可以新建规划，或编辑已有的蓝图。"}
-        </p>
+        <p>先打开素材目录，才知道有哪些物件、各占几格。打开后可以新建规划，或编辑已有的蓝图。</p>
       )}
       <FileOpener kind="catalog" files={files} />
       <NoticeView notice={files.restoreFailed} what="没有恢复上次打开的内容" />
@@ -144,16 +156,17 @@ function CatalogFold({ files, onOpen }: { files: WorkspaceState; onOpen: (paper:
   );
 }
 
-function Blocked({ name, reason }: { name: string; reason: string }) {
+/** 文件打开了，但不能用来编辑：是哪一份、为什么、接下来怎么办。 */
+function Problem({ title, name, reason, children }: { title: string; name: string; reason: string; children: string }) {
   return (
     <div className="pl-app-problem">
       <p>
-        <strong>这份蓝图不能在岛上编辑</strong>
+        <strong>{title}</strong>
       </p>
       <p>
         <span className="pl-app-file">{name}</span>：{reason}
       </p>
-      <p>仍可查看内容和校验结果。要继续编辑，请换用匹配的素材目录、换一份蓝图，或新建规划。</p>
+      <p>{children}</p>
     </div>
   );
 }
@@ -169,7 +182,7 @@ function Pack({ files }: { files: WorkspaceState }) {
 
 function PackStatus({ pack }: { pack: IconPack }) {
   if (pack.status === "none") {
-    return <p className="pl-app-hint">提供图标、贴图或模型，只在本机读取。不选也能使用全部功能。</p>;
+    return <p className="pl-app-hint">实验功能：换上自己的图标、贴图或模型，只在本机读取。不选也能使用全部功能。</p>;
   }
   if (pack.status === "loading") return <p className="pl-app-hint">正在读取素材包…</p>;
   if (pack.status === "failed") return <p>素材包没有载入：{pack.message}。</p>;

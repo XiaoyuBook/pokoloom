@@ -141,6 +141,21 @@ describe("小图", () => {
       return !(fits && scale > 0 && scale < 1) && `铺满 ${box.width}×${box.height}，缩到 ${card.width}×${card.height}，比例 ${scale}`;
     });
   });
+  // 伸到小图外面的那一截，会盖住旁边的按钮。
+  it("写不下「画面已停」的全文时只留结论，不会写到小图外面", () => {
+    const css = readFileSync("src/stage/stage.css", "utf8");
+    const numbers = (rule: RegExp) => rule.exec(css)!.slice(1).map(Number) as [number, number, number];
+    const [, side] = numbers(/\[data-small\] \.pl-app-card-word \{\s*padding: (\d+)px (\d+)px;/);
+    const [above, beside, under] = numbers(/\[data-small\] \.pl-app-card-word\[data-old\] p \{\s*padding: (\d+)px (\d+)px (\d+)px;/);
+    const [brief] = numbers(/@container pl-app-word \(width < (\d+)px\) \{[^@]*\.pl-app-card-word span \{\s*display: none;/);
+    const [, detail] = /title: "画面已停",\s*detail: "([^"]+)"/.exec(readFileSync("src/stage/Game.tsx", "utf8"))!;
+    const whole = open.filter(({ lead, layout: { card } }) => lead === "island" && card.width - side * 2 >= brief);
+    everywhere(whole, ({ layout: { card } }) => {
+      const lines = Math.ceil((detail!.length * 12) / (card.width - side * 2 - beside * 2));
+      const height = above + 15 * 1.4 + lines * 12 * 1.45 + under;
+      return height > card.height && `说明高 ${height.toFixed(1)}，小图只有 ${card.height.toFixed(1)}`;
+    });
+  });
   it("旁边或下面放得下，就不挡游戏画面", () => {
     everywhere(open, (scene) => {
       const { window, lead, layout } = scene;
@@ -152,18 +167,100 @@ describe("小图", () => {
       return (beside || below) && `${beside ? "旁边" : "下面"}放得下，却挡住了画面`;
     });
   });
-  // 急停之后要看着游戏画面核对，字条不能盖住它。
-  it("急停的字条排在小图左边，窄窗口里排在下面，不盖住它", () => {
-    const stage = readFileSync("src/stage/stage.css", "utf8");
-    const [least, share, most] = /--shot: clamp\((\d+)px, (\d+)vw, (\d+)px\)/.exec(stage)!.slice(1).map(Number);
-    const rim = Number(/--card: calc\(var\(--shot\) \+ (\d+)px\)/.exec(stage)![1]);
-    const under = Number(/top: calc\(var\(--shot\) \* 9 \/ 16 \+ (\d+)px\)/.exec(style.textContent!)![1]);
-    everywhere(open, ({ window, lead, layout: { paper } }) => {
-      if (lead !== "island") return null;
-      const shot = Math.min(most!, Math.max(least!, (window.width * share!) / 100));
-      return window.width <= 759
-        ? bottom(paper) > (shot * 9) / 16 + under && "字条在小图下面，仍盖住了它"
-        : paper.width > shot + rim + 0.01 && `样式表里的小图宽 ${shot + rim}，实际宽 ${paper.width}`;
+});
+
+describe("急停的字条", () => {
+  const sheets = document.createElement("style");
+  // 换成自定义属性，jsdom 才会原样留着 min()、clamp() 这样的写法。
+  sheets.textContent = ["stage/stage", "desk/desk", "letters/letters"]
+    .map((name) => readFileSync(`src/${name}.css`, "utf8"))
+    .join("\n")
+    .replace(/(?<=[;{]\s*)(top|right|bottom|left|width|max-height)(?=\s*:)/g, "--$1");
+  document.head.append(sheets);
+  interface Rule {
+    readonly selector: string;
+    readonly media: string;
+    readonly style: CSSStyleDeclaration;
+  }
+  const list = (found: CSSRuleList, within = ""): Rule[] =>
+    [...found].flatMap((rule) => {
+      const { selectorText: selector, style, media, cssRules } = rule as CSSStyleRule & CSSMediaRule;
+      return media ? list(cssRules, media.mediaText) : selector ? [{ selector, media: within, style }] : [];
+    });
+  const rules = list(sheets.sheet!.cssRules);
+  const applies = (media: string, width: number) =>
+    media === "" ||
+    media.split(" and ").every((one) => {
+      const [, side, limit] = /^\((min|max)-width: (\d+)px\)$/.exec(one) ?? [];
+      return side === "min" ? width >= Number(limit) : side === "max" && width <= Number(limit);
+    });
+  const weight = ({ selector }: Rule) => selector.match(/[.[]/g)?.length ?? 0;
+  /** 照着样式表算：这个元素的这一项在窗口里是多少像素。没有写时为 null。 */
+  function length(element: Element, property: string, { width, height }: Size): number | null {
+    const written = (at: Element | null, name: string): string | undefined => {
+      const ours = rules.filter(
+        ({ selector, media, style }) => style.getPropertyValue(name) !== "" && applies(media, width) && at!.matches(selector),
+      );
+      return ours.sort((a, b) => weight(a) - weight(b)).at(-1)?.style.getPropertyValue(name);
+    };
+    const inherited = (at: Element | null, name: string): string => written(at, name) ?? inherited(at!.parentElement, name);
+    const expand = (text: string): string => text.replace(/var\((--[\w-]+)\)/g, (_, name) => `(${expand(inherited(element, name))})`);
+    const value = written(element, `--${property}`);
+    if (value === undefined || value === "auto" || value === "none") return null;
+    const units: Record<string, number> = { px: 1, vw: width / 100, vh: height / 100 };
+    const sum = expand(value)
+      .replace(/([\d.]+)(px|vw|vh)/g, (_, amount, unit) => String(Number(amount) * units[unit]!))
+      .replace(/\bcalc\(/g, "(")
+      .replace(/\b(min|max)\(/g, "Math.$1(");
+    const clamp = (least: number, wanted: number, most: number) => Math.min(most, Math.max(least, wanted));
+    return new Function("clamp", `return ${sum}`)(clamp) as number;
+  }
+
+  /** 文字折成几行这里算不出来，是在浏览器里量的：说明最长的字条，和内容最少的信纸。 */
+  const SLIP = 112;
+  const SHORT = 194;
+  const windows = [420, 479, 480, 559, 560, 759, 760, 899, 900, 1039, 1040, 1199, 1200, 1280, 1366, 1536, 1920, 2560, 3840].flatMap(
+    (width) => [520, 640, 800, 1080, 2160].map((height) => ({ width, height })),
+  );
+  const papers = ["没有", "普通", "大张"] as const;
+  /** 逐个窗口检查，列出头几个不成立的。 */
+  function check(paper: (typeof papers)[number], wrong: (at: { window: Size; lead: Lead; slip: Box; letter: Element | null }) => string | null) {
+    const found = (["island", "game"] as const).flatMap((lead) => {
+      document.body.innerHTML = `<div class="pl-app" data-lead="${lead}"><div class="pl-app-desktop">${
+        paper === "没有" ? "" : `<section class="pl-app-letter"${paper === "大张" ? " data-wide" : ""}></section>`
+      }<nav class="pl-app-desk"${lead === "game" ? " data-small" : ""}></nav></div><div class="pl-app-slips"></div></div>`;
+      const [slips, letter] = [document.querySelector(".pl-app-slips")!, document.querySelector(".pl-app-letter")];
+      return windows.flatMap((window) => {
+        const [top, width] = [length(slips, "top", window), length(slips, "width", window)!];
+        const slip = {
+          x: window.width - length(slips, "right", window)! - width,
+          y: top ?? window.height - length(slips, "bottom", window)! - SLIP,
+          width,
+          height: SLIP,
+        };
+        const what =
+          (slip.x < 0 ? "伸到窗口外面" : null) ??
+          overlap(slip, corner({ window, lead, tucked: false, layout: arrange(window, lead) }).急停) ??
+          wrong({ window, lead, slip, letter });
+        return what ? [`${window.width}×${window.height}，${lead} 做主角：${what}`] : [];
+      });
+    });
+    document.body.replaceChildren();
+    expect(found).toEqual([]);
+  }
+
+  // 急停之后要看着游戏画面核对。
+  it("平时不盖住小图里的游戏画面，也不盖住急停", () => {
+    check("没有", ({ window, lead, slip }) => (lead === "island" ? overlap(slip, arrange(window, lead).paper) : null));
+  });
+  it.each(["普通", "大张"] as const)("打开%s信纸时，也不盖住信纸上的「收起」", (paper) => {
+    check(paper, ({ window, slip, letter }) => {
+      const [width, top, most] = [length(letter!, "width", window)!, length(letter!, "top", window), length(letter!, "max-height", window)];
+      const foot = window.height - length(letter!, "bottom", window)!;
+      // 长短不一的信纸，底边都在同一个地方。
+      const tops = top === null ? [foot - SHORT, foot - Math.max(SHORT, most! / 2), foot - most!] : [top];
+      const x = length(letter!, "left", window)! + width - 100;
+      return tops.map((y) => overlap(slip, { x, y, width: 100, height: 40 })).find((one) => one !== null) ?? null;
     });
   });
 });

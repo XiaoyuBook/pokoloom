@@ -1,5 +1,5 @@
 import { Icon, Wordmark } from "@pokoloom/island-editor/paper";
-import { createContext, use, useLayoutEffect, useMemo, useRef, useState } from "react";
+import { createContext, use, useCallback, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { CSSProperties, MouseEvent, ReactNode, RefObject } from "react";
 import { PAPER, PEEK, RIM, arrange, other, paperOf } from "./layout";
 import type { Lead, Size, StageLayout } from "./layout";
@@ -12,9 +12,12 @@ interface StageValue {
   readonly moving: boolean;
   /** 小图收到了窗口边上。 */
   readonly tucked: boolean;
+  /** 此刻按 F 能不能互换。 */
+  readonly shortcut: boolean;
   readonly onSwap: () => void;
   readonly onTuck: () => void;
-  readonly root: RefObject<HTMLDivElement | null>;
+  /** 游戏画面撤走了。 */
+  readonly onPeel: () => void;
   readonly cards: RefObject<Partial<Record<Lead, HTMLElement | null>>>;
 }
 const StageContext = createContext<StageValue | null>(null);
@@ -22,12 +25,13 @@ export const useStage = (): StageValue => use(StageContext)!;
 
 interface StageProps {
   lead: Lead;
+  shortcut: boolean;
   onSwap: () => void;
   children: ReactNode;
 }
 
-/** 铺满窗口的主角，和贴在右上角的另一张画面。两张一直都在，互换时只改位置和大小。 */
-export function Stage({ lead, onSwap, children }: StageProps) {
+/** 铺满窗口的主角，和缩成邮票贴在一边的另一张画面。两张一直都在，互换时只改位置和大小。 */
+export function Stage({ lead, shortcut, onSwap, children }: StageProps) {
   const root = useRef<HTMLDivElement>(null);
   const cards = useRef<Partial<Record<Lead, HTMLElement | null>>>({});
   const size = useSize(root);
@@ -38,9 +42,13 @@ export function Stage({ lead, onSwap, children }: StageProps) {
   // 谁做主角时要不要收起小图，分开记：看游戏时收起的岛，换回来再换过去，仍是收起的。
   const [tucks, setTucks] = useState<Readonly<Record<Lead, boolean>>>({ island: false, game: false });
   const tucked = tucks[lead];
+  // 撤走之后不再算收起：「贴邮票处」要整个看得见，再连上时也能直接看到画面。
+  const onPeel = useCallback(() => setTucks((now) => (now.island ? { ...now, island: false } : now)), []);
   const layout = useMemo(() => arrange(size, lead, tucked), [size, lead, tucked]);
   // 岛的右上角始终给小图留着地方，互换前后镜头才不会动。
   const { paper } = useMemo(() => arrange(size, "island"), [size]);
+  // 收起来就只露一条边，底下的地名和箭头又看得到了。
+  const corner = useMemo(() => size.width - arrange(size, "island", tucks.island).paper.x, [size, tucks.island]);
 
   useLayoutEffect(() => {
     if (!turn.moving) return;
@@ -60,14 +68,16 @@ export function Stage({ lead, onSwap, children }: StageProps) {
       const card = cards.current[other(lead)];
       if (card) playSlide(card, layout.card.x - arrange(size, lead, !tucked).card.x);
     };
-    return { lead, layout, moving, tucked, onSwap, onTuck, root, cards };
-  }, [size, lead, layout, moving, tucked, onSwap]);
+    return { lead, layout, moving, tucked, shortcut, onSwap, onTuck, onPeel, cards };
+  }, [size, lead, layout, moving, tucked, shortcut, onSwap, onPeel]);
   return (
     <div
       ref={root}
       className="pl-app-stage"
       data-narrow={layout.narrow || undefined}
-      style={{ "--pl-keep-top": `${paper.y + paper.height + 12}px` } as CSSProperties}
+      style={
+        { "--pl-keep-top": `${paper.y + paper.height + 12}px`, "--pl-keep-corner": `${corner}px` } as CSSProperties
+      }
     >
       <StageContext value={value}>{children}</StageContext>
     </div>
@@ -109,7 +119,7 @@ interface CardProps {
 
 /** 一张画面。做主角时铺满；缩小后露出四周的纸，成了一枚邮票。 */
 export function Card({ id, name, value, cover, mark, children }: CardProps) {
-  const { lead, layout, moving, tucked, onSwap, onTuck, root, cards } = useStage();
+  const { lead, layout, moving, tucked, shortcut, onSwap, onTuck, onPeel, cards } = useStage();
   const { edge, tab, caption } = PAPER;
   const small = lead !== id;
   const box = layout.full[id];
@@ -126,11 +136,11 @@ export function Card({ id, name, value, cover, mark, children }: CardProps) {
   useLayoutEffect(() => {
     cards.current[id] = element.current;
     // 岛一直都在；游戏画面在连上采集之后才贴上来。
-    const cancel =
-      id === "game" && lead !== id ? playPaste(root.current!, element.current!, layout, scale) : undefined;
+    const cancel = id === "game" && lead !== id ? playPaste(element.current!, layout, scale) : undefined;
     return () => {
       cards.current[id] = null;
       cancel?.();
+      if (id === "game") onPeel();
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
@@ -198,7 +208,7 @@ export function Card({ id, name, value, cover, mark, children }: CardProps) {
             className="pl-app-card-flip"
             style={{ left: -edge, top: -edge, width: paper.width, height: paper.height }}
             aria-label={`让${name}做主角`}
-            title="互换（F）"
+            title={shortcut ? "互换（F）" : "互换"}
             onClick={flip}
           />
         )}

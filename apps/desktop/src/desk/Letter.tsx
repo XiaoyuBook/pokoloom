@@ -52,6 +52,18 @@ export function Letter({ from, title, cover, wide = false, steady = false, onClo
     };
   }, [opener, from]);
 
+  // 刚按过的按钮常常随内容一起换掉。焦点留在信纸上，键盘才能从这里接着走。
+  const inside = useRef(false);
+  useEffect(() => {
+    const element = paper.current!;
+    const watch = new MutationObserver(() => {
+      const { activeElement } = document;
+      if (inside.current && (activeElement === null || activeElement === document.body)) element.focus({ preventScroll: true });
+    });
+    watch.observe(element, { childList: true, subtree: true });
+    return () => watch.disconnect();
+  }, []);
+
   // 里面的东西先处理：正在等按键、正在确认时，Esc 只取消那一件事，按住不放也一样。
   const onKeyDown = (event: KeyboardEvent) => {
     if (event.key !== "Escape" || event.repeat || event.defaultPrevented) return;
@@ -68,6 +80,13 @@ export function Letter({ from, title, cover, wide = false, steady = false, onClo
       aria-labelledby={id}
       tabIndex={-1}
       onKeyDown={onKeyDown}
+      onFocus={() => {
+        inside.current = true;
+      }}
+      // 焦点所在的按钮被拿掉时，React 不报告失去焦点；报告了的，是用户自己移走的。
+      onBlur={() => {
+        inside.current = false;
+      }}
     >
       <header className="pl-fold pl-app-letter-cover" data-tone={TONES[from]}>
         <div>

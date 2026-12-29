@@ -2,7 +2,6 @@ import { EditorSession, readCatalog } from "@pokoloom/island-editor/core";
 import type { GamepadSession } from "@pokoloom/virtual-gamepad";
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import type { ReactNode, SyntheticEvent } from "react";
-import { isCapturing } from "./api";
 import type { CaptureController, DeviceController, PadController } from "./api";
 import { UnsavedDialog } from "./components/UnsavedDialog";
 import { describeCapture } from "./components/capture";
@@ -65,9 +64,11 @@ export function App({ gamepad, devices, pad, capture }: Props) {
   const pauseToType = ({ target }: SyntheticEvent) => {
     if (isTextField(target)) pad.typing();
   };
-  // 单击画面就开始操作，与单击浮窗相同。画面停了就看不到主机在做什么，那时不能一点就把键盘交出去。
+  // 单击画面就开始操作，与单击浮窗相同。看不到主机此刻在做什么时，不能一点就把键盘交出去。
   const picture = useSyncExternalStore(capture.subscribe, capture.getState);
-  const watching = isCapturing(picture.view) && describeCapture(picture).state !== "stalled";
+  const watching = describeCapture(picture).state === "connected";
+  // 键盘归主机时，按 F 是在操作主机。
+  const shortcut = !padOpen || grab === "paused";
   const wanted = mode === "pointer" ? "all" : "keys";
   const click =
     watching && padOpen && view.ready && grab !== wanted
@@ -87,7 +88,7 @@ export function App({ gamepad, devices, pad, capture }: Props) {
         onClose={close}
       />
     ),
-    picture: <PictureLetter capture={capture} onClose={close} />,
+    picture: <PictureLetter capture={capture} shortcut={shortcut} onClose={close} />,
     device: (
       <DeviceLetter
         session={gamepad}
@@ -118,13 +119,20 @@ export function App({ gamepad, devices, pad, capture }: Props) {
     >
       <Hand gamepad={gamepad} pad={pad} asking={asking} onConnect={() => setPaper("device")} />
       <div className="pl-app-desktop" inert={asking}>
-        <Stage lead={lead} onSwap={swap}>
+        <Stage lead={lead} shortcut={shortcut} onSwap={swap}>
           <Island
             files={files}
             session={session}
             title={title}
             theme={theme}
-            emptyItems={
+            emptyItems={files.blocked ? (
+              <>
+                <p>{`打开的${blueprint ? "蓝图不能在岛上编辑" : "素材目录不能用来规划"}。这里铺的是一座示意小岛，没有物件可摆。`}</p>
+                <button type="button" className="pl-button pl-primary" onClick={() => setPaper("plan")}>
+                  看原因和办法
+                </button>
+              </>
+            ) : (
               <>
                 <p>有了素材目录，才知道有哪些物件、各占几格。</p>
                 <button
@@ -136,7 +144,7 @@ export function App({ gamepad, devices, pad, capture }: Props) {
                   打开素材目录
                 </button>
               </>
-            }
+            )}
           />
           <Game capture={capture} click={click} onConnect={() => setPaper("picture")} />
           <Foot gamepad={gamepad} pad={pad} capture={capture} mode={mode} hint={click?.hint} />

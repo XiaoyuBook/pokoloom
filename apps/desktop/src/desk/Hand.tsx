@@ -38,6 +38,7 @@ function PadButton({ gamepad, pad, onConnect }: Omit<Props, "asking">) {
   }, [opening]);
 
   const ready = available && state === "connected";
+  const simulated = view.controller.device?.simulated ?? false;
   const toggle = () => {
     if (open) pad.close();
     else if (ready) void pad.open();
@@ -60,11 +61,12 @@ function PadButton({ gamepad, pad, onConnect }: Omit<Props, "asking">) {
         className={open || ready ? "pl-app-pad pl-stamp" : "pl-app-pad pl-blank"}
         aria-pressed={open}
         disabled={opening}
-        title={
+        // 不用悬停提示：它会弹在旁边的急停上。
+        aria-description={
           open
             ? "关闭虚拟手柄（Esc）"
             : ready
-              ? "打开虚拟手柄，用键盘操作主机"
+              ? `打开虚拟手柄，${simulated ? "按键不会发到任何主机" : "用键盘操作主机"}`
               : available
                 ? "连上设备后，点一下就能操作主机"
                 : "浏览器里不能打开，需要桌面软件"

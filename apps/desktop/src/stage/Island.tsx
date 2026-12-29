@@ -14,7 +14,7 @@ interface Props {
   session: EditorSession | null;
   title: string;
   theme: Theme;
-  /** 没有素材目录时，物件列表的位置写什么。 */
+  /** 没有物件可摆时，物件列表的位置写什么。 */
   emptyItems: ReactNode;
 }
 

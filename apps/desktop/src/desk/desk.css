@@ -344,6 +344,8 @@
 
 /* 排在小图左边，不挡左上角的岛名和说明。 */
 .pl-app-slips {
+  /* 小图下面从哪里起有空。 */
+  --under: calc(var(--shot) * 9 / 16 + 68px);
   position: absolute;
   top: 16px;
   right: calc(var(--card) + 32px);
@@ -354,12 +356,36 @@
   width: clamp(240px, 100vw - var(--card) - 290px, 340px);
   pointer-events: none;
 }
+/* 游戏做主角时小图是岛，画幅和窗口一样，按它最高的时候算。 */
+[data-lead="game"] > .pl-app-slips {
+  --under: calc(27vh + 68px);
+}
 /* 窄窗口左右都没有地方，排到小图下面。急停之后要看游戏画面，不能盖住它。 */
 @media (max-width: 759px) {
   .pl-app-slips {
-    top: calc(var(--shot) * 9 / 16 + 68px);
+    top: var(--under);
     right: 16px;
     width: min(360px, 100vw - 32px);
+  }
+  /* 信纸有长有短，只有底边的位置是定的，所以靠着急停往上排。 */
+  .pl-app:has(.pl-app-letter) .pl-app-slips {
+    top: auto;
+    bottom: 100px;
+  }
+}
+/* 小图左边让信纸占了，也排到小图下面，信纸上的「收起」才点得到。 */
+@media (min-width: 760px) and (max-width: 1039px) {
+  .pl-app:has(.pl-app-letter) .pl-app-slips {
+    top: var(--under);
+    right: 16px;
+    width: var(--card);
+  }
+}
+@media (min-width: 1200px) {
+  .pl-app:has(.pl-app-letter[data-wide]) .pl-app-slips {
+    top: var(--under);
+    right: 16px;
+    width: var(--card);
   }
 }
 .pl-app-stop-result {
@@ -439,6 +465,16 @@
 .pl-app-ask .pl-fold:last-child {
   display: grid;
   gap: 14px;
+}
+/* 窄窗口里字条排在中间，会盖住询问里的按钮。两样一上一下分开。 */
+@media (max-width: 759px) {
+  .pl-app-overlay {
+    place-items: end center;
+  }
+  .pl-app:has(.pl-app-overlay) .pl-app-slips {
+    top: 16px;
+    bottom: auto;
+  }
 }
 
 /* 最窄的窗口里放不下图标和邮戳，只留状态和名字，给右下角让路。 */

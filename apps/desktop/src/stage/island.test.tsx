@@ -1,10 +1,11 @@
-import { EditorSession, vec } from "@pokoloom/island-editor/core";
+import { EditorSession, readCatalog, vec } from "@pokoloom/island-editor/core";
 import type { ControllerClient } from "@pokoloom/virtual-gamepad";
 import { MockControllerClient } from "@pokoloom/virtual-gamepad/mock";
 import { act, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import furnitureFile from "../../../../examples/blueprint_rotating_furniture.json";
+import catalogFile from "../../../../tools/catalog/samples/catalog.sample.json";
 import type { Snapshot, Workspace } from "../api";
 import furniture from "../api/fixtures/furniture.json";
 import mismatched from "../api/fixtures/mismatched-blueprint.json";
@@ -736,6 +737,22 @@ describe("小图和票签", () => {
     expect(ticket("plan").textContent).toBe("1件我的岛改动没保存");
     await swap();
     await check("改动没保存");
+  });
+
+  it("邮戳上的时间是这次真的存下来的时间；从文件里打开的，不说是什么时候存的", async () => {
+    // 示意小岛上的规划。在平台上时票签一直是小的，邮戳上只写得下「已存」。
+    const plan = EditorSession.island(readCatalog(catalogFile as never)).exportBlueprint();
+    const file = snapshot(furniture, JSON.parse(plan));
+    desktop(file, { save_blueprint: () => SAVED, open_blueprint: opened(file) });
+    await begin();
+    // 时间是画出来的数字，读不出字；上下两行说的是什么，看得出来。
+    expect(mark().textContent).toBe("已保存蓝图成文件");
+    await openLetter("plan");
+    await click("保存");
+    await waitFor(() => expect(mark().textContent).toBe("蓝图已保存"));
+    expect(mark().querySelector(".pl-postmark-band path")).not.toBeNull();
+    await click("换一份蓝图");
+    await waitFor(() => expect(mark().textContent).toBe("已保存蓝图成文件"));
   });
 
   it("蓝图票签跟着编辑走：改了就能保存，保存时写着正在保存，存好盖上邮戳", async () => {

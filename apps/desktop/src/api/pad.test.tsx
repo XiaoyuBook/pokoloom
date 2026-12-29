@@ -10,7 +10,7 @@ import { App } from "../App";
 import { FloatingPad } from "../components/FloatingPad";
 import padViews from "./fixtures/pad.json";
 import { EASYCON_LOST, EASYCON_READY, FakeBackend, KEYS, LOST, READY } from "../test/backend";
-import { lead, letter, openLetter, openSheet, swap } from "../test/desktop";
+import { film, lead, letter, openLetter, openSheet, swap, ticket } from "../test/desktop";
 import { CaptureController } from "./capture";
 import { DeviceController } from "./controller";
 import { PadController, PadOverlay } from "./pad";
@@ -76,7 +76,7 @@ describe("主窗口", () => {
   it("浏览器里打不开，点手柄时说明要用桌面软件；键位照样可以看和改", async () => {
     session = new GamepadSession(new DeviceController());
     render(<App gamepad={session} pad={new PadController()} capture={new CaptureController()} />);
-    expect(padButton().title).toMatch(/浏览器里不能打开/);
+    expect(padButton().getAttribute("aria-description")).toMatch(/浏览器里不能打开/);
     await userEvent.click(padButton());
     expect(within(letter()!).getByText("浮窗在浏览器里打不开，需要桌面软件。")).toBeTruthy();
     expect(isPressed(padButton())).toBe(false);
@@ -86,6 +86,19 @@ describe("主窗口", () => {
     await press("u");
     expect(button(/^A：/).textContent).toContain("U");
     expect(localStorage.getItem("pokoloom.pad")).toContain("KeyU");
+  });
+
+  it("手柄没有悬停提示，免得弹出来压住旁边的急停；说明只念给读屏软件", async () => {
+    await show(LOST);
+    const says = () => {
+      expect(padButton().title).toBe("");
+      return padButton().getAttribute("aria-description");
+    };
+    expect(says()).toBe("连上设备后，点一下就能操作主机");
+    await backend.ready();
+    expect(says()).toBe("打开虚拟手柄，用键盘操作主机");
+    await backend.pushPad({ open: true, grab: "keys" });
+    expect(says()).toBe("关闭虚拟手柄（Esc）");
   });
 
   it("连上设备后点一下手柄就打开；带上键位、大小和上次的位置，不会连开两次；开着时再点一下关闭", async () => {
@@ -291,11 +304,13 @@ describe("主窗口", () => {
     expect(changes).toBe(1);
   });
 
+  const LIVE: CaptureView = { version: 5, generation: 1, phase: "live", source: "obsWindow", error: null, unreleased: false };
+  const watching = () => waitFor(() => expect(ticket("picture").textContent).toContain("正在采集"));
+
   it("单击铺满的画面开始操作，已经在操作或还没打开时没有反应；单击小图只是互换", async () => {
-    // 后端说没有新的一帧。
-    await show(READY, { capture_frame: () => new ArrayBuffer(0) });
-    const capture: CaptureView = { version: 5, generation: 1, phase: "live", source: "obsWindow", error: null, unreleased: false };
-    await act(() => emit("capture", capture));
+    await show(READY, { capture_frame: film() });
+    await act(() => emit("capture", LIVE));
+    await watching();
     const picture = screen.getByLabelText("主机画面");
     await backend.pushPad({ open: true, grab: "paused" });
     expect(screen.queryByText(/^单击画面/)).toBeNull();
@@ -325,12 +340,12 @@ describe("主窗口", () => {
 
   // 这时底下写着「先不要继续操作」，看不到主机在做什么。
   it.each(["stalled", "failed"] as const)("画面停了（%s），单击它不会把键盘交给主机，恢复以后才行", async (phase) => {
-    await show(READY, { capture_frame: () => new ArrayBuffer(0) });
+    await show(READY, { capture_frame: film() });
     await backend.pushPad({ open: true, grab: "paused" });
-    let version = 1;
+    let version = 5;
     const enter = async (view: Partial<CaptureView>) => {
-      const capture = { version: ++version, generation: 1, source: "obsWindow", error: null, unreleased: false, ...view };
-      await act(() => emit("capture", capture));
+      await act(() => emit("capture", { ...LIVE, version: ++version, ...view }));
+      if (view.phase === "live") await watching();
       if (lead() === "island") await click("让游戏画面做主角");
       backend.calls.length = 0;
       fireEvent.click(screen.getByLabelText("主机画面"));
@@ -339,6 +354,17 @@ describe("主窗口", () => {
     expect(await enter({ phase: "live" })).toEqual([["pad_enter"], true]);
     expect(await enter({ phase, error: phase === "failed" ? "frames_stopped" : null })).toEqual([[], false]);
     expect(await enter({ phase: "live", generation: 2 })).toEqual([["pad_enter"], true]);
+  });
+
+  it("后端说有画面了，但第一帧还没画出来时，单击它也不会把键盘交给主机", async () => {
+    await show(READY, { capture_frame: () => new Promise(() => {}) });
+    await backend.pushPad({ open: true, grab: "paused" });
+    await act(() => emit("capture", LIVE));
+    await click("让游戏画面做主角");
+    backend.calls.length = 0;
+    fireEvent.click(screen.getByLabelText("主机画面"));
+    expect(backend.names()).toEqual([]);
+    expect(screen.queryByText(/^单击画面/)).toBeNull();
   });
 
   it("浮窗开着、键盘在电脑这边时，按一下 Esc 关掉浮窗，岛那边收不到这一下，也不急停", async () => {

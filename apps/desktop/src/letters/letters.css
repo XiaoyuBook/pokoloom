@@ -200,12 +200,15 @@
   padding: 5px 12px;
   background: radial-gradient(circle, var(--pl-border) 1.3px, transparent 1.7px) 0 100% / 7px 3px repeat-x;
 }
+/* 名字来自系统，可能很长：最多三行，全名在提示里。 */
 .pl-app-pick b {
+  display: -webkit-box;
   overflow: hidden;
   font-size: 15px;
   line-height: 20px;
-  text-overflow: ellipsis;
-  white-space: nowrap;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
 }
 .pl-app-pick small {
   color: var(--pl-muted);

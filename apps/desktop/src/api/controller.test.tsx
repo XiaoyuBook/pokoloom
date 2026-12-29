@@ -190,6 +190,25 @@ describe("设备界面", () => {
     expect(saved()).not.toContain("COM12");
   });
 
+  it("再点一次已经选好的设备类型，选好的串口还在", async () => {
+    await show();
+    await pick("twinjoy");
+    await pickPort("COM12");
+    await pick("twinjoy");
+    expect(pressed("串口")).toEqual(["COM12"]);
+    expect(connect().disabled).toBe(false);
+    // 换成别的类型再换回来，要重新选。
+    await pick("easycon");
+    await pick("twinjoy");
+    await group("串口").findByRole("button", { name: "COM12" });
+    expect(pressed("串口")).toEqual([]);
+  });
+
+  it("连接之前写明还没有在真机上验证过", async () => {
+    await show();
+    expect(letter()!.textContent).toContain("还没有在真机上验证过");
+  });
+
   it("打开信纸、选类型和端口都不会自己连接；需要时才列端口，只有一个也由用户来选", async () => {
     backend.replies.gamepad_ports = () => ["COM3"];
     await show();
@@ -829,27 +848,64 @@ describe("设备界面", () => {
     expect(within(letter()!).getByText("用来熟悉界面，按键不会发到任何主机。")).toBeTruthy();
     expect(ticket("device").textContent).toBe("输入设备未连接");
 
+    /** 票签上看得见的名字。旁边的情况缩小后只念给读屏软件。 */
+    const printed = () => ticket("device").querySelector("b")!.textContent;
     const marked = async (label: string) => {
-      expect(within(letter()!).getByRole("heading", { level: 2 }).textContent).toBe(name);
+      expect(letter()!.textContent).toContain(name);
       expect(letter()!.textContent).toContain("按键不会发到任何主机");
       expect(ticket("device").textContent).toBe(name + label);
-      // 换游戏画面做主角，票签缩小，写不下名字。
+      // 换游戏画面做主角，票签缩小，写不下全名。
       await swap();
-      expect(ticket("device").textContent).toContain(`设备${label}（模拟设备）`);
+      expect(printed()).toBe("模拟");
+      expect(ticket("device").textContent).toContain(`${label}（模拟设备）`);
+      await swap();
     };
     await userEvent.click(connect());
     await marked("正在连接");
-    await swap();
     await backend.push({ ...(which === "simulatedTwinjoy" ? READY : EASYCON_READY), device: which });
     expect(postmark()).toContain("模拟");
     await marked("已连接");
-    expect(postmark()).toBe("模拟");
+    // 停用以后邮戳没了，仍然看得出是模拟的，结果的字条上也写着。
+    backend.replies.gamepad_ended = () => "firmwareProcessed";
+    await userEvent.click(stopButton());
+    await backend.push({ connection: "stopped", capabilities: null });
+    await marked("急停后已停用");
+    expect(lines()[0]).toContain("「模拟设备」急停：固件已处理松键");
     // 真的设备不会这样写。
     await backend.ready();
-    expect(postmark()).toBe("已连");
-    await swap();
     expect(ticket("device").textContent).toBe("TwinJoy已连接");
+    await swap();
+    expect(printed()).toBe("设备");
+    expect(postmark()).toBe("已连");
     expect(postmark() + letter()!.textContent!).not.toContain("模拟");
+  });
+
+  it.each([
+    ["simulatedTwinjoy", "点「手柄」试试，按键不会发到任何主机。", "打开虚拟手柄，按键不会发到任何主机"],
+    ["twinjoy", "点「手柄」，用键盘操作主机。", "打开虚拟手柄，用键盘操作主机"],
+  ] as const)("看游戏时，画面底下和手柄按钮不把模拟设备说成能操作主机：%s", async (device, foot, says) => {
+    const live = { version: 1, generation: 1, phase: "live", source: "obsWindow", error: null, unreleased: false };
+    backend.replies.capture_state = () => live;
+    backend.replies.capture_frame = () => new ArrayBuffer(0);
+    await show();
+    await backend.ready({ device });
+    await swap();
+    expect(document.querySelector(".pl-app-foot")!.textContent).toBe(foot);
+    expect(screen.getByRole("button", { name: "手柄" }).getAttribute("aria-description")).toBe(says);
+  });
+
+  it("点了连接，按钮换成别的以后，焦点还在信纸里", async () => {
+    await show();
+    await pick("simulatedTwinjoy");
+    connect().focus();
+    await userEvent.keyboard("{Enter}");
+    await waitFor(() => expect(screen.queryByRole("button", { name: "连接" })).toBeNull());
+    await waitFor(() => expect(letter()!.contains(document.activeElement)).toBe(true));
+    // 用户自己把焦点移走的，不抢回来。
+    act(() => (document.activeElement as HTMLElement).blur());
+    await backend.ready({ device: "simulatedTwinjoy" });
+    await act(async () => {});
+    expect(document.activeElement).toBe(document.body);
   });
 
   it("控制方式：连接前先选好，连接后立即切换，下次沿用", async () => {

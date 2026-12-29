@@ -4,7 +4,6 @@
   /* 用 clip，不用 hidden：收到边上的小图有一截在窗口外，焦点落上去时浏览器会把整个画面滚过去。 */
   overflow: clip;
   background: var(--pl-app-sea);
-  /* 小图连白边占多宽，与 layout.ts 一致 */
   /* 小图里画面的宽，和 layout.ts 里一样；再加上纸边和票签那一条，是整张的宽。 */
   --shot: clamp(240px, 20vw, 400px);
   --card: calc(var(--shot) + 68px);
@@ -147,6 +146,7 @@
   overflow: hidden;
   width: 96px;
   mask: linear-gradient(90deg, #0000, #000 30px);
+  pointer-events: none;
 }
 .pl-app-card-waves .pl-waves path {
   animation: pl-app-flow 2.4s linear infinite;
@@ -239,6 +239,7 @@
 .pl-app-card-word {
   position: absolute;
   inset: 0;
+  container: pl-app-word / size;
   display: grid;
   place-items: center;
   padding: 24px;
@@ -264,6 +265,9 @@
 .pl-app-card-word p {
   text-wrap: balance;
 }
+.pl-app-card:not([data-small]) .pl-app-card-word span {
+  display: inline-block;
+}
 [data-narrow] .pl-app-card:not([data-small]) .pl-app-card-word {
   padding: 12px;
 }
@@ -280,6 +284,15 @@
 }
 [data-small] .pl-app-card-word[data-old] p {
   padding: 5px 10px 7px;
+}
+/* 最窄的窗口里，办法会写到小图外面去，盖住旁边的按钮。只留结论，互换过来就能看到全文。 */
+@container pl-app-word (width < 180px) {
+  [data-small] .pl-app-card-word strong {
+    font-size: 13px;
+  }
+  [data-small] .pl-app-card-word span {
+    display: none;
+  }
 }
 .pl-app-card-tag {
   position: absolute;
@@ -317,6 +330,11 @@
   font-weight: 700;
   text-overflow: ellipsis;
 }
+.pl-app-foot .pl-app-rate {
+  display: none;
+  font-size: 13px;
+  font-weight: 400;
+}
 .pl-app-keys {
   display: none;
   gap: 18px;
@@ -336,6 +354,11 @@
   font-weight: 700;
   line-height: 18px;
   text-align: center;
+}
+@container (min-width: 480px) {
+  .pl-app-foot .pl-app-rate {
+    display: block;
+  }
 }
 @container (min-width: 640px) {
   .pl-app-keys {

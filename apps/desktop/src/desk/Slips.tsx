@@ -4,7 +4,8 @@ import type { GamepadSession, SessionView } from "@pokoloom/virtual-gamepad";
 import { useState, useSyncExternalStore } from "react";
 import type { ReactNode } from "react";
 import { DEVICES } from "../api";
-import type { DeviceController, DeviceState, DeviceView, GamepadView } from "../api";
+import type { DeviceController, DeviceView, GamepadView } from "../api";
+import { useDevices } from "./useDevices";
 
 interface Props {
   gamepad: GamepadSession;
@@ -12,15 +13,13 @@ interface Props {
   syncUncertain: boolean;
 }
 
-const never = () => () => {};
-const NO_DEVICES: DeviceState = { available: false, choice: null, chosen: false, view: null };
-const noDevices = () => NO_DEVICES;
 type UnreleasedBoard = GamepadView["unreleased"][number];
 
 /** 顶上的字条：急停和断线之后的结果，以及不能不知道的提醒。看过可以收成一行，不会自己消失。 */
 export function Slips({ gamepad, devices, syncUncertain }: Props) {
   const view = useSyncExternalStore(gamepad.subscribe, gamepad.getView);
-  const deviceState = useSyncExternalStore(devices?.subscribe ?? never, devices?.getDevices ?? noDevices);
+  const deviceState = useDevices(devices);
+  const { device } = view.controller;
   const report = describeStop(view);
   const primary = matchPrimaryUnreleased(view, report, deviceState.view);
   const others = deviceState.view?.unreleased.filter((one) => one !== primary) ?? [];
@@ -34,7 +33,7 @@ export function Slips({ gamepad, devices, syncUncertain }: Props) {
             result={report.result}
             title={
               <>
-                {primary && `「${DEVICES[primary.device].name}」（${primary.port}）`}
+                {primary ? `「${DEVICES[primary.device].name}」（${primary.port}）` : device?.simulated && "「模拟设备」"}
                 {report.title}
               </>
             }

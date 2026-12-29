@@ -1,17 +1,19 @@
 import { useEffect, useSyncExternalStore } from "react";
 import { isCapturing } from "../api";
 import type { CaptureController, SourceGroup } from "../api";
-import { CaptureUnreleasedNotice, SOURCES, describeCapture } from "../components/capture";
+import { CaptureRate, CaptureUnreleasedNotice, SOURCES, describeCapture } from "../components/capture";
 import { Fold, Letter } from "../desk/Letter";
 import { issueMessage } from "../messages";
 
 interface Props {
   capture: CaptureController;
+  /** 此刻按 F 能不能互换。 */
+  shortcut: boolean;
   onClose: () => void;
 }
 
 /** 选画面来源，看采集的情况，停止采集。点哪个来源就连哪个，从不自己连。 */
-export function PictureLetter({ capture, onClose }: Props) {
+export function PictureLetter({ capture, shortcut, onClose }: Props) {
   const state = useSyncExternalStore(capture.subscribe, capture.getState);
   const { available, view, groups } = state;
   const running = isCapturing(view);
@@ -47,7 +49,8 @@ export function PictureLetter({ capture, onClose }: Props) {
     >
       {busy ? (
         <Fold>
-          <p>点右上角的小图，或者按 F，岛和游戏画面就互换。</p>
+          <CaptureRate capture={capture} />
+          <p>{`点小图${shortcut ? "，或者按 F" : ""}，岛和游戏画面就互换。`}</p>
           <p className="pl-app-hint">只用来观看，不录制，也不识别内容。</p>
         </Fold>
       ) : available ? (
@@ -86,7 +89,7 @@ function Sources({ capture }: { capture: CaptureController }) {
           <Group key={group.kind} group={group} disabled={listing} onPick={(id) => void capture.start(id)} />
         ))}
         <p className="pl-app-hint" role="status">
-          {groups === null ? "正在查找…" : adviceFor(groups)}
+          {groups !== null ? adviceFor(groups) : problem === null ? "正在查找…" : "没有列出来源。点「刷新来源」再试一次。"}
         </p>
         <button type="button" className="pl-button" disabled={listing} onClick={() => void capture.refresh()}>
           {listing ? "正在查找…" : "刷新来源"}
@@ -104,7 +107,14 @@ function Group({ group: { kind, items }, disabled, onPick }: {
   return (
     <div className="pl-app-picks" role="group" aria-label={SOURCES[kind]}>
       {items.map(({ id, name }) => (
-        <button key={id} type="button" className="pl-app-pick" disabled={disabled} onClick={() => onPick(id)}>
+        <button
+          key={id}
+          type="button"
+          className="pl-app-pick"
+          title={name || undefined}
+          disabled={disabled}
+          onClick={() => onPick(id)}
+        >
           <b>{name || "彩条测试画面"}</b>
           <small>{name ? SOURCES[kind] : "不是主机画面，用来检查显示"}</small>
         </button>
