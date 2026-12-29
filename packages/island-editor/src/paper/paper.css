@@ -19,7 +19,7 @@
   --_halo: var(--pl-halo, #ffffff);
   /* 邮票的白边 */
   --_edge: var(--pl-edge, #ffffff);
-  /* 四种油墨：蓝图是蓝的，游戏画面是紫的，设备和手柄是薄荷绿的；黄色只表示选中的和拿在手上的 */
+  /* 四种油墨：蓝图是蓝的，游戏画面是紫的，设备和手柄是薄荷绿的；黄色表示选中的、拿在手上的，和要留意的 */
   --_blue: var(--pl-blue, #1a1d85);
   --_on-blue: var(--pl-on-blue, #ffffff);
   --_lilac: var(--pl-lilac, #b9a6ff);
@@ -117,8 +117,7 @@
   text-align: inherit;
   filter: drop-shadow(0 1px 0 rgb(var(--_drop) / 35%)) drop-shadow(0 3px 5px rgb(var(--_drop) / 28%));
 }
-.pl-stamp::before,
-.pl-perforated {
+.pl-stamp::before {
   --cut: #0000 var(--hole), #000 calc(var(--hole) + 0.6px);
   mask:
     radial-gradient(circle at 50% 0, var(--cut)) 0 0 / var(--pitch) 100% round no-repeat,

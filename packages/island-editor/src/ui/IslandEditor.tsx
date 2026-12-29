@@ -10,7 +10,7 @@ import { Items } from "./Items";
 import { onKeyDown, onKeyUp } from "./keys";
 import { PlaceLabels, PlotArrows, ProblemBubble } from "./Labels";
 import { LayerStaff } from "./LayerStaff";
-import { insetsOf, useNarrow } from "./layout";
+import { insetsOf, keepClear, useRoom } from "./layout";
 import { PackReport } from "./PackReport";
 import { Palette } from "./Palette";
 import { Place } from "./Place";
@@ -64,6 +64,7 @@ export function IslandEditor({
 }: IslandEditorProps) {
   const frame = useRef<HTMLDivElement>(null);
   const viewport = useRef<HTMLDivElement>(null);
+  const corner = useRef<HTMLDivElement>(null);
   const [view, setView] = useState<IslandView | null>(null);
   const [failure, setFailure] = useState<string | null>(null);
   const [source, setSource] = useState<AssetPackSource | null>(assetPack);
@@ -75,8 +76,9 @@ export function IslandEditor({
   const [greenery, setGreenery] = useState(true);
   /** 焦点是用 Tab 移到画面上的。平时按快捷键不必框出整个画面。 */
   const [tabbed, setTabbed] = useState(false);
-  const narrow = useNarrow(frame);
-  const itemsOpen = items ?? !narrow;
+  const room = useRoom(frame);
+  const wide = room === "wide";
+  const itemsOpen = items ?? wide;
 
   const building = useSession(session, (s) => s.plot !== null);
   const tool = useSession(session, (s) => s.tool);
@@ -119,7 +121,15 @@ export function IslandEditor({
     const watch = new ResizeObserver(measure);
     watch.observe(frame.current);
     return () => watch.disconnect();
-  }, [view, building, itemsOpen, snap]);
+  }, [view, building, itemsOpen, snap, room]);
+  useEffect(() => {
+    if (!view) return;
+    const tools = building && frame.current!.querySelector<HTMLElement>(".pl-tools");
+    const taken = [corner.current!, ...(tools ? [tools] : [])].map((one) => keepClear(view, one));
+    return () => {
+      for (const free of taken) free();
+    };
+  }, [view, building]);
 
   useEffect(() => {
     let stale = false;
@@ -231,6 +241,7 @@ export function IslandEditor({
           )}
         </main>
 
+        <div ref={corner} className="pl-corner" data-edge={wide ? undefined : "top"} data-away={away} />
         <Place
           session={session}
           view={view}
@@ -241,12 +252,17 @@ export function IslandEditor({
 
         <div
           className="pl-left"
-          data-edge={itemsOpen ? "left" : undefined}
+          data-edge={wide && itemsOpen ? "left" : undefined}
           data-away={away}
           inert={!building}
         >
-          <Items session={session} open={itemsOpen} onToggle={() => setItems(!itemsOpen)}>
-            {catalog.placeables.size === 0 && emptyItems !== undefined ? (
+          <Items
+            session={session}
+            open={itemsOpen}
+            edge={wide ? undefined : room === "slim" ? "top" : "left"}
+            onToggle={() => setItems(!itemsOpen)}
+          >
+            {!session.canBuild && emptyItems !== undefined ? (
               <div className="pl-fold pl-items-empty">{emptyItems}</div>
             ) : (
               <Palette
@@ -254,38 +270,40 @@ export function IslandEditor({
                 icons={icons}
                 view={view}
                 onChoose={() => {
-                  if (narrow) setItems(false);
+                  if (!wide) setItems(false);
                 }}
               />
             )}
           </Items>
         </div>
 
-        <div className="pl-right" data-edge="right" data-away={away}>
-          <div className="pl-camera" role="group" aria-label="视角">
-            <ViewButton
-              icon="home"
-              title="复位视角（Home）。右键拖动转动，中键拖动平移，滚轮缩放"
-              onClick={() => view?.resetCamera()}
-            >
-              复位
-            </ViewButton>
-            <ViewButton icon="top" title="从正上方看（T）" onClick={() => view?.topView()}>
-              俯视
-            </ViewButton>
-            {terrain.decor.length > 0 && (
+        <div className="pl-right">
+          <div className="pl-right-stack" data-edge="right" data-away={away}>
+            <div className="pl-camera" role="group" aria-label="视角">
               <ViewButton
-                icon={greenery ? "tree" : "bare"}
-                title="岛上的草木是示意的，挡住视线时可以隐藏"
-                aria-pressed={greenery}
-                onClick={() => setGreenery(!greenery)}
+                icon="home"
+                title="复位视角（Home）。右键拖动转动，中键拖动平移，滚轮缩放"
+                onClick={() => view?.resetCamera()}
               >
-                草木
+                复位
               </ViewButton>
-            )}
-            {extras}
+              <ViewButton icon="top" title="从正上方看（T）" onClick={() => view?.topView()}>
+                俯视
+              </ViewButton>
+              {terrain.decor.length > 0 && (
+                <ViewButton
+                  icon={greenery ? "tree" : "bare"}
+                  title="岛上的草木是示意的，挡住视线时可以隐藏"
+                  aria-pressed={greenery}
+                  onClick={() => setGreenery(!greenery)}
+                >
+                  草木
+                </ViewButton>
+              )}
+              {extras}
+            </div>
+            {building && <LayerStaff session={session} />}
           </div>
-          {building && <LayerStaff session={session} />}
         </div>
 
         <div className="pl-dock" data-edge="bottom" data-away={away}>

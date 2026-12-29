@@ -107,7 +107,7 @@ describe("编辑器界面", () => {
   });
 
   it("尺寸按宽、高、深的顺序显示", async () => {
-    expect(container.querySelector<HTMLElement>(".pl-status p")?.title).toContain("6×3×6");
+    expect(container.querySelector(".pl-note")?.textContent).toContain("范围 6×3×6");
     expect(button("石灯笼（普通款）").textContent).toContain("1×2×1");
     await act(async () => {
       session.choose("decor_stone_dup");

@@ -50,19 +50,28 @@ export function Hotbar({
   );
 }
 
-/** 快捷栏上方的一枚：手上拿着什么、选中了什么，或当前工具怎么用。 */
+/** 快捷栏上方的一枚：手上拿着什么、选中了什么，或当前工具怎么用。什么都放不了时没有它。 */
 export function Hand({ session }: { session: EditorSession }) {
   const tool = useSession(session, (s) => s.tool);
   const selected = useSession(session, (s) => s.selection.size);
   // 拿着的东西在第几格，这一枚就停在那一格上面。
   const slot = useSession(session, (s) => (holding(s.tool) ? s.slots.indexOf(s.placeableId) : -1));
-  const kind = selected > 0 ? "selection" : holding(tool) ? "held" : "tip";
+  const canBuild = useSession(session, () => session.canBuild);
+  const picking = useSession(session, (s) => (s.preview?.kind === "pick" ? s.preview.box.size : null));
+  const kind = picking ? "pick" : selected > 0 ? "selection" : holding(tool) ? "held" : "tip";
+  if (!canBuild) return null;
   return (
     <div
       className="pl-stamp pl-hand"
       style={{ "--pl-slot": kind === "held" && slot >= 0 ? slot : 3 } as CSSProperties}
     >
-      {kind === "selection" ? (
+      {picking ? (
+        <p className="pl-face" data-tone="yellow">
+          <span className="pl-hand-area">
+            框选 <Size title="正在拉出的范围">{picking}</Size>
+          </span>
+        </p>
+      ) : kind === "selection" ? (
         <Selection session={session} />
       ) : kind === "held" ? (
         <Held session={session} />
@@ -126,7 +135,7 @@ function Held({ session }: { session: EditorSession }) {
         </span>
       )}
       {fresh && preview?.kind !== "area" && (
-        <span className="pl-hand-tip">
+        <span>
           {tool === "area" ? "在地面拖出一片，松手铺满" : "点地面放下，按住拖动连着放"}
         </span>
       )}

@@ -36,7 +36,7 @@ import { FRAME, MARK } from "./materials";
 import { Overlay } from "./Overlay";
 import type { AssetPack } from "./packLoader";
 import { Pieces } from "./Pieces";
-import { type Note, Pins } from "./Pins";
+import { Pins, type Taken } from "./Pins";
 import { Portraits } from "./Portraits";
 import { Quality, isSoftware } from "./Quality";
 import { Skins } from "./Skins";
@@ -330,6 +330,8 @@ export class IslandView {
   setScale(scale: number): void {
     if (scale === this.#scale) return;
     this.#scale = scale;
+    // 画布变小以后，指针的位置对不上原来的格子，接着拖会放到没经过的地方。
+    this.#gestures.cancel();
     this.#applyQuality();
     // 换清晰度会清空画布。立刻补一帧，不等下一次绘制，中间就不会空白一下。
     this.#renderer.render(this.#scene, this.#rig.camera);
@@ -337,21 +339,29 @@ export class IslandView {
   #font(): string {
     return getComputedStyle(this.#host).fontFamily || "sans-serif";
   }
-  /** 把网页元素钉在三维位置上，坐标是规划里的，可以有小数。`toward` 和 `weight` 见 {@link Pins}。 */
-  pin(element: HTMLElement, at: Vec3, toward?: Vec3, weight = 0): () => void {
+  /**
+   * 把网页元素钉在三维位置上，坐标是规划里的，可以有小数。
+   * 给了 `toward` 的是箭头，从头一处指向那里；`at` 可以给几处，用第一个没被挡住的。其余见 {@link Pins}。
+   */
+  pin(element: HTMLElement, at: Vec3 | readonly Vec3[], toward?: Vec3, weight = 0): () => void {
     const { min } = this.#seen.plan.bounds;
     const local = (p: Vec3) => new Vector3(p.x - min.x, p.y - min.y, p.z - min.z);
-    const unpin = this.#pins.add(element, local(at), toward ? local(toward) : null, weight);
+    const spots = ("x" in at ? [at] : at).map(local);
+    const unpin = this.#pins.add(element, spots, toward ? local(toward).sub(spots[0]!) : null, weight);
     this.invalidate();
     return () => {
       unpin();
       this.invalidate();
     };
   }
-  /** 画面上固定印着说明的地方，地名会避开它。 */
-  keepClear(note: Note | null): void {
-    this.#pins.keepClear(note);
+  /** 画面上的这一块有别的东西，地名和箭头要避开。返回的函数用来取消。 */
+  keepClear(taken: Taken): () => void {
+    const free = this.#pins.keepClear(taken);
     this.invalidate();
+    return () => {
+      free();
+      this.invalidate();
+    };
   }
   /** 镜头方位变化时调用，开始时先调用一次。 */
   watchAzimuth(listener: (azimuth: number) => void): () => void {

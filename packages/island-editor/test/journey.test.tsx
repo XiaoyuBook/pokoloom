@@ -3,7 +3,7 @@ import * as fc from "fast-check";
 import { act } from "react";
 import { type Root, createRoot } from "react-dom/client";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { EditorSession, IslandEditor, Plan, SLOT_COUNT, type Vec3, vec } from "../src";
+import { EditorSession, IslandEditor, Plan, SLOT_COUNT, type Vec3, readCatalog, vec } from "../src";
 import { sampleCatalog } from "./helpers";
 
 // jsdom 没有 WebGL，用一个只记录调用的替身代替三维画面，核对界面与会话之间的配合。
@@ -23,7 +23,7 @@ const view = vi.hoisted(() => ({
   pin: vi.fn((_: HTMLElement, __: Vec3) => () => {}),
   watchAzimuth: vi.fn(() => () => {}),
   watchTitle: vi.fn(() => () => {}),
-  keepClear: vi.fn(),
+  keepClear: vi.fn((_: { left: number }) => () => {}),
   surfaceAt: () => 6,
   screenAxes: () => ({ right: { x: 1, y: 0, z: 0 }, down: { x: 0, y: 0, z: 1 } }),
   portraits: { acquire: () => () => {}, peek: () => null },
@@ -100,13 +100,24 @@ describe("从全岛到地块", () => {
     expect(button("南沙滩")).toBeDefined();
   });
 
-  it("俯瞰时告诉画面说明写在哪里，地名会避开；进了地块就不再占着", async () => {
-    const box = { offsetLeft: 28, offsetTop: 150, offsetWidth: 240, offsetHeight: 75 };
-    for (const [name, value] of Object.entries(box)) {
-      vi.spyOn(HTMLElement.prototype, name as keyof typeof box, "get").mockImplementation(function (this: HTMLElement) {
-        return this.classList.contains("pl-note") ? value : 0;
+  it("告诉画面左上角印着字的地方：俯瞰时是说明，进了地块是一整块；右上角宿主的小图一直占着", async () => {
+    const boxes = [
+      [".pl-where:not([data-inside]) .pl-note", { offsetLeft: 28, offsetTop: 150, offsetWidth: 240, offsetHeight: 75 }],
+      [".pl-where[data-inside]", { offsetLeft: 16, offsetTop: 16, offsetWidth: 390, offsetHeight: 128 }],
+      [".pl-corner", { offsetLeft: 940, offsetTop: 0, offsetWidth: 340, offsetHeight: 220 }],
+    ] as const;
+    for (const name of ["offsetLeft", "offsetTop", "offsetWidth", "offsetHeight"] as const) {
+      vi.spyOn(HTMLElement.prototype, name, "get").mockImplementation(function (this: HTMLElement) {
+        return boxes.find(([selector]) => this.matches(selector))?.[1][name] ?? 0;
       });
     }
+    // 现在还占着的地方，从左到右。
+    const taken = new Set<{ left: number }>();
+    view.keepClear.mockImplementation((box) => {
+      taken.add(box);
+      return () => taken.delete(box);
+    });
+    const now = () => [...taken].map(({ left }) => left).sort((a, b) => a - b);
     // 浏览器开始量一个元素时，会先告诉一次它现在多大。
     vi.stubGlobal(
       "ResizeObserver",
@@ -118,11 +129,90 @@ describe("从全岛到地块", () => {
         disconnect() {}
       },
     );
+    // 重新打开一份，从头量起。
+    await act(async () => root.render(null));
+    await show(EditorSession.island(sampleCatalog));
+    expect(now()).toEqual([28, 940]);
+    expect(view.keepClear).toHaveBeenCalledWith({ left: 28, top: 150, width: 240, height: 75 });
+    expect(view.keepClear).toHaveBeenCalledWith({ left: 940, top: 0, width: 340, height: 220 });
     await click("南沙滩");
+    expect(now()).toEqual([16, 940]);
+    expect(view.keepClear).toHaveBeenCalledWith({ left: 16, top: 16, width: 390, height: 128 });
     await click("全岛");
-    expect(view.keepClear).toHaveBeenLastCalledWith({ left: 28, top: 150, width: 240, height: 75 });
-    await click("南沙滩");
-    expect(view.keepClear).toHaveBeenLastCalledWith(null);
+    expect(now()).toEqual([28, 940]);
+    await act(async () => root.render(null));
+    expect(now()).toEqual([]);
+  });
+
+  it("窄窗口里取景时让开工具条和右上角的小图，地块不会压在它们底下；打开物件列表，镜头也不动", async () => {
+    const boxes = [
+      [".pl-island-frame", [0, 0, 0, 520]],
+      [".pl-corner", [440, 0, 260, 180]],
+      [".pl-left", [16, 160, 276, 300]],
+      [".pl-tools", [0, 0, 276, 77]],
+      [".pl-dock", [16, 310, 660, 110]],
+    ] as const;
+    let width = 0;
+    for (const [i, name] of (["offsetLeft", "offsetTop", "offsetWidth", "offsetHeight"] as const).entries()) {
+      vi.spyOn(HTMLElement.prototype, name, "get").mockImplementation(function (this: HTMLElement) {
+        return boxes.find(([selector]) => this.matches(selector))?.[1][i] ?? 0;
+      });
+    }
+    vi.spyOn(HTMLElement.prototype, "clientWidth", "get").mockImplementation(() => width);
+    vi.spyOn(HTMLElement.prototype, "offsetParent", "get").mockImplementation(function (this: HTMLElement) {
+      return this.matches(".pl-tools") ? this.closest(".pl-left") : this.closest(".pl-island-frame");
+    });
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(readonly tell: () => void) {}
+        observe() {
+          this.tell();
+        }
+        disconnect() {}
+      },
+    );
+    const insets = () => {
+      const { left, top } = view.setInsets.mock.lastCall![0];
+      return { left, top };
+    };
+    /** 在这么宽的窗口里重新打开，进到地块里。 */
+    const at = async (wide: number) => {
+      width = wide;
+      await act(async () => root.render(null));
+      await show(EditorSession.island(sampleCatalog));
+      expect(insets()).toEqual({ left: 0, top: 0 });
+      await click("南沙滩");
+      return insets();
+    };
+    expect(await at(1280)).toEqual({ left: 292, top: 0 });
+    await click("物件列表");
+    expect(insets()).toEqual({ left: 0, top: 0 });
+    for (const [wide, framed] of [
+      [800, { left: 292, top: 180 }],
+      [500, { left: 0, top: 237 }],
+    ] as const) {
+      expect(await at(wide)).toEqual(framed);
+      await click("物件列表");
+      expect(insets()).toEqual(framed);
+    }
+  });
+
+  it("宿主没有在右上角放东西时，那里不算占着", async () => {
+    vi.stubGlobal(
+      "ResizeObserver",
+      class {
+        constructor(readonly tell: () => void) {}
+        observe() {
+          this.tell();
+        }
+        disconnect() {}
+      },
+    );
+    await act(async () => root.render(null));
+    view.keepClear.mockClear();
+    await show(EditorSession.island(sampleCatalog));
+    expect(view.keepClear).not.toHaveBeenCalled();
   });
 
   it("只用键盘也能走完：进地块、挪光标、放下、撤销、返回", async () => {
@@ -161,6 +251,41 @@ describe("从全岛到地块", () => {
     expect([button("挪到西边"), button("挪到北边")]).toEqual([undefined, undefined]);
     expect(button("挪到东边")).toBeDefined();
     expect(button("挪到南边")).toBeDefined();
+  });
+
+  it("在地块里写着整份规划的范围，框选时写着框出来多大", async () => {
+    await click("中央草地");
+    expect(container.querySelector(".pl-where")!.textContent).toContain("范围 160×64×160");
+    await act(async () => {
+      session.setTool("select");
+      session.startArea(vec(90, 6, 80));
+      session.hover(vec(94, 6, 86));
+    });
+    const hand = () => container.querySelector(".pl-hand")!.textContent;
+    const { size } = session.state.preview!.box;
+    expect(session.state.preview!.kind).toBe("pick");
+    expect([size.x, size.z]).toEqual([5, 7]);
+    expect(hand()).toBe(`框选 ${size.x}×${size.y}×${size.z}`);
+    await act(async () => session.apply());
+    expect(hand()).not.toContain("框选 ");
+  });
+
+  it("没有物件可摆时，不叫人去建造，也不说手上拿着什么", async () => {
+    const empty = readCatalog({
+      schema_version: "1.0.0",
+      catalog_id: "none",
+      catalog_version: "0",
+      coordinate_system: { rotation_axis: "y_cw" },
+      placeables: [],
+    });
+    expect(session.canBuild).toBe(true);
+    await show(EditorSession.island(empty));
+    expect(session.canBuild).toBe(false);
+    expect(text()).toContain("点岛上任意一处，走近看看");
+    expect(text()).toContain("示意小岛，还不能摆东西");
+    await click("中央草地");
+    expect(container.querySelector(".pl-hand")).toBeNull();
+    expect(text()).not.toMatch(/去那里建造|先从物件列表里选/);
   });
 
   it("放不下时在预览旁边写明原因，规划不变", async () => {

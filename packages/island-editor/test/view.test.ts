@@ -129,8 +129,10 @@ describe("钉在画面上的按钮", () => {
       return mark;
     };
     const plain = name();
+    let free = () => {};
     const seen = (left: number, top: number) => {
-      view.keepClear({ left, top, width: 200, height: 40 });
+      free();
+      free = view.keepClear({ left, top, width: 200, height: 40 });
       run(0.05);
       return plain.style.visibility === "visible";
     };
@@ -149,9 +151,78 @@ describe("钉在画面上的按钮", () => {
     expect(seen(x - 100, y - 30)).toBe(true);
     plain.blur();
     expect(seen(x - 100, y - 30)).toBe(false);
-    view.keepClear(null);
+    free();
     run(0.05);
     expect(plain.style.visibility).toBe("visible");
+  });
+
+  it("箭头落在画面上别的东西底下时不显示，免得看得见却点不到；几处都要避开，移开一处不影响另一处", () => {
+    const { session, view, run } = open();
+    session.enterPlot(98, 86);
+    run(1.5);
+    const arrow = document.body.appendChild(document.createElement("div"));
+    view.pin(arrow, vec(114, 7, 86), vec(117, 7, 86));
+    const shown = () => {
+      run(0.05);
+      return arrow.style.visibility === "visible";
+    };
+    expect(shown()).toBe(true);
+    const [x, y] = arrow.style.transform.match(/-?[\d.]+/g)!.map(Number) as [number, number];
+    // 箭头是半径 19 的圆，以中心定位。
+    const around: [string, number, number, boolean][] = [
+      ["正压着", x - 100, y - 20, false],
+      ["压着左边一点", x - 215, y - 20, false],
+      ["压着上边一点", x - 100, y - 55, false],
+      ["在左边", x - 220, y - 20, true],
+      ["在上边", x - 100, y - 60, true],
+      ["在下边", x - 100, y + 20, true],
+    ];
+    const seen = around.map(([where, left, top]) => {
+      const free = view.keepClear({ left, top, width: 200, height: 40 });
+      const result = [where, shown()];
+      free();
+      return result;
+    });
+    expect(seen).toEqual(around.map(([where, , , visible]) => [where, visible]));
+    expect(shown()).toBe(true);
+
+    const [here, there] = [x - 100, 0].map((left) => view.keepClear({ left, top: y - 20, width: 200, height: 40 }));
+    there!();
+    expect(shown()).toBe(false);
+    here!();
+    expect(shown()).toBe(true);
+  });
+
+  it("箭头平时在正中，那里被挡住就沿着边挪开，指的方向不变；处处都被挡住才不显示", () => {
+    const { session, view, run } = open();
+    session.enterPlot(98, 86);
+    run(1.5);
+    const arrow = document.body.appendChild(document.createElement("div"));
+    const spots = [0, 4, -4].map((along) => vec(114, 7, 86 + along));
+    view.pin(arrow, spots, vec(117, 7, 86));
+    const at = () => {
+      run(0.05);
+      return arrow.style.transform.match(/-?[\d.]+/g)!.map(Number) as [number, number];
+    };
+    const turn = () => parseFloat(arrow.style.getPropertyValue("--pl-turn"));
+    // 每次把它现在待着的地方占掉。
+    const seen = spots.map((spot) => {
+      const mark = document.createElement("i");
+      const unpin = view.pin(mark, spot, vec(spot.x + 3, spot.y, spot.z));
+      const [x, y] = at();
+      const [mine, there] = [[x, y, turn()], [...mark.style.transform.match(/-?[\d.]+/g)!.map(Number), parseFloat(mark.style.getPropertyValue("--pl-turn"))]];
+      unpin();
+      expect(arrow.style.visibility).toBe("visible");
+      return { mine, there, free: view.keepClear({ left: x - 5, top: y - 5, width: 10, height: 10 }) };
+    });
+    for (const { mine, there } of seen) expect(mine).toEqual(there);
+    expect(new Set(seen.map(({ mine }) => mine.join())).size).toBe(3);
+    at();
+    expect(arrow.style.visibility).toBe("hidden");
+    // 正中空出来就回到正中。
+    seen[0]!.free();
+    expect(at()).toEqual(seen[0]!.mine.slice(0, 2));
+    expect(arrow.style.visibility).toBe("visible");
   });
 
   it("转到画面外就看不见，但焦点还在上面，转回来接着能用", () => {
@@ -350,7 +421,7 @@ describe("关掉画面", () => {
     const late: Record<string, (island: Island) => () => void> = {
       取消对地名的指向: ({ view }) => view.hint(80, 80),
       取下地名: ({ view }) => view.pin(document.createElement("i"), vec(80, 8, 80)),
-      说明移开: ({ view }) => () => view.keepClear(null),
+      说明移开: ({ view }) => view.keepClear({ left: 0, top: 0, width: 9, height: 9 }),
       停用素材包: ({ view }) => () => view.setPack(null),
       松开方向键: ({ view }) => () => view.drive("left", false),
       不再显示缩略图: ({ view, session }) => {

@@ -96,6 +96,14 @@ export class Gestures {
   get busy(): boolean {
     return this.#held !== null || this.#touches.size > 1;
   }
+  /** 正在拖的到此为止，和系统收走指针时一样。按着的键还没松开，之后怎么动都不理会。 */
+  cancel(): void {
+    const held = this.#held;
+    this.#touches.clear();
+    if (!held) return;
+    this.#abort();
+    if (this.#canvas.hasPointerCapture(held.id)) this.#canvas.releasePointerCapture(held.id);
+  }
   dispose(): void {
     for (const undo of this.#cleanup) undo();
   }

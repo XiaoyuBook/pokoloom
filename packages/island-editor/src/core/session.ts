@@ -164,6 +164,10 @@ export class EditorSession {
   get canRedo(): boolean {
     return this.#state.plan.canRedo || this.#after.length > 0;
   }
+  /** 目录里有东西可摆。空目录只能用来看示意小岛。 */
+  get canBuild(): boolean {
+    return this.#state.plan.catalog.placeables.size > 0;
+  }
   /** 规划大到需要先俯瞰、再选地块。小规划整个就是一块地。 */
   get hasOverview(): boolean {
     return wholePlot(this.#state.plan.bounds) === null;

@@ -14,18 +14,21 @@ const TOOLS: [Tool, IconName, string, string, string][] = [
 export function Items({
   session,
   open,
+  edge,
   onToggle,
   children,
 }: {
   session: EditorSession;
   open: boolean;
+  /** 封面从哪边遮住画面，取景时让开。列表打开时盖在画面上，不算。 */
+  edge: "left" | "top" | undefined;
   onToggle: () => void;
   children: ReactNode;
 }) {
   const tool = useSession(session, (s) => s.tool);
   return (
     <div className="pl-letter pl-items" data-open={open || undefined}>
-      <div className="pl-fold pl-tools" data-tone="blue" role="toolbar" aria-label="工具">
+      <div className="pl-fold pl-tools" data-tone="blue" data-edge={edge} role="toolbar" aria-label="工具">
         {TOOLS.map(([value, icon, label, key, title]) => (
           <button
             key={value}

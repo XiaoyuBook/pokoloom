@@ -8,6 +8,7 @@
  *   --pl-keep-top     右上角占多高，右侧一列从这里往下排
  *   --pl-keep-left    左下角占多宽，快捷栏从这里往右排
  *   --pl-keep-right   右下角占多宽
+ *   --pl-keep-corner  右上角占多宽，地名和箭头不会落在它底下
  * 左上角被宿主的东西盖住一半时，把 --pl-note-ink 设为 0，收起印在那里的字。
  */
 .pl-island {
@@ -31,7 +32,8 @@
 .pl-island-frame {
   position: relative;
   height: 100%;
-  overflow: hidden;
+  /* 不用 hidden：焦点落到边上时，浏览器会把整个画面滚走。 */
+  overflow: clip;
   background: var(--_sea);
 }
 .pl-stage,
@@ -86,6 +88,16 @@
 
 /* ---- 左上：在哪里 ---- */
 
+/* 右上角宿主占着的地方。看不见，只用来量大小。 */
+.pl-corner {
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: var(--pl-keep-corner, 0px);
+  height: var(--_keep-top);
+  visibility: hidden;
+  pointer-events: none;
+}
 .pl-where {
   position: absolute;
   top: 16px;
@@ -95,7 +107,7 @@
   gap: 14px;
   pointer-events: none;
 }
-.pl-where :is(.pl-stamp, .pl-coordinates) {
+.pl-where :is(.pl-stamp, .pl-coordinates > span:not(.pl-unseen)) {
   pointer-events: auto;
 }
 .pl-name {
@@ -523,20 +535,27 @@
 
 /* ---- 右侧：视角与高度 ---- */
 
+/* 上面让给宿主，下面让给底下那一排。剩下多高，决定里面怎么排，见这一节的末尾。 */
 .pl-right {
   position: absolute;
   top: var(--_keep-top);
   right: 16px;
   bottom: calc(var(--_foot) + 28px);
   z-index: 1;
+  container: pl-right / size;
+  width: 136px;
+  pointer-events: none;
+}
+.pl-right-stack {
   display: flex;
   flex-direction: column;
   align-items: flex-end;
   gap: 6px;
   width: 64px;
-  pointer-events: none;
+  height: 100%;
+  margin-left: auto;
 }
-.pl-right > * {
+.pl-right-stack > * {
   pointer-events: auto;
 }
 .pl-camera {
@@ -612,6 +631,12 @@
   right: calc(100% + 5px);
   translate: 0 -50%;
 }
+/* 最底下那一层的数字往上提，不然会被裁掉一半。 */
+.pl-staff-layer:first-child small {
+  top: auto;
+  bottom: 0;
+  translate: none;
+}
 .pl-staff-layer[data-current] {
   z-index: 1;
   background: var(--_yellow);
@@ -676,6 +701,109 @@
   font-weight: 700;
 }
 
+/* 矮一点：两个两个并排。标尺在左，旗子和显示范围在右。 */
+@container pl-right (height < 474px) {
+  .pl-right-stack {
+    width: 136px;
+  }
+  .pl-camera {
+    grid-template-columns: 68px 68px;
+    justify-items: center;
+  }
+  .pl-layers {
+    display: grid;
+    grid-template: auto minmax(0, 192px) / 64px 72px;
+    align-items: stretch;
+  }
+  .pl-snaps {
+    grid-column: 1 / -1;
+    grid-template-columns: 1fr 1fr;
+  }
+  .pl-snaps .pl-stamp {
+    width: auto;
+  }
+  .pl-staff {
+    min-height: 0;
+  }
+  .pl-staff-flag {
+    top: 2.5px;
+    right: auto;
+    bottom: auto;
+    left: calc(100% + 2.5px);
+    justify-content: space-between;
+    width: 67px;
+  }
+  .pl-staff-flag button {
+    width: 20px;
+  }
+  .pl-staff-flag output {
+    min-width: 0;
+  }
+  .pl-staff-views {
+    align-self: start;
+    width: auto;
+    margin-top: 29px;
+  }
+}
+/* 再矮就排不下标尺了，收成四行，每样都还点得到。 */
+@container pl-right (height < 262px) {
+  .pl-right-stack {
+    gap: 4px;
+    width: 108px;
+  }
+  .pl-camera {
+    grid-template-columns: repeat(4, 27px);
+    gap: 0;
+  }
+  .pl-view-button {
+    width: 27px;
+    padding: 2px 0;
+  }
+  .pl-view-button > span {
+    position: absolute;
+    overflow: hidden;
+    width: 1px;
+    height: 1px;
+    clip-path: inset(50%);
+  }
+  .pl-layers {
+    display: grid;
+    grid-template: none / 108px;
+    gap: 4px;
+  }
+  .pl-snaps {
+    grid-column: auto;
+  }
+  .pl-snaps .pl-stamp {
+    height: 30px;
+  }
+  .pl-snaps .pl-icon,
+  .pl-staff-rod {
+    display: none;
+  }
+  .pl-staff {
+    width: auto;
+  }
+  .pl-staff-flag {
+    position: static;
+    width: auto;
+    box-shadow: none;
+  }
+  .pl-staff-flag button {
+    width: 30px;
+  }
+  .pl-staff-views {
+    margin-top: 0;
+  }
+  .pl-staff-views .pl-face {
+    grid-template-columns: auto auto auto;
+    padding: 0;
+  }
+  .pl-staff-views button {
+    height: 24px;
+  }
+}
+
 /* ---- 底部：手上的东西与快捷栏 ---- */
 
 .pl-dock {
@@ -698,7 +826,7 @@
   position: relative;
   display: flex;
   align-items: flex-end;
-  justify-content: space-between;
+  justify-content: flex-end;
   gap: 8px;
   width: calc(var(--slot) * 9);
   max-width: 100%;
@@ -713,6 +841,7 @@
   min-width: 0;
   min-height: 43px;
   margin-bottom: 10px;
+  margin-right: auto;
   margin-left: min(var(--slot) * var(--pl-slot), 100% - 400px);
 }
 .pl-hand:not(:has(.pl-numeral)) {
@@ -1087,6 +1216,12 @@
     left: 28px;
   }
 }
+@container pl-island (width < 800px) {
+  /* 快捷栏快占满整个宽度了，停在它上面。 */
+  .pl-right {
+    bottom: calc(var(--_foot) + 124px);
+  }
+}
 @container pl-island (width < 860px) {
   /* 物件列表打开时盖在快捷栏上，不挤压画面。 */
   .pl-left {
@@ -1115,6 +1250,15 @@
   .pl-where .pl-note {
     font-size: 12px;
     line-height: 19px;
+  }
+  /* 再窄就要伸到右上角宿主的东西下面去了。 */
+  @container pl-island (width < 480px) {
+    .pl-where[data-inside] .pl-note {
+      display: none;
+    }
+    .pl-coordinates {
+      zoom: 0.66;
+    }
   }
   /* 再多一行就压到地名上了。 */
   .pl-where:not([data-inside]) .pl-note p:nth-child(3) {

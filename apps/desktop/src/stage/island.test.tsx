@@ -62,7 +62,7 @@ const focused = () => document.activeElement!.closest("button")?.textContent;
 const heading = () => within(letter()!).getByRole("heading", { level: 2 }).textContent;
 
 const editor = () => find(".pl-island");
-/** 岛上写着放了多少件，范围写在悬停提示里。 */
+/** 岛上写着放了多少件。 */
 const written = () => find(".pl-island .pl-status p");
 const locked = () => editor().closest("[inert]") !== null;
 /** 删掉全部四张长椅，留下没保存的改动。 */
@@ -148,7 +148,7 @@ describe("岛上的规划", () => {
     await openLetter("plan");
     await click("换一份蓝图");
     await waitFor(() => expect(written().textContent).toBe("100 件，都还在纸上"));
-    expect(written().title).toBe("范围 10×1×10");
+    expect(within(editor()).getByText("范围 10×1×10")).toBeTruthy();
     expect(screen.getByRole("region", { name: "blueprint_m1_ground_10x10" })).toBeTruthy();
     expect(ticket("plan").textContent).toContain("100件");
     expect(heading()).toBe("blueprint_m1_ground_10x10");
@@ -198,6 +198,7 @@ describe("岛上的规划", () => {
   it("目录不匹配时说明原因，仍可查看平面图和新建", async () => {
     const file = { ...furnitureFile, catalog_ref: { ...furnitureFile.catalog_ref, catalog_version: "2.0.0" } };
     const { names } = desktop(snapshot({ ...furniture, blueprint: mismatched }, file), { close_blueprint: blank });
+    const made = vi.spyOn(EditorSession, "island");
     await begin();
     // 不用点，信纸自己翻出来。
     expect(within(letter()!).getByText("这份蓝图不能在岛上编辑")).toBeTruthy();
@@ -211,7 +212,8 @@ describe("岛上的规划", () => {
     await waitFor(() => expect(names().at(-1)).toBe("close_blueprint"));
     expect(within(letter()!).queryByText("这份蓝图不能在岛上编辑")).toBeNull();
     expect(written().textContent).toBe("还没放东西");
-    expect(written().title).toBe("范围 160×64×160");
+    act(() => (made.mock.results.at(-1)!.value as EditorSession).enterPlot(98, 86));
+    expect(within(editor()).getByText("范围 160×64×160")).toBeTruthy();
   });
 
   it("没有素材目录时引导先打开，票签、信纸和物件列表里都能打开", async () => {
@@ -241,7 +243,7 @@ describe("岛上的规划", () => {
     });
     const picture = within(editor()).getByRole("application");
     for (const key of ["1", "b", "Enter", "g", "Enter", "Enter"]) fireEvent.keyDown(picture, { key });
-    expect(written().textContent).toBe("还没放东西");
+    expect(written().textContent).toBe("示意小岛，还不能摆东西");
     const slots = within(within(editor()).getByRole("list", { name: "快捷栏" })).getAllByRole<HTMLButtonElement>("button");
     expect(slots.every((slot) => slot.disabled)).toBe(true);
     expect(calls).not.toContainEqual(["set_unsaved", expect.objectContaining({ unsaved: true })]);
@@ -559,7 +561,7 @@ describe("新建规划", () => {
     await waitFor(() => expect(names()).toEqual(["get_snapshot", "close_blueprint"]));
     await check();
     await waiting.finish(blank());
-    await waitFor(() => expect(written().title).toBe("范围 12×5×9"));
+    expect(await within(editor()).findByText("范围 12×5×9")).toBeTruthy();
     expect(written().textContent).toBe("还没放东西");
     expect(within(letter()!).queryByRole("form")).toBeNull();
     await check();
@@ -599,6 +601,7 @@ describe("新建规划", () => {
   it("先问没保存的改动，保存失败留在询问里，保存成功后才换上", async () => {
     let reply: unknown = refused("file_write_denied");
     const { names } = desktop(FURNITURE, { save_blueprint: () => reply, close_blueprint: blank });
+    const made = vi.spyOn(EditorSession, "island");
     await begin();
     edit();
     await click("新建", await openForm());
@@ -607,7 +610,8 @@ describe("新建规划", () => {
     expect(names()).not.toContain("close_blueprint");
     reply = SAVED;
     await answer("保存");
-    await waitFor(() => expect(written().title).toBe("范围 160×64×160"));
+    expect(await within(editor()).findByText(/^地形是示意的/)).toBeTruthy();
+    expect((made.mock.results.at(-1)!.value as EditorSession).state.plan.bounds.size).toEqual(vec(160, 64, 160));
     expect(names()).toEqual(["get_snapshot", "save_blueprint", "save_blueprint", "close_blueprint"]);
     expect(written().textContent).toBe("还没放东西");
     // 原来的蓝图已经放下。

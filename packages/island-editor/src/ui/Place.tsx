@@ -3,6 +3,7 @@ import { type EditorSession, placeNear } from "../core";
 import { Icon, Numeral } from "../paper";
 import type { IslandView } from "../render/IslandView";
 import { MiniMap } from "./MiniMap";
+import { keepClear } from "./layout";
 import { useSession } from "./useSession";
 
 /** 二到五个汉字：前面的字竖着排，最后一个字放大。地名的末字说的就是地形。 */
@@ -44,22 +45,14 @@ export function Place({
   const plot = useSession(session, (s) => s.plot);
   const [edge, setEdge] = useState({ right: 0, bottom: 0 });
   useEffect(() => view?.watchTitle(setEdge), [view]);
-  const note = useRef<HTMLDivElement>(null);
-  // 岛名和窗口的大小变了，说明的位置也会变，要重新告诉地名避开哪里。
+  /** 俯瞰时是岛名旁边的说明，在地块里是左上角的一整块。 */
+  const print = useRef<HTMLDivElement>(null);
+  // 岛名的大小变了，说明的位置也会变，要重新告诉地名和箭头避开哪里。
   useEffect(() => {
-    const element = note.current;
-    if (!view || !element) return;
-    const watch = new ResizeObserver(() => {
-      const { offsetLeft: left, offsetTop: top, offsetWidth: width, offsetHeight: height } = element;
-      view.keepClear({ left, top, width, height });
-    });
-    watch.observe(element);
-    return () => {
-      watch.disconnect();
-      view.keepClear(null);
-    };
+    if (view && print.current) return keepClear(view, print.current);
   }, [view, edge, plot]);
   const { name } = plan.terrain;
+  const { size } = plan.bounds;
 
   if (!plot) {
     return (
@@ -70,16 +63,16 @@ export function Place({
         <h2 className={view ? "pl-unseen" : "pl-name"}>
           <BigName>{title}</BigName>
         </h2>
-        <div ref={note} className="pl-note pl-printed">
+        <div ref={print} className="pl-note pl-printed">
           <Status session={session} />
-          {view && <p>点岛上任意一处，去那里建造</p>}
+          {view && <p>{`点岛上任意一处，${session.canBuild ? "去那里建造" : "走近看看"}`}</p>}
           <p>{name ? "地形是示意的，不是你岛上的实际地形" : "地面是空白的，不代表实际地形"}</p>
         </div>
       </div>
     );
   }
   return (
-    <div className="pl-where" data-inside>
+    <div ref={print} className="pl-where" data-inside>
       {session.hasOverview && (
         <div className="pl-stamp pl-map-stamp">
           <MiniMap session={session} view={view} onVisit={onVisit} />
@@ -96,6 +89,7 @@ export function Place({
           </h2>
           <div className="pl-note pl-printed">
             <Status session={session} />
+            <p>{`范围 ${size.x}×${size.y}×${size.z}`}</p>
           </div>
         </div>
         <Coordinates session={session} />
@@ -141,11 +135,12 @@ function Status({ session }: { session: EditorSession }) {
   const hasSite = useSession(session, (s) => s.site !== null);
   useSession(session, (s) => s.revision);
   const count = plan.pieces.size;
-  const { size } = plan.bounds;
   return (
     <div className="pl-status">
-      <p title={`范围 ${size.x}×${size.y}×${size.z}`}>
-        <strong>{count > 0 ? `${count.toLocaleString("en")} 件` : "还没放东西"}</strong>
+      <p>
+        <strong>
+          {count > 0 ? `${count.toLocaleString("en")} 件` : session.canBuild ? "还没放东西" : "示意小岛，还不能摆东西"}
+        </strong>
         {count > 0 && !hasSite && "，都还在纸上"}
         {dirty && "，改动没保存"}
       </p>

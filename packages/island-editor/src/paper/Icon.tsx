@@ -100,13 +100,6 @@ const SHAPES = {
       <path fillOpacity={0.42} d="M2.4 16L12 20.4 21.6 16V18.4L12 22.8 2.4 18.4Z" />
     </>
   ),
-  refresh: (
-    <>
-      <path d="M19.6 9.4A8 8 0 0 0 5.4 7.4M4.4 14.6A8 8 0 0 0 18.6 16.6" {...LINE} strokeWidth={2.4} />
-      <path d="M2.6 2.4L3.8 10 10 5.8Z" />
-      <path d="M21.4 21.6L20.2 14 14 18.2Z" />
-    </>
-  ),
   find: (
     <>
       <circle cx={10} cy={10} r={6.6} {...LINE} strokeWidth={2.6} />

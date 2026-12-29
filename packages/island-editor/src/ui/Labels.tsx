@@ -19,25 +19,20 @@ export function Pin({
   children,
 }: {
   view: IslandView;
-  at: Vec3;
+  /** 箭头可以给几处，用第一个没被挡住的。 */
+  at: Vec3 | readonly Vec3[];
   toward?: Vec3;
   weight?: number;
   className?: string;
   children: ReactNode;
 }) {
   const ref = useRef<HTMLDivElement>(null);
-  const { x, y, z } = at;
-  const { x: tx, z: tz } = toward ?? at;
-  useEffect(
-    () =>
-      view.pin(
-        ref.current!,
-        vec(x, y, z),
-        tx === x && tz === z ? undefined : vec(tx, y, tz),
-        weight,
-      ),
-    [view, x, y, z, tx, tz, weight],
-  );
+  // 位置每次都是新算的，数值变了才重新钉。
+  const where = JSON.stringify([at, toward]);
+  useEffect(() => {
+    const [spots, target] = JSON.parse(where) as [Vec3 | readonly Vec3[], Vec3 | null];
+    return view.pin(ref.current!, spots, target ?? undefined, weight);
+  }, [view, where, weight]);
   return (
     <div ref={ref} className={className ? `pl-pin ${className}` : "pl-pin"}>
       {children}
@@ -99,6 +94,9 @@ export function PlaceLabels({
 /** 每次挪动半块地，两边都看得到刚才建的东西。 */
 const HOP = 16;
 
+/** 箭头平时在一条边的正中。那里被别的东西挡住时沿着边挪开，单位是格。 */
+const SLIDE = [0, 4, -4, 8, -8, 12, -12];
+
 /** 地块四边的箭头，挪到旁边继续建。 */
 export function PlotArrows({ session, view }: Props) {
   const plot = useSession(session, (s) => s.plot);
@@ -116,13 +114,14 @@ export function PlotArrows({ session, view }: Props) {
     <>
       {sides.map(({ dx, dz, room, name }) => {
         if (!room) return null;
-        const [x, z] = [
-          cx + dx * (plot.width / 2 + 2.2),
-          cz + dz * (plot.depth / 2 + 2.2),
-        ];
-        const y = view.surfaceAt(Math.floor(x), Math.floor(z)) + 0.6;
+        const spots = SLIDE.map((along) => {
+          const x = cx + dx * (plot.width / 2 + 2.2) + dz * along;
+          const z = cz + dz * (plot.depth / 2 + 2.2) + dx * along;
+          return vec(x, view.surfaceAt(Math.floor(x), Math.floor(z)) + 0.6, z);
+        });
+        const { x, y, z } = spots[0]!;
         return (
-          <Pin key={name} view={view} at={vec(x, y, z)} toward={vec(x + dx * 3, y, z + dz * 3)}>
+          <Pin key={name} view={view} at={spots} toward={vec(x + dx * 3, y, z + dz * 3)}>
             <button
               type="button"
               className="pl-hop pl-printed"

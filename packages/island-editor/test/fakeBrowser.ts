@@ -124,7 +124,7 @@ export function fakeBrowser({ calm = false, renderer = "test", density = 1 } = {
   vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation((done) => {
     setTimeout(() => done(new Blob(["png"], { type: "image/png" })), 1);
   });
-  Object.assign(HTMLCanvasElement.prototype, { setPointerCapture() {}, releasePointerCapture() {} });
+  Object.assign(HTMLCanvasElement.prototype, { setPointerCapture() {}, hasPointerCapture: () => true, releasePointerCapture() {} });
   return {
     pending: () => vi.getTimerCount(),
     run: (seconds) => vi.advanceTimersByTime(seconds * 1000),
