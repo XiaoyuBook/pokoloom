@@ -1,4 +1,4 @@
-import { useId } from "react";
+import { useId, type CSSProperties } from "react";
 import type { ControllerButton } from "./client.ts";
 import {
   GAIN_RANGE,
@@ -48,6 +48,8 @@ interface MouseMapProps {
 export function MouseMap({ settings, onChange, buttons }: MouseMapProps) {
   const id = useId();
   const { mouse, middleDrag, gain } = settings;
+  // 滑块宽 14，停在两端时中心离边 7。
+  const passed = (gain - GAIN_RANGE[0]) / (GAIN_RANGE[1] - GAIN_RANGE[0]);
   const lacks = (action: Action) =>
     buttons !== undefined && !action.includes("Stick") && !buttons.includes(action as ControllerButton);
 
@@ -56,6 +58,7 @@ export function MouseMap({ settings, onChange, buttons }: MouseMapProps) {
       <span>{MOUSE_LABELS[input]}{input === "middle" && middleDrag && "单击"}</span>
       <select
         value={mouse[input] ?? ""}
+        data-empty={mouse[input] === null || undefined}
         onChange={(event) => {
           const action = (event.currentTarget.value || null) as Action | null;
           onChange({ ...settings, mouse: { ...mouse, [input]: action } });
@@ -78,7 +81,7 @@ export function MouseMap({ settings, onChange, buttons }: MouseMapProps) {
       <div className="pl-mouse-figure">
         <div>{ROWS.left.map(({ input }) => field(input))}</div>
         <svg viewBox={`0 0 ${FIGURE.width} ${FIGURE.height}`} aria-hidden="true">
-          <rect className="pl-body" x="44" y="16" width="64" height="172" rx="32" />
+          <rect className="pl-map-body" x="44" y="16" width="64" height="172" rx="32" />
           <path className="pl-mouse-seam" d="M44 94H108M76 16V38M76 80V94" />
           <rect className="pl-mouse-part" x="70" y="38" width="12" height="42" rx="6" />
           <rect className="pl-mouse-part" x="40" y="98" width="7" height="22" rx="3" />
@@ -97,7 +100,7 @@ export function MouseMap({ settings, onChange, buttons }: MouseMapProps) {
         </svg>
         <div>{ROWS.right.map(({ input }) => field(input))}</div>
       </div>
-      <label className="pl-check">
+      <label className="pl-mouse-check">
         <input
           type="checkbox"
           checked={middleDrag}
@@ -105,7 +108,7 @@ export function MouseMap({ settings, onChange, buttons }: MouseMapProps) {
         />
         按住中键拖动时推右摇杆，用来转视角
       </label>
-      <div className="pl-gain">
+      <div className="pl-mouse-gain">
         <label htmlFor={id}>指针速度</label>
         <input
           id={id}
@@ -114,6 +117,7 @@ export function MouseMap({ settings, onChange, buttons }: MouseMapProps) {
           max={GAIN_RANGE[1]}
           step="0.25"
           value={gain}
+          style={{ "--at": `calc(${passed} * (100% - 14px) + 7px)` } as CSSProperties}
           onChange={(event) => onChange({ ...settings, gain: event.currentTarget.valueAsNumber })}
         />
         <output htmlFor={id}>{gain} 倍</output>

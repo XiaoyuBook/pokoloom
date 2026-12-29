@@ -2,6 +2,8 @@
 
 悬浮在其他窗口上面的小手柄，用电脑的键盘和鼠标操作 Switch 2。它只显示手柄此刻的状态，图上的键不能点。
 
+悬浮窗的样子是一小版邮票：上排四枚是肩键，中间两枚是左右两半手柄，底下的白边写着状态，右端是急停。票与票之间的齿孔是透空的，看得到下面的画面。按着的键变黄，设备没有的键只剩一圈小点。键鼠模式下，右边那枚撕下来放在图纸上，鼠标移动时图纸往反方向走；鼠标归主机时，图纸和白边都变黄。
+
 桌面软件已经接好，但只用模拟设备验证过，没有实机验证。
 
 ## 怎么操作
@@ -32,6 +34,8 @@ npm test
 npm run build      # 输出 dist/
 ```
 
+悬浮窗的版面在 `src/sheet.ts`，手柄上各个键的位置在 `src/layout.ts`。改了说明的措辞或排版，要在演示页里换成小号窗口，看看最长的说明（「没有设备回应」）是否全部看得到。
+
 属性测试失败时会打印 `seed` 和 `path`，这样重放：
 
 ```bash
@@ -55,6 +59,7 @@ const session = new GamepadSession(client);
 ```
 
 - `client` 实现 `ControllerClient`，`pad` 实现 `PadClient`，约定写在 `src/client.ts`。模拟实现 `@pokoloom/virtual-gamepad/mock` 可作参照。
+- 颜色取自宿主的 `--pl-*` 变量，用到哪些、默认是什么，写在 `src/style.css` 开头。
 - `settings` 由宿主保存，读回时先经过 `parseSettings`，交给后端时用 `toConfig`。
 - 其他页面上的急停按钮也调用 `session.emergencyStop()`，按钮状态和结果的措辞取自 `describeStopButton`、`describeStop`。
 - 用 `file:` 引用本包时，先在这里执行 `npm run build`，并在宿主的 Vite 配置里设置 `resolve.dedupe: ["react", "react-dom"]`。

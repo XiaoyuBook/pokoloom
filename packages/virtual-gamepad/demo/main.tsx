@@ -52,9 +52,20 @@ const STORIES: readonly Story[] = [
   { name: "锁屏", arrange: (_, pad) => pad.set({ notice: "away" }) },
   { name: "系统不再交来按键", arrange: (_, pad) => pad.set({ notice: "lost" }) },
   { name: "在主窗口里打字", arrange: (_, pad) => pad.set({ notice: "typing" }) },
+  { name: "按住 Esc", arrange: (_, pad) => pad.set({ stopping: true }) },
   { name: "设备操作", arrange: (client) => client.set({ operating: true }) },
   { name: "自动施工占用", arrange: (client) => client.set({ occupied: true }) },
   { name: "断线", arrange: (client) => client.dropLink() },
+  {
+    // 说明最长的一种，小号窗口里也要全部看得到。
+    name: "没有设备回应",
+    arrange: (client) =>
+      client.set({
+        connection: "disconnected",
+        error:
+          "这个端口上没有设备回应。已试过全部通信速率。确认设备类型和端口都选对了，开发板已通电并刷好固件，再重新连接。游戏画面若在动，请立即拔掉开发板的电。",
+      }),
+  },
   { name: "急停完成", arrange: (client) => void client.emergencyStop() },
   {
     name: "急停无法确认",
@@ -109,7 +120,7 @@ function loadSettings(): PadSettings {
 function Demo() {
   const [settings, setSettings] = useState(loadSettings);
   const [mode, setMode] = useState<ControlMode>("gamepad");
-  const [theme, setTheme] = useState("dark");
+  const [theme, setTheme] = useState("light");
   const save = (next: PadSettings) => {
     setSettings(next);
     localStorage.setItem(STORAGE_KEY, JSON.stringify(next));
@@ -140,8 +151,8 @@ function Demo() {
         <label>
           主题
           <select name="theme" value={theme} onChange={(event) => setTheme(event.target.value)}>
-            <option value="dark">深色</option>
-            <option value="light">浅色</option>
+            <option value="light">白天</option>
+            <option value="dark">夜晚</option>
           </select>
         </label>
       </form>
@@ -150,7 +161,9 @@ function Demo() {
           <Stage key={story.name} story={story} size={settings.size} />
         ))}
       </section>
-      <KeyMap session={editor} mode={mode} settings={settings} onChange={save} />
+      <div className="demo-letter">
+        <KeyMap session={editor} mode={mode} settings={settings} onChange={save} />
+      </div>
     </main>
   );
 }

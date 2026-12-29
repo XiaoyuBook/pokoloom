@@ -1,42 +1,47 @@
-/* 与桌面软件的主题变量一致，便于对照两套主题 */
+/* 与桌面软件的主题变量一致，便于对照白天和夜晚 */
 :root {
-  color-scheme: dark;
-  --pl-bg: #12181b;
-  --pl-surface: #1a2226;
-  --pl-surface-2: #222c31;
-  --pl-text: #e6ece9;
-  --pl-muted: #8fa09c;
-  --pl-border: #2e3b40;
-  --pl-accent: #4fb39a;
-  --pl-plan: #e6b450;
-  --pl-danger: #e5484d;
-  --pl-ok: #5fbf77;
-}
-:root[data-theme="light"] {
   color-scheme: light;
-  --pl-bg: #e8edeb;
-  --pl-surface: #f6f9f8;
-  --pl-surface-2: #dae2df;
-  --pl-text: #16211f;
-  --pl-muted: #4a5b58;
-  --pl-border: #b3c0bc;
-  --pl-accent: #0b6451;
-  --pl-plan: #7a4f00;
-  --pl-danger: #b3202a;
-  --pl-ok: #22652f;
+  --pl-bg: #e9ecf9;
+  --pl-surface: #ffffff;
+  --pl-surface-2: #edf0fb;
+  --pl-text: #1a1d85;
+  --pl-muted: #565aa6;
+  --pl-accent: #1a1d85;
+  --pl-edge: #ffffff;
+  --pl-blue: #1a1d85;
+  --pl-on-blue: #ffffff;
+  --pl-yellow: #ffc91f;
+  --pl-on-spot: #1a1d85;
+  --pl-stop: #d8031c;
+  --pl-drop: 20 26 92;
+}
+:root[data-theme="dark"] {
+  color-scheme: dark;
+  --pl-bg: #11143f;
+  --pl-surface: #191d5a;
+  --pl-surface-2: #262b78;
+  --pl-text: #eef0ff;
+  --pl-muted: #aeb5f2;
+  --pl-accent: #cfd5ff;
+  --pl-edge: #dce1ff;
+  --pl-blue: #2a2fb4;
+  --pl-on-spot: #14174f;
+  --pl-drop: 2 6 40;
 }
 body {
   margin: 0;
   background: var(--pl-bg);
   color: var(--pl-text);
-  font-family: Bahnschrift, "Microsoft YaHei UI", "Microsoft YaHei", "Noto Sans SC", "PingFang SC", sans-serif;
+  font-family: "Microsoft YaHei UI", "PingFang SC", "Noto Sans SC", system-ui, sans-serif;
 }
 .demo { display: grid; gap: 24px; max-width: 1240px; margin: 0 auto; padding: 16px; font-size: 14px; }
 .demo form { display: flex; flex-wrap: wrap; gap: 10px 20px; }
 .demo form label { display: flex; align-items: center; gap: 6px; }
-.demo form select { font: inherit; color: inherit; background: var(--pl-surface-2); border: 1px solid var(--pl-border); border-radius: 6px; padding: 4px 8px; }
+.demo form select { font: inherit; color: inherit; background: var(--pl-surface); border: 1.75px solid; border-radius: 0; padding: 4px 8px; }
 .demo-stories { display: flex; flex-wrap: wrap; gap: 20px; }
 .demo-stories figure { margin: 0; }
 .demo-stories figcaption { padding-top: 6px; }
 /* 一半亮一半暗，代替悬浮窗下面的游戏画面 */
 .demo-window { box-sizing: content-box; padding: 12px; background: linear-gradient(115deg, #7fb0d8 50%, #26402c 50%); }
+/* 主窗口里的信纸 */
+.demo-letter { padding: 20px; background: var(--pl-surface); }

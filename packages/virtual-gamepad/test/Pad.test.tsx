@@ -149,7 +149,7 @@ describe("显示", () => {
 
   it("摇杆帽朝推的方向移动，上为正", async () => {
     await open();
-    const cap = (side: number) => document.querySelectorAll(".pl-stick-cap")[side]!;
+    const cap = (side: number) => document.querySelectorAll(".pl-pad-stick-cap")[side]!;
     hold({ sticks: { left: { x: -1, y: 0.5 }, right: { x: 0, y: 0 } } });
     expect([cap(0).getAttribute("cx"), cap(0).getAttribute("cy")]).toEqual(["-20", "-10"]);
     expect(document.querySelectorAll("[data-tilted]")).toHaveLength(1);
@@ -168,7 +168,7 @@ describe("显示", () => {
     expect(screen.queryByText("模拟设备")).toBeNull();
   });
 
-  it("设备没有的键画成虚线", async () => {
+  it("设备没有的键画成一圈小点", async () => {
     await open(MOCK_EASYCON);
     const missing = [...document.querySelectorAll("[data-missing]")].map((key) => key.getAttribute("data-button"));
     expect(missing.toSorted()).toEqual(["c", "leftSl", "leftSr", "rightSl", "rightSr"]);

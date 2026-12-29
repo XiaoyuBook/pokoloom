@@ -184,6 +184,19 @@ describe("显示", () => {
     expect(key("c").title).toMatch(/普通手柄，没有这些按键/);
   });
 
+  // 摇杆帽上的标签在正中间，窄的时候「左 Shift」会盖住两旁的 A 和 D。
+  it("按下摇杆用的键名字长时，推左推右的标签往两边让", () => {
+    show();
+    const aside = () =>
+      (["leftStickLeft", "leftStickRight", "rightStickLeft", "rightStickRight"] as const).map((action) =>
+        Math.sign(Number(key(action).style.getPropertyValue("--tag-x"))),
+      );
+    expect(aside()).toEqual([0, 0, 0, 0]);
+    fireEvent.click(key("ls"));
+    type("ShiftLeft");
+    expect(aside()).toEqual([-1, 1, 0, 0]);
+  });
+
   it("只在用鼠标时才有鼠标的设置和 Tab 的说明", () => {
     show();
     expect(screen.queryByRole("region", { name: "鼠标" })).toBeNull();
