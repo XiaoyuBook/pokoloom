@@ -61,7 +61,7 @@ const session = new GamepadSession(client);
 - `client` 实现 `ControllerClient`，`pad` 实现 `PadClient`，约定写在 `src/client.ts`。模拟实现 `@pokoloom/virtual-gamepad/mock` 可作参照。
 - 颜色取自宿主的 `--pl-*` 变量，用到哪些、默认是什么，写在 `src/style.css` 开头。
 - `settings` 由宿主保存，读回时先经过 `parseSettings`，交给后端时用 `toConfig`。
-- 其他页面上的急停按钮也调用 `session.emergencyStop()`，按钮状态和结果的措辞取自 `describeStopButton`、`describeStop`。
+- 其他页面上的急停按钮也调用 `session.emergencyStop()`，用 `usePress` 做到按下就停、不等松开，按钮状态和结果的措辞取自 `describeStopButton`、`describeStop`。
 - 用 `file:` 引用本包时，先在这里执行 `npm run build`，并在宿主的 Vite 配置里设置 `resolve.dedupe: ["react", "react-dom"]`。
 
 ## 界面与后端的责任

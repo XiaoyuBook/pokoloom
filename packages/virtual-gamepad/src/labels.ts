@@ -118,7 +118,7 @@ const NOTICE_TEXT: Record<Exclude<PadNotice, "mouseIdle">, { title: string; next
   notConnected: { title: "设备重新连上了", next: "刚才按着的键要重新按。单击继续。" },
   operating: { title: "键鼠已还给电脑", next: "刚才在切换模式、操作主机，或打开了对话框。单击继续。" },
   occupied: { title: "自动施工停下了", next: "现在可以手动操作。单击继续。" },
-  windowSilent: { title: "悬浮窗刚才没有响应", next: "键鼠已还给电脑。单击继续。" },
+  windowSilent: { title: "浮窗刚才没有响应", next: "键鼠已还给电脑。单击继续。" },
   typing: { title: "正在主窗口里用键盘", next: "键盘已还给电脑。用完后单击继续。" },
 };
 

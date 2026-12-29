@@ -14,6 +14,9 @@ import { Pad } from "../src/Pad.tsx";
 import { GamepadSession, type SessionView, type StopView } from "../src/session.ts";
 import { fc } from "./replay.ts";
 
+// jsdom 不排版，说不出哪个位置上是谁。
+document.elementFromPoint = () => null;
+
 let client: MockControllerClient;
 let session: GamepadSession;
 let pad: MockPadClient;
@@ -95,6 +98,70 @@ describe("手势", () => {
     expect(pad.calls).toEqual([["close"]]);
     press(close, 2, [20, 0]);
     expect(pad.calls.slice(1)).toEqual([["drag", true], ["drag", false]]);
+  });
+});
+
+describe("急停按钮", () => {
+  const stop = () => screen.getByRole<HTMLButtonElement>("button", { name: "急停" });
+  /** 真浏览器发出的鼠标事件。`button` 是刚变的键，没有变时是 -1；`buttons` 是此刻按着的。 */
+  const mouse = (
+    type: "pointerDown" | "pointerMove",
+    target: Element,
+    button: number,
+    buttons: number,
+    [clientX, clientY]: readonly number[] = [0, 0],
+  ) => act(async () => fireEvent[type](target, { pointerId: 1, pointerType: "mouse", button, buttons, clientX, clientY }));
+  async function connected() {
+    await open();
+    return vi.spyOn(client, "emergencyStop");
+  }
+
+  it("按下就停，不等松开；松开后的那次单击不算，停过了还能再按", async () => {
+    const sent = await connected();
+    await mouse("pointerDown", stop(), 0, 1);
+    expect(sent).toHaveBeenCalledOnce();
+    await act(async () => fireEvent.click(stop(), { detail: 1 }));
+    expect(sent).toHaveBeenCalledOnce();
+    await mouse("pointerDown", stop(), 0, 1);
+    expect(sent).toHaveBeenCalledTimes(2);
+  });
+
+  it("键盘和读屏软件触发的点击也停", async () => {
+    const sent = await connected();
+    await act(async () => fireEvent.click(stop()));
+    expect(sent).toHaveBeenCalledOnce();
+  });
+
+  it("右键按着时再按左键也停，指针归悬浮窗接管时按位置算", async () => {
+    const sent = await connected();
+    vi.spyOn(document, "elementFromPoint").mockImplementation((x, y) => (x === 190 && y === 170 ? stop() : stage()));
+    await mouse("pointerDown", stage(), 2, 2, [60, 60]);
+    await mouse("pointerMove", root(), 0, 3, [60, 170]);
+    expect(sent).not.toHaveBeenCalled();
+    await mouse("pointerMove", root(), 0, 3, [190, 170]);
+    expect(sent).toHaveBeenCalledOnce();
+    // 松开左键时，报告的也是左键变了。
+    await mouse("pointerMove", root(), 0, 2, [190, 170]);
+    expect(sent).toHaveBeenCalledOnce();
+  });
+
+  it("右键、中键，和按着左键从上面拖过去，都不停", async () => {
+    const sent = await connected();
+    await mouse("pointerDown", stop(), 2, 2);
+    await mouse("pointerDown", stop(), 1, 4);
+    await mouse("pointerMove", stop(), -1, 1);
+    expect(sent).not.toHaveBeenCalled();
+  });
+
+  it("没有连接时按不动，连上以后才行", async () => {
+    const sent = await connected();
+    await act(async () => session.disconnect());
+    expect(stop().disabled).toBe(true);
+    await mouse("pointerDown", stop(), 0, 1);
+    expect(sent).not.toHaveBeenCalled();
+    await act(async () => session.connect("gamepad"));
+    await mouse("pointerDown", stop(), 0, 1);
+    expect(sent).toHaveBeenCalledOnce();
   });
 });
 

@@ -13,6 +13,7 @@ import { describePad, describeStopButton, type PadReport } from "./labels.ts";
 import type { GamepadSession, SessionView } from "./session.ts";
 import type { PadSize } from "./settings.ts";
 import { SHEETS, type Box, type Sheet } from "./sheet.ts";
+import { usePress } from "./usePress.ts";
 
 export interface PadProps {
   readonly session: GamepadSession;
@@ -132,15 +133,16 @@ interface StopButtonProps {
 
 function StopButton({ session, view, width }: StopButtonProps) {
   const { disabled, busy } = describeStopButton(view);
+  const press = usePress(!disabled, () => void session.emergencyStop());
   return (
     <button
+      {...press}
       type="button"
       className="pl-pad-stop"
       style={{ width: `${width * 100}%` }}
       disabled={disabled}
       aria-busy={busy}
       title="松开全部按键并停用设备。按住 Esc 一秒也可以"
-      onClick={() => void session.emergencyStop()}
     >
       急停
     </button>
