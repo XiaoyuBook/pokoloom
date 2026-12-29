@@ -140,7 +140,8 @@ const HELP: &str = "\
   pokoloom-build probe    --memory <文件> --image <1080p 截图> [--slot n]
   pokoloom-build build    <实机参数>
   pokoloom-build demolish <实机参数> --allow-demolish [--at x,z]
-  pokoloom-build cycle    <实机参数> --allow-demolish
+  pokoloom-build cycle    <实机参数> --allow-demolish [--at x,z]
+                          （正常拆除 --at 只断言搭完终点，不改变路线或续做站位）
   pokoloom-build fly-plan --blueprint <文件> [--steps] [现场参数]
   pokoloom-build fly-build | fly-demolish | fly-cycle <实机参数> [现场参数]
                           （用电磁飘浮施工；后两个须加 --allow-demolish）
@@ -679,6 +680,17 @@ fn on_site(command: &str, args: &Args) -> Result<(), String> {
     let (start, fixed, relief) = if fly {
         ground(args, &s)?
     } else {
+        if let Some(at) = args.column("--at")? {
+            if !remove {
+                return Err("正常搭建不接受 --at".into());
+            }
+            if at != s.end() {
+                return Err(format!(
+                    "正常拆除 --at 必须是搭完终点 {:?}，实传 {at:?}",
+                    s.end()
+                ));
+            }
+        }
         if !h.is_empty() || args.flag("--avoid") {
             return Err("正常形态不接受 --have 或 --avoid".into());
         }
@@ -765,10 +777,7 @@ fn on_site(command: &str, args: &Args) -> Result<(), String> {
             if targets != b {
                 return Err("正常形态须有整图放置记录".into());
             }
-            let pos = args.column("--at")?.unwrap_or(s.end());
-            if !independent && pos != s.end() {
-                return Err("cycle 拆除起点不符".into());
-            }
+            let pos = s.end();
             Ok(Route::Walk(
                 World::new(b.clone(), pos, b.last().ok_or("空蓝图")?.y + 1),
                 s.demolish(pos).map_err(|e| e.to_string())?,
@@ -1089,6 +1098,8 @@ pub fn calibrate(fly: bool, args: Vec<String>) -> Result<(), String> {
         },
     )
 }
+#[cfg(test)]
+mod repair;
 #[cfg(test)]
 mod tests {
     use super::*;
