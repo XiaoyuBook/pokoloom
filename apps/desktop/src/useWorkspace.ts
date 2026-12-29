@@ -53,7 +53,7 @@ export interface WorkspaceState extends EditorState {
   assetPack: AssetPackSource | null;
   /** 后端可能还记着一个素材包，即使它现在不能用。 */
   packRemembered: boolean;
-  /** 正在读取上次的素材目录和素材包，期间其他操作照常可用。 */
+  /** 正在读取上次的素材目录、蓝图和素材包，期间其他操作照常可用。 */
   restoring: boolean;
   /** 恢复上次内容的命令没有执行成功。 */
   restoreFailed: Extract<Notice, { type: "crashed" }> | null;
@@ -106,8 +106,11 @@ export function useWorkspace(): WorkspaceState {
     let shows = 0;
     /** 用户自己选过或停用过素材包，晚到的恢复结果不再生效。 */
     let packChosen = false;
-    /** 界面上已经有素材目录。 */
-    let hasCatalog = false;
+    /** 界面上已经有的内容。 */
+    let shown = { catalog: false, blueprint: false };
+    /** 后端有、界面上还没有。用户正在做的改动不能被晚到的内容换掉。 */
+    const lacks = ({ catalog, blueprint }: { catalog: unknown; blueprint: unknown }) =>
+      !current.current?.state.dirty && ((!!catalog && !shown.catalog) || (!!blueprint && !shown.blueprint));
     const exclusive = async (work: () => Promise<Notice | undefined>): Promise<Notice | undefined> => {
       if (running) return CANCELLED;
       running = true;
@@ -122,7 +125,7 @@ export function useWorkspace(): WorkspaceState {
     };
     const show = ({ workspace, editor }: Snapshot, state?: EditorState) => {
       shows++;
-      hasCatalog = workspace.catalog !== null;
+      shown = { catalog: workspace.catalog !== null, blueprint: workspace.blueprint !== null };
       setWorkspace(workspace);
       setEditor(state ?? startEditing(editor));
     };
@@ -233,21 +236,23 @@ export function useWorkspace(): WorkspaceState {
       /** 读取上次的内容可能很慢，放在界面可用之后进行。 */
       restore: async (stale: () => boolean) => {
         const recent = await restoreRecent();
-        // 后端已经换上目录，界面还是启动时的样子。等待期间又有变化时重新取一次。
-        while (recent.catalog && !stale() && !hasCatalog) {
+        // 后端已经换上目录和蓝图，界面还是启动时的样子。等待期间又有变化时重新取一次。
+        while (!stale() && lacks(recent)) {
           const seen = shows;
           const snapshot = await getSnapshot();
           if (stale() || seen !== shows) continue;
-          show(snapshot);
+          if (lacks(snapshot.workspace)) show(snapshot);
           break;
         }
-        const problem = (kind: "catalog" | "pack"): Notice | undefined => {
+        const problem = (kind: FileKind | "pack"): Notice | undefined => {
           const failure = recent.problems.find((p) => p.kind === kind)?.failure;
           return failure && { type: "failed", failure };
         };
-        const catalog = problem("catalog");
         if (stale()) return;
-        if (catalog && !hasCatalog) setNotices((all) => ({ ...all, catalog }));
+        for (const kind of ["catalog", "blueprint"] as const) {
+          const notice = problem(kind);
+          if (notice && !shown[kind]) setNotices((all) => ({ ...all, [kind]: notice }));
+        }
         if (packChosen) return;
         const source = recent.pack === null ? null : packSource(recent.pack);
         const pack = source ? await unusable(source) : problem("pack");

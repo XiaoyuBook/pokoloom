@@ -66,7 +66,7 @@ export class FakeBackend {
       case "get_snapshot":
         return { workspace: { catalog: null, blueprint: null }, editor: { catalog: null, blueprint: null } };
       case "restore_recent":
-        return { catalog: false, pack: null, problems: [] };
+        return { catalog: false, blueprint: false, pack: null, problems: [] };
       case "begin_close_session":
         return ++this.#closeEpoch;
       case "set_unsaved":
