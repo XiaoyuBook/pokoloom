@@ -195,22 +195,58 @@ impl Shot {
         slots.into_iter().find(|&slot| self.slot_lit(slot))
     }
 
-    /// 能力盘上方能量弧剩余的比例，0 到 1。
+    fn arc(&self) -> impl Iterator<Item = ArcPoint> + '_ {
+        (0..=60).map(|i| {
+            let a = (-51.0 + 102.0 * i as f32 / 60.0).to_radians();
+            let c @ [r, g, b] = self.rgb(
+                (1722.0 + 157.0 * a.sin()) as i32,
+                (1005.0 - 157.0 * a.cos()) as i32,
+            );
+            if r > 200 && g > 140 && b < 120 {
+                ArcPoint::Yellow
+            } else if b > 200 && r < 170 && b - g.min(b) > 40 {
+                ArcPoint::Blue
+            } else if r.min(g).min(b) > 190 && spread(c) < 25 {
+                ArcPoint::Empty
+            } else {
+                ArcPoint::Other
+            }
+        })
+    }
+    /// probe 保留原始比例，即使弧形不可信也便于诊断。
     pub fn energy(&self) -> Energy {
-        const N: i32 = 60;
         let (mut yellow, mut blue) = (0, 0);
-        for i in 0..=N {
-            let a = (-51.0 + 102.0 * i as f32 / N as f32).to_radians();
-            let (x, y) = (1722.0 + 157.0 * a.sin(), 1005.0 - 157.0 * a.cos());
-            let [r, g, b] = self.rgb(x as i32, y as i32);
-            yellow += i32::from(r > 200 && g > 140 && b < 120);
-            blue += i32::from(b > 200 && r < 170 && b - g.min(b) > 40);
+        for p in self.arc() {
+            yellow += i32::from(p == ArcPoint::Yellow);
+            blue += i32::from(p == ArcPoint::Blue);
         }
-        let part = |n| n as f32 / (N + 1) as f32;
         Energy {
-            yellow: part(yellow),
-            blue: part(blue),
+            yellow: yellow as f32 / 61.,
+            blue: blue as f32 / 61.,
         }
+    }
+    pub(crate) fn reliable_energy(&self) -> Option<EnergyReading> {
+        if !self.pouch_visible() {
+            return None;
+        }
+        let mut color = None;
+        let (mut points, mut other, mut ended) = (0, 0, false);
+        for (i, p) in self.arc().enumerate() {
+            if matches!(p, ArcPoint::Yellow | ArcPoint::Blue) {
+                if ended || color.is_none() && i > 1 || color.is_some_and(|c| c != p) {
+                    return None;
+                }
+                color = Some(p);
+                points += 1;
+            } else {
+                ended |= color.is_some();
+                other += usize::from(p == ArcPoint::Other);
+            }
+        }
+        (other <= 2).then_some(EnergyReading {
+            blue: color? == ArcPoint::Blue,
+            points,
+        })
     }
 
     /// 飘浮的角色在画面上的位置，缩略像素。被挡住看不清时返回 `None`。
@@ -526,6 +562,23 @@ impl Mask {
         best
     }
 
+    fn valid_ability(&self) -> bool {
+        if self.width != 190 || self.bits.len() != 190 * 38 {
+            return false;
+        }
+        // 与 likeness 的固定比较区一致，不能用外圈噪点凑足墨量。
+        let ink = self
+            .bits
+            .chunks_exact(190)
+            .skip(3)
+            .take(32)
+            .map(|row| row[2..188].iter().filter(|b| **b).count())
+            .sum::<usize>();
+        ink > 10 && ink < 186 * 32 * 9 / 10
+    }
+    fn distinct(&self, other: &Self) -> bool {
+        self.likeness(other).max(other.likeness(self)) < DIFFERENT_TEXT
+    }
     pub fn ink(&self) -> usize {
         self.bits.iter().filter(|b| **b).count()
     }
@@ -547,6 +600,7 @@ const BLANK: u8 = 10;
 const SAME_DIGIT: f32 = 1.1;
 const DIGIT_LEAD: f32 = 0.15;
 const SAME_TEXT: f32 = 0.7;
+const DIFFERENT_TEXT: f32 = 0.55;
 
 impl Memory {
     pub fn upgrade(&mut self) {
@@ -564,7 +618,43 @@ impl Memory {
                     .is_some_and(|m| m.width == 20 && m.bits.len() == 680)
             })
     }
+    fn abilities(&self) -> Result<(&Mask, &Mask), String> {
+        let get = |name: &str| {
+            self.texts
+                .get(name)
+                .filter(|m| m.valid_ability())
+                .ok_or_else(|| format!("须先有效标定 {name}"))
+        };
+        let (crush, float) = (get("crush")?, get("float")?);
+        if !float.distinct(crush) {
+            return Err("飘浮与碎岩模板过近，须重新标定".into());
+        }
+        Ok((float, crush))
+    }
+    pub(crate) fn learn_ability(&mut self, name: &str, mask: Mask) -> Result<(), String> {
+        if !mask.valid_ability() {
+            return Err("能力文字缺失或被遮挡".into());
+        }
+        let mut candidate = self.clone();
+        candidate.learn_text(name, mask);
+        if candidate.texts.contains_key("float") {
+            candidate.abilities()?;
+        }
+        *self = candidate;
+        Ok(())
+    }
+    pub(crate) fn can_float(&self, seen: &Mask) -> bool {
+        self.abilities().is_ok_and(|(float, crush)| {
+            seen.valid_ability() && float.likeness(seen) >= SAME_TEXT && crush.distinct(seen)
+        })
+    }
     pub fn validate(&self, fly: bool, demolish: bool) -> Result<(), String> {
+        if fly || self.texts.contains_key("float") && self.texts.contains_key("crush") {
+            self.abilities()?;
+        }
+        if !fly && demolish && !self.texts.get("crush").is_some_and(Mask::valid_ability) {
+            return Err("须标定碎岩能力".into());
+        }
         if self.version != 2
             || !self.complete()
             || self
@@ -702,6 +792,25 @@ impl Memory {
 const TS: usize = 8;
 const TW: usize = WIDTH as usize / TS;
 const TH: usize = HEIGHT as usize / TS;
+
+#[derive(Clone, Copy, PartialEq)]
+enum ArcPoint {
+    Yellow,
+    Blue,
+    Empty,
+    Other,
+}
+#[derive(Clone, Copy)]
+pub(crate) struct EnergyReading {
+    blue: bool,
+    points: u32,
+}
+impl EnergyReading {
+    pub(crate) fn stable(self, next: Self) -> Option<u32> {
+        (self.blue == next.blue && self.points.abs_diff(next.points) <= 1)
+            .then_some(self.points.min(next.points))
+    }
+}
 
 /// 能量余量。先用黄色，用完后同一条弧变为蓝色，还能继续用。
 ///

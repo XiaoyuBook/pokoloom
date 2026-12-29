@@ -8,7 +8,7 @@ use crate::{
 use serde_json::json;
 #[path = "../tests/support/mod.rs"]
 mod sample;
-use sample::{Canvas, SLOT, taught};
+pub(crate) use sample::{Canvas, SLOT, taught};
 const CELL: Cell = Cell { x: 0, y: 0, z: 1 };
 const AT: Cell = Cell { x: 0, y: 0, z: 0 };
 fn calibration() -> TargetCalib {
@@ -43,7 +43,7 @@ fn calibration() -> TargetCalib {
         latency_ms: 400,
     }
 }
-fn base(count: u32, size: u32) -> Canvas {
+pub(crate) fn base(count: u32, size: u32) -> Canvas {
     let mut c = Canvas::new();
     c.fill(480 + 107 * SLOT - 40, 903, 81, 55, [245, 225, 30]);
     c.fill(730, 1022, 450, 36, [50; 3]);
@@ -57,9 +57,12 @@ fn base(count: u32, size: u32) -> Canvas {
     c.count(count, 0, 3)
 }
 fn frame(a: &Aim, after: bool, wrong: &str) -> Shot {
+    scene(a, after, wrong, 20).shot()
+}
+pub(crate) fn scene(a: &Aim, after: bool, wrong: &str, stock: u32) -> Canvas {
     let cal = calibration();
     let mut c = base(
-        if a.remove == after { 20 } else { 19 },
+        if a.remove == after { stock } else { stock - 1 },
         a.cells.len() as u32,
     );
     let v = match a.pose {
@@ -70,6 +73,9 @@ fn frame(a: &Aim, after: bool, wrong: &str) -> Shot {
     let body = base(20, 1).shot().floater().unwrap();
     for (i, &cell) in a.cells.iter().enumerate() {
         let mut p = v.origin;
+        if let Pose::Front(d) = a.pose {
+            p = plus(p, cal.front_offsets[d as usize]);
+        }
         if let Pose::Float(at, h) = a.pose {
             p = plus(p, air::project(body, at, h, cell).unwrap());
         }
@@ -106,9 +112,38 @@ fn frame(a: &Aim, after: bool, wrong: &str) -> Shot {
             }
         }
     }
-    c.shot()
+    if let Some(other) = wrong.strip_prefix("also:") {
+        let [x, y] =
+            plus(v.origin, cal.front_offsets[other.parse::<usize>().unwrap()]).map(|v| v as u32);
+        c.fill(
+            x - 4,
+            y - 4,
+            9,
+            9,
+            if a.remove { v.occupied } else { v.empty },
+        );
+        for (j, &gray) in v.marker.iter().enumerate() {
+            c.fill(x - 4 + j as u32 % 9, y - 28 + j as u32 / 9, 1, 1, [gray; 3]);
+        }
+    }
+    c
 }
-fn memory() -> Memory {
+pub(crate) fn power(c: &mut Canvas, n: u32) {
+    for i in 0..n {
+        let a = (-51.0 + 102.0 * i as f32 / 60.0).to_radians();
+        c.fill(
+            (1722.0 + 157.0 * a.sin()) as u32,
+            (1005.0 - 157.0 * a.cos()) as u32,
+            1,
+            1,
+            [255, 210, 40],
+        );
+    }
+}
+pub(crate) fn bytes(c: Canvas) -> std::sync::Arc<Vec<u8>> {
+    std::sync::Arc::new(c.shot().image().bytes().to_vec())
+}
+pub(crate) fn memory() -> Memory {
     let mut m = taught();
     m.version = 2;
     m.target = Some(calibration());
@@ -236,9 +271,117 @@ fn wrong_pixels_stop() {
         );
     }
     a.pose = Pose::Float(AT, Hang::Over);
+    a.cells = air::cover(AT, air::Size::Four, air::Tilt::Flat);
+    for after in [false, true] {
+        Site::review_pixels(&m, SLOT, &frame(&a, after, ""), &a, after).unwrap();
+    }
     a.cells = air::cover(AT, air::Size::Nine, air::Tilt::Flat);
     for after in [false, true] {
         Site::review_pixels(&m, SLOT, &frame(&a, after, ""), &a, after).unwrap();
     }
     assert!(Site::review_pixels(&m, SLOT, &frame(&a, true, "missing"), &a, true).is_err());
+}
+
+#[test]
+fn repair_exclusive_front() {
+    let m = memory();
+    for remove in [true, false] {
+        for d in Dir::ALL {
+            let a = Aim {
+                pose: Pose::Front(d),
+                cells: vec![CELL],
+                remove,
+            };
+            Site::review_pixels(&m, SLOT, &frame(&a, false, ""), &a, false).unwrap();
+            for other in Dir::ALL.into_iter().filter(|v| *v != d) {
+                let s = frame(&a, false, &format!("also:{}", other as usize));
+                assert!(
+                    Site::review_pixels(&m, SLOT, &s, &a, false).is_err(),
+                    "{d:?} {other:?}"
+                );
+            }
+        }
+    }
+}
+
+pub(crate) fn flight_memory() -> Memory {
+    let mut m = memory();
+    let mut c = base(20, 1);
+    c.fill(1630, 1018, 190, 38, [245; 3]);
+    c.fill(1740, 1024, 70, 20, [40; 3]);
+    let shot = c.shot();
+    m.learn_text("float", shot.ability_text());
+    m.learn_text("human", shot.hint_text());
+    m.learn_text("land_dialog", shot.ability_text());
+    m
+}
+#[test]
+fn repair_ability_requires_negative_sample() {
+    let good = flight_memory();
+    good.validate(true, true).unwrap();
+    for dx in [0, 1, 2, 10] {
+        let mut m = good.clone();
+        let mut c = base(20, 1);
+        c.fill(1630, 1018, 190, 38, [245; 3]);
+        c.fill(1635 + dx, 1024, 70, 20, [40; 3]);
+        m.learn_text("float", c.shot().ability_text());
+        for (fly, remove) in [(true, false), (true, true), (false, true)] {
+            assert!(m.validate(fly, remove).is_err());
+        }
+    }
+    let mut v = serde_json::to_value(&good).unwrap();
+    v["texts"].as_object_mut().unwrap().remove("crush");
+    assert!(
+        serde_json::from_value::<Memory>(v)
+            .unwrap()
+            .validate(true, false)
+            .is_err()
+    );
+}
+
+#[test]
+fn repair_competitor_must_be_clearly_absent() {
+    let mut m = memory();
+    let a = Aim {
+        pose: Pose::Front(Dir::Away),
+        remove: true,
+        cells: vec![CELL],
+    };
+    for x in [680, 750] {
+        for color in [[255, 0, 0], [255, 0, 255]] {
+            let mut c = scene(&a, false, "", 20);
+            c.fill(x, 496, 1, 1, color);
+            assert!(Site::review_pixels(&m, SLOT, &c.shot(), &a, false).is_err());
+        }
+    }
+    let mut c = scene(&a, false, "also:1", 20);
+    c.fill(750, 496, 1, 1, [145; 3]); // 峰值仍强，但不再是合法中心色。
+    assert!(Site::review_pixels(&m, SLOT, &c.shot(), &a, false).is_err());
+    m.target.as_mut().unwrap().front_offsets[1] = [-600, 0];
+    assert!(Site::review_pixels(&m, SLOT, &frame(&a, false, ""), &a, false).is_err());
+}
+#[test]
+fn repair_ability_thresholds() {
+    let sample = |x, n| {
+        let mut c = Canvas::new();
+        for i in 0..n {
+            c.fill(x + i % 10, 1024 + i / 10, 1, 1, [40; 3]);
+        }
+        c.shot().ability_text()
+    };
+    let mut m = flight_memory();
+    m.learn_text("crush", sample(1650, 100));
+    m.learn_text("float", sample(1750, 100));
+    for n in [54, 55, 69, 70, 100] {
+        assert_eq!(m.can_float(&sample(1750, n)), n >= 70);
+        let mut candidate = m.clone();
+        assert_eq!(
+            candidate.learn_ability("float", sample(1650, n)).is_ok(),
+            n < 55
+        );
+    }
+    let mut c = Canvas::new();
+    c.fill(1630, 1018, 190, 3, [50; 3]);
+    m.learn_text("float", c.shot().ability_text());
+    assert!(m.validate(true, false).is_err());
 }

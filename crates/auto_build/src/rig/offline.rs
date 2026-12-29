@@ -586,3 +586,66 @@ fn interrupted_while_waiting_for_checkpoint() {
 
 #[cfg(windows)]
 mod shutdown;
+
+// 真实的采集与串口线程；测试只提供随按键变化的像素，不替换执行器。
+pub(crate) fn with_site(
+    mut next: impl FnMut(&SimLink) -> Arc<Vec<u8>> + Send + 'static,
+    test: impl FnOnce(&mut Site, &SimLink, &std::path::Path),
+) {
+    let _rig = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+    let board = link();
+    let observer = board.clone();
+    let (pad, mut eye) = open(&board, &Interrupt::default(), move || {
+        Ok(frame(next(&observer), 0))
+    });
+    eye.shots.take();
+    let log = path("steps");
+    let record = path("record");
+    {
+        let mut site = Site::new(
+            pad,
+            eye,
+            crate::target::tests::memory(),
+            std::env::temp_dir(),
+            File::create_new(&log).unwrap(),
+            3,
+            vec![13],
+        );
+        test(&mut site, &board, &record);
+        site.pad.close().unwrap();
+        site.eye
+            .finish(Instant::now() + Duration::from_secs(2))
+            .unwrap();
+    }
+    fs::remove_file(log).unwrap();
+    if record.exists() {
+        fs::remove_file(record).unwrap();
+    }
+}
+
+pub(crate) fn actions(board: &SimLink) -> Vec<&'static str> {
+    board.with_device(|d| {
+        let mut keys = vec![];
+        let mut prev = "";
+        for e in d.trace() {
+            let k = match e {
+                Observed::Dual(c) if c.stick != (0, 0) => "stick",
+                Observed::Dual(c) if c.key == Some(Key::A) => "A",
+                Observed::Dual(c) if c.key == Some(Key::Zl) => "ZL",
+                Observed::Dual(c) if c.key.is_some() => "lift",
+                Observed::Pad(p) if p.keys == [0, 32] => "ZR",
+                Observed::Pad(p) if p.keys == [32, 4] => "ZL+Y",
+                Observed::Pad(p) if p.keys == [0, 1] => "B",
+                Observed::Pad(p) if p.sticks[0] != (0, 0) => "stick",
+                Observed::Pad(p) if p.keys != [0, 0] => "other",
+                Observed::Pad(_) | Observed::Dual(_) => "",
+                _ => continue,
+            };
+            if k != prev && !k.is_empty() {
+                keys.push(k);
+            }
+            prev = k;
+        }
+        keys
+    })
+}

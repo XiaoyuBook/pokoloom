@@ -330,6 +330,9 @@ impl Record {
         self.plan.extend(plan);
         Ok(())
     }
+    pub(crate) fn has_pending(&self) -> bool {
+        self.state.pending.is_some()
+    }
     pub fn gathering(&self) -> bool {
         !self.fly && !self.targets.is_empty() && self.state.seq == self.plan.len()
     }

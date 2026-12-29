@@ -331,6 +331,24 @@ pub struct Hand {
 const SPAN: i32 = 2;
 
 impl Sky {
+    /// 真实落地才结束一次飞行。普通升降或重按 ZL 不丢失整格对齐。
+    pub(crate) fn relaunch(&mut self) {
+        self.hand.off = None;
+        self.hand.still = false;
+        self.hand.square = false;
+        self.hand.grips = 0;
+    }
+
+    pub(crate) fn check_resume(&self, rest: &[Fly]) -> Result<(), &'static str> {
+        self.regain()?;
+        let mut next = self.clone();
+        next.relaunch();
+        for &step in rest {
+            next.apply(step)?;
+        }
+        Ok(())
+    }
+
     /// 降到底以后，要升几层才回到账上的高度。正下方有方块时降不到地面，说不清实际高度。
     pub fn regain(&self) -> Result<i32, &'static str> {
         if self.at.y < 0

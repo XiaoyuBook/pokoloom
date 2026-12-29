@@ -4,8 +4,7 @@ use crate::plan::{Cell, Column, Dir, Look, Step, World};
 use crate::rig::{Eye, Pad, left, press, right};
 use crate::sight::{Memory, SLOTS, Shot, Thumb};
 use crate::{
-    ledger::stepped,
-    record::Record,
+    record::{Key, Record},
     target::{Aim, Pose, stable},
 };
 use input_port::manual::{PadButton, PadState};
@@ -69,6 +68,23 @@ pub struct Halt {
 fn stick(dir: Dir, size: i16) -> (i16, i16) {
     let (dx, dz) = dir.delta();
     (dx as i16 * size, dz as i16 * size)
+}
+
+// 5% 收尾余量、一个量化点和历史 0.7% 误差；正常碎岩再留 0.15%。
+const BREAK_POINTS: u32 = 5;
+fn flight_points(ms: u64, eat: bool) -> u32 {
+    ((0.05 + 0.007 + 0.0021 * ms as f64 / 1000. + if eat { 0.0023 } else { 0. }) * 61. + 1.).ceil()
+        as u32
+}
+fn fresh(captured: u64, now: u64) -> bool {
+    now.saturating_sub(captured) <= 300
+}
+fn settled_step(last: &Thumb, now: &Thumb) -> bool {
+    now.change(last) < CALM && now.shift(last) == Some((0, 0))
+}
+fn arrived(dir: Dir, (x, y): (i32, i32)) -> bool {
+    let (dx, dz) = dir.delta();
+    (18..=32).contains(&(-x * dx + y * dz)) && (x * dz + y * dx).abs() <= 4
 }
 
 impl Site {
@@ -270,6 +286,52 @@ impl Site {
         let stock = self.stacks.clone();
         self.job()?.pending(cells, remove, key, &stock)
     }
+    fn pre_press_guard(&self, float: bool) -> Result<(), String> {
+        self.pad.check()?;
+        if !fresh(self.eye.key()?.2, monotonic_ms()) {
+            return Err("前态过期，未发键，请复核".into());
+        }
+        if float && !self.pad.holding_zl() {
+            return Err("预览保持已失效".into());
+        }
+        Ok(())
+    }
+    fn checked_mark(&mut self, remove: bool, cells: &[Cell], float: bool) -> Result<(), String> {
+        self.pre_press_guard(float)?;
+        self.mark(remove, cells)?;
+        self.pre_press_guard(float)
+    }
+    fn energy_pair(
+        &mut self,
+        first: Option<crate::sight::EnergyReading>,
+        last: &Shot,
+        required: u32,
+        safe: bool,
+    ) -> Result<(), String> {
+        self.controlled = false;
+        let points = first
+            .zip(last.reliable_energy())
+            .and_then(|(a, b)| a.stable(b))
+            .ok_or("能量弧不可信，请人工复核")?;
+        self.pre_press_guard(false)?;
+        if points < required {
+            self.controlled = safe && !self.job.as_ref().is_some_and(Record::has_pending);
+            return Err(format!(
+                "能量不足（{points}/{required} 点），停止施工；请人工复核落点及续做条件"
+            ));
+        }
+        Ok(())
+    }
+    fn check_energy_budget(&mut self, required: u32, safe: bool) -> Result<(), String> {
+        self.controlled = false;
+        self.pad.check()?;
+        let first = self.eye.now()?.1.reliable_energy();
+        let last = self.eye.now()?.1;
+        self.energy_pair(first, &last, required, safe)
+    }
+    pub(crate) fn demolition_entry(&mut self) -> Result<(), String> {
+        self.check_energy_budget(BREAK_POINTS, true)
+    }
     fn confirmed(&mut self, stock: Vec<u32>) -> Result<(), String> {
         self.pad.check()?;
         let key = self.eye.key()?;
@@ -277,14 +339,7 @@ impl Site {
         self.stacks = stock;
         Ok(())
     }
-    fn movement(
-        &mut self,
-        remove: bool,
-        action: impl FnOnce(&mut Self) -> Result<String, String>,
-    ) -> Result<String, String> {
-        self.check_stock()?;
-        self.mark(remove, &[])?;
-        let detail = action(self)?;
+    fn finish_movement(&mut self, detail: String) -> Result<String, String> {
         let (_, counts) = self.pair()?;
         self.confirmed(counts)?;
         Ok(detail)
@@ -347,22 +402,30 @@ impl Site {
         {
             world.apply(step).map_err(|why| halt(from, why.into()))?;
         }
-        let mut resume = Vec::new();
-        if from > 0 {
-            resume.extend(world.look.map(Step::Look));
-            resume.extend(world.facing.map(Step::Turn));
+        self.controlled = false;
+        let remove = phase == "demolish";
+        if remove {
+            self.demolition_entry().map_err(|why| halt(from, why))?;
         }
-        for step in resume {
-            self.act(step).map_err(|why| halt(from, why))?;
+        if from > 0 {
+            if let Some(look) = world.look {
+                self.look_at(look).map_err(|why| halt(from, why))?;
+            }
+            if steps[from..]
+                .iter()
+                .take_while(|s| !matches!(s, Step::Turn(_)))
+                .any(|s| matches!(s, Step::PlaceFront(_) | Step::BreakFront(_)))
+                && let Some(dir) = world.facing
+            {
+                self.face(&world, dir, remove, false)
+                    .map_err(|why| halt(from, why))?;
+            }
         }
         for (index, &step) in steps.iter().enumerate().skip(from) {
             let begin = Instant::now();
             world.apply(step).map_err(|why| halt(index, why.into()))?;
-            let done = if step.target().is_some() {
-                self.act(step)
-            } else {
-                self.movement(phase == "demolish", |s| s.act(step))
-            };
+            self.controlled = false;
+            let done = self.walk_step(&world, step, remove);
             self.dusty = step.target().is_some();
             self.eye
                 .keep(self.log_dir.join(format!("{phase}-{index:05}.jpg")));
@@ -392,27 +455,22 @@ impl Site {
         Halt { index, why }
     }
 
-    fn act(&mut self, step: Step) -> Result<String, String> {
+    fn walk_step(&mut self, world: &World, step: Step, remove: bool) -> Result<String, String> {
         match step {
-            Step::Look(Look::Under) => {
-                self.bottom()?;
-                self.look = Some(Look::Under);
-                self.pad.hold(PadState::default(), 150)?;
-                Ok(String::new())
-            }
-            Step::Look(Look::Front) => {
-                // 先压到底再抬固定时长，俯仰角才可重复。
-                self.bottom()?;
-                self.look = Some(Look::Front);
-                self.pad.hold(PadState::default(), 60)?;
-                self.pad.hold(right(0, 1000), 290)?;
-                self.pad.hold(PadState::default(), 250)?;
-                Ok(String::new())
-            }
-            Step::Turn(dir) => self.turn(dir),
+            Step::Turn(dir) => self.face(world, dir, remove, true),
             Step::Move(dir) => {
-                let before = self.push(dir)?;
-                self.walked(dir, &before)
+                self.check_stock()?;
+                let before = self.ready()?.thumb();
+                self.checked_mark(remove, &[], false)?;
+                self.push(dir)?;
+                let detail = self.walked(dir, &before)?;
+                self.finish_movement(detail)
+            }
+            Step::Look(look) => {
+                self.check_stock()?;
+                self.checked_mark(remove, &[], false)?;
+                self.look_at(look)?;
+                self.finish_movement(String::new())
             }
             Step::PlaceUnder(c)
             | Step::PlaceFront(c)
@@ -438,6 +496,7 @@ impl Site {
                         },
                     },
                     press(if remove { PadButton::Zr } else { PadButton::A }),
+                    true,
                 )?;
                 Ok(format!("已核对 {c:?}"))
             }
@@ -478,45 +537,60 @@ impl Site {
             .observe(s, a, after)?;
         Ok(r)
     }
-    // 持久化前后分别检查帧龄，过期不补按。后态始终复查原坐标。
-    fn execute(&mut self, a: Aim, button: PadState) -> Result<(), String> {
-        let float = matches!(a.pose, Pose::Float(..));
-        let mut refs = None;
-        let mut current = None;
-        let delay = self.memory.target.as_ref().ok_or("目标未标定")?.latency_ms;
-        for after in [false, true] {
-            if after {
-                self.mark(a.remove, &a.cells)?;
-                if monotonic_ms().saturating_sub(self.eye.key()?.2) > 300 {
-                    return Err("前态过期，未发键，请复核".into());
-                }
-                if float && !self.pad.holding_zl() {
-                    return Err("预览保持已失效".into());
-                }
-                self.pad.hold(button, 80)?;
-                self.pad.hold(
-                    PadState::default(),
-                    delay + if a.remove { 1250 } else { 700 },
-                )?;
-            }
-            let mut last = None;
-            for _ in 0..2 {
-                self.pad.check()?;
-                let (_, s) = self.eye.now()?;
-                let r = Self::review_pixels(&self.memory, self.active_slot(), &s, &a, after)?;
-                if refs.as_ref().is_some_and(|old: &Vec<_>| !stable(old, &r)) {
-                    return Err("邻格变化".into());
-                }
-                refs.get_or_insert(r);
-                let count = self.counts(&s)?;
-                if !after && count != self.stacks || last.as_ref().is_some_and(|v| v != &count) {
-                    return Err("库存不符或尚未稳定".into());
-                }
-                last = Some(count);
-            }
-            current = last;
+    // 朝向复核和格子施工共用同一组双前帧。不可为读取能量替换账本使用的末帧。
+    fn before(
+        &mut self,
+        a: &Aim,
+        budget: Option<(u32, bool)>,
+    ) -> Result<(Key, Vec<[u8; 3]>), String> {
+        self.controlled = false;
+        self.pad.check()?;
+        let (_, first) = self.eye.now()?;
+        let key = self.eye.key()?;
+        let refs = Self::review_pixels(&self.memory, self.active_slot(), &first, a, false)?;
+        if self.counts(&first)? != self.stacks {
+            return Err("前态库存不符".into());
         }
-        let count = current.ok_or("无后态")?;
+        self.pad.check()?;
+        let (_, last) = self.eye.now()?;
+        let r = Self::review_pixels(&self.memory, self.active_slot(), &last, a, false)?;
+        if !stable(&refs, &r) || self.counts(&last)? != self.stacks {
+            return Err("邻格或库存不稳定".into());
+        }
+        if let Some((required, safe)) = budget {
+            self.energy_pair(first.reliable_energy(), &last, required, safe)?;
+        }
+        Ok((key, refs))
+    }
+    fn execute(&mut self, a: Aim, button: PadState, safe: bool) -> Result<(), String> {
+        let float = matches!(a.pose, Pose::Float(..));
+        let delay = self.memory.target.as_ref().ok_or("目标未标定")?.latency_ms;
+        let wait = delay + if a.remove { 1250 } else { 700 };
+        // 包含按键、松手等待、双后帧和下次双帧采样。
+        let budget = if float {
+            Some((flight_points(wait + 6500, a.remove), safe))
+        } else {
+            a.remove.then_some((BREAK_POINTS, safe))
+        };
+        let (_, refs) = self.before(&a, budget)?;
+        self.checked_mark(a.remove, &a.cells, float)?;
+        self.pad.hold(button, 80)?;
+        self.pad.hold(PadState::default(), wait)?;
+        let mut last = None;
+        for _ in 0..2 {
+            self.pad.check()?;
+            let (_, s) = self.eye.now()?;
+            let r = Self::review_pixels(&self.memory, self.active_slot(), &s, &a, true)?;
+            if !stable(&refs, &r) {
+                return Err("邻格变化".into());
+            }
+            let count = self.counts(&s)?;
+            if last.as_ref().is_some_and(|v| v != &count) {
+                return Err("库存尚未稳定".into());
+            }
+            last = Some(count);
+        }
+        let count = last.ok_or("无后态")?;
         if !a.remove
             && self.stacks[self.active].checked_sub(a.cells.len() as u32)
                 != Some(count[self.active])
@@ -536,6 +610,18 @@ impl Site {
         self.confirmed(count)
     }
 
+    fn look_at(&mut self, look: Look) -> Result<(), String> {
+        self.bottom()?;
+        self.look = Some(look);
+        match look {
+            Look::Under => self.pad.hold(PadState::default(), 150),
+            Look::Front => {
+                self.pad.hold(PadState::default(), 60)?;
+                self.pad.hold(right(0, 1000), 290)?;
+                self.pad.hold(PadState::default(), 250)
+            }
+        }
+    }
     /// 把镜头压到底。已知俯仰时只补足所需的行程。
     fn bottom(&mut self) -> Result<(), String> {
         let ms = match self.look.take() {
@@ -546,8 +632,64 @@ impl Site {
         self.pad.hold(right(0, -1000), ms)
     }
 
-    /// 原地转身。推力刚过死区，只转身、几乎不走动；没转过来就再推一次。
-    fn turn(&mut self, dir: Dir) -> Result<String, String> {
+    fn confirm_facing(&mut self, world: &World, dir: Dir, remove: bool) -> Result<Key, String> {
+        if world.look != Some(Look::Front) || world.feet <= 0 {
+            return Err("无法核对前方朝向".into());
+        }
+        let (x, z) = dir.from(world.at);
+        let cell = Cell {
+            x,
+            y: world.feet - 1,
+            z,
+        };
+        let aim = Aim {
+            pose: Pose::Front(dir),
+            remove: world.blocks.contains(&cell),
+            cells: vec![cell],
+        };
+        let (key, _) = self.before(&aim, remove.then_some((BREAK_POINTS, true)))?;
+        self.pre_press_guard(false)?;
+        Ok(key)
+    }
+    fn face(
+        &mut self,
+        world: &World,
+        dir: Dir,
+        remove: bool,
+        record: bool,
+    ) -> Result<String, String> {
+        if self.facing.is_none_or(|d| d == dir) {
+            match self.confirm_facing(world, dir, remove) {
+                Ok(first) => {
+                    // 逻辑转身：用观察到的两帧闭账，不推杆，不复用给下一锤。
+                    if record {
+                        let stock = self.stacks.clone();
+                        self.job()?.pending(&[], remove, first, &stock)?;
+                        self.confirmed(stock)?;
+                    }
+                    self.facing = Some(dir);
+                    return Ok("双帧确认已朝向目标".into());
+                }
+                Err(e) if self.facing.is_some() || self.controlled => return Err(e),
+                Err(_) => {} // 初次未知且未能证实同向，只能靠真实转动确认。
+            }
+        }
+        self.check_stock()?;
+        if remove {
+            self.demolition_entry()?;
+        }
+        let before = self.turn_start()?;
+        if record {
+            self.checked_mark(remove, &[], false)?;
+        }
+        let detail = self.turn(dir, before)?;
+        if record {
+            self.finish_movement(detail)
+        } else {
+            Ok(detail)
+        }
+    }
+    fn turn_start(&mut self) -> Result<Thumb, String> {
         // 放置或碎岩的动作没做完时推杆会被忽略，扬起的烟尘又像是画面变了，因此先等停稳。
         let mut last = self.ready()?.thumb();
         // 平移不扬尘，`ready` 已说明停稳；放置和拆除之后才需要等烟尘落下。
@@ -557,9 +699,12 @@ impl Site {
                 let calm = t.change(&last) < CALM;
                 last = t;
                 calm
-            })?;
+            })?
+            .ok_or("转身前画面未停稳")?;
         }
-        let before = last;
+        Ok(last)
+    }
+    fn turn(&mut self, dir: Dir, before: Thumb) -> Result<String, String> {
         let (x, y) = stick(dir, 500);
         let mut change = 0.0;
         for attempt in 1..=2 {
@@ -573,11 +718,6 @@ impl Site {
                 return Ok(format!("变化 {change:.1}%，推 {attempt} 次"));
             }
         }
-        if self.facing.is_none() {
-            // 开工时朝向未知，可能本来就朝这边。
-            self.facing = Some(dir);
-            return Ok(format!("可能原本就朝这边，变化 {change:.1}%"));
-        }
         Err(format!("没有转身（变化 {change:.1}%）"))
     }
 
@@ -585,13 +725,14 @@ impl Site {
     ///
     /// 手持方块时按住 ZL 平移会对齐到整格；空手时只是普通横移，因此施工全程都拿着方块。
     fn translate(&mut self, dir: Dir) -> Result<String, String> {
-        let before = self.push(dir)?;
+        let before = self.ready()?.thumb();
+        self.pre_press_guard(false)?;
+        self.push(dir)?;
         self.walked(dir, &before)
     }
 
-    /// 推出一格，返回走之前的画面。提示行出现后才推，否则 ZL 会被忽略，变成转身走路。
-    fn push(&mut self, dir: Dir) -> Result<Thumb, String> {
-        let before = self.ready()?.thumb();
+    /// 提示行出现后才推，否则 ZL 会被忽略，变成转身走路。
+    fn push(&mut self, dir: Dir) -> Result<(), String> {
         let (x, y) = stick(dir, 1000);
         let zl = press(PadButton::Zl);
         self.pad.play(&[
@@ -604,17 +745,33 @@ impl Site {
                 200,
             ),
             (zl, 200),
-        ])?;
-        Ok(before)
+        ])
     }
 
     /// 核对刚推出的一格确实走到了。
     fn walked(&mut self, dir: Dir, before: &Thumb) -> Result<String, String> {
-        let seen = self.until(WALK, |s| {
-            s.thumb().shift(before).is_some_and(|v| stepped(dir, v))
-        })?;
-        seen.map(|_| "平移已确认".into())
-            .ok_or_else(|| "平移不明，禁止下一动作".into())
+        let latency = self.memory.target.as_ref().ok_or("未标定延迟")?.latency_ms;
+        let mut at = monotonic_ms();
+        let end = at + WALK + latency;
+        let mut prev = None;
+        while monotonic_ms() < end {
+            self.pad.check()?;
+            let (seen, s) = self.eye.after(at)?;
+            at = seen;
+            let now = s.thumb();
+            if !s.pouch_visible()
+                || self.holding(&s).is_none()
+                || !now.shift(before).is_some_and(|v| arrived(dir, v))
+            {
+                prev = None;
+                continue;
+            }
+            if prev.as_ref().is_some_and(|last| settled_step(last, &now)) && monotonic_ms() <= end {
+                return Ok("平移到位且已停稳".into());
+            }
+            prev = Some(now);
+        }
+        Err("平移未到位或未停稳，禁止下一动作".into())
     }
     /// 拆完落到地面后，走几个点位按住 Y 把散落的方块吸回来，最后回到出发格。
     ///
@@ -632,7 +789,7 @@ impl Site {
         }
         let home = world.at;
         let mut at = home;
-        self.act(Step::Look(Look::Front))?;
+        self.look_at(Look::Front)?;
         let mut stops = Vec::new();
         if w <= STEP + 2 && d <= STEP + 2 {
             // 小建筑站在中间基本够得着全部。
@@ -650,7 +807,15 @@ impl Site {
             for dir in [Dir::Away, Dir::Right, Dir::Toward, Dir::Left] {
                 // 掉落物会弹到边界以外，因此朝外的方向也要吸。
                 if self.facing != Some(dir) {
-                    self.turn(dir)?;
+                    // 空地无建筑预览。首次未知时先试朝向；无变化也只吸物，不给施工赋朝向。
+                    if self.facing.is_none() {
+                        self.ready()?;
+                        let (x, y) = stick(dir, 500);
+                        self.pad.hold(left(x, y), 120)?;
+                    } else {
+                        let before = self.turn_start()?;
+                        self.turn(dir, before)?;
+                    }
                 }
                 self.ready()?;
                 self.pad.hold(press(PadButton::Y), 1500)?;
@@ -675,7 +840,7 @@ impl Site {
         // 逐列回查地面，包括掉落物；无法确认空位时不报完成。
         for p in cells.iter().filter(|c| c.y == 0) {
             self.walk(&mut at, (p.x, p.z))?;
-            self.act(Step::Look(Look::Under))?;
+            self.look_at(Look::Under)?;
             for _ in 0..2 {
                 let (_, s) = self.eye.now()?;
                 if !s.pouch_visible()
@@ -787,3 +952,6 @@ fn totals() {
 fn regression_missed_one() {
     assert!(gathered(&[97], &[98], 2).is_err());
 }
+
+#[cfg(test)]
+mod repair;

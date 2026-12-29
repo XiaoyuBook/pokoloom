@@ -726,4 +726,4 @@ fn integrity_and_generation() {
 }
 
 #[cfg(test)]
-mod offline;
+pub(crate) mod offline;

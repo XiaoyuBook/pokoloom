@@ -401,7 +401,7 @@ fn run(command: &str, args: &Args) -> Result<(), String> {
             let shot = image(args)?;
             match args.get("--as") {
                 None => {
-                    memory.learn_text(TEXT_CRUSH, shot.ability_text());
+                    memory.learn_ability(TEXT_CRUSH, shot.ability_text())?;
                     memory.learn_text(TEXT_IDLE, shot.hint_text());
                 }
                 Some("land_dialog") => {
@@ -411,7 +411,7 @@ fn run(command: &str, args: &Args) -> Result<(), String> {
                     memory.learn_text("land_dialog", shot.dialog());
                 }
                 Some("human") => {
-                    memory.learn_text(TEXT_FLOAT, shot.ability_text());
+                    memory.learn_ability(TEXT_FLOAT, shot.ability_text())?;
                     memory.learn_text(TEXT_HUMAN, shot.hint_text());
                 }
                 Some(name) if TEXT_BREAK.contains(&name) => {
@@ -602,8 +602,15 @@ impl Route {
     fn verify(&self, stock: &[u32], from: usize, to: usize, remove: bool) -> Result<(), String> {
         match self {
             Self::Fly(w, steps) => {
-                Self::prefix(w, steps, from)?.regain()?;
-                Self::prefix(w, steps, to)?.regain()?;
+                for cut in [from, to] {
+                    let sky = Self::prefix(w, steps, cut)?;
+                    if cut == 0 || cut == steps.len() {
+                        sky.regain()?;
+                    } else {
+                        sky.check_resume(&steps[cut..])
+                            .map_err(|why| format!("第 {cut} 步不能落地续做：{why}"))?;
+                    }
+                }
                 enough(stock, steps.get(from..to).ok_or("区间越界")?)
             }
             Self::Walk(_, steps) => {
@@ -929,9 +936,13 @@ fn on_site(command: &str, args: &Args) -> Result<(), String> {
             return Err("未确认可操作状态".into());
         }
         if fly {
+            site.flight_budget(4000, true)?;
             site.pitch(500)?;
             site.take_off()?;
         } else {
+            if doing_down {
+                site.demolition_entry()?;
+            }
             site.wake()?;
             site.take_out()?;
         }
@@ -948,6 +959,11 @@ fn on_site(command: &str, args: &Args) -> Result<(), String> {
             let end = if doing_down { to } else { route.len() };
             if !continuing {
                 site.check_stock()?;
+                if fly {
+                    site.flight_budget(5000, true)?;
+                } else {
+                    site.demolition_entry()?;
+                }
                 let stock = site.stacks().to_vec();
                 if !targets.is_subset(site.job()?.owned()) {
                     return Err("缺少已确认放置".into());
@@ -1066,14 +1082,21 @@ pub fn calibrate(fly: bool, args: Vec<String>) -> Result<(), String> {
         |s| {
             if fly {
                 s.check_stock()?;
+                s.flight_budget(4000, true)?;
                 s.pitch(500)?;
                 s.take_off()?;
             }
+            let mut at_origin = true;
             for (i, op) in ops.iter().enumerate() {
+                // 标定操作最长 3 秒；离开起飞点后没有 Sky 证明当前位置可降落。
+                if fly {
+                    s.flight_budget(8500, at_origin)?;
+                }
                 match op {
                     Op::Shot => (),
                     Op::Move(d) => {
                         s.glide(*d)?;
+                        at_origin = false;
                     }
                     Op::Lift(n) => {
                         s.lift(*n)?;

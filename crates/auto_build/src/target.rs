@@ -102,7 +102,7 @@ impl TargetCalib {
         println!(
             "目标 {at:?}，占用 {:?}，预览 {:?}",
             v.state(s, at),
-            v.preview(s, at)
+            v.preview(s, at, true)
         );
         Ok(())
     }
@@ -137,7 +137,7 @@ impl TargetCalib {
             }
             points.push(p);
             if !after {
-                v.preview(s, p)?;
+                v.preview(s, p, true)?;
             }
             if v.state(s, p)? != (a.remove != after) {
                 return Err(format!("目标 {c:?} 占用不符"));
@@ -146,6 +146,13 @@ impl TargetCalib {
         if points.is_empty() {
             return Err("没有目标".into());
         }
+        if !after && let Pose::Front(d) = a.pose {
+            for (i, &offset) in self.front_offsets.iter().enumerate() {
+                if i != d as usize {
+                    v.preview(s, plus(v.origin, offset), false)?;
+                }
+            }
+        }
         let mut refs = vec![];
         for &p in &points {
             for &offset in &v.neighbors {
@@ -153,8 +160,8 @@ impl TargetCalib {
                 if points.iter().any(|&q| dist(q, n) <= v.tolerance + 8) {
                     continue;
                 }
-                if !after && v.preview(s, n).is_ok() {
-                    return Err("邻格或邻层也有预览".into());
+                if !after {
+                    v.preview(s, n, false)?;
                 }
                 refs.push(pixel(s, n)?);
             }
@@ -222,7 +229,7 @@ impl View {
             _ => Err("占用被遮挡或不确定".into()),
         }
     }
-    fn preview(&self, s: &Shot, p: Point) -> Result<(), String> {
+    fn preview(&self, s: &Shot, p: Point, expected: bool) -> Result<(), String> {
         let center = plus(p, self.marker_offset);
         let r = self.tolerance + 9;
         let mut grey = vec![];
@@ -242,6 +249,17 @@ impl View {
             .map_err(|_| "预览匹配失败")?
             .peak_margin(5)
             .ok_or("预览不明")?;
+        // 竞争窗必须明确无标记；越界、非法色和歧义强峰都不是负证据。
+        if !m.best.score.is_finite() {
+            return Err("预览分数异常".into());
+        }
+        if !expected {
+            return if m.best.score < 0.9 {
+                Ok(())
+            } else {
+                Err("其他方向、邻格或邻层也有预览".into())
+            };
+        }
         let delta = [m.best.x as i32 + 4 - r, m.best.y as i32 + 4 - r];
         if m.best.score < 0.9
             || m.margin.is_none_or(|v| v < 0.12)
@@ -256,4 +274,4 @@ impl View {
 
 #[cfg(test)]
 #[path = "target_tests.rs"]
-mod tests;
+pub(crate) mod tests;

@@ -1,4 +1,12 @@
 use super::*;
+use crate::{
+    plan::Dir,
+    rig::offline::{actions, with_site},
+    target::{
+        Aim, Pose,
+        tests::{bytes, power, scene},
+    },
+};
 use std::path::Path;
 
 const HOUSE: &str = "../../examples/blueprint_house_5x5x5.json";
@@ -142,5 +150,262 @@ fn repair_bound_origin() {
         assert_eq!(check("demolish", Some(s.end()), 4).is_ok(), pos == s.end());
         std::fs::write(&path, &original).unwrap();
     }
+    std::fs::remove_file(path).unwrap();
+}
+fn flying() -> Route {
+    let b = house().cells().clone();
+    let steps = air::demolish_targets(&b, &b, &Cells::new(), (0, -1)).unwrap();
+    Route::Fly(
+        Sky::new(b, Cells::new(), Cell { x: 0, y: 0, z: -1 }).under(),
+        steps,
+    )
+}
+#[test]
+fn repair_relaunch() {
+    let route = flying();
+    let Route::Fly(w, steps) = &route else {
+        unreachable!()
+    };
+    assert!(matches!(steps[3], Fly::Eat(0)));
+    assert_eq!(
+        steps[8..16]
+            .iter()
+            .filter(|s| matches!(s, Fly::Eat(_)))
+            .count(),
+        6
+    );
+    assert!(route.verify(&[1], 0, 3, true).is_err());
+    let mut cut = Route::prefix(w, steps, 3).unwrap();
+    assert!(cut.hand.square);
+    assert!(
+        cut.check_resume(&[Fly::Lift(-1), Fly::Eat(0)])
+            .unwrap_err()
+            .contains("对齐")
+    );
+    cut.relaunch();
+    assert!(!cut.hand.square && !cut.hand.still && cut.hand.off.is_none() && cut.hand.grips == 0);
+    cut.apply(Fly::Lift(-2)).unwrap();
+    cut.apply(Fly::Eat(0)).unwrap();
+    assert!(route.verify(&[1], 3, steps.len(), true).is_err());
+    for i in 1..steps.len() {
+        let mut fresh = Route::prefix(w, steps, i).unwrap();
+        if fresh.regain().is_err() {
+            continue;
+        }
+        let mut continuous = fresh.clone();
+        fresh.hand.square = false;
+        fresh.hand.off = None;
+        fresh.hand.still = false;
+        fresh.hand.grips = 0;
+        let valid = steps[i..].iter().all(|&step| {
+            continuous.apply(step).unwrap();
+            if fresh.apply(step).is_err() {
+                return false;
+            }
+            assert_eq!(
+                (fresh.at, &fresh.blocks),
+                (continuous.at, &continuous.blocks)
+            );
+            true
+        });
+        assert_eq!(route.verify(&[1], 0, i, true).is_ok(), valid, "cut {i}");
+        assert_eq!(
+            route.verify(&[1], i, steps.len(), true).is_ok(),
+            valid,
+            "resume {i}"
+        );
+    }
+}
+#[test]
+fn repair_short_flight() {
+    let route = flying();
+    route.verify(&[1], 1, 2, true).unwrap();
+    for (idx, why) in [(1, "能量"), (3, "对齐")] {
+        let mut c = crate::target::tests::base(13, 1);
+        power(&mut c, 2);
+        let data = bytes(c);
+        with_site(
+            move |_| data.clone(),
+            |site, board, _| {
+                let err = route.execute(site, "demolish", idx, idx + 1).err().unwrap();
+                assert!(err.contains(why), "{err}");
+                assert!(actions(board).is_empty());
+                assert_eq!(site.controlled, idx == 1);
+            },
+        );
+    }
+}
+
+#[test]
+fn repair_cycle_same_site() {
+    let s = house();
+    let (build, down) = plans(&s, s.end());
+    let last = build.describe("build").unwrap().pop().unwrap();
+    let cell = *last.cells.first().unwrap();
+    assert_eq!(cell, Cell { x: 4, y: 4, z: 1 });
+    for fault in ["", "also:0", "wrong", "low"] {
+        let images = [(false, false), (true, false), (true, true)].map(|(remove, after)| {
+            let dir = if remove && fault == "wrong" {
+                Dir::Away
+            } else {
+                Dir::Right
+            };
+            let mut c = scene(
+                &Aim {
+                    pose: Pose::Front(dir),
+                    cells: vec![cell],
+                    remove,
+                },
+                after,
+                if remove { fault } else { "" },
+                13,
+            );
+            // 错向只改变预览，刚放好的右侧方块仍然存在。
+            if remove && fault == "wrong" {
+                c.fill(746, 516, 9, 9, [170; 3]);
+            }
+            power(&mut c, if remove && fault == "low" { 2 } else { 61 });
+            bytes(c)
+        });
+        with_site(
+            move |b| {
+                let events = actions(b);
+                images[usize::from(events.contains(&"A")) + usize::from(events.contains(&"ZR"))]
+                    .clone()
+            },
+            |site, board, path| {
+                site.job = Some(prefix(path, &build, json!({}), last.index));
+                let w = build
+                    .execute(site, "build", last.index, build.len())
+                    .unwrap()
+                    .unwrap();
+                assert_eq!(w.facing, Some(Dir::Right));
+                assert_eq!(site.stacks(), [12]);
+                site.job()
+                    .unwrap()
+                    .add_remove(
+                        down.describe("demolish").unwrap(),
+                        s.cells().clone(),
+                        vec![12],
+                        true,
+                    )
+                    .unwrap();
+                let result = down.execute(site, "demolish", 0, 3);
+                if fault.is_empty() {
+                    result.unwrap();
+                } else {
+                    assert!(result.is_err());
+                }
+                let expected = match fault {
+                    "" => 3,
+                    "low" => 0,
+                    _ => 1,
+                };
+                let r = site.job().unwrap();
+                assert_eq!(r.next(), expected);
+                let mut owned = s.cells().clone();
+                if fault.is_empty() {
+                    owned.remove(&cell);
+                }
+                assert_eq!(r.owned(), &owned);
+                let events = actions(board);
+                assert_eq!(
+                    events,
+                    if fault.is_empty() {
+                        vec!["A", "ZR"]
+                    } else {
+                        vec!["A"]
+                    }
+                );
+                drop(site.job.take());
+                let replay = Record::resume(
+                    path,
+                    &json!({}),
+                    false,
+                    |_| build.describe("build"),
+                    |_| down.describe("demolish"),
+                )
+                .unwrap();
+                assert_eq!(replay.next(), expected);
+                assert_eq!(replay.owned(), &owned);
+            },
+        );
+    }
+}
+
+#[test]
+fn repair_conflicting_calibration_never_starts() {
+    use crate::target::tests::{base, flight_memory};
+    let path = std::env::temp_dir().join(format!("poko-learn-{}.json", std::process::id()));
+    let image = path.with_extension("png");
+    let out = path.with_extension("output");
+    let (file, png, dir) = (
+        path.to_str().unwrap(),
+        image.to_str().unwrap(),
+        out.to_str().unwrap(),
+    );
+    let mut m = flight_memory();
+    let s = base(13, 1).shot();
+    let old = serde_json::to_vec(&m).unwrap();
+    std::fs::write(&path, &old).unwrap();
+    std::fs::write(&image, vision_ops::pixel::encode_png(s.image()).unwrap()).unwrap();
+    let args = Args(
+        ["--memory", file, "--image", png, "--as", "human"]
+            .map(String::from)
+            .to_vec(),
+    );
+    assert!(run("learn", &args).unwrap_err().contains("过近"));
+    assert_eq!(std::fs::read(&path).unwrap(), old);
+    let mut new = Memory::default();
+    assert!(new.learn_ability(TEXT_FLOAT, s.ability_text()).is_err());
+    let mut other = base(13, 1);
+    other.fill(1630, 1018, 190, 38, [245; 3]);
+    other.fill(1740, 1024, 70, 20, [40; 3]);
+    assert!(
+        m.learn_ability(TEXT_CRUSH, other.shot().ability_text())
+            .is_err()
+    );
+    assert_eq!(serde_json::to_vec(&m).unwrap(), old);
+    // 模拟直接载入损坏库。仅 shot 的 hover 也不得绕开飞行标定。
+    m.learn_text(TEXT_FLOAT, s.ability_text());
+    std::fs::write(&path, serde_json::to_vec(&m).unwrap()).unwrap();
+    let hover = [
+        "invalid",
+        file,
+        dir,
+        "4",
+        "99",
+        "shot",
+        "--confirm-real-device",
+    ]
+    .map(String::from)
+    .to_vec();
+    assert!(calibrate(true, hover).unwrap_err().contains("过近"));
+    for cmd in ["fly-cycle", "fly-build"] {
+        let a = Args(
+            [
+                "--confirm-real-device",
+                "--allow-demolish",
+                "--blueprint",
+                HOUSE,
+                "--slot",
+                "4",
+                "--stock",
+                "99",
+                "--out",
+                dir,
+                "--port",
+                "invalid",
+                "--memory",
+                file,
+            ]
+            .map(String::from)
+            .to_vec(),
+        );
+        let e = on_site(cmd, &a).unwrap_err();
+        assert!(e.contains("过近"), "{e}");
+    }
+    assert!(!out.exists());
+    std::fs::remove_file(image).unwrap();
     std::fs::remove_file(path).unwrap();
 }

@@ -13,8 +13,11 @@ pub const TEXT_HUMAN: &str = "human";
 /// 飘浮空手、面前有可拆的方块时的提示行。左边几项会轮换，因此有两种样子。
 pub const TEXT_BREAK: [&str; 2] = ["break_hand", "break_empty"];
 
-/// 能量低于这么多就停在两步之间，免得半空中突然变回原样。
-const LOW: f32 = 0.05;
+// 含每次等帧至多 1s、每次按键确认至多额外 500ms。超出上限的执行由设备层中止。
+const RESIZE_MS: u64 = 3000 + 4 * (580 + 2000 + 3000);
+const GRIP_MS: u64 = 6 * (750 + 1700);
+const TILT_MS: u64 = 2 * RESIZE_MS + 1000 + 3 * (700 + 1000 + 2700) + 2 * 2700;
+const REACH_MS: u64 = 650 + 3 * SLOTS as u64 * (2500 + 580 + 1600) + 2000;
 
 /// 换方向后画面至少变这么多，百分比。
 const TURNED: f32 = 2.0;
@@ -74,13 +77,43 @@ impl Site {
             && shot.floater().is_some()
     }
 
+    // 下次核对前另留两张新帧及计算时间。仅已确认且可垂直返回的落点能可控停机。
+    pub(crate) fn flight_budget(&mut self, ms: u64, safe: bool) -> Result<(), String> {
+        self.check_energy_budget(flight_points(ms + 3000, false), safe)
+    }
+    fn takeoff_pair(&mut self, launch: bool) -> Result<(Shot, bool), String> {
+        self.controlled = false;
+        self.pad.check()?;
+        let first = self.eye.now()?.1;
+        let last = self.eye.now()?.1;
+        let airborne = !launch && self.afloat(&first) && self.afloat(&last);
+        for s in [&first, &last] {
+            if !self.memory.can_float(&s.ability_text())
+                || !airborne && (!self.grounded(s) || s.held_slot(0..SLOTS).is_some())
+            {
+                return Err("未排他确认电磁飘浮能力、空手或形态，禁止起飞".into());
+            }
+        }
+        let ms = if launch {
+            6000
+        } else if airborne {
+            GRIP_MS
+        } else {
+            // 选槽、取物、居中及收起，随后必须重新核对。
+            2 * SLOTS as u64 * 3800 + 28000
+        };
+        self.energy_pair(
+            first.reliable_energy(),
+            &last,
+            flight_points(ms + 3000, false),
+            true,
+        )?;
+        Ok((last, airborne))
+    }
     /// 变身并取出方块。已经在飘浮就直接降到底接着用。
     pub fn take_off(&mut self) -> Result<(), String> {
-        let (_, shot) = self.eye.now()?;
-        if self.memory.is_text(TEXT_FLOAT, &shot.ability_text()) != Some(true) {
-            return Err("当前能力不是电磁飘浮，或尚未学习该名称".into());
-        }
-        if self.afloat(&shot) {
+        let (shot, airborne) = self.takeoff_pair(false)?;
+        if airborne {
             // 上次可能停在别的格。
             let stay = self.holding(&shot).or(shot.selected_slot());
             if let Some(i) = stay.and_then(|s| s.checked_sub(self.slot))
@@ -89,26 +122,20 @@ impl Site {
                 self.active = i as usize;
             }
             self.grip()?;
+            self.flight_budget(RESIZE_MS, true)?;
             self.resize(Size::One)?;
+            self.flight_budget(12000, true)?;
             self.lift(-3000)?;
             self.settle()?;
             return self.check_stock();
-        }
-        if !self.grounded(&shot) {
-            return Err("开始时应为正常形态且空手，或已在飘浮，且没有对话".into());
         }
         self.select(self.slot)?;
         // 拿着方块按住 ZL 会站到格子正中。偏着起飞，第一次平移会斜着走，核对不上。
         self.take_out()?;
         self.pad.hold(press(PadButton::Zl), 450)?;
         self.stow()?;
-        let (_, s) = self.eye.now()?;
-        if !self.grounded(&s)
-            || s.held_slot(0..SLOTS).is_some()
-            || self.memory.is_text(TEXT_FLOAT, &s.ability_text()) != Some(true)
-        {
-            return Err("起飞前未确认空手与飘浮能力".into());
-        }
+        self.takeoff_pair(true)?;
+        self.pre_press_guard(false)?;
         self.pad.hold(press(PadButton::Zr), 80)?;
         let memory = self.memory.clone();
         self.until(4000, |s| {
@@ -117,7 +144,9 @@ impl Site {
                 && memory.shows(TEXT_HUMAN, &s.hint_text()) == Some(false)
         })?
         .ok_or("未确认变身，不重试")?;
+        self.flight_budget(GRIP_MS, true)?;
         self.grip()?;
+        self.flight_budget(10000, true)?;
         // 刚变身时悬停得偏高，不先压到底，升一层会变成升两层。
         self.lift(-500)?;
         self.settle()?;
@@ -309,8 +338,8 @@ impl Site {
     /// 按住 ZL 平移一格，朝向不变。须手持方块，否则 ZL 会变成取出方块。
     pub fn glide(&mut self, dir: Dir) -> Result<(i32, i32), String> {
         let (_, shot) = self.eye.now()?;
-        if !shot.slot_lit(self.active_slot()) {
-            return Err("平移前手里没有方块".into());
+        if !shot.pouch_visible() || !shot.slot_lit(self.active_slot()) || shot.floater().is_none() {
+            return Err("平移起步姿态不明".into());
         }
         let before = shot.thumb();
         let (x, y) = stick(dir, 1000);
@@ -331,7 +360,7 @@ impl Site {
 
     /// 单独平移几格，走完松开 ZL。
     pub fn dash(&mut self, dir: Dir, cells: i32) -> Result<Glide, String> {
-        let went = self.sweep(dir, cells, Side::Both, false, &mut Beat::default());
+        let went = self.sweep(dir, cells, Side::Both, false, &mut Beat::default(), None);
         self.pad.hold(PadState::default(), 100)?;
         went
     }
@@ -346,12 +375,19 @@ impl Site {
         side: Side,
         fresh: bool,
         beat: &mut Beat,
+        mark: Option<bool>,
     ) -> Result<Glide, String> {
         let (begin, shot) = self.eye.now()?;
         if !shot.pouch_visible() || !shot.slot_lit(self.active_slot()) {
             return Err("平移前手里没有方块，或有对话、菜单遮挡".into());
         }
-        let (from, before) = (shot.floater(), shot.thumb());
+        let from = shot.floater().ok_or("起步时角色被遮挡，禁止盲飞")?;
+        let before = shot.thumb();
+        if let Some(remove) = mark {
+            self.checked_mark(remove, &[], beat.held != 0)?;
+        } else {
+            self.pre_press_guard(beat.held != 0)?;
+        }
         let (x, y) = stick(dir, 1000);
         let zl = press(PadButton::Zl);
         let push = PadState {
@@ -385,20 +421,15 @@ impl Site {
             at = seen;
             let now = shot.thumb();
             // 跟丢了就逐帧放宽。
-            let here = track.and_then(|t| shot.floater_near(t, 18 + 6 * lost));
+            let here = shot.floater_near(track, 18 + 6 * lost);
             lost = if here.is_some() { 0 } else { (lost + 1).min(3) };
             // 镜头跟得慢：角色在走而背景还没动，也不算停稳。
-            let rests = track
-                .zip(here)
-                .is_none_or(|(a, b)| (b.0 - a.0).abs().max((b.1 - a.1).abs()) <= 2);
-            track = here.or(track);
+            let rests = here.is_some_and(|b| (b.0 - track.0).abs().max((b.1 - track.1).abs()) <= 2);
+            track = here.unwrap_or(track);
             let far = |v: (i32, i32)| v.0.abs().max(v.1.abs()) >= 5;
             let shift = now.shift(&before).ok_or("平移不可辨")?;
             // 刚拆完时起步会晚一点，还没动过不算停稳。
-            let gone = far(shift)
-                || from
-                    .zip(here)
-                    .is_none_or(|(a, b)| far((b.0 - a.0, b.1 - a.1)));
+            let gone = far(shift) || here.is_some_and(|b| far((b.0 - from.0, b.1 - from.1)));
             let calm = rests && now.shift(&then).ok_or("停稳不可辨")? == (0, 0);
             path.push(now.clone());
             if !calm {
@@ -408,8 +439,11 @@ impl Site {
             let still = gone && calm;
             then = now.clone();
             if at >= end && (still || at >= end + CALM) {
+                if !calm || here.is_none() {
+                    return Err("平移后未停稳或丢失角色".into());
+                }
                 return Ok(Glide {
-                    body: from.zip(here).map(|(a, b)| [a, b]),
+                    body: here.map(|b| [from, b]),
                     votes: path[start.unwrap_or(0).midpoint(stop)].votes(&before, &now, side),
                     shift,
                     change: now.change(&before),
@@ -468,51 +502,39 @@ impl Site {
         steps: &[Fly],
         from: usize,
     ) -> Result<Sky, Halt> {
-        // 起飞总是先降到底。中途接着做时须升回原来的高度，否则会对着别的层放或拆。
-        if from > 0 {
-            let up = sky.regain().map_err(|why| self.stopped(from, why.into()))?;
-            if up > 0 {
-                self.climb(sky.hang, 0, up)
-                    .map_err(|why| self.stopped(from, why))?;
-            }
-        }
-        // 计划从平铺、一次一块开始算。
-        let turns = steps
-            .get(from..)
-            .ok_or_else(|| self.stopped(from, "步号越界".into()))?
-            .iter()
-            .any(|s| matches!(s, Fly::Stamp(size, ..) if *size != Size::One));
-        let ready = if turns {
-            self.which_tilt()
-                .and_then(|now| self.turn_to(now, sky.hand.tilt))
-        } else {
-            Ok(())
-        };
-        ready
-            .and_then(|()| self.resize(sky.hand.size))
-            .map_err(|why| self.stopped(from, why))?;
-        // 中途接着做时 ZL 是松开的，预览从头对。
-        sky.hand.off = None;
-        let mut beat = Beat::default();
-        for (index, &step) in steps.iter().enumerate().skip(from) {
-            if index % 8 == 0 {
-                let left = self.energy().map_err(|why| self.stopped(index, why))?;
-                if left.yellow + left.blue < LOW {
-                    self.controlled = sky.regain().is_ok();
-                    return Err(self.stopped(
-                        index,
-                        format!("能量快用完了（{left}），补满后可用 --from-step {index} 继续"),
-                    ));
+        self.controlled = false;
+        let mut ready = || -> Result<(), String> {
+            let rest = steps.get(from..).ok_or("步号越界")?;
+            if from > 0 {
+                sky.check_resume(rest)?;
+                sky.relaunch();
+                let up = sky.regain()?;
+                if up > 0 {
+                    self.flight_budget(climb_ms(sky.hang, 0, up) + 3000, true)?;
+                    self.climb(sky.hang, 0, up)?;
                 }
             }
+            let safe = sky.regain().is_ok();
+            if rest
+                .iter()
+                .any(|s| matches!(s, Fly::Stamp(size, ..) if *size != Size::One))
+            {
+                self.flight_budget(TILT_MS, safe)?;
+                let now = self.which_tilt()?;
+                self.turn_to(now, sky.hand.tilt)?;
+            }
+            self.flight_budget(RESIZE_MS, safe)?;
+            self.resize(sky.hand.size)
+        };
+        ready().map_err(|why| self.stopped(from, why))?;
+        let mut beat = Beat::default();
+        for (index, &step) in steps.iter().enumerate().skip(from) {
+            self.controlled = false;
             let begin = Instant::now();
             let was = sky.clone();
             sky.apply(step)
                 .map_err(|why| self.stopped(index, why.into()))?;
-            let done = match step {
-                Fly::Eat(_) | Fly::Stamp(..) => self.beat(&was, &sky, step, &mut beat),
-                _ => self.movement(phase == "demolish", |s| s.beat(&was, &sky, step, &mut beat)),
-            };
+            let done = self.beat(&was, &sky, step, &mut beat);
             self.eye
                 .keep(self.log_dir.join(format!("{phase}-{index:05}.jpg")));
             let line = serde_json::json!({
@@ -540,13 +562,25 @@ impl Site {
         let (size, tilt) = (sky.hand.size, sky.hand.tilt);
         match step {
             Fly::Lift(_) => {
+                self.check_stock()?;
+                self.flight_budget(
+                    climb_ms(sky.hang, was.at.y, sky.at.y) + 5500,
+                    was.regain().is_ok(),
+                )?;
+                self.checked_mark(was.hang == Hang::Under, &[], false)?;
                 self.pad.release();
                 beat.held = 0;
                 beat.seat = None;
-                self.climb(sky.hang, was.at.y, sky.at.y)
+                let detail = self.climb(sky.hang, was.at.y, sky.at.y)?;
+                self.finish_movement(detail)
             }
-            Fly::Dash(dir, n) => self.cruise(dir, n, was, sky, beat),
+            Fly::Dash(dir, n) => {
+                self.check_stock()?;
+                let detail = self.cruise(dir, n, was, sky, beat)?;
+                self.finish_movement(detail)
+            }
             Fly::Stamp(..) | Fly::Eat(_) => {
+                let safe = was.regain().is_ok();
                 let mut said = String::new();
                 // 手上这格不够就换一格。换格要松开 ZL，预览得从头对。
                 if matches!(step, Fly::Stamp(..)) {
@@ -554,10 +588,12 @@ impl Site {
                         .ok_or("各格方块都不足：每格至少留一块")?;
                     let moved = to != self.active;
                     if moved {
+                        self.flight_budget(REACH_MS, safe)?;
                         self.pad.release();
                         beat.held = 0;
                         self.reach(to)?;
                         // 换格后仍是原来的块数，下面再按需要切换。
+                        self.flight_budget(RESIZE_MS, safe)?;
                         self.resize(was.hand.size)?;
                         said = format!("换到第 {} 格；", self.active_slot() + 1);
                     }
@@ -567,6 +603,7 @@ impl Site {
 
                     self.pad.release();
                     beat.held = 0;
+                    self.flight_budget(RESIZE_MS + 8500, safe)?;
                     self.switch(was.hand.size, size)?;
                     let sized = begin.elapsed().as_millis();
                     if size != Size::One {
@@ -588,12 +625,17 @@ impl Site {
                 }
                 .copied()
                 .collect();
-                self.pad.hold(PadState::default(), 150)?;
                 let zl = press(PadButton::Zl);
                 let mut prep = vec![(zl, 300)];
                 prep.extend(tapping(off));
                 let delay = prep.iter().map(|p| p.1).sum::<u64>()
                     + self.memory.target.as_ref().ok_or("无目标标定")?.latency_ms;
+                // 调层、采集延迟、双前帧及本次执行；临发时仍以目标同帧重新计算。
+                self.check_energy_budget(
+                    flight_points(delay + 5500 + if remove { 1250 } else { 700 }, remove),
+                    safe,
+                )?;
+                self.pad.hold(PadState::default(), 150)?;
                 prep.push((zl, HOLD));
                 self.pad.begin(&prep)?;
                 self.eye.after(monotonic_ms() + delay.min(700))?;
@@ -614,6 +656,7 @@ impl Site {
                             .with(if remove { PadButton::Y } else { PadButton::A }),
                         ..zl
                     },
+                    safe,
                 )?;
                 *beat = Beat::default();
                 Ok(said)
@@ -685,7 +728,16 @@ impl Site {
         let dark = hidden(&was.blocks, was.at) || hidden(&sky.blocks, sky.at);
         let nears: &[f32] = if dark { &[1.0, CLOSER] } else { &[1.0] };
         for attempt in 0..2 {
-            let went = self.sweep(dir, n, side, sky.hand.still, beat)?;
+            // 重试也重新采样；首次推杆后已有 Pending，不得误走可控落地。
+            self.flight_budget(7000 + n as u64 * (GLIDE + REST), was.regain().is_ok())?;
+            let went = self.sweep(
+                dir,
+                n,
+                side,
+                sky.hand.still,
+                beat,
+                (attempt == 0).then_some(was.hang == Hang::Under),
+            )?;
             let Some(body) = went.body else {
                 return Err("平移后角色被挡，停止复核".into());
             };
@@ -751,4 +803,55 @@ fn tapping(taps: i32) -> Vec<(PadState, u64)> {
     (0..taps.abs())
         .flat_map(|_| [(key, TAP), (zl, TAP)])
         .collect()
+}
+
+#[test]
+fn repair_energy_after_prep() {
+    use crate::{
+        record::Cells,
+        rig::offline::{actions, with_site},
+        target::tests::{bytes, power, scene},
+    };
+    // 默认拆段 [8,16) 中连续吃块；升到两层后，调层之前和临发 Y 前分别采样。
+    for (blocked, remaining) in [(false, 5), (true, 5), (false, 0)] {
+        let at = Cell { x: 1, y: 2, z: -1 };
+        let target = Cell { z: 0, ..at };
+        let fixed = if blocked {
+            Cells::from([Cell { y: 0, ..at }])
+        } else {
+            Cells::new()
+        };
+        let mut was = Sky::new(Cells::from([target, Cell { y: 3, ..target }]), fixed, at).under();
+        was.hand.square = true;
+        let step = Fly::Eat(2);
+        let mut next = was.clone();
+        next.apply(step).unwrap();
+        let frames = [61, remaining].map(|n| {
+            let mut c = scene(
+                &Aim {
+                    pose: Pose::Float(at, Hang::Under),
+                    remove: true,
+                    cells: vec![target],
+                },
+                false,
+                "",
+                14,
+            );
+            power(&mut c, n);
+            bytes(c)
+        });
+        with_site(
+            move |b| frames[usize::from(actions(b).contains(&"ZL"))].clone(),
+            |site, board, _| {
+                site.memory.target.as_mut().unwrap().latency_ms = 1500;
+                let err = site
+                    .beat(&was, &next, step, &mut Beat::default())
+                    .unwrap_err();
+                site.pad.release();
+                assert!(err.contains("能量"), "{err}");
+                assert_eq!(site.controlled, !blocked && remaining != 0);
+                assert_eq!(actions(board), ["ZL"]);
+            },
+        );
+    }
 }
