@@ -73,7 +73,12 @@ function Picture({ capture, view, click }: { capture: CaptureController; view: C
         <>
           {view.source === "testPattern" && <p className="pl-app-card-tag">测试画面，不是主机画面</p>}
           {old && <Void />}
-          <div className="pl-app-card-word" data-old={old || undefined} role="status">
+          <div
+            className="pl-app-card-word"
+            data-old={old || undefined}
+            style={small ? undefined : { right: layout.shade }}
+            role="status"
+          >
             {cover && (
               <p>
                 <strong>{cover.title}</strong>

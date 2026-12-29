@@ -38,11 +38,9 @@ export function PackOpener({ files, children }: Props) {
       {children}
       <div role="status">
         {notice?.type === "cancelled" && <p className="pl-app-hint">没有选择文件夹。{kept}</p>}
-        {notice && notice.type !== "cancelled" && (
-          <NoticeView notice={notice} what="素材包没有打开">
-            {kept}
-          </NoticeView>
-        )}
+        <NoticeView notice={notice} what="素材包没有打开">
+          {kept}
+        </NoticeView>
       </div>
     </div>
   );

@@ -32,16 +32,17 @@ export function Letter({ from, title, cover, wide = false, steady = false, onClo
     // 里面有自动取得焦点的输入框时，不抢。
     if (!element.contains(document.activeElement)) element.focus({ preventScroll: true });
     // 焦点在信纸外面时，Esc 也先收信纸，不会顺带退出地块。
+    // 听的是 document：信纸里正在等按键、正在确认的，都听着 window，先轮到它们。
     const onEscape = (event: globalThis.KeyboardEvent) => {
-      if (event.key !== "Escape" || element.contains(event.target as Node)) return;
+      if (event.key !== "Escape" || event.repeat || element.contains(event.target as Node)) return;
       if (element.closest("[inert]")) return;
       event.preventDefault();
       event.stopPropagation();
       close.current();
     };
-    window.addEventListener("keydown", onEscape, true);
+    document.addEventListener("keydown", onEscape, true);
     return () => {
-      window.removeEventListener("keydown", onEscape, true);
+      document.removeEventListener("keydown", onEscape, true);
       const { activeElement } = document;
       const idle = activeElement === null || activeElement === document.body || element.contains(activeElement);
       if (!idle) return;
@@ -51,9 +52,9 @@ export function Letter({ from, title, cover, wide = false, steady = false, onClo
     };
   }, [opener, from]);
 
-  // 里面的东西先处理：正在等按键、正在确认时，Esc 只取消那一件事。
+  // 里面的东西先处理：正在等按键、正在确认时，Esc 只取消那一件事，按住不放也一样。
   const onKeyDown = (event: KeyboardEvent) => {
-    if (event.key !== "Escape" || event.defaultPrevented) return;
+    if (event.key !== "Escape" || event.repeat || event.defaultPrevented) return;
     event.stopPropagation();
     onClose();
   };

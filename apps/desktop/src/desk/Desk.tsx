@@ -6,7 +6,7 @@ import type { GamepadSession } from "@pokoloom/virtual-gamepad";
 import { useState, useSyncExternalStore } from "react";
 import type { ReactNode } from "react";
 import { isCapturing } from "../api";
-import type { CaptureController, Check, DeviceController, DeviceState } from "../api";
+import type { BlueprintView, CaptureController, Check, DeviceController, DeviceState } from "../api";
 import { SOURCES, describeCapture } from "../components/capture";
 import { count } from "../format";
 import { usePieces } from "../stage/Island";
@@ -24,18 +24,17 @@ interface Props {
   /** 从哪一枚票签后面抽出了信纸。 */
   open: PaperId | null;
   onOpen: (paper: PaperId) => void;
-  onSave: () => void;
   /** 建造或看游戏时缩成一小排，把地方让给画面。 */
   small: boolean;
 }
 
 /** 左下角的三枚票签：蓝图、画面、设备。还没办的是虚线圈，办成了就盖上邮戳。 */
-export function Desk({ files, session, title, gamepad, devices, capture, open, onOpen, onSave, small }: Props) {
+export function Desk({ files, session, title, gamepad, devices, capture, open, onOpen, small }: Props) {
   const shared = { small, open, onOpen };
   return (
     <div className="pl-app-desk" data-small={small || undefined}>
       {files.workspace.catalog || files.workspace.blueprint ? (
-        <PlanTicket {...shared} files={files} session={session} title={title} onSave={onSave} />
+        <PlanTicket {...shared} files={files} session={session} title={title} />
       ) : (
         <CatalogTicket {...shared} files={files} />
       )}
@@ -68,11 +67,13 @@ interface TicketProps extends Shared {
   word?: string;
   /** 盖了邮戳，情况已经写在上面，不必再写一行。读屏软件仍会念。 */
   stamped?: boolean;
+  /** 贴在票签上沿的提醒，大小票签上都看得到。读屏软件念 `state` 里的。 */
+  note?: string | false;
   title: string;
 }
 
 function Ticket(props: TicketProps) {
-  const { id, blank = false, icon, value, name, state, mark, word, small, stamped = false, open, title, onOpen } = props;
+  const { id, blank = false, icon, value, name, state, mark, word, small, stamped = false, note, open, title, onOpen } = props;
   const tone = TONES[id];
   const raised = open !== null && TICKET_OF[open] === id;
   return (
@@ -86,7 +87,7 @@ function Ticket(props: TicketProps) {
         title={title}
         onClick={() => onOpen(id)}
       >
-        {value ?? (icon && <Icon name={icon} size={small ? 22 : 28} />)}
+        {value || (icon && <Icon name={icon} size={small ? 22 : 28} />)}
         {small && word && (
           <i className="pl-app-ticket-word" aria-hidden="true">
             {word}
@@ -98,6 +99,11 @@ function Ticket(props: TicketProps) {
       <div className="pl-app-ticket-mark" data-tone={blank ? undefined : tone}>
         {mark}
       </div>
+      {note && (
+        <span className="pl-app-ticket-note" aria-hidden="true">
+          {note}
+        </span>
+      )}
     </div>
   );
 }
@@ -137,15 +143,14 @@ interface PlanTicketProps extends Shared {
   files: WorkspaceState;
   session: EditorSession | null;
   title: string;
-  onSave: () => void;
 }
-function PlanTicket({ files, session, title, onSave, ...shared }: PlanTicketProps) {
+function PlanTicket({ files, session, title, ...shared }: PlanTicketProps) {
   const { small } = shared;
   const { available, busy, blocked, unsaved } = files;
   const { catalog, blueprint } = files.workspace;
   const editing = files.session;
   const pieces = usePieces(session);
-  const total = editing ? pieces : blueprint ? blueprint.fillCount + blueprint.entityCount : 0;
+  const total = editing ? pieces : blueprint ? piecesIn(blueprint) : 0;
   const saved = blueprint !== null && !unsaved;
   const savedAt = useSince(saved ? blueprint : null);
   const idle = !available || busy !== null;
@@ -155,8 +160,8 @@ function PlanTicket({ files, session, title, onSave, ...shared }: PlanTicketProp
     mark = <Action small={small} word="打开" what="素材目录" disabled={idle} onClick={() => void files.open("catalog")} />;
   } else if (busy === "save") {
     mark = <Unmarked size={ring(small)}>正在保存</Unmarked>;
-  } else if (editing && (unsaved || (!blueprint && total > 0))) {
-    mark = <Action small={small} word="保存" what="蓝图" disabled={idle} onClick={onSave} />;
+  } else if (editing && (unsaved || (!blueprint && pieces > 0))) {
+    mark = <Action small={small} word="保存" what="蓝图" disabled={idle} onClick={() => void files.save()} />;
   } else if (blueprint) {
     mark = <Postmark size={stamp(small)} top="蓝图" middle={savedAt} bottom="已保存" brief="已存" />;
   } else {
@@ -166,11 +171,14 @@ function PlanTicket({ files, session, title, onSave, ...shared }: PlanTicketProp
     <Ticket
       {...shared}
       id="plan"
+      icon="file"
       value={
-        <span className="pl-app-ticket-value">
-          <Numeral size={total > 9999 ? 18 : small ? 18 : 28}>{total}</Numeral>
-          <i>件</i>
-        </span>
+        total !== null && (
+          <span className="pl-app-ticket-value">
+            <Numeral size={small || total > 9999 ? 18 : 28}>{total}</Numeral>
+            <i>件</i>
+          </span>
+        )
       }
       name={small ? "蓝图" : title}
       state={
@@ -188,6 +196,12 @@ function PlanTicket({ files, session, title, onSave, ...shared }: PlanTicketProp
       title="蓝图：保存、打开、新建，材料和校验"
     />
   );
+}
+
+/** 文件里要摆多少件，一整片填充按格数算。种类太多没有列全，或者多得离谱时，不写数字。 */
+function piecesIn({ materials, materialCount }: BlueprintView): number | null {
+  const total = materials.reduce((sum, { quantity }) => sum + Number(quantity), 0);
+  return materialCount > materials.length || total > 99_999 ? null : total;
 }
 
 function Action({ small, word, what, disabled, onClick }: {
@@ -232,9 +246,10 @@ function PictureTicket({ capture, ...shared }: Shared & { capture: CaptureContro
       state={
         <>
           {label}
-          {view.unreleased && "（有设备未释放）"}
+          {view.unreleased && <span className="pl-unseen">（有设备未释放）</span>}
         </>
       }
+      note={view.unreleased && (small ? "未释放" : "有设备未释放")}
       mark={
         live ? (
           <Postmark size={stamp(small)} top="采集" middle={since} bottom={kind} brief={kind} />

@@ -34,7 +34,7 @@ export function CheckReport({ plan, catalog }: { plan: BlueprintView; catalog: C
       <IssueList issues={check.errors} truncated={check.errorCount > check.errors.length} />
       {check.errorCount > check.errors.length && (
         <p className="pl-app-hint">
-          只列出前 {count(check.errors.length)} 处，共 {count(check.errorCount)} 处。
+          只列出前 {count(listed(check.errors))} 处，共 {count(check.errorCount)} 处。
         </p>
       )}
       {limits.length > 0 && (
@@ -50,6 +50,11 @@ export function CheckReport({ plan, catalog }: { plan: BlueprintView; catalog: C
     </>
   );
 }
+
+/** 真正列出来的有几处。后端每种错误会多给一处，用来表示后面还有。 */
+const listed = (issues: Issue[]) =>
+  [...Map.groupBy(issues, (issue) => issue.code).values()]
+    .reduce((sum, group) => sum + Math.min(group.length, SHOWN_PER_CODE), 0);
 
 function Verdict({ check }: { check: Extract<Check, { state: "checked" }> }) {
   const [tone, text] =

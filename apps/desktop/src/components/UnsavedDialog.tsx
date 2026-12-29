@@ -1,4 +1,5 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect } from "react";
+import { useEscape } from "../desk/useEscape";
 import type { UnsavedQuestion } from "../useWorkspace";
 import { NoticeView } from "./NoticeView";
 
@@ -7,27 +8,14 @@ import { NoticeView } from "./NoticeView";
  * 不用浏览器的模态对话框：那会连同急停一起禁用。其余部分由 `App` 设为不可操作。
  */
 export function UnsavedDialog({ question }: { question: UnsavedQuestion }) {
-  const { problem, answer } = question;
-  const [previous] = useState(() => document.activeElement);
+  const { problem, from, answer } = question;
   useEffect(
     () => () => {
-      if (previous instanceof HTMLElement) previous.focus({ preventScroll: true });
+      if (from instanceof HTMLElement) from.focus({ preventScroll: true });
     },
-    [previous],
+    [from],
   );
-  // 点到旁边，焦点就不在这里了，Esc 也要管用。
-  const latest = useRef(answer);
-  latest.current = answer;
-  useEffect(() => {
-    const onEscape = (event: KeyboardEvent) => {
-      if (event.key !== "Escape" || event.repeat) return;
-      event.preventDefault();
-      event.stopPropagation();
-      latest.current("cancel");
-    };
-    addEventListener("keydown", onEscape, true);
-    return () => removeEventListener("keydown", onEscape, true);
-  }, []);
+  useEscape(true, () => answer("cancel"));
   return (
     <div className="pl-app-overlay">
       <div role="dialog" className="pl-app-ask pl-letter" aria-labelledby="pl-app-unsaved">
@@ -36,7 +24,7 @@ export function UnsavedDialog({ question }: { question: UnsavedQuestion }) {
         </div>
         <div className="pl-fold">
           <p>继续之前，要先保存吗？不保存的话，这些改动会丢失。</p>
-          {problem && problem.type !== "cancelled" && <NoticeView notice={problem} what="没有保存" />}
+          <NoticeView notice={problem} what="没有保存" />
           <div className="pl-app-actions">
             <button type="button" className="pl-button pl-primary" autoFocus onClick={() => answer("save")}>
               保存

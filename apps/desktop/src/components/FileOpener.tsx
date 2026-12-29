@@ -36,11 +36,9 @@ export function FileOpener({ kind, files }: { kind: FileKind; files: WorkspaceSt
         {notice?.type === "cancelled" && (
           <p className="pl-app-hint">没有选择文件{kept ? <>，{kept}</> : "。"}</p>
         )}
-        {notice && notice.type !== "cancelled" && (
-          <NoticeView notice={notice} what={`没有打开${name}`}>
-            {kept}
-          </NoticeView>
-        )}
+        <NoticeView notice={notice} what={`没有打开${name}`}>
+          {kept}
+        </NoticeView>
       </div>
     </div>
   );

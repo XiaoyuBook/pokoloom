@@ -24,11 +24,13 @@ export function Slips({ gamepad, devices, syncUncertain }: Props) {
   const report = describeStop(view);
   const primary = matchPrimaryUnreleased(view, report, deviceState.view);
   const others = deviceState.view?.unreleased.filter((one) => one !== primary) ?? [];
+  const about = primary && `${primary.device}:${primary.port}:${view.controller.generation}`;
   return (
     <div className="pl-app-slips">
       <div className="pl-app-stop-result" role="alert">
         {report && (
           <Slip
+            about={about}
             result={report.result}
             title={
               <>
@@ -63,10 +65,19 @@ export function Slips({ gamepad, devices, syncUncertain }: Props) {
   );
 }
 
-/** 换了内容就重新展开。 */
-function Slip({ result, title, children }: { result: string; title: ReactNode; children: string }) {
-  const [folded, setFolded] = useState<string | null>(null);
-  const open = folded !== children;
+interface SlipProps {
+  result: string;
+  title: ReactNode;
+  /** 说的是哪块板的哪一次。正在连接时说不清，为 null，算没有变。 */
+  about?: string | null;
+  children: string;
+}
+
+/** 又有了新的结果就重新展开，哪怕和收起的那次一字不差。 */
+function Slip({ result, title, about = null, children }: SlipProps) {
+  const [folded, setFolded] = useState<{ text: string; about: string | null } | null>(null);
+  if (folded && (folded.text !== children || (about !== null && folded.about !== about))) setFolded(null);
+  const open = folded === null;
   return (
     <div className="pl-app-slip" data-result={result} data-folded={!open || undefined}>
       <p>
@@ -77,7 +88,7 @@ function Slip({ result, title, children }: { result: string; title: ReactNode; c
         type="button"
         aria-expanded={open}
         title={open ? "收成一行" : "展开"}
-        onClick={() => setFolded(open ? children : null)}
+        onClick={() => setFolded(open ? { text: children, about } : null)}
       >
         <Icon name={open ? "fold" : "unfold"} size={16} />
         <span className="pl-unseen">{open ? "收起说明" : "展开说明"}</span>

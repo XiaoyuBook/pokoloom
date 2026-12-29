@@ -10,7 +10,7 @@ import { Fold, Letter } from "../desk/Letter";
 import type { PaperId } from "../desk/papers";
 import { count } from "../format";
 import { usePieces } from "../stage/Island";
-import type { Notice, WorkspaceState } from "../useWorkspace";
+import type { WorkspaceState } from "../useWorkspace";
 
 // 和岛在同一块里，用到时多半已经载入。
 const NewPlanForm = lazy(() => import("@pokoloom/island-editor").then((all) => ({ default: all.NewPlanForm })));
@@ -18,24 +18,18 @@ const NewPlanForm = lazy(() => import("@pokoloom/island-editor").then((all) => (
 interface Props {
   files: WorkspaceState;
   title: string;
-  /** 上一次保存没有成功的原因。 */
-  saveProblem: Notice | undefined;
-  onSave: () => void;
   onOpen: (paper: PaperId) => void;
   onClose: () => void;
 }
 
 /** 这座岛的规划：保存、打开和新建，校验结果，以及它用的素材。 */
-export function PlanLetter({ files, title, saveProblem, onSave, onOpen, onClose }: Props) {
-  const { session, blocked, busy, unsaved, workspace, available } = files;
+export function PlanLetter({ files, title, onOpen, onClose }: Props) {
+  const { session, blocked, busy, unsaved, workspace, available, notices } = files;
   const { catalog, blueprint } = workspace;
-  const [creating, setCreating] = useState(false);
+  const [asked, setAsked] = useState(false);
+  const creating = asked && session !== null;
   const pieces = usePieces(session);
   const idle = !available || busy !== null;
-  const create = () => {
-    if (session) setCreating(true);
-    else void files.newPlan();
-  };
   return (
     <Letter
       from="plan"
@@ -62,41 +56,49 @@ export function PlanLetter({ files, title, saveProblem, onSave, onOpen, onClose 
       }
     >
       {!catalog && <CatalogFold files={files} onOpen={onOpen} />}
-      {creating && session ? (
-        <Fold title="新建规划">
+      <Fold title={creating ? "新建规划" : catalog ? undefined : "蓝图"}>
+        {creating ? (
           <Suspense>
             <NewPlanForm
               session={session}
               onCreate={(plan) => {
-                void files.newPlan(plan).then((notice) => notice || setCreating(false));
+                void files.newPlan(plan).then((notice) => notice || setAsked(false));
               }}
-              onCancel={() => setCreating(false)}
+              onCancel={() => setAsked(false)}
             >
               现在这份会关掉。有没保存的改动时，会先问你。
             </NewPlanForm>
           </Suspense>
-        </Fold>
-      ) : (
-        <Fold title={catalog ? undefined : "蓝图"}>
-          {blueprint && catalog && blocked && <Blocked name={blueprint.fileName} reason={blocked} />}
-          <div className="pl-app-actions">
-            {session && (
-              <button type="button" className="pl-button pl-primary" disabled={idle} onClick={onSave}>
-                {busy === "save" ? "正在保存…" : "保存"}
-              </button>
-            )}
-            {catalog && (
-              <button type="button" className="pl-button" disabled={idle} onClick={create}>
-                新建
-              </button>
-            )}
-            <FileOpener kind="blueprint" files={files} />
-          </div>
-          <div role="status">
-            {saveProblem && saveProblem.type !== "cancelled" && <NoticeView notice={saveProblem} what="没有保存" />}
-          </div>
-        </Fold>
-      )}
+        ) : (
+          <>
+            {blueprint && catalog && blocked && <Blocked name={blueprint.fileName} reason={blocked} />}
+            <div className="pl-app-actions">
+              {session && (
+                <button type="button" className="pl-button pl-primary" disabled={idle} onClick={() => void files.save()}>
+                  {busy === "save" ? "正在保存…" : "保存"}
+                </button>
+              )}
+              {catalog && (
+                <button
+                  type="button"
+                  className="pl-button"
+                  disabled={idle}
+                  onClick={() => (session ? setAsked(true) : void files.newPlan())}
+                >
+                  新建
+                </button>
+              )}
+              <FileOpener kind="blueprint" files={files} />
+            </div>
+          </>
+        )}
+        {/* 填着新规划时，票签上照样能保存和打开，没有成功也要看得到原因。 */}
+        <div role="status">
+          {creating && <NoticeView notice={notices.blueprint} what="没有打开蓝图" />}
+          <NoticeView notice={notices.save} what="没有保存" />
+          <NoticeView notice={notices.new} what="没有新建" />
+        </div>
+      </Fold>
       {blueprint && (
         <Fold title="校验">
           <p>
@@ -137,7 +139,7 @@ function CatalogFold({ files, onOpen }: { files: WorkspaceState; onOpen: (paper:
         </p>
       )}
       <FileOpener kind="catalog" files={files} />
-      {files.restoreFailed && <NoticeView notice={files.restoreFailed} what="没有恢复上次打开的内容" />}
+      <NoticeView notice={files.restoreFailed} what="没有恢复上次打开的内容" />
     </Fold>
   );
 }

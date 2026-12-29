@@ -93,6 +93,22 @@
 .pl-app-ticket.pl-blank:not([data-open], :hover) .pl-app-ticket-mark {
   color: inherit;
 }
+/* 贴在上沿的一小条提醒，和顶上的字条是一种纸。 */
+.pl-app-ticket-note {
+  position: absolute;
+  bottom: calc(100% - 12px);
+  left: 7px;
+  padding: 1px 7px 1px 6px;
+  border-left: 5px solid var(--pl-yellow);
+  background: var(--pl-surface);
+  color: var(--pl-text);
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 18px;
+  white-space: nowrap;
+  -webkit-text-stroke: 0;
+  pointer-events: none;
+}
 /* 直接印在画面上的小字，外面留一圈白才看得清。 */
 :is(.pl-app-ticket.pl-blank:not([data-open]), .pl-app-pad.pl-blank):not(:hover),
 .pl-app-estop:disabled {

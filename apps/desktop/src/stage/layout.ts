@@ -19,12 +19,15 @@ const LINE = 34;
 const MARGIN = 16;
 const PICTURE = 16 / 9;
 
-/** 底下留给票签和急停的地方，与样式表里的大小一致。 */
+/** 底下留给票签、手柄和急停的地方，与样式表里的大小一致。急停比票签高一截。 */
 const FOOT = 80;
+const STOP = 92;
 const DESK = 325;
 const HAND = 232;
 /** 小图收到窗口边上时，露出多宽。 */
 export const PEEK = 34;
+/** 画面中间写说明的那张纸，留多高才写得下。 */
+export const SHEET = 160;
 
 export interface StageLayout {
   /**
@@ -39,6 +42,8 @@ export interface StageLayout {
   readonly paper: Box;
   /** 游戏做主角时，画面下面的白边上能写字的地方。 */
   readonly line: Box;
+  /** 游戏做主角时，小图压在画面中间那一带的右边，压住了多宽。画面中间写说明要让开它。 */
+  readonly shade: number;
   /** 窗口窄，小图右侧没有色条。 */
   readonly narrow: boolean;
 }
@@ -82,19 +87,23 @@ export function arrange(window: Size, lead: Lead, tucked = false): StageLayout {
   // 小图会挡住铺满的画面时，下面有空就贴到下面去。
   const below = game.height + MARGIN;
   const covers = !tucked && lead === "game" && game.x + game.width > x;
-  const under = covers && below + paper.height <= height - FOOT;
+  const under = covers && below + paper.height <= height - STOP;
   const y = under ? below : MARGIN;
+  const middle = !under && y + paper.height > (game.height - SHEET) / 2;
+  const shade = lead === "game" && middle ? Math.max(0, game.x + game.width - x) : 0;
 
-  // 票签在更下面时，整条白边都能写字。
-  const clear = game.height + LINE <= height - FOOT;
-  const left = Math.max(game.x, clear ? 0 : DESK) + MARGIN;
-  const right = Math.min(game.x + game.width, clear ? (under ? x : width) : width - HAND) - MARGIN;
+  // 票签和急停在更下面时，整条白边都能写字。小图贴在下面或收在边上时，写到它跟前为止。
+  const bottom = game.height + LINE;
+  const left = Math.max(game.x, bottom <= height - FOOT ? 0 : DESK) + MARGIN;
+  const free = bottom <= height - STOP ? (under || tucked ? x : width) : width - HAND;
+  const right = Math.min(game.x + game.width, free) - MARGIN;
   return {
     full,
     scales: { island: scaleOf(full.island), game: scaleOf(game) },
     card: { x: x + PAPER.edge, y: y + PAPER.edge, ...picture },
     paper: { x, y, ...paper },
     line: { x: left, y: game.height, width: Math.max(0, right - left), height: LINE },
+    shade,
     narrow,
   };
 }

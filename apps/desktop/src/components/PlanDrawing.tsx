@@ -22,8 +22,9 @@ export function PlanDrawing({ plan }: { plan: BlueprintView }) {
     return <p className="pl-app-hint">蓝图范围的尺寸为零，画不出平面图。</p>;
   }
   const top = minY + height - 1;
-  // 先看最低的、有东西的一层。换蓝图后，上次选的层可能已不存在。
-  const lowest = plan.parts.reduce((least, { kind, min }) => (kind.startsWith("zone") ? least : Math.min(least, min[1])), Infinity);
+  // 先看最低的、有东西的一层，只画了区域时看最低的区域。换蓝图后，上次选的层可能已不存在。
+  const placed = plan.parts.filter(({ kind }) => !kind.startsWith("zone"));
+  const lowest = (placed.length > 0 ? placed : plan.parts).reduce((least, { min }) => Math.min(least, min[1]), Infinity);
   const layer = Math.min(Math.max(picked ?? (lowest === Infinity ? minY : lowest), minY), top);
   const [minX, width] = usedSpan(plan, 0);
   const [minZ, depth] = usedSpan(plan, 2);
@@ -46,6 +47,8 @@ export function PlanDrawing({ plan }: { plan: BlueprintView }) {
   const zones = parts.filter((p) => p.kind.startsWith("zone"));
   const solids = parts.filter((p) => !p.kind.startsWith("zone"));
   const total = plan.fillCount + plan.entityCount + plan.zoneCount;
+  // 没有画全时，没画的可能在图外，也可能就在这一层。
+  const partial = total > plan.parts.length;
 
   return (
     <figure className="pl-app-sheet">
@@ -74,7 +77,7 @@ export function PlanDrawing({ plan }: { plan: BlueprintView }) {
           viewBox={`0 0 ${w + margin * 2} ${d + margin * 2}`}
           style={{ maxWidth: (w + margin * 2) * 1.2 }}
           role="img"
-          aria-label={`第 ${layer} 层平面图，本层有 ${solids.length} 处摆放`}
+          aria-label={`第 ${layer} 层平面图，本层${partial ? "画出" : "有"} ${solids.length} 处摆放`}
         >
           <defs>
             <pattern
@@ -152,11 +155,13 @@ export function PlanDrawing({ plan }: { plan: BlueprintView }) {
             </li>
           ))}
         </ul>
-        {cropped && <p className="pl-app-hint">只画出有东西的这一片。</p>}
-        {total > plan.parts.length && (
+        {partial && (
           <p className="pl-app-hint">
             内容较多，只画出前 {count(plan.parts.length)} 处，共 {count(total)} 处。
           </p>
+        )}
+        {cropped && (
+          <p className="pl-app-hint">{partial ? "图上是画出的这些所在的一片。" : "只画出有东西的这一片。"}</p>
         )}
         <dl className="pl-app-title-block">
           <div className="pl-app-wide">

@@ -5,6 +5,7 @@ import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import { DEVICES } from "../api";
 import type { DeviceController, DeviceKind, HostLink, PadController } from "../api";
 import { Fold, Letter, Strip } from "../desk/Letter";
+import { useEscape } from "../desk/useEscape";
 import { issueMessage } from "../messages";
 
 const KINDS = Object.keys(DEVICES) as DeviceKind[];
@@ -248,6 +249,7 @@ function HostActions({ devices, actions, disabled }: HostActionsProps) {
   const [asking, setAsking] = useState<string | null>(null);
   const [result, setResult] = useState<string | null>(null);
   const missing = Object.keys(HOST_ACTIONS).some((action) => !actions.includes(action));
+  useEscape(asking !== null, () => setAsking(null));
   const run = async (action: string) => {
     setAsking(null);
     setResult(null);

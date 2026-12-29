@@ -37,6 +37,8 @@ export type UnsavedChoice = "save" | "discard" | "cancel";
 export interface UnsavedQuestion {
   /** 刚才选了保存但没有成功的原因。 */
   problem: Notice | undefined;
+  /** 开始询问时焦点在哪里，问完要还回去。存过一次没成、又问一遍时，仍是最初那里。 */
+  from: Element | null;
   answer: (choice: UnsavedChoice) => void;
 }
 
@@ -45,7 +47,8 @@ export interface WorkspaceState extends EditorState {
   workspace: Workspace;
   /** 正在做的文件操作，期间编辑器和其他文件操作停用。`start` 表示启动时恢复内容。 */
   busy: FileKind | "start" | "save" | "new" | "pack" | null;
-  notices: Partial<Record<FileKind | "pack", Notice>>;
+  /** 每种操作最近一次没有完成的原因。换了蓝图或目录后，上一份的保存和新建就不再提。 */
+  notices: Partial<Record<FileKind | "save" | "new" | "pack", Notice>>;
   /** 岛上有没写入文件的改动。 */
   unsaved: boolean;
   syncUncertain: boolean;
@@ -59,7 +62,7 @@ export interface WorkspaceState extends EditorState {
   restoreFailed: Extract<Notice, { type: "crashed" }> | null;
   /** 没有成功时返回原因；用户在提示里选择返回时算取消。 */
   open: (kind: FileKind) => Promise<Notice | undefined>;
-  save: (input?: string | { text: string; revision: number }) => Promise<Notice | undefined>;
+  save: () => Promise<Notice | undefined>;
   /** 放下当前蓝图，改为编辑这份新规划。不传时用当前目录在示意小岛上新建。 */
   newPlan: (plan?: Plan) => Promise<Notice | undefined>;
   chooseAssetPack: () => Promise<Notice | undefined>;
@@ -123,23 +126,33 @@ export function useWorkspace(): WorkspaceState {
         setBusy(null);
       }
     };
+    const note = (changed: WorkspaceState["notices"]) => setNotices((all) => ({ ...all, ...changed }));
+    /** 做一件文件操作，记下结果。 */
+    const noted = async (what: FileKind | "save" | "new", work: () => Promise<Notice | undefined>) => {
+      // 被正在进行的操作挡住时什么都没发生，不能说成没有选择文件。
+      if (running) return CANCELLED;
+      const notice = await exclusive(work);
+      note({ [what]: notice });
+      return notice;
+    };
     const show = ({ workspace, editor }: Snapshot, state?: EditorState) => {
       shows++;
       shown = { catalog: workspace.catalog !== null, blueprint: workspace.blueprint !== null };
       setWorkspace(workspace);
       setEditor(state ?? startEditing(editor));
+      note({ save: undefined, new: undefined });
     };
 
-    const write = async (input?: string | { text: string; revision: number }): Promise<Notice | undefined> => {
+    const write = async (): Promise<Notice | undefined> => {
       const session = current.current;
       if (!session) return CANCELLED;
       setBusy("save");
-      const revision = typeof input === "object" ? input.revision : session.state.revision;
-      const text = typeof input === "string" ? input : input?.text ?? session.exportBlueprint();
-      const outcome = await saveBlueprint(text);
+      const { revision } = session.state;
+      const outcome = await saveBlueprint(session.exportBlueprint());
       if (outcome.status === "failed") return { type: "failed", failure: outcome.failure };
       if (outcome.status === "cancelled") return CANCELLED;
       setWorkspace(outcome.workspace);
+      note({ save: undefined });
       // 等待期间又改过的内容不在这份文件里。
       if (session.state.revision === revision) session.markExported();
       return undefined;
@@ -148,8 +161,9 @@ export function useWorkspace(): WorkspaceState {
     /** 返回 false 时必须放弃接下来的操作。保存失败或取消后继续询问。 */
     const mayDiscard = async (): Promise<boolean> => {
       let problem: Notice | undefined;
+      const from = document.activeElement;
       while (current.current?.state.dirty) {
-        const choice = await new Promise<UnsavedChoice>((answer) => setQuestion({ problem, answer }));
+        const choice = await new Promise<UnsavedChoice>((answer) => setQuestion({ problem, from, answer }));
         setQuestion(null);
         if (choice === "cancel") return false;
         if (choice === "discard") return true;
@@ -179,29 +193,22 @@ export function useWorkspace(): WorkspaceState {
       return notice;
     };
 
-    const open = async (kind: FileKind) => {
-      // 被正在进行的操作挡住时什么都没发生，不能说成没有选择文件。
-      if (running) return CANCELLED;
-      const notice = await exclusive(async () => {
-        if (!(await mayDiscard())) return CANCELLED;
-        setBusy(kind);
-        const outcome = await openFile(kind);
-        if (outcome.status === "failed") return { type: "failed", failure: outcome.failure };
-        if (outcome.status === "cancelled") return CANCELLED;
-        show(outcome.snapshot);
-        if (kind === "catalog") setRestoreFailed(null);
-        return undefined;
-      });
-      setNotices((all) => ({ ...all, [kind]: notice }));
-      return notice;
-    };
-
     return {
       show,
-      open,
-      save: (input?: string | { text: string; revision: number }) => exclusive(() => write(input)),
+      open: (kind: FileKind) =>
+        noted(kind, async () => {
+          if (!(await mayDiscard())) return CANCELLED;
+          setBusy(kind);
+          const outcome = await openFile(kind);
+          if (outcome.status === "failed") return { type: "failed", failure: outcome.failure };
+          if (outcome.status === "cancelled") return CANCELLED;
+          show(outcome.snapshot);
+          if (kind === "catalog") setRestoreFailed(null);
+          return undefined;
+        }),
+      save: () => noted("save", write),
       newPlan: (plan?: Plan) =>
-        exclusive(async () => {
+        noted("new", async () => {
           if (!(await mayDiscard())) return CANCELLED;
           setBusy("new");
           const snapshot = await closeBlueprint();
@@ -251,14 +258,14 @@ export function useWorkspace(): WorkspaceState {
         if (stale()) return;
         for (const kind of ["catalog", "blueprint"] as const) {
           const notice = problem(kind);
-          if (notice && !shown[kind]) setNotices((all) => ({ ...all, [kind]: notice }));
+          if (notice && !shown[kind]) note({ [kind]: notice });
         }
         if (packChosen) return;
         const source = recent.pack === null ? null : packSource(recent.pack);
         const pack = source ? await unusable(source) : problem("pack");
         if (stale() || packChosen) return;
         setPackRemembered(source !== null || pack !== undefined);
-        if (pack) setNotices((all) => ({ ...all, pack }));
+        if (pack) note({ pack });
         else setAssetPack(source);
       },
     };

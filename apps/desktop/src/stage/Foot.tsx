@@ -3,6 +3,7 @@ import type { ControlMode, GamepadSession, PadSettings } from "@pokoloom/virtual
 import { useSyncExternalStore } from "react";
 import { isCapturing } from "../api";
 import type { CaptureController, PadController } from "../api";
+import { describeCapture } from "../components/capture";
 import { useStage } from "./Stage";
 
 interface Props {
@@ -23,7 +24,7 @@ export function Foot({ gamepad, pad, capture, mode, hint }: Props) {
   if (lead !== "game" || moving || !isCapturing(picture.view)) return null;
 
   // 画面停了就看不到主机在做什么，这句话比键盘归谁要紧。
-  const stale = picture.picture === "stale";
+  const stale = describeCapture(picture).state === "stalled";
   const text = stale
     ? "画面已停，先不要继续操作。"
     : state.open

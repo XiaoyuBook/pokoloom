@@ -264,6 +264,12 @@
 .pl-app-card-word p {
   text-wrap: balance;
 }
+[data-narrow] .pl-app-card:not([data-small]) .pl-app-card-word {
+  padding: 12px;
+}
+[data-narrow] .pl-app-card:not([data-small]) .pl-app-card-word[data-old] p {
+  padding: 10px 14px 12px;
+}
 [data-small] .pl-app-card-word {
   padding: 8px 12px;
   font-size: 12px;

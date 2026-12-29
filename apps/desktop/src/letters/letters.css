@@ -153,6 +153,9 @@
   padding-left: 12px;
   border-left: 5px solid var(--pl-danger);
 }
+.pl-app-problem + .pl-app-problem {
+  margin-top: 12px;
+}
 .pl-app-letter details > :not(summary) {
   margin-top: 10px;
 }

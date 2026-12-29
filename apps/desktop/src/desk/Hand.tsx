@@ -98,9 +98,9 @@ function EmergencyStop({ gamepad, pad }: { gamepad: GamepadSession; pad: PadCont
       aria-busy={busy}
       data-holding={holding || stopping || undefined}
       title={disabled ? "连接输入设备后才能使用" : "松开全部按键，停用设备。按住 Esc 一秒也行"}
-      // 按下去就停，不等松开，手滑到外面也算。
+      // 按下去就停，不等松开，手滑到外面也算。停用的按钮也收得到「按下」。
       onPointerDown={({ button }) => {
-        if (button === 0) stop();
+        if (button === 0 && !disabled) stop();
       }}
       // 键盘和读屏软件触发的点击没有「按下」这一步，次数是 0。鼠标的那一次已经停过了。
       onClick={({ detail }) => {

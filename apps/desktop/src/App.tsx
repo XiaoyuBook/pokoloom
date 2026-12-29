@@ -2,8 +2,10 @@ import { EditorSession, readCatalog } from "@pokoloom/island-editor/core";
 import type { GamepadSession } from "@pokoloom/virtual-gamepad";
 import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
 import type { ReactNode, SyntheticEvent } from "react";
+import { isCapturing } from "./api";
 import type { CaptureController, DeviceController, PadController } from "./api";
 import { UnsavedDialog } from "./components/UnsavedDialog";
+import { describeCapture } from "./components/capture";
 import { isTextField } from "./contextMenu";
 import { Desk } from "./desk/Desk";
 import { Hand } from "./desk/Hand";
@@ -40,7 +42,6 @@ export function App({ gamepad, devices, pad, capture }: Props) {
   const theme = useTheme();
   const [lead, setLead] = useState<Lead>("island");
   const [paper, setPaper] = useState<PaperId | null>(null);
-  const [saveProblem, setSaveProblem] = useState<Notice>();
   const swap = useCallback(() => setLead(other), []);
   const toggle = (id: PaperId) => setPaper((open) => (open === id ? null : id));
 
@@ -58,22 +59,18 @@ export function App({ gamepad, devices, pad, capture }: Props) {
   const title = (files.session && saved) || (terrain ? "我的岛" : "空白平台");
   const building = useSyncExternalStore(session?.subscribe ?? never, () => (session?.state.plot ?? null) !== null);
   const narrow = useMedia("(max-width: 899px), (max-height: 619px)");
-
-  const save = async () => {
-    const problem = await files.save();
-    setSaveProblem(problem);
-    if (problem && problem.type !== "cancelled") setPaper("plan");
-  };
   useProblems(files, setPaper);
 
   // 键盘正归主机时，字打不进来。输入框本来就有焦点时，再单击它不会触发 focus，所以按下鼠标也算。
   const pauseToType = ({ target }: SyntheticEvent) => {
     if (isTextField(target)) pad.typing();
   };
-  // 单击画面就开始操作，与单击浮窗相同。
+  // 单击画面就开始操作，与单击浮窗相同。画面停了就看不到主机在做什么，那时不能一点就把键盘交出去。
+  const picture = useSyncExternalStore(capture.subscribe, capture.getState);
+  const watching = isCapturing(picture.view) && describeCapture(picture).state !== "stalled";
   const wanted = mode === "pointer" ? "all" : "keys";
   const click =
-    padOpen && view.ready && grab !== wanted
+    watching && padOpen && view.ready && grab !== wanted
       ? {
           hint: mode === "pointer" ? "单击画面，把鼠标交给主机。" : "单击画面继续操作。",
           run: () => pad.enter(wanted),
@@ -86,8 +83,6 @@ export function App({ gamepad, devices, pad, capture }: Props) {
       <PlanLetter
         files={files}
         title={saved ?? title}
-        saveProblem={saveProblem}
-        onSave={() => void save()}
         onOpen={setPaper}
         onClose={close}
       />
@@ -108,16 +103,16 @@ export function App({ gamepad, devices, pad, capture }: Props) {
     catalog: catalog && <CatalogSheet files={files} catalog={catalog} onClose={close} />,
     keys: <KeysSheet session={gamepad} pad={pad} mode={mode} onClose={close} />,
   };
-  // 平面图开着时蓝图换没了，那张信纸就不在了。
+  // 平面图铺开着时蓝图没了，信纸也就没了。不忘掉的话，再打开别的蓝图，它会自己又铺开。
   const letter = paper && papers[paper];
-  const open = letter ? paper : null;
+  if (paper && !letter) setPaper(null);
   const asking = files.question !== null;
-  useShortcuts({ asking, reading: open !== null, padOpen, onSwap: swap, onClosePad: () => pad.close() });
+  useShortcuts({ asking, reading: paper !== null, padOpen, onSwap: swap, onClosePad: () => pad.close() });
   return (
     <div
       className="pl-app pl-paper"
       data-lead={lead}
-      data-letter={open ?? undefined}
+      data-letter={paper ?? undefined}
       onFocusCapture={pauseToType}
       onPointerDownCapture={pauseToType}
     >
@@ -154,9 +149,8 @@ export function App({ gamepad, devices, pad, capture }: Props) {
           gamepad={gamepad}
           devices={devices}
           capture={capture}
-          open={open}
+          open={paper}
           onOpen={toggle}
-          onSave={() => void save()}
           small={lead === "game" || building || narrow}
         />
       </div>
@@ -176,18 +170,21 @@ const NO_CATALOG = {
 };
 
 /** 打开、恢复没有成功，或蓝图不能编辑时，翻出写着原因和办法的那张信纸。 */
-function useProblems({ notices, restoreFailed, blocked }: WorkspaceState, open: (paper: PaperId) => void): void {
-  const { catalog, blueprint, pack } = notices;
+function useProblems({ notices, restoreFailed, blocked, workspace }: WorkspaceState, open: (paper: PaperId) => void): void {
+  const { catalog, blueprint, save, new: created, pack } = notices;
   const show = (notice: Notice | null | undefined) => {
     if (notice && notice.type !== "cancelled") open("plan");
   };
   useEffect(() => show(catalog), [catalog]);
   useEffect(() => show(blueprint), [blueprint]);
+  useEffect(() => show(save), [save]);
+  useEffect(() => show(created), [created]);
   useEffect(() => show(pack), [pack]);
   useEffect(() => show(restoreFailed), [restoreFailed]);
+  // 接连两份不能编辑的原因可能一样，所以蓝图换了也要看。
   useEffect(() => {
     if (blocked !== null) open("plan");
-  }, [blocked, open]);
+  }, [blocked, workspace.blueprint, open]);
 }
 
 interface Shortcuts {
