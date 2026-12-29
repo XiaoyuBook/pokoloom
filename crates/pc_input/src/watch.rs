@@ -2,6 +2,8 @@
 //!
 //! 只做判断，不碰系统：看到的情况由钩子线程每隔一小会儿传进来，自检事件也由它发出。
 
+use crate::Loss;
+
 /// 键盘、鼠标各一个。
 pub type Pair = [bool; 2];
 
@@ -26,18 +28,22 @@ pub struct Watch {
     last_input: Option<u32>,
 }
 impl Watch {
-    /// 返回要发出哪些自检事件。已经收不到事件时返回空。
+    /// 返回要发出哪些自检事件。已经收不到事件时返回原因。
     ///
     /// 自检事件会让系统以为有人在用电脑，所以没按着东西、也没人动过键鼠时不发，电脑照常可以睡眠。
-    pub fn check(&mut self, sight: Sight) -> Option<Pair> {
-        let hooked = sight.hooked.contains(&true);
-        if hooked && !sight.reachable || self.missing.contains(&true) {
+    pub fn check(&mut self, sight: Sight) -> Result<Pair, Loss> {
+        // 换走桌面时路上的自检事件也回不来，所以先看人在不在。
+        if sight.hooked.contains(&true) && !sight.reachable {
             self.missing = Pair::default();
-            return None;
+            return Err(Loss::Away);
+        }
+        if self.missing.contains(&true) {
+            self.missing = Pair::default();
+            return Err(Loss::Unheard);
         }
         let used = self.last_input != Some(sight.last_input);
         self.missing = sight.hooked.map(|on| on && (sight.holding || used));
-        Some(self.missing)
+        Ok(self.missing)
     }
     /// 自检事件发出去了。它也会改变这个时间，但不算有人动过。
     pub fn sent(&mut self, last_input: u32) {
@@ -83,8 +89,8 @@ mod tests {
                 last_input,
             }
         }
-        /// 检查一次。返回发出的自检事件，发现失联时返回空。
-        fn check(&mut self, watch: &mut Watch) -> Option<Pair> {
+        /// 检查一次。返回发出的自检事件，发现失联时返回原因。
+        fn check(&mut self, watch: &mut Watch) -> Result<Pair, Loss> {
             let sent = watch.check(Sight {
                 hooked: self.hooked,
                 reachable: self.reachable,
@@ -99,7 +105,7 @@ mod tests {
             (0..2)
                 .filter(|i| answered[*i])
                 .for_each(|i| watch.settle(i));
-            Some(sent)
+            Ok(sent)
         }
         /// 发出的自检事件里，哪些会回来。
         fn answers(&self, sent: Pair) -> Pair {
@@ -112,30 +118,30 @@ mod tests {
     fn being_cut_off_is_noticed_even_when_idle() {
         let (mut system, mut watch) = (System::new(7), Watch::default());
         for _ in 0..100 {
-            assert!(system.check(&mut watch).is_some());
+            assert!(system.check(&mut watch).is_ok());
         }
         system.reachable = false;
-        assert_eq!(system.check(&mut watch), None);
+        assert_eq!(system.check(&mut watch), Err(Loss::Away));
     }
 
     /// 闲着时钩子被撤掉，以前界面会一直显示键盘归主机。
     #[test]
     fn a_hook_removed_while_idle_is_noticed_once_someone_is_back() {
         let (mut system, mut watch) = (System::new(7), Watch::default());
-        system.check(&mut watch);
+        assert!(system.check(&mut watch).is_ok());
         for _ in 0..100 {
-            assert_eq!(system.check(&mut watch), Some([false; 2]), "闲着不发事件");
+            assert_eq!(system.check(&mut watch), Ok([false; 2]), "闲着不发事件");
         }
         system.alive[0] = false;
-        assert!(system.check(&mut watch).is_some());
+        assert!(system.check(&mut watch).is_ok());
         system.last_input += 1;
-        assert_eq!(system.check(&mut watch), Some([true; 2]));
-        assert_eq!(system.check(&mut watch), None);
+        assert_eq!(system.check(&mut watch), Ok([true; 2]));
+        assert_eq!(system.check(&mut watch), Err(Loss::Unheard));
     }
 
     /// 随机交错按住、松开、有人用电脑、桌面和前台窗口变化、钩子被撤掉和装卸，核对：
-    /// 1. 看得出收不到事件时，马上报告；
-    /// 2. 钩子被悄悄撤掉以后，只要按着东西或有人动过键鼠，自检一次就报告；
+    /// 1. 看得出收不到事件时，马上报告，原因是人不在；
+    /// 2. 钩子被悄悄撤掉以后，只要按着东西或有人动过键鼠，自检一次就报告，原因是系统不交事件；
     /// 3. 没有失联就不误报；
     /// 4. 没按着东西也没人动过时，一个事件都不发，没装的钩子也不发。
     #[test]
@@ -177,14 +183,15 @@ mod tests {
                         let context = format!("PC_INPUT_SEED={seed}\n{trace:?}");
                         if lost {
                             // 和真的一样，暂停时卸掉钩子，用户回来以后重新装。
-                            assert_eq!(sent, None, "{context}");
+                            let why = if cut_off { Loss::Away } else { Loss::Unheard };
+                            assert_eq!(sent, Err(why), "{context}");
                             system = System::new(system.last_input);
                             unanswered = [false; 2];
                             losses += 1;
                             continue;
                         }
                         let expected = system.hooked.map(|on| on && due);
-                        assert_eq!(sent, Some(expected), "{context}");
+                        assert_eq!(sent, Ok(expected), "{context}");
                         let answered = system.answers(expected);
                         unanswered = [0, 1].map(|i| expected[i] && !answered[i]);
                         touched &= expected == [false; 2];

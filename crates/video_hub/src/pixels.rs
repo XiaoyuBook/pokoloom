@@ -1,11 +1,11 @@
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
 use image::{ExtendedColorType, ImageFormat, codecs::jpeg::JpegEncoder};
 use zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
 
-use crate::{PixelFormat, PlaneLayout, RawFrame, VideoError, worker::backend};
+use crate::{FrameIntegrity, PixelFormat, PlaneLayout, RawFrame, VideoError, worker::backend};
 
 #[cfg(test)]
 mod reference;
@@ -25,7 +25,12 @@ pub(crate) struct PendingJpeg {
     pub(crate) data: Arc<[u8]>,
     pub(crate) received: OnceLock<Instant>,
     pub(crate) decoded: OnceLock<Option<Arc<RawFrame>>>,
+    /// 解码失败是否已计入残缺样本。
+    failure_claimed: AtomicBool,
     pub(crate) decode_counter: Option<Arc<AtomicU64>>,
+    /// 测试在解码进行中插入动作（如发布新帧），以确定性地复现并发时序。
+    #[cfg(test)]
+    pub(crate) decode_gate: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
 impl PendingJpeg {
@@ -49,7 +54,10 @@ impl PendingJpeg {
             data,
             received: OnceLock::new(),
             decoded: OnceLock::new(),
+            failure_claimed: AtomicBool::new(false),
             decode_counter: None,
+            #[cfg(test)]
+            decode_gate: None,
         }
     }
 
@@ -66,11 +74,22 @@ impl PendingJpeg {
             data: self.data.clone(),
             received: OnceLock::new(),
             decoded: OnceLock::new(),
+            failure_claimed: AtomicBool::new(false),
             decode_counter: self.decode_counter.clone(),
+            #[cfg(test)]
+            decode_gate: self.decode_gate.clone(),
         }
     }
 
+    /// 解码失败时，只有首个调用者得到 `true` 并负责计数。预览、定格和各读者可能先后甚至同时
+    /// 发现同一帧失败，且此时最新帧往往已被替换，因此记账跟着样本走，不看总线当前状态。
+    pub(crate) fn claim_failure(&self) -> bool {
+        matches!(self.decoded.get(), Some(None))
+            && !self.failure_claimed.swap(true, Ordering::Relaxed)
+    }
+
     /// 按需解码为 `RawFrame` 并校验布局。`OnceLock` 保证并发读者对同一帧只解码一次。
+    #[cfg(any(windows, test))]
     pub(crate) fn materialize(&self) -> Option<Arc<RawFrame>> {
         self.materialize_with_reuse(|| None)
     }
@@ -85,14 +104,29 @@ impl PendingJpeg {
                 if let Some(counter) = &self.decode_counter {
                     counter.fetch_add(1, Ordering::Relaxed);
                 }
-                let pixels =
-                    Pixels::from_image_with_buf(&self.data, Some(ImageFormat::Jpeg), take_buf())
-                        .ok()?;
+                #[cfg(test)]
+                if let Some(gate) = &self.decode_gate {
+                    gate();
+                }
+                // 只接受严格解码。退回容错解码会把缺失的画面补成灰色后当作可用画面。
+                let pixels = decode_jpeg_rgba_with_buf(&self.data, take_buf()).or_else(|| {
+                    // 灰度等非 YCbCr 流不走快速路径，同样要求严格解码成功。
+                    decode_mjpeg_strict(
+                        &self.data,
+                        self.width,
+                        self.height,
+                        usize::MAX,
+                        usize::MAX,
+                        usize::MAX,
+                    )
+                    .ok()
+                })?;
                 let mut frame = pixels.frame(
                     &self.source_id,
                     self.frame_seq,
                     self.video_generation,
                     self.captured_at_ms,
+                    FrameIntegrity::StrictDecoded,
                 );
                 frame.frame_id = self.frame_id;
                 frame.validate_layout().ok()?;
@@ -106,6 +140,8 @@ impl PendingJpeg {
 #[derive(Clone)]
 pub(crate) enum Captured {
     Raw(Arc<RawFrame>),
+    // 仅 Windows 采集后端与测试会构造；消费端在各平台共用，故保留变体。
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     Jpeg(Arc<PendingJpeg>),
 }
 
@@ -140,9 +176,14 @@ impl CapturedPixels {
         at_ms: u64,
     ) -> Captured {
         match self {
-            Self::Raw(pixels) => {
-                Captured::Raw(Arc::new(pixels.frame(source_id, seq, generation, at_ms)))
-            }
+            // 驱动或系统直接给出像素，看不到原始压缩数据。
+            Self::Raw(pixels) => Captured::Raw(Arc::new(pixels.frame(
+                source_id,
+                seq,
+                generation,
+                at_ms,
+                FrameIntegrity::Unverified,
+            ))),
             Self::Jpeg {
                 width,
                 height,
@@ -176,7 +217,14 @@ pub(crate) fn share(bytes: Vec<u8>) -> Arc<Vec<u8>> {
 }
 
 impl Pixels {
-    pub(crate) fn frame(&self, source_id: &str, seq: u64, generation: u64, at_ms: u64) -> RawFrame {
+    pub(crate) fn frame(
+        &self,
+        source_id: &str,
+        seq: u64,
+        generation: u64,
+        at_ms: u64,
+        integrity: FrameIntegrity,
+    ) -> RawFrame {
         RawFrame {
             source_id: source_id.into(),
             frame_id: seq,
@@ -186,6 +234,7 @@ impl Pixels {
             width: self.width,
             height: self.height,
             pixel_format: self.format,
+            integrity,
             planes: self.planes.clone(),
             bytes: self.bytes.clone(),
         }
@@ -233,10 +282,60 @@ fn jpeg_decoder_options() -> DecoderOptions {
         .jpeg_set_out_colorspace(ColorSpace::RGBA)
 }
 
-/// 采集回调路径处理 MJPG：先用 `zune-jpeg` 只解析帧头获取宽高并复制压缩字节，避免无人读像素时每帧解码。
-/// 帧头解析失败时调用原 `Pixels::from_image` 路径，保留完全一致的容错行为与错误值。
+/// 沿标记段检查 JPEG 是否传到了结束标记，不解码像素。按段长跳过各段，因此缩略图里的标记不算数；
+/// 熵编码数据中的 `FF 00` 与重启标记也不会被误认。结束标记之后的填充字节忽略。
+/// 只能发现尾部缺失：中间丢数据但结束标记仍在的帧，多数在解析帧头或严格解码时被拒绝，不保证全部发现。
+#[cfg(any(windows, test))]
+fn jpeg_reaches_end(data: &[u8]) -> bool {
+    if !data.starts_with(&[0xff, 0xd8]) {
+        return false;
+    }
+    let mut pos = 2;
+    let mut has_scan = false;
+    while let Some(offset) = data
+        .get(pos..)
+        .and_then(|rest| rest.iter().position(|&byte| byte == 0xff))
+    {
+        pos += offset + 1;
+        match data.get(pos) {
+            None => return false,
+            // 连续的 FF 是填充，下一轮从后一个 FF 重新识别。
+            Some(0xff) => {}
+            // 转义的数据字节、TEM 和重启标记都没有段长。
+            Some(0x00 | 0x01 | 0xd0..=0xd7) => pos += 1,
+            Some(0xd9) => return has_scan,
+            // 上一帧没有结束就出现了新的图像开头。
+            Some(0xd8) => return false,
+            Some(&marker) => {
+                let Some(&[high, low]) = data.get(pos + 1..pos + 3) else {
+                    return false;
+                };
+                let length = usize::from(u16::from_be_bytes([high, low]));
+                if length < 2 {
+                    return false;
+                }
+                pos += 1 + length;
+                if marker == 0xda {
+                    has_scan |= match data.get(pos..) {
+                        Some([0xff, next, ..]) => *next == 0x00,
+                        Some([_, ..]) => true,
+                        _ => false,
+                    };
+                }
+            }
+        }
+    }
+    false
+}
+
+/// 采集回调路径处理 MJPG：没有传到结束标记的帧返回 `InvalidFrame`，由回调计数后丢弃。传到结束标记的帧用 `zune-jpeg` 只解析帧头获取宽高并复制压缩字节，避免无人读像素时每帧解码。
+/// 帧头不能严格解析或宽高为零时同样返回 `InvalidFrame`，不退回 `Pixels::from_image`：容错解码会补灰，
+/// 结果又以已解码像素发布，绕过读取时的严格解码。严格解码使用同一套帧头解析，改走它也不会多接受任何帧。
 #[cfg(any(windows, test))]
 pub(crate) fn parse_mjpg(bytes: &[u8]) -> Result<CapturedPixels, VideoError> {
+    if !jpeg_reaches_end(bytes) {
+        return Err(VideoError::InvalidFrame);
+    }
     let mut decoder =
         zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(bytes), jpeg_decoder_options());
     if decoder.decode_headers().is_ok()
@@ -252,7 +351,17 @@ pub(crate) fn parse_mjpg(bytes: &[u8]) -> Result<CapturedPixels, VideoError> {
             data: Arc::from(bytes),
         });
     }
-    Pixels::from_image(bytes, Some(ImageFormat::Jpeg)).map(CapturedPixels::Raw)
+    Err(VideoError::InvalidFrame)
+}
+
+/// 议题 #71 的最小反例：在 DHT 前插入 8 个零字节，扫描数据只留开头，结束标记仍在。
+/// 容错解码会接受它，并把缺失的画面补成灰色。
+#[cfg(test)]
+pub(crate) fn damaged_header_jpeg(jpeg: &[u8]) -> Vec<u8> {
+    let marker = |code| jpeg.windows(2).position(|w| w == [0xff, code]).unwrap();
+    let (dht, sos) = (marker(0xc4), marker(0xda));
+    let head = [&jpeg[..dht], &[0; 8], &jpeg[dht..sos + 40]].concat();
+    [&head[..], &[0xff, 0xd9]].concat()
 }
 
 /// `image 0.25.10` 内部使用同一版 `zune-jpeg`，标准完整的 YCbCr 流直接解出 RGBA 与先解 RGB
@@ -758,6 +867,7 @@ fn portable_jpeg(
 #[cfg(test)]
 mod tests {
     use super::*;
+    mod integrity;
     mod jpeg;
     mod sampling;
 
@@ -807,7 +917,7 @@ mod tests {
             planes,
             bytes: bytes.into(),
         }
-        .frame("bench", 1, 1, 0)
+        .frame("bench", 1, 1, 0, FrameIntegrity::Generated)
     }
 
     #[test]
@@ -1019,7 +1129,7 @@ mod tests {
                 planes,
                 bytes: Arc::new(bytes.to_vec()),
             }
-            .frame("test", 1, 1, 0)
+            .frame("test", 1, 1, 0, FrameIntegrity::Generated)
         };
         let bgra = make(
             PixelFormat::Bgra8,

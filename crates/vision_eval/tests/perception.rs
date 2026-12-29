@@ -283,6 +283,7 @@ fn scene_to_raw_frame(scene: &SyntheticScene, seq: u64, at_ms: u64) -> RawFrame 
         width: FRAME_W,
         height: FRAME_H,
         pixel_format: PixelFormat::Rgba8,
+        integrity: video_hub::FrameIntegrity::Generated,
         planes: vec![PlaneLayout {
             offset: 0,
             stride: FRAME_W as usize * 4,

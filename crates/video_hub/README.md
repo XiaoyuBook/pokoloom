@@ -5,15 +5,34 @@
 | 来源 | 打开方式 | 原始画面 |
 | --- | --- | --- |
 | `synthetic` | `SyntheticSource::color_bars` 或 `SyntheticSource::recordings` | 内存 BGRA 彩条，PNG/JPEG 解码后的 RGBA，或者按录制布局读取的裸像素 |
-| `msmf` | `enumerate_devices` 返回 Media Foundation 设备符号链接，传给 `open` | 原生 NV12、YUY2、RGB32，或按需解码的 MJPEG（物化为 RGBA） |
+| `msmf` | `enumerate_devices` 返回 Media Foundation 设备符号链接，传给 `open` | 按需解码的 MJPEG（物化为 RGBA），或原生 NV12、YUY2、RGB32 |
 | `dshow` | `enumerate_devices` 返回 DirectShow 设备路径，传给 `open` | 按需解码的 MJPEG（物化为 RGBA）、YUY2、NV12，以及归一化行序后的 RGB24 |
 | `wgc` | `enumerate_windows` 返回经标题与进程名确认的 OBS 窗口，传给 `open` | 按客户区裁剪后的 BGRA |
 
-不指定模式时，`msmf` 和 `dshow` 优先尝试能达到约 30 FPS（含 29.97）的设备模式，在该档中优先接近 1920×1080 的尺寸，其次优先接近 30 FPS 的帧率，最后按后端原生像素格式偏好排序。所有已知模式都慢于目标时优先较快的，无法取得帧率的模式用于回退。OBS 窗口使用客户区尺寸。
+不指定模式时，`msmf` 和 `dshow` 优先尝试能达到约 30 FPS（含 29.97）的设备模式，在该档中优先接近 1920×1080 的尺寸，其次优先接近 30 FPS 的帧率，最后按后端原生像素格式偏好排序，两者都首选能在程序内检查完整性的 MJPEG。所有已知模式都慢于目标时优先较快的，无法取得帧率的模式用于回退。OBS 窗口使用客户区尺寸。
 
 Windows 后端在工作线程持有系统对象。`msmf` 按原生设备格式选择并关闭读取器转换，`dshow` 在连接过滤器之前应用驱动支持的分辨率、帧率与媒体子类型。`wgc` 使用 Windows Graphics Capture 与 D3D11，会在窗口调整大小后重建帧池，并根据映射的行距逐行复制客户区。最小化和关闭分别返回 `VIDEO_WINDOW_MINIMIZED` 和 `VIDEO_WINDOW_CLOSED`。
 
 原生回调只保留最新序号的帧。新帧、故障、取消和驱动线程退出都会唤醒读取方。同刻就绪时先检查取消和故障，再交付新帧，最后检查驱动退出和期限。`next_frame(0)` 只检查当前状态。`CaptureSource::waits_on_no_frames()` 默认返回 `false`，允许立即空读后短暂退避。原生源等满给定期限才返回 `NoFrames`，采集线程可直接再次等待。WGC 窗口到帧或关闭直接唤醒，缺少回调时定期检查最小化和句柄复用。
+
+画面完整性：MJPEG 样本在回调中沿标记段查找结束标记，不解码像素。没有传到结束标记的帧立即丢弃，只计数，不更新最新帧，也不推进断流计时，因此持续收到残帧会按现有的 1 秒无帧、5 秒断流处理。文件头不能严格解析的帧也在回调中丢弃并计数，不退回会补灰的容错解码。结束标记仍在但中间丢了数据的帧，多数会在读取像素时被严格解码拒绝并补记，不再补灰，但不保证全部拒绝：损坏后仍能按 JPEG 语法解出的帧（例如中间一段被置零）无法识别，会当作正常画面使用，可能花屏或偏色。没有读者解码时，这类帧原样写入录像，也要到离线严格解码时才可能报错。NV12、YUY2、RGB 和窗口采集只能拿到已解码的像素，程序无法判断来源是否完整，会逐帧标明，但照常发布和预览。
+
+核对程度随帧发布：`RawFrame.integrity` 与 `FrameMeta.integrity` 在发布前确定，`on_publish`、`latest`、`latest_meta` 都能读到，与是否挂录像器无关。没有任何一档表示保证完整。
+
+| `FrameIntegrity` | 含义 |
+| --- | --- |
+| `Unverified` | 只拿到已解码的像素，无法确认传输是否完整。本地图片、录像包中的裸像素同样归入此档 |
+| `HeaderAndEndMarker` | MJPG 只检查过文件头和结束标记，尚未解码。只出现在 `latest_meta` 和录制出口 |
+| `StrictDecoded` | MJPG 已通过严格解码，仍可能有上文所说识别不出的损坏 |
+| `Generated` | 程序自己生成的画面，没有采集传输环节 |
+
+录像清单中的三个计数：
+
+- `incomplete_frames`：拒收的残缺样本。严格解码失败时，由首个发现的读者按样本计一次，解码期间来了新帧、多个读者同时发现或已经换代都不会漏记、重复或记到别的代，也不计入背压丢帧。按驱动交付的样本计数，可能远多于实际帧数，不能当作丢失的帧数。
+- `unverified_frames`：交给录制的 `Unverified` 帧数。
+- `mjpg_header_and_end_marker_only_frames`：录制时只检查了文件头和结束标记的 MJPG 帧数。录制不逐帧全解码，这些帧的扫描数据要到读取像素或离线严格解码时才校验，因此 `incomplete_frames` 为 0 不代表它们都完整。两个录制命令的终端输出和导出摘要也会写明这一点。
+
+清单缺少某个计数时，表示录制版本没有做这项检查或记录，不能当作 0。
 
 虚拟源可实现 `CaptureSource::wait_for_advance`。空读后先核对刻度，刻度未变时由唯一的采集线程调用 `FrameWake::wait_for_change`，同时监听时钟、源取消和总线版本。暂停回放豁免墙钟的五秒断流推断，明确的后端故障和换代仍会中断读取。
 

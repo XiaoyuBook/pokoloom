@@ -94,6 +94,7 @@ fn render_simple_frame(cursor: (u32, u32), seq: u64, at_ms: u64) -> RawFrame {
         width: FRAME_W,
         height: FRAME_H,
         pixel_format: PixelFormat::Rgba8,
+        integrity: video_hub::FrameIntegrity::Generated,
         planes: vec![PlaneLayout {
             offset: 0,
             stride: FRAME_W as usize * 4,
@@ -782,6 +783,8 @@ fn invalid_evaluations_and_missed_localization() {
         "no_labels",
         "empty_labels",
         "drops",
+        "incomplete",
+        "old_manifest",
         "route",
         "shared_labels",
     ] {
@@ -804,10 +807,17 @@ fn invalid_evaluations_and_missed_localization() {
             "empty_labels" => std::fs::write(rec.join("labels.jsonl"), []).unwrap(),
             _ => label(&rec),
         }
-        if matches!(case, "drops" | "missing_actions") {
+        if matches!(
+            case,
+            "drops" | "missing_actions" | "incomplete" | "old_manifest"
+        ) {
             let mut m = video_hub::recording::read_manifest(&rec).unwrap();
             if case == "drops" {
                 m.dropped_frames = 2;
+            } else if case == "incomplete" {
+                m.incomplete_frames = Some(3);
+            } else if case == "old_manifest" {
+                (m.incomplete_frames, m.unverified_frames) = (None, None);
             } else {
                 m.actions_file = "absent.jsonl".into();
             }
@@ -832,18 +842,25 @@ fn invalid_evaluations_and_missed_localization() {
                 .arg(rec.join("labels.jsonl"));
         }
         let out = cmd.output().unwrap();
-        if out.status.success() != (case == "control") {
+        let passes = matches!(case, "control" | "old_manifest");
+        if out.status.success() != passes {
             failures.push(case);
         }
         if matches!(
             case,
-            "uncalibrated" | "drops" | "empty_labels" | "no_labels" | "control"
+            "uncalibrated"
+                | "drops"
+                | "incomplete"
+                | "old_manifest"
+                | "empty_labels"
+                | "no_labels"
+                | "control"
         ) {
             let report: EvaluationReport = serde_json::from_slice(&out.stdout).unwrap();
             if case == "uncalibrated" && report.overall.localization_evaluated != 0 {
                 failures.push("miss counted as located");
             }
-            assert_eq!(report.valid, case == "control");
+            assert_eq!(report.valid, passes);
             assert_eq!(report.sessions[0].valid, report.valid);
             if case == "uncalibrated" {
                 assert_eq!(report.overall.localization_missed, 1);
@@ -860,6 +877,14 @@ fn invalid_evaluations_and_missed_localization() {
             }
             if case == "drops" {
                 assert_eq!(report.sessions[0].dropped_frames, 2);
+            }
+            if case == "incomplete" {
+                assert_eq!(report.sessions[0].incomplete_frames, Some(3));
+            }
+            if case == "old_manifest" {
+                // 旧录像照常可读，但要写明未检查，不能当作没有残帧。
+                assert_eq!(report.sessions[0].incomplete_frames, None);
+                assert!(String::from_utf8_lossy(&out.stderr).contains("未检查画面完整性"));
             }
             if case == "control" {
                 assert_eq!(report.overall.localization_evaluated, 1);
