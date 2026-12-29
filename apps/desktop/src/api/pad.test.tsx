@@ -5,11 +5,12 @@ import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testi
 import userEvent from "@testing-library/user-event";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { StrictMode } from "react";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from "vitest";
 import { App } from "../App";
 import { FloatingPad } from "../components/FloatingPad";
 import padViews from "./fixtures/pad.json";
 import { EASYCON_LOST, EASYCON_READY, FakeBackend, KEYS, LOST, READY } from "../test/backend";
+import { lead, letter, openLetter, openSheet, swap } from "../test/desktop";
 import { CaptureController } from "./capture";
 import { DeviceController } from "./controller";
 import { PadController, PadOverlay } from "./pad";
@@ -19,7 +20,6 @@ let backend: FakeBackend;
 let session: GamepadSession;
 
 beforeEach(() => {
-  vi.stubGlobal("scrollTo", () => {});
   vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
   localStorage.clear();
@@ -27,6 +27,7 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   session?.dispose();
+  vi.useRealTimers();
   clearMocks();
   vi.unstubAllGlobals();
 });
@@ -46,90 +47,187 @@ it("生成后端测试使用的默认键位", () => {
 
 describe("主窗口", () => {
   let pad: PadController;
-  const show = async (view: GamepadView = READY, page = "gamepad", replies: FakeBackend["replies"] = {}) => {
+  const show = async (view: GamepadView = READY, replies: FakeBackend["replies"] = {}) => {
     backend = new FakeBackend();
     backend.setGamepad(view);
     Object.assign(backend.replies, replies);
-    location.hash = `#/${page}`;
     const devices = new DeviceController();
     session = new GamepadSession(devices);
     pad = new PadController();
     await devices.started;
     render(<App gamepad={session} devices={devices} pad={pad} capture={new CaptureController()} />);
   };
+  /** 右下角：手柄、急停，还有打不开时的说明。编辑器也有自己的警告，不能只按角色找。 */
+  const hand = () => within(document.querySelector<HTMLElement>(".pl-app-hand")!);
+  const padButton = () => hand().getByRole<HTMLButtonElement>("button", { name: /^(手柄|正在打开|Esc 关闭)$/ });
+  const stopButton = () => hand().getByRole<HTMLButtonElement>("button", { name: /^急停/ });
+  const slip = () => hand().queryByRole("alert");
+  /** 设备信纸里选浮窗大小的那几个按钮。 */
+  const size = (name: string) => within(screen.getByRole("group", { name: "浮窗大小" })).getByRole("button", { name });
+  const isPressed = (button: HTMLElement) => button.getAttribute("aria-pressed") === "true";
+  const press = (key: string) => userEvent.keyboard(key);
+  /** 按住 Esc 一小会儿。系统会接着发同一个键，不能因此一路关下去。 */
+  const holdEscape = () => {
+    const key = { key: "Escape", code: "Escape" };
+    for (const repeat of [false, true, true]) fireEvent.keyDown(document.activeElement!, { ...key, repeat });
+    fireEvent.keyUp(document.activeElement!, key);
+  };
 
-  it("浏览器里不能打开，但可以看和改键位", async () => {
-    location.hash = "#/gamepad";
+  it("浏览器里打不开，点手柄时说明要用桌面软件；键位照样可以看和改", async () => {
     session = new GamepadSession(new DeviceController());
     render(<App gamepad={session} pad={new PadController()} capture={new CaptureController()} />);
-    expect(button("打开虚拟手柄").disabled).toBe(true);
-    expect(screen.getByText(/浏览器里不能打开/)).toBeTruthy();
+    expect(padButton().title).toMatch(/浏览器里不能打开/);
+    await userEvent.click(padButton());
+    expect(within(letter()!).getByText("浮窗在浏览器里打不开，需要桌面软件。")).toBeTruthy();
+    expect(isPressed(padButton())).toBe(false);
+    expect(slip()).toBeNull();
+    await openSheet("keys");
     await click(/^A：/);
-    await userEvent.keyboard("u");
+    await press("u");
     expect(button(/^A：/).textContent).toContain("U");
     expect(localStorage.getItem("pokoloom.pad")).toContain("KeyU");
   });
 
-  it("连上设备后才能打开；带上键位、大小和上次的位置，不会连开两次", async () => {
+  it("连上设备后点一下手柄就打开；带上键位、大小和上次的位置，不会连开两次；开着时再点一下关闭", async () => {
     localStorage.setItem("pokoloom.pad.place", "[-1200,340]");
     await show(LOST);
-    expect(button("打开虚拟手柄").disabled).toBe(true);
-    expect(screen.getByText("先连接设备。")).toBeTruthy();
+    await userEvent.click(padButton());
+    expect(backend.names()).toEqual([]);
+    expect(within(letter()!).getByText("连上后，点右下角的「手柄」弹出浮窗。")).toBeTruthy();
     await backend.ready();
     let opened!: (value: unknown) => void;
     backend.replies.pad_open = () => new Promise((resolve) => (opened = resolve));
-    await click("打开虚拟手柄");
-    expect(button("打开虚拟手柄").disabled).toBe(true);
+    await userEvent.dblClick(padButton());
+    expect(padButton().disabled).toBe(true);
+    expect(isPressed(padButton())).toBe(false);
     void pad.open();
     expect(backend.sent("pad_open")).toEqual([
       { config: toConfig(DEFAULT_SETTINGS), size: PAD_SIZES.m, place: [-1200, 340] },
     ]);
     await act(async () => opened(undefined));
     await backend.pushPad({ open: true, grab: "keys" });
-    expect(screen.getByText("悬浮窗已打开：键盘归主机。")).toBeTruthy();
-    expect(within(screen.getByLabelText("在悬浮窗上")).getByText("暂停或继续")).toBeTruthy();
-    await click("关闭虚拟手柄");
+    expect(isPressed(padButton())).toBe(true);
+    expect(screen.getByText("浮窗已打开：键盘归主机。")).toBeTruthy();
+    expect(within(screen.getByLabelText("在浮窗上")).getByText("暂停或继续")).toBeTruthy();
+    await userEvent.click(padButton());
     expect(backend.names()).toEqual(["pad_open", "pad_close"]);
+    await backend.pushPad({ open: false, grab: "paused" });
+    expect(isPressed(padButton())).toBe(false);
+  });
+
+  it.each<[string, Partial<GamepadView>]>([
+    ["还没连接", { connection: "disconnected", capabilities: null }],
+    ["正在连接", { connection: "connecting", capabilities: null }],
+    ["急停之后", { connection: "stopped", capabilities: null }],
+    ["自动施工占用时", { occupied: true }],
+  ])("%s点手柄，抽出设备信纸，不去开浮窗", async (_, state) => {
+    await show();
+    await backend.push(state);
+    await userEvent.click(padButton());
+    expect(letter()!.contains(screen.getByRole("group", { name: "控制方式" }))).toBe(true);
+    // 已经开着的不会收回去。
+    await userEvent.click(padButton());
+    await openSheet("keys");
+    await userEvent.click(padButton());
+    expect(letter()!.contains(screen.getByRole("group", { name: "控制方式" }))).toBe(true);
+    expect(isPressed(padButton())).toBe(false);
+    expect(backend.names()).toEqual([]);
+  });
+
+  it("急停没有送到、连接还在时，点手柄也不会再打开浮窗", async () => {
+    await show();
+    backend.replies.gamepad_ended = () => "unconfirmed";
+    await userEvent.click(stopButton());
+    await waitFor(() => expect(stopButton().getAttribute("aria-busy")).toBe("false"));
+    expect(session.getView().controller.connection).toBe("connected");
+    await userEvent.click(padButton());
+    expect(within(letter()!).getByRole("button", { name: "重新连接" })).toBeTruthy();
+    expect(backend.names()).not.toContain("pad_open");
+  });
+
+  it("浮窗开着时设备断了，点一下手柄仍是关闭浮窗", async () => {
+    await show();
+    await backend.pushPad({ open: true, grab: "paused", notice: "notConnected" });
+    await backend.push(LOST);
+    expect(isPressed(padButton())).toBe(true);
+    await userEvent.click(padButton());
+    expect(backend.names()).toEqual(["pad_close"]);
+    expect(letter()).toBeNull();
   });
 
   it.each(["", "null", "[1]", '["a",2]', "[1.5,2]", "{}", "坏的"])("上次的位置是 %j 时，由后端决定放哪里", async (saved) => {
     localStorage.setItem("pokoloom.pad.place", saved);
     await show();
-    await click("打开虚拟手柄");
+    await userEvent.click(padButton());
     expect(backend.sent("pad_open")).toMatchObject([{ place: null }]);
   });
 
-  it("打不开时说明原因和办法，可以再试", async () => {
+  it("打不开时在按钮旁说明原因和办法，不影响急停；「知道了」收起，再试会重新说明", async () => {
     await show();
-    backend.replies.pad_open = () => {
-      throw "pad_input_failed";
+    let fail!: (code: string) => void;
+    backend.replies.pad_open = () => new Promise((_, reject) => (fail = reject));
+    const attempt = async () => {
+      await userEvent.click(padButton());
+      expect(slip(), "正在重试时不留着上一次的").toBeNull();
+      await act(async () => fail("pad_input_failed"));
+      expect(slip()!.textContent).toMatch(/不能接管键盘和鼠标.*安全软件/);
     };
-    await click("打开虚拟手柄");
-    expect(await screen.findByText(/不能接管键盘和鼠标.*安全软件/)).toBeTruthy();
+    await attempt();
     expect(document.body.textContent).not.toContain("pad_input_failed");
+    expect([isPressed(padButton()), padButton().disabled]).toEqual([false, false]);
+    await attempt();
+    await userEvent.click(within(slip()!).getByRole("button", { name: "知道了" }));
+    expect(slip()).toBeNull();
+    // 看过的那一次收起了，下一次同样的原因还要说。
+    await attempt();
+    expect(stopButton().disabled).toBe(false);
+    await userEvent.click(stopButton());
+    expect(backend.sent("gamepad_end")).toEqual([{ emergency: true }]);
+    expect(slip()).toBeTruthy();
+
+    // 重新连上，这回打开了。
+    await backend.push({ connection: "stopped", capabilities: null });
+    await backend.ready();
     delete backend.replies.pad_open;
-    await click("打开虚拟手柄");
-    expect(screen.queryByText(/不能接管键盘和鼠标/)).toBeNull();
+    await userEvent.click(padButton());
+    expect(backend.sent("pad_open")).toHaveLength(4);
+    expect(slip()).toBeNull();
   });
 
-  it("改键位和大小立即用到悬浮窗上，下次启动还在", async () => {
+  it("改键位和大小立即用到浮窗上，下次启动还在", async () => {
     await show();
     await backend.pushPad({ open: true, grab: "paused" });
+    await openSheet("keys");
     await click(/^B：/);
-    await userEvent.keyboard("{F1}");
+    await press("{F1}");
     expect(screen.getByText(/这个键要留给电脑/)).toBeTruthy();
-    await userEvent.keyboard("0");
-    await userEvent.click(screen.getByRole("radio", { name: "大" }));
+    await press("0");
+    await openLetter("device");
+    await userEvent.click(size("大"));
     const sent = backend.sent("pad_configure") as { config: { keyboard: [string, string][] } }[];
     expect(sent.at(-1)!.config.keyboard).toContainEqual(["Digit0", "b"]);
-    expect(backend.sent("pad_place")).toEqual([{ size: PAD_SIZES.l, reset: false }]);
+    expect(backend.sent("pad_place")).toMatchObject([{ size: PAD_SIZES.l }]);
 
     cleanup();
     await show();
+    await openSheet("keys");
     expect(button(/^B：0/)).toBeTruthy();
-    expect(screen.getByRole<HTMLInputElement>("radio", { name: "大" }).checked).toBe(true);
-    await click("打开虚拟手柄");
+    await openLetter("device");
+    expect(["小", "中", "大"].map((name) => isPressed(size(name)))).toEqual([false, false, true]);
+    await userEvent.click(padButton());
     expect(backend.sent("pad_open")).toMatchObject([{ size: PAD_SIZES.l, config: sent.at(-1)!.config }]);
+  });
+
+  it.each([
+    ["用户拖到了别处，留在那里", "[-1200,340]", false],
+    ["没有拖动过，仍弹在「手柄」按钮上面", "null", true],
+  ])("开着时换大小：%s", async (_, saved, reset) => {
+    localStorage.setItem("pokoloom.pad.place", saved);
+    await show();
+    await backend.pushPad({ open: true, grab: "paused" });
+    await openLetter("device");
+    await userEvent.click(size("大"));
+    expect(backend.sent("pad_place")).toEqual([{ size: PAD_SIZES.l, reset }]);
   });
 
   // 刚打开或正在切换模式时已经是暂停的，但接下来后端会自动接管键盘，所以也要说。
@@ -142,9 +240,10 @@ describe("主窗口", () => {
 
   it.each(TAKING)("等着按下新键位时先取回键盘：%s", async (_, state) => {
     await show();
+    await openSheet("keys");
     await click(/^B：/);
     await click("取消");
-    expect(backend.names(), "悬浮窗没有打开").toEqual([]);
+    expect(backend.names(), "浮窗没有打开").toEqual([]);
     await backend.pushPad(state);
     await click(/^B：/);
     expect(backend.calls).toEqual([["pad_pause", { notice: "typing" }]]);
@@ -153,8 +252,11 @@ describe("主窗口", () => {
   it.each(TAKING)("要在输入框里打字时先取回键盘，输入框本来就有焦点也一样：%s", async (_, state) => {
     const catalog = { fileName: "a.json", catalogId: "a", catalogVersion: "1", recipeCount: 0, entries: [] };
     const files = { workspace: { catalog, blueprint: null }, editor: { catalog: null, blueprint: null } };
-    await show(READY, "materials", { get_snapshot: () => files });
-    const field = await screen.findByRole("searchbox");
+    await show(READY, { get_snapshot: () => files });
+    // 目录载入以后，票签才换成蓝图。
+    await screen.findByText("还没有保存成文件");
+    await openSheet("catalog");
+    const field = within(letter()!).getByRole("searchbox");
     const pausedBy = async (target: Element) => {
       await backend.pushPad(state);
       backend.calls.length = 0;
@@ -162,15 +264,20 @@ describe("主窗口", () => {
       return new Set(backend.calls.map((call) => JSON.stringify(call)));
     };
     await userEvent.click(field);
-    expect(backend.names(), "悬浮窗没有打开").toEqual([]);
+    expect(backend.names(), "浮窗没有打开").toEqual([]);
     field.blur();
     const typing = new Set([JSON.stringify(["pad_pause", { notice: "typing" }])]);
     expect(await pausedBy(field)).toEqual(typing);
-    // 单击悬浮窗继续不会拿走主窗口的焦点，再单击这个输入框也不会再触发 focus。
+    // 单击浮窗继续不会拿走主窗口的焦点，再单击这个输入框也不会再触发 focus。
     expect(document.activeElement).toBe(field);
     expect(await pausedBy(field)).toEqual(typing);
-    expect(await pausedBy(screen.getByRole("checkbox"))).toEqual(new Set());
-    expect(await pausedBy(screen.getByRole("heading", { level: 1 }))).toEqual(new Set());
+    field.blur();
+    await backend.pushPad(state);
+    backend.calls.length = 0;
+    act(() => field.focus());
+    expect(backend.names(), "用键盘移进来").toEqual(["pad_pause"]);
+    expect(await pausedBy(within(letter()!).getByRole("checkbox"))).toEqual(new Set());
+    expect(await pausedBy(within(letter()!).getByRole("heading", { level: 2 }))).toEqual(new Set());
   });
 
   it("鼠标归主机时每秒几十次的移动不惊动主窗口", async () => {
@@ -184,11 +291,18 @@ describe("主窗口", () => {
     expect(changes).toBe(1);
   });
 
-  it("单击画面开始操作，已经在操作或还没打开时没有反应", async () => {
-    await show();
+  it("单击铺满的画面开始操作，已经在操作或还没打开时没有反应；单击小图只是互换", async () => {
+    // 后端说没有新的一帧。
+    await show(READY, { capture_frame: () => new ArrayBuffer(0) });
     const capture: CaptureView = { version: 5, generation: 1, phase: "live", source: "obsWindow", error: null, unreleased: false };
     await act(() => emit("capture", capture));
     const picture = screen.getByLabelText("主机画面");
+    await backend.pushPad({ open: true, grab: "paused" });
+    expect(screen.queryByText(/^单击画面/)).toBeNull();
+    fireEvent.click(picture);
+    await click("让游戏画面做主角");
+    expect(lead()).toBe("game");
+    expect(backend.names()).toEqual([]);
     const grab = async (state: Partial<PadView>, mode: GamepadView["mode"]) => {
       await backend.push({ mode });
       await backend.pushPad(state);
@@ -207,6 +321,143 @@ describe("主窗口", () => {
     expect(await grab({ open: true, grab: "keys" }, "gamepad")).toEqual([]);
     await backend.push({ occupied: true });
     expect(await grab({ open: true, grab: "paused" }, "gamepad")).toEqual([]);
+  });
+
+  // 这时底下写着「先不要继续操作」，看不到主机在做什么。
+  it.each(["stalled", "failed"] as const)("画面停了（%s），单击它不会把键盘交给主机，恢复以后才行", async (phase) => {
+    await show(READY, { capture_frame: () => new ArrayBuffer(0) });
+    await backend.pushPad({ open: true, grab: "paused" });
+    let version = 1;
+    const enter = async (view: Partial<CaptureView>) => {
+      const capture = { version: ++version, generation: 1, source: "obsWindow", error: null, unreleased: false, ...view };
+      await act(() => emit("capture", capture));
+      if (lead() === "island") await click("让游戏画面做主角");
+      backend.calls.length = 0;
+      fireEvent.click(screen.getByLabelText("主机画面"));
+      return [backend.names(), screen.queryByText(/^单击画面/) !== null];
+    };
+    expect(await enter({ phase: "live" })).toEqual([["pad_enter"], true]);
+    expect(await enter({ phase, error: phase === "failed" ? "frames_stopped" : null })).toEqual([[], false]);
+    expect(await enter({ phase: "live", generation: 2 })).toEqual([["pad_enter"], true]);
+  });
+
+  it("浮窗开着、键盘在电脑这边时，按一下 Esc 关掉浮窗，岛那边收不到这一下，也不急停", async () => {
+    await show();
+    const passed = vi.fn();
+    document.addEventListener("keydown", passed);
+    onTestFinished(() => document.removeEventListener("keydown", passed));
+    await press("{Escape}");
+    expect(backend.names(), "浮窗没有打开").toEqual([]);
+    expect(passed).toHaveBeenCalledTimes(1);
+    await backend.pushPad({ open: true, grab: "paused", notice: "typing" });
+    await press("{Escape}");
+    expect(backend.names()).toEqual(["pad_close"]);
+    expect(passed).toHaveBeenCalledTimes(1);
+  });
+
+  it("用 Esc 关浮窗时一直按着，满一秒照样急停", async () => {
+    await show();
+    await backend.pushPad({ open: true, grab: "paused" });
+    vi.useFakeTimers();
+    fireEvent.keyDown(document.body, { key: "Escape" });
+    await backend.pushPad({ open: false });
+    act(() => void vi.advanceTimersByTime(999));
+    expect(backend.names()).toEqual(["pad_close"]);
+    expect(stopButton().dataset.holding).toBeTruthy();
+    act(() => void vi.advanceTimersByTime(1));
+    expect(backend.sent("gamepad_end")).toEqual([{ emergency: true }]);
+  });
+
+  it.each(["里面", "外面"])("信纸开着时 Esc 先收信纸，再按才关浮窗：焦点在信纸%s", async (where) => {
+    await show();
+    await backend.pushPad({ open: true, grab: "paused" });
+    await openLetter("device");
+    if (where === "外面") await userEvent.click(screen.getByRole("application"));
+    expect(letter()!.contains(document.activeElement)).toBe(where === "里面");
+    holdEscape();
+    expect(letter()).toBeNull();
+    expect(backend.names()).toEqual([]);
+    await press("{Escape}");
+    expect(backend.names()).toEqual(["pad_close"]);
+  });
+
+  it("在浮窗里按住 Esc 时，主窗口的急停按钮和设备信纸也看得出来，但不重复发急停", async () => {
+    await show();
+    await openLetter("device");
+    await backend.pushPad({ open: true, grab: "keys" });
+    expect(stopButton().dataset.holding).toBeUndefined();
+    await backend.pushPad(padViews.stopping as PadView);
+    expect(stopButton().dataset.holding).toBeTruthy();
+    expect(within(letter()!).getByText("浮窗已打开：按住急停。")).toBeTruthy();
+    await backend.pushPad({ stopping: false });
+    expect(stopButton().dataset.holding).toBeUndefined();
+    expect(backend.names()).toEqual([]);
+  });
+
+  it("录新键位时按 F 是在选键，不互换主次；F 已经有用时先问", async () => {
+    await show();
+    await openSheet("keys");
+    await click(/^B：/);
+    await press("f");
+    expect(screen.getByText("F 正用来按「ZL」。改给「B」后，那里就空着了。")).toBeTruthy();
+    expect(button(/^B：/).getAttribute("aria-label")).toBe("B：K，点击修改");
+    await click("改给「B」");
+    expect(button(/^B：/).getAttribute("aria-label")).toBe("B：F，点击修改");
+    expect(button(/^ZL：/).getAttribute("aria-label")).toBe("ZL：未设置，点击修改");
+    // 空出来以后，按下就设好。
+    await click(/^B：/);
+    await click("清除");
+    await click(/^X：/);
+    await press("f");
+    expect(button(/^X：/).getAttribute("aria-label")).toBe("X：F，点击修改");
+    expect(lead()).toBe("island");
+    // 没在录的时候，F 才是互换。
+    await swap();
+    expect(lead()).toBe("game");
+    expect(button(/^X：/).getAttribute("aria-label")).toBe("X：F，点击修改");
+  });
+
+  it.each([
+    ["正在等按键", "", /^请按下给「B」用的键/],
+    ["正在问要不要换", "f", /^F 正用来按「ZL」/],
+  ])("录新键位时按 Esc 只取消录制，再按才依次收起信纸、关掉浮窗：%s", async (_, key, question) => {
+    await show();
+    await backend.pushPad({ open: true, grab: "paused" });
+    await openSheet("keys");
+    await click(/^B：/);
+    if (key) await press(key);
+    expect(screen.getByText(question)).toBeTruthy();
+    backend.calls.length = 0;
+    holdEscape();
+    expect(screen.queryByText(question)).toBeNull();
+    expect(button(/^B：/).getAttribute("aria-label")).toBe("B：K，点击修改");
+    expect(backend.names()).toEqual([]);
+    await press("{Escape}");
+    expect(letter()).toBeNull();
+    expect(backend.names()).toEqual([]);
+    await press("{Escape}");
+    expect(backend.names()).toEqual(["pad_close"]);
+  });
+
+  it("录新键位时点过信纸外面，按 Esc 也只取消录制", async () => {
+    await show();
+    await openSheet("keys");
+    await click(/^B：/);
+    await userEvent.click(screen.getByRole("application"));
+    expect(screen.getByText(/^请按下给「B」用的键/)).toBeTruthy();
+    await press("{Escape}");
+    expect(letter()).toBeTruthy();
+    expect(screen.queryByText(/^请按下给/)).toBeNull();
+  });
+
+  it("录新键位时按住 Esc 满一秒照样急停", async () => {
+    await show();
+    await openSheet("keys");
+    await click(/^B：/);
+    vi.useFakeTimers();
+    fireEvent.keyDown(button(/^B：/), { key: "Escape", code: "Escape" });
+    act(() => void vi.advanceTimersByTime(1000));
+    expect(backend.sent("gamepad_end")).toEqual([{ emergency: true }]);
   });
 });
 
@@ -327,10 +578,24 @@ describe("悬浮窗", () => {
     expect(backend.names()).not.toContain("pad_enter");
   });
 
-  it("停在哪里都记住，主窗口下次就从那里打开", async () => {
+  it("用户拖到哪里就记住哪里，下次从那里打开；窗口自己挪的不算，右键放回去就当没有拖过", async () => {
     await show();
-    await act(() => emit("tauri://move", { x: -300, y: 80 }));
-    expect(localStorage.getItem("pokoloom.pad.place")).toBe("[-300,80]");
+    const moved = async (x: number, y: number) => {
+      await act(() => emit("tauri://move", { x, y }));
+      return JSON.parse(localStorage.getItem("pokoloom.pad.place") ?? "null");
+    };
+    const at = (x: number, button = 0) => ({ pointerId: 1, button, screenX: x, screenY: 0 });
+    expect(await moved(10, 20), "刚弹出来").toBeNull();
+    fireEvent.pointerDown(root(), at(0));
+    expect(await moved(11, 20), "只是按下").toBeNull();
+    fireEvent.pointerMove(root(), at(50));
+    expect(await moved(-300, 80)).toEqual([-300, 80]);
+    fireEvent.pointerUp(root(), at(50));
+    // 松手以后，最后一次移动可能才轮到。
+    expect(await moved(-301, 80)).toEqual([-301, 80]);
+    fireEvent.pointerDown(root(), at(0, 2));
+    fireEvent.pointerUp(root(), at(0, 2));
+    expect(await moved(900, 500)).toBeNull();
   });
 
   it("主窗口换了大小和主题，悬浮窗跟着变", async () => {

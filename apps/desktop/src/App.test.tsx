@@ -1,1017 +1,834 @@
-import { GamepadSession } from "@pokoloom/virtual-gamepad";
-import { EditorSession } from "@pokoloom/island-editor/core";
-import type { ControllerClient } from "@pokoloom/virtual-gamepad";
+import { EditorSession, vec } from "@pokoloom/island-editor/core";
 import { MockControllerClient } from "@pokoloom/virtual-gamepad/mock";
-import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
-import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
+import { emit } from "@tauri-apps/api/event";
+import { act, cleanup, createEvent, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { App } from "./App";
-import catalogFile from "../../../tools/catalog/samples/catalog.sample.json";
-import furnitureFile from "../../../examples/blueprint_rotating_furniture.json";
-import groundFile from "../../../examples/blueprint_m1_ground_10x10.json";
-import { CaptureController, DeviceController, PadController } from "./api";
-import type { BlueprintView, Snapshot, Workspace } from "./api";
-// 由 Rust 测试生成，见 src-tauri/tests/workspace.rs 与 src-tauri/tests/gamepad.rs。
-import broken from "./api/fixtures/broken-blueprint.json";
+import { afterEach, beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import type { CaptureView } from "./api";
+// 由 Rust 测试生成，见 src-tauri/tests/workspace.rs。
 import furniture from "./api/fixtures/furniture.json";
-import gamepadViews from "./api/fixtures/gamepad.json";
-import ground from "./api/fixtures/ground.json";
-import mismatched from "./api/fixtures/mismatched-blueprint.json";
-import padViews from "./api/fixtures/pad.json";
-import unchecked from "./api/fixtures/unchecked.json";
-import { ROUTES, href } from "./routes";
+import { FakeBackend, LOST } from "./test/backend";
+import {
+  EMPTY,
+  FURNITURE,
+  closeLetter,
+  desktop,
+  isolate,
+  launch,
+  lead,
+  letter,
+  openLetter,
+  openSheet,
+  snapshot,
+  start,
+  swap,
+  ticket,
+} from "./test/desktop";
 
-const GROUND = snapshot(ground, groundFile);
-const FURNITURE = snapshot(furniture, furnitureFile);
-const EMPTY = snapshot({ catalog: null, blueprint: null }, null);
-EMPTY.editor.catalog = null;
+isolate();
+// 编辑器单独成块，第一次载入要一会儿。先载入好，后面的等待才不会超时。
+beforeAll(() => import("./stage/Editor"));
 
-/** Rust 端返回的内容：界面数据来自生成的样例，编辑器数据取自仓库里的同一份文件。 */
-function snapshot(workspace: unknown, blueprint: unknown): Snapshot {
-  return { workspace: workspace as Workspace, editor: { catalog: catalogFile, blueprint } } as Snapshot;
-}
-const withPlan = (plan: unknown): Snapshot => snapshot({ ...furniture, blueprint: plan }, furnitureFile);
-
-type Reply = (args: Record<string, unknown>) => unknown;
-/** 假装运行在桌面软件里：只替换进程间通信，其余都是真实代码。 */
-function desktop(start: Snapshot, replies: Record<string, Reply> = {}) {
-  vi.stubGlobal("isTauri", true);
-  const calls: [string, Record<string, unknown>][] = [];
-  let epoch = 0;
-  mockIPC((command, args) => {
-    const known = args as Record<string, unknown>;
-    calls.push([command, known]);
-    if (command === "get_snapshot" && !replies[command]) return start;
-    if (command === "restore_recent" && !replies[command]) return { catalog: false, pack: null, problems: [] };
-    if (command === "begin_close_session") return replies[command]?.(known) ?? ++epoch;
-    if (command === "set_unsaved") return replies[command]?.(known) ?? undefined;
-    if (command === "gamepad_state" && !replies[command]) return gamepadViews.idle;
-    if (command === "pad_state" && !replies[command]) return padViews.closed;
-    if (command === "capture_state" && !replies[command]) {
-      return { version: 0, generation: 0, phase: "idle", source: null, error: null, unreleased: false };
-    }
-    if (command === "capture_sources" && !replies[command]) return [];
-    if (command === "gamepad_begin_modal" && !replies[command]) return 1;
-    if (command === "gamepad_end_modal" && !replies[command]) return undefined;
-    if (command === "plugin:event|listen") return 1;
-    if (command === "plugin:event|unlisten") return undefined;
-    const reply = replies[command];
-    if (!reply) throw new Error(`没有预期的命令 ${command}`);
-    return reply(known);
-  }, { shouldMockEvents: true });
-  const quiet = ["set_unsaved", "begin_close_session", "restore_recent"];
-  const files = (name: string) =>
-    !quiet.includes(name) && !/^(gamepad|pad|capture)_/.test(name) && !name.startsWith("plugin:event");
-  return { calls, names: () => calls.map(([name]) => name).filter(files) };
-}
-
-let gamepad: GamepadSession;
-const start = (client: ControllerClient = new DeviceController()) => {
-  gamepad = new GamepadSession(client);
-  const devices = client instanceof DeviceController ? client : undefined;
-  return render(<App gamepad={gamepad} devices={devices} pad={new PadController()} capture={new CaptureController()} />);
-};
-async function show(route: string, client?: ControllerClient) {
-  location.hash = `#/${route}`;
-  start(client);
-  // 等启动时的内容恢复完成。
-  await waitFor(() => {
-    const buttons = screen.queryAllByRole<HTMLButtonElement>("button", { name: /^(打开(?!虚拟手柄)|换一份)/ });
-    expect(buttons.every((b) => !b.disabled)).toBe(true);
-  });
-}
-const goto = async (route: string, title: string) => {
-  location.hash = `#/${route}`;
-  await screen.findByRole("heading", { level: 1, name: title });
+/** 有素材目录，还没有蓝图：铺着的是示意小岛，有俯瞰和地块之分。 */
+const ISLAND = snapshot({ ...furniture, blueprint: null }, null);
+/** 连着采集，还没有收到画面。 */
+const LIVE: CaptureView = {
+  version: 1,
+  generation: 1,
+  phase: "live",
+  source: "directShow",
+  error: null,
+  unreleased: false,
 };
 
-beforeEach(() => {
-  vi.stubGlobal("scrollTo", () => {});
-  vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
-  localStorage.clear();
-  // jsdom 没有 WebGL。
-  vi.spyOn(console, "error").mockImplementation(() => {});
-  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
-});
-afterEach(() => {
-  cleanup();
-  gamepad.dispose();
-  clearMocks();
-  vi.unstubAllGlobals();
-});
+/** 打开桌面软件，默认岛上有四张长椅。`live` 时连着采集，右上角贴着游戏画面；`linked` 时连着设备。 */
+async function boot({ plan = FURNITURE, live = false, linked = false } = {}): Promise<FakeBackend> {
+  const backend = new FakeBackend();
+  backend.replies.get_snapshot = () => plan;
+  if (live) {
+    backend.replies.capture_state = () => LIVE;
+    backend.replies.capture_frame = () => new Promise(() => {});
+  }
+  await start();
+  await screen.findByRole("application");
+  if (linked) await backend.ready();
+  return backend;
+}
+
+// 样式没有载入，逐个检查按钮有没有藏起来只会变慢。
+const button = (name: string | RegExp) => screen.getByRole<HTMLButtonElement>("button", { name, hidden: true });
+/** 停过以后，设备票签上也会写「急停后已停用」，所以从头对起。 */
+const stop = () => screen.getByRole<HTMLButtonElement>("button", { name: /^急停/ });
+/** 岛的画面。焦点在这里时，快捷键归编辑器。 */
+const view = () => screen.getByRole("application");
+/** 用鼠标点过岛：焦点到了编辑器里。 */
+const touchIsland = () => act(() => view().focus());
+const selectAll = () => userEvent.keyboard("{Control>}a{/Control}");
+/** 盖在小图上的按钮，点它就互换。 */
+const flip = () => screen.queryByRole("button", { name: /^让.+做主角$/, hidden: true });
+const expanded = () => (["plan", "picture", "device"] as const).filter((id) => ticket(id).ariaExpanded === "true");
+
+const ESCAPE = { key: "Escape", code: "Escape" };
+
+const question = () => screen.queryByRole("dialog", { name: "岛上有没保存的改动" });
+/** 岛上有没保存的改动，又要换一份蓝图：先弹出询问。 */
+async function ask(): Promise<void> {
+  touchIsland();
+  await selectAll();
+  await userEvent.keyboard("{Delete}");
+  await openLetter("plan");
+  await userEvent.click(button("换一份蓝图"));
+  expect(question()).not.toBeNull();
+}
 
 describe("外壳", () => {
-  it.each(ROUTES.map((r) => [r.title, r.id] as const))("%s：设备未连接，急停不可用", async (title, id) => {
-    location.hash = href(id);
-    start();
-    expect(screen.getByRole("heading", { level: 1 }).textContent).toBe(title);
-    expect(screen.getByRole("link", { current: "page" }).textContent).toBe(title);
-    const stop = screen.getByRole<HTMLButtonElement>("button", { name: /急停/ });
-    expect(stop.disabled).toBe(true);
-    expect(stop.textContent).toContain("未连接");
+  it.each<[string, () => Promise<unknown>, string | null]>([
+    ["岛", async () => {}, null],
+    ["游戏画面", swap, null],
+    ["蓝图", () => openLetter("plan"), "blueprint_rotating_furniture"],
+    ["画面来源", () => openLetter("picture"), "游戏画面"],
+    ["设备", () => openLetter("device"), "输入设备"],
+    ["平面图和材料", () => openSheet("drawing"), "blueprint_rotating_furniture.json"],
+    ["素材目录", () => openSheet("catalog"), "catalog.sample.json"],
+    ["键位", () => openSheet("keys"), "键位"],
+  ])("%s：设备未连接，急停不可用", async (_, go, title) => {
+    desktop(FURNITURE);
+    await start();
+    await go();
+    expect(screen.queryAllByRole("dialog")).toHaveLength(title === null ? 0 : 1);
+    if (title !== null) expect(screen.getByRole("dialog", { name: title })).toBe(letter());
+    expect(stop().disabled).toBe(true);
+    expect(stop().textContent).toContain("未连接");
     expect(within(screen.getByLabelText("设备状态")).getAllByText("未连接")).toHaveLength(2);
   });
 
-  it("首页的功能一览标明虚拟手柄可用，自动建造开发中", () => {
-    location.hash = href("home");
-    start();
-    const status = (name: string) => {
-      const row = screen.getByRole("rowheader", { name }).closest("tr")!;
-      return within(row).getAllByRole("cell").at(-1)!.textContent;
-    };
-    expect(status("虚拟手柄")).toBe("可用");
-    expect(status("自动建造")).toBe("开发中");
+  it.each<[string, () => unknown]>([
+    ["在浏览器里", () => {}],
+    ["没有素材目录时", () => desktop(EMPTY)],
+  ])("%s也一打开就是岛：先铺开示意小岛，小图的位置空着，点它去连画面", async (_, prepare) => {
+    prepare();
+    launch();
+    expect(await screen.findByText(/^地形是示意的/)).toBeTruthy();
+    expect(lead()).toBe("island");
+    expect(letter()).toBeNull();
+    expect(flip()).toBeNull();
+    await userEvent.click(button(/^贴邮票处/));
+    expect(screen.getByRole("dialog", { name: "游戏画面" })).toBe(letter());
+    expect(expanded()).toEqual(["picture"]);
   });
 
-  it("未知地址回到首页，换页后焦点落在标题", async () => {
-    location.hash = "#/nowhere";
-    start();
-    expect(screen.getByRole("heading", { level: 1 }).textContent).toBe("首页");
-    location.hash = "#/build";
-    const heading = await screen.findByRole("heading", { level: 1, name: "自动建造" });
-    await waitFor(() => expect(document.activeElement).toBe(heading));
-  });
-
-  it("主题写到根节点并记住选择", async () => {
-    location.hash = "#/settings";
-    start();
-    expect(document.documentElement.dataset.theme).toBe("dark");
-    await userEvent.click(screen.getByRole("radio", { name: "浅色" }));
-    expect(document.documentElement.dataset.theme).toBe("light");
-    cleanup();
-    start();
-    expect(screen.getByRole<HTMLInputElement>("radio", { name: "浅色" }).checked).toBe(true);
-  });
-});
-
-describe("打开文件", () => {
-  it("浏览器中禁用并说明原因", () => {
-    location.hash = "#/blueprints";
-    start();
-    expect(screen.getByRole<HTMLButtonElement>("button", { name: "打开蓝图" }).disabled).toBe(true);
-    expect(screen.getByText(/需要桌面软件/)).toBeTruthy();
-  });
-
-  it("成功后显示材料数量和校验结论", async () => {
-    const { names } = desktop(EMPTY, { open_blueprint: () => ({ status: "opened", snapshot: GROUND }) });
-    await show("blueprints");
-    await userEvent.click(screen.getByRole("button", { name: "打开蓝图" }));
-    expect(await screen.findByText("没有发现错误")).toBeTruthy();
-    expect(screen.getByText(/不能用于实机施工/)).toBeTruthy();
-    expect(screen.getByRole("row", { name: /blk_brick 100$/ })).toBeTruthy();
-    expect(names().at(-1)).toBe("open_blueprint");
-  });
-
-  it("失败时说明原因，并保留原来的内容", async () => {
-    desktop(FURNITURE, {
-      open_blueprint: () => ({
-        status: "failed",
-        failure: { fileName: "坏文件.json", code: "invalid_json", detail: "$" },
-      }),
+  it.each(["twinjoy", "simulatedTwinjoy"])("上次用过 %s，又只有一个来源可选，也不会自己连接", async (kind) => {
+    localStorage.setItem("pokoloom.gamepad.device", kind);
+    const { calls } = desktop(FURNITURE, {
+      gamepad_ports: () => ["COM3"],
+      capture_sources: () => [{ kind: "obsWindow", items: [{ id: 1, name: "投影" }], failed: false }],
     });
-    await show("blueprints");
-    await userEvent.click(screen.getByRole("button", { name: "换一份蓝图" }));
-    expect(await screen.findByText("不是有效的 JSON 文件")).toBeTruthy();
-    expect(screen.getByText("坏文件.json")).toBeTruthy();
-    expect(screen.getByText("材料数量")).toBeTruthy();
-    expect(screen.getAllByText(furniture.blueprint.fileName).length).toBeGreaterThan(1);
+    await start();
+    await openLetter("picture");
+    expect(await screen.findByText("投影")).toBeTruthy();
+    await swap();
+    await openLetter("device");
+    if (kind === "twinjoy") expect(await screen.findByRole("button", { name: "COM3" })).toBeTruthy();
+    await swap();
+    // 只问过现状，列过有什么可选。
+    const lists = ["gamepad_ports", "capture_sources"];
+    const asked = calls.map(([name]) => name).filter((name) => /^(gamepad|pad|capture)_/.test(name));
+    expect(asked.filter((name) => !name.endsWith("_state") && !lists.includes(name))).toEqual([]);
   });
 
-  it("取消时保留内容，后端出错后可以重试", async () => {
-    let crash = false;
-    desktop(FURNITURE, {
-      open_catalog: () => {
-        if (crash) throw new Error("boom");
-        return { status: "cancelled" };
+  it("自动建造和背包盘点标明开发中，虚拟手柄真的能用", async () => {
+    const backend = await boot({ linked: true });
+    await openLetter("plan");
+    const later = screen.getAllByText("开发中").map((mark) => mark.closest("details")!);
+    expect(later.map((one) => one.querySelector("summary")!.textContent)).toEqual([
+      "自动建造 开发中",
+      "背包盘点 开发中",
+    ]);
+    // 只说明以后能做什么，没有可以按的东西。
+    for (const one of later) expect(one.querySelector("button, input, a")).toBeNull();
+    expect(screen.queryByRole("button", { name: /自动建造|施工|背包/ })).toBeNull();
+    await userEvent.click(button("手柄"));
+    expect(backend.names()).toEqual(["pad_open"]);
+  });
+});
+
+describe("昼夜", () => {
+  const theme = () => document.documentElement.dataset.theme;
+  const sky = () => screen.findByTitle(/^昼夜：/);
+  /** 电脑此刻用的是浅色还是深色，可以中途换。 */
+  function computer(light: boolean) {
+    const listeners = new Set<() => void>();
+    vi.stubGlobal("matchMedia", (query: string) => ({
+      get matches() {
+        return light && query === "(prefers-color-scheme: light)";
       },
-    });
-    await show("materials");
-    const button = screen.getByRole<HTMLButtonElement>("button", { name: "换一份素材目录" });
-    await userEvent.click(button);
-    expect(await screen.findByText(/没有选择文件/)).toBeTruthy();
-    crash = true;
-    await userEvent.click(button);
-    expect(await screen.findByText("桌面后端没有响应")).toBeTruthy();
-    expect(button.disabled).toBe(false);
-    expect(screen.getByRole("region", { name: "素材条目" })).toBeTruthy();
-  });
-
-  it("对话框打开期间不能再开一个", async () => {
-    let finish!: (outcome: unknown) => void;
-    const { names } = desktop(EMPTY, { open_blueprint: () => new Promise((resolve) => (finish = resolve)) });
-    await show("home");
-    await userEvent.click(screen.getByRole("button", { name: "打开蓝图" }));
-    const other = screen.getByRole<HTMLButtonElement>("button", { name: "打开素材目录" });
-    expect(other.disabled).toBe(true);
-    await userEvent.click(other);
-    expect(names()).toEqual(["get_snapshot", "open_blueprint"]);
-    finish({ status: "cancelled" });
-    await waitFor(() => expect(other.disabled).toBe(false));
-  });
-});
-
-describe("校验结果", () => {
-  it("列出全部错误的中文说明和位置", async () => {
-    desktop(withPlan(broken));
-    await show("blueprints");
-    const { check } = broken as unknown as BlueprintView;
-    if (check.state !== "checked") throw new Error("样例应已校验");
-    expect(check.errorCount).toBeGreaterThan(2);
-    expect(screen.getByText(`发现 ${check.errorCount} 处错误`)).toBeTruthy();
-    expect(screen.getByText("两处占用同一格")).toBeTruthy();
-    expect(screen.getByText("素材目录里没有这个物件")).toBeTruthy();
-    expect(screen.getByText("物件 1，涂装 1")).toBeTruthy();
-    expect(screen.queryByText(/未收录/)).toBeNull();
-    expect(screen.getByText(/数量仅供参考/)).toBeTruthy();
-    expect(screen.queryByText("没有发现错误")).toBeNull();
-  });
-
-  it("目录不匹配或未打开时，不说没有错误", async () => {
-    desktop(withPlan(mismatched));
-    await show("blueprints");
-    expect(screen.getByText("未完整校验")).toBeTruthy();
-    expect(screen.queryByText("没有发现错误")).toBeNull();
-    expect(screen.getAllByText("未知").length).toBe(4);
-    cleanup();
-
-    desktop(snapshot(unchecked, null));
-    await show("blueprints");
-    expect(screen.getByText("尚未校验")).toBeTruthy();
-    expect(screen.queryByText("没有发现错误")).toBeNull();
-    expect(screen.getByRole("button", { name: "打开素材目录" })).toBeTruthy();
-  });
-
-  it("极大的数量不丢精度，极大的范围能画出来", async () => {
-    const plan = structuredClone(ground.blueprint) as unknown as BlueprintView;
-    plan.materials[0]!.quantity = "79228162458924105385300197375";
-    plan.bounds.size = [4294967295, 4294967295, 1];
-    plan.parts[0]!.size = [4294967295, 4294967295, 1];
-    desktop(withPlan(plan));
-    await show("blueprints");
-    expect(screen.getByText("79,228,162,458,924,105,385,300,197,375")).toBeTruthy();
-    expect(screen.getByRole("img", { name: /第 0 层/ })).toBeTruthy();
-  });
-
-  it("按高度分层显示", async () => {
-    const plan = structuredClone(furniture.blueprint) as unknown as BlueprintView;
-    plan.bounds.size[1] = 3;
-    plan.parts[0]!.min[1] = 2;
-    desktop(withPlan(plan));
-    await show("blueprints");
-    expect(screen.getByRole("img", { name: "第 0 层平面图，本层有 3 处摆放" })).toBeTruthy();
-    fireEvent.change(screen.getByRole("slider", { name: "高度层 y" }), { target: { value: "2" } });
-    expect(screen.getByRole("img", { name: "第 2 层平面图，本层有 1 处摆放" })).toBeTruthy();
-  });
-});
-
-it("按名称或编号查找素材", async () => {
-  desktop(FURNITURE);
-  await show("materials");
-  const total = furniture.catalog.entries.length;
-  expect(screen.getByText(`${total} 个结果`)).toBeTruthy();
-  await userEvent.type(screen.getByRole("searchbox"), "FURN_bench");
-  expect(screen.getByText("1 个结果")).toBeTruthy();
-  await userEvent.type(screen.getByRole("searchbox"), "不存在");
-  expect(screen.getByText(/没有符合条件/)).toBeTruthy();
-});
-
-it("按分类筛选素材", async () => {
-  desktop(FURNITURE);
-  await show("materials");
-  const { entries } = furniture.catalog;
-  const wanted = entries.filter((e) => e.category === entries[0]!.category);
-  expect(wanted.length).toBeLessThan(entries.length);
-  await userEvent.selectOptions(screen.getByRole("combobox", { name: "分类" }), entries[0]!.category);
-  expect(screen.getByText(`${wanted.length} 个结果`)).toBeTruthy();
-});
-
-describe("素材包图标", () => {
-  const manifest = {
-    schema_version: "resourcepack/0.1",
-    name: "测试图标",
-    asset_key_pattern: "test:item/{id}",
-    icon_path_template: "icons/{id:04d}.png",
-  };
-  /** 只有文件头的 PNG：jsdom 不解码图片。 */
-  const png = Uint8Array.of(137, 80, 78, 71, 13, 10, 26, 10, 0, 0, 0, 13, 73, 72, 68, 82, 0, 0, 0, 8, 0, 0, 0, 8);
-  const total = 3000;
-  const many = snapshot(
-    {
-      catalog: {
-        ...furniture.catalog,
-        entries: Array.from({ length: total }, (_, i) => ({
-          ...furniture.catalog.entries[0]!,
-          id: String(i + 1),
-          assetKey: `test:item/${i + 1}`,
-          name: `奖杯`,
-        })),
-      },
-      blueprint: null,
-    },
-    null,
-  );
-  const read = ({ path }: Record<string, unknown>) => {
-    if (path === "pack.json") return new TextEncoder().encode(JSON.stringify(manifest)).buffer;
-    if (path === "icons/0002.png") throw "file_not_found";
-    return png.buffer;
-  };
-  const live = new Set<string>();
+      addEventListener: (_: string, run: () => void) => listeners.add(run),
+      removeEventListener: (_: string, run: () => void) => listeners.delete(run),
+    }));
+    return (next: boolean) =>
+      act(() => {
+        light = next;
+        for (const run of [...listeners]) run();
+      });
+  }
+  // 根节点不随界面卸载，上一次写的要先清掉。
   beforeEach(() => {
-    live.clear();
-    let next = 0;
-    vi.stubGlobal(
-      "URL",
-      class extends URL {
-        static override createObjectURL = () => {
-          const url = `blob:test/${next++}`;
-          live.add(url);
-          return url;
+    delete document.documentElement.dataset.theme;
+  });
+
+  it("默认跟随系统，系统换了也跟着换", async () => {
+    const change = computer(true);
+    launch();
+    expect((await sky()).textContent).toBe("随系统");
+    expect(theme()).toBe("light");
+    change(false);
+    expect(theme()).toBe("dark");
+    change(true);
+    expect(theme()).toBe("light");
+  });
+
+  it("在岛的右侧换：写到根节点并记住，之后不再跟随系统", async () => {
+    const change = computer(false);
+    launch();
+    expect(theme()).toBe("dark");
+    // 先换成与系统相反的，一按就看得出变化。
+    await userEvent.click(await sky());
+    expect((await sky()).textContent).toBe("白天");
+    expect(theme()).toBe("light");
+    cleanup();
+    delete document.documentElement.dataset.theme;
+
+    launch();
+    expect((await sky()).textContent).toBe("白天");
+    expect(theme()).toBe("light");
+    await userEvent.click(await sky());
+    expect((await sky()).textContent).toBe("夜晚");
+    expect(theme()).toBe("dark");
+    change(true);
+    expect(theme()).toBe("dark");
+    change(false);
+    await userEvent.click(await sky());
+    expect((await sky()).textContent).toBe("随系统");
+    change(true);
+    expect(theme()).toBe("light");
+  });
+});
+
+describe("互换", () => {
+  it("按 F 或点小图，岛和游戏画面互换", async () => {
+    await boot({ live: true });
+    expect(lead()).toBe("island");
+    await userEvent.keyboard("f");
+    expect(lead()).toBe("game");
+    // 大写锁定开着也一样。
+    await userEvent.keyboard("F");
+    expect(lead()).toBe("island");
+    await userEvent.click(button("让游戏画面做主角"));
+    expect(lead()).toBe("game");
+    await userEvent.click(button("让blueprint_rotating_furniture做主角"));
+    expect(lead()).toBe("island");
+  });
+
+  it("用键盘按小图，焦点跟到新的小图上，再按一次就换回来；用鼠标点时焦点不留在小图上", async () => {
+    await boot({ live: true });
+    act(() => flip()!.focus());
+    for (const next of ["game", "island", "game"]) {
+      await userEvent.keyboard("{Enter}");
+      expect(lead()).toBe(next);
+      await waitFor(() => expect(document.activeElement).toBe(flip()));
+    }
+    // 焦点留在小图上的话，快捷键就到不了编辑器。
+    await userEvent.click(flip()!);
+    await act(() => new Promise((done) => requestAnimationFrame(done)));
+    expect(lead()).toBe("island");
+    expect(document.activeElement).toBe(document.body);
+  });
+
+  it.each<[string, KeyboardEventInit]>([
+    ["Ctrl+F", { ctrlKey: true }],
+    ["Alt+F", { altKey: true }],
+    ["Win+F", { metaKey: true }],
+    ["按住 F 不放时重复发出的键", { repeat: true }],
+  ])("%s不互换", async (_, init) => {
+    desktop(FURNITURE);
+    await start();
+    fireEvent.keyDown(document.body, { key: "f", ...init });
+    expect(lead()).toBe("island");
+    fireEvent.keyDown(document.body, { key: "f" });
+    expect(lead()).toBe("game");
+  });
+
+  it("在输入框里打字、正在选新键位时，F 是普通的字", async () => {
+    await boot();
+    const find = screen.getByRole<HTMLInputElement>("searchbox", { name: "查找物件" });
+    await userEvent.type(find, "furn F");
+    expect(find.value).toBe("furn F");
+    const sheet = await openSheet("catalog");
+    const field = within(sheet).getByRole<HTMLInputElement>("searchbox");
+    await userEvent.type(field, "furn F");
+    expect(field.value).toBe("furn F");
+    expect(lead()).toBe("island");
+
+    await openSheet("keys");
+    await userEvent.click(button(/^A：/));
+    await userEvent.keyboard("[KeyF]");
+    expect(lead()).toBe("island");
+    expect(screen.getByText(/^F 正用来按/)).toBeTruthy();
+  });
+
+  it("正在询问没保存的改动时不互换，问完就可以", async () => {
+    await boot();
+    await ask();
+    await userEvent.keyboard("f");
+    expect(lead()).toBe("island");
+    await userEvent.click(button("返回"));
+    await userEvent.keyboard("f");
+    expect(lead()).toBe("game");
+  });
+
+  it("两张画面都不重建：规划、撤销记录和打开的信纸都还在", async () => {
+    await boot({ live: true });
+    const [island, game] = [view(), screen.getByRole("img", { name: "主机画面" })];
+    touchIsland();
+    await selectAll();
+    await userEvent.keyboard("{Delete}");
+    const paper = await openLetter("device");
+    for (const next of ["game", "island"]) {
+      await swap();
+      expect(lead()).toBe(next);
+      expect(view()).toBe(island);
+      expect(screen.getByRole("img", { name: "主机画面" })).toBe(game);
+      expect(letter()).toBe(paper);
+      expect(screen.getByText("还没放东西")).toBeTruthy();
+    }
+    await userEvent.click(button("撤销"));
+    expect(screen.getByText("4 件")).toBeTruthy();
+  });
+
+  it("收起小图后点不到互换，F 仍能换；岛和游戏各记各的", async () => {
+    await boot({ live: true });
+    await userEvent.click(button("收起游戏画面的小图"));
+    expect(flip()).toBeNull();
+    expect(button("拿出游戏画面的小图")).toBeTruthy();
+    await swap();
+    expect(lead()).toBe("game");
+    // 岛的小图没有收起过。
+    expect(flip()).not.toBeNull();
+    expect(screen.queryByRole("button", { name: /^拿出/ })).toBeNull();
+    await swap();
+    expect(lead()).toBe("island");
+    expect(flip()).toBeNull();
+    await userEvent.click(button("拿出游戏画面的小图"));
+    await userEvent.click(button("让游戏画面做主角"));
+    expect(lead()).toBe("game");
+  });
+
+  describe("动画还没播完时", () => {
+    afterEach(() => {
+      Reflect.deleteProperty(Element.prototype, "animate");
+    });
+    /** jsdom 没有动画。这里的一直播着，直到测试让它们播完；取消时和浏览器一样，`finished` 不会兑现。 */
+    function slowMotion() {
+      const playing = new Set<() => void>();
+      const animate = () => {
+        const { promise: finished, resolve, reject } = Promise.withResolvers<void>();
+        playing.add(resolve);
+        const cancel = () => {
+          playing.delete(resolve);
+          reject(new DOMException("取消了", "AbortError"));
         };
-        static override revokeObjectURL = (url: string) => void live.delete(url);
-      },
-    );
-  });
-  const images = () => [...document.querySelectorAll<HTMLImageElement>(".pl-app-entries img")];
-  const region = () => screen.getByRole("region", { name: "素材条目" });
+        return { finished, cancel };
+      };
+      Object.defineProperty(Element.prototype, "animate", { configurable: true, value: animate });
+      return () =>
+        act(async () => {
+          for (const finish of playing) finish();
+        });
+    }
 
-  it("恢复上次的素材包，只读取看得见的图标，停用后全部释放", async () => {
-    const { calls, names } = desktop(many, {
-      restore_recent: () => ({ pack: 3, problems: [] }),
-      read_asset_pack_file: read,
-      close_asset_pack: () => undefined,
+    it.each([
+      [5, "game", "让blueprint_rotating_furniture做主角"],
+      [6, "island", "让游戏画面做主角"],
+    ])("接着按，一共 %i 次 F，也停在该停的那一边", async (times, last, small) => {
+      await boot({ live: true });
+      const finish = slowMotion();
+      await userEvent.keyboard("f".repeat(times));
+      expect(document.querySelectorAll("[data-moving]")).toHaveLength(2);
+      await finish();
+      expect(document.querySelectorAll("[data-moving]")).toHaveLength(0);
+      expect(lead()).toBe(last);
+      expect(flip()!.getAttribute("aria-label")).toBe(small);
     });
-    await show("materials");
-    await waitFor(() => expect(images().length).toBeGreaterThan(5));
-    expect(screen.getByText("测试图标")).toBeTruthy();
-    const reads = () => calls.filter(([name]) => name === "read_asset_pack_file");
-    expect(reads().every(([, args]) => args.pack === 3)).toBe(true);
-    expect(reads().length).toBeLessThan(30);
-    expect(screen.getAllByRole("row").length).toBeLessThan(40);
+  });
+});
 
-    region().scrollTop = 53 * 2000;
-    fireEvent.scroll(region());
-    expect(screen.getByText("2001")).toBeTruthy();
-    await waitFor(() => expect(reads().some(([, args]) => args.path === "icons/2001.png")).toBe(true));
-    expect(reads().length).toBeLessThan(60);
-
-    await userEvent.click(screen.getByRole("button", { name: "停用素材包" }));
-    await waitFor(() => expect(images()).toHaveLength(0));
-    expect(live.size).toBe(0);
-    expect(names()).toContain("close_asset_pack");
+describe("信纸", () => {
+  it("同一时间只开一张：点别的票签换一张，再点同一枚就收起", async () => {
+    desktop(FURNITURE);
+    await start();
+    await userEvent.click(ticket("plan"));
+    expect(expanded()).toEqual(["plan"]);
+    await userEvent.click(ticket("device"));
+    expect(expanded()).toEqual(["device"]);
+    expect(screen.getAllByRole("dialog")).toEqual([letter()]);
+    expect(screen.getByRole("dialog", { name: "输入设备" })).toBeTruthy();
+    expect(letter()!.contains(document.activeElement)).toBe(true);
+    await userEvent.click(ticket("device"));
+    expect(expanded()).toEqual([]);
+    expect(letter()).toBeNull();
   });
 
-  it("在素材页与沙盘之间切换时，慢盘在途图标读取不会叠加超过 6 个，并传入 2 MiB 上限", async () => {
-    let inflight = 0;
-    let peak = 0;
-    const iconLimits: unknown[] = [];
-    const pending: (() => void)[] = [];
-    const slowRead = ({ path, maxBytes }: Record<string, unknown>) => {
-      if (path === "pack.json") return new TextEncoder().encode(JSON.stringify(manifest)).buffer;
-      iconLimits.push(maxBytes);
-      inflight++;
-      peak = Math.max(peak, inflight);
-      return new Promise<ArrayBuffer>((done) =>
-        pending.push(() => {
-          inflight--;
-          done(png.buffer);
-        }),
-      );
-    };
-    const manyWithEditor: Snapshot = {
-      ...many,
-      editor: {
-        ...many.editor,
-        catalog: {
-          ...catalogFile,
-          placeables: catalogFile.placeables.map((p, i) => ({ ...p, asset_key: `test:item/${i + 1}` })),
-        } as Snapshot["editor"]["catalog"],
-      },
-    };
-    desktop(manyWithEditor, {
-      restore_recent: () => ({ pack: 3, problems: [] }),
-      read_asset_pack_file: slowRead,
-    });
-    try {
-      await show("materials");
-      await waitFor(() => expect(inflight).toBe(6));
-      // 6 个慢读仍在途时切到首页再切回素材页，以及切到沙盘，全局在途总数始终不超过 6。
-      await goto("home", "首页");
-      await goto("materials", "素材与背包");
-      await goto("island", "岛屿沙盘");
-      await waitFor(() => expect(document.querySelector(".pl-island")).toBeTruthy());
-      await new Promise((done) => setTimeout(done, 50));
-      expect(peak).toBeLessThanOrEqual(6);
-      expect(iconLimits.length).toBeGreaterThan(0);
-      expect(iconLimits.every((limit) => limit === 2 * 1024 * 1024)).toBe(true);
-    } finally {
-      while (pending.length > 0) {
-        pending.shift()!();
-        await new Promise((done) => setTimeout(done, 0));
-      }
+  it.each<[string, () => Promise<HTMLElement>, "plan" | "picture" | "device"]>([
+    ["蓝图", () => openLetter("plan"), "plan"],
+    ["画面来源", () => openLetter("picture"), "picture"],
+    ["设备", () => openLetter("device"), "device"],
+    ["平面图和材料", () => openSheet("drawing"), "plan"],
+    ["素材目录", () => openSheet("catalog"), "plan"],
+    ["键位", () => openSheet("keys"), "device"],
+  ])("%s：打开时焦点跟进去，「收起」和 Esc 都能关，关掉后回到票签", async (_, go, from) => {
+    desktop(FURNITURE);
+    await start();
+    for (const close of [closeLetter, () => userEvent.keyboard("{Escape}")]) {
+      const paper = await go();
+      expect(paper.contains(document.activeElement)).toBe(true);
+      await close();
+      expect(letter()).toBeNull();
+      expect(document.activeElement).toBe(ticket(from));
     }
   });
 
-  it("后端返回 file_too_large 时视为永久不可用，反复滚回不再重复读取", async () => {
-    let hugeReads = 0;
-    desktop(many, {
-      restore_recent: () => ({ pack: 3, problems: [] }),
-      read_asset_pack_file: ({ path }) => {
-        if (path === "pack.json") return new TextEncoder().encode(JSON.stringify(manifest)).buffer;
-        if (path === "icons/0001.png") {
-          hugeReads++;
-          throw "file_too_large";
-        }
-        return png.buffer;
-      },
-    });
-    await show("materials");
-    await waitFor(() => expect(hugeReads).toBe(1));
-    // 滚远再滚回：若是临时错误会最多重试 3 次；永久超限只读 1 次。
-    region().scrollTop = 53 * 2000;
-    fireEvent.scroll(region());
-    await waitFor(() => expect(screen.getByText("2001")).toBeTruthy());
-    region().scrollTop = 0;
-    fireEvent.scroll(region());
-    await waitFor(() => expect(screen.getByText("1")).toBeTruthy());
-    await new Promise((done) => setTimeout(done, 50));
-    expect(hugeReads).toBe(1);
+  it("从别处打开的，关掉后回到那里；那里已经没有了，就回到票签", async () => {
+    await boot();
+    const [slot, pad] = [button(/^贴邮票处/), button("手柄")];
+    for (const opener of [slot, pad]) {
+      await userEvent.click(opener);
+      expect(letter()!.contains(document.activeElement)).toBe(true);
+      await userEvent.keyboard("{Escape}");
+      expect(letter()).toBeNull();
+      expect(document.activeElement).toBe(opener);
+    }
+    await userEvent.click(slot);
+    await act(() => emit("capture", LIVE));
+    expect(slot.isConnected).toBe(false);
+    await closeLetter();
+    expect(document.activeElement).toBe(ticket("picture"));
   });
 
-  const lost = { kind: "pack", failure: { fileName: "我的图标", code: "pack_not_readable", detail: "" } };
-  const chooser = () => screen.getByRole<HTMLButtonElement>("button", { name: "选择素材包文件夹" });
-  const bad = (text: string) => () => new TextEncoder().encode(text).buffer;
-
-  it("上次的素材包不在时，首页说明原因；取消选择后提示和入口还在；可以不再使用", async () => {
-    const { names } = desktop(FURNITURE, {
-      restore_recent: () => ({ pack: null, problems: [lost] }),
-      open_asset_pack: () => null,
-      close_asset_pack: () => undefined,
-    });
-    await show("home");
-    expect(await screen.findByText("素材包文件夹打不开")).toBeTruthy();
-    expect(screen.getByText("我的图标")).toBeTruthy();
-    await userEvent.click(chooser());
-    await waitFor(() => expect(names()).toContain("open_asset_pack"));
-    await waitFor(() => expect(chooser().disabled).toBe(false));
-    expect(screen.getByText("素材包文件夹打不开")).toBeTruthy();
-
-    await userEvent.click(screen.getByRole("button", { name: "不再使用上次的素材包" }));
-    await waitFor(() => expect(screen.queryByText("素材包文件夹打不开")).toBeNull());
-    expect(names()).toContain("close_asset_pack");
-    await goto("materials", "素材与背包");
-    expect(screen.queryByRole("button", { name: /不再使用|停用/ })).toBeNull();
-  });
-
-  it("首页上的操作命令本身失败时也有提示，入口还在", async () => {
-    const broken = () => {
-      throw new Error("内部错误");
-    };
-    desktop(FURNITURE, {
-      restore_recent: () => ({ pack: null, problems: [lost] }),
-      open_asset_pack: broken,
-      close_asset_pack: broken,
-    });
-    await show("home");
-    await userEvent.click(await screen.findByRole("button", { name: "选择素材包文件夹" }));
-    expect(await screen.findByText("桌面后端没有响应")).toBeTruthy();
-    await userEvent.click(screen.getByRole("button", { name: "不再使用上次的素材包" }));
-    await waitFor(() => expect(chooser().disabled).toBe(false));
-    expect(screen.getByText("桌面后端没有响应")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "不再使用上次的素材包" })).toBeTruthy();
-  });
-
-  it("恢复命令本身失败时照常启动，并在首页提示", async () => {
-    const { names } = desktop(FURNITURE, {
-      restore_recent: () => {
-        throw new Error("内部错误");
-      },
-      close_asset_pack: () => undefined,
-    });
-    await show("home");
-    expect(await screen.findByText(/没有恢复上次打开的内容/)).toBeTruthy();
-    expect(screen.getAllByText(furniture.catalog.fileName).length).toBeGreaterThan(0);
-    await userEvent.click(screen.getByRole("button", { name: "不再使用上次的素材包" }));
-    await waitFor(() => expect(screen.queryByText(/没有恢复上次打开的内容/)).toBeNull());
-    expect(names()).toContain("close_asset_pack");
-  });
-
-  it("上次的位置迟迟没有响应时，界面照常可用；手动选的不会被晚到的结果盖住", async () => {
-    let finish = (_: unknown) => {};
-    const { calls } = desktop(EMPTY, {
-      restore_recent: () => new Promise((done) => (finish = done)),
-      open_asset_pack: () => 9,
-      keep_asset_pack: () => undefined,
-      read_asset_pack_file: read,
-      open_catalog: () => ({ status: "opened", snapshot: many }),
-    });
-    await show("materials");
-    expect(screen.getByText(/正在打开上次的素材目录/)).toBeTruthy();
-    await userEvent.click(screen.getByRole("button", { name: "打开素材目录" }));
-    await userEvent.click(chooser());
-    await waitFor(() => expect(images().length).toBeGreaterThan(5));
-    finish({ pack: 3, problems: [{ ...lost, kind: "catalog" }, lost] });
-    await waitFor(() => expect(screen.queryByText(/正在打开上次/)).toBeNull());
-    expect(screen.queryByText("素材包文件夹打不开")).toBeNull();
-    expect(images().length).toBeGreaterThan(5);
-    const reads = calls.filter(([name]) => name === "read_asset_pack_file");
-    expect(reads.every(([, args]) => args.pack === 9)).toBe(true);
-  });
-
-  it("晚到的素材目录会显示出来", async () => {
-    let finish = (_: unknown) => {};
-    let now = EMPTY;
-    desktop(EMPTY, {
-      restore_recent: () => new Promise((done) => (finish = done)),
-      get_snapshot: () => now,
-    });
-    await show("materials");
-    now = FURNITURE;
-    finish({ catalog: true, pack: null, problems: [] });
-    expect(await screen.findByText(`${furniture.catalog.entries.length} 个结果`)).toBeTruthy();
-  });
-
-  it("慢盘启动时用户已手动打开目录并修改规划，晚到的恢复不得重新取快照或重置编辑器", async () => {
-    let finish = (_: unknown) => {};
-    let now = EMPTY;
-    const { calls } = desktop(EMPTY, {
-      restore_recent: () => new Promise((done) => (finish = done)),
-      get_snapshot: () => now,
-      open_catalog: () => {
-        now = FURNITURE;
-        return { status: "opened", snapshot: FURNITURE };
-      },
-    });
-    await show("materials");
-    await userEvent.click(screen.getByRole("button", { name: "打开素材目录" }));
-    await goto("island", "岛屿沙盘");
-    await waitFor(() => expect(document.querySelector(".pl-island")).toBeTruthy());
-    const island = document.querySelector(".pl-island")!;
-    fireEvent.keyDown(island, { key: "a", ctrlKey: true });
-    fireEvent.keyDown(island, { key: "Delete" });
-    expect(island.querySelector(".pl-status")!.textContent).toContain("0 个物件");
-    expect(screen.getByText("有未保存的改动")).toBeTruthy();
-
-    const snapshotCallsBefore = calls.filter(([name]) => name === "get_snapshot").length;
-    finish({ catalog: true, pack: null, problems: [] });
-    await new Promise((done) => setTimeout(done, 50));
-
-    expect(calls.filter(([name]) => name === "get_snapshot")).toHaveLength(snapshotCallsBefore);
-    expect(document.querySelector(".pl-island .pl-status")!.textContent).toContain("0 个物件");
-    expect(screen.getByText("有未保存的改动")).toBeTruthy();
-  });
-
-  it("旧素材包清单还在读取时用户换了包，晚到的旧包不得盖住新选的", async () => {
-    let finishOldManifest: ((buf: ArrayBuffer) => void) | null = null;
-    const oldManifest = { ...manifest, name: "旧素材包" };
-    const newManifest = { ...manifest, name: "新素材包" };
-    const { calls } = desktop(many, {
-      restore_recent: () => ({ catalog: false, pack: 3, problems: [] }),
-      open_asset_pack: () => 4,
-      keep_asset_pack: () => undefined,
-      read_asset_pack_file: (args) => {
-        if (args.pack === 3 && args.path === "pack.json") {
-          return new Promise<ArrayBuffer>((done) => {
-            finishOldManifest = done;
-          });
-        }
-        if (args.pack === 4 && args.path === "pack.json") {
-          return new TextEncoder().encode(JSON.stringify(newManifest)).buffer;
-        }
-        return png.buffer;
-      },
-    });
-    await show("materials");
-    await waitFor(() => expect(finishOldManifest).not.toBeNull());
-
-    await userEvent.click(chooser());
-    expect(await screen.findByText("新素材包")).toBeTruthy();
-    await waitFor(() => expect(images().length).toBeGreaterThan(5));
-
-    finishOldManifest!(new TextEncoder().encode(JSON.stringify(oldManifest)).buffer);
-    await new Promise((done) => setTimeout(done, 50));
-
-    expect(screen.getByText("新素材包")).toBeTruthy();
-    expect(screen.queryByText("旧素材包")).toBeNull();
-    const oldIconReads = calls.filter(
-      ([name, args]) => name === "read_asset_pack_file" && args.pack === 3 && args.path !== "pack.json",
-    );
-    expect(oldIconReads).toHaveLength(0);
-  });
-
-  it.each([
-    ["不是 JSON", "{", /不是有效的 JSON/],
-    ["版本不支持", JSON.stringify({ ...manifest, schema_version: "resourcepack/9" }), /版本不受支持/],
-    ["模板不合法", JSON.stringify({ ...manifest, icon_path_template: "../{id}.png" }), /或 \.\. 目录/],
-    ["没有清单", null, /文件夹里没有 pack\.json/],
-  ])("选中的文件夹%s时说明原因，保留并继续使用原来的素材包，不记住新的", async (_, text, reason) => {
-    const { calls, names } = desktop(many, {
-      restore_recent: () => ({ pack: 3, problems: [] }),
-      open_asset_pack: () => 4,
-      read_asset_pack_file: (args) => {
-        if (args.pack !== 4) return read(args);
-        if (text === null) throw "file_not_found";
-        return bad(text)();
-      },
-    });
-    await show("materials");
-    await waitFor(() => expect(images().length).toBeGreaterThan(5));
-    await userEvent.click(screen.getByRole("button", { name: "换一个素材包" }));
-    expect(await screen.findByText(reason)).toBeTruthy();
-    expect(screen.getByText(/仍使用原来的素材包/)).toBeTruthy();
-    expect(screen.getByText("测试图标")).toBeTruthy();
-    expect(images().length).toBeGreaterThan(5);
-    expect(names()).not.toContain("keep_asset_pack");
-    const used = calls.filter(([name, args]) => name === "read_asset_pack_file" && args.pack === 4);
-    expect(used.map(([, args]) => args.path)).toEqual(["pack.json"]);
-  });
-
-  it("选对之后才记住新的素材包", async () => {
-    const { calls } = desktop(many, {
-      open_asset_pack: () => 4,
-      keep_asset_pack: () => undefined,
-      read_asset_pack_file: read,
-    });
-    await show("materials");
-    await userEvent.click(chooser());
-    await waitFor(() => expect(images().length).toBeGreaterThan(5));
-    expect(calls).toContainEqual(["keep_asset_pack", { pack: 4 }]);
-  });
-
-  it("记住的素材包后来变坏时，启动后在首页说明，可以不再使用", async () => {
-    const { names } = desktop(FURNITURE, {
-      restore_recent: () => ({ pack: 3, problems: [] }),
-      read_asset_pack_file: bad("[]"),
-      close_asset_pack: () => undefined,
-    });
-    await show("home");
-    expect(await screen.findByText(/版本不受支持/)).toBeTruthy();
-    await userEvent.click(screen.getByRole("button", { name: "不再使用上次的素材包" }));
-    await waitFor(() => expect(screen.queryByText(/版本不受支持/)).toBeNull());
-    expect(names()).toContain("close_asset_pack");
+  it("大信纸开着时，看得出是从哪枚票签来的；票签不算展开，点它翻回自己那张", async () => {
+    desktop(FURNITURE);
+    await start();
+    await openSheet("drawing");
+    const raised = () => [...document.querySelectorAll("[data-open] > [data-ticket]")];
+    expect(raised()).toEqual([ticket("plan")]);
+    expect(expanded()).toEqual([]);
+    await userEvent.click(ticket("plan"));
+    expect(raised()).toEqual([ticket("plan")]);
+    expect(expanded()).toEqual(["plan"]);
+    expect(screen.getAllByRole("dialog")).toEqual([letter()]);
+    expect(screen.getByRole("dialog", { name: "blueprint_rotating_furniture" })).toBeTruthy();
   });
 });
 
-describe("岛屿沙盘", () => {
-  const editor = () => document.querySelector(".pl-island")!;
-  const pieces = () => editor().querySelector(".pl-status")!.textContent;
-  const dialog = () => screen.queryByRole("dialog", { name: "沙盘里有没保存的改动" });
-  /** 删掉全部四张长椅，留下未保存的改动。 */
-  async function edit() {
-    await waitFor(() => expect(editor()).toBeTruthy());
-    fireEvent.keyDown(editor(), { key: "a", ctrlKey: true });
-    fireEvent.keyDown(editor(), { key: "Delete" });
-    expect(pieces()).toContain("0 个物件");
-    expect(screen.getByText("有未保存的改动")).toBeTruthy();
+describe("Esc", () => {
+  /** 按一下，或按住不放：系统会接连发出同一个键。 */
+  async function escape(repeats = 0): Promise<void> {
+    const down = (repeat: boolean) =>
+      act(async () => void fireEvent.keyDown(document.activeElement!, { ...ESCAPE, repeat }));
+    await down(false);
+    for (let i = 0; i < repeats; i++) await down(true);
+    fireEvent.keyUp(document.activeElement!, ESCAPE);
   }
-  const click = (name: string) => userEvent.click(screen.getByRole("button", { name }));
-  const opened = (next: Snapshot) => () => ({ status: "opened", snapshot: next });
 
-  it("切页后计划、改动和撤销记录都还在，并同步未保存状态", async () => {
-    const { calls } = desktop(FURNITURE);
-    await show("island");
-    await edit();
-    expect(calls.at(-1)).toEqual(["set_unsaved", { epoch: 1, revision: expect.any(Number), unsaved: true }]);
-    await goto("blueprints", "蓝图仓库");
-    expect(screen.getByText(/保存后会更新/)).toBeTruthy();
-    await goto("island", "岛屿沙盘");
-    expect(pieces()).toContain("0 个物件");
-    await click("撤销");
-    expect(pieces()).toContain("4 个物件");
-  });
-
-  it("未保存状态 IPC 失败会重试并显示保守提示", async () => {
-    let attempts = 0;
-    desktop(FURNITURE, {
-      set_unsaved: () => { attempts += 1; throw new Error("断开"); },
-      mark_unsaved_sync_unknown: () => undefined,
+  it.each([
+    ["按一下", 0],
+    ["按住不放", 5],
+  ])("%s只处理一件：先是询问，再是信纸，再是浮窗，最后才轮到编辑器", async (_, repeats) => {
+    const made = vi.spyOn(EditorSession, "island");
+    const backend = await boot({ plan: ISLAND, linked: true });
+    await backend.pushPad({ open: true, grab: "paused", notice: "typing" });
+    // 在一个地块里放了一块，又正拉着一片区域。没有 WebGL 点不到地面，只能直接操作会话。
+    const session = made.mock.results.at(-1)!.value as EditorSession;
+    act(() => session.enterPlot(90, 80));
+    await userEvent.click(button(/blk_brick/));
+    act(() => {
+      session.hover(vec(90, 6, 80));
+      session.apply();
+      session.startArea(vec(88, 6, 80));
     });
-    await show("island");
-    await edit();
-    await waitFor(() => expect(attempts).toBeGreaterThanOrEqual(3), { timeout: 3000 });
-    await waitFor(() => expect(screen.getByText(/未保存状态同步失败/)).toBeTruthy());
+    await openLetter("plan");
+    await userEvent.click(button("打开蓝图"));
+
+    const left = () =>
+      Object.entries({
+        询问: question() !== null,
+        信纸: letter() !== null,
+        浮窗: backend.pad.open,
+        区域: session.state.corner !== null,
+        地块: session.state.plot !== null,
+      }).flatMap(([name, there]) => (there ? [name] : []));
+    backend.replies.pad_close = () => void backend.setPad({ open: false });
+    expect(left()).toEqual(["询问", "信纸", "浮窗", "区域", "地块"]);
+    await escape(repeats);
+    expect(left()).toEqual(["信纸", "浮窗", "区域", "地块"]);
+    // 又点了一下岛。焦点在信纸外面，也先收信纸。
+    touchIsland();
+    await escape(repeats);
+    expect(left()).toEqual(["浮窗", "区域", "地块"]);
+    await escape(repeats);
+    expect(left()).toEqual(["区域", "地块"]);
+    await backend.pushPad({});
+    await escape(repeats);
+    expect(left()).toEqual(["地块"]);
+    await escape(repeats);
+    expect(left()).toEqual([]);
+    expect(backend.sent("pad_close")).toHaveLength(1);
   });
 
-  it("在任何页面打开的内容，沙盘和其他页面都是同一份", async () => {
-    desktop(FURNITURE, { open_blueprint: opened(GROUND) });
-    await show("blueprints");
-    await click("换一份蓝图");
-    await goto("island", "岛屿沙盘");
-    expect(screen.getByText("blueprint_m1_ground_10x10.json")).toBeTruthy();
-    await waitFor(() => expect(pieces()).toContain("100 个物件，范围 10×1×10"));
+  it.each<[string, () => Promise<() => Element | null>]>([
+    [
+      "正在等新键位",
+      async () => {
+        await openSheet("keys");
+        await userEvent.click(button(/^A：/));
+        return () => screen.queryByText(/^请按下给「A」用的键/);
+      },
+    ],
+    [
+      "正在问要不要换键位",
+      async () => {
+        await openSheet("keys");
+        await userEvent.click(button(/^A：/));
+        await userEvent.keyboard("[KeyF]");
+        return () => screen.queryByText(/^F 正用来按/);
+      },
+    ],
+    [
+      "正在确认要不要唤醒主机",
+      async () => {
+        await openLetter("device");
+        await userEvent.click(screen.getByText("设备操作"));
+        await userEvent.click(button("唤醒主机"));
+        return () => screen.queryByRole("group", { name: "确认唤醒主机" });
+      },
+    ],
+  ])("%s时，只取消这一件，信纸还在", async (_, go) => {
+    await boot({ linked: true });
+    const pending = await go();
+    const paper = letter();
+    expect(pending()).not.toBeNull();
+    await escape();
+    expect(pending()).toBeNull();
+    expect(letter()).toBe(paper);
+    await escape();
+    expect(letter()).toBeNull();
+  });
+});
+
+describe("急停", () => {
+  /** 说明结果的地方。没有 WebGL 时，编辑器会另外说明看不到三维画面，那条不算。 */
+  const results = () => screen.getAllByRole("alert").filter((one) => !one.closest(".pl-island"));
+  const never = () => new Promise(() => {});
+
+  it.each<[string, (backend: FakeBackend) => unknown]>([
+    ["什么也没打开", () => {}],
+    ["开着蓝图信纸", () => openLetter("plan")],
+    ["开着画面信纸", () => openLetter("picture")],
+    ["开着设备信纸", () => openLetter("device")],
+    ["铺着平面图", () => openSheet("drawing")],
+    ["铺着素材目录", () => openSheet("catalog")],
+    ["铺着键位图", () => openSheet("keys")],
+    ["正在询问没保存的改动", ask],
+    [
+      "正在打开文件",
+      async (backend) => {
+        backend.replies.open_blueprint = never;
+        await openLetter("plan");
+        await userEvent.click(button("换一份蓝图"));
+        expect(button("正在打开…").disabled).toBe(true);
+      },
+    ],
+    ["游戏画面做主角", swap],
+    ["收起了小图", () => userEvent.click(button("收起游戏画面的小图"))],
+    ["浮窗开着，键盘归主机", (backend) => backend.pushPad({ open: true, grab: "keys" })],
+    ["浮窗开着，键盘归电脑", (backend) => backend.pushPad({ open: true, grab: "paused" })],
+  ])("%s：恰好一个，按一下 Tab 就到，按下就停", async (_, go) => {
+    const backend = await boot({ live: true, linked: true });
+    await go(backend);
+    expect(screen.getAllByRole("button", { name: /急停/ })).toEqual([stop()]);
+    expect(stop().closest("[inert]")).toBeNull();
+    act(() => (document.activeElement as HTMLElement).blur());
+    await userEvent.tab();
+    expect(document.activeElement).toBe(stop());
+    await userEvent.pointer({ keys: "[MouseLeft>]", target: stop() });
+    expect(backend.sent("gamepad_end")).toEqual([{ emergency: true }]);
+    expect(await screen.findByText("急停：固件已处理松键")).toBeTruthy();
+    const [result, ...rest] = results();
+    expect(rest).toEqual([]);
+    expect(result!.textContent).toContain("固件已处理松键");
+    expect(result!.closest("[inert]")).toBeNull();
+  });
+
+  it("上次的内容还没读完，急停已经能用", async () => {
+    const backend = new FakeBackend();
+    backend.replies.get_snapshot = never;
+    launch();
+    await backend.ready();
+    expect(screen.getByText("正在打开上次的岛…")).toBeTruthy();
+    await userEvent.pointer({ keys: "[MouseLeft>]", target: stop() });
+    expect(backend.sent("gamepad_end")).toEqual([{ emergency: true }]);
+  });
+
+  it("正在询问时，除了回答和急停，别的都不能按", async () => {
+    await boot({ linked: true });
+    await ask();
+    const usable = screen.getAllByRole("button").filter((one) => !one.closest("[inert]"));
+    expect(usable).toEqual([stop(), ...within(question()!).getAllByRole("button")]);
+  });
+
+  it("按下就停，不等松开，一次按下只停一次；停了以后还能再按", async () => {
+    const backend = await boot({ linked: true });
+    const user = userEvent.setup();
+    await user.pointer({ keys: "[MouseLeft>]", target: stop() });
+    expect(backend.sent("gamepad_end")).toHaveLength(1);
+    // 等这一次有了结果再松开，多停的一次才看得出来。
+    await waitFor(() => expect(stop().textContent).toContain("可再按"));
+    await user.pointer({ keys: "[/MouseLeft]", target: stop() });
+    expect(backend.sent("gamepad_end")).toHaveLength(1);
+    await user.click(stop());
+    expect(backend.sent("gamepad_end")).toHaveLength(2);
+  });
+
+  it("右键和中键不停", async () => {
+    const backend = await boot({ linked: true });
+    await userEvent.pointer([
+      { keys: "[MouseRight]", target: stop() },
+      { keys: "[MouseMiddle]", target: stop() },
+    ]);
+    expect(backend.names()).toEqual([]);
   });
 
   it.each([
-    ["换目录", "materials", "素材与背包", "换一份素材目录", "open_catalog"],
-    ["换蓝图", "blueprints", "蓝图仓库", "换一份蓝图", "open_blueprint"],
-  ])("%s前先问未保存的改动，返回时什么都不变", async (_, route, title, button, command) => {
-    const { names } = desktop(FURNITURE, { [command]: opened(GROUND) });
-    await show("island");
-    await edit();
-    await goto(route, title);
-    await click(button);
-    expect(dialog()).toBeTruthy();
-    // 顶栏的急停不能跟着页面一起被禁用。
-    expect(screen.getByRole("main").hasAttribute("inert")).toBe(true);
-    expect(screen.getByRole("button", { name: /急停/ }).closest("[inert]")).toBeNull();
-    expect(screen.getByRole("alert").closest("[inert]")).toBeNull();
-    await userEvent.keyboard("{Escape}");
-    expect(dialog()).toBeNull();
-    expect(document.activeElement).toBe(screen.getByRole("button", { name: button }));
-    expect(names()).toEqual(["get_snapshot"]);
-    await click(button);
-    await click("不保存");
-    expect(names()).toEqual(["get_snapshot", command]);
-    await goto("island", "岛屿沙盘");
-    await waitFor(() => expect(pieces()).toContain("100 个物件"));
-    expect(screen.queryByText("有未保存的改动")).toBeNull();
+    ["回车", "{Enter}"],
+    ["空格", " "],
+  ])("用键盘按%s也能停", async (_, key) => {
+    const backend = await boot({ linked: true });
+    await userEvent.tab();
+    await userEvent.keyboard(key);
+    expect(backend.sent("gamepad_end")).toEqual([{ emergency: true }]);
   });
 
-  it("选了不保存但取消选文件时，改动仍在", async () => {
-    desktop(FURNITURE, { open_blueprint: () => ({ status: "cancelled" }) });
-    await show("island");
-    await edit();
-    await click("打开");
-    await click("不保存");
-    await waitFor(() => expect(dialog()).toBeNull());
-    expect(pieces()).toContain("0 个物件");
-    expect(screen.getByText("有未保存的改动")).toBeTruthy();
+  it.each<[string, () => unknown, RegExp]>([
+    ["固件回报已松键", () => "firmwareProcessed", /固件已处理松键.*请看游戏画面确认/],
+    ["只写出了指令", () => "hostWritten", /固件没有回应.*不能确定按键已松开/],
+    ["没能确认", () => "unconfirmed", /无法确认是否松键.*请立即断开设备电源/],
+    ["后端报错", () => Promise.reject("internal"), /无法确认是否松键.*请立即断开设备电源/],
+    ["设备还没打开过", () => null, /连接已取消.*没有发送过任何按键/],
+  ])("%s，如实说明；等待回应时不说已经松开", async (_, answer, words) => {
+    const backend = await boot({ linked: true });
+    const { promise, resolve } = Promise.withResolvers<void>();
+    backend.replies.gamepad_ended = () => promise.then(answer);
+    await userEvent.click(stop());
+    expect(stop().textContent).toContain("正在发送");
+    expect(results()).toHaveLength(1);
+    expect(results()[0]!.textContent).toMatch(/^急停：正在等待设备回应.*还不能确定按键已松开/);
+    await act(async () => resolve());
+    expect(results()).toHaveLength(1);
+    expect(results()[0]!.textContent).toMatch(words);
   });
 
-  it("新建前询问，保存失败留在提示里，保存成功后才继续", async () => {
-    let denied = true;
-    const failure = { fileName: "计划.json", code: "file_write_denied", detail: "os error 5" };
-    const { names } = desktop(FURNITURE, {
-      save_blueprint: () =>
-        denied ? { status: "failed", failure } : { status: "saved", workspace: GROUND.workspace },
-      close_blueprint: () => snapshot({ ...furniture, blueprint: null }, null),
-    });
-    await show("island");
-    await edit();
-    fireEvent.submit(document.querySelector(".pl-dialog form")!);
-    await waitFor(() => expect(dialog()).toBeTruthy());
-    const save = () => userEvent.click(within(dialog()!).getByRole("button", { name: "保存" }));
-    await save();
-    expect(await within(dialog()!).findByText("没有写入权限")).toBeTruthy();
-    expect(names()).not.toContain("close_blueprint");
-    denied = false;
-    await save();
-    await screen.findByText("新规划");
-    expect(names().slice(-2)).toEqual(["save_blueprint", "close_blueprint"]);
-    expect(pieces()).toContain("0 个物件，范围 160×64×160");
-    await goto("blueprints", "蓝图仓库");
-    expect(screen.getByText(/还没有打开蓝图/)).toBeTruthy();
+  it("说明收成一行后，再急停一次会重新展开", async () => {
+    const backend = await boot({ linked: true });
+    backend.replies.gamepad_ended = () => "unconfirmed";
+    for (let i = 0; i < 2; i++) {
+      await userEvent.click(stop());
+      await screen.findByText(/请立即断开设备电源/);
+      await userEvent.click(button("收起说明"));
+      expect(screen.queryByText(/请立即断开设备电源/)).toBeNull();
+      // 收起的只是办法，结果一直都在。
+      expect(screen.getByText("急停：无法确认是否松键")).toBeTruthy();
+    }
+  });
+});
+
+describe("在主窗口里按住 Esc", () => {
+  /** 假时钟走到的时刻。事件的时刻也跟着它，和真的一样。 */
+  let now = 0;
+  /** 启动时的等待都过去以后，再换成假时钟。 */
+  const freeze = () => {
+    now = 0;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+  };
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+  const pass = (ms: number) => {
+    now += ms;
+    act(() => void vi.advanceTimersByTime(ms));
+  };
+  const send = (type: "keyDown" | "keyUp" | "blur", init: KeyboardEventInit = {}) => {
+    const target = type === "blur" ? window : document.activeElement!;
+    const event = createEvent[type](target, { ...ESCAPE, ...init });
+    Object.defineProperty(event, "timeStamp", { value: now });
+    fireEvent(target, event);
+  };
+  const holding = () => stop().dataset.holding !== undefined;
+
+  it("满一秒就急停，按得再久也只停一次；按住时按钮上看得出来", async () => {
+    const backend = await boot({ linked: true });
+    freeze();
+    expect(holding()).toBe(false);
+    send("keyDown");
+    expect(holding()).toBe(true);
+    // 系统接连发出的同一个键不能让它重新计时。
+    for (let i = 0; i < 9; i++) {
+      pass(100);
+      send("keyDown", { repeat: true });
+    }
+    pass(99);
+    expect(backend.names()).toEqual([]);
+    pass(1);
+    expect(backend.sent("gamepad_end")).toEqual([{ emergency: true }]);
+    expect(holding()).toBe(false);
+    await act(async () => {});
+    for (let i = 0; i < 30; i++) {
+      pass(100);
+      send("keyDown", { repeat: true });
+    }
+    send("keyUp");
+    expect(backend.sent("gamepad_end")).toHaveLength(1);
   });
 
-  it("保存后清除未保存标记，蓝图仓库显示保存的内容", async () => {
-    const exportSpy = vi.spyOn(EditorSession.prototype, "exportBlueprint");
-    const { calls } = desktop(FURNITURE, {
-      save_blueprint: ({ text }) => {
-        const submitted = JSON.parse(String(text)) as { entities: unknown[]; fills: unknown[]; zones: unknown[] };
-        const saved = structuredClone(furniture) as unknown as Workspace;
-        saved.blueprint!.fileName = "改过的.json";
-        saved.blueprint!.entityCount = submitted.entities.length;
-        saved.blueprint!.fillCount = submitted.fills.length;
-        saved.blueprint!.zoneCount = submitted.zones.length;
-        saved.blueprint!.materialCount = 0;
-        saved.blueprint!.materials = [];
-        return { status: "saved", workspace: saved };
+  const LEAVE: [string, "keyUp" | "blur"][] = [
+    ["松开", "keyUp"],
+    ["切到别的窗口", "blur"],
+  ];
+  it.each(LEAVE)("不到一秒就%s，不急停，前后几次也不相加", async (_, leave) => {
+    const backend = await boot({ linked: true });
+    freeze();
+    for (let i = 0; i < 3; i++) {
+      send("keyDown");
+      pass(999);
+      send(leave);
+      expect(holding()).toBe(false);
+    }
+    // 切回来时手还没有松开，收到的都是重复的。
+    send("keyDown", { repeat: true });
+    pass(5000);
+    expect(backend.names()).toEqual([]);
+    send("keyDown");
+    pass(1000);
+    expect(backend.sent("gamepad_end")).toHaveLength(1);
+  });
+
+  it.each<[string, KeyboardEventInit]>([
+    ["Ctrl+Esc", { ctrlKey: true }],
+    ["Alt+Esc", { altKey: true }],
+    ["Win+Esc", { metaKey: true }],
+    ["别的键", { key: "Enter" }],
+  ])("按住的是%s，不急停", async (_, init) => {
+    const backend = await boot({ linked: true });
+    freeze();
+    send("keyDown", init);
+    expect(holding()).toBe(false);
+    pass(5000);
+    expect(backend.names()).toEqual([]);
+  });
+
+  it("没有设备时按住也没有用，中途断线就不再急停", async () => {
+    const backend = await boot();
+    freeze();
+    send("keyDown");
+    expect(holding()).toBe(false);
+    pass(5000);
+    send("keyUp");
+    await backend.ready();
+    send("keyDown");
+    pass(500);
+    expect(holding()).toBe(true);
+    await backend.push(LOST);
+    expect(holding()).toBe(false);
+    pass(5000);
+    expect(backend.names()).toEqual([]);
+  });
+
+  it.each<[string, (backend: FakeBackend) => unknown]>([
+    ["开着信纸", () => openLetter("device")],
+    [
+      "焦点在信纸的输入框里",
+      async () => userEvent.click(within(await openSheet("catalog")).getByRole("searchbox")),
+    ],
+    [
+      "正在等新键位",
+      async () => {
+        await openSheet("keys");
+        await userEvent.click(button(/^A：/));
       },
-    });
-    await show("island");
-    await edit();
-    await click("保存");
-    await screen.findByText("改过的.json");
-    expect(screen.getByText("已保存")).toBeTruthy();
-    const sent = calls.find(([name]) => name === "save_blueprint")![1].text as string;
-    expect(JSON.parse(sent)).toMatchObject({ entities: [], catalog_ref: furnitureFile.catalog_ref });
-    expect(exportSpy).toHaveBeenCalledTimes(1);
-    expect(calls.at(-1)).toEqual(["set_unsaved", { epoch: 1, revision: expect.any(Number), unsaved: false }]);
-    // 编辑会话没有更换，撤销记录还在。
-    await click("撤销");
-    expect(pieces()).toContain("4 个物件");
-    await goto("blueprints", "蓝图仓库");
-    expect(screen.getByText("这份蓝图没有要摆放的物件。")).toBeTruthy();
+    ],
+    ["正在询问没保存的改动", ask],
+    ["浮窗开着，键盘归电脑", (backend) => backend.pushPad({ open: true, grab: "paused" })],
+  ])("%s，也有效", async (_, go) => {
+    const backend = await boot({ linked: true });
+    await go(backend);
+    freeze();
+    send("keyDown");
+    expect(holding()).toBe(true);
+    await act(async () => {});
+    pass(1000);
+    expect(backend.sent("gamepad_end")).toEqual([{ emergency: true }]);
   });
 
-  it.each([
-    ["失败", { status: "failed", failure: { fileName: "a.json", code: "disk_full", detail: "" } }, /磁盘空间不足/],
-    ["取消", { status: "cancelled" }, null],
-  ])("保存%s时改动和标记都保留", async (_, outcome, text) => {
-    desktop(FURNITURE, { save_blueprint: () => outcome });
-    await show("island");
-    await edit();
-    await click("保存");
-    if (text) expect(await screen.findByText(text)).toBeTruthy();
-    expect(screen.getByText("有未保存的改动")).toBeTruthy();
-    expect(pieces()).toContain("0 个物件");
+  it.each(LEAVE)("界面卡住，定时器还没轮到就已经%s时，按实际按了多久算", async (_, leave) => {
+    const backend = await boot({ linked: true });
+    freeze();
+    send("keyDown");
+    now += 999;
+    send(leave);
+    expect(backend.names()).toEqual([]);
+    send("keyDown");
+    now += 1000;
+    send(leave);
+    expect(backend.sent("gamepad_end")).toHaveLength(1);
+    await act(async () => {});
+    pass(5000);
+    expect(backend.sent("gamepad_end")).toHaveLength(1);
   });
 
-  /** 还没有结果的后端调用，由测试决定何时完成。 */
-  function pending() {
-    let finish!: (value: unknown) => void;
-    const result = new Promise((resolve) => {
-      finish = resolve;
-    });
-    return { reply: () => result, finish: (value: unknown) => act(async () => finish(value)) };
-  }
-  const blank = () => snapshot({ ...furniture, blueprint: null }, null);
-
-  it.each([
-    ["保存", "save_blueprint", { status: "saved", workspace: furniture }],
-    ["打开", "open_blueprint", { status: "cancelled" }],
-    ["素材包", "open_asset_pack", null],
-    ["新建", "close_blueprint", blank()],
-  ])("%s期间编辑器和其他文件操作停用，急停照常", async (name, command, outcome) => {
-    const waiting = pending();
-    const { names } = desktop(FURNITURE, { [command]: waiting.reply });
-    const client = new MockControllerClient();
-    await show("gamepad", client);
-    await click("连接");
-    await goto("island", "岛屿沙盘");
-    await waitFor(() => expect(editor()).toBeTruthy());
-    const start = () =>
-      name === "新建"
-        ? fireEvent.submit(document.querySelector(".pl-dialog form")!)
-        : fireEvent.click(screen.getByRole("button", { name }));
-    const locked = () => editor().closest("[inert]") !== null;
-    expect(locked()).toBe(false);
-    start();
-    await waitFor(() => expect(names()).toContain(command));
-    expect(locked()).toBe(true);
-    expect(screen.queryByText("正在保存…") !== null).toBe(name === "保存");
-    // 界面停用之前的连续点击也只执行一次。
-    start();
-    fireEvent.click(screen.getByRole("button", { name: "打开" }));
-    await goto("blueprints", "蓝图仓库");
-    const openers = screen.getAllByRole<HTMLButtonElement>("button", { name: /^(打开|换一份|正在)/ });
-    expect(openers.length).toBeGreaterThan(0);
-    expect(openers.every((b) => b.disabled)).toBe(true);
-    expect(screen.queryByText(/没有选择文件/)).toBeNull();
-    expect(names().filter((n) => n !== "get_snapshot")).toEqual([command]);
-
-    const stop = screen.getByRole<HTMLButtonElement>("button", { name: /急停/ });
-    expect(stop.disabled || stop.closest("[inert]") !== null).toBe(false);
-    fireEvent.click(stop);
-    await waitFor(() => expect(client.getState().connection).toBe("stopped"));
-
-    await waiting.finish(outcome);
-    await goto("island", "岛屿沙盘");
-    await waitFor(() => expect(locked()).toBe(false));
-  });
-
-  it("等待保存期间的改动仍算未保存", async () => {
-    const waiting = pending();
-    desktop(FURNITURE, { save_blueprint: waiting.reply });
-    await show("island");
-    await edit();
-    await click("保存");
-    // 界面此时已停用，直接派发按键模拟漏进来的改动。
-    fireEvent.keyDown(editor(), { key: "z", ctrlKey: true });
-    fireEvent.keyDown(editor(), { key: "r" });
-    fireEvent.keyDown(editor(), { key: "y", ctrlKey: true });
-    await waiting.finish({ status: "saved", workspace: furniture });
-    expect(await screen.findByText("有未保存的改动")).toBeTruthy();
-  });
-
-  it("只在有未保存的改动时拦住刷新", async () => {
-    const leaves = () => fireEvent(window, new Event("beforeunload", { cancelable: true }));
-    desktop(FURNITURE, { save_blueprint: () => ({ status: "saved", workspace: furniture }) });
-    await show("island");
-    expect(leaves()).toBe(true);
-    await edit();
-    expect(leaves()).toBe(false);
-    await click("保存");
-    await screen.findByText("已保存");
-    expect(leaves()).toBe(true);
-  });
-
-  it("素材包打不开时说明原因，不显示错误码", async () => {
-    desktop(FURNITURE, {
-      open_asset_pack: () => {
-        throw "pack_not_readable";
-      },
-    });
-    await show("island");
-    await waitFor(() => expect(editor()).toBeTruthy());
-    await click("素材包");
-    expect(await screen.findByText(/素材包文件夹打不开/)).toBeTruthy();
-    expect(document.body.textContent).not.toContain("pack_not_readable");
-  });
-
-  it("弹出新建对话框前持有后端模态封锁，关闭后释放，拒绝时不弹出", async () => {
-    const steps: string[] = [];
-    let allow: "ok" | "unreleased" | "occupied" = "unreleased";
-    HTMLDialogElement.prototype.showModal = () => void steps.push("dialog");
-    desktop(FURNITURE, {
-      gamepad_begin_modal: () => {
-        steps.push("begin");
-        if (allow === "unreleased") throw "input_not_released";
-        if (allow === "occupied") throw "device_occupied";
-        return 7;
-      },
-      gamepad_end_modal: ({ id }) => {
-        steps.push(`end:${String(id)}`);
-      },
-    });
-    await show("island");
-    await waitFor(() => expect(editor()).toBeTruthy());
-
-    await click("新建");
-    expect(await screen.findByText(/没能确认按键已松开/)).toBeTruthy();
-    expect(steps).toEqual(["begin"]);
-
-    allow = "occupied";
-    await click("新建");
-    expect(await screen.findByText(/自动施工正在使用设备/)).toBeTruthy();
-    expect(steps).toEqual(["begin", "begin"]);
-
-    allow = "ok";
-    await click("新建");
-    await waitFor(() => expect(steps).toEqual(["begin", "begin", "begin", "dialog"]));
-    // 对话框打开期间未提前释放；关闭后才调用 gamepad_end_modal。
-    fireEvent(document.querySelector(".pl-dialog")!, new Event("close"));
-    await waitFor(() => expect(steps).toEqual(["begin", "begin", "begin", "dialog", "end:7"]));
-  });
-
-  it("目录不匹配时说明原因，蓝图仓库仍可查看", async () => {
-    const file = { ...furnitureFile, catalog_ref: { ...furnitureFile.catalog_ref, catalog_version: "2.0.0" } };
-    const { names } = desktop(snapshot({ ...furniture, blueprint: mismatched }, file), {
-      close_blueprint: () => snapshot({ ...furniture, blueprint: null }, null),
-    });
-    await show("island");
-    expect(screen.getByText("这份蓝图不能在沙盘里编辑")).toBeTruthy();
-    expect(screen.getByText(/2\.0\.0，与当前目录/)).toBeTruthy();
-    await goto("blueprints", "蓝图仓库");
-    expect(screen.getByText("材料数量")).toBeTruthy();
-    await goto("island", "岛屿沙盘");
-    await click("新建规划");
-    await waitFor(() => expect(pieces()).toContain("0 个物件，范围 160×64×160"));
-    expect(names().at(-1)).toBe("close_blueprint");
-  });
-
-  it("没有素材目录时引导先打开", async () => {
-    desktop(EMPTY);
-    await show("island");
-    expect(screen.getByText(/先打开素材目录/)).toBeTruthy();
-    expect(screen.getByRole("button", { name: "打开素材目录" })).toBeTruthy();
-  });
-
-  it("素材包切页后仍在，读取时带上编号", async () => {
-    const looks = {
-      format: "pokoloom-asset-pack",
-      format_version: "0.1",
-      name: "贴图",
-      assets: { [furniture.catalog.entries[0]!.assetKey]: { texture: "缺的.png" } },
-    };
-    const { calls } = desktop(FURNITURE, {
-      open_asset_pack: () => 7,
-      keep_asset_pack: () => undefined,
-      read_asset_pack_file: ({ path }) => {
-        if (path === "pack.json") return new TextEncoder().encode(JSON.stringify(looks)).buffer;
-        throw "file_not_found";
-      },
-    });
-    await show("island");
-    await waitFor(() => expect(editor()).toBeTruthy());
-    await click("素材包");
-    expect(await screen.findByText(/「贴图」有 1 项不可用/)).toBeTruthy();
-    const reads = () => calls.filter(([name]) => name === "read_asset_pack_file");
-    const before = reads().length;
-    expect(reads().every(([, args]) => args.pack === 7)).toBe(true);
-    await goto("home", "首页");
-    await goto("island", "岛屿沙盘");
-    expect(await screen.findByText(/「贴图」有 1 项不可用/)).toBeTruthy();
-    expect(reads().length).toBeGreaterThan(before);
+  it("浮窗那边按住时，这里的按钮也看得出来", async () => {
+    const backend = await boot({ linked: true });
+    await backend.pushPad({ open: true, grab: "keys", stopping: true });
+    expect(holding()).toBe(true);
+    await backend.pushPad({ stopping: false });
+    expect(holding()).toBe(false);
   });
 });
 
 describe("输入设备", () => {
-  const stop = () => screen.getByRole<HTMLButtonElement>("button", { name: /急停/ });
-
-  it("浏览器里不能连接，也不冒充模拟设备", () => {
-    location.hash = "#/gamepad";
-    start();
+  it("浏览器里不能连接，也不冒充模拟设备", async () => {
+    launch();
+    await openLetter("device");
     expect(screen.getByText(/连接设备需要桌面软件/)).toBeTruthy();
     expect(screen.queryByLabelText("设备类型")).toBeNull();
-    expect(screen.getByRole<HTMLButtonElement>("button", { name: "连接" }).disabled).toBe(true);
+    expect(button("连接").disabled).toBe(true);
     expect(screen.queryByText(/模拟设备/)).toBeNull();
   });
 
-  it("切页不断开会话，任何页面都能急停并看到如实的结果", async () => {
+  it("互换、开关信纸都不断开会话，随时能急停并看到如实的结果", async () => {
+    desktop(FURNITURE);
     const client = new MockControllerClient();
     client.faults.stop = "unconfirmed";
-    await show("gamepad", client);
-    await userEvent.click(screen.getByRole("button", { name: "连接" }));
+    await start(client);
+    await openLetter("device");
+    await userEvent.click(button("连接"));
     await waitFor(() => expect(stop().disabled).toBe(false));
-    await goto("materials", "素材与背包");
+    await swap();
+    await openSheet("catalog");
     expect(client.getState().connection).toBe("connected");
     expect(within(screen.getByLabelText("设备状态")).getByText(/已连接.*模拟设备/)).toBeTruthy();
     await userEvent.click(stop());
-    expect((await screen.findByRole("alert")).textContent).toContain("无法确认是否松键");
+    expect(await screen.findByText("急停：无法确认是否松键")).toBeTruthy();
     expect(client.getState().connection).toBe("stopped");
-    await goto("gamepad", "虚拟手柄");
+    await openLetter("device");
     expect(screen.getAllByText(/无法确认是否松键/)).toHaveLength(1);
-    expect(screen.getAllByRole("button", { name: /急停/ })).toHaveLength(1);
+    expect(screen.getAllByRole("button", { name: /^急停/ })).toHaveLength(1);
   });
 });
