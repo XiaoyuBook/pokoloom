@@ -125,7 +125,7 @@ const NOTICE_TEXT: Record<Exclude<PadNotice, "mouseIdle">, { title: string; next
 /** 悬浮手柄该显示什么。`asleep` 表示主机的指针可能休眠了。 */
 export function describePad(
   view: SessionView,
-  { grab, notice }: Pick<PadState, "grab" | "notice">,
+  { grab, notice, stopping }: Pick<PadState, "grab" | "notice" | "stopping">,
   asleep: boolean,
 ): PadReport {
   const { connection, operating, occupied, mode, error } = view.controller;
@@ -144,6 +144,7 @@ export function describePad(
     const card = ended ?? { title: label, next: error ?? "到主窗口重新连接。", alarm: false };
     return say(label, "单击打开主窗口", "showMain", card);
   }
+  if (stopping) return say("按住急停", "松手关闭");
   if (operating) return say("设备处理中", "请稍候");
   if (occupied) {
     const next = "停下自动施工后才能手动操作。";
@@ -154,7 +155,7 @@ export function describePad(
     return asleep ? say("晃一下鼠标", "唤醒主机指针") : say("键鼠归主机", "Tab 取回鼠标");
   }
   if (grab === "keys") {
-    if (!pointer) return say("键盘归主机", "Esc 暂停", "paused");
+    if (!pointer) return say("键盘归主机", "Esc 关闭", "paused");
     return say(notice === "mouseIdle" ? "鼠标已归还" : "键盘归主机", "Tab 交出鼠标", "all");
   }
   const card = notice && notice !== "mouseIdle" ? { ...NOTICE_TEXT[notice], alarm: false } : null;

@@ -111,6 +111,14 @@ text.pl-face { font-size: 25px; font-weight: 600; text-anchor: middle; dominant-
 .pl-pad[data-grab="all"] .pl-pad-status span { color: inherit; }
 .pl-pad[data-grab="all"] .pl-pad-status strong::before { border-color: var(--_bg); background: var(--_bg); }
 
+/* 按住 Esc 的一秒：红线走到头就急停。松手则整个悬浮窗关闭。 */
+.pl-pad[data-stopping] .pl-pad-strip {
+  border-color: var(--_danger);
+  background: linear-gradient(var(--_danger), var(--_danger)) no-repeat 0 100% / 100% 4px var(--_surface);
+  animation: pl-pad-hold 1s linear;
+}
+@keyframes pl-pad-hold { from { background-size: 0 4px; } }
+
 .pl-pad-strip button { border: 0; background: none; cursor: pointer; }
 .pl-pad-strip button:focus-visible { outline-offset: -2px; }
 .pl-pad-strip button:disabled { color: var(--_muted); cursor: default; }

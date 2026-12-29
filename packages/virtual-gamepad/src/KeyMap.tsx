@@ -107,9 +107,9 @@ function FixedKeys({ pointer }: { pointer: boolean }) {
         </>
       )}
       <dt><kbd>Esc</kbd></dt>
-      <dd>暂停，{pointer ? "键盘和鼠标都" : "键盘"}还给电脑</dd>
+      <dd>松开全部按键，关闭虚拟手柄，{pointer ? "键盘和鼠标都" : "键盘"}还给电脑</dd>
       <dt>按住 <kbd>Esc</kbd></dt>
-      <dd>一秒后急停</dd>
+      <dd>满一秒急停</dd>
     </dl>
   );
 }

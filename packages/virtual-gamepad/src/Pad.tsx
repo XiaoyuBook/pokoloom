@@ -38,6 +38,7 @@ export function Pad({ session, pad, size }: PadProps) {
       className="pl-pad"
       data-size={size}
       data-grab={state.grab}
+      data-stopping={state.stopping || undefined}
       onPointerEnter={() => setHovered(true)}
       onPointerLeave={() => setHovered(false)}
       onContextMenu={(event) => event.preventDefault()}
@@ -49,7 +50,7 @@ export function Pad({ session, pad, size }: PadProps) {
         {report.card && <Card {...report.card} />}
       </div>
       <div className="pl-pad-strip">
-        {pointed ? <Tools session={session} view={view} pad={pad} /> : <Status report={report} />}
+        {pointed && !state.stopping ? <Tools session={session} view={view} pad={pad} /> : <Status report={report} />}
         <StopButton session={session} view={view} />
       </div>
     </div>

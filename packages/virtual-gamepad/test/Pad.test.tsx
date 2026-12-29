@@ -239,7 +239,7 @@ describe("属性：提示说的和实际做的一致", () => {
         else if (/单击交出鼠标/.test(text)) expect(action).toEqual(["enter", "all"]);
         else if (/单击打开主窗口/.test(text)) expect(action).toEqual(["showMain"]);
         // 键盘归主机时，Esc 和 Tab 才起作用。
-        else if (actual === "keys") expect(text).toMatch(mode === "pointer" ? /Tab 交出鼠标/ : /Esc 暂停/);
+        else if (actual === "keys") expect(text).toMatch(mode === "pointer" ? /Tab 交出鼠标/ : /Esc 关闭/);
         else if (actual === "all") expect(text).toMatch(/Tab 取回鼠标|晃一下鼠标/);
         else expect([text, action]).toEqual([expect.stringMatching(/^(正在连接|设备处理中请稍候|自动施工中)$/), undefined]);
         // 不能操作、又不是在等一件马上会完成的事，就要说明原因。
@@ -255,10 +255,26 @@ describe("属性：提示说的和实际做的一致", () => {
     );
   }, 30_000);
 
+  it("按住 Esc 时说明松手和按住各会怎样；急停开始后换成急停的结果", async () => {
+    await open();
+    set({ grab: "paused", stopping: true });
+    expect(status()).toBe("按住急停松手关闭");
+    // 指着悬浮窗时也看得到，不被工具栏挡住。
+    fireEvent.pointerEnter(root());
+    expect(status()).toBe("按住急停松手关闭");
+    expect(screen.queryByRole("button", { name: "关闭虚拟手柄" })).toBeNull();
+    client.faults.stop = "hang";
+    act(() => void session.emergencyStop());
+    expect(screen.queryByText("按住急停")).toBeNull();
+    set({ stopping: false });
+    fireEvent.pointerLeave(root());
+    expect(status()).toBe("正在急停");
+  });
+
   it("每种停下的原因各有各的说法：换走桌面和收不到按键不混为一谈", async () => {
     await open();
     const view = session.getView();
-    const next = (notice: PadNotice) => describePad(view, { grab: "paused", notice }, false).card!.next;
+    const next = (notice: PadNotice) => describePad(view, { grab: "paused", notice, stopping: false }, false).card!.next;
     const reasons = NOTICES.filter((notice) => notice !== null && notice !== "mouseIdle");
     expect(new Set(reasons.map(next)).size).toBe(reasons.length);
     expect(next("away")).toMatch(/锁屏/);
@@ -323,11 +339,11 @@ it("没有固件的回报时，任何状态下都不说按键已经松开；没�
             const controller = { connection, generation: 1, operating, occupied, mode, device, release: null, error: null };
             const view: SessionView = { controller, ready: false, stop, failed: false };
             const said = describeStop(view);
-            for (const grab of ["paused", "keys", "all"] as const)
+            for (const [grab, stopping] of [["paused", false], ["paused", true], ["keys", false], ["all", false]] as const)
               for (const notice of NOTICES) {
-                const { label, hint, card } = describePad(view, { grab, notice }, false);
+                const { label, hint, card } = describePad(view, { grab, notice, stopping }, false);
                 const text = [label, hint, card?.title, card?.next, said?.title, said?.next].join("\n");
-                const where = JSON.stringify({ connection, stop, operating, occupied, mode, grab, notice });
+                const where = JSON.stringify({ connection, stop, operating, occupied, mode, grab, notice, stopping });
                 expect(text.replaceAll("不能确定按键已松开", ""), where).not.toMatch(/松开了|已松开|已经松/);
                 const result = stop?.phase === "done" ? stop.result : undefined;
                 expect(/固件已处理/.test(text), where).toBe(result === "firmwareProcessed" && said !== null);

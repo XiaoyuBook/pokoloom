@@ -55,6 +55,7 @@ export class PadController {
     open: false,
     grab: "paused",
     notice: null,
+    stopping: false,
     opening: false,
     problem: null,
   };
@@ -112,11 +113,12 @@ export class PadController {
   }
 
   /** 鼠标归主机时每秒推送几十次，只关心下面这几项的变化。 */
-  #receive({ version, open, grab, notice }: PadView): void {
+  #receive({ version, open, grab, notice, stopping }: PadView): void {
     if (version <= this.#version) return;
     this.#version = version;
-    const { open: wasOpen, grab: before, notice: said } = this.#state;
-    if (open !== wasOpen || grab !== before || notice !== said) this.#set({ open, grab, notice });
+    const next = { open, grab, notice, stopping };
+    const now = this.#state;
+    if (Object.entries(next).some(([key, value]) => now[key as keyof typeof next] !== value)) this.#set(next);
   }
 
   async #attempt(work: Promise<unknown>): Promise<void> {
@@ -137,7 +139,15 @@ export class PadController {
 /** 悬浮窗用：显示后端推送的状态，转达用户的手势。 */
 export class PadOverlay implements PadClient {
   readonly #listeners = new Set<() => void>();
-  #view: PadView = { version: -1, open: false, grab: "paused", notice: null, moved: { x: 0, y: 0 }, beat: 0 };
+  #view: PadView = {
+    version: -1,
+    open: false,
+    grab: "paused",
+    notice: null,
+    stopping: false,
+    moved: { x: 0, y: 0 },
+    beat: 0,
+  };
   #started = false;
   #dragging: Promise<unknown> = Promise.resolve();
   /** 有一次移动还没执行。执行时才取光标的位置，所以排一次就够了。 */
