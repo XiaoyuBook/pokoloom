@@ -370,3 +370,13 @@ fn stripes_are_ambiguous() {
     let t = c.shot().thumb();
     assert_eq!(t.shift(&t), None);
 }
+
+#[test]
+fn failed_teaching_keeps_neither_digit() {
+    let mut m = Memory::default();
+    let glyphs = |n| Canvas::new().count(n, 0, 3).shot().count_glyphs(SLOT);
+    assert!(m.teach(&glyphs(4), 4));
+    let before = serde_json::to_vec(&m).unwrap();
+    assert!(!m.teach(&glyphs(12), 14));
+    assert!(before == serde_json::to_vec(&m).unwrap());
+}

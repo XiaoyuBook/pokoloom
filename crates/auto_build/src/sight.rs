@@ -607,6 +607,15 @@ impl Memory {
 
     /// 在已知真实数量时补学未见过的数字。与已学内容矛盾时拒绝，返回是否一致。
     pub fn teach(&mut self, glyphs: &[Mask; 2], count: u32) -> bool {
+        // 两位数是同一次标定；个位冲突时不能留下十位，或改变字库版本。
+        let mut candidate = self.clone();
+        if !candidate.teach_pair(glyphs, count) {
+            return false;
+        }
+        *self = candidate;
+        true
+    }
+    fn teach_pair(&mut self, glyphs: &[Mask; 2], count: u32) -> bool {
         self.upgrade();
         if !(1..=99).contains(&count) {
             return false;
