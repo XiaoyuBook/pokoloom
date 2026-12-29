@@ -74,6 +74,12 @@ fn is_body([r, g, b]: [u8; 3]) -> bool {
     b > 205 && r > 175 && g > 175 && u16::from(b) + 6 >= u16::from(r).max(u16::from(g))
 }
 
+/// 浅而不鲜艳：草、泥路、水都比这鲜艳，角色身体在阴天、雨天也满足。石头也会中。
+fn is_pale([r, g, b]: [u8; 3]) -> bool {
+    let (low, high) = (r.min(g).min(b), r.max(g).max(b));
+    low > 140 && high - low < 60
+}
+
 impl Photo {
     /// `rgb` 每像素三字节，逐行排列。
     pub fn new(width: usize, height: usize, rgb: Vec<u8>) -> Result<Self, String> {
@@ -124,18 +130,25 @@ impl Photo {
 
     /// 角色身体在画面上的中心。镜头总是大致对着角色，因此只在画面中部找。
     pub fn body(&self) -> Option<(f64, f64)> {
-        self.body_from(
-            (CENTER.0, CENTER.1 + 80.0),
-            &[330.0, 200.0, 130.0, 110.0, 110.0],
-        )
+        let reaches = [330.0, 200.0, 130.0, 110.0, 110.0];
+        let start = (CENTER.0, CENTER.1 + 80.0);
+        // 雨天从正上方看，身体发粉发灰，够不上平时的颜色；找不到时放宽成“浅而不鲜艳”再找一次。
+        self.body_from(start, &reaches, is_body)
+            .or_else(|| self.body_from(start, &reaches, is_pale))
     }
 
     /// 只在 `near` 附近找角色身体。
     pub fn body_near(&self, near: (f64, f64)) -> Option<(f64, f64)> {
-        self.body_from(near, &[85.0; 6])
+        self.body_from(near, &[85.0; 6], is_body)
+            .or_else(|| self.body_from(near, &[85.0; 6], is_pale))
     }
 
-    fn body_from(&self, start: (f64, f64), reaches: &[f64]) -> Option<(f64, f64)> {
+    fn body_from(
+        &self,
+        start: (f64, f64),
+        reaches: &[f64],
+        test: fn([u8; 3]) -> bool,
+    ) -> Option<(f64, f64)> {
         let mut at = start;
         let mut found = None;
         for &reach in reaches {
@@ -144,7 +157,7 @@ impl Photo {
             while v <= at.1 + reach {
                 let mut u = at.0 - reach;
                 while u <= at.0 + reach {
-                    if !covered(u, v, None) && self.rgb(u, v).is_some_and(is_body) {
+                    if !covered(u, v, None) && self.rgb(u, v).is_some_and(test) {
                         su += u;
                         sv += v;
                         n += 1.0;

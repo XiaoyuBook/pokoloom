@@ -5,7 +5,7 @@ use island_scan::{
     fit::{Area, Fit, Frame, solve},
     lens::Lens,
     mosaic::top_view,
-    photo::Photo,
+    photo::{Kind, Photo},
     read::{Reading, Trust},
     site::{Site, compare, rows},
     stereo,
@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 const USAGE: &str = "用法：pokoloom-scan stitch <清单.json> <照片目录> [选项]
       pokoloom-scan drift  <清单.json> <照片目录> [--lens ...]   不用泥路时各种对齐办法偏多少
+      pokoloom-scan down   <清单.json> <照片目录> --base N [...]  垂直往下拍的照片，镜头用标定值；其余同 stitch
       pokoloom-scan calibrate <清单.json> <照片目录> --field <场地.json> [--base N] [--lens ...]
                                                              在已知场地上标定镜头，末行可直接抄进 --lens
       pokoloom-scan edges  <清单.json> <照片目录> --lens ...     各张照片里角色和泥路边界落在哪
@@ -32,7 +33,10 @@ const USAGE: &str = "用法：pokoloom-scan stitch <清单.json> <照片目录> 
   --tune 0                不按花样细调各张照片的位置和镜头
   --starts \"焦距,俯角,离地,角色高;...\"  另给几个候选镜头，细调或标定时先挑最好的当起点
   --force 1               整批被判为对不上也照样给读数，只供排查
-  --pairs 高              配合 --probe，打印这个高度上照片两两有多像";
+  --pairs 高              配合 --probe，打印这个高度上照片两两有多像；与 --probe 打印的层数同口径（已加上 --base）
+  --survey <记录.json>    另写一份实机扫描程序能读的记录（pokoloom-survey 0.1），只含看清的格；要同时给 --day
+  --day 年-月-日          写进扫描记录的测量日期
+  --free 1                扫描记录里把看清的格记成没被占（照片读不出这一项，默认留空、状态记未知）";
 
 /// 一次扫描拍下的照片清单。
 #[derive(Deserialize)]
@@ -83,6 +87,10 @@ struct Options {
     base: i32,
     field: Option<PathBuf>,
     out: Option<PathBuf>,
+    /// 另写一份实机扫描程序能读的记录。
+    survey: Option<PathBuf>,
+    day: Option<String>,
+    free: bool,
     views: Option<PathBuf>,
     /// 探查时另打印这个高度上两两的相像程度。
     pairs: Option<i32>,
@@ -123,6 +131,9 @@ fn options(args: &[String]) -> Result<Options, String> {
             "--base" => o.base = numbers::<i32>(value, 1)?[0],
             "--field" => o.field = Some(value.into()),
             "--out" => o.out = Some(value.into()),
+            "--survey" => o.survey = Some(value.into()),
+            "--day" => o.day = Some(value.clone()),
+            "--free" => o.free = value == "1",
             "--views" => o.views = Some(value.into()),
             "--tune" => o.plain = value == "0",
             "--force" => o.force = value == "1",
@@ -238,6 +249,52 @@ fn write_views(
     Ok(())
 }
 
+/// 写成实机扫描程序用的最简记录（`pokoloom-survey` 0.1）：只写看清的格，猜的不写。
+///
+/// 照片读不出“地面上有没有东西占着”。`free` 为假时这一项留空、状态记“未知”；为真时按没被占记
+/// （读得出草、泥路、石面、水面的格，顶面就是地面本身，但小花小草之类分不出来）。
+fn survey(reading: &Reading, base: i32, day: &str, free: bool, shot: &[(i32, i32)]) -> String {
+    let area = &reading.area;
+    let mut cells = vec![];
+    for (x, z) in area.cells() {
+        let Some(c) = reading.at(x, z).filter(|c| c.trust == Trust::Seen) else {
+            continue;
+        };
+        let surface = match c.kind {
+            Kind::Grass => "grass",
+            Kind::Mud => "path",
+            Kind::Stone => "rock",
+            Kind::Water => "water",
+            Kind::Other => continue,
+        };
+        cells.push(serde_json::json!({
+            "east": x,
+            "south": z,
+            "height": c.height + base,
+            "surface": surface,
+            "taken": free.then_some(false),
+            "state": if free { "clear" } else { "unknown" },
+            "day": day,
+            "votes": 1,
+            "fixed": false,
+        }));
+    }
+    let mut shot: Vec<(i32, i32)> = shot.to_vec();
+    shot.sort_unstable();
+    shot.dedup();
+    let shot: Vec<_> = shot
+        .iter()
+        .map(|(x, z)| serde_json::json!({ "east": x, "south": z }))
+        .collect();
+    let out = serde_json::json!({
+        "format": "pokoloom-survey",
+        "format_version": "0.1",
+        "cells": cells,
+        "shot": shot,
+    });
+    serde_json::to_string_pretty(&out).expect("只有数字、字符串和布尔")
+}
+
 fn write_out(path: &Path, fit: &Fit, reading: &Reading, base: i32) -> Result<(), String> {
     let (_, surface) = rows(reading, base);
     let area = &reading.area;
@@ -270,7 +327,7 @@ fn write_out(path: &Path, fit: &Fit, reading: &Reading, base: i32) -> Result<(),
     let out = serde_json::json!({
         "format": "pokoloom-scan-reading",
         "format_version": "0.2",
-        "lens": { "focal": fit.lens.focal, "pitch": fit.lens.pitch, "height": fit.lens.height },
+        "lens": { "focal": fit.lens.focal, "pitch": fit.lens.pitch, "height": fit.lens.height, "yaw": fit.lens.yaw },
         "origin": { "x": area.x0, "z": area.z0 },
         "base": base,
         "height": height,
@@ -317,14 +374,39 @@ fn main() -> Result<(), String> {
     }
     let (command, plan, photos) = match &args[..] {
         [command, plan, photos, ..]
-            if ["stitch", "drift", "edges", "calibrate"].contains(&command.as_str()) =>
+            if ["stitch", "down", "drift", "edges", "calibrate"].contains(&command.as_str()) =>
         {
             (command, plan, photos)
         }
         _ => return Err(USAGE.into()),
     };
-    let o = options(&args[3..])?;
+    let mut o = options(&args[3..])?;
     let frames = load(Path::new(plan), Path::new(photos))?;
+    if command == "down" {
+        // 垂直往下拍、升 1940 毫秒时在施工场地上标定的镜头；水平偏角每批不同，由细调自己找。
+        o.lens.get_or_insert((
+            Lens {
+                focal: 1330.0,
+                pitch: std::f64::consts::FRAC_PI_2,
+                height: 11.08,
+                yaw: 0.0,
+            },
+            5.15,
+        ));
+        if o.area.is_none() {
+            // 垂直时一张照片盖住角色四周东西各 8 格、南北各 4 格。
+            let xs = frames.iter().map(|f| f.cell.0);
+            let zs = frames.iter().map(|f| f.cell.1);
+            let (x0, x1) = (xs.clone().min().unwrap_or(0) - 8, xs.max().unwrap_or(0) + 8);
+            let (z0, z1) = (zs.clone().min().unwrap_or(0) - 5, zs.max().unwrap_or(0) + 4);
+            o.area = Some(Area {
+                x0,
+                z0,
+                width: (x1 - x0 + 1) as usize,
+                depth: (z1 - z0 + 1) as usize,
+            });
+        }
+    }
     if command == "edges" {
         let (lens, body) = o.lens.ok_or("edges 需要 --lens")?;
         check::run(&frames, &lens, body);
@@ -372,7 +454,13 @@ fn main() -> Result<(), String> {
             tuned.anchors, tuned.before, tuned.after
         );
         show_fit(&frames, &tuned.fit);
-        let usable = tuned.usable();
+        // 垂直往下拍时不丢照片：细调用的格多在平地上，拍低处的照片在那些格上本来就比不上，
+        // 会被冤枉；而垂直时高度按所有照片对的平均来定，个别照片差一点也不要紧。
+        let usable = if stereo::upright(tuned.fit.lens.pitch) {
+            vec![true; frames.len()]
+        } else {
+            tuned.usable()
+        };
         for ((f, e), ok) in frames.iter().zip(&tuned.each).zip(&usable) {
             if !ok {
                 println!(
@@ -509,6 +597,12 @@ fn main() -> Result<(), String> {
     }
     if let Some(path) = &o.out {
         write_out(path, &fit, &reading, o.base)?;
+    }
+    if let Some(path) = &o.survey {
+        let day = o.day.as_deref().ok_or("--survey 需要 --day 年-月-日")?;
+        let cells: Vec<(i32, i32)> = frames.iter().map(|f| f.cell).collect();
+        let text = survey(&reading, o.base, day, o.free, &cells);
+        std::fs::write(path, text + "\n").map_err(|e| format!("写不出扫描记录：{e}"))?;
     }
     Ok(())
 }

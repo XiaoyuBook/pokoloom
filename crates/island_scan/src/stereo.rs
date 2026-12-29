@@ -289,6 +289,8 @@ pub struct Height {
     /// 垂直往下拍时按“所有照片两两相像的平均”定高度：这里是最高的平均比第二高的领先多少。
     /// 斜着拍时为 `None`。
     pub lead: Option<f32>,
+    /// 垂直往下拍、平均不够但剔掉个别照片后其余的很一致：直接算看清。
+    pub firm: bool,
 }
 
 impl Height {
@@ -300,6 +302,9 @@ impl Height {
     /// 台阶下沿被挡住的格就是这么被读成上面一层的。
     pub fn clear(&self) -> bool {
         let b = &self.best;
+        if self.firm {
+            return true;
+        }
         if let Some(lead) = self.lead {
             return b.mean >= FLAT.0 && lead >= FLAT.1 && self.spread_out();
         }
@@ -326,6 +331,8 @@ impl Height {
 /// 但垂直时没有台阶遮挡，拍到这格的每张照片看到的都是顶面，所以可以不剔除谁、把所有照片对平均起来，
 /// 噪声平均掉以后正确的高度明显冒头。斜着拍时台阶下沿有的照片看得到、有的看不到，不能这样平均。
 const FLAT: (f32, f32) = (0.25, 0.12);
+/// 垂直往下拍、退一步剔掉个别照片时，剩下的互相至少这么像。
+const FLAT_GROUP: f32 = 0.6;
 /// 垂直往下拍时至少要有这么多对照片可比。
 const FLAT_PAIRS: usize = 4;
 
@@ -350,11 +357,43 @@ pub fn height(
         // 不剔除谁，所以地表按所有有花样的照片算，对得上的张数就是有花样的张数。
         best.kinds = best.every;
         best.agree = best.views;
-        return Some(Height {
+        let flat = Height {
             best,
             rival: 0,
             lead: Some(lead),
+            firm: false,
+        };
+        // 有一两张照片位置记错时（实拍遇到过：一列最南面两张与其余全对不上），平均被它们拉低。
+        // 这时退一步用斜拍的办法：剔掉对不上的，剩下至少四张、占五分之三以上、互相很像、两个方向拉得开，也算看清。
+        let group = all.iter().filter(|l| l.agree >= 4).max_by(|a, b| {
+            (a.agree, a.score)
+                .partial_cmp(&(b.agree, b.score))
+                .expect("不是数")
         });
+        if !flat.clear()
+            && let Some(g) = group
+        {
+            let rival = all
+                .iter()
+                .filter(|l| l.level != g.level)
+                .map(|l| l.agree)
+                .max()
+                .unwrap_or(0);
+            if g.agree * 5 >= g.views * 3
+                && g.score >= FLAT_GROUP
+                && rival * 2 <= g.agree
+                && g.spread.0 >= WIDE
+                && g.spread.1 >= WIDE
+            {
+                return Some(Height {
+                    best: g.clone(),
+                    rival,
+                    lead: None,
+                    firm: true,
+                });
+            }
+        }
+        return Some(flat);
     }
     let best = all
         .iter()
@@ -375,6 +414,7 @@ pub fn height(
         best,
         rival,
         lead: None,
+        firm: false,
     })
 }
 
@@ -573,6 +613,21 @@ fn adjust(
     ];
     let mut nudge = fit.nudge.clone();
     let before = score(&q, &nudge);
+    if upright(q[1]) {
+        // 垂直往下拍时水平偏角每批不同（实拍一批 -0.031、一批 0），差 0.01 花样就明显变差，
+        // 小步挪不过去，所以先在 ±0.05 弧度里每 0.01 试一遍，取最好的当起点。
+        let given = turn();
+        let mut top = (before, given);
+        for k in -5..=5 {
+            let yaw_try = 0.01 * f64::from(k);
+            yaw.store(yaw_try.to_bits(), std::sync::atomic::Ordering::Relaxed);
+            let s = score(&q, &nudge);
+            if s > top.0 {
+                top = (s, yaw_try);
+            }
+        }
+        yaw.store(top.1.to_bits(), std::sync::atomic::Ordering::Relaxed);
+    }
     if let Some((top, start)) = starts
         .iter()
         .map(|t| (score(t, &nudge), *t))
