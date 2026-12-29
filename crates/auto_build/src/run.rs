@@ -387,7 +387,7 @@ impl Site {
         }
     }
 
-    /// 从 `from` 起执行计划。之前的步骤视为已在现场完成，先恢复镜头与朝向再继续。
+    /// 从 `from` 起执行计划。续做先恢复镜头，朝向等到正面施工前再核对。
     pub fn run(
         &mut self,
         phase: &str,
@@ -407,24 +407,24 @@ impl Site {
         if remove {
             self.demolition_entry().map_err(|why| halt(from, why))?;
         }
-        if from > 0 {
-            if let Some(look) = world.look {
-                self.look_at(look).map_err(|why| halt(from, why))?;
-            }
-            if steps[from..]
-                .iter()
-                .take_while(|s| !matches!(s, Step::Turn(_)))
-                .any(|s| matches!(s, Step::PlaceFront(_) | Step::BreakFront(_)))
-                && let Some(dir) = world.facing
-            {
-                self.face(&world, dir, remove, false)
-                    .map_err(|why| halt(from, why))?;
-            }
+        if from > 0
+            && let Some(look) = world.look
+        {
+            self.look_at(look).map_err(|why| halt(from, why))?;
         }
         for (index, &step) in steps.iter().enumerate().skip(from) {
             let begin = Instant::now();
+            // ZL 平移不依赖朝向。只在首个正面动作保留推演前的目标占用状态。
+            let was = (self.facing.is_none()
+                && matches!(step, Step::PlaceFront(_) | Step::BreakFront(_)))
+            .then(|| world.clone());
             world.apply(step).map_err(|why| halt(index, why.into()))?;
             self.controlled = false;
+            if let Some(was) = was {
+                let dir = was.facing.ok_or_else(|| halt(index, "朝向不明".into()))?;
+                self.face(&was, dir, remove, false)
+                    .map_err(|why| self.stopped(index, why))?;
+            }
             let done = self.walk_step(&world, step, remove);
             self.dusty = step.target().is_some();
             self.eye

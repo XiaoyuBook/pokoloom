@@ -23,7 +23,6 @@ fn plans(s: &Structure, at: Column) -> (Route, Route) {
     )
 }
 fn prefix(path: &Path, build: &Route, binding: serde_json::Value, n: usize) -> Record {
-    let key = |i| (1, i, i, "Unverified".into());
     let plan = build.describe("build").unwrap();
     let mut r = Record::start(
         Record::new_file(path).unwrap(),
@@ -34,19 +33,25 @@ fn prefix(path: &Path, build: &Route, binding: serde_json::Value, n: usize) -> R
             build: plan.clone(),
             fly: false,
         },
-        key(1),
+        (1, 1, 1, "Unverified".into()),
         vec![0; 96],
     )
     .unwrap();
-    let mut count = 99;
-    for step in &plan[..n] {
+    advance(&mut r, &plan[..n], false);
+    r
+}
+fn advance(r: &mut Record, steps: &[record::Step], remove: bool) {
+    let key = |i| (1, i, i, "Unverified".into());
+    let mut count = r.stock()[0];
+    for step in steps {
         let cells = step.cells.iter().copied().collect::<Vec<_>>();
         let i = 2 * step.index as u64 + 2;
-        r.pending(&cells, false, key(i), &[count]).unwrap();
-        count -= cells.len() as u32;
+        r.pending(&cells, remove, key(i), &[count]).unwrap();
+        if !remove {
+            count -= cells.len() as u32;
+        }
         r.confirm(key(i + 1), vec![count]).unwrap();
     }
-    r
 }
 #[test]
 fn repair_bound_origin() {
@@ -233,6 +238,128 @@ fn repair_short_flight() {
                 assert_eq!(site.controlled, idx == 1);
             },
         );
+    }
+}
+
+#[test]
+fn repair_resume_front() {
+    use input_port::sim::{Key, Observed};
+    let s = house();
+    let (build, down) = plans(&s, s.end());
+    for (route, phase, from, front) in [
+        (&build, "build", 72, 74),
+        (&build, "build", 73, 74),
+        (&down, "demolish", 129, 132),
+        (&down, "demolish", 130, 132),
+        (&build, "build", 7, 8),
+    ] {
+        let remove = phase == "demolish";
+        let Route::Walk(start, steps) = route else {
+            unreachable!()
+        };
+        let mut w = start.clone();
+        w.run(&steps[..front]).unwrap();
+        let dir = w.facing.unwrap();
+        let under = steps[from].target();
+        let cell = steps[front].target().unwrap();
+        let movement = match steps[front - 1] {
+            Step::Move(d) => Some(d.delta()),
+            _ => None,
+        };
+        // 正面施工前的库存。脚下拆除时模拟立即拾取一块。
+        let stock = if remove {
+            13
+        } else {
+            99 - w.blocks.len() as u32
+        };
+        let n = usize::from(under.is_some());
+        let key = if remove { "ZR" } else { "A" };
+        for fault in ["", "wrong", "also:2"] {
+            let frame = |pose, target, after, before_move: bool, count| {
+                let ahead = !before_move && matches!(pose, Pose::Front(_));
+                let aim = Aim {
+                    pose,
+                    cells: vec![target],
+                    remove: remove || before_move,
+                };
+                let mut c = scene(&aim, after, if ahead { fault } else { "" }, count);
+                if let Some((x, z)) = movement {
+                    let (dx, dy) = if ahead { (-200 * x, 200 * z) } else { (0, 0) };
+                    for j in 0..40 {
+                        let x = 220 + j * 211 % 1300 + dx;
+                        let y = 50 + j * 97 % 110 + dy;
+                        c.fill(x as u32, y as u32, 48, 40, [60; 3]);
+                    }
+                }
+                power(&mut c, 61);
+                bytes(c)
+            };
+            let pair =
+                |pose, c, count| [false, true].map(|after| frame(pose, c, after, false, count));
+            let below = under.map(|c| pair(Pose::Under, c, stock + u32::from(!remove)));
+            // 平移前面前一格仍有方块，不能用它核对平移后的施工目标。
+            let before_move =
+                movement.map(|_| frame(Pose::Front(dir), cell, false, true, stock + 1));
+            let facing = if fault == "wrong" { Dir::Toward } else { dir };
+            let ahead = pair(Pose::Front(facing), cell, stock + u32::from(remove));
+            with_site(
+                move |b| {
+                    let hits = actions(b).iter().filter(|&&k| k == key).count();
+                    let raised = b.with_device(|d| {
+                        d.trace()
+                            .iter()
+                            .any(|e| matches!(e, Observed::Pad(p) if p.sticks[1].1 > 0))
+                    });
+                    if !raised && let Some(frames) = &below {
+                        return frames[hits].clone();
+                    }
+                    let moved = b.with_device(|d| d.trace().iter().any(|e| {
+                        matches!(e, Observed::Dual(c) if c.key == Some(Key::Zl) && c.stick != (0, 0))
+                    }));
+                    if !moved && let Some(frame) = &before_move {
+                        return frame.clone();
+                    }
+                    ahead[hits - n].clone()
+                },
+                |site, board, path| {
+                    let built = if remove { build.len() } else { from };
+                    let mut r = prefix(path, &build, json!({}), built);
+                    if remove {
+                        let plan = down.describe(phase).unwrap();
+                        let start = stock - n as u32;
+                        r.add_remove(plan.clone(), s.cells().clone(), vec![start], true)
+                            .unwrap();
+                        advance(&mut r, &plan[..from], true);
+                    } else {
+                        let mut m = json!(site.memory);
+                        m["texts"].as_object_mut().unwrap().remove(TEXT_CRUSH);
+                        site.memory = serde_json::from_value(m).unwrap();
+                        site.memory.validate(false, false).unwrap();
+                    }
+                    site.stacks = r.stock().to_vec();
+                    site.job = Some(r);
+                    let result = route.execute(site, phase, from, front + 1);
+                    let events = actions(board);
+                    let ok = fault.is_empty();
+                    assert_eq!(
+                        result.is_ok(),
+                        ok,
+                        "{phase} {from} {fault}: {events:?} {result:?}"
+                    );
+                    assert_eq!(site.job().unwrap().next(), front + usize::from(ok));
+                    assert!(!site.job().unwrap().has_pending());
+                    let mut hits = events.clone();
+                    hits.retain(|&k| k == "A" || k == "ZR");
+                    assert_eq!(hits, vec![key; n + usize::from(ok)]);
+                    if ok {
+                        assert_eq!(
+                            events.iter().filter(|&&k| k == "stick").count(),
+                            usize::from(movement.is_some())
+                        );
+                    }
+                },
+            );
+        }
     }
 }
 
