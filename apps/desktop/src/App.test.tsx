@@ -348,9 +348,12 @@ describe("互换", () => {
     expect(full).toBeGreaterThan(200);
     await userEvent.click(button("收起游戏画面的小图"));
     expect(width()).toBeLessThan(60);
+    // 看游戏时，岛的镜头不动，占着的地方也不变。
+    await swap();
+    expect(width()).toBeLessThan(60);
+    await swap();
     await userEvent.click(button("拿出游戏画面的小图"));
     expect(width()).toBe(full);
-    // 看游戏时，岛的镜头不动，占着的地方也不变。
     await swap();
     expect(width()).toBe(full);
   });

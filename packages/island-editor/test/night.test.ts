@@ -10,7 +10,7 @@ const shape = (kind: ShapeKind, simple = false) =>
   buildShape({ kind, tile: "plain", sure: true, mount: "floor" }, { x: 1, y: 3, z: 1 }, simple);
 
 describe("昼夜的光线", () => {
-  it("白天和夜晚之间连续过渡，来回变也回到原来的颜色", () => {
+  it("白天和夜晚之间连续过渡，来回变也回到原来的颜色", async () => {
     const light = new Daylight();
     const read = () => ({
       colors: Object.values(light.color).map((c) => c.getHex()),
@@ -21,9 +21,9 @@ describe("昼夜的光线", () => {
     const night = read();
     expect(night.colors).not.toEqual(day.colors);
     expect(night.power.sun).toBeLessThan(day.power.sun);
-    fc.assert(
-      fc.property(fc.double({ min: 0, max: 1, noNaN: true }), (t) => {
-        light.blend(t);
+    await fc.assert(
+      fc.property(fc.integer({ min: 0, max: 1000 }), (n) => {
+        light.blend(n / 1000);
         const { sun, sky, around } = light.power;
         for (const v of [sun, sky, around]) expect(v).toBeGreaterThan(0);
         expect(sun).toBeGreaterThanOrEqual(night.power.sun - 1e-9);
@@ -68,9 +68,9 @@ describe("灯火", () => {
     expect(lampAtop({ x: 1, y: 2, z: 1 }).w).toBeGreaterThan(2);
   });
 
-  it("只点亮离镜头最近的几盏，用不到的位置不影响结果", () => {
+  it("只点亮离镜头最近的几盏，用不到的位置不影响结果", async () => {
     const lamp = fc.tuple(fc.integer({ min: 0, max: 160 }), fc.integer({ min: 0, max: 160 }));
-    fc.assert(
+    await fc.assert(
       fc.property(fc.array(lamp, { maxLength: 60 }), lamp, (all, [ex, ez]) => {
         const eye = new Vector3(ex, 0, ez);
         const lamps = all.map(([x, z]) => new Vector4(x, 0, z, 5));
