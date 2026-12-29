@@ -160,7 +160,8 @@
   line-height: 1;
 }
 
-/* ---- 右下角：手柄和急停，永远在最上层 ---- */
+/* ---- 右下角：手柄和急停，永远在最上层 ----
+   占的地方变了，src-tauri/src/placement.rs 里的 HAND 也要跟着改。 */
 
 .pl-app-hand {
   position: absolute;

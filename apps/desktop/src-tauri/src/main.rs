@@ -11,7 +11,7 @@ use pokoloom_desktop::close::BUTTONS;
 use pokoloom_desktop::error_codes::{self, DesktopIssueCode};
 use pokoloom_desktop::gamepad::{DeviceKind, Mode, Release, SystemBackend, View};
 use pokoloom_desktop::pad::{self, Grab, Notice, Pad, PadView, SystemSource};
-use pokoloom_desktop::placement::{Screen, place};
+use pokoloom_desktop::placement::{Area, place};
 use pokoloom_desktop::shell::{Closing, Dialogs, Restored, Shell, Warning};
 use pokoloom_desktop::view::Snapshot;
 use pokoloom_desktop::workspace::{OpenOutcome, SaveOutcome};
@@ -410,24 +410,41 @@ fn put(window: &WebviewWindow, size: (f64, f64), at: Option<(i32, i32)>) -> taur
     let mut screens: Vec<_> = window.available_monitors()?.iter().map(screen).collect();
     // 默认放在主窗口所在的屏幕上。
     let main = window.app_handle().get_webview_window(MAIN);
-    let home = main.map(|main| main.current_monitor()).transpose()?;
+    let home = main
+        .as_ref()
+        .map(|main| main.current_monitor())
+        .transpose()?;
     if let Some(home) = home.flatten().map(|home| screen(&home)) {
         screens.sort_by_key(|screen| *screen != home);
     }
-    match place(at, size, &screens) {
+    match place(at, main.as_ref().and_then(canvas), size, &screens) {
         Some((x, y)) => window.set_position(PhysicalPosition::new(x, y)),
         None => Ok(()),
     }
 }
-fn screen(monitor: &Monitor) -> Screen {
+fn screen(monitor: &Monitor) -> Area {
     let area = monitor.work_area();
-    Screen {
+    Area {
         x: area.position.x,
         y: area.position.y,
         width: area.size.width,
         height: area.size.height,
         scale: monitor.scale_factor(),
     }
+}
+/// 窗口里能画东西的部分。最小化时没有位置可言。
+fn canvas(window: &WebviewWindow) -> Option<Area> {
+    if window.is_minimized().ok()? {
+        return None;
+    }
+    let (at, size) = (window.inner_position().ok()?, window.inner_size().ok()?);
+    Some(Area {
+        x: at.x,
+        y: at.y,
+        width: size.width,
+        height: size.height,
+        scale: window.scale_factor().ok()?,
+    })
 }
 /// 窗口中心在屏幕上的位置。
 fn center(window: &WebviewWindow) -> Option<(i32, i32)> {

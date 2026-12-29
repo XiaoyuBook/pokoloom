@@ -7,7 +7,7 @@ import type { PadView } from "./types";
 
 /** 键位、指针速度和大小，由主窗口保存。悬浮窗只从这里读大小。 */
 const SETTINGS_KEY = "pokoloom.pad";
-/** 悬浮窗上次的位置，由悬浮窗自己保存。 */
+/** 用户把悬浮窗拖到了哪里，由悬浮窗自己保存。没拖过就没有，每次都弹在主窗口的「手柄」按钮上面。 */
 const PLACE_KEY = "pokoloom.pad.place";
 
 function read(key: string): unknown {
@@ -102,7 +102,7 @@ export class PadController {
     if (!available) return;
     void this.#attempt(invoke("pad_configure", { config: toConfig(settings) }));
     if (settings.size !== before.size) {
-      quietly(invoke("pad_place", { size: PAD_SIZES[settings.size], reset: false }));
+      quietly(invoke("pad_place", { size: PAD_SIZES[settings.size], reset: savedPlace() === null }));
     }
   }
 
@@ -152,6 +152,8 @@ export class PadOverlay implements PadClient {
   #dragging: Promise<unknown> = Promise.resolve();
   /** 有一次移动还没执行。执行时才取光标的位置，所以排一次就够了。 */
   #waiting = false;
+  /** 用户拖动过。窗口自己挪的不算，不记下来。 */
+  #dragged = false;
 
   readonly getState = (): PadState => this.#view;
   readonly subscribe = (listener: () => void): (() => void) => {
@@ -167,7 +169,9 @@ export class PadOverlay implements PadClient {
   }
   async #start(): Promise<void> {
     await listen<PadView>("pad", (event) => this.#receive(event.payload));
-    await getCurrentWindow().onMoved(({ payload: { x, y } }) => write(PLACE_KEY, [x, y]));
+    await getCurrentWindow().onMoved(({ payload: { x, y } }) => {
+      if (this.#dragged) write(PLACE_KEY, [x, y]);
+    });
     const view = await invoke<PadView>("pad_ready");
     this.#receive(view);
     // 载入期间已经关闭，窗口不该留着。
@@ -185,6 +189,7 @@ export class PadOverlay implements PadClient {
     quietly(invoke("pad_enter", { grab }));
   }
   drag(start: boolean): void {
+    this.#dragged ||= !start;
     if (this.#waiting && !start) return;
     this.#waiting = !start;
     this.#dragging = this.#dragging.then(() => {
@@ -193,6 +198,8 @@ export class PadOverlay implements PadClient {
     });
   }
   reset(): void {
+    this.#dragged = false;
+    write(PLACE_KEY, null);
     quietly(invoke("pad_place", { size: PAD_SIZES[savedSize()], reset: true }));
   }
   close(): void {
