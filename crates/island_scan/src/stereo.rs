@@ -776,13 +776,23 @@ impl Tuned {
 pub fn tune(frames: &[Frame], fit: &Fit, area: &Area, starts: &[[f64; 4]]) -> Tuned {
     let cells: Vec<(i32, i32)> = area.cells().collect();
     let found: Vec<Option<i32>> = spread_over(&cells, |&cell| {
-        levels(&fit.lens)
+        let mut fits: Vec<Level> = levels(&fit.lens)
             .map(|h| level(frames, &fit.lens, &fit.eyes, cell, h))
             .filter(|l| l.agree >= 4 && l.spread.0 >= WIDE && l.spread.1 >= WIDE)
-            .max_by(|a, b| {
-                (a.agree, a.score)
-                    .partial_cmp(&(b.agree, b.score))
-                    .expect("不是数")
+            .collect();
+        fits.sort_by(|a, b| {
+            (b.agree, b.score)
+                .partial_cmp(&(a.agree, a.score))
+                .expect("不是数")
+        });
+        // 垂直往下拍时，靠花样重复才对得上的假高度不能拿来当准：照着它调，各张照片的位置会被挪去凑它，
+        // 真实的高度反而对不上了。排在前面的是假的，就顺次看后面的；都是假的，这格不用。
+        fits.iter()
+            .take(RIVALS)
+            .find(|l| {
+                let found = (l.level, l.score);
+                !upright(fit.lens.pitch)
+                    || !elsewhere(frames, &fit.lens, &fit.eyes, cell, found, &l.members)
             })
             .map(|l| l.level)
     });
@@ -941,32 +951,31 @@ fn adjust(
     let mut best = before;
     for round in 0..3 {
         // 各张照片轮流对着其余照片挪位置。
-        let Some(eyes) = pose(&q, &nudge) else {
+        let Some(mut eyes) = pose(&q, &nudge) else {
             return untouched(before);
         };
         let lens = lens_of(&q);
-        let others: Vec<Vec<Tile>> = anchors
+        let mut others: Vec<Vec<Tile>> = anchors
             .iter()
             .map(|&(cell, h)| tiles_at(&lens, &eyes, cell, h))
             .collect();
         let shots: Vec<usize> = (0..frames.len()).collect();
-        let moves = spread_over(&shots, |&i| {
-            let gain = |d: (f64, f64)| -> f32 {
+        // 第 i 张挪开 `d` 格后，在一个选出的格上与其余照片一共有多像。
+        let gain_at =
+            |eyes: &[(f64, f64)], others: &[Vec<Tile>], i: usize, d: (f64, f64), k: usize| {
+                let (cell, h): ((i32, i32), i32) = anchors[k];
                 let eye = (eyes[i].0 + d.0, eyes[i].1 + d.1);
-                let mut sum = 0f32;
-                for (&(cell, h), rest) in anchors.iter().zip(&others) {
-                    let Some(mine) = tile(&frames[i], &lens, eye, cell, f64::from(h), i) else {
-                        continue;
-                    };
-                    if mine.rough < ROUGH {
-                        continue;
-                    }
-                    for b in rest.iter().filter(|b| b.view != i && far(&eyes, i, b.view)) {
-                        sum += exact(&mine, b).max(0.0);
-                    }
-                }
-                sum
+                tile(&frames[i], &lens, eye, cell, f64::from(h), i)
+                    .filter(|mine| mine.rough >= ROUGH)
+                    .map_or(0.0, |mine| {
+                        others[k]
+                            .iter()
+                            .filter(|b| b.view != i && far(eyes, i, b.view))
+                            .map(|b| exact(&mine, b).max(0.0))
+                            .sum::<f32>()
+                    })
             };
+        let best_move = |gain: &dyn Fn((f64, f64)) -> f32| {
             let mut top = (gain((0.0, 0.0)), (0.0, 0.0));
             for (reach, pace) in [(3i32, 0.1), (2, 0.04), (2, 0.015)] {
                 let from = top.1;
@@ -981,7 +990,41 @@ fn adjust(
                 }
             }
             top.1
-        });
+        };
+        let moves = if upright(q[1]) {
+            // 一张挪完再挪下一张。隔得近的照片之间不比，照片常常分成互相比的两团；一起挪的话，
+            // 两团各自挪到对方原来的位置，换来换去总也对不到一起。
+            let mut moves = vec![(0.0, 0.0); frames.len()];
+            for i in shots {
+                let step = best_move(&|d| {
+                    spread_over(&order, |&k| gain_at(&eyes, &others, i, d, k))
+                        .iter()
+                        .sum()
+                });
+                if step == (0.0, 0.0) {
+                    continue;
+                }
+                moves[i] = step;
+                eyes[i] = (eyes[i].0 + step.0, eyes[i].1 + step.1);
+                for (tiles, &(cell, h)) in others.iter_mut().zip(&anchors) {
+                    tiles.retain(|t| t.view != i);
+                    tiles.extend(
+                        tile(&frames[i], &lens, eyes[i], cell, f64::from(h), i)
+                            .filter(|t| t.rough >= ROUGH),
+                    );
+                }
+            }
+            moves
+        } else {
+            spread_over(&shots, |&i| {
+                best_move(&|d| {
+                    order
+                        .iter()
+                        .map(|&k| gain_at(&eyes, &others, i, d, k))
+                        .sum()
+                })
+            })
+        };
         let n = moves.len() as f64;
         let mean = moves
             .iter()
