@@ -55,40 +55,62 @@ fn devices(
         site.pad.check()?;
         work(&mut site)
     })();
-    let result = if set.fly {
-        if crate::run::fly::default_landing(result.is_ok(), site.controlled) {
-            combine(
-                result,
-                site.land()
-                    .map_err(|e| format!("{e}，未确认解除变身，请人工复核")),
-            )
-        } else {
-            combine(result, Err("未确认解除变身，请人工复核".into()))
-        }
-    } else {
-        result
-    };
-    let mut result = combine(result, site.pad.close());
-    if let Some(r) = site.job.as_mut() {
-        if result.is_ok() || site.controlled || site.gather_home {
-            let saved = site
-                .eye
-                .now()
-                .and_then(|(_, s)| r.checkpoint(s.scene(), &site.stacks, r.gathering(), true));
-            result = combine(result, saved);
-        }
-        if result.is_err() {
-            result = combine(result, r.halted());
-        }
-    }
-    let end =
-        interrupt.close_started_at().unwrap_or_else(Instant::now) + Duration::from_millis(4400);
-    let result = combine(result, film.map_or(Ok(()), |f| f.finish(end)));
-    let result = combine(result, site.eye.finish(end));
+    let result = finish_site(site, set.fly, result, film, &interrupt);
     use std::io::Write;
     let _ = std::io::stderr().flush();
     let _ = std::io::stdout().flush();
     guard.finish();
+    result
+}
+
+// 可控的业务停机只允许尝试落地，不能豁免落地、急停和归中检查。
+pub(crate) fn finish_site(
+    mut site: Site,
+    fly: bool,
+    work: Result<(), String>,
+    film: Option<crate::rig::Filming>,
+    interrupt: &Interrupt,
+) -> Result<(), String> {
+    let land = if !fly {
+        Ok(())
+    } else if !interrupt.is_raised() && (work.is_ok() || site.controlled) {
+        site.land()
+            .map_err(|e| format!("{e}，未确认解除变身，请人工复核"))
+    } else {
+        Err("未确认解除变身，请人工复核".into())
+    };
+    let close = site.pad.close();
+    let safe =
+        land.is_ok() && close.is_ok() && (work.is_ok() || site.controlled || site.gather_home);
+    let mut result = combine(combine(work, land), close);
+    // 先封尾，关窗预算不用于等待断点画面。
+    let end =
+        interrupt.close_started_at().unwrap_or_else(Instant::now) + Duration::from_millis(4400);
+    if let Some(f) = film {
+        result = combine(result, f.finish(end));
+    }
+    if safe
+        && !interrupt.is_raised()
+        && let Some(r) = site.job.as_mut()
+    {
+        let saved = site.eye.now().and_then(|(_, s)| {
+            let scene = s.scene();
+            if interrupt.is_raised() {
+                return Err("断点采集中断".into());
+            }
+            r.checkpoint(scene, &site.stacks, r.gathering(), true)
+        });
+        result = combine(result, saved);
+    }
+    result = combine(result, site.eye.finish(end));
+    if interrupt.is_raised() {
+        result = combine(result, Err("外部中断".into()));
+    }
+    if result.is_err()
+        && let Some(r) = site.job.as_mut()
+    {
+        result = combine(result, r.halted());
+    }
     result
 }
 
@@ -623,6 +645,13 @@ impl Route {
         }
     }
 }
+fn stock_matches(record: &[u32], stock: &[u32], new_remove: bool) -> bool {
+    if new_remove {
+        record.len() == stock.len()
+    } else {
+        record == stock
+    }
+}
 fn interval(from: usize, to: Option<usize>, len: usize) -> Result<usize, String> {
     let end = to.unwrap_or(len);
     if from > end || end > len {
@@ -788,8 +817,10 @@ fn on_site(command: &str, args: &Args) -> Result<(), String> {
         } else {
             r.next()
         };
-        if from != next || (!independent || continuing) && r.stock() != stock {
-            return Err(format!("须从记录当前阶段第 {next} 步续做且库存一致"));
+        if from != next || !stock_matches(r.stock(), &stock, independent && !continuing) {
+            return Err(format!(
+                "须从记录当前阶段第 {next} 步续做，库存槽数须相同，续做数量须一致"
+            ));
         }
     }
     let mut targets: Cells = b.difference(existing).copied().collect();
@@ -1061,6 +1092,15 @@ pub fn calibrate(fly: bool, args: Vec<String>) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn independent_remove_preserves_slots() {
+        assert!(stock_matches(&[3], &[1], true));
+        assert!(!stock_matches(&[3], &[1], false));
+        for stock in [vec![], vec![1, 2]] {
+            assert!(!stock_matches(&[3], &stock, true));
+        }
+    }
+
     #[test]
     fn calibration_has_no_raw_output() {
         for fly in [false, true] {

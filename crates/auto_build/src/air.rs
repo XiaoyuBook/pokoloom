@@ -932,6 +932,10 @@ pub fn build(
         let workers = std::thread::available_parallelism()
             .map_or(1, usize::from)
             .min(SHARES as usize);
+        // 单测同时规划多座建筑，还要给实时设备测试留出调度窗口。
+        // 只限制每例并行度，不减少种子或搜索次数；CLI 仍用全部可用线程。
+        #[cfg(test)]
+        let workers = workers.min(2);
         let work: Vec<_> = (0..workers)
             .map(|i| {
                 let (ground, todo) = (&ground, &todo);

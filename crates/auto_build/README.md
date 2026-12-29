@@ -83,6 +83,7 @@ pokoloom-build probe --memory $m --image captures/front.png --slot 4 --view norm
 `build`、`cycle` 从正常形态地面起点开始；`fly-build`、`fly-cycle` 从蓝图外起飞。共同参数见 `pokoloom-build --help`。开工前人工核实场地，无场地文件时必须是基准平地。`--have` 是非空、无重复的局部格数组，必须是蓝图子集；正常模式不接受。飞行搭建时视为原有障碍，不授予拆权。
 
 - 新作业独占创建 `--out` 下的 `job.jsonl`。每次启动新建诊断子目录；`steps.jsonl` 和截图不能授权。记录只追加，写入 Pending 并同步后才发动作，双帧和库存确认后写 Confirmed。记录是本机受信文件，不要编辑、复制回滚或使用外来记录。
+- 只有业务成功、低能量可控暂停或回收对账待复核，且飘浮已解除、松键归中已确认、未发生外部中断，才采集新的断点画面。关窗时优先归中和封尾录像，不等待断点帧。异常停止写入 Halted，不把弹窗或悬停画面当安全断点。
 - 独立 `demolish`、`fly-demolish` 及续做必须显式传 `--record captures/job/job.jsonl --confirm-site-reviewed`。必须复核同一场地、蓝图、站位、朝向、镜角、槽位与当前格。程序重算计划并比较断点画面和库存；未决动作、断序、记录不匹配或已关闭均不重试。飞行独立拆除的 `--have` 只能缩小授权目标，不能扩大。正常拆除须整图有记录。
 - `--from-step n` 必须是当前阶段下一步，`--to-step m` 表示只执行 [n,m)，即便到阶段末也不自动跨阶段。搭完后继续 cycle 的拆除从 0 起；已拆完未收齐的正常任务只复核回收，不重拆。中断后不能仅靠重连自动恢复。
 - `trace` 和 `hover` 参数依次为串口、标定文件、输出目录、槽号（hover 再给库存）、操作及 `--confirm-real-device`。仅限 `wait:毫秒`、`pitch:毫秒`、`shot`；hover 另允许已确认空地内的四向移动与 `rise/sink:毫秒`。任何开关组合都不授权脚本施工键。真实搭拆只能由主程序按受控区间执行。

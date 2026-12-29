@@ -182,9 +182,9 @@ impl Site {
             if !self.afloat(&s) {
                 return Err("落地前界面不明".into());
             }
-            if self.holding(&s).is_some() {
+            if let Some(held) = self.holding(&s) {
                 self.pad.hold(press(PadButton::B), 80)?;
-                self.wait_hands(self.active_slot(), false)?;
+                self.wait_hands(held, false)?;
             }
             let s = self.eye.now()?.1;
             if !self.afloat(&s) || s.held_slot(0..SLOTS).is_some() {
@@ -751,14 +751,4 @@ fn tapping(taps: i32) -> Vec<(PadState, u64)> {
     (0..taps.abs())
         .flat_map(|_| [(key, TAP), (zl, TAP)])
         .collect()
-}
-
-pub(crate) fn default_landing(completed: bool, controlled: bool) -> bool {
-    completed || controlled
-}
-#[test]
-fn regression_land() {
-    assert!(default_landing(true, false));
-    assert!(default_landing(false, true));
-    assert!(!default_landing(false, false));
 }

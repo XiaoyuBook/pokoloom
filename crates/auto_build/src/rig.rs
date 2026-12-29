@@ -12,9 +12,10 @@ use input_port::{
     session::StopResult,
     status::{LinkState, Owner},
 };
+#[cfg(any(windows, test))]
+use std::num::NonZeroUsize;
 use std::{
     collections::VecDeque,
-    num::NonZeroUsize,
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -22,9 +23,11 @@ use std::{
     thread::{JoinHandle, sleep, spawn},
     time::{Duration, Instant},
 };
-use video_hub::{
-    CaptureSource, CaptureStatus, DeviceMode, RawFrame, RawSubscription, VideoCapture, monotonic_ms,
-};
+#[cfg(any(windows, test))]
+use video_hub::CaptureSource;
+#[cfg(windows)]
+use video_hub::DeviceMode;
+use video_hub::{CaptureStatus, RawFrame, RawSubscription, VideoCapture, monotonic_ms};
 
 /// 固件的手动控制需要持续续期，间隔须明显短于其超时。
 const RENEW: Duration = Duration::from_millis(40);
@@ -83,7 +86,7 @@ impl Shared {
 fn permitted(landing: bool, pad: PadState) -> bool {
     !landing
         || pad.is_neutral()
-        || [PadButton::A, PadButton::B, PadButton::L]
+        || [PadButton::A, PadButton::B]
             .iter()
             .any(|&k| pad == press(k))
 }
@@ -137,9 +140,16 @@ impl Pad {
         }
         let port_pair = InputPort::connect_shared_strict(port.into())
             .map_err(|e| format!("控制板连接失败：{e:?}"))?;
-        let (port, grant) = port_pair;
+        Self::from_port(port_pair, eye, interrupt)
+    }
+    fn from_port(
+        (port, grant): (InputPort, input_port::port::ManualGrant),
+        eye: &mut Eye,
+        interrupt: Interrupt,
+    ) -> Result<Self, String> {
         let stop = port.stop_handle();
         interrupt.attach(stop.clone());
+        eye.interrupt = interrupt.clone();
         let watch = port.status();
         let connection = port.info().connection;
         let mut pad = Self {
@@ -435,6 +445,9 @@ impl Drop for Filming {
 
 /// 常驻的 1080p 视频流。
 pub struct Eye {
+    interrupt: Interrupt,
+    #[cfg(test)]
+    reads: Arc<AtomicU64>,
     capture: VideoCapture,
     frames: RawSubscription,
     last: Option<Arc<RawFrame>>,
@@ -472,6 +485,12 @@ impl Eye {
         let source: Box<dyn CaptureSource> =
             Box::new(video_hub::dshow::open(id, Some(mode), generation, 5_000).map_err(e)?);
         capture.start(source, 5_000).map_err(e)?;
+        Ok(Self::from_capture(capture))
+    }
+    #[cfg(any(windows, test))]
+    fn from_capture(capture: VideoCapture) -> Self {
+        let hub = capture.hub();
+        let generation = hub.generation();
         let (tx, rx) = std::sync::mpsc::sync_channel::<(Arc<RawFrame>, std::path::PathBuf)>(3);
         let writer = spawn(move || {
             for (raw, path) in rx {
@@ -484,14 +503,17 @@ impl Eye {
                 }
             }
         });
-        Ok(Self {
+        Self {
+            #[cfg(test)]
+            reads: Arc::default(),
+            interrupt: Interrupt::default(),
             shots: Some(tx),
             writer: Some(writer),
             frames: hub.subscribe(),
             last: None,
             capture,
             generation,
-        })
+        }
     }
 
     #[cfg(not(windows))]
@@ -501,8 +523,13 @@ impl Eye {
 
     /// 等待在 `after_ms`（进程单调时钟）之后采到的第一张画面。
     pub fn after(&mut self, after_ms: u64) -> Result<(u64, Shot), String> {
+        #[cfg(test)]
+        self.reads.fetch_add(1, Ordering::Relaxed);
         let end = Instant::now() + VIDEO_LOST;
         loop {
+            if self.interrupt.is_raised() {
+                return Err("等帧中断".into());
+            }
             match self.frames.try_next() {
                 Ok(Some(raw)) if raw.captured_at_ms > after_ms => {
                     if !valid(
@@ -648,7 +675,13 @@ mod regression {
 }
 #[test]
 fn landing_only() {
-    for key in [PadButton::Y, PadButton::Zr, PadButton::X, PadButton::Plus] {
+    for key in [
+        PadButton::Y,
+        PadButton::Zr,
+        PadButton::X,
+        PadButton::Plus,
+        PadButton::L,
+    ] {
         assert!(!permitted(true, press(key)));
     }
     assert!(!permitted(true, left(20, 30)));
@@ -691,3 +724,6 @@ fn integrity_and_generation() {
     raw.bytes = Arc::new(vec![0; 100]);
     assert!(!valid(&raw, 1, None));
 }
+
+#[cfg(test)]
+mod offline;

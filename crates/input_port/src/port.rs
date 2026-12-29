@@ -465,13 +465,22 @@ impl InputPort {
     }
     /// Construction cannot continue with one controller, or after reconnecting.
     pub fn connect_shared_strict(name: String) -> Result<(Self, ManualGrant), ConnectError> {
+        Self::connect_shared_strict_with(name, SystemSerialTransport::new(), SystemClock)
+    }
+    /// Same fail-stop policy with a supplied transport (e.g. SimLink).
+    /// The transport must interpret deadlines on the supplied clock.
+    pub fn connect_shared_strict_with(
+        name: String,
+        transport: impl SerialTransport,
+        clock: impl Clock,
+    ) -> Result<(Self, ManualGrant), ConnectError> {
         let port = Self::launch(
             DeviceKind::TwinJoy,
             name,
             None,
             Some(true),
-            SystemSerialTransport::new(),
-            SystemClock,
+            transport,
+            clock,
         )?;
         let grant = ManualGrant(port.shared.clone());
         Ok((port, grant))
