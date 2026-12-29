@@ -106,6 +106,8 @@ impl PendingJpeg {
 #[derive(Clone)]
 pub(crate) enum Captured {
     Raw(Arc<RawFrame>),
+    // 仅 Windows 采集后端与测试会构造；消费端在各平台共用，故保留变体。
+    #[cfg_attr(not(any(windows, test)), allow(dead_code))]
     Jpeg(Arc<PendingJpeg>),
 }
 
@@ -120,7 +122,7 @@ impl Captured {
 }
 
 /// 采集回调解包后的像素形态。非 MJPG 直接得到像素，MJPG 默认仅保存帧头尺寸与压缩字节。
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 pub(crate) enum CapturedPixels {
     Raw(Pixels),
     Jpeg {
@@ -130,7 +132,7 @@ pub(crate) enum CapturedPixels {
     },
 }
 
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 impl CapturedPixels {
     pub(crate) fn into_captured(
         self,
@@ -235,7 +237,7 @@ fn jpeg_decoder_options() -> DecoderOptions {
 
 /// 采集回调路径处理 MJPG：先用 `zune-jpeg` 只解析帧头获取宽高并复制压缩字节，避免无人读像素时每帧解码。
 /// 帧头解析失败时调用原 `Pixels::from_image` 路径，保留完全一致的容错行为与错误值。
-#[cfg(any(windows, test))]
+#[cfg(windows)]
 pub(crate) fn parse_mjpg(bytes: &[u8]) -> Result<CapturedPixels, VideoError> {
     let mut decoder =
         zune_jpeg::JpegDecoder::new_with_options(ZCursor::new(bytes), jpeg_decoder_options());

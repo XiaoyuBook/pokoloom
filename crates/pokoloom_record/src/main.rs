@@ -427,7 +427,8 @@ fn unique_recording_dir(parent: &Path) -> io::Result<PathBuf> {
 
 fn open_video_source(
     video: VideoBackend,
-    device: Option<&str>,
+    // 仅 Windows 采集后端读取设备标识。
+    #[cfg_attr(not(windows), allow(unused_variables))] device: Option<&str>,
     requested_video: Option<(u32, u32, u32)>,
     generation: u64,
 ) -> Result<Box<dyn CaptureSource>, String> {
