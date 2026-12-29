@@ -138,14 +138,14 @@ export function PlotArrows({ session, view }: Props) {
   );
 }
 
-/** 放不下的原因，写在预览旁边。 */
+/** 放不下的原因，写在预览旁边。松手之前要一直读得到。 */
 export function ProblemBubble({ session, view }: Props) {
   const preview = useSession(session, (s) => s.preview);
   const problem = preview?.problems[0];
   if (!preview || !problem) return null;
   const { min, size } = preview.box;
   return (
-    <Pin view={view} at={vec(min.x + size.x / 2, min.y + size.y + 0.4, min.z + size.z / 2)}>
+    <Pin view={view} at={vec(min.x + size.x / 2, min.y + size.y + 0.4, min.z + size.z / 2)} weight={Infinity}>
       <p className="pl-problem">{problem.message}</p>
     </Pin>
   );

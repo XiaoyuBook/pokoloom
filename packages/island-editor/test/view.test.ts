@@ -1,7 +1,10 @@
 // @vitest-environment jsdom
 import * as fc from "fast-check";
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EditorSession, type Vec3, vec } from "../src/core";
+import { ProblemBubble } from "../src/ui/Labels";
 import { sampleCatalog } from "./helpers";
 import { type Island, NONE, closeAll, drawn, open, slowDown } from "./openIsland";
 
@@ -154,6 +157,60 @@ describe("钉在画面上的按钮", () => {
     free();
     run(0.05);
     expect(plain.style.visibility).toBe("visible");
+  });
+
+  it("放不下的原因总是整句读得到：旁边有别的东西，或者到了画面边上，就挪到最近的空处", () => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const { session, view, run, size } = open();
+    session.enterPlot(98, 86);
+    run(1.5);
+    const root = createRoot(document.body.appendChild(document.createElement("div")));
+    act(() => root.render(createElement(ProblemBubble, { session, view })));
+    // 地面以下放不了。
+    session.choose("blk_brick");
+    act(() => session.hover(vec(98, 0, 86)));
+    const why = document.querySelector<HTMLElement>(".pl-pin:has(.pl-problem)")!;
+    Object.defineProperties(why, { offsetWidth: { value: 260 }, offsetHeight: { value: 47 } });
+    /** 整句话占着哪里，以底边中点定位。 */
+    const at = () => {
+      run(0.05);
+      expect(why.style.visibility).toBe("visible");
+      const [x, y] = why.style.transform.match(/-?[\d.]+/g)!.map(Number) as [number, number];
+      return { x, y };
+    };
+    const { x, y } = at();
+    // 左边、右边、上面各来一块，压住它一点。
+    const around: [string, number, number, { x: number; y: number }][] = [
+      ["左边", x - 330, y - 100, { x: x + 11, y }],
+      ["右边", x + 119, y - 100, { x: x - 11, y }],
+      ["上面", x - 100, y - 236, { x, y: y + 11 }],
+    ];
+    const moved = around.map(([where, left, top]) => {
+      const free = view.keepClear({ left, top, width: 211, height: 200 });
+      const now = at();
+      free();
+      return [where, Math.round(now.x - x), Math.round(now.y - y)];
+    });
+    expect(moved).toEqual(around.map(([where, , , to]) => [where, to.x - x, to.y - y]));
+    expect(at()).toEqual({ x, y });
+
+    // 凑近了看，这个物件的上面和左边都在画面外。
+    for (const [dx, dz] of [
+      [0, -16],
+      [-16, 0],
+      [16, 0],
+      [0, 15],
+    ] as const) {
+      act(() => session.hover(vec(98 + dx, 0, 86 + dz)));
+      view.zoom(0.2);
+      run(1.5);
+      const now = at();
+      expect(now.x).toBeGreaterThanOrEqual(130);
+      expect(now.x).toBeLessThanOrEqual(size.width - 130);
+      expect(now.y).toBeGreaterThanOrEqual(47);
+      expect(now.y).toBeLessThanOrEqual(size.height);
+    }
+    act(() => root.unmount());
   });
 
   it("箭头落在画面上别的东西底下时不显示，免得看得见却点不到；几处都要避开，移开一处不影响另一处", () => {

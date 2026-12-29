@@ -165,8 +165,11 @@
     transform: translateX(32px);
   }
 }
-.pl-app-stage[data-narrow] .pl-app-card-waves {
-  display: none;
+/* 窗口再窄，波纹就划到左上角的说明上了。 */
+@media (width < 940px) {
+  .pl-app-card-waves {
+    display: none;
+  }
 }
 
 .pl-app-card-picture {

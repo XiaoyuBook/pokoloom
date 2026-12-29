@@ -155,6 +155,10 @@
   font-weight: 600;
   line-height: 25px;
 }
+/* 在地块里，这一块停在右上角宿主的东西左边，写不下的说明就换行。 */
+.pl-where[data-inside] {
+  max-width: calc(100% - 16px - var(--pl-keep-corner, 0px) - 10px);
+}
 /* 俯瞰时，说明接在海面上那几个大字的旁边。 */
 .pl-where:not([data-inside]) {
   top: 0;
@@ -178,9 +182,11 @@
   margin-top: 5px;
   font-size: 13px;
   line-height: 20px;
+  word-break: keep-all;
 }
 .pl-map-stamp {
   --rim: 8px;
+  flex: none;
   grid-template-rows: 95px 25px;
   align-self: start;
   width: 117px;
@@ -1073,7 +1079,8 @@
 }
 .pl-problem {
   width: max-content;
-  max-width: 260px;
+  max-width: 320px;
+  margin-bottom: 12px;
   padding: 4px 12px;
   border-left: 6px solid var(--_danger);
   background: var(--_surface);
@@ -1251,8 +1258,12 @@
     font-size: 12px;
     line-height: 19px;
   }
-  /* 再窄就要伸到右上角宿主的东西下面去了。 */
-  @container pl-island (width < 480px) {
+  /* 说明要换行，再多一行就把坐标挤到物件列表上了，不写范围。 */
+  .pl-where[data-inside] .pl-note > p {
+    display: none;
+  }
+  /* 再窄就写不下说明了，坐标也要小一点，才不会伸到右上角宿主的东西下面。 */
+  @container pl-island (width < 500px) {
     .pl-where[data-inside] .pl-note {
       display: none;
     }

@@ -36,9 +36,16 @@ describe("面板遮住了画面多少", () => {
   });
 });
 
-// 焦点落到画面外的按钮上时，浏览器会把 overflow: hidden 的盒子滚过去，整个界面就错位了。
-it("铺满的画面裁掉多余的部分，但不能被滚动", () => {
+describe("样式", () => {
   const css = readFileSync("src/style.css", "utf8");
   const rule = (selector: string) => css.split(`\n${selector} {`)[1]!.split("}")[0]!;
-  expect(rule(".pl-island-frame")).toMatch(/overflow: clip;/);
+
+  // 焦点落到画面外的按钮上时，浏览器会把 overflow: hidden 的盒子滚过去，整个界面就错位了。
+  it("铺满的画面裁掉多余的部分，但不能被滚动", () => {
+    expect(rule(".pl-island-frame")).toMatch(/overflow: clip;/);
+  });
+
+  it("在地块里，左上角的字停在宿主占着的右上角左边，不伸到它底下", () => {
+    expect(rule(".pl-where[data-inside]")).toMatch(/max-width: calc\(100% - [^;]*var\(--pl-keep-corner, 0px\)[^;]*\);/);
+  });
 });

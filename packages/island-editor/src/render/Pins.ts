@@ -1,6 +1,6 @@
 import { type PerspectiveCamera, Vector3 } from "three";
 import type { Insets } from "./CameraRig";
-import { type Label, declutter } from "./declutter";
+import { type Label, declutter, dodge } from "./declutter";
 
 interface Pin {
   /** 可以待的地方，排在前面的优先。 */
@@ -26,6 +26,7 @@ const EDGE = 19;
  * - 给了 `heading` 的是箭头按钮，以中心定位。它在画面上的方向写进 `--pl-turn`，朝右为 0，顺时针为正。
  *   落在面板或 {@link keepClear} 的地方底下时换一处待着；处处都被挡住就不显示，免得露出半个，或者点不到。
  * - 其余是文字，只有一处，以底边中点定位。互相挡住时只显示 `weight` 大的，相同时显示离镜头近的。
+ *   `weight` 是 `Infinity` 的一直显示，被挡住或者伸到画面外时，挪到最近的空处。
  */
 export class Pins {
   readonly #pins = new Map<HTMLElement, Pin>();
@@ -41,7 +42,7 @@ export class Pins {
       this.#changed = true;
     };
   }
-  /** 画面上这一块有别的东西，和它重叠的不显示，焦点所在的除外。返回的函数用来取消。 */
+  /** 画面上这一块有别的东西，和它重叠的让开或者不显示，焦点所在的除外。返回的函数用来取消。 */
   keepClear({ left, top, width, height }: Taken): () => void {
     const box = { x: left + width / 2, y: top + height, width, height, weight: Number.MAX_VALUE, depth: 0 };
     this.#taken.add(box);
@@ -73,6 +74,7 @@ export class Pins {
       };
     };
     const taken = [...this.#taken];
+    const area = { left: insets.left, right: width - insets.right, top: insets.top, bottom: height - insets.bottom };
     const covered = ({ x, y }: { x: number; y: number }) =>
       x < insets.left + EDGE ||
       x > width - insets.right - EDGE ||
@@ -84,7 +86,7 @@ export class Pins {
       const focused = element.contains(document.activeElement);
       const places = spots.map((at) => ({ at, ...project(at) }));
       const free = heading ? places.find((place) => place.inView && !covered(place)) : undefined;
-      return {
+      const label = {
         element,
         heading,
         focused,
@@ -94,6 +96,7 @@ export class Pins {
         height: element.offsetHeight,
         ...(free ?? places[0]!),
       };
+      return weight === Infinity ? { ...dodge(label, taken, area), inView: true } : label;
     });
     const texts = declutter<Label>([...taken, ...pinned.filter((one) => !one.heading && one.inView)]);
     for (const one of pinned) {

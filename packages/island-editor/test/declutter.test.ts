@@ -1,6 +1,6 @@
 import * as fc from "fast-check";
 import { expect, it } from "vitest";
-import { type Label, declutter } from "../src/render/declutter";
+import { type Label, declutter, dodge } from "../src/render/declutter";
 
 const label = (x: number, y: number, weight = 0, depth = 0): Label => ({
   x,
@@ -23,6 +23,49 @@ it("最小的窗口里挤在一起的地名只留近的，建过东西的优先"
   const built = { ...far, weight: 1 };
   expect(declutter([near, built])).toEqual(new Set([built]));
   expect(declutter([near, label(400, 366)]).size).toBe(2);
+});
+
+it("挪开的文字离原处最近，不和别的重叠，也不伸到外面；本来就在空处的不动", async () => {
+  const area = { left: 40, right: 420, top: 10, bottom: 290 };
+  const block = fc.record({
+    x: fc.integer({ min: 0, max: 460 }),
+    y: fc.integer({ min: 0, max: 340 }),
+    width: fc.integer({ min: 20, max: 460 }),
+    height: fc.integer({ min: 16, max: 340 }),
+    weight: fc.constant(0),
+    depth: fc.constant(0),
+  });
+  const size = { width: 130, height: 40, weight: Infinity, depth: 0 };
+  await fc.assert(
+    fc.property(
+      fc.integer({ min: -200, max: 700 }),
+      fc.integer({ min: -200, max: 500 }),
+      fc.array(block, { maxLength: 3 }),
+      (x, y, taken) => {
+        const from = { ...size, x, y };
+        const to = dodge(from, taken, area);
+        expect(to.x).toBeGreaterThanOrEqual(area.left + 65);
+        expect(to.x).toBeLessThanOrEqual(area.right - 65);
+        expect(to.y).toBeGreaterThanOrEqual(area.top + 40);
+        expect(to.y).toBeLessThanOrEqual(area.bottom);
+        // 一处一处地找，和它比远近。
+        let best = Infinity;
+        for (let left = area.left; left + 130 <= area.right; left++) {
+          for (let bottom = area.top + 40; bottom <= area.bottom; bottom++) {
+            const place = { ...size, x: left + 65, y: bottom };
+            const [dx, dy] = [place.x - x, place.y - y];
+            if (dx * dx + dy * dy >= best) continue;
+            if (taken.every((one) => shared(place, one).x <= 0 || shared(place, one).y <= 0)) best = dx * dx + dy * dy;
+          }
+        }
+        if (best === Infinity) return;
+        expect(taken.some((one) => collide(to, one))).toBe(false);
+        // 大小可能是奇数，边会落在半个像素上。
+        expect(Math.hypot(to.x - x, to.y - y)).toBeLessThanOrEqual(Math.sqrt(best) + 1);
+      },
+    ),
+    { numRuns: 200 },
+  );
 });
 
 it("显示的互不重叠，没显示的一定是被更重要的挡住，与传入的顺序无关", async () => {
