@@ -260,6 +260,23 @@ describe("快捷键", () => {
     );
   });
 
+  it("按住 Esc 不放只算按了一下，不会一路退出地块", async () => {
+    await click("中央草地");
+    await act(async () => {
+      session.setTool("area");
+      session.startArea(vec(98, 6, 86));
+    });
+    await key("Escape");
+    for (let i = 0; i < 5; i++) await key("Escape", { repeat: true });
+    expect(session.state.corner).toBeNull();
+    expect(session.state.plot).not.toBeNull();
+    // 移动镜头和换层要靠按住不放。
+    const { layer } = session.state;
+    await key("PageUp");
+    await key("PageUp", { repeat: true });
+    expect(session.state.layer).toBe(layer + 2);
+  });
+
   it("在快捷栏上按 Esc、滚轮缩小、挪到岛边之后，方向键仍归画面管", async () => {
     const leave: Record<string, () => Promise<void>> = {
       "在快捷栏上按 Esc": async () => {

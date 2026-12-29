@@ -18,7 +18,7 @@ const ARROWS: Readonly<Record<string, Drive>> = {
 const TOOLS = { v: "select", b: "place", g: "area", x: "erase" } as const;
 
 /** 浏览器和 React 的键盘事件都行。 */
-type KeyPress = Pick<KeyboardEvent, "key" | "ctrlKey" | "metaKey" | "altKey" | "shiftKey"> & {
+type KeyPress = Pick<KeyboardEvent, "key" | "repeat" | "ctrlKey" | "metaKey" | "altKey" | "shiftKey"> & {
   readonly target: EventTarget | null;
   preventDefault(): void;
 };
@@ -64,7 +64,8 @@ function act(
   // 以下的键俯瞰时也有用。
   switch (key) {
     case "escape":
-      return session.cancel();
+      // 按一下退一步。外层可能把按住 Esc 用作急停，那时不能一路退出地块。
+      return e.repeat || session.cancel();
     case "t":
       return view?.topView();
     case "home":
