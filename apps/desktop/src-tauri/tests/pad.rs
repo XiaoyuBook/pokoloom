@@ -158,7 +158,7 @@ fn keys_that_are_not_mapped_stay_with_the_computer<B: Board>() {
 }
 
 type Interruption<B> = (&'static str, fn(&Rig<B>), Option<Notice>);
-fn interruptions<B: Board>() -> [Interruption<B>; 13] {
+fn interruptions<B: Board>() -> [Interruption<B>; 14] {
     [
         ("暂停", |rig| rig.pad.pause(None), None),
         ("点悬浮窗", |rig| rig.pad.enter(Grab::Paused).unwrap(), None),
@@ -173,9 +173,10 @@ fn interruptions<B: Board>() -> [Interruption<B>; 13] {
             |rig| rig.hands.lose(Loss::Elevated),
             Some(Notice::Elevated),
         ),
+        ("锁屏", |rig| rig.hands.lose(Loss::Away), Some(Notice::Away)),
         (
-            "锁屏",
-            |rig| rig.hands.lose(Loss::Unknown),
+            "系统不再交来按键",
+            |rig| rig.hands.lose(Loss::Unheard),
             Some(Notice::Lost),
         ),
         (
@@ -553,10 +554,15 @@ fn a_mode_switch_never_hides_another_interruption() {
 fn nothing_is_taken_over_after_another_interruption() {
     type Interruption = (&'static str, fn(&Hands, &Pad), Option<Notice>);
     type Taking = (&'static str, fn() -> Rig<SimLink>, fn(&Rig<SimLink>));
-    let interruptions: [Interruption; 5] = [
+    let interruptions: [Interruption; 6] = [
         (
             "锁屏",
-            |hands, _| hands.lose(Loss::Unknown),
+            |hands, _| hands.lose(Loss::Away),
+            Some(Notice::Away),
+        ),
+        (
+            "系统不再交来按键",
+            |hands, _| hands.lose(Loss::Unheard),
             Some(Notice::Lost),
         ),
         (
@@ -959,7 +965,7 @@ fn play<B: Board>(seed: u64) {
                 trace.push(name.into());
                 let was = model.playing;
                 interrupt(&rig);
-                let lost = matches!(name, "管理员权限的窗口" | "锁屏");
+                let lost = matches!(name, "管理员权限的窗口" | "锁屏" | "系统不再交来按键");
                 let residue = match (name, B::HOLDS) {
                     ("断线", true) => Duration::MAX,
                     ("断线", false) => BOARD_EXPIRY + LAG,
@@ -1189,8 +1195,17 @@ fn views_match_frontend_fixtures() {
     let all = rig.pad.state();
     rig.hands.lose(Loss::Elevated);
     let elevated = rig.pad.state();
+    let [away, lost] = [Loss::Away, Loss::Unheard].map(|reason| {
+        rig.pad.enter(Grab::All).unwrap();
+        rig.advance(ms(0));
+        rig.hands.lose(reason);
+        rig.pad.state()
+    });
     rig.pad.pause(None);
-    let mut actual = json!({"closed": closed, "keys": keys, "all": all, "elevated": elevated});
+    let mut actual = json!({
+        "closed": closed, "keys": keys, "all": all,
+        "elevated": elevated, "away": away, "lost": lost,
+    });
     for view in actual.as_object_mut().unwrap().values_mut() {
         view["version"] = json!(0); // 取决于推送次数
     }

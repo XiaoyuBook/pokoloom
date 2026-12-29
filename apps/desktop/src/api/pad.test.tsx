@@ -8,6 +8,7 @@ import { StrictMode } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { App } from "../App";
 import { FloatingPad } from "../components/FloatingPad";
+import padViews from "./fixtures/pad.json";
 import { EASYCON_LOST, EASYCON_READY, FakeBackend, KEYS, LOST, READY } from "../test/backend";
 import { CaptureController } from "./capture";
 import { DeviceController } from "./controller";
@@ -233,8 +234,11 @@ describe("悬浮窗", () => {
     expect(screen.getByText("键盘归主机")).toBeTruthy();
     await backend.push({ held: { ...READY.held!, buttons: ["a"] } });
     expect(screen.getByRole("img", { name: "A" })).toBeTruthy();
-    await backend.pushPad({ grab: "paused", notice: "lost" });
+    await backend.pushPad(padViews.away as PadView);
+    expect(screen.getByRole("alert").textContent).toMatch(/刚才锁屏/);
+    await backend.pushPad(padViews.lost as PadView);
     expect(screen.getByText("键鼠已还给电脑")).toBeTruthy();
+    expect(screen.getByRole("alert").textContent).toMatch(/收不到键盘和鼠标/);
   });
 
   it("后端每问一次就回应一次，迟到的旧状态不理会", async () => {
