@@ -107,6 +107,7 @@ pub fn read_even_if(frames: &[Frame], fit: &Fit, area: Area, unsound: bool) -> R
             let kind = pick(h.best.kinds);
             // 泥路上只有稀疏的小点，花样弱，容易在别的高度上碰巧对上；要更多照片、几乎全部对得上才信。
             let firm = h.best.agree >= 6 && h.best.agree * 4 >= h.best.views * 3;
+            let firm = firm || h.lead.is_some();
             (kind != Kind::Other && (kind != Kind::Mud || firm)).then_some(Column {
                 height: h.best.level,
                 kind,

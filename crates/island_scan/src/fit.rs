@@ -27,6 +27,11 @@ const HIDDEN: u8 = 2;
 impl Frame {
     pub fn new(photo: Photo, cell: (i32, i32)) -> Result<Self, String> {
         let body = photo.body().ok_or("画面中部找不到角色")?;
+        Ok(Self::with_body(photo, cell, body))
+    }
+
+    /// 角色身体在画面上的位置已知时用这个。
+    pub fn with_body(photo: Photo, cell: (i32, i32), body: (f64, f64)) -> Self {
         let mut bits = Vec::with_capacity(HALF.0 * HALF.1);
         for j in 0..HALF.1 {
             for i in 0..HALF.0 {
@@ -44,12 +49,12 @@ impl Frame {
             }
         }
         keep_big(&mut bits);
-        Ok(Self {
+        Self {
             photo,
             cell,
             body,
             bits,
-        })
+        }
     }
 
     /// 画面上一点是不是泥路；被挡住或在画面外返回 `None`。
@@ -255,6 +260,62 @@ pub fn eye_from_body(frame: &Frame, lens: &Lens, body_height: f64) -> Option<(f6
     Some((f64::from(frame.cell.0) - x, f64::from(frame.cell.1) - z))
 }
 
+/// 同方向到站的照片里角色离大家的位置超过这么多像素，就算认错了。
+const ASTRAY: f64 = 25.0;
+
+/// 镜头跟人有固定的滞后：从同一个方向走到站时，角色在画面上的位置都一样（实拍相差不过几像素）。
+/// 阳光下的石头、白栅栏颜色与角色身体相近，挨着角色时会把找到的位置带偏一格之多。
+/// 所以按清单里相邻两张的走向分组，一组至少三张时，离本组中位数太远的在中位数附近重找：
+/// 那里确有一团身体就用它；没有（镜头真的不在平时的位置，比如刚转弯）就保持原样。返回改过的是第几张。
+pub fn steady(frames: Vec<Frame>) -> (Vec<Frame>, Vec<usize>) {
+    let way = |n: usize| {
+        (n > 0).then(|| {
+            let (a, b) = (frames[n - 1].cell, frames[n].cell);
+            ((b.0 - a.0).signum(), (b.1 - a.1).signum())
+        })
+    };
+    let ways: Vec<_> = (0..frames.len()).map(way).collect();
+    let middle = |mut v: Vec<f64>| {
+        v.sort_by(f64::total_cmp);
+        v[v.len() / 2]
+    };
+    let usual: Vec<Option<(f64, f64)>> = ways
+        .iter()
+        .map(|w| {
+            let group: Vec<_> = (0..frames.len())
+                .filter(|&m| w.is_some() && ways[m] == *w)
+                .map(|m| frames[m].body)
+                .collect();
+            (group.len() >= 3).then(|| {
+                (
+                    middle(group.iter().map(|b| b.0).collect()),
+                    middle(group.iter().map(|b| b.1).collect()),
+                )
+            })
+        })
+        .collect();
+    let off = |a: (f64, f64), b: (f64, f64)| (a.0 - b.0).abs().max((a.1 - b.1).abs()) > ASTRAY;
+    let mut fixed = vec![];
+    let frames = frames
+        .into_iter()
+        .zip(usual)
+        .enumerate()
+        .map(|(n, (f, usual))| {
+            let near = usual
+                .filter(|u| off(f.body, *u))
+                .and_then(|u| f.photo.body_near(u).filter(|b| !off(*b, u)));
+            match near {
+                Some(body) => {
+                    fixed.push(n);
+                    Frame::with_body(f.photo, f.cell, body)
+                }
+                None => f,
+            }
+        })
+        .collect();
+    (frames, fixed)
+}
+
 /// 求出的镜头。
 #[derive(Clone, Debug)]
 pub struct Fit {
@@ -284,11 +345,12 @@ impl Dice {
 /// 焦距、俯角、离地高度、角色身体高度。
 type Guess = [f64; 4];
 
-fn lens_of(q: &Guess) -> Lens {
+fn lens_of(q: &Guess, yaw: f64) -> Lens {
     Lens {
         focal: q[0],
         pitch: q[1],
         height: q[2],
+        yaw,
     }
 }
 
@@ -302,8 +364,8 @@ fn sane(q: &Guess) -> bool {
         && q[3] < q[2] - 1.5
 }
 
-fn eyes_of(frames: &[Frame], q: &Guess, nudge: &[(f64, f64)]) -> Option<Vec<(f64, f64)>> {
-    let lens = lens_of(q);
+fn eyes_of(frames: &[Frame], q: &Guess, yaw: f64, nudge: &[(f64, f64)]) -> Option<Vec<(f64, f64)>> {
+    let lens = lens_of(q, yaw);
     frames
         .iter()
         .zip(nudge)
@@ -354,6 +416,7 @@ pub fn solve(frames: &[Frame], known: Option<(Lens, f64)>) -> Result<Fit, String
         return Err("至少要三张照片".into());
     }
     let area = Area::around(frames);
+    let yaw = known.map_or(0.0, |k| k.0.yaw);
     let coarse: Vec<_> = frames.iter().map(|f| samples(f, 12.0)).collect();
     let fine: Vec<_> = frames.iter().map(|f| samples(f, 6.0)).collect();
     let mut nudge = vec![(0.0, 0.0); frames.len()];
@@ -361,7 +424,8 @@ pub fn solve(frames: &[Frame], known: Option<(Lens, f64)>) -> Result<Fit, String
         if !sane(q) {
             return 9.0;
         }
-        eyes_of(frames, q, nudge).map_or(9.0, |eyes| mismatch(points, &lens_of(q), &eyes, &area))
+        eyes_of(frames, q, yaw, nudge)
+            .map_or(9.0, |eyes| mismatch(points, &lens_of(q, yaw), &eyes, &area))
     };
     let mut dice = Dice(77);
     let mut q = match known {
@@ -412,8 +476,8 @@ pub fn solve(frames: &[Frame], known: Option<(Lens, f64)>) -> Result<Fit, String
         }
     };
     for round in 0..3 {
-        let lens = lens_of(&q);
-        let eyes = eyes_of(frames, &q, &nudge).ok_or("角色位置落不到地面")?;
+        let lens = lens_of(&q, yaw);
+        let eyes = eyes_of(frames, &q, yaw, &nudge).ok_or("角色位置落不到地面")?;
         let seen: Vec<Seen> = fine
             .iter()
             .zip(&eyes)
@@ -465,8 +529,8 @@ pub fn solve(frames: &[Frame], known: Option<(Lens, f64)>) -> Result<Fit, String
             q = descend(q, wide, 150, &mut dice, &held).1;
         }
     }
-    let lens = lens_of(&q);
-    let eyes = eyes_of(frames, &q, &nudge).ok_or("角色位置落不到地面")?;
+    let lens = lens_of(&q, yaw);
+    let eyes = eyes_of(frames, &q, yaw, &nudge).ok_or("角色位置落不到地面")?;
     Ok(Fit {
         lens,
         miss: mismatch(&fine, &lens, &eyes, &area),

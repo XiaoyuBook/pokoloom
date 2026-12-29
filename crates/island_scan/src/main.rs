@@ -26,7 +26,7 @@ const USAGE: &str = "用法：pokoloom-scan stitch <清单.json> <照片目录> 
   --views <目录>          写出拉平后的俯视图，供人查看
   --area x,z,宽,深        只读这一片；默认是各张照片看得到的范围
   --scale N               俯视图每格多少像素，默认 32
-  --lens 焦距,俯角,离地,角色高   镜头已知时不再求
+  --lens 焦距,俯角,离地,角色高[,水平偏角]   镜头已知时不再求；俯角 1.5708 表示垂直往下拍
   --probe \"x,z;x,z\"       打印这些格在各个高度有几张照片对得上
   --truth \"x,z,高;...\"    与贴地实测的高度对照
   --tune 0                不按花样细调各张照片的位置和镜头
@@ -63,9 +63,18 @@ fn load(plan: &Path, photos: &Path) -> Result<Vec<Frame>, String> {
                 })
             })
             .collect();
-        jobs.into_iter()
+        let frames: Result<Vec<Frame>, String> = jobs
+            .into_iter()
             .map(|j| j.join().expect("读图线程"))
-            .collect()
+            .collect();
+        let (frames, fixed) = island_scan::fit::steady(frames?);
+        for n in fixed {
+            println!(
+                "  角色在 {:?} 的照片里角色的位置认偏了，按同方向到站的其余照片改成 ({:.0},{:.0})",
+                frames[n].cell, frames[n].body.0, frames[n].body.1
+            );
+        }
+        Ok(frames)
     })
 }
 
@@ -125,12 +134,14 @@ fn options(args: &[String]) -> Result<Options, String> {
             }
             "--pairs" => o.pairs = Some(numbers::<i32>(value, 1)?[0]),
             "--lens" => {
-                let v = numbers::<f64>(value, 4)?;
+                // 第五个数（水平偏角）可以不给。
+                let v = numbers::<f64>(value, 5).or_else(|_| numbers::<f64>(value, 4))?;
                 o.lens = Some((
                     Lens {
                         focal: v[0],
                         pitch: v[1],
                         height: v[2],
+                        yaw: v.get(4).copied().unwrap_or(0.0),
                     },
                     v[3],
                 ));
@@ -168,10 +179,11 @@ fn options(args: &[String]) -> Result<Options, String> {
 
 fn show_fit(frames: &[Frame], fit: &Fit) {
     println!(
-        "镜头：焦距 {:.1} 像素，俯角 {:.4} 弧度（{:.1} 度），离地 {:.3} 格；角色身体高 {:.2} 格；泥路与格线不符 {:.1}%",
+        "镜头：焦距 {:.1} 像素，俯角 {:.4} 弧度（{:.1} 度），水平偏角 {:.4} 弧度，离地 {:.3} 格；角色身体高 {:.2} 格；泥路与格线不符 {:.1}%",
         fit.lens.focal,
         fit.lens.pitch,
         fit.lens.pitch.to_degrees(),
+        fit.lens.yaw,
         fit.lens.height,
         fit.body_height,
         fit.miss * 100.0
@@ -345,8 +357,8 @@ fn main() -> Result<(), String> {
         show_fit(&frames, &tuned.fit);
         let l = &tuned.fit.lens;
         println!(
-            "--lens {:.1},{:.4},{:.3},{:.2}",
-            l.focal, l.pitch, l.height, tuned.fit.body_height
+            "--lens {:.1},{:.4},{:.3},{:.2},{:.4}",
+            l.focal, l.pitch, l.height, tuned.fit.body_height, l.yaw
         );
         return Ok(());
     }
