@@ -12,6 +12,7 @@ const LENS: Lens = Lens {
     focal: 1293.6,
     pitch: 0.7639,
     height: 8.975,
+    yaw: 0.0,
 };
 const BODY: f64 = 5.0;
 

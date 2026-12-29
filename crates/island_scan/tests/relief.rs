@@ -5,7 +5,7 @@ use island_scan::{
     lens::Lens,
     photo::Kind,
     read::{Reading, Trust, read},
-    stereo::tune,
+    stereo::{calibrate, tune},
     synth::World,
 };
 
@@ -13,6 +13,7 @@ const LENS: Lens = Lens {
     focal: 1293.6,
     pitch: 0.7639,
     height: 8.975,
+    yaw: 0.0,
 };
 const BODY: f64 = 5.0;
 
@@ -218,7 +219,7 @@ fn stops_that_overshoot_are_tuned_back() {
     let frames = shots_off(&world, |c| c, |n| if n == 1 { -0.2 } else { 0.2 });
     let fit = solve(&frames, Some((LENS, BODY))).unwrap();
     let plain = read(&frames, &fit, AREA);
-    let tuned = tune(&frames, &fit, &AREA);
+    let tuned = tune(&frames, &fit, &AREA, &[]);
     assert!(tuned.anchors > 0, "没有可用的格");
     assert!(
         tuned.after > tuned.before + 0.1,
@@ -270,4 +271,114 @@ fn stops_that_overshoot_are_tuned_back() {
         "调前 {before}，调后 {}",
         clear(0)
     );
+}
+
+#[test]
+fn a_lens_that_is_off_is_calibrated_on_known_ground() {
+    // 镜头给得不准（俯角差 1.7 度、离地差 0.3 格）。拿地形本身当答案标定后，
+    // 俯角应当回到真值附近，按它读出的格无一读错。
+    let world = world();
+    let frames = shots(&world, |c| c);
+    let off = Lens {
+        pitch: LENS.pitch + 0.03,
+        height: LENS.height + 0.3,
+        ..LENS
+    };
+    let fit = solve(&frames, Some((off, BODY))).unwrap();
+    let known: Vec<_> = AREA
+        .cells()
+        .filter(|&(x, z)| z <= 9 && x <= 7)
+        .map(|(x, z)| {
+            (
+                (x, z),
+                world.height_at(x, z).unwrap(),
+                world.mud_at(x, z).unwrap(),
+            )
+        })
+        .collect();
+    let tuned = calibrate(&frames, &fit, &known, &[]);
+    assert!(
+        tuned.after > tuned.before,
+        "{} → {}",
+        tuned.before,
+        tuned.after
+    );
+    assert!(tuned.surface > 0.9, "地表只对上 {}", tuned.surface);
+    let lens = tuned.fit.lens;
+    eprintln!(
+        "标定后 {lens:?}，角色高 {:.2}，花样相像 {:.2}",
+        tuned.fit.body_height, tuned.like
+    );
+    assert!(
+        (lens.pitch - LENS.pitch).abs() < 0.012,
+        "俯角 {}",
+        lens.pitch
+    );
+    let reading = read(&frames, &tuned.fit, AREA);
+    let (wrong, clear) = check(&world, &reading);
+    assert!(wrong.is_empty(), "标定后看清的格里读错了：{wrong:?}");
+    assert!(clear(0) >= 60, "平地只看清 {} 格", clear(0));
+}
+
+#[test]
+fn straight_down_shots_read_some_of_the_row_right_below_a_step() {
+    // 镜头垂直往下（并且绕竖直轴偏了不到两度，实拍就是这样）。往南一级级低下去的台阶，
+    // 斜着朝南拍时下沿被台阶自己挡住，哪张都看不到；垂直拍时只有镜头还在台阶北面的那几张被挡，
+    // 所以紧挨台阶的一排也有一部分读得出（不是全部：被挡的那几张把平均拉低了）。
+    let down = Lens {
+        focal: 1330.0,
+        pitch: std::f64::consts::FRAC_PI_2,
+        height: 11.1,
+        yaw: 0.03,
+    };
+    let mut world = World::flat(-12, -12, 34, 40);
+    for z in -12..=27 {
+        for x in -12..=21 {
+            let height = match z {
+                14.. => -2,
+                10.. => -1,
+                _ => 0,
+            };
+            world.set(x, z, height, (3..=4).contains(&x));
+        }
+    }
+    let mut frames = vec![];
+    for x in [-1, 3, 7] {
+        for k in 0..9 {
+            let z = 1 + 2 * k;
+            let eye = (f64::from(x), f64::from(z) - 0.65);
+            let photo = world.shoot(
+                &down,
+                eye,
+                Some((f64::from(x), f64::from(z), BODY)),
+                (640, 360),
+            );
+            frames.push(Frame::new(photo, (x, z)).expect("角色在画面里"));
+        }
+    }
+    let fit = solve(&frames, Some((down, BODY))).unwrap();
+    let area = Area {
+        x0: -4,
+        z0: 2,
+        width: 14,
+        depth: 16,
+    };
+    let reading = read(&frames, &fit, area);
+    assert!(reading.sound, "整批被判为对不上");
+    let (mut wrong, mut edge, mut clear) = (vec![], 0, 0);
+    for (x, z) in area.cells() {
+        let Some(c) = reading.at(x, z).filter(|c| c.trust == Trust::Seen) else {
+            continue;
+        };
+        clear += 1;
+        if Some(c.height) != world.height_at(x, z) {
+            wrong.push(format!("({x},{z}) 读成 {}", c.height));
+        }
+        // 紧挨两级台阶下沿的两排。
+        edge += usize::from(z == 10 || z == 14);
+    }
+    eprintln!("垂直：看清 {clear} 格，台阶下沿两排看清 {edge} 格");
+    assert!(wrong.is_empty(), "看清的格里读错了：{wrong:?}");
+    assert!(clear >= 110, "只看清 {clear} 格");
+    assert!(edge >= 6, "台阶下沿两排只看清 {edge} 格");
 }

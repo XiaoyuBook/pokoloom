@@ -124,9 +124,21 @@ impl Photo {
 
     /// 角色身体在画面上的中心。镜头总是大致对着角色，因此只在画面中部找。
     pub fn body(&self) -> Option<(f64, f64)> {
-        let mut at = (CENTER.0, CENTER.1 + 80.0);
+        self.body_from(
+            (CENTER.0, CENTER.1 + 80.0),
+            &[330.0, 200.0, 130.0, 110.0, 110.0],
+        )
+    }
+
+    /// 只在 `near` 附近找角色身体。
+    pub fn body_near(&self, near: (f64, f64)) -> Option<(f64, f64)> {
+        self.body_from(near, &[85.0; 6])
+    }
+
+    fn body_from(&self, start: (f64, f64), reaches: &[f64]) -> Option<(f64, f64)> {
+        let mut at = start;
         let mut found = None;
-        for reach in [330.0, 200.0, 130.0, 110.0, 110.0] {
+        for &reach in reaches {
             let (mut su, mut sv, mut n) = (0.0, 0.0, 0.0);
             let mut v = at.1 - reach;
             while v <= at.1 + reach {

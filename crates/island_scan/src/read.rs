@@ -75,6 +75,11 @@ const SOUND: (usize, usize) = (1, 20);
 const REACH: i32 = 2;
 
 pub fn read(frames: &[Frame], fit: &Fit, area: Area) -> Reading {
+    read_even_if(frames, fit, area, false)
+}
+
+/// 同 [`read`]；`unsound` 为真时，整批被判为对不上也照样给出读数（`sound` 仍如实标出）。只供排查用。
+pub fn read_even_if(frames: &[Frame], fit: &Fit, area: Area, unsound: bool) -> Reading {
     let cells: Vec<(i32, i32)> = area.cells().collect();
     let heights: Vec<Option<Height>> = std::thread::scope(|scope| {
         let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(1, 12));
@@ -102,6 +107,7 @@ pub fn read(frames: &[Frame], fit: &Fit, area: Area) -> Reading {
             let kind = pick(h.best.kinds);
             // 泥路上只有稀疏的小点，花样弱，容易在别的高度上碰巧对上；要更多照片、几乎全部对得上才信。
             let firm = h.best.agree >= 6 && h.best.agree * 4 >= h.best.views * 3;
+            let firm = firm || h.lead.is_some();
             (kind != Kind::Other && (kind != Kind::Mud || firm)).then_some(Column {
                 height: h.best.level,
                 kind,
@@ -150,7 +156,7 @@ pub fn read(frames: &[Frame], fit: &Fit, area: Area) -> Reading {
         .count();
     let clear = columns.iter().flatten().count();
     let sound = clear * SOUND.1 >= looked * SOUND.0;
-    if !sound {
+    if !sound && !unsound {
         columns.iter_mut().for_each(|c| *c = None);
     }
     let seen = columns.clone();

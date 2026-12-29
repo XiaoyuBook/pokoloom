@@ -199,6 +199,7 @@ mod tests {
             focal: 1300.0,
             pitch: 0.76,
             height: 9.0,
+            yaw: 0.0,
         };
         let mut world = World::flat(-10, -10, 30, 40);
         world.set(2, 6, 0, true);

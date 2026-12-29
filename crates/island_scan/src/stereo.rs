@@ -148,6 +148,11 @@ pub struct Level {
     pub members: Vec<usize>,
     /// 对得上的那些照片的镜头，东西向和南北向各拉开多少格。
     pub spread: (f64, f64),
+    /// 所有有花样、隔得够远的照片两两相像程度的平均，不剔除谁；`far` 是有多少对。
+    pub mean: f32,
+    pub far: usize,
+    /// 所有有花样的照片的镜头，东西向和南北向各拉开多少格。
+    pub reach: (f64, f64),
 }
 
 /// 起伏不到这么多的不比：没有花样。
@@ -192,6 +197,21 @@ pub fn level(
                 .collect()
         })
         .collect();
+    let every_pair: Vec<f32> = (0..tiles.len())
+        .flat_map(|i| (i + 1..tiles.len()).map(move |j| (i, j)))
+        .filter_map(|(i, j)| pair[i][j])
+        .collect();
+    let far = every_pair.len();
+    let mean = every_pair.iter().sum::<f32>() / far.max(1) as f32;
+    let across = |pick: fn(&(f64, f64)) -> f64| {
+        let at = tiles.iter().map(|t| pick(&eyes[t.view]));
+        at.clone().fold(f64::MIN, f64::max) - at.fold(f64::MAX, f64::min)
+    };
+    let reach = if tiles.is_empty() {
+        (0.0, 0.0)
+    } else {
+        (across(|e| e.0), across(|e| e.1))
+    };
     // 反复剔掉与同伙最不像的照片（被挡住的、看到别处的），剩下互相对得上的一伙。
     let mut group: Vec<usize> = (0..tiles.len()).collect();
     let mut score = 0.0;
@@ -251,6 +271,9 @@ pub fn level(
         score,
         kinds,
         every,
+        mean,
+        far,
+        reach,
     }
 }
 
@@ -263,6 +286,9 @@ pub struct Height {
     pub best: Level,
     /// 别的高度里最好的一个有几张对得上。
     pub rival: usize,
+    /// 垂直往下拍时按“所有照片两两相像的平均”定高度：这里是最高的平均比第二高的领先多少。
+    /// 斜着拍时为 `None`。
+    pub lead: Option<f32>,
 }
 
 impl Height {
@@ -274,6 +300,9 @@ impl Height {
     /// 台阶下沿被挡住的格就是这么被读成上面一层的。
     pub fn clear(&self) -> bool {
         let b = &self.best;
+        if let Some(lead) = self.lead {
+            return b.mean >= FLAT.0 && lead >= FLAT.1 && self.spread_out();
+        }
         b.agree >= 3
             && b.agree * MOST.1 >= b.views * MOST.0
             && self.rival * 2 <= b.agree
@@ -282,9 +311,23 @@ impl Height {
 
     /// 对得上的照片在东西、南北两个方向上是否都拉得开。
     pub fn spread_out(&self) -> bool {
-        self.best.spread.0 >= WIDE && self.best.spread.1 >= WIDE
+        let spread = if self.lead.is_some() {
+            self.best.reach
+        } else {
+            self.best.spread
+        };
+        spread.0 >= WIDE && spread.1 >= WIDE
     }
 }
+
+/// 垂直往下拍时算看清的条件：两两相像的平均至少这么多，并且比第二好的高度领先这么多。
+///
+/// 垂直看下去草地几乎没有细花样，单看两张照片只有零点二三的相像，够不上 [`ALIKE`]；
+/// 但垂直时没有台阶遮挡，拍到这格的每张照片看到的都是顶面，所以可以不剔除谁、把所有照片对平均起来，
+/// 噪声平均掉以后正确的高度明显冒头。斜着拍时台阶下沿有的照片看得到、有的看不到，不能这样平均。
+const FLAT: (f32, f32) = (0.25, 0.12);
+/// 垂直往下拍时至少要有这么多对照片可比。
+const FLAT_PAIRS: usize = 4;
 
 /// 有花样的照片里至少这么大一部分（分子、分母）互相对得上才算看清。
 const MOST: (usize, usize) = (3, 4);
@@ -299,6 +342,20 @@ pub fn height(
     cell: (i32, i32),
 ) -> Option<Height> {
     let all: Vec<Level> = LEVELS.map(|h| level(frames, lens, eyes, cell, h)).collect();
+    if upright(lens.pitch) {
+        let mut ranked: Vec<&Level> = all.iter().filter(|l| l.far >= FLAT_PAIRS).collect();
+        ranked.sort_by(|a, b| b.mean.total_cmp(&a.mean));
+        let mut best = (*ranked.first()?).clone();
+        let lead = best.mean - ranked.get(1).map_or(0.0, |l| l.mean);
+        // 不剔除谁，所以地表按所有有花样的照片算，对得上的张数就是有花样的张数。
+        best.kinds = best.every;
+        best.agree = best.views;
+        return Some(Height {
+            best,
+            rival: 0,
+            lead: Some(lead),
+        });
+    }
     let best = all
         .iter()
         .filter(|l| l.agree >= 3)
@@ -314,11 +371,22 @@ pub fn height(
         .map(|l| l.agree)
         .max()
         .unwrap_or(0);
-    Some(Height { best, rival })
+    Some(Height {
+        best,
+        rival,
+        lead: None,
+    })
+}
+
+/// 俯角是不是垂直往下（右摇杆推到头的硬限位）。垂直时俯角是已知的，细调和标定都不动它。
+pub fn upright(pitch: f64) -> bool {
+    (pitch - std::f64::consts::FRAC_PI_2).abs() < 0.01
 }
 
 /// 细调时每次改多少：焦距、俯角、离地、角色身体高。
 const STEP: [f64; 4] = [16.0, 0.008, 0.12, 0.12];
+/// 细调时水平偏角每次改多少弧度。
+const SWING: f64 = 0.004;
 /// 细调时每张照片的位置最多再挪这么多格。
 const SHIFT: f64 = 0.35;
 /// 至少要这么多格可用才细调。
@@ -332,6 +400,9 @@ pub struct Tuned {
     pub after: f32,
     /// 用了多少格。为 0 表示可用的格太少，没有调。
     pub anchors: usize,
+    /// 调后只看花样的相像程度，以及（标定时）地表与已知泥路对得上的格占多少。
+    pub like: f32,
+    pub surface: f32,
     /// 每张照片在选出的格上与其余照片平均有多像；一格也没比上的为 -1。
     pub each: Vec<f32>,
 }
@@ -359,14 +430,9 @@ impl Tuned {
 /// 两趟照片之间就差出零点几格，表现为同一趟的照片互相对得上、不同趟的对不上。
 /// 泥路格线能纠正一部分，但泥路少、地面不平的地方靠不上，所以再按花样挪一次。
 /// 整批照片一起平移是量不出来的，所以挪动的平均值保持为零，整体位置仍由记下的格决定。
-pub fn tune(frames: &[Frame], fit: &Fit, area: &Area) -> Tuned {
-    let untouched = |before: f32| Tuned {
-        fit: fit.clone(),
-        before,
-        after: before,
-        anchors: 0,
-        each: vec![],
-    };
+///
+/// `starts` 另给几个镜头当起点（焦距、俯角、离地、角色身体高），先挑其中在这些格上最好的一个再调。
+pub fn tune(frames: &[Frame], fit: &Fit, area: &Area, starts: &[[f64; 4]]) -> Tuned {
     let cells: Vec<(i32, i32)> = area.cells().collect();
     let found: Vec<Option<i32>> = spread_over(&cells, |&cell| {
         LEVELS
@@ -384,15 +450,58 @@ pub fn tune(frames: &[Frame], fit: &Fit, area: &Area) -> Tuned {
         .zip(found)
         .filter_map(|(c, l)| Some((*c, l?)))
         .collect();
+    let pace = anchors.len().div_ceil(60).max(1);
+    let anchors: Vec<_> = anchors.into_iter().step_by(pace).collect();
+    adjust(frames, fit, anchors, None, 1.0, starts)
+}
+
+/// 在已知的场地上标定镜头：`known` 给出一批格的高度（相对基准地面）和是不是泥路。
+///
+/// 与 [`tune`] 一样让隔得远的照片在这些格上尽量相像，另外要求按镜头取到的地表与已知的泥路对得上，
+/// 这样整体的位置和大小也定得住。镜头参数的起步步长比细调大四倍，起点差得远也找得回来。
+pub fn calibrate(
+    frames: &[Frame],
+    fit: &Fit,
+    known: &[((i32, i32), i32, bool)],
+    starts: &[[f64; 4]],
+) -> Tuned {
+    let pace = known.len().div_ceil(100).max(1);
+    let picked: Vec<_> = known.iter().step_by(pace).collect();
+    let anchors = picked.iter().map(|k| (k.0, k.1)).collect();
+    let mud = picked.iter().map(|k| k.2).collect();
+    let reach = if starts.is_empty() { 4.0 } else { 1.0 };
+    adjust(frames, fit, anchors, Some(mud), reach, starts)
+}
+
+fn adjust(
+    frames: &[Frame],
+    fit: &Fit,
+    anchors: Vec<((i32, i32), i32)>,
+    mud: Option<Vec<bool>>,
+    reach: f64,
+    starts: &[[f64; 4]],
+) -> Tuned {
+    let untouched = |before: f32| Tuned {
+        fit: fit.clone(),
+        before,
+        after: before,
+        anchors: 0,
+        like: 0.0,
+        surface: 0.0,
+        each: vec![],
+    };
     if anchors.len() < ANCHORS {
         return untouched(0.0);
     }
-    let pace = anchors.len().div_ceil(60);
-    let anchors: Vec<_> = anchors.into_iter().step_by(pace).collect();
+    let order: Vec<usize> = (0..anchors.len()).collect();
+    // 水平偏角单独放，线程里也要读，所以存成位模式。
+    let yaw = std::sync::atomic::AtomicU64::new(fit.lens.yaw.to_bits());
+    let turn = || f64::from_bits(yaw.load(std::sync::atomic::Ordering::Relaxed));
     let lens_of = |q: &[f64; 4]| Lens {
         focal: q[0],
         pitch: q[1],
         height: q[2],
+        yaw: turn(),
     };
     let pose = |q: &[f64; 4], nudge: &[(f64, f64)]| -> Option<Vec<(f64, f64)>> {
         frames
@@ -413,13 +522,28 @@ pub fn tune(frames: &[Frame], fit: &Fit, area: &Area) -> Tuned {
     let far = |eyes: &[(f64, f64)], a: usize, b: usize| {
         (eyes[a].0 - eyes[b].0).hypot(eyes[a].1 - eyes[b].1) >= APART
     };
-    let score = |q: &[f64; 4], nudge: &[(f64, f64)]| -> f32 {
+    let parts = |q: &[f64; 4], nudge: &[(f64, f64)]| -> (f32, f32) {
         let Some(eyes) = pose(q, nudge) else {
-            return -1.0;
+            return (-1.0, 0.0);
         };
         let lens = lens_of(q);
-        let each = spread_over(&anchors, |&(cell, h)| {
+        let each = spread_over(&order, |&k| {
+            let (cell, h) = anchors[k];
             let tiles = tiles_at(&lens, &eyes, cell, h);
+            // 已知是不是泥路的格：按这个镜头取到的地表对不对。对了加半分。
+            let right = mud.as_ref().map_or(0.0, |mud| {
+                let mut kinds = [0u32; 5];
+                for (f, e) in frames.iter().zip(&eyes) {
+                    if let Some(t) = tile(f, &lens, *e, cell, f64::from(h), 0) {
+                        for (sum, k) in kinds.iter_mut().zip(t.kinds) {
+                            *sum += u32::from(k);
+                        }
+                    }
+                }
+                let all: u32 = kinds.iter().sum();
+                let muddy = kinds[1] * 2 > all;
+                if all > 0 && muddy == mud[k] { 0.5 } else { 0.0 }
+            });
             let (mut sum, mut pairs) = (0f32, 0f32);
             for (i, a) in tiles.iter().enumerate() {
                 for b in &tiles[i + 1..] {
@@ -429,9 +553,17 @@ pub fn tune(frames: &[Frame], fit: &Fit, area: &Area) -> Tuned {
                     }
                 }
             }
-            if pairs > 0.0 { sum / pairs } else { 0.0 }
+            (if pairs > 0.0 { sum / pairs } else { 0.0 }, right)
         });
-        each.iter().sum::<f32>() / each.len() as f32
+        let n = each.len() as f32;
+        (
+            each.iter().map(|e| e.0).sum::<f32>() / n,
+            each.iter().map(|e| e.1).sum::<f32>() / n,
+        )
+    };
+    let score = |q: &[f64; 4], nudge: &[(f64, f64)]| -> f32 {
+        let (like, right) = parts(q, nudge);
+        like + right
     };
     let mut q = [
         fit.lens.focal,
@@ -441,6 +573,14 @@ pub fn tune(frames: &[Frame], fit: &Fit, area: &Area) -> Tuned {
     ];
     let mut nudge = fit.nudge.clone();
     let before = score(&q, &nudge);
+    if let Some((top, start)) = starts
+        .iter()
+        .map(|t| (score(t, &nudge), *t))
+        .max_by(|a, b| a.0.total_cmp(&b.0))
+        && top > before
+    {
+        q = start;
+    }
     let mut best = before;
     for round in 0..3 {
         // 各张照片轮流对着其余照片挪位置。
@@ -452,8 +592,8 @@ pub fn tune(frames: &[Frame], fit: &Fit, area: &Area) -> Tuned {
             .iter()
             .map(|&(cell, h)| tiles_at(&lens, &eyes, cell, h))
             .collect();
-        let order: Vec<usize> = (0..frames.len()).collect();
-        let moves = spread_over(&order, |&i| {
+        let shots: Vec<usize> = (0..frames.len()).collect();
+        let moves = spread_over(&shots, |&i| {
             let gain = |d: (f64, f64)| -> f32 {
                 let eye = (eyes[i].0 + d.0, eyes[i].1 + d.1);
                 let mut sum = 0f32;
@@ -501,7 +641,13 @@ pub fn tune(frames: &[Frame], fit: &Fit, area: &Area) -> Tuned {
         }
         best = score(&q, &nudge);
         // 再调镜头。
-        let mut step = STEP.map(|s| s / f64::from(1 << round));
+        let mut step = STEP.map(|s| s * reach / f64::from(1 << round));
+        if upright(q[1]) {
+            // 垂直时地面几乎都在一个高度上，焦距和离地高度只定得住比值（每格多少像素），
+            // 所以焦距也不动，用斜着拍时标定出的。
+            step[0] = 0.0;
+            step[1] = 0.0;
+        }
         for _ in 0..3 {
             let mut moved = true;
             while moved {
@@ -532,6 +678,28 @@ pub fn tune(frames: &[Frame], fit: &Fit, area: &Area) -> Tuned {
             }
             step = step.map(|s| s / 2.0);
         }
+        // 最后调水平偏角。
+        let mut swing = SWING * reach / f64::from(1 << round);
+        for _ in 0..3 {
+            let mut moved = true;
+            while moved {
+                moved = false;
+                for sign in [-1.0, 1.0] {
+                    let was = turn();
+                    yaw.store(
+                        (was + sign * swing).to_bits(),
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                    let s = score(&q, &nudge);
+                    if s > best + 1e-4 {
+                        (best, moved) = (s, true);
+                    } else {
+                        yaw.store(was.to_bits(), std::sync::atomic::Ordering::Relaxed);
+                    }
+                }
+            }
+            swing /= 2.0;
+        }
     }
     let Some(eyes) = pose(&q, &nudge) else {
         return untouched(before);
@@ -560,7 +728,10 @@ pub fn tune(frames: &[Frame], fit: &Fit, area: &Area) -> Tuned {
             if pairs > 0.0 { sum / pairs } else { -1.0 }
         })
         .collect();
+    let (like, right) = parts(&q, &nudge);
     Tuned {
+        like,
+        surface: right * 2.0,
         each,
         fit: Fit {
             lens,
@@ -604,6 +775,7 @@ mod tests {
                     focal: 1300.0,
                     pitch: 0.8,
                     height: 9.0,
+                    yaw: 0.0,
                 },
                 eyes: vec![],
                 body_height: 5.0,
@@ -612,6 +784,8 @@ mod tests {
             },
             before: 0.0,
             after: 0.0,
+            like: 0.0,
+            surface: 0.0,
             anchors: each.len(),
             each,
         }

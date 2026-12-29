@@ -13,12 +13,17 @@ pub struct Lens {
     pub pitch: f64,
     /// 镜头高出基准地面多少格。
     pub height: f64,
+    /// 镜头绕竖直轴偏了多少弧度：画面的“前”不正对南，而是偏了这么多。
+    /// 实拍量到过约 0.03（不到 2 度）：每往南走两格，画面除了纵向移动还横移 8 像素。
+    pub yaw: f64,
 }
 
 impl Lens {
     /// 比镜头低 `down` 格的平面上一点在画面上的位置；`(x, z)` 是相对镜头的水平位置。
     /// 落在镜头背后或太近时返回 `None`。
     pub fn project(&self, x: f64, z: f64, down: f64) -> Option<(f64, f64)> {
+        let (ys, yc) = self.yaw.sin_cos();
+        let (x, z) = (x * yc - z * ys, x * ys + z * yc);
         let (s, c) = self.pitch.sin_cos();
         let depth = z * c + down * s;
         (depth > 0.5).then(|| {
@@ -40,7 +45,9 @@ impl Lens {
     pub fn ray(&self, u: f64, v: f64) -> [f64; 3] {
         let (s, c) = self.pitch.sin_cos();
         let (x, y) = ((u - CENTER.0) / self.focal, (v - CENTER.1) / self.focal);
-        [x, -(s + y * c), c - y * s]
+        let z = c - y * s;
+        let (ys, yc) = self.yaw.sin_cos();
+        [x * yc + z * ys, -(s + y * c), z * yc - x * ys]
     }
 }
 
@@ -54,6 +61,7 @@ mod tests {
             focal: 1300.0,
             pitch: 0.76,
             height: 9.0,
+            yaw: 0.03,
         };
         for (x, z, down) in [(0.0, 5.0, 9.0), (-3.5, 11.0, 8.0), (4.0, 1.5, 10.0)] {
             let (u, v) = lens.project(x, z, down).unwrap();

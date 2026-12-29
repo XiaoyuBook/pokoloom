@@ -6,7 +6,7 @@ use island_scan::{
     lens::Lens,
     mosaic::top_view,
     photo::Photo,
-    read::{Reading, Trust, read},
+    read::{Reading, Trust},
     site::{Site, compare, rows},
     stereo,
 };
@@ -15,6 +15,8 @@ use std::path::{Path, PathBuf};
 
 const USAGE: &str = "用法：pokoloom-scan stitch <清单.json> <照片目录> [选项]
       pokoloom-scan drift  <清单.json> <照片目录> [--lens ...]   不用泥路时各种对齐办法偏多少
+      pokoloom-scan calibrate <清单.json> <照片目录> --field <场地.json> [--base N] [--lens ...]
+                                                             在已知场地上标定镜头，末行可直接抄进 --lens
       pokoloom-scan edges  <清单.json> <照片目录> --lens ...     各张照片里角色和泥路边界落在哪
       pokoloom-scan pixel  <照片> \"u,v;u,v\"                    这些画面位置的平均颜色
   清单：{\"shots\":[{\"file\":\"文件名\",\"x\":角色所在格,\"z\":角色所在格}, ...]}
@@ -24,10 +26,12 @@ const USAGE: &str = "用法：pokoloom-scan stitch <清单.json> <照片目录> 
   --views <目录>          写出拉平后的俯视图，供人查看
   --area x,z,宽,深        只读这一片；默认是各张照片看得到的范围
   --scale N               俯视图每格多少像素，默认 32
-  --lens 焦距,俯角,离地,角色高   镜头已知时不再求
+  --lens 焦距,俯角,离地,角色高[,水平偏角]   镜头已知时不再求；俯角 1.5708 表示垂直往下拍
   --probe \"x,z;x,z\"       打印这些格在各个高度有几张照片对得上
   --truth \"x,z,高;...\"    与贴地实测的高度对照
   --tune 0                不按花样细调各张照片的位置和镜头
+  --starts \"焦距,俯角,离地,角色高;...\"  另给几个候选镜头，细调或标定时先挑最好的当起点
+  --force 1               整批被判为对不上也照样给读数，只供排查
   --pairs 高              配合 --probe，打印这个高度上照片两两有多像";
 
 /// 一次扫描拍下的照片清单。
@@ -59,9 +63,18 @@ fn load(plan: &Path, photos: &Path) -> Result<Vec<Frame>, String> {
                 })
             })
             .collect();
-        jobs.into_iter()
+        let frames: Result<Vec<Frame>, String> = jobs
+            .into_iter()
             .map(|j| j.join().expect("读图线程"))
-            .collect()
+            .collect();
+        let (frames, fixed) = island_scan::fit::steady(frames?);
+        for n in fixed {
+            println!(
+                "  角色在 {:?} 的照片里角色的位置认偏了，按同方向到站的其余照片改成 ({:.0},{:.0})",
+                frames[n].cell, frames[n].body.0, frames[n].body.1
+            );
+        }
+        Ok(frames)
     })
 }
 
@@ -73,6 +86,10 @@ struct Options {
     views: Option<PathBuf>,
     /// 探查时另打印这个高度上两两的相像程度。
     pairs: Option<i32>,
+    /// 整批被判为对不上也照样给读数，排查用。
+    force: bool,
+    /// 另给的候选镜头。
+    starts: Vec<[f64; 4]>,
     /// 不按花样细调位置和镜头。
     plain: bool,
     lens: Option<(Lens, f64)>,
@@ -108,14 +125,23 @@ fn options(args: &[String]) -> Result<Options, String> {
             "--out" => o.out = Some(value.into()),
             "--views" => o.views = Some(value.into()),
             "--tune" => o.plain = value == "0",
+            "--force" => o.force = value == "1",
+            "--starts" => {
+                for one in value.split(';') {
+                    let n = numbers::<f64>(one, 4)?;
+                    o.starts.push([n[0], n[1], n[2], n[3]]);
+                }
+            }
             "--pairs" => o.pairs = Some(numbers::<i32>(value, 1)?[0]),
             "--lens" => {
-                let v = numbers::<f64>(value, 4)?;
+                // 第五个数（水平偏角）可以不给。
+                let v = numbers::<f64>(value, 5).or_else(|_| numbers::<f64>(value, 4))?;
                 o.lens = Some((
                     Lens {
                         focal: v[0],
                         pitch: v[1],
                         height: v[2],
+                        yaw: v.get(4).copied().unwrap_or(0.0),
                     },
                     v[3],
                 ));
@@ -153,10 +179,11 @@ fn options(args: &[String]) -> Result<Options, String> {
 
 fn show_fit(frames: &[Frame], fit: &Fit) {
     println!(
-        "镜头：焦距 {:.1} 像素，俯角 {:.4} 弧度（{:.1} 度），离地 {:.3} 格；角色身体高 {:.2} 格；泥路与格线不符 {:.1}%",
+        "镜头：焦距 {:.1} 像素，俯角 {:.4} 弧度（{:.1} 度），水平偏角 {:.4} 弧度，离地 {:.3} 格；角色身体高 {:.2} 格；泥路与格线不符 {:.1}%",
         fit.lens.focal,
         fit.lens.pitch,
         fit.lens.pitch.to_degrees(),
+        fit.lens.yaw,
         fit.lens.height,
         fit.body_height,
         fit.miss * 100.0
@@ -290,7 +317,7 @@ fn main() -> Result<(), String> {
     }
     let (command, plan, photos) = match &args[..] {
         [command, plan, photos, ..]
-            if command == "stitch" || command == "drift" || command == "edges" =>
+            if ["stitch", "drift", "edges", "calibrate"].contains(&command.as_str()) =>
         {
             (command, plan, photos)
         }
@@ -309,10 +336,37 @@ fn main() -> Result<(), String> {
 
     let fit = solve(&frames, o.lens)?;
     show_fit(&frames, &fit);
+    if command == "calibrate" {
+        let path = o.field.as_ref().ok_or("calibrate 需要 --field")?;
+        let text = std::fs::read_to_string(path).map_err(|e| format!("读不到场地文件：{e}"))?;
+        let site = Site::parse(&text)?;
+        let known: Vec<_> = site
+            .cells()
+            .filter_map(|(x, z)| site.at(x, z).map(|(h, mud)| ((x, z), h - o.base, mud)))
+            .collect();
+        let starts = o.starts.clone();
+        let tuned = stereo::calibrate(&frames, &fit, &known, &starts);
+        println!(
+            "按场地文件标定：用了 {} 格，得分 {:.3} → {:.3}；花样相像 {:.3}，地表对得上 {:.0}%",
+            tuned.anchors,
+            tuned.before,
+            tuned.after,
+            tuned.like,
+            tuned.surface * 100.0
+        );
+        show_fit(&frames, &tuned.fit);
+        let l = &tuned.fit.lens;
+        println!(
+            "--lens {:.1},{:.4},{:.3},{:.2},{:.4}",
+            l.focal, l.pitch, l.height, tuned.fit.body_height, l.yaw
+        );
+        return Ok(());
+    }
     let area = o.area.unwrap_or_else(|| Area::around(&frames));
     let (frames, fit) = if !o.plain {
         let wide = Area::around(&frames);
-        let tuned = stereo::tune(&frames, &fit, &wide);
+        let starts = o.starts.clone();
+        let tuned = stereo::tune(&frames, &fit, &wide, &starts);
         println!(
             "按花样细调位置和镜头：用了 {} 格，相像程度 {:.3} → {:.3}",
             tuned.anchors, tuned.before, tuned.after
@@ -376,7 +430,7 @@ fn main() -> Result<(), String> {
             }
         }
     }
-    let reading = read(&frames, &fit, area);
+    let reading = island_scan::read::read_even_if(&frames, &fit, area, o.force);
     println!(
         "至少三张照片拍到 {} 格，其中看清 {} 格",
         reading.looked, reading.clear
