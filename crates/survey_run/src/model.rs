@@ -21,13 +21,72 @@ pub enum Surface {
 }
 
 /// 一次看到的结果，哪一项没看清就留空。
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct Reading {
     /// 地面高度，中心门前为 0。
     pub height: Option<i32>,
     pub surface: Option<Surface>,
     /// 地面上有没有东西占着。
     pub taken: Option<bool>,
+}
+
+/// 一格要核对的项。
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Item {
+    Height,
+    Surface,
+    Taken,
+}
+
+impl std::fmt::Display for Item {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Height => "高度",
+            Self::Surface => "地表",
+            Self::Taken => "占用",
+        })
+    }
+}
+
+/// 扫描和验收的细致程度，决定一格必须有哪几项。
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Level {
+    /// 粗扫：高度、地表。占用没读出来不算缺，也不代表没被占。
+    Coarse,
+    /// 细扫：再加占用。
+    Fine,
+}
+
+impl Level {
+    pub const fn items(self) -> &'static [Item] {
+        match self {
+            Self::Coarse => &[Item::Height, Item::Surface],
+            Self::Fine => &[Item::Height, Item::Surface, Item::Taken],
+        }
+    }
+}
+
+impl std::fmt::Display for Level {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Coarse => "粗扫",
+            Self::Fine => "细扫",
+        })
+    }
+}
+
+impl Reading {
+    /// 这一级必须有、却空着的项。
+    pub fn missing(&self, level: Level) -> Vec<Item> {
+        let empty = |item: &Item| match item {
+            Item::Height => self.height.is_none(),
+            Item::Surface => self.surface.is_none(),
+            Item::Taken => self.taken.is_none(),
+        };
+        level.items().iter().copied().filter(empty).collect()
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, Eq, PartialEq, Serialize)]
@@ -55,6 +114,27 @@ pub struct Cell {
     pub fixed: bool,
 }
 
+impl Cell {
+    pub fn reading(&self) -> Reading {
+        Reading {
+            height: self.height,
+            surface: self.surface,
+            taken: self.taken,
+        }
+    }
+
+    /// 按这一级算不算看清。粗扫的格因为没有占用，状态是“未知”，只要高度和地表都有就算；
+    /// 三项都填了却仍标着“未知”的，来路不明，不算。
+    pub fn clear_for(&self, level: Level) -> bool {
+        let full = self.reading().missing(level).is_empty();
+        match self.state {
+            State::Clear => full,
+            State::Unknown => full && level == Level::Coarse && self.taken.is_none(),
+            State::Clash => false,
+        }
+    }
+}
+
 #[derive(Deserialize, Serialize)]
 struct Entry {
     east: i32,
@@ -75,12 +155,102 @@ struct File {
 const FORMAT: &str = "pokoloom-survey";
 const VERSION: &str = "0.1";
 
-/// 看清、未知、矛盾各多少格。
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+/// 内容的指纹（128 位 FNV-1a，写成 32 个十六进制字）。同样的内容在哪台机器上都得到同样的指纹。
+///
+/// 只用来认出“是不是同一份”，不防人存心伪造。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct Print(u128);
+
+impl Print {
+    pub(crate) fn of(parts: impl IntoIterator<Item = String>) -> Self {
+        let mut hash = 0x6c62_272e_07bb_0142_62b8_2175_6295_c58d_u128;
+        for byte in parts.into_iter().flat_map(String::into_bytes) {
+            hash = (hash ^ u128::from(byte)).wrapping_mul(0x0100_0000_0000_0000_0000_013b);
+        }
+        Self(hash)
+    }
+
+    /// 由指纹定下的抽样种子。
+    pub const fn seed(self) -> u64 {
+        (self.0 >> 64) as u64 ^ self.0 as u64
+    }
+}
+
+impl std::fmt::Display for Print {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:032x}", self.0)
+    }
+}
+
+impl Serialize for Print {
+    fn serialize<S: serde::Serializer>(&self, out: S) -> Result<S::Ok, S::Error> {
+        out.collect_str(self)
+    }
+}
+
+fn json(value: &impl Serialize) -> String {
+    serde_json::to_string(value).expect("只有数字、字符串和布尔")
+}
+
+/// 一次扫描要统计的范围，**开扫之前**定下来，之后不改：打算扫的格，去掉事先已经知道的格。
+///
+/// 事先已知指开扫前的模型里按这一级已看清或核对过的格，例如从场地文件导入的。它们不是这次扫
+/// 出来的，既不进分母也不算看清，也不参加抽查。不能只看模型里的 `fixed`：导入的场地格并没有
+/// 这个标记。
+#[derive(Clone, Debug, Eq, PartialEq, Serialize)]
+pub struct Scope {
+    level: Level,
+    /// 范围的指纹。开扫前记下来，事后就能核对范围没有改过。
+    print: Print,
+    #[serde(skip)]
+    cells: BTreeSet<Spot>,
+    #[serde(skip)]
+    known: BTreeSet<Spot>,
+}
+
+impl Scope {
+    /// `planned` 是打算扫的格，`before` 是开扫前的模型。
+    pub fn new(level: Level, planned: impl IntoIterator<Item = Spot>, before: &Island) -> Self {
+        let known: BTreeSet<Spot> = before
+            .cells()
+            .filter(|(_, c)| c.fixed || c.clear_for(level))
+            .map(|(at, _)| at)
+            .collect();
+        let cells: BTreeSet<Spot> = planned.into_iter().filter(|s| !known.contains(s)).collect();
+        Self {
+            level,
+            print: Print::of([json(&(level, &cells, &known))]),
+            cells,
+            known,
+        }
+    }
+
+    pub const fn level(&self) -> Level {
+        self.level
+    }
+
+    pub const fn print(&self) -> Print {
+        self.print
+    }
+
+    pub fn contains(&self, at: Spot) -> bool {
+        self.cells.contains(&at)
+    }
+}
+
+/// 一个范围里各种格有多少。前四项加起来正好是 `cells`。
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq, Serialize)]
 pub struct Coverage {
+    /// 扫清楚的。
     pub clear: usize,
     pub unknown: usize,
     pub clash: usize,
+    /// 开扫以后由人改正或贴地核对的，不是扫描自己看清的。
+    pub fixed: usize,
+    /// 范围里一共多少格，即分母。
+    pub cells: usize,
+    /// 范围以外新看清的格。只列出来，不算进看清。
+    pub outside: usize,
 }
 
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -176,23 +346,54 @@ impl Island {
         self.shot.iter().copied().collect()
     }
 
-    /// `within` 各格里三种状态各多少；没有记录的算未知。
-    pub fn coverage(&self, within: impl IntoIterator<Item = Spot>) -> Coverage {
-        let mut out = Coverage::default();
-        for at in within {
-            match self.cells.get(&at).map(|c| c.state) {
-                Some(State::Clear) => out.clear += 1,
-                Some(State::Clash) => out.clash += 1,
+    /// `scope` 里各种格有多少；没有记录的算未知。
+    pub fn coverage(&self, scope: &Scope) -> Coverage {
+        let mut out = Coverage {
+            cells: scope.cells.len(),
+            ..Coverage::default()
+        };
+        for at in &scope.cells {
+            match self.cells.get(at) {
+                Some(c) if c.fixed => out.fixed += 1,
+                Some(c) if c.clear_for(scope.level) => out.clear += 1,
+                Some(c) if c.state == State::Clash => out.clash += 1,
                 _ => out.unknown += 1,
             }
         }
+        out.outside = self
+            .cells
+            .iter()
+            .filter(|(at, c)| {
+                !scope.cells.contains(at)
+                    && !scope.known.contains(at)
+                    && !c.fixed
+                    && c.clear_for(scope.level)
+            })
+            .count();
         out
     }
 
-    /// 标为看清、且不是核对过的格，供抽查取样。
-    pub fn clear_unchecked(&self) -> Vec<Spot> {
-        let pick = |(s, c): (&Spot, &Cell)| (c.state == State::Clear && !c.fixed).then_some(*s);
+    /// `scope` 里扫清楚的格，供抽查取样。与 [`Coverage::clear`] 数的是同一批。
+    pub fn cleared(&self, scope: &Scope) -> Vec<Spot> {
+        let pick = |(s, c): (&Spot, &Cell)| {
+            (scope.contains(*s) && !c.fixed && c.clear_for(scope.level)).then_some(*s)
+        };
         self.cells.iter().filter_map(pick).collect()
+    }
+
+    /// 模型内容的指纹：每格的位置、三项读数、状态、是否核对过。
+    ///
+    /// 测量日期、读数次数和拍过的站不算在内：它们不是要验收的内容，算进去的话，同样的结果重存
+    /// 一遍就能换一组抽查格。
+    pub fn print(&self) -> Print {
+        Print::of(self.cells.iter().map(|(at, c)| {
+            json(&(
+                (at.east, at.south),
+                (c.height, c.surface, c.taken),
+                c.state,
+                c.fixed,
+            ))
+        }))
     }
 
     pub fn to_json(&self) -> String {
@@ -319,6 +520,11 @@ mod tests {
         }
     }
 
+    /// 事先什么都不知道的细扫范围。
+    fn open(cells: impl IntoIterator<Item = Spot>) -> Scope {
+        Scope::new(Level::Fine, cells, &Island::default())
+    }
+
     #[test]
     fn agreeing_readings_add_votes_and_partial_ones_fill_in() {
         let mut island = Island::default();
@@ -363,7 +569,7 @@ mod tests {
         // 再来多少次一致的读数也不会自己变回看清。
         island.see(AT, grass(4), DAY);
         assert_eq!(island.get(AT).unwrap().state, State::Clash);
-        assert!(island.clear_unchecked().is_empty());
+        assert!(island.cleared(&open([AT])).is_empty());
     }
 
     #[test]
@@ -376,7 +582,7 @@ mod tests {
         assert!(!island.see(AT, grass(4), "2027-02-09"));
         assert!(!island.see(AT, grass(5), "2027-02-09"));
         assert_eq!(island.get(AT).unwrap(), &fixed);
-        assert!(island.clear_unchecked().is_empty());
+        assert!(island.cleared(&open([AT])).is_empty());
     }
 
     #[test]
@@ -393,8 +599,154 @@ mod tests {
             },
             DAY,
         );
-        let c = island.coverage((0..5).map(|east| Spot::new(east, 0)));
-        assert_eq!((c.clear, c.clash, c.unknown), (1, 1, 3));
+        // 同一格说两遍也只算一次。
+        let twice = (0..5).chain(0..5).map(|east| Spot::new(east, 0));
+        let want = Coverage {
+            clear: 1,
+            clash: 1,
+            unknown: 3,
+            cells: 5,
+            ..Coverage::default()
+        };
+        assert_eq!(island.coverage(&open(twice)), want);
+    }
+
+    #[test]
+    fn a_known_site_does_not_count_as_newly_cleared() {
+        let text = include_str!("../../../examples/field_test_site.json");
+        let mut island = Island::from_field(text, DAY).unwrap();
+        // 导入的格没有 `fixed` 标记，只按它排除是不够的。
+        assert!(island.cells().all(|(_, c)| !c.fixed));
+        let site: Vec<Spot> = island.cells().map(|(s, _)| s).collect();
+        let fresh: Vec<Spot> = (0..10).map(|east| Spot::new(east, 200)).collect();
+        for level in [Level::Coarse, Level::Fine] {
+            let scope = Scope::new(level, site.iter().chain(&fresh).copied(), &island);
+            // 一张照片没拍：看清 0 格，分母只有新的 10 格，也没有可抽的格。
+            let c = island.coverage(&scope);
+            assert_eq!((c.clear, c.unknown, c.cells, c.outside), (0, 10, 10, 0));
+            assert!(island.cleared(&scope).is_empty());
+        }
+        let scope = Scope::new(Level::Fine, site.iter().chain(&fresh).copied(), &island);
+        // 新看清 2 格，另外重扫了一格已知的：只算 2 格。
+        island.see(fresh[0], grass(4), DAY);
+        island.see(fresh[1], grass(4), DAY);
+        let old = island.get(site[0]).unwrap().reading();
+        island.see(site[0], old, DAY);
+        assert_eq!(island.coverage(&scope).clear, 2);
+        assert_eq!(island.cleared(&scope), fresh[..2]);
+    }
+
+    #[test]
+    fn only_cells_inside_the_scope_count_as_cleared() {
+        let mut island = Island::default();
+        let scope = open([Spot::new(0, 0), Spot::new(1, 0)]);
+        for east in 0..6 {
+            island.see(Spot::new(east, 0), grass(0), DAY);
+        }
+        // 开扫后人工改正的格仍在分母里，但不算扫清楚的。
+        island.fix(Spot::new(1, 0), 1, Surface::Grass, false, DAY);
+        let c = island.coverage(&scope);
+        assert_eq!((c.clear, c.fixed, c.cells, c.outside), (1, 1, 2, 4));
+        assert_eq!(island.cleared(&scope), [Spot::new(0, 0)]);
+    }
+
+    #[test]
+    fn a_coarse_scan_is_clear_without_taken_but_a_fine_one_is_not() {
+        let mut island = Island::default();
+        island.see(
+            AT,
+            Reading {
+                taken: None,
+                ..grass(4)
+            },
+            DAY,
+        );
+        let cell = island.get(AT).unwrap().clone();
+        assert!(cell.clear_for(Level::Coarse) && !cell.clear_for(Level::Fine));
+        let with = |change: fn(&mut Cell)| {
+            let mut cell = cell.clone();
+            change(&mut cell);
+            cell.clear_for(Level::Coarse) || cell.clear_for(Level::Fine)
+        };
+        assert!(!with(|c| c.surface = None));
+        assert!(!with(|c| c.state = State::Clash));
+        // 三项都填了却标着未知；标着看清却缺项。
+        assert!(!with(|c| c.taken = Some(false)));
+        assert!(!with(|c| (c.state, c.height) = (State::Clear, None)));
+    }
+
+    #[test]
+    fn the_print_follows_the_content_and_nothing_else() {
+        // 公开的 FNV-1a 128 位测试值。
+        let a = Print::of(["a".to_string()]);
+        assert_eq!(a.to_string(), "d228cb696f1a8caf78912b704e4a8964");
+
+        let build = |order: &[i32]| {
+            let mut island = Island::default();
+            for &east in order {
+                island.see(Spot::new(east, 0), grass(4), DAY);
+            }
+            island
+        };
+        let base = build(&[0, 1, 2]);
+        assert_eq!(base.print(), build(&[2, 0, 1]).print());
+        assert_eq!(
+            base.print(),
+            Island::from_json(&base.to_json()).unwrap().print()
+        );
+        // 写死一个值：序列化方式变了会在这里发现，否则旧记录里的指纹就对不上了。
+        assert_eq!(base.print().to_string(), "b4236cd2411c0396790ebd4f628cbf21");
+        // 同样的读数再来一遍、多拍一站，内容没变，不能因此换一组抽查格。
+        let mut again = base.clone();
+        again.see(Spot::new(0, 0), grass(4), "2027-03-01");
+        again.mark_shot(AT);
+        assert_eq!(base.print(), again.print());
+
+        // 任一格的任一项变了，指纹和种子都变。
+        let changes: [fn(&mut Cell); 5] = [
+            |c| c.height = Some(5),
+            |c| c.surface = Some(Surface::Path),
+            |c| c.taken = Some(true),
+            |c| c.state = State::Clash,
+            |c| c.fixed = true,
+        ];
+        let mut prints = vec![base.print()];
+        for at in base.cells.keys() {
+            for change in changes {
+                let mut other = base.clone();
+                change(other.cells.get_mut(at).unwrap());
+                prints.push(other.print());
+            }
+        }
+        let mut moved = base.clone();
+        let cell = moved.cells.remove(&Spot::new(2, 0)).unwrap();
+        prints.push(moved.print());
+        moved.cells.insert(Spot::new(3, 0), cell);
+        prints.push(moved.print());
+        for (i, a) in prints.iter().enumerate() {
+            for b in &prints[..i] {
+                assert!(a != b && a.seed() != b.seed());
+            }
+        }
+    }
+
+    #[test]
+    fn a_scope_changed_afterwards_has_another_print() {
+        let row = |n: i32| (0..n).map(|east| Spot::new(east, 0));
+        let base = open(row(5));
+        assert_eq!(base.print(), open(row(5).chain(row(2))).print());
+        assert_ne!(base.print(), open(row(4)).print());
+        assert_ne!(
+            base.print(),
+            Scope::new(Level::Coarse, row(5), &Island::default()).print()
+        );
+        // 事先已知的格也算在内。
+        let mut before = Island::default();
+        before.see(Spot::new(9, 9), grass(0), DAY);
+        assert_ne!(
+            base.print(),
+            Scope::new(Level::Fine, row(5), &before).print()
+        );
     }
 
     #[test]
