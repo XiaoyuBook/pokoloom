@@ -13,8 +13,8 @@ pub struct Area {
 const MARGIN: f64 = 24.0;
 /// 主窗口右下角的「手柄」按钮和急停占多大，从角上算起。与 desk.css 的 `.pl-app-hand` 一致。
 const HAND: (f64, f64) = (216.0, 92.0);
-/// 打开时离主窗口的右边多远，离「手柄」按钮多远。
-const ABOVE_HAND: (f64, f64) = (16.0, 12.0);
+/// 打开时离主窗口的边多远，离「手柄」按钮多远。
+const GAP: (f64, f64) = (16.0, 12.0);
 
 impl Area {
     fn real(&self, size: (f64, f64)) -> [i64; 2] {
@@ -56,10 +56,12 @@ pub fn covers_hand(pad: Area, main: Area) -> bool {
     i64::from(pad.x) < right && pad_right > left && i64::from(pad.y) < bottom && pad_bottom > top
 }
 
-/// 返回窗口左上角的位置，整个窗口都在同一块屏幕里。`screens` 不能为空，第一块是默认的。
+/// 返回窗口左上角的位置，整个窗口都在同一块屏幕里。`screens` 不能为空，第一块是默认的，也就是
+/// 主窗口所在的那块。
 ///
-/// `wanted` 是上次的位置。没有上次、那块屏幕已经不在，或者会盖住主窗口的急停时，弹在主窗口的
-/// 「手柄」按钮上面。主窗口最小化时 `main` 是空的，那就放到默认屏幕的右下角。
+/// `wanted` 是上次的位置。没有上次、那块屏幕已经不在，或者会盖住主窗口的急停时，依次试主窗口的
+/// 「手柄」按钮上面、按钮左边、默认屏幕的右下角，用第一个不盖住急停的。主窗口最小化时 `main` 是
+/// 空的，只剩最后一处。
 pub fn place(
     wanted: Option<(i32, i32)>,
     main: Option<Area>,
@@ -74,6 +76,7 @@ pub fn place(
         })?;
         Some((screen, screen.fit((x, y), size)))
     };
+    // 挪到完整可见以后再看：被屏幕边缘顶回来，或者到了缩放更大的屏幕上，都可能又盖住。
     let covered = |&(screen, (x, y)): &(&Area, (i32, i32))| {
         let [width, height] = screen.real(size).map(|length| length as u32);
         let pad = Area {
@@ -85,17 +88,22 @@ pub fn place(
         };
         main.is_some_and(|main| covers_hand(pad, main))
     };
-    let above_hand = || {
-        let away = (ABOVE_HAND.0, HAND.1 + ABOVE_HAND.1);
-        visible(main?.inward((size.0 + away.0, size.1 + away.1)))
-    };
-    let kept = wanted.and_then(|(x, y)| visible((x.into(), y.into())));
-    let kept = kept.filter(|at| !covered(at)).or_else(above_hand);
-    kept.map(|(_, at)| at).or_else(|| {
-        let screen = screens.first()?;
+    let from_hand = |away: (f64, f64)| visible(main?.inward((size.0 + away.0, size.1 + away.1)));
+    let corner = screens.first().map(|screen| {
         let at = screen.inward((size.0 + MARGIN, size.1 + MARGIN));
-        Some(screen.fit(at, size))
-    })
+        (screen, screen.fit(at, size))
+    });
+    let places = [
+        wanted.and_then(|(x, y)| visible((x.into(), y.into()))),
+        from_hand((GAP.0, HAND.1 + GAP.1)),
+        from_hand((HAND.0 + GAP.1, GAP.0)),
+        corner,
+    ];
+    let mut places = places.into_iter().flatten();
+    // 屏幕太小，放哪里都会盖住时，用第一个。
+    let first = places.clone().next();
+    let place = places.find(|at| !covered(at)).or(first);
+    place.map(|(_, at)| at)
 }
 
 #[cfg(test)]
@@ -121,6 +129,15 @@ mod tests {
     /// 与 virtual-gamepad 的 `PAD_SIZES` 相同。
     const SIZES: [(f64, f64); 3] = [(172.0, 148.0), SIZE, (310.0, 266.0)];
 
+    /// 紧接在 `LEFT` 下边的屏幕。
+    fn below(scale: f64) -> Area {
+        Area {
+            y: LEFT.y + LEFT.height as i32,
+            scale,
+            ..LEFT
+        }
+    }
+
     /// 窗口在 `at` 时，整个都在 `area` 里面。
     fn inside(at: (i32, i32), size: (f64, f64), area: &Area) -> bool {
         let [width, height] = [size.0, size.1].map(|length| (length * area.scale) as i32);
@@ -137,6 +154,22 @@ mod tests {
         // 上次所在的屏幕拔掉了。
         let gone = Some((-800, 400));
         assert_eq!(place(gone, Some(MAIN), SIZE, &[MAIN]), Some(above));
+    }
+
+    /// 上面放不下，就在按钮左边，还挨着主窗口。
+    #[test]
+    fn it_pops_up_beside_the_pad_button_when_there_is_no_room_above() {
+        // 主窗口的下面 240 像素伸进了下边那块屏幕，按钮上面只剩 148 像素。
+        let main = Area {
+            x: LEFT.x + 340,
+            y: LEFT.y + 1040 + 240 - 800,
+            width: 1280,
+            height: 800,
+            scale: 1.0,
+        };
+        let beside = (main.x + 1280 - 216 - 12 - 310, LEFT.y + 1040);
+        let screens = [LEFT, below(1.0)];
+        assert_eq!(place(None, Some(main), SIZES[2], &screens), Some(beside));
     }
 
     #[test]
@@ -207,6 +240,63 @@ mod tests {
                         ..screen
                     };
                     windows.push((screen, main));
+                }
+            }
+        }
+        windows
+    }
+
+    /// 主窗口跨在两块屏幕上时也一样。悬浮窗要整个放进其中一块，到了缩放更大的那块还会变大。
+    #[test]
+    fn it_stays_off_the_emergency_stop_between_two_screens() {
+        for (screens, main) in straddling_windows() {
+            let hand = main.inward((200.0, 90.0));
+            for size in SIZES {
+                for last in [None, Some((hand.0 as i32, hand.1 as i32))] {
+                    let at = place(last, Some(main), size, &screens).unwrap();
+                    let on = screens.iter().find(|screen| inside(at, size, screen));
+                    let on = on.unwrap_or_else(|| panic!("{main:?} {size:?} → {at:?}"));
+                    let pad = Area {
+                        x: at.0,
+                        y: at.1,
+                        width: (size.0 * on.scale) as u32,
+                        height: (size.1 * on.scale) as u32,
+                        ..*on
+                    };
+                    assert!(!covers_hand(pad, main), "{main:?} {size:?} → {at:?}");
+                }
+            }
+        }
+    }
+
+    /// 两块屏幕左右或上下排着，缩放相同或不同，主窗口的右下角从接缝的一边挪到另一边。
+    /// 主窗口占得多的那块屏幕排在最前面，缩放也跟着它。
+    fn straddling_windows() -> Vec<([Area; 2], Area)> {
+        let shared = |a: &Area, b: &Area| {
+            let along = |a: i32, a_length: u32, b: i32, b_length: u32| {
+                let end = (a + a_length as i32).min(b + b_length as i32);
+                i64::from((end - a.max(b)).max(0))
+            };
+            along(a.x, a.width, b.x, b.width) * along(a.y, a.height, b.y, b.height)
+        };
+        let mut windows = Vec::new();
+        for [near, far] in [[LEFT, MAIN], [LEFT, below(1.0)], [LEFT, below(1.5)]] {
+            for screens in [[near, far], [far, near]] {
+                let scale = screens[0].scale;
+                let [width, height] = [900.0, 640.0].map(|length| (length * scale) as i32);
+                for right in (far.x + 100..far.x + 1500).step_by(70) {
+                    for bottom in (far.y + 20..far.y + 900).step_by(40) {
+                        let main = Area {
+                            x: right - width,
+                            y: bottom - height,
+                            width: width as u32,
+                            height: height as u32,
+                            scale,
+                        };
+                        if shared(&main, &screens[0]) >= shared(&main, &screens[1]) {
+                            windows.push((screens, main));
+                        }
+                    }
                 }
             }
         }
