@@ -19,13 +19,16 @@ export function FileOpener({ kind, files }: { kind: FileKind; files: WorkspaceSt
     <div className="pl-app-opener">
       <button
         type="button"
-        className="pl-app-button"
+        className={kind === "catalog" && !current ? "pl-button pl-primary" : "pl-button"}
         disabled={!available || busy !== null}
         onClick={() => void open(kind)}
       >
         {busy === kind ? "正在打开…" : busy === "save" ? "正在保存…" : current ? `换一份${name}` : `打开${name}`}
       </button>
-      {!available && <p className="pl-app-hint">浏览器里只能看界面，打开文件需要桌面软件。</p>}
+      {/* 两个打开按钮总在一起，说一次就够。 */}
+      {!available && kind === "catalog" && (
+        <p className="pl-app-hint">浏览器里只能看界面，打开文件需要桌面软件。</p>
+      )}
       <div role="status">
         {kind === "catalog" && restoring && !current && (
           <p className="pl-app-hint">正在打开上次的素材目录…也可以现在另选一份。</p>

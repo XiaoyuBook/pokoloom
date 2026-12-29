@@ -15,15 +15,19 @@ const LEGEND: [PartKind, string][] = [
 /** 从上往下看的分层平面图：横轴为 x，纵轴为 z，每次显示一层 y。 */
 export function PlanDrawing({ plan }: { plan: BlueprintView }) {
   const id = useId();
-  const [minX, minY, minZ] = plan.bounds.min;
-  const [width, height, depth] = plan.bounds.size;
-  const [picked, setPicked] = useState(minY);
-  if (width === 0 || height === 0 || depth === 0) {
+  const [picked, setPicked] = useState<number | null>(null);
+  const [, minY] = plan.bounds.min;
+  const [, height] = plan.bounds.size;
+  if (plan.bounds.size.includes(0)) {
     return <p className="pl-app-hint">蓝图范围的尺寸为零，画不出平面图。</p>;
   }
   const top = minY + height - 1;
-  // 换蓝图后，上次选的层可能已不存在。
-  const layer = Math.min(Math.max(picked, minY), top);
+  // 先看最低的、有东西的一层。换蓝图后，上次选的层可能已不存在。
+  const lowest = plan.parts.reduce((least, { kind, min }) => (kind.startsWith("zone") ? least : Math.min(least, min[1])), Infinity);
+  const layer = Math.min(Math.max(picked ?? (lowest === Infinity ? minY : lowest), minY), top);
+  const [minX, width] = usedSpan(plan, 0);
+  const [minZ, depth] = usedSpan(plan, 2);
+  const cropped = width < plan.bounds.size[0] || depth < plan.bounds.size[2];
 
   const { margin } = SHEET;
   const cell = Math.min((SHEET.width - margin * 2) / width, (SHEET.height - margin * 2) / depth, SHEET.maxCell);
@@ -45,6 +49,26 @@ export function PlanDrawing({ plan }: { plan: BlueprintView }) {
 
   return (
     <figure className="pl-app-sheet">
+      <div className="pl-app-layer">
+        <label htmlFor={`${id}-layer`}>高度层 y</label>
+        {height === 1 ? (
+          <span>{layer}（仅一层）</span>
+        ) : (
+          <>
+            <input
+              id={`${id}-layer`}
+              type="range"
+              min={minY}
+              max={top}
+              value={layer}
+              onChange={(event) => setPicked(event.target.valueAsNumber)}
+            />
+            <output>
+              {layer} / {top}
+            </output>
+          </>
+        )}
+      </div>
       <div className="pl-app-sheet-view">
         <svg
           viewBox={`0 0 ${w + margin * 2} ${d + margin * 2}`}
@@ -128,6 +152,7 @@ export function PlanDrawing({ plan }: { plan: BlueprintView }) {
             </li>
           ))}
         </ul>
+        {cropped && <p className="pl-app-hint">只画出有东西的这一片。</p>}
         {total > plan.parts.length && (
           <p className="pl-app-hint">
             内容较多，只画出前 {count(plan.parts.length)} 处，共 {count(total)} 处。
@@ -149,30 +174,6 @@ export function PlanDrawing({ plan }: { plan: BlueprintView }) {
           <div>
             <dt>范围（宽 × 高 × 深）</dt>
             <dd>{size(plan.bounds.size)} 格</dd>
-          </div>
-          <div>
-            <dt>
-              <label htmlFor={`${id}-layer`}>高度层 y</label>
-            </dt>
-            <dd className="pl-app-layer">
-              {height === 1 ? (
-                `${layer}（仅一层）`
-              ) : (
-                <>
-                  <input
-                    id={`${id}-layer`}
-                    type="range"
-                    min={minY}
-                    max={top}
-                    value={layer}
-                    onChange={(event) => setPicked(event.target.valueAsNumber)}
-                  />
-                  <output>
-                    {layer} / {top}
-                  </output>
-                </>
-              )}
-            </dd>
           </div>
         </dl>
       </figcaption>
@@ -221,6 +222,16 @@ function Shape({ part, x, z, cell, hatch }: ShapeProps) {
       {title}
     </rect>
   );
+}
+
+/** 有东西的一段，两头各多留几格，不超出蓝图范围。什么都没有时是整个范围。 */
+function usedSpan({ parts, bounds }: BlueprintView, axis: 0 | 2): [from: number, length: number] {
+  const least = bounds.min[axis];
+  const most = least + bounds.size[axis];
+  const spans = parts.map(({ min, size }) => [min[axis], min[axis] + (size?.[axis] ?? 1)] as const);
+  const from = Math.max(least, spans.reduce((edge, [start]) => Math.min(edge, start), Infinity) - 3);
+  const to = Math.min(most, spans.reduce((edge, [, end]) => Math.max(edge, end), -Infinity) + 3);
+  return from < to ? [from, to - from] : [least, most - least];
 }
 
 /** 刻度间隔取 1、2、5 的十进倍数，相邻数字至少隔 32 像素。 */

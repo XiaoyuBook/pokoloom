@@ -18,7 +18,7 @@ export function PackOpener({ files, children }: Props) {
       <div className="pl-app-actions">
         <button
           type="button"
-          className="pl-app-button pl-app-secondary"
+          className="pl-button"
           disabled={!available || busy !== null}
           onClick={() => void chooseAssetPack()}
         >
@@ -27,7 +27,7 @@ export function PackOpener({ files, children }: Props) {
         {(assetPack || packRemembered) && (
           <button
             type="button"
-            className="pl-app-button pl-app-secondary"
+            className="pl-button"
             disabled={busy !== null}
             onClick={() => void dropAssetPack()}
           >

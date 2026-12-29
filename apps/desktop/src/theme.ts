@@ -1,6 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useState, useSyncExternalStore } from "react";
 
-export type ThemeChoice = "system" | "dark" | "light";
+export type ThemeChoice = "system" | "light" | "dark";
 const KEY = "pokoloom.theme";
 
 function stored(): ThemeChoice {
@@ -12,9 +12,22 @@ function stored(): ThemeChoice {
   }
 }
 
+export interface Theme {
+  readonly choice: ThemeChoice;
+  /** 此刻显示的是不是夜晚。 */
+  readonly night: boolean;
+  /** 依次换时轮到哪一个：先换成与系统相反的，看得出变化，再换成相同的，最后回到跟随系统。 */
+  readonly next: ThemeChoice;
+  readonly choose: (choice: ThemeChoice) => void;
+}
+
 /** 主题写在根节点的 `data-theme` 上，变量见 `styles.css`。每个窗口各用一次，在一处更换，其他窗口跟着变。 */
-export function useTheme(): [ThemeChoice, (choice: ThemeChoice) => void] {
+export function useTheme(): Theme {
   const [choice, setChoice] = useState(stored);
+  const day = useMedia("(prefers-color-scheme: light)");
+  const night = choice === "system" ? !day : choice === "dark";
+  const [flipped, same] = day ? (["dark", "light"] as const) : (["light", "dark"] as const);
+  const next = choice === "system" ? flipped : choice === flipped ? same : "system";
 
   useEffect(() => {
     const follow = () => setChoice(stored());
@@ -23,15 +36,8 @@ export function useTheme(): [ThemeChoice, (choice: ThemeChoice) => void] {
   }, []);
 
   useEffect(() => {
-    const light = matchMedia("(prefers-color-scheme: light)");
-    const apply = () => {
-      const system = light.matches ? "light" : "dark";
-      document.documentElement.dataset.theme = choice === "system" ? system : choice;
-    };
-    apply();
-    light.addEventListener("change", apply);
-    return () => light.removeEventListener("change", apply);
-  }, [choice]);
+    document.documentElement.dataset.theme = night ? "dark" : "light";
+  }, [night]);
 
   const choose = (next: ThemeChoice) => {
     setChoice(next);
@@ -41,5 +47,16 @@ export function useTheme(): [ThemeChoice, (choice: ThemeChoice) => void] {
       // 存不下时只在本次运行中生效。
     }
   };
-  return [choice, choose];
+  return { choice, night, next, choose };
+}
+
+export function useMedia(query: string): boolean {
+  return useSyncExternalStore(
+    (changed) => {
+      const media = matchMedia(query);
+      media.addEventListener("change", changed);
+      return () => media.removeEventListener("change", changed);
+    },
+    () => matchMedia(query).matches,
+  );
 }

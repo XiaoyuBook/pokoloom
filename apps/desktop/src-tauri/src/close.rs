@@ -2,7 +2,7 @@
 
 const STAY: &str = "返回";
 const DISCARD: &str = "不保存并退出";
-const UNSAVED_DESC: &str = "沙盘里有没保存的改动，退出后会丢失。";
+const UNSAVED_DESC: &str = "岛上有没保存的改动，退出后会丢失。";
 const UNCERTAIN_DESC: &str = "无法确认是否有未保存的改动，退出后可能会丢失。";
 /// 提示里的按钮，按显示顺序。系统把第一个当作默认按钮，直接按 Enter 会选中它。
 pub const BUTTONS: [&str; 2] = [STAY, DISCARD];

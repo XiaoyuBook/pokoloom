@@ -1,11 +1,11 @@
-import type { BlueprintView, PartKind } from "../api";
+import { useEffect, useState } from "react";
+import type { BlueprintView, CatalogView, PartKind } from "../api";
 import { CheckReport } from "../components/CheckReport";
 import { FileOpener } from "../components/FileOpener";
 import { PlanDrawing } from "../components/PlanDrawing";
+import { Fold, Letter } from "../desk/Letter";
 import { count, position, size } from "../format";
-import { href } from "../routes";
 import type { WorkspaceState } from "../useWorkspace";
-import { useEffect, useState } from "react";
 
 const KINDS: Record<PartKind, string> = {
   fill: "填充",
@@ -15,39 +15,29 @@ const KINDS: Record<PartKind, string> = {
   zone_must_be_empty: "须为空区",
 };
 
-export function BlueprintsPage({ files }: { files: WorkspaceState }) {
-  const { catalog, blueprint: plan } = files.workspace;
-  const unsaved = files.unsaved && (
-    <p>
-      <a href={href("island")}>岛屿沙盘</a>里有没保存的改动。
-      {plan ? "这里显示的是文件里的内容，保存后会更新。" : "保存后会显示在这里。"}
-    </p>
-  );
-  if (!plan) {
-    return (
-      <>
-        <FileOpener kind="blueprint" files={files} />
-        {unsaved}
-        <p className="pl-app-empty">还没有打开蓝图。打开后，这里显示分层平面图、材料数量和校验结果。</p>
-      </>
-    );
-  }
+interface Props {
+  files: WorkspaceState;
+  plan: BlueprintView;
+  catalog: CatalogView | null;
+  onClose: () => void;
+}
+
+/** 蓝图文件里的内容：分层平面图、校验结果、材料数量和明细。 */
+export function DrawingSheet({ files, plan, catalog, onClose }: Props) {
   const needsCatalog = plan.check.state === "not_checked" || !plan.check.catalogMatches;
   return (
-    <>
-      <FileOpener kind="blueprint" files={files} />
-      {unsaved || (
-        files.session && (
-          <p>
-            可以在<a href={href("island")}>岛屿沙盘</a>里编辑这份蓝图。
-          </p>
-        )
-      )}
-      <div className="pl-app-review">
+    <Letter
+      wide
+      from="plan"
+      title={plan.fileName}
+      onClose={onClose}
+      cover={files.unsaved && <p>岛上有没保存的改动。这里是文件里的内容，保存后会更新。</p>}
+    >
+      <div className="pl-app-review pl-fold">
         <PlanDrawing plan={plan} />
         <div>
           <section>
-            <h2>校验</h2>
+            <h3>校验</h3>
             <CheckReport plan={plan} catalog={catalog} />
             {needsCatalog && <FileOpener kind="catalog" files={files} />}
           </section>
@@ -55,29 +45,25 @@ export function BlueprintsPage({ files }: { files: WorkspaceState }) {
         </div>
       </div>
       <Parts plan={plan} />
-    </>
+    </Letter>
   );
 }
 
+const PAGE = 50;
+
 function Materials({ plan }: { plan: BlueprintView }) {
+  const { materials, materialCount, check } = plan;
   const [page, setPage] = useState(0);
-  const pageSize = 50;
-  const pages = Math.max(1, Math.ceil(plan.materials.length / pageSize));
-  // A new snapshot may keep the same file name (for example after saving over
-  // the current file), so include the shape counts in the identity used to
-  // reset pagination.  This prevents a stale page from rendering an empty
-  // table when switching from a large blueprint to a short one.
-  useEffect(
-    () => setPage(0),
-    [plan.fileName, plan.catalogId, plan.catalogVersion, plan.materialCount, plan.entityCount, plan.fillCount, plan.zoneCount],
-  );
-  useEffect(() => setPage((current) => Math.min(current, pages - 1)), [pages]);
-  const rows = plan.materials.slice(page * pageSize, (page + 1) * pageSize);
-  const invalid = plan.check.state === "checked" && plan.check.errorCount > 0;
+  const pages = Math.max(1, Math.ceil(materials.length / PAGE));
+  // 换了内容就从第一页看起。覆盖保存后文件名不变，所以按整份内容判断。
+  useEffect(() => setPage(0), [plan]);
+  const at = Math.min(page, pages - 1);
+  const rows = materials.slice(at * PAGE, (at + 1) * PAGE);
+  const invalid = check.state === "checked" && check.errorCount > 0;
   return (
     <section>
-      <h2>材料数量</h2>
-      {plan.materials.length === 0 ? (
+      <h3>材料数量</h3>
+      {materials.length === 0 ? (
         <p className="pl-app-hint">这份蓝图没有要摆放的物件。</p>
       ) : (
         <>
@@ -102,14 +88,20 @@ function Materials({ plan }: { plan: BlueprintView }) {
             </tbody>
           </table>
           {pages > 1 && (
-            <nav aria-label="材料分页">
-              <button type="button" disabled={page === 0} onClick={() => setPage((p) => p - 1)}>上一页</button>{" "}
-              第 {page + 1} / {pages} 页
-              <button type="button" disabled={page + 1 >= pages} onClick={() => setPage((p) => p + 1)}>下一页</button>
+            <nav className="pl-app-actions" aria-label="材料分页">
+              <button type="button" className="pl-button" disabled={at === 0} onClick={() => setPage(at - 1)}>
+                上一页
+              </button>
+              <span>
+                第 {at + 1} / {pages} 页
+              </span>
+              <button type="button" className="pl-button" disabled={at + 1 >= pages} onClick={() => setPage(at + 1)}>
+                下一页
+              </button>
             </nav>
           )}
           <p className="pl-app-hint">
-            {plan.materialCount > plan.materials.length && `材料过多，仅显示前 ${plan.materials.length} 项。`}
+            {materialCount > materials.length && `材料过多，仅显示前 ${materials.length} 项。`}
             {invalid && "蓝图有错误，数量仅供参考。"}只统计直接摆放的物件，不含制作它们的原料。
           </p>
         </>
@@ -122,8 +114,7 @@ function Parts({ plan }: { plan: BlueprintView }) {
   const total = plan.fillCount + plan.entityCount + plan.zoneCount;
   if (total === 0) return null;
   return (
-    <section>
-      <h2>明细</h2>
+    <Fold title="明细">
       <p>
         {count(plan.fillCount)} 处填充，{count(plan.entityCount)} 个物件，{count(plan.zoneCount)}{" "}
         个区域。坐标和尺寸依次为 x、y、z，单位为格。
@@ -165,6 +156,6 @@ function Parts({ plan }: { plan: BlueprintView }) {
           只列出前 {count(plan.parts.length)} 处，共 {count(total)} 处。
         </p>
       )}
-    </section>
+    </Fold>
   );
 }

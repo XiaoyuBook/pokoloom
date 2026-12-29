@@ -46,7 +46,7 @@ export interface WorkspaceState extends EditorState {
   /** 正在做的文件操作，期间编辑器和其他文件操作停用。`start` 表示启动时恢复内容。 */
   busy: FileKind | "start" | "save" | "new" | "pack" | null;
   notices: Partial<Record<FileKind | "pack", Notice>>;
-  /** 沙盘里有没写入文件的改动。 */
+  /** 岛上有没写入文件的改动。 */
   unsaved: boolean;
   syncUncertain: boolean;
   question: UnsavedQuestion | null;

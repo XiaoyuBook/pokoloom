@@ -1,9 +1,6 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from "react";
 import type { RefObject } from "react";
-import { isCapturing } from "../api";
 import type { CaptureController } from "../api";
-import { issueMessage } from "../messages";
-import { CapturePicker, CaptureUnreleasedNotice, SOURCES } from "./CapturePicker";
 
 /** 超过这么久没有新画面，就不能再当作实时画面。 */
 const STALE_MS = 1000;
@@ -12,118 +9,42 @@ const RETRY_MS = 500;
 /** 后端说正常，页面却这么久没能显示出任何画面，就要说明。 */
 const LOADING_MS = 3000;
 
-interface Props {
-  capture: CaptureController;
-  /** 单击画面时做什么，`hint` 写在画面下方。 */
-  click: { readonly hint: string; readonly run: () => void } | null;
-}
-
-interface Meter {
+export interface Meter {
   /** 画过至少一帧。 */
-  drawn: boolean;
-  fresh: boolean;
+  readonly drawn: boolean;
+  readonly fresh: boolean;
   /** 一直没能显示出第一帧。 */
-  blank: boolean;
+  readonly blank: boolean;
   /** 最近一次解码或绘制失败。 */
-  failed: boolean;
-  fps: number;
+  readonly failed: boolean;
+  readonly fps: number;
   /** 最近一秒里，相邻两帧到达的最长间隔。 */
-  gap: number;
+  readonly gap: number;
 }
 const BLANK: Meter = { drawn: false, fresh: false, blank: false, failed: false, fps: 0, gap: 0 };
 
-/** 主机画面。没有采集时显示来源选择。 */
-export function CaptureScreen({ capture, click }: Props) {
-  const { view } = useSyncExternalStore(capture.subscribe, capture.getState);
-  const canvas = useRef<HTMLCanvasElement>(null);
-  const capturing = isCapturing(view);
-  const meter = useFrames(capture, canvas, view.generation, capturing, view.phase === "live");
-  const failed = view.phase === "failed";
-  // 停止后不留旧画面。出错时留着最后一帧，压暗并说明。
-  const shown = capturing || (failed && meter.drawn);
-  const live = view.phase === "live" && meter.fresh;
-  const issue = failed && view.error ? issueMessage(view.error) : null;
-
-  // 顶栏在任何页面都看得到，不能只听后端的。
-  const watched =
-    view.phase !== "live" ? null : live ? "fresh" : meter.drawn || meter.blank || meter.failed ? "stale" : null;
-  useEffect(() => {
-    capture.report(watched);
-    return () => capture.report(null);
-  }, [capture, watched]);
-
-  let cover: { title: string; detail: string } | null = null;
-  if (issue) cover = { title: issue.title, detail: issue.fix };
-  else if (view.phase === "opening") cover = { title: "正在打开", detail: "最多需要几秒。" };
-  else if (view.phase === "waiting") cover = { title: "等待第一帧画面", detail: "来源已打开，还没有收到画面。" };
-  else if (!live && meter.drawn) {
-    cover = { title: "画面已停", detail: "这是旧画面，不是主机现在的样子。先不要继续操作，确认主机和 OBS 是否正常。" };
-  } else if (!live) {
-    cover =
-      view.phase === "stalled"
-        ? { title: "一直没有收到画面", detail: "确认主机已开机。采集卡被其他程序占用时，改用 OBS 窗口。" }
-        : meter.blank
-          ? { title: "画面没能显示出来", detail: "来源正常，但页面没有收到能用的画面。停止后重新开始，仍不行时重启 PokoLoom。" }
-          : { title: "正在载入画面", detail: "" };
-  }
-
-  return (
-    <div className="pl-app-capture">
-      {shown && (
-        <div
-          className="pl-app-capture-frame"
-          data-stale={cover !== null || undefined}
-          data-click={click !== null || undefined}
-          onClick={click?.run}
-        >
-          <canvas ref={canvas} role="img" aria-label="主机画面" />
-          {view.source === "testPattern" && <span className="pl-app-capture-tag">测试画面，不是主机画面</span>}
-          <div className="pl-app-capture-cover" role="status">
-            {cover && (
-              <p>
-                <strong>{cover.title}</strong>
-                {cover.detail}
-              </p>
-            )}
-          </div>
-        </div>
-      )}
-      <div className="pl-app-capture-bar">
-        {capturing ? (
-          <>
-            <span>{view.source && SOURCES[view.source]}</span>
-            {live && (
-              <span className="pl-app-hint">
-                {meter.fps} 帧/秒，最长间隔 {meter.gap} 毫秒
-              </span>
-            )}
-            {click && <span>{click.hint}</span>}
-            <button type="button" className="pl-app-button pl-app-secondary" onClick={() => void capture.stop()}>
-              停止采集
-            </button>
-          </>
-        ) : (
-          <CapturePicker capture={capture} />
-        )}
-      </div>
-      {capturing && view.unreleased && <CaptureUnreleasedNotice />}
-    </div>
-  );
+interface Options {
+  readonly generation: number;
+  readonly capturing: boolean;
+  /** 后端说正在收到画面。 */
+  readonly receiving: boolean;
+  /** 画布缩小显示的比例，只取需要的清晰度。 */
+  readonly scale: number;
 }
 
 /**
  * 逐帧取画面：画完一帧才取下一帧，处理不过来时自然跳过中间的帧。
  * 页面不可见或组件卸载后不再请求，后端随之停止编码。
  */
-function useFrames(
+export function useFrames(
   capture: CaptureController,
   canvas: RefObject<HTMLCanvasElement | null>,
-  generation: number,
-  capturing: boolean,
-  receiving: boolean,
+  { generation, capturing, receiving, scale }: Options,
 ): Meter {
   const [meter, setMeter] = useState(BLANK);
   const visible = useVisible();
+  const zoom = useRef(scale);
+  zoom.current = scale;
   /** 后端从什么时候起一直说正常。打开设备和等首帧的时间不能算进来。 */
   const receivingSince = useRef<number | null>(null);
   useEffect(() => {
@@ -153,7 +74,7 @@ function useFrames(
       while (alive) {
         const asked = performance.now();
         try {
-          const width = canvas.current?.clientWidth ?? 0;
+          const width = (canvas.current?.clientWidth ?? 0) * zoom.current;
           const frame = await capture.frame(generation, after, Math.round(width * devicePixelRatio));
           if (!alive) return;
           if (!frame || frame.seq <= after) {

@@ -2,55 +2,47 @@ import { AssetIcon, Footprint, useIconPack, useVisibleRows } from "@pokoloom/isl
 import type { IconPack } from "@pokoloom/island-editor/icons";
 import { useMemo, useState } from "react";
 import type { CatalogEntry, CatalogView } from "../api";
-import { ComingSoon } from "../components/ComingSoon";
-import { FileOpener } from "../components/FileOpener";
-import { PackOpener } from "../components/PackOpener";
+import { Fold, Letter } from "../desk/Letter";
 import { count, size } from "../format";
 import { acquisitionLabel, verificationLabel } from "../messages";
 import type { WorkspaceState } from "../useWorkspace";
 
-/** 与 styles.css 里 `.pl-app-entries` 的行高一致。 */
+/** 与 letters.css 里 `.pl-app-entries` 的行高一致。 */
 const ROW = 53;
 const UNSORTED = "未分类";
 
-export function MaterialsPage({ files }: { files: WorkspaceState }) {
-  const { catalog } = files.workspace;
-  const pack = useIconPack(files.assetPack);
+interface Props {
+  files: WorkspaceState;
+  catalog: CatalogView;
+  onClose: () => void;
+}
+
+/** 素材目录：按名称、分类或编号查找条目。 */
+export function CatalogSheet({ files, catalog, onClose }: Props) {
+  const { icons } = useIconPack(files.assetPack);
+  const placeables = useMemo(() => catalog.entries.filter((e) => e.placeable).length, [catalog]);
   return (
-    <>
-      <FileOpener kind="catalog" files={files} />
-      <PackOpener files={files}>
-        <PackStatus pack={pack} />
-      </PackOpener>
-      {catalog ? (
-        // 换目录后从头开始查找。
+    <Letter
+      wide
+      from="plan"
+      title={catalog.fileName}
+      onClose={onClose}
+      cover={
+        <p>
+          {count(placeables)} 种可摆放物件，{count(catalog.entries.length - placeables)} 种物品，
+          {count(catalog.recipeCount)} 条配方。目录 <code>{catalog.catalogId}</code>，版本 {catalog.catalogVersion}。
+        </p>
+      }
+    >
+      <Fold>
+        {/* 换目录后从头开始查找。 */}
         <Entries
           key={`${catalog.fileName} ${catalog.catalogId} ${catalog.catalogVersion}`}
           catalog={catalog}
-          icons={pack.icons}
+          icons={icons}
         />
-      ) : (
-        <p className="pl-app-empty">还没有打开素材目录。打开后，可以在这里按名称、分类或编号查找条目。</p>
-      )}
-      <ComingSoon
-        title="背包盘点"
-        plans={["记录背包和仓库里的材料数量", "对照蓝图，列出还缺哪些材料", "查看哪些家具图纸还没有获得"]}
-      />
-    </>
-  );
-}
-
-function PackStatus({ pack }: { pack: IconPack }) {
-  if (pack.status === "none") {
-    return <p className="pl-app-hint">素材包提供图标、贴图或模型，只在本机读取。不选也能使用全部功能。</p>;
-  }
-  if (pack.status === "loading") return <p className="pl-app-hint">正在读取素材包…</p>;
-  if (pack.status === "failed") return <p>素材包没有载入：{pack.message}。</p>;
-  return (
-    <p>
-      素材包「<span className="pl-app-file">{pack.name}</span>」
-      {pack.icons ? "提供图标。" : "提供贴图和模型，在岛屿沙盘里显示。"}
-    </p>
+      </Fold>
+    </Letter>
   );
 }
 
@@ -59,12 +51,9 @@ function Entries({ catalog, icons }: { catalog: CatalogView; icons: IconPack["ic
   const [category, setCategory] = useState("");
   const [onlyPlaceable, setOnlyPlaceable] = useState(false);
   const { entries } = catalog;
-  const { categories, placeables } = useMemo(() => {
+  const categories = useMemo(() => {
     const sizes = Map.groupBy(entries, (e) => e.category ?? UNSORTED);
-    return {
-      categories: [...sizes].map(([name, items]) => ({ name, total: items.length })),
-      placeables: entries.filter((e) => e.placeable).length,
-    };
+    return [...sizes].map(([name, items]) => ({ name, total: items.length }));
   }, [entries]);
   const found = useMemo(() => {
     const words = query.toLowerCase().split(/\s+/).filter(Boolean);
@@ -79,16 +68,12 @@ function Entries({ catalog, icons }: { catalog: CatalogView; icons: IconPack["ic
   const restart = () => rows.reveal(0);
 
   return (
-    <section>
-      <h2 className="pl-app-file">{catalog.fileName}</h2>
-      <p>
-        <code>{catalog.catalogId}</code>，版本 {catalog.catalogVersion}。{count(placeables)} 种可摆放物件，
-        {count(entries.length - placeables)} 种物品，{count(catalog.recipeCount)} 条配方。
-      </p>
+    <>
       <div className="pl-app-filter">
         <label>
           查找
           <input
+            className="pl-input"
             type="search"
             value={query}
             placeholder="名称、分类或编号"
@@ -101,6 +86,7 @@ function Entries({ catalog, icons }: { catalog: CatalogView; icons: IconPack["ic
         <label>
           分类
           <select
+            className="pl-input"
             value={category}
             onChange={(event) => {
               setCategory(event.target.value);
@@ -184,7 +170,7 @@ function Entries({ catalog, icons }: { catalog: CatalogView; icons: IconPack["ic
           </table>
         </div>
       )}
-    </section>
+    </>
   );
 }
 
