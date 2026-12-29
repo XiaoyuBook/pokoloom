@@ -210,7 +210,7 @@ export function History({ session, always }: { session: EditorSession; always: b
   useSession(session, (s) => s.plan);
   if (!always && !session.canUndo && !session.canRedo) return null;
   return (
-    <div className="pl-stamp pl-history" role="group" aria-label="历史">
+    <div className="pl-stamp pl-flat pl-history" role="group" aria-label="历史">
       <div className="pl-face">
         <button
           type="button"

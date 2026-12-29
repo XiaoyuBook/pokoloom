@@ -8,6 +8,7 @@
  *   --pl-keep-top     右上角占多高，右侧一列从这里往下排
  *   --pl-keep-left    左下角占多宽，快捷栏从这里往右排
  *   --pl-keep-right   右下角占多宽
+ * 左上角被宿主的东西盖住一半时，把 --pl-note-ink 设为 0，收起印在那里的字。
  */
 .pl-island {
   --_keep-top: var(--pl-keep-top, 16px);
@@ -62,9 +63,12 @@
   touch-action: none;
 }
 /* 缩成小图后只看画面。四周的工具留着位置，镜头的取景才不会变。 */
-.pl-island-frame[data-small] > :not(.pl-stage),
-.pl-island-frame[data-small] .pl-pins {
+.pl-island-frame[data-small] > :not(.pl-stage) {
   visibility: hidden;
+}
+/* 钉子各自决定看不看得见，所以整层拿掉。 */
+.pl-island-frame[data-small] .pl-pins {
+  display: none;
 }
 .pl-failure {
   position: absolute;
@@ -127,6 +131,12 @@
   font-size: 34px;
   line-height: 1.15;
   text-overflow: ellipsis;
+}
+.pl-note,
+.pl-coordinates,
+.pl-where[data-inside] .pl-name {
+  opacity: var(--pl-note-ink, 1);
+  transition: opacity 160ms;
 }
 .pl-note {
   font-size: 14px;
@@ -557,7 +567,6 @@
   display: grid;
 }
 .pl-snaps .pl-stamp {
-  --rim: 5px;
   width: 64px;
   height: 53px;
 }
@@ -575,7 +584,6 @@
   height: 20px;
 }
 .pl-staff {
-  --rim: 5px;
   flex: 0 1 192px;
   width: 64px;
   min-height: 96px;
@@ -645,7 +653,6 @@
   opacity: 0.4;
 }
 .pl-staff-views {
-  --rim: 5px;
   flex: none;
   width: 64px;
 }
@@ -781,7 +788,6 @@
   opacity: 0.8;
 }
 .pl-history {
-  --rim: 5px;
   flex: none;
   width: 85px;
   height: 43px;
@@ -988,7 +994,6 @@
   display: flex;
 }
 .pl-files-row .pl-stamp {
-  --rim: 5px;
   width: 75px;
   height: 64px;
 }
@@ -1110,6 +1115,10 @@
   .pl-where .pl-note {
     font-size: 12px;
     line-height: 19px;
+  }
+  /* 再多一行就压到地名上了。 */
+  .pl-where:not([data-inside]) .pl-note p:nth-child(3) {
+    display: none;
   }
 }
 @media (prefers-reduced-motion: reduce) {

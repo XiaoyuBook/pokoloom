@@ -78,7 +78,7 @@ export function Files({
       )}
       <div className="pl-files-row" role="group" aria-label="文件">
         {actions.map(([label, icon, title, act]) => (
-          <button key={label} type="button" className="pl-stamp" title={title} onClick={act}>
+          <button key={label} type="button" className="pl-stamp pl-flat" title={title} onClick={act}>
             <span className="pl-face">
               <Icon name={icon} />
               {label}

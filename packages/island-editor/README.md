@@ -29,7 +29,7 @@ const session = EditorSession.island(readCatalog(catalogJson));
 - `host` 提供左下角的打开、保存和选择素材包文件夹，默认使用浏览器文件框。宿主有自己的文件入口时传 `null`，这排按钮就不出现；新建规划的表单 `NewPlanForm` 可以单独拿去用。
 - `title` 是印在海面上的大字，多半是规划的名字，不传时用地形的名字。`night` 换成夜景，灯和窗户会亮。
 - 宿主把整个编辑器缩成小图时，用 `transform` 缩放外层，并把比例传给 `scale`。小于 1 时只剩画面，不接受操作，画得也省一些；排版和镜头不变，放大回来还是原来的样子。
-- 编辑器铺满所在的方框。宿主在角上放了自己的东西时，用 `--pl-keep-top`（右上角多高）、`--pl-keep-left` 和 `--pl-keep-right`（底边左右多宽）让出地方。
+- 编辑器铺满所在的方框。宿主在角上放了自己的东西时，用 `--pl-keep-top`（右上角多高）、`--pl-keep-left` 和 `--pl-keep-right`（底边左右多宽）让出地方；左上角被盖住一半时，把 `--pl-note-ink` 设为 0，收起印在那里的字。
 - 颜色取自 `--pl-*` 变量，见 [`src/paper/paper.css`](src/paper/paper.css) 开头，默认是白天的一套。邮票、信纸、图标和自绘数字可以从 `@pokoloom/island-editor/paper` 导入，它不依赖 Three.js。
 - `session.setSite({ confirmed, empty })` 传入现场核对结果。没有列出的格子一律按未知显示，不会当成空地或已完成；`confirmed` 只表示采集时确认该格已有方块。更换或导入新计划后，宿主应重新提供匹配现场数据或调用 `setSite(null)` 清除旧数据。
 - 只需要规则、不需要画面时，从 `@pokoloom/island-editor/core` 导入，它不依赖 React 和 Three.js。

@@ -23,7 +23,7 @@ export function LayerStaff({ session }: { session: EditorSession }) {
           <button
             key={value}
             type="button"
-            className="pl-stamp"
+            className="pl-stamp pl-flat"
             title={title}
             aria-pressed={snap === value}
             onClick={() => session.setSnap(value)}
@@ -73,7 +73,7 @@ function Staff({ session }: { session: EditorSession }) {
   return (
     <>
       <div
-        className="pl-stamp pl-staff"
+        className="pl-stamp pl-flat pl-staff"
         style={{ "--pl-height": (layer - min.y + 0.5) / size.y } as CSSProperties}
       >
         <div
@@ -139,7 +139,7 @@ function Staff({ session }: { session: EditorSession }) {
           </button>
         </div>
       </div>
-      <div className="pl-stamp pl-staff-views" role="group" aria-label="显示范围">
+      <div className="pl-stamp pl-flat pl-staff-views" role="group" aria-label="显示范围">
         <div className="pl-face">
           {VIEWS.map(([value, label, title]) => (
             <button

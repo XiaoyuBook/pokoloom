@@ -331,6 +331,8 @@ export class IslandView {
     if (scale === this.#scale) return;
     this.#scale = scale;
     this.#applyQuality();
+    // 换清晰度会清空画布。立刻补一帧，不等下一次绘制，中间就不会空白一下。
+    this.#renderer.render(this.#scene, this.#rig.camera);
   }
   #font(): string {
     return getComputedStyle(this.#host).fontFamily || "sans-serif";

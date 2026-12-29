@@ -120,6 +120,12 @@ const SHAPES = {
       <path d="M3 20.6H21" {...LINE} strokeWidth={2.2} />
     </>
   ),
+  tuck: (
+    <>
+      <path d="M2 12H15M9.6 5.6 16 12 9.6 18.4" {...LINE} strokeWidth={2.8} />
+      <path d="M19 3h3v18h-3z" />
+    </>
+  ),
   swap: (
     <>
       <path d="M12.6 8.6H2.4V20.6H17.4V13.4" {...LINE} strokeWidth={2.2} />

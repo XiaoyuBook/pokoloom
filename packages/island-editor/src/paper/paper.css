@@ -19,10 +19,11 @@
   --_halo: var(--pl-halo, #ffffff);
   /* 邮票的白边 */
   --_edge: var(--pl-edge, #ffffff);
-  /* 三种油墨：蓝图是蓝的，游戏画面是紫的，拿在手上的东西是黄的 */
+  /* 四种油墨：蓝图是蓝的，游戏画面是紫的，设备和手柄是薄荷绿的；黄色只表示选中的和拿在手上的 */
   --_blue: var(--pl-blue, #1a1d85);
   --_on-blue: var(--pl-on-blue, #ffffff);
   --_lilac: var(--pl-lilac, #b9a6ff);
+  --_mint: var(--pl-mint, #7ee2c4);
   --_yellow: var(--pl-yellow, #ffc91f);
   --_on-spot: var(--pl-on-spot, #1a1d85);
   /* 影子的颜色，写成 rgb 的三个数 */
@@ -133,6 +134,13 @@
   background: var(--_edge);
   content: "";
 }
+/* 平边的纸。齿孔只留给会贴上去、会换地方的东西，一直在原处的工具用它。 */
+.pl-stamp.pl-flat {
+  --rim: 3px;
+}
+.pl-stamp.pl-flat::before {
+  mask: none;
+}
 button.pl-stamp:hover:not(:disabled) {
   translate: 0 -2px;
 }
@@ -151,6 +159,10 @@ button.pl-stamp:hover:not(:disabled) {
 }
 :is(.pl-face, .pl-fold)[data-tone="lilac"] {
   --_face: var(--_lilac);
+  color: var(--_on-spot);
+}
+:is(.pl-face, .pl-fold)[data-tone="mint"] {
+  --_face: var(--_mint);
   color: var(--_on-spot);
 }
 :is(.pl-face, .pl-fold)[data-tone="yellow"] {

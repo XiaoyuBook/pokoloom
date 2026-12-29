@@ -6,6 +6,8 @@ interface PostmarkProps {
   top: string;
   middle: string;
   bottom: string;
+  /** 缩小时三行都看不清，只写这两个字。 */
+  brief: string;
   size?: number;
   /** 盖得有点歪，单位为度。 */
   tilt?: number;
@@ -14,8 +16,7 @@ interface PostmarkProps {
 const R = 32;
 
 /** 盖好的邮戳：这件事已经办成，以及什么时候办的。只作装饰，意思由旁边的文字给出。 */
-export function Postmark({ top, middle, bottom, size = 68, tilt = -11 }: PostmarkProps) {
-  // 缩小时只留中间一行，否则字看不清。
+export function Postmark({ top, middle, bottom, brief, size = 68, tilt = -11 }: PostmarkProps) {
   const small = size < 56;
   const band = small ? 26 : 20;
   const half = Math.sqrt(R * R - (band * band) / 4);
@@ -34,8 +35,8 @@ export function Postmark({ top, middle, bottom, size = 68, tilt = -11 }: Postmar
         d={`M${34 - half} ${34 - band / 2}H${34 + half}A${R} ${R} 0 0 1 ${34 + half} ${34 + band / 2}H${34 - half}A${R} ${R} 0 0 1 ${34 - half} ${34 - band / 2}Z`}
       />
       <g className="pl-postmark-band">
-        <Line y={34} height={small ? 15 : 13.5} gap={9} size={small ? 17 : 14}>
-          {middle}
+        <Line y={34} height={small ? 15 : 13.5} gap={9} size={small ? 20 : 14}>
+          {small ? brief : middle}
         </Line>
       </g>
       {!small && (
