@@ -924,6 +924,12 @@ describe("设备界面", () => {
     await swap();
     expect(document.querySelector(".pl-app-foot")!.textContent).toBe(foot);
     expect(screen.getByRole("button", { name: "手柄" }).getAttribute("aria-description")).toBe(says);
+    // 浮窗开着时，正是用户以为在操作主机的时候。
+    for (const grab of ["keys", "paused"] as const) {
+      await backend.pushPad({ open: true, grab });
+      const words = document.querySelector(".pl-app-foot p")!.textContent!;
+      expect([grab, words.startsWith("模拟设备：")]).toEqual([grab, device === "simulatedTwinjoy"]);
+    }
   });
 
   it("点了连接，按钮换成别的以后，焦点还在信纸里", async () => {

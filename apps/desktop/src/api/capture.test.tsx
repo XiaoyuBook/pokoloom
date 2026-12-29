@@ -256,8 +256,12 @@ describe("选来源", () => {
     expect(within(letter()!).getByText("正在停止")).toBeTruthy();
     expect(stop().disabled).toBe(true);
     expect(sources()).toEqual([]);
+    // 刚按过的按钮停用时，浏览器会收走它的焦点，jsdom 不会，这里替它报告。
+    act(() => void stop().dispatchEvent(new FocusEvent("focusout", { bubbles: true })));
+    expect(document.activeElement).toBe(letter());
 
     await backend.pushCapture({ phase: "idle" });
+    expect(document.activeElement).toBe(letter());
     expect(state()).toBe("未连接");
     expect(screen.queryByRole("button", { name: "停止采集" })).toBeNull();
     expect(sources()).toHaveLength(4);

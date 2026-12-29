@@ -52,7 +52,7 @@ export function Letter({ from, title, cover, wide = false, steady = false, onClo
     };
   }, [opener, from]);
 
-  // 刚按过的按钮常常随内容一起换掉。焦点留在信纸上，键盘才能从这里接着走。
+  // 刚按过的按钮常常停用，或者随内容一起换掉。焦点留在信纸上，键盘才能从这里接着走。
   const inside = useRef(false);
   useEffect(() => {
     const element = paper.current!;
@@ -83,9 +83,10 @@ export function Letter({ from, title, cover, wide = false, steady = false, onClo
       onFocus={() => {
         inside.current = true;
       }}
-      // 焦点所在的按钮被拿掉时，React 不报告失去焦点；报告了的，是用户自己移走的。
-      onBlur={() => {
+      // 焦点所在的按钮被拿掉时，React 不报告失去焦点；报告了的，是按钮停用了，或者用户自己移走的。
+      onBlur={({ target }) => {
         inside.current = false;
+        if (target.matches(":disabled")) paper.current!.focus({ preventScroll: true });
       }}
     >
       <header className="pl-fold pl-app-letter-cover" data-tone={TONES[from]}>

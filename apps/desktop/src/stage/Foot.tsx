@@ -25,12 +25,13 @@ export function Foot({ gamepad, pad, capture, mode, hint }: Props) {
 
   // 画面停了就看不到主机在做什么，这句话比键盘归谁要紧。
   const stale = describeCapture(picture).state === "stalled";
+  const simulated = view.controller.device?.simulated;
   const text = stale
     ? "画面已停，先不要继续操作。"
     : state.open
-      ? (hint ?? describePad(view, state, false).label)
+      ? (simulated ? "模拟设备：" : "") + (hint ?? describePad(view, state, false).label)
       : describeConnection(view).state === "connected"
-        ? view.controller.device?.simulated
+        ? simulated
           ? "点「手柄」试试，按键不会发到任何主机。"
           : "点「手柄」，用键盘操作主机。"
         : "连上设备，就能在这里操作主机。";
