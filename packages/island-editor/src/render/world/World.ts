@@ -5,7 +5,8 @@ import { Sky } from "./Sky";
 import { Water } from "./Water";
 import type { Stage } from "./stage";
 import { cutGeometry, terrainGeometries } from "./terrainGeometry";
-import { terrainMaterial } from "./terrainMaterial";
+import { SurveyMarks } from "./SurveyMarks";
+import { surveyTexture, terrainMaterial } from "./terrainMaterial";
 
 /** 太阳的方向：从左前上方照过来，正面受光，右侧背光。 */
 export const SUN = new Vector3(-0.62, 1.02, 0.5).normalize();
@@ -28,8 +29,12 @@ export class World {
     tiles: DataArrayTexture,
     prop: Material,
   ) {
-    const material = (this.#ground = terrainMaterial(stage, tiles));
-    this.#owned.push(material);
+    const survey = surveyTexture(terrain);
+    const material = (this.#ground = terrainMaterial(stage, tiles, survey));
+    this.#owned.push(material, survey);
+    const marks = new SurveyMarks(terrain);
+    this.#owned.push(marks);
+    this.group.add(marks.group);
     for (const geometry of terrainGeometries(terrain)) {
       this.#owned.push(geometry);
       const mesh = new Mesh(geometry, material);

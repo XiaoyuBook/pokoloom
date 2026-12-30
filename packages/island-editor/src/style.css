@@ -255,6 +255,42 @@
   background: var(--_surface-2);
 }
 
+/* 勘测状态：色块上的图案与画面里的一致。 */
+.pl-survey {
+  align-items: center;
+  gap: 10px;
+  padding: 3px 3px 3px 12px;
+  min-height: 40px;
+  pointer-events: auto;
+}
+.pl-survey > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+.pl-survey-scope {
+  font-weight: 700;
+}
+.pl-swatch {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  border: 1.5px solid var(--_text);
+  border-radius: 3px;
+}
+.pl-swatch-clear {
+  background: var(--_turf);
+}
+.pl-swatch-unknown {
+  background: repeating-linear-gradient(135deg, #c7ccd6 0 3px, #808799 3px 6px);
+}
+.pl-swatch-conflict {
+  background:
+    linear-gradient(45deg, transparent 42%, #ffedc7 42% 58%, transparent 58%),
+    linear-gradient(-45deg, transparent 42%, #ffedc7 42% 58%, transparent 58%), #5c1a33;
+}
+
 /* 左侧：工具与物件 */
 .pl-left {
   grid-area: left;

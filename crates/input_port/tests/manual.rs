@@ -1029,7 +1029,11 @@ fn every_fault_releases_or_says_it_could_not() {
         ),
         (
             "silent",
-            |r| r.link.inject(Injection::DropReply),
+            // One lost listing is asked for again; two in a row are a fault.
+            |r| {
+                r.link.inject(Injection::DropReply);
+                r.link.inject(Injection::DropReply);
+            },
             Cause::Timeout,
             HostWritten,
         ),

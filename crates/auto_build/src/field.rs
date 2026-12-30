@@ -1,0 +1,222 @@
+//! 实地量出来的场地。给出建筑放在哪里，算出哪些格子不能飞，放不下就拒绝。
+//!
+//! 文件格式与岛屿编辑器共用，见 `packages/island-editor/README.md`。
+use crate::{
+    air::Relief,
+    plan::{Cell, Column},
+};
+use serde::Deserialize;
+use std::collections::BTreeSet;
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Raw {
+    format: String,
+    format_version: String,
+    #[serde(rename = "name")]
+    _name: String,
+    #[serde(rename = "anchor")]
+    _anchor: serde_json::Value,
+    origin: Origin,
+    clear_layers: i32,
+    height: Vec<String>,
+    surface: Vec<String>,
+    obstacles: Vec<Obstacle>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Origin {
+    x: i32,
+    z: i32,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Obstacle {
+    name: String,
+    x: i32,
+    z: i32,
+    width: i32,
+    depth: i32,
+}
+
+/// 场地上的一列。
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Ground {
+    /// 没看清。
+    Unknown,
+    /// 被占着，高度没有量过。
+    Taken(String),
+    /// 看清是空的，值为地面高度。
+    Free(i32),
+}
+
+/// 场地坐标与施工坐标同向：x 向右，z 朝远处，只差一个平移。
+pub struct Field {
+    origin: Column,
+    width: i32,
+    depth: i32,
+    clear: i32,
+    /// 从近到远，每行从左到右。
+    columns: Vec<Ground>,
+}
+
+/// 原点坐标的上限，免得换算时溢出。
+const FAR: i32 = 1_000_000;
+/// 建筑放好以后的场地，都以建筑近侧左角为原点、出发格地面为 0。
+#[derive(Debug)]
+pub struct Laid {
+    pub start: Column,
+    /// 不能飞进去的格子。
+    pub fixed: BTreeSet<Cell>,
+    /// 看清是空着的各列地面高度。
+    pub relief: Relief,
+}
+
+/// 规划会用到建筑和出发格以外几格。
+const MARGIN: i32 = 4;
+/// 禁飞的列要封到建筑顶上几层。
+const ABOVE: i32 = 8;
+
+impl Field {
+    pub fn parse(text: &str) -> Result<Self, String> {
+        let bad = |why: String| format!("现场文件无效：{why}");
+        let raw: Raw = serde_json::from_str(text).map_err(|e| bad(e.to_string()))?;
+        if raw.format != "pokoloom-field" || raw.format_version != "0.1" {
+            return Err(bad("格式或版本".into()));
+        }
+        let width = raw.height.first().map_or(0, String::len);
+        let depth = raw.height.len();
+        let near = |v: i32| (-FAR..=FAR).contains(&v);
+        if !near(raw.origin.x) || !near(raw.origin.z) {
+            return Err(bad("原点太远".into()));
+        }
+        if width == 0 || raw.surface.len() != depth || raw.clear_layers < 0 {
+            return Err(bad("大小或 clear_layers".into()));
+        }
+        let mut columns = Vec::with_capacity(width * depth);
+        // 文件里第一行最远。
+        for (h, s) in raw.height.iter().zip(&raw.surface).rev() {
+            if h.len() != width || s.len() != width {
+                return Err(bad("各行长度不一致".into()));
+            }
+            for (h, s) in h.bytes().zip(s.bytes()) {
+                columns.push(match (h, s) {
+                    (b'?', b'?') => Ground::Unknown,
+                    (b'0'..=b'9', b'g' | b'p') => Ground::Free(i32::from(h - b'0')),
+                    _ => return Err(bad("俯视图有不认识或互相矛盾的字".into())),
+                });
+            }
+        }
+        let size = |n: usize| i32::try_from(n).map_err(|_| bad("太大".into()));
+        let mut field = Self {
+            origin: (raw.origin.x, raw.origin.z),
+            width: size(width)?,
+            depth: size(depth)?,
+            clear: raw.clear_layers,
+            columns,
+        };
+        for o in raw.obstacles {
+            let fits = |start: i32, len: i32, low: i32, all: i32| {
+                len >= 1
+                    && start >= low
+                    && i64::from(start) + i64::from(len) <= i64::from(low) + i64::from(all)
+            };
+            if !fits(o.x, o.width, field.origin.0, field.width)
+                || !fits(o.z, o.depth, field.origin.1, field.depth)
+            {
+                return Err(bad(format!("{} 超出场地", o.name)));
+            }
+            for x in o.x..o.x + o.width {
+                for z in o.z..o.z + o.depth {
+                    let i = field.index((x, z)).expect("已核对过范围");
+                    if field.columns[i] == Ground::Unknown {
+                        return Err(bad(format!("{} 占到了未知的格子", o.name)));
+                    }
+                    field.columns[i] = Ground::Taken(o.name.clone());
+                }
+            }
+        }
+        Ok(field)
+    }
+
+    fn index(&self, (x, z): Column) -> Option<usize> {
+        let (x, z) = (x.checked_sub(self.origin.0)?, z.checked_sub(self.origin.1)?);
+        ((0..self.width).contains(&x) && (0..self.depth).contains(&z))
+            .then(|| (z * self.width + x) as usize)
+    }
+
+    /// 场地以外一律未知。
+    fn at(&self, c: Column) -> &Ground {
+        self.index(c).map_or(&Ground::Unknown, |i| &self.columns[i])
+    }
+
+    /// 这一列能用时给出地面高度，否则说明原因。
+    fn free(&self, what: &str, c: Column) -> Result<i32, String> {
+        let (x, z) = c;
+        match self.at(c) {
+            Ground::Free(h) => Ok(*h),
+            Ground::Unknown => Err(format!("{what}：场地 ({x},{z}) 没有量过")),
+            Ground::Taken(name) => Err(format!("{what}：场地 ({x},{z}) 有{name}")),
+        }
+    }
+
+    /// 把建筑的近侧左角放在场地的 `at`，从场地的 `start` 出发。
+    pub fn lay(&self, cells: &BTreeSet<Cell>, at: Column, start: Column) -> Result<Laid, String> {
+        // 坐标离谱时先拒绝，后面的加减就不会溢出。
+        for (what, c) in [("建筑", at), ("出发格", start)] {
+            self.free(what, c)?;
+        }
+        let base = self.free("出发格", start)?;
+        let tall = cells.iter().map(|c| c.y + 1).max().ok_or("蓝图是空的")?;
+        if tall > self.clear {
+            return Err(format!(
+                "建筑高 {tall} 层，场地只看清了地面以上 {} 层",
+                self.clear
+            ));
+        }
+        for c in cells {
+            let there = (at.0 + c.x, at.1 + c.z);
+            let ground = self.free("建筑放不下", there)?;
+            if ground != base {
+                return Err(format!(
+                    "建筑放不下：场地 ({},{}) 地面高 {ground}，出发格高 {base}",
+                    there.0, there.1
+                ));
+            }
+        }
+        let start = (start.0 - at.0, start.1 - at.1);
+        let (mut lo, mut hi) = (start, start);
+        for c in cells {
+            lo = (lo.0.min(c.x), lo.1.min(c.z));
+            hi = (hi.0.max(c.x), hi.1.max(c.z));
+        }
+        let mut fixed = BTreeSet::new();
+        for x in lo.0 - MARGIN..=hi.0 + MARGIN {
+            for z in lo.1 - MARGIN..=hi.1 + MARGIN {
+                // 高出来的地面只挡住它那几层；低下去的地方降到底会掉下去，只能从上面飞过。
+                let top = match self.at((at.0 + x, at.1 + z)) {
+                    Ground::Free(h) if *h == base => 0,
+                    Ground::Free(h) => (h - base).max(1),
+                    _ => tall + ABOVE,
+                };
+                fixed.extend((0..top).map(|y| Cell { x, y, z }));
+            }
+        }
+        let mut relief = Relief::new();
+        for x in 0..self.width {
+            for z in 0..self.depth {
+                let there = (self.origin.0 + x, self.origin.1 + z);
+                if let Ground::Free(h) = self.at(there) {
+                    relief.insert((there.0 - at.0, there.1 - at.1), h - base);
+                }
+            }
+        }
+        Ok(Laid {
+            start,
+            fixed,
+            relief,
+        })
+    }
+}

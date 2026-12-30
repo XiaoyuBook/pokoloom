@@ -11,7 +11,13 @@ export function Whereabouts({ session, onLeave }: { session: EditorSession; onLe
     return (
       <div className="pl-where">
         <h2>{name ?? "整份规划"}</h2>
-        <p>{name ? "地形是示意的，不是你岛上的实际地形" : "地面是空白的，不代表实际地形"}</p>
+        <p>
+          {plan.terrain.survey
+            ? "地形来自扫描，只代表扫的那一刻；带条纹的是未知，带叉的是矛盾"
+            : name
+              ? "地形是示意的，不是你岛上的实际地形"
+              : "地面是空白的，不代表实际地形"}
+        </p>
       </div>
     );
   }

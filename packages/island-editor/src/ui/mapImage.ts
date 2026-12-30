@@ -1,4 +1,4 @@
-import type { Pixels, Plan, Terrain } from "../core";
+import { type Pixels, type Plan, SURVEY, type Terrain } from "../core";
 
 type Rgb = readonly [number, number, number];
 
@@ -15,6 +15,12 @@ const DEEP: Rgb = [62, 170, 222];
 /** 样式表里地图底色 `--_sea` 与它一致。 */
 const SEA = DEEP;
 const PLANNED: Rgb = [217, 106, 0];
+/** 未知的列是灰底斜条纹，矛盾的列是深色。与三维画面里的图案对应。 */
+const UNKNOWN: readonly [Rgb, Rgb] = [
+  [199, 204, 214],
+  [128, 135, 153],
+];
+const CONFLICT: Rgb = [92, 26, 51];
 
 const mix = (a: Rgb, b: Rgb, t: number): Rgb => [
   a[0] + (b[0] - a[0]) * t,
@@ -32,7 +38,12 @@ export function paintTerrain(terrain: Terrain): Pixels {
       const ground = terrain.ground[i]!;
       const water = terrain.water[i]!;
       let color: Rgb;
-      if (water > ground) {
+      const state = terrain.survey?.[i] ?? SURVEY.clear;
+      if (state === SURVEY.unknown) {
+        color = UNKNOWN[(x + z) % 4 < 2 ? 0 : 1];
+      } else if (state === SURVEY.conflict) {
+        color = CONFLICT;
+      } else if (water > ground) {
         color = water === sea ? mix(SHALLOW, SEA, Math.min(1, (sea - ground) / 4)) : SHALLOW;
       } else {
         const around = (dx: number, dz: number) =>

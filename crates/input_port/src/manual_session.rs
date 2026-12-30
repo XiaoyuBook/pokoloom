@@ -114,6 +114,8 @@ pub(crate) struct ManualSession {
     script: VecDeque<Step>,
     flight: Option<Flight>,
     waiting: Option<(Step, Duration)>,
+    /// The last periodic listing was incomplete and has been asked for again.
+    asked_again: bool,
     seen: Seen,
     /// `MOTION` lines still owed to commands sent before the final `CENTER`.
     owed_motion: u32,
@@ -147,6 +149,7 @@ impl ManualSession {
             script: VecDeque::new(),
             flight: None,
             waiting: None,
+            asked_again: false,
             seen: Seen::default(),
             owed_motion: 0,
             ambiguous: false,
@@ -373,6 +376,17 @@ impl ManualSession {
             return;
         }
         if self.waiting.is_some_and(|(_, at)| self.now >= at) {
+            // The periodic listing changes nothing on the board, so one lost
+            // line is worth a second question. Input keeps being refreshed.
+            let periodic = self.state == State::Ready
+                && self.operation.is_none()
+                && matches!(self.waiting, Some((Step::Query, _)));
+            if periodic && !self.asked_again {
+                self.asked_again = true;
+                self.waiting = None;
+                self.poll_at = self.now;
+                return;
+            }
             return self.fail(Fault::Timeout);
         }
         if self.now >= self.moved_at.saturating_add(POINTER_IDLE) {
@@ -664,6 +678,7 @@ impl ManualSession {
                 return;
             }
             self.waiting = None;
+            self.asked_again = false;
         }
         if !self.script.is_empty() {
             return;
@@ -744,6 +759,45 @@ mod tests {
         assert_eq!(s.next_event(), Some(Event::Ready));
         assert!(s.acquire());
         (s, desk)
+    }
+
+    /// Sends the due query at `at`, answers one line and lets its budget run out.
+    fn lose_a_line(s: &mut ManualSession, at: u64) {
+        let write = s.next_write(ms(at)).expect("status query");
+        assert_eq!(s.flight.unwrap().step, Step::Query);
+        s.on_write_result(write.write_id, WriteResult::Written, ms(at));
+        s.on_line(
+            ReceivedLine(b"HOST paused=0 wake=0 timeout=0 bonds=3".to_vec()),
+            ms(at),
+        );
+        s.tick(ms(at) + REPLY_BUDGET);
+    }
+
+    #[test]
+    fn one_lost_status_line_is_asked_again() {
+        let (mut s, _) = ready_session();
+        // Twice: the allowance is per outage, not used up for good.
+        for at in [1000, 3000] {
+            s.poll_at = ms(at);
+            lose_a_line(&mut s, at);
+            assert!(s.is_ready(), "one lost line must not stop the session");
+            let write = s.next_write(ms(at + 500)).expect("second query");
+            assert_eq!(s.flight.unwrap().step, Step::Query);
+            s.on_write_result(write.write_id, WriteResult::Written, ms(at + 500));
+            feed_status(&mut s, ms(at + 510));
+            assert!(s.is_ready());
+            assert_eq!(s.next_event(), None);
+        }
+    }
+
+    #[test]
+    fn two_incomplete_listings_in_a_row_stop() {
+        let (mut s, _) = ready_session();
+        s.poll_at = ms(1000);
+        lose_a_line(&mut s, 1000);
+        lose_a_line(&mut s, 1500);
+        assert_eq!(s.state, State::Stopping);
+        assert_eq!(s.invalidating, Some(Fault::Timeout));
     }
 
     #[test]

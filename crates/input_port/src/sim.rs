@@ -400,7 +400,7 @@ pub struct SimDevice {
     trace: Vec<Observed>,
     block: Duration,
     partial: Option<usize>,
-    drop_reply: bool,
+    drop_replies: u32,
     delay: Duration,
     log: bool,
 }
@@ -422,7 +422,7 @@ impl SimDevice {
             trace: vec![],
             block: Duration::ZERO,
             partial: None,
-            drop_reply: false,
+            drop_replies: 0,
             delay: Duration::ZERO,
             log: false,
         }
@@ -449,7 +449,7 @@ impl SimDevice {
         self.partial = None;
         self.block = Duration::ZERO;
         self.delay = Duration::ZERO;
-        self.drop_reply = false;
+        self.drop_replies = 0;
         self.log = false;
         self.tx.clear()
     }
@@ -470,7 +470,7 @@ impl SimDevice {
             Block(d) => self.block = d,
             Partial(n) => self.partial = Some(n),
             Unplug => self.connected = false,
-            DropReply => self.drop_reply = true,
+            DropReply => self.drop_replies += 1,
             Delay(d) => self.delay = d,
             Log => self.log = true,
             LogBurst(lines) => {
@@ -504,7 +504,8 @@ impl SimDevice {
             return;
         }
         let due = self.now.saturating_add(std::mem::take(&mut self.delay));
-        if std::mem::take(&mut self.drop_reply) {
+        if self.drop_replies > 0 {
+            self.drop_replies -= 1;
             return;
         }
         let log = std::mem::take(&mut self.log);
