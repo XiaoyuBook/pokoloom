@@ -63,6 +63,25 @@ impl Shot {
     }
 
     /// 随身栏底板完整可见。对话框、背包或残缺画面都会使它不成立。
+    pub(crate) fn scene(&self) -> Vec<u8> {
+        (0..8)
+            .flat_map(|y| {
+                (0..12).map(move |x| {
+                    let mut sum = 0;
+                    for dy in 0..8 {
+                        for dx in 0..8 {
+                            sum += self
+                                .rgb(80 + 160 * x + dx, 100 + 92 * y + dy)
+                                .iter()
+                                .map(|&n| u32::from(n))
+                                .sum::<u32>();
+                        }
+                    }
+                    (sum / 192) as u8
+                })
+            })
+            .collect()
+    }
     pub fn pouch_visible(&self) -> bool {
         // 取各格之间的空隙，避开图标、数字和选中高亮。
         let spots = (0..SLOTS as i32 - 1).map(|i| SLOT_FIRST_X + SLOT_STEP_X * i + 54);
@@ -134,16 +153,20 @@ impl Shot {
         self.mask(rect(986, 1024, 32, 32), Ink::Pure)
     }
 
-    /// 确认框里“是”已选中（黄底）。
+    pub fn dialog(&self) -> Mask {
+        self.mask(rect(1240, 560, 360, 180), Ink::Dark)
+    }
     pub fn yes_chosen(&self) -> bool {
-        [(1440, 660), (1480, 672), (1440, 690)]
-            .into_iter()
-            .all(|(x, y)| {
+        (650..700)
+            .step_by(4)
+            .flat_map(|y| (1410..1510).step_by(4).map(move |x| (x, y)))
+            .filter(|&(x, y)| {
                 let [r, g, b] = self.rgb(x, y);
                 r > 235 && g > 215 && b < 90
             })
+            .count()
+            > 180
     }
-
     /// 指定格的黄色底盘是否点亮。格里有方块且点亮时，表示正拿在手里。
     ///
     /// 随身栏往下弯，各格高低差几个像素，因此上下多试几处。没亮的格里没有这种黄色。
@@ -172,22 +195,58 @@ impl Shot {
         slots.into_iter().find(|&slot| self.slot_lit(slot))
     }
 
-    /// 能力盘上方能量弧剩余的比例，0 到 1。
+    fn arc(&self) -> impl Iterator<Item = ArcPoint> + '_ {
+        (0..=60).map(|i| {
+            let a = (-51.0 + 102.0 * i as f32 / 60.0).to_radians();
+            let c @ [r, g, b] = self.rgb(
+                (1722.0 + 157.0 * a.sin()) as i32,
+                (1005.0 - 157.0 * a.cos()) as i32,
+            );
+            if r > 200 && g > 140 && b < 120 {
+                ArcPoint::Yellow
+            } else if b > 200 && r < 170 && b - g.min(b) > 40 {
+                ArcPoint::Blue
+            } else if r.min(g).min(b) > 190 && spread(c) < 25 {
+                ArcPoint::Empty
+            } else {
+                ArcPoint::Other
+            }
+        })
+    }
+    /// probe 保留原始比例，即使弧形不可信也便于诊断。
     pub fn energy(&self) -> Energy {
-        const N: i32 = 60;
         let (mut yellow, mut blue) = (0, 0);
-        for i in 0..=N {
-            let a = (-51.0 + 102.0 * i as f32 / N as f32).to_radians();
-            let (x, y) = (1722.0 + 157.0 * a.sin(), 1005.0 - 157.0 * a.cos());
-            let [r, g, b] = self.rgb(x as i32, y as i32);
-            yellow += i32::from(r > 200 && g > 140 && b < 120);
-            blue += i32::from(b > 200 && r < 170 && b - g.min(b) > 40);
+        for p in self.arc() {
+            yellow += i32::from(p == ArcPoint::Yellow);
+            blue += i32::from(p == ArcPoint::Blue);
         }
-        let part = |n| n as f32 / (N + 1) as f32;
         Energy {
-            yellow: part(yellow),
-            blue: part(blue),
+            yellow: yellow as f32 / 61.,
+            blue: blue as f32 / 61.,
         }
+    }
+    pub(crate) fn reliable_energy(&self) -> Option<EnergyReading> {
+        if !self.pouch_visible() {
+            return None;
+        }
+        let mut color = None;
+        let (mut points, mut other, mut ended) = (0, 0, false);
+        for (i, p) in self.arc().enumerate() {
+            if matches!(p, ArcPoint::Yellow | ArcPoint::Blue) {
+                if ended || color.is_none() && i > 1 || color.is_some_and(|c| c != p) {
+                    return None;
+                }
+                color = Some(p);
+                points += 1;
+            } else {
+                ended |= color.is_some();
+                other += usize::from(p == ArcPoint::Other);
+            }
+        }
+        (other <= 2).then_some(EnergyReading {
+            blue: color? == ArcPoint::Blue,
+            points,
+        })
     }
 
     /// 飘浮的角色在画面上的位置，缩略像素。被挡住看不清时返回 `None`。
@@ -379,6 +438,19 @@ impl Mask {
 
     /// 去掉碰到边框的连通块：图标描边和相邻数位会从边上伸进来，数字本身不碰边。
     fn inner(&self) -> Self {
+        self.strip_border().0
+    }
+
+    fn count_ink(&self) -> Option<usize> {
+        if self.width != 20 || self.bits.len() != 680 {
+            return None;
+        }
+        let (clean, damaged) = self.strip_border();
+        (!damaged).then(|| clean.ink())
+    }
+
+    fn strip_border(&self) -> (Self, bool) {
+        let mut damaged = false;
         let (w, h) = (self.width as usize, self.bits.len() / self.width as usize);
         let mut bits = self.bits.clone();
         let mut edge: Vec<(usize, usize)> = (0..h)
@@ -389,16 +461,21 @@ impl Mask {
             if !std::mem::take(&mut bits[y * w + x]) {
                 continue;
             }
+            // 库存窗仅允许外三像素独立描边；整笔被清掉不能当作空白。
+            damaged |= (3..=16).contains(&x) && (3..=30).contains(&y);
             for ny in y.saturating_sub(1)..(y + 2).min(h) {
                 for nx in x.saturating_sub(1)..(x + 2).min(w) {
                     edge.push((nx, ny));
                 }
             }
         }
-        Self {
-            width: self.width,
-            bits,
-        }
+        (
+            Self {
+                width: self.width,
+                bits,
+            },
+            damaged,
+        )
     }
 
     /// 两个数字的笔画互相覆盖的程度：允许数像素平移，且每一笔允许偏一像素。
@@ -485,6 +562,23 @@ impl Mask {
         best
     }
 
+    fn valid_ability(&self) -> bool {
+        if self.width != 190 || self.bits.len() != 190 * 38 {
+            return false;
+        }
+        // 与 likeness 的固定比较区一致，不能用外圈噪点凑足墨量。
+        let ink = self
+            .bits
+            .chunks_exact(190)
+            .skip(3)
+            .take(32)
+            .map(|row| row[2..188].iter().filter(|b| **b).count())
+            .sum::<usize>();
+        ink > 10 && ink < 186 * 32 * 9 / 10
+    }
+    fn distinct(&self, other: &Self) -> bool {
+        self.likeness(other).max(other.likeness(self)) < DIFFERENT_TEXT
+    }
     pub fn ink(&self) -> usize {
         self.bits.iter().filter(|b| **b).count()
     }
@@ -493,6 +587,10 @@ impl Mask {
 /// 现场学到的数字与文字。只保存在本机，不进仓库。
 #[derive(Clone, Debug, Default, serde::Deserialize, serde::Serialize)]
 pub struct Memory {
+    #[serde(default)]
+    pub version: u8,
+    #[serde(default)]
+    pub target: Option<crate::target::TargetCalib>,
     digits: BTreeMap<u8, Mask>,
     texts: BTreeMap<String, Mask>,
 }
@@ -502,12 +600,98 @@ const BLANK: u8 = 10;
 const SAME_DIGIT: f32 = 1.1;
 const DIGIT_LEAD: f32 = 0.15;
 const SAME_TEXT: f32 = 0.7;
+const DIFFERENT_TEXT: f32 = 0.55;
 
 impl Memory {
+    pub fn upgrade(&mut self) {
+        if self.version != 2 {
+            self.digits.clear();
+            self.target = None;
+            self.version = 2;
+        }
+    }
+    fn complete(&self) -> bool {
+        self.digits.len() == 10
+            && (0..10).all(|i| {
+                self.digits
+                    .get(&i)
+                    .is_some_and(|m| m.width == 20 && m.bits.len() == 680)
+            })
+    }
+    fn abilities(&self) -> Result<(&Mask, &Mask), String> {
+        let get = |name: &str| {
+            self.texts
+                .get(name)
+                .filter(|m| m.valid_ability())
+                .ok_or_else(|| format!("须先有效标定 {name}"))
+        };
+        let (crush, float) = (get("crush")?, get("float")?);
+        if !float.distinct(crush) {
+            return Err("飘浮与碎岩模板过近，须重新标定".into());
+        }
+        Ok((float, crush))
+    }
+    pub(crate) fn learn_ability(&mut self, name: &str, mask: Mask) -> Result<(), String> {
+        if !mask.valid_ability() {
+            return Err("能力文字缺失或被遮挡".into());
+        }
+        let mut candidate = self.clone();
+        candidate.learn_text(name, mask);
+        if candidate.texts.contains_key("float") {
+            candidate.abilities()?;
+        }
+        *self = candidate;
+        Ok(())
+    }
+    pub(crate) fn can_float(&self, seen: &Mask) -> bool {
+        self.abilities().is_ok_and(|(float, crush)| {
+            seen.valid_ability() && float.likeness(seen) >= SAME_TEXT && crush.distinct(seen)
+        })
+    }
+    pub fn validate(&self, fly: bool, demolish: bool) -> Result<(), String> {
+        if fly || self.texts.contains_key("float") && self.texts.contains_key("crush") {
+            self.abilities()?;
+        }
+        if !fly && demolish && !self.texts.get("crush").is_some_and(Mask::valid_ability) {
+            return Err("须标定碎岩能力".into());
+        }
+        if self.version != 2
+            || !self.complete()
+            || self
+                .digits
+                .iter()
+                .any(|(&d, m)| !(30..500).contains(&m.ink()) || self.digit(m) != Some(d))
+        {
+            return Err("须独立标定 v2 全部 0–9 数字且能彼此区分".into());
+        }
+        let mut names = if fly {
+            vec!["float", "human", "land_dialog", "size1", "size4", "size9"]
+        } else {
+            vec!["idle"]
+        };
+        if demolish {
+            names.push(if fly { "break_hand" } else { "crush" });
+        }
+        for name in names {
+            if !self
+                .texts
+                .get(name)
+                .is_some_and(|m| m.ink() > 10 && m.ink() < m.bits.len() * 9 / 10)
+            {
+                return Err(format!("缺少有效标定 {name}"));
+            }
+        }
+        self.target
+            .as_ref()
+            .ok_or("缺少 --target-calib")?
+            .validate()
+    }
     /// 最像且明显领先于其他数字时才给出读数。
     fn digit(&self, glyph: &Mask) -> Option<u8> {
-        if glyph.inner().ink() < 12 {
-            return Some(BLANK);
+        match glyph.count_ink()? {
+            0 => return Some(BLANK),
+            1..12 => return None,
+            _ => {}
         }
         let mut scores: Vec<_> = self
             .digits
@@ -522,6 +706,9 @@ impl Memory {
 
     /// 读出一位或两位数。任一数位认不出时返回 `None`。
     pub fn read(&self, glyphs: &[Mask; 2]) -> Option<u32> {
+        if self.version != 2 || !self.complete() {
+            return None;
+        }
         let ones = self.digit(&glyphs[1]).filter(|&d| d != BLANK)?;
         let tens = self.digit(&glyphs[0])?;
         let tens = if tens == BLANK { 0 } else { tens };
@@ -530,6 +717,16 @@ impl Memory {
 
     /// 在已知真实数量时补学未见过的数字。与已学内容矛盾时拒绝，返回是否一致。
     pub fn teach(&mut self, glyphs: &[Mask; 2], count: u32) -> bool {
+        // 两位数是同一次标定；个位冲突时不能留下十位，或改变字库版本。
+        let mut candidate = self.clone();
+        if !candidate.teach_pair(glyphs, count) {
+            return false;
+        }
+        *self = candidate;
+        true
+    }
+    fn teach_pair(&mut self, glyphs: &[Mask; 2], count: u32) -> bool {
+        self.upgrade();
         if !(1..=99).contains(&count) {
             return false;
         }
@@ -539,6 +736,9 @@ impl Memory {
             (count / 10) as u8
         };
         for (glyph, digit) in glyphs.iter().zip([tens, (count % 10) as u8]) {
+            let Some(ink) = glyph.count_ink() else {
+                return false;
+            };
             if digit == BLANK {
                 if self.digit(glyph) != Some(BLANK) {
                     return false;
@@ -550,9 +750,7 @@ impl Memory {
                 Some(_) => return false,
                 None => {
                     // 学新数字的前提是它与每个已学数字都不同，否则多半是画面没有变化。
-                    if glyph.inner().ink() < 30
-                        || self.digits.values().any(|m| m.likeness(glyph) >= 0.85)
-                    {
+                    if ink < 30 || self.digits.values().any(|m| m.likeness(glyph) >= 0.85) {
                         return false;
                     }
                     self.digits.insert(digit, glyph.clone());
@@ -594,6 +792,25 @@ impl Memory {
 const TS: usize = 8;
 const TW: usize = WIDTH as usize / TS;
 const TH: usize = HEIGHT as usize / TS;
+
+#[derive(Clone, Copy, PartialEq)]
+enum ArcPoint {
+    Yellow,
+    Blue,
+    Empty,
+    Other,
+}
+#[derive(Clone, Copy)]
+pub(crate) struct EnergyReading {
+    blue: bool,
+    points: u32,
+}
+impl EnergyReading {
+    pub(crate) fn stable(self, next: Self) -> Option<u32> {
+        (self.blue == next.blue && self.points.abs_diff(next.points) <= 1)
+            .then_some(self.points.min(next.points))
+    }
+}
 
 /// 能量余量。先用黄色，用完后同一条弧变为蓝色，还能继续用。
 ///
@@ -745,7 +962,14 @@ impl Thumb {
     /// 从 `earlier` 到本图，背景整体平移了多少缩略像素。镜头跟着角色走，因此走一格背景会移约 25。
     ///
     /// 逐点比较并给单点误差封顶，伙伴、烟尘等局部变化影响不了整体。
-    pub fn shift(&self, earlier: &Self) -> (i32, i32) {
+    pub fn shift(&self, earlier: &Self) -> Option<(i32, i32)> {
+        for t in [self, earlier] {
+            let p = &t.0[..TW * 108];
+            let avg = p.iter().sum::<f32>() / p.len() as f32;
+            if p.iter().map(|v| (v - avg).powi(2)).sum::<f32>() < 64. * p.len() as f32 {
+                return None;
+            }
+        }
         let cost = |dx: i32, dy: i32, step: usize| {
             let (mut sum, mut n) = (0.0f32, 0u32);
             for y in (8..108).step_by(step) {
@@ -761,19 +985,25 @@ impl Thumb {
             }
             (sum / n.max(1) as f32 * 1000.0) as i64
         };
-        let mut best = (cost(0, 0, 2), 0, 0);
-        for dy in (-34..=34).step_by(2) {
-            for dx in (-40..=40).step_by(2) {
-                best = best.min((cost(dx, dy, 3), dx, dy));
+        let score = |x: i32, y: i32| (cost(x, y, 3), x.abs() + y.abs(), x.abs(), y.abs(), x, y);
+        let mut scores = Vec::new();
+        for y in (-34..=34).step_by(2) {
+            for x in (-40..=40).step_by(2) {
+                scores.push(score(x, y));
             }
         }
-        let (_, x, y) = best;
-        let fine = (-1..=1).flat_map(|b| (-1..=1).map(move |a| (a, b)));
-        let (_, x, y) = fine
-            .map(|(a, b)| (cost(x + a, y + b, 2), x + a, y + b))
-            .min()
-            .expect("非空");
-        (x, y)
+        let &(_, _, _, _, x, y) = scores.iter().min()?;
+        let (c, d, _, _, x, y) = (-1..=1)
+            .flat_map(|a| (-1..=1).map(move |b| score(x + a, y + b)))
+            .min()?;
+        if d > 0 && score(0, 0).0 - c < 100
+            || scores
+                .iter()
+                .any(|&(v, _, _, _, a, b)| (a - x).abs().max((b - y).abs()) > 3 && v - c < 100)
+        {
+            return None;
+        }
+        Some((x, y))
     }
 }
 

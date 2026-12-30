@@ -18,3 +18,6 @@ serde.workspace = true
 serde_json.workspace = true
 video_hub = { path = "../video_hub" }
 vision_ops = { path = "../vision_ops" }
+
+[target.'cfg(windows)'.dev-dependencies]
+console_shutdown = { path = "../console_shutdown", features = ["test-conpty"] }

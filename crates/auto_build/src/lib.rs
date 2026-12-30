@@ -11,3 +11,7 @@ pub mod pouch;
 pub mod rig;
 pub mod run;
 pub mod sight;
+
+pub mod cli;
+mod record;
+pub mod target;

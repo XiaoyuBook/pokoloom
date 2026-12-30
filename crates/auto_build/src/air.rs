@@ -301,6 +301,7 @@ pub struct Sky {
     pub blocks: BTreeSet<Cell>,
     /// 场地上原有的东西，如花草树苗，不能碰。
     pub fixed: Arc<BTreeSet<Cell>>,
+    pub(crate) protected: Arc<BTreeSet<Cell>>,
     pub at: Spot,
     /// 量过的地面比出发格高多少，不在里面的是没量过；`None` 时周围都当平地。
     pub relief: Option<Arc<Relief>>,
@@ -330,11 +331,34 @@ pub struct Hand {
 const SPAN: i32 = 2;
 
 impl Sky {
+    /// 真实落地才结束一次飞行。普通升降或重按 ZL 不丢失整格对齐。
+    pub(crate) fn relaunch(&mut self) {
+        self.hand.off = None;
+        self.hand.still = false;
+        self.hand.square = false;
+        self.hand.grips = 0;
+    }
+
+    pub(crate) fn check_resume(&self, rest: &[Fly]) -> Result<(), &'static str> {
+        self.regain()?;
+        let mut next = self.clone();
+        next.relaunch();
+        for &step in rest {
+            next.apply(step)?;
+        }
+        Ok(())
+    }
+
     /// 降到底以后，要升几层才回到账上的高度。正下方有方块时降不到地面，说不清实际高度。
     pub fn regain(&self) -> Result<i32, &'static str> {
-        let under = |c: &Cell| (c.x, c.z) == (self.at.x, self.at.z) && c.y < self.at.y;
-        if self.blocks.iter().any(under) {
-            return Err("正下方有方块，中途接着做时无法确定高度");
+        if self.at.y < 0
+            || self
+                .relief
+                .as_ref()
+                .is_some_and(|r| r.get(&(self.at.x, self.at.z)) != Some(&0))
+            || !(0..=self.at.y).all(|y| self.clear(spot(self.at.x, y, self.at.z)))
+        {
+            return Err("落点不是已知基准地面或途中有障碍");
         }
         Ok(self.at.y)
     }
@@ -351,6 +375,7 @@ impl Sky {
         Self {
             blocks,
             fixed: fixed.into(),
+            protected: Arc::default(),
             at,
             relief: None,
             hang: Hang::Over,
@@ -359,6 +384,10 @@ impl Sky {
     }
 
     /// 改成拆除时的悬停高度。
+    pub fn protect(mut self, targets: &BTreeSet<Cell>) -> Self {
+        self.protected = Arc::new(self.blocks.difference(targets).copied().collect());
+        self
+    }
     pub fn under(mut self) -> Self {
         self.hang = Hang::Under;
         self
@@ -372,6 +401,7 @@ impl Sky {
             && !(low && (self.blocks.contains(&below) || self.fixed.contains(&below)))
             && !self.blocks.contains(&at)
             && !self.blocks.contains(&spot(at.x, at.y + 1, at.z))
+            && !self.fixed.contains(&spot(at.x, at.y + 1, at.z))
             && !self.fixed.contains(&at)
     }
 
@@ -458,6 +488,13 @@ impl Sky {
                 self.blocks.extend(cells);
             }
             Fly::Eat(y) => {
+                let c = spot(self.at.x, y, self.at.z + 1);
+                if self.fixed.contains(&c)
+                    || self.protected.contains(&c)
+                    || !self.blocks.contains(&c)
+                {
+                    return Err("禁区、受保护或无块");
+                }
                 self.change(Size::One, self.hand.tilt);
                 self.aim(y, true)?;
                 if self.at.y > 0 && !self.hand.square {
@@ -902,19 +939,37 @@ pub fn build(
         return Err("出发格在建筑里面".into());
     }
     // 小建筑多试几种拼法，大建筑只试少量，免得算太久。份数固定，结果就与机器快慢无关。
-    const SHARES: u64 = if cfg!(debug_assertions) { 1 } else { 16 };
-    let tries = (20_000 / todo.len()).clamp(1, 240);
+    const SHARES: u64 = 16;
+    // 把固定搜索预算分摊到 16 个种子，不随线程数或构建模式倍增。
+    let tries = (20_000 / todo.len())
+        .clamp(1, 240)
+        .div_ceil(SHARES as usize);
     let tall = cells.iter().map(|c| c.y + 1).max().unwrap_or(0);
     let ground = Sky::new(have.clone(), fixed.clone(), start);
     let best = std::thread::scope(|s| {
-        let work: Vec<_> = (0..SHARES)
-            .map(|seed| {
+        let workers = std::thread::available_parallelism()
+            .map_or(1, usize::from)
+            .min(SHARES as usize);
+        // 单测同时规划多座建筑，还要给实时设备测试留出调度窗口。
+        // 只限制每例并行度，不减少种子或搜索次数；CLI 仍用全部可用线程。
+        #[cfg(test)]
+        let workers = workers.min(2);
+        let work: Vec<_> = (0..workers)
+            .map(|i| {
                 let (ground, todo) = (&ground, &todo);
-                s.spawn(move || search(ground, todo, tall, tries, seed))
+                s.spawn(move || {
+                    (i as u64..SHARES)
+                        .step_by(workers)
+                        .filter_map(|seed| {
+                            search(ground, todo, tall, tries, seed)
+                                .map(|(cost, p)| ((cost, seed), p))
+                        })
+                        .min_by_key(|b| b.0)
+                })
             })
             .collect();
         work.into_iter()
-            .filter_map(|w| w.join().expect("搜索线程不应崩溃"))
+            .filter_map(|w| w.join().expect("搜索线程异常"))
             .min_by_key(|b| b.0)
     });
     let (_, best) = best.ok_or("没有找到飘浮可行的搭建顺序")?;
@@ -989,7 +1044,21 @@ pub fn demolish(
     start: Column,
 ) -> Result<Vec<Fly>, String> {
     let start = spot(start.0, 0, start.1);
-    let mut sky = Sky::new(cells.clone(), fixed.clone(), start).under();
+    demolish_targets(cells, cells, fixed, (start.x, start.z))
+}
+pub fn demolish_targets(
+    occupied: &BTreeSet<Cell>,
+    cells: &BTreeSet<Cell>,
+    fixed: &BTreeSet<Cell>,
+    start: Column,
+) -> Result<Vec<Fly>, String> {
+    if !cells.is_subset(occupied) || !cells.is_disjoint(fixed) {
+        return Err("拆除目标越界或命中禁区".into());
+    }
+    let start = spot(start.0, 0, start.1);
+    let mut sky = Sky::new(occupied.clone(), fixed.clone(), start)
+        .protect(cells)
+        .under();
     if !sky.clear(start) {
         return Err("出发格在建筑里面".into());
     }
@@ -997,7 +1066,11 @@ pub fn demolish(
     let mut steps = Vec::new();
     for band in (0..tall).step_by(5).collect::<Vec<_>>().into_iter().rev() {
         let mut rows: BTreeMap<i32, BTreeMap<i32, Vec<i32>>> = BTreeMap::new();
-        for c in sky.blocks.iter().filter(|c| c.y >= band) {
+        for c in sky
+            .blocks
+            .iter()
+            .filter(|c| c.y >= band && cells.contains(c))
+        {
             rows.entry(c.z)
                 .or_default()
                 .entry(c.x)
@@ -1557,5 +1630,78 @@ mod tests {
             &steps,
         );
         assert!(sky.blocks.is_empty());
+    }
+}
+
+#[cfg(test)]
+mod regression {
+    use super::*;
+    #[test]
+    fn fixed_is_not_a_target() {
+        let cells = BTreeSet::from([spot(1, 0, 0)]);
+        assert!(demolish(&cells, &cells, (0, -1)).is_err());
+    }
+    #[test]
+    fn raised_ground() {
+        let mut sky = Sky::new(
+            BTreeSet::new(),
+            BTreeSet::from([spot(1, 0, 0)]),
+            spot(1, 2, 0),
+        );
+        assert!(sky.regain().is_err());
+        sky.fixed = Arc::default();
+        for h in [-1, 1] {
+            sky.relief = Some(Arc::new(Relief::from([((1, 0), h)])));
+            assert!(sky.regain().is_err());
+        }
+    }
+}
+#[test]
+fn protected_cells_survive() {
+    let c = spot(0, 0, 0);
+    let all = BTreeSet::from([c]);
+    for fixed in [BTreeSet::new(), all.clone()] {
+        let mut sky = Sky::new(all.clone(), fixed, spot(0, 0, -1))
+            .under()
+            .protect(&BTreeSet::new());
+        let hand = sky.hand;
+        assert!(sky.apply(Fly::Eat(0)).is_err());
+        assert_eq!(sky.hand, hand);
+        assert_eq!(sky.blocks, all);
+    }
+}
+/// 由实测角色位置反投影，返回目标格中心的 1080p 坐标。
+pub(crate) fn project(body: (i32, i32), at: Cell, hang: Hang, c: Cell) -> Option<[i32; 2]> {
+    let [x, z] = LENS.lands(body, LENS.above)?;
+    let x = x + (c.x - at.x) as f32;
+    let z = z + (c.z - at.z) as f32;
+    let down = LENS.above + LENS.waist + hang.height(at.y) - c.y as f32 - 0.5;
+    let (sin, cos) = LENS.pitch.sin_cos();
+    let d = sin * down + cos * z;
+    let scale = 8. * LENS.focus / d;
+    (d > 0.1).then_some([
+        (960. + scale * x).round() as i32,
+        (540. + scale * (cos * down - sin * z)).round() as i32,
+    ])
+}
+
+#[test]
+fn subsets_never_consume_preexisting_cells() {
+    let all = BTreeSet::from([spot(0, 0, 0), spot(1, 0, 0), spot(2, 0, 0)]);
+    let fixed = BTreeSet::new();
+    for bits in 1..8 {
+        let targets: BTreeSet<_> = all
+            .iter()
+            .copied()
+            .filter(|c| bits & (1 << c.x) != 0)
+            .collect();
+        let mut sky = Sky::new(all.clone(), fixed.clone(), spot(0, 0, -1))
+            .under()
+            .protect(&targets);
+        for s in demolish_targets(&all, &targets, &fixed, (0, -1)).unwrap() {
+            sky.apply(s).unwrap();
+            assert!(all.difference(&targets).all(|c| sky.blocks.contains(c)));
+        }
+        assert_eq!(sky.blocks, all.difference(&targets).copied().collect());
     }
 }

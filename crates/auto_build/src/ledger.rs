@@ -3,7 +3,7 @@
 //! 数量减一证明放下了一块，背景平移证明角色走到了下一格；两样都有才算确认。
 //! 刚离开拐角时镜头可能还没跟上，因此容许位移证据晚一块出现，再晚就停。
 
-use crate::plan::{Dir, Step};
+use crate::plan::Dir;
 
 /// 最多有几块可以处于“已发送、未确认”。
 pub const LEAD: usize = 2;
@@ -51,6 +51,13 @@ impl Ledger {
     }
 
     /// 已由画面完整确认的块数。
+    pub fn finish_segment(&self, n: usize) -> Result<(), String> {
+        if self.sent == n && self.counted == n && self.confirmed() == n {
+            Ok(())
+        } else {
+            Err("段末有未确认账".into())
+        }
+    }
     pub fn confirmed(&self) -> usize {
         self.counted - self.doubtful
     }
@@ -99,21 +106,6 @@ impl Ledger {
         }
         Ok(Verdict::Go)
     }
-}
-
-/// 拆除时，第 `index` 步平移能否先敲再补核对。
-///
-/// 转向后的第一格镜头往往不跟，背景不动，补核对没有依据，必须同步确认。
-/// 从同方向连续敲、走的第二格起，背景每次都会移动，才允许领先一锤。
-pub fn may_lead(steps: &[Step], index: usize) -> bool {
-    let (Some(Step::Move(dir)), Some(Step::BreakFront(_))) =
-        (steps.get(index), steps.get(index + 1))
-    else {
-        return false;
-    };
-    index >= 2
-        && matches!(steps[index - 1], Step::BreakFront(_))
-        && matches!(steps[index - 2], Step::Move(last) if last == *dir)
 }
 
 /// 背景平移是否与朝 `dir` 走动相符。镜头跟随角色，背景朝反方向移动。
