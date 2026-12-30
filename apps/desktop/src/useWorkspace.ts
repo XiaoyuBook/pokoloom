@@ -1,9 +1,11 @@
-import { EditorSession, PackError, messageOf, readPack } from "@pokoloom/island-editor/core";
+import { PackError, messageOf, readPack } from "@pokoloom/island-editor/core";
 import type { AssetPackSource, Plan } from "@pokoloom/island-editor/core";
 import { useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 import { listen } from "@tauri-apps/api/event";
 import {
+  addIslandScan,
   beginCloseSession,
+  clearMyIsland,
   closeAssetPack,
   closeBlueprint,
   getSnapshot,
@@ -12,16 +14,20 @@ import {
   openAssetPack,
   openFile,
   readAssetPackFile,
+  readMyIsland,
   restoreRecent,
   saveBlueprint,
   markUnsavedSyncUnknown,
   confirmCloseState,
   setUnsaved,
 } from "./api";
-import type { Failure, FileKind, Snapshot, Workspace } from "./api";
+import type { Failure, FileKind, IslandOutcome, Snapshot, Workspace } from "./api";
+import { layLand, readPreset } from "./island";
+import type { IslandState } from "./island";
 import { issueMessage } from "./messages";
-import { startEditing } from "./plan";
+import { editPlan, startEditing } from "./plan";
 import type { EditorState } from "./plan";
+import { loadPreset } from "./preset";
 
 export type Notice =
   | { type: "cancelled" }
@@ -44,8 +50,10 @@ export interface WorkspaceState extends EditorState {
   available: boolean;
   workspace: Workspace;
   /** 正在做的文件操作，期间编辑器和其他文件操作停用。`start` 表示启动时恢复内容。 */
-  busy: FileKind | "start" | "save" | "new" | "pack" | null;
-  notices: Partial<Record<FileKind | "pack", Notice>>;
+  busy: FileKind | "start" | "save" | "new" | "pack" | "island" | null;
+  notices: Partial<Record<FileKind | "pack" | "island", Notice>>;
+  /** 沙盘用的岛。启动时还没读完则为 null。 */
+  island: IslandState | null;
   /** 沙盘里有没写入文件的改动。 */
   unsaved: boolean;
   syncUncertain: boolean;
@@ -60,8 +68,12 @@ export interface WorkspaceState extends EditorState {
   /** 没有成功时返回原因；用户在提示里选择返回时算取消。 */
   open: (kind: FileKind) => Promise<Notice | undefined>;
   save: (input?: string | { text: string; revision: number }) => Promise<Notice | undefined>;
-  /** 放下当前蓝图，改为编辑这份新规划。不传时用当前目录在示意小岛上新建。 */
+  /** 放下当前蓝图，改为编辑这份新规划。不传时用当前目录在现在用的岛上新建。 */
   newPlan: (plan?: Plan) => Promise<Notice | undefined>;
+  /** 选一份扫描结果，并进自己的岛数据。 */
+  addIslandScan: () => Promise<Notice | undefined>;
+  /** 清空自己的岛数据，回到默认岛。 */
+  clearIsland: () => Promise<Notice | undefined>;
   chooseAssetPack: () => Promise<Notice | undefined>;
   /** 换回默认外观，下次启动也不再读取。 */
   dropAssetPack: () => Promise<Notice | undefined>;
@@ -70,6 +82,9 @@ export interface WorkspaceState extends EditorState {
 const EMPTY: Workspace = { catalog: null, blueprint: null };
 const CANCELLED: Notice = { type: "cancelled" };
 const crashed = (error: unknown) => ({ type: "crashed", detail: String(error) }) satisfies Notice;
+/** 只有弹出对话框的命令才会取消。 */
+const settled = (outcome: IslandOutcome) =>
+  outcome.status === "cancelled" ? crashed(outcome.status) : outcome;
 const never = () => () => {};
 
 /**
@@ -80,6 +95,7 @@ export function useWorkspace(): WorkspaceState {
   const [available] = useState(hasBackend);
   const [workspace, setWorkspace] = useState(EMPTY);
   const [editor, setEditor] = useState<EditorState>({ session: null, blocked: null });
+  const [island, setIsland] = useState<IslandState | null>(null);
   const [busy, setBusy] = useState<WorkspaceState["busy"]>(available ? "start" : null);
   const [notices, setNotices] = useState<WorkspaceState["notices"]>({});
   const [question, setQuestion] = useState<UnsavedQuestion | null>(null);
@@ -108,6 +124,9 @@ export function useWorkspace(): WorkspaceState {
     let packChosen = false;
     /** 界面上已经有素材目录。 */
     let hasCatalog = false;
+    /** 沙盘用的岛，与界面上的 `island` 相同。 */
+    let land: IslandState["land"] = null;
+    let preset: ReturnType<typeof readPreset> | undefined;
     const exclusive = async (work: () => Promise<Notice | undefined>): Promise<Notice | undefined> => {
       if (running) return CANCELLED;
       running = true;
@@ -124,7 +143,7 @@ export function useWorkspace(): WorkspaceState {
       shows++;
       hasCatalog = workspace.catalog !== null;
       setWorkspace(workspace);
-      setEditor(state ?? startEditing(editor));
+      setEditor(state ?? startEditing(editor, land));
     };
 
     const write = async (input?: string | { text: string; revision: number }): Promise<Notice | undefined> => {
@@ -155,6 +174,29 @@ export function useWorkspace(): WorkspaceState {
         problem = failure?.type === "cancelled" ? undefined : failure;
       }
       return true;
+    };
+
+    const useIsland = async (outcome: Parameters<typeof layLand>[1]) => {
+      preset ??= readPreset(loadPreset);
+      const next = layLand(await preset, outcome);
+      land = next.land;
+      setIsland(next);
+    };
+    /** 改动自己的岛数据，再把当前内容放到新的地形上。 */
+    const changeIsland = async (work: () => Promise<IslandOutcome>) => {
+      if (running) return CANCELLED;
+      const notice = await exclusive(async () => {
+        if (!(await mayDiscard())) return CANCELLED;
+        setBusy("island");
+        const outcome = await work();
+        if (outcome.status === "failed") return { type: "failed", failure: outcome.failure };
+        if (outcome.status === "cancelled") return CANCELLED;
+        await useIsland(outcome);
+        show(await getSnapshot());
+        return undefined;
+      });
+      setNotices((all) => ({ ...all, island: notice }));
+      return notice;
     };
 
     /** 换素材包，并留下结果说明。失败时原来的素材包不变。 */
@@ -202,9 +244,13 @@ export function useWorkspace(): WorkspaceState {
           if (!(await mayDiscard())) return CANCELLED;
           setBusy("new");
           const snapshot = await closeBlueprint();
-          show(snapshot, plan && { session: new EditorSession(plan), blocked: null });
+          show(snapshot, plan && editPlan(plan, land));
           return undefined;
         }),
+      /** 启动时读取用户自己的岛数据。读不出来也不抛出，由界面说明。 */
+      loadIsland: async () => useIsland(await readMyIsland().then(settled).catch(crashed)),
+      addIslandScan: () => changeIsland(addIslandScan),
+      clearIsland: () => changeIsland(clearMyIsland),
       chooseAssetPack: () =>
         changePack(async () => {
           try {
@@ -262,7 +308,10 @@ export function useWorkspace(): WorkspaceState {
   useEffect(() => {
     if (!available) return;
     let stale = false;
-    getSnapshot()
+    // 先有地形再显示内容，免得沙盘一打开就换一次。
+    actions
+      .loadIsland()
+      .then(getSnapshot)
       .then((snapshot) => !stale && actions.show(snapshot))
       .catch((error: unknown) => {
         if (!stale) setNotices({ catalog: crashed(error) });
@@ -354,13 +403,14 @@ export function useWorkspace(): WorkspaceState {
     };
   }, [available]);
 
-  const { open, save, newPlan, chooseAssetPack, dropAssetPack } = actions;
+  const { open, save, newPlan, chooseAssetPack, dropAssetPack, clearIsland } = actions;
   return {
     ...editor,
     available,
     workspace,
     busy,
     notices,
+    island,
     unsaved,
     syncUncertain,
     question,
@@ -371,6 +421,8 @@ export function useWorkspace(): WorkspaceState {
     open,
     save,
     newPlan,
+    addIslandScan: actions.addIslandScan,
+    clearIsland,
     chooseAssetPack,
     dropAssetPack,
   };

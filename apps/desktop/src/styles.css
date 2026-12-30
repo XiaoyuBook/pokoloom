@@ -383,6 +383,17 @@ input { accent-color: var(--pl-accent); }
 }
 .pl-app-doc .pl-app-file { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .pl-app-doc .pl-app-hint { flex: none; }
+.pl-app-land {
+  display: grid;
+  gap: 6px;
+  max-height: 40%;
+  padding: 7px 14px;
+  overflow: auto;
+  background: var(--pl-surface);
+  border-bottom: 1px solid var(--pl-border);
+}
+.pl-app-land > div:empty { display: none; }
+.pl-app-land-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 12px; }
 .pl-app-editor { flex: 1; min-height: 0; }
 
 /* 表格 */

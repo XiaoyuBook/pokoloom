@@ -17,6 +17,7 @@ function check(notice: Notice | undefined): void {
 /** 单独成块按需载入，Three.js 只在打开沙盘页时下载。 */
 export default function IslandEditorPane({ files, session }: { files: WorkspaceState; session: EditorSession }) {
   const { open, save, newPlan, chooseAssetPack } = files;
+  const land = files.island?.land ?? undefined;
   const host = useMemo<EditorHost>(
     () => ({
       // 打开后整个会话都会更换，所以不把内容交回编辑器。
@@ -45,11 +46,12 @@ export default function IslandEditorPane({ files, session }: { files: WorkspaceS
           throw new Error(`${title}。${fix}`);
         }
       },
+      land,
       async newPlan(plan) {
         check(await newPlan(plan));
       },
     }),
-    [open, save, newPlan, chooseAssetPack, session],
+    [open, save, newPlan, chooseAssetPack, session, land],
   );
   return <IslandEditor session={session} host={host} assetPack={files.assetPack} />;
 }

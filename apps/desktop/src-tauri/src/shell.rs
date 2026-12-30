@@ -11,6 +11,7 @@ use crate::capture::{self, Capture, SourceGroup, Wanted};
 use crate::close::{CloseGuard, CloseRequest};
 use crate::error_codes::DesktopIssueCode;
 use crate::gamepad::{DeviceKind, Gamepad, Mode, Release, Unreleased, View};
+use crate::island::{IslandOutcome, MyIsland};
 use crate::pad::Pad;
 use crate::recent::{Loaded, Pending, Problem, Recent};
 use crate::workspace::{Failure, OpenOutcome, SaveOutcome, Workspace};
@@ -161,6 +162,8 @@ pub struct Shell {
     workspace: Mutex<Workspace>,
     recent: Mutex<Recent>,
     packs: Mutex<Packs>,
+    /// 用户自己的岛数据。单独一把锁，不与其他锁同时持有。
+    island: Mutex<MyIsland>,
     /// 恢复期间一直持有，只用于恢复。界面刷新后再次询问时，等这一次读完。
     restoring: Mutex<()>,
     close: Mutex<CloseState>,
@@ -224,6 +227,7 @@ impl Shell {
             workspace: Mutex::default(),
             recent: Mutex::default(),
             packs: Mutex::default(),
+            island: Mutex::default(),
             restoring: Mutex::default(),
             close: Mutex::new(CloseState::new(check_timeout)),
         }
@@ -324,6 +328,31 @@ impl Shell {
         Ok(Some(lock(&self.packs).offer(pack, folder)))
     }
 
+    /// 选一份扫描结果，并进用户自己的岛数据。
+    pub fn add_island_scan(&self, dialogs: &impl Dialogs) -> Result<IslandOutcome, String> {
+        let path = match self.modal(|| dialogs.pick_json("选择扫描出来的岛模型")) {
+            Ok(picked) => picked?,
+            Err(code) => {
+                let failure = not_released(code);
+                return Ok(IslandOutcome::Failed { failure });
+            }
+        };
+        let Some(path) = path else {
+            return Ok(IslandOutcome::Cancelled);
+        };
+        Ok(lock(&self.island).add(&path))
+    }
+
+    // ---- 用户自己的岛数据 ----
+
+    pub fn read_my_island(&self) -> IslandOutcome {
+        lock(&self.island).read()
+    }
+    /// 清空后只剩默认岛。原来的文件改名留底。
+    pub fn clear_my_island(&self) -> IslandOutcome {
+        lock(&self.island).clear()
+    }
+
     // ---- 素材包与上次的内容 ----
 
     /// 换上刚选的素材包，并在下次启动时恢复。
@@ -347,6 +376,7 @@ impl Shell {
     }
     /// 记录放在这个文件夹里。要在界面开始使用之前设好；为空时只在本次运行中有效。
     pub fn remember_in(&self, folder: Option<PathBuf>) {
+        *lock(&self.island) = MyIsland::new(folder.clone());
         *lock(&self.recent) = Recent::load(folder);
     }
     /// 每次运行只读取一次，界面刷新后再调用得到同样的结果。

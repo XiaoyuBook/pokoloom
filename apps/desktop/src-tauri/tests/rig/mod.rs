@@ -225,6 +225,7 @@ pub struct Bench<B> {
     pub hold: Arc<AtomicBool>,
     pub automation: Option<(Route, Limits)>,
     pub before_connected_hook: Arc<Mutex<Option<Hook>>>,
+    pub before_end_pushed_hook: Arc<Mutex<Option<Hook>>>,
 }
 impl<B: Board> Backend for Bench<B> {
     fn ports(&self) -> io::Result<Vec<String>> {
@@ -250,6 +251,12 @@ impl<B: Board> Backend for Bench<B> {
     }
     fn before_connected(&self) {
         let hook = self.before_connected_hook.lock().unwrap().take();
+        if let Some(hook) = hook {
+            hook();
+        }
+    }
+    fn before_end_pushed(&self) {
+        let hook = self.before_end_pushed_hook.lock().unwrap().take();
         if let Some(hook) = hook {
             hook();
         }
@@ -459,6 +466,7 @@ impl<B: Board> Rig<B> {
             hold: Arc::default(),
             automation,
             before_connected_hook: Arc::default(),
+            before_end_pushed_hook: Arc::default(),
         };
         let (views, pad_views) = (Arc::default(), Arc::default());
         let (hands, time) = (Hands::default(), Arc::new(AtomicU64::new(0)));

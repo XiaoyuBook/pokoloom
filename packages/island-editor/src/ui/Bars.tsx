@@ -1,4 +1,4 @@
-import { type EditorSession, type Tool, placeNear } from "../core";
+import { type EditorSession, SURVEY, type Terrain, type Tool, placeNear } from "../core";
 import { Icon, type IconName } from "./Icon";
 import { useSession } from "./useSession";
 
@@ -11,7 +11,15 @@ export function Whereabouts({ session, onLeave }: { session: EditorSession; onLe
     return (
       <div className="pl-where">
         <h2>{name ?? "整份规划"}</h2>
-        <p>{name ? "地形是示意的，不是你岛上的实际地形" : "地面是空白的，不代表实际地形"}</p>
+        <p>
+          {plan.terrain.survey
+            ? plan.terrain.survey.includes(SURVEY.preset)
+              ? "带圆点的是初始地形，没有核实过你岛上是不是还这样；带条纹的是未知"
+              : "地形来自扫描，只代表扫的那一刻；带条纹的是未知，带叉的是矛盾"
+            : name
+              ? "地形是示意的，不是你岛上的实际地形"
+              : "地面是空白的，不代表实际地形"}
+        </p>
       </div>
     );
   }
@@ -27,6 +35,21 @@ export function Whereabouts({ session, onLeave }: { session: EditorSession; onLe
       <h2>{place ? place.name : (name ?? "空白平台")}</h2>
     </div>
   );
+}
+
+const SOURCES: Record<number, string> = {
+  [SURVEY.clear]: "本人扫描",
+  [SURVEY.edited]: "本人改过",
+  [SURVEY.preset]: "默认，没有核实过",
+  [SURVEY.unknown]: "未知",
+  [SURVEY.conflict]: "本人扫描，前后矛盾",
+  [SURVEY.outside]: "默认，不属于岛",
+};
+/** 这一列的数据从哪来。没有勘测数据的地形返回 null。 */
+export function sourceText(terrain: Terrain, x: number, z: number): string | null {
+  if (!terrain.survey || !terrain.inside(x, z)) return null;
+  const changed = terrain.changes.some((c) => c.x === x && c.z === z);
+  return `来源：${SOURCES[terrain.surveyAt(x, z)]}${changed ? "，与默认不同" : ""}`;
 }
 
 const TOOLS: [Tool, IconName, string, string, string][] = [
@@ -113,7 +136,8 @@ export function StatusBar({ session }: { session: EditorSession }) {
   const dirty = useSession(session, (s) => s.dirty);
   const hasSite = useSession(session, (s) => s.site !== null);
   useSession(session, (s) => s.revision);
-  const { size } = plan.bounds;
+  const { min, size } = plan.bounds;
+  const source = plot && cursor && sourceText(plan.terrain, cursor.x - min.x, cursor.z - min.z);
   return (
     <footer className="pl-status pl-num">
       {plot && (
@@ -121,6 +145,7 @@ export function StatusBar({ session }: { session: EditorSession }) {
           {cursor ? `x ${cursor.x}  y ${cursor.y}  z ${cursor.z}` : "指向地面查看坐标"}
         </span>
       )}
+      {source && <span>{source}</span>}
       {preview && (preview.kind === "area" || preview.kind === "pick") && (
         <span>
           范围 {preview.box.size.x}×{preview.box.size.y}×{preview.box.size.z}

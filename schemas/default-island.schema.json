@@ -1,0 +1,59 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PokoLoom Default Island",
+  "description": "随软件发布的默认岛，只含客观的格子数据。坐标与岛模型相同。跨字段的一致性（只有 c 带地表和高度、块不重复）由读入程序核对，见 docs/default-island.md。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["format", "format_version", "name", "chunk_size", "layers"],
+  "properties": {
+    "format": { "const": "pokoloom-default-island" },
+    "format_version": { "const": "0.1" },
+    "name": { "type": "string" },
+    "chunk_size": { "const": 32 },
+    "layers": {
+      "type": "array",
+      "minItems": 1,
+      "prefixItems": [{ "$ref": "#/$defs/open_air" }],
+      "items": { "$ref": "#/$defs/later_layer" }
+    }
+  },
+  "$defs": {
+    "open_air": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "chunks"],
+      "properties": {
+        "id": { "const": "open-air" },
+        "chunks": { "type": "array", "items": { "$ref": "#/$defs/chunk" } }
+      }
+    },
+    "later_layer": {
+      "description": "以后加的层。内容由加它的版本规定，这里只要求有自己的名字。",
+      "type": "object",
+      "required": ["id"],
+      "properties": { "id": { "type": "string", "minLength": 1, "not": { "const": "open-air" } } }
+    },
+    "rows": { "type": "array", "minItems": 32, "maxItems": 32 },
+    "chunk": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["east", "south", "state", "surface", "height"],
+      "properties": {
+        "east": { "$ref": "#/$defs/coord", "multipleOf": 32 },
+        "south": { "$ref": "#/$defs/coord", "multipleOf": 32 },
+        "state": { "$ref": "#/$defs/rows", "items": { "type": "string", "pattern": "^[?ugxpewc-]{32}$" } },
+        "surface": { "$ref": "#/$defs/rows", "items": { "type": "string", "pattern": "^[?gpwsro]{32}$" } },
+        "height": {
+          "$ref": "#/$defs/rows",
+          "items": {
+            "type": "array",
+            "minItems": 32,
+            "maxItems": 32,
+            "items": { "anyOf": [{ "type": "null" }, { "type": "integer", "minimum": -1000, "maximum": 1000 }] }
+          }
+        }
+      }
+    },
+    "coord": { "type": "integer", "minimum": -1000000, "maximum": 1000000 }
+  }
+}

@@ -10,6 +10,7 @@ use pokoloom_desktop::capture::{self, Capture, SourceGroup, Wanted};
 use pokoloom_desktop::close::BUTTONS;
 use pokoloom_desktop::error_codes::{self, DesktopIssueCode};
 use pokoloom_desktop::gamepad::{DeviceKind, Mode, Release, SystemBackend, View};
+use pokoloom_desktop::island::IslandOutcome;
 use pokoloom_desktop::pad::{self, Grab, Notice, Pad, PadView, SystemSource};
 use pokoloom_desktop::placement::{Screen, place};
 use pokoloom_desktop::shell::{Closing, Dialogs, Restored, Shell, Warning};
@@ -142,6 +143,30 @@ async fn save_blueprint(
 ) -> Result<SaveOutcome, String> {
     let shell = Shared::clone(&shell);
     blocking(move || shell.save_blueprint(&SystemDialogs(window), &text)).await?
+}
+
+/// 用户自己的岛数据，盖在默认岛上面。没有时内容为空。
+#[tauri::command]
+async fn read_my_island(shell: State<'_, Shared>) -> Result<IslandOutcome, String> {
+    let shell = Shared::clone(&shell);
+    blocking(move || shell.read_my_island()).await
+}
+
+/// 选一份扫描结果并进来。
+#[tauri::command]
+async fn add_island_scan(
+    window: WebviewWindow,
+    shell: State<'_, Shared>,
+) -> Result<IslandOutcome, String> {
+    let shell = Shared::clone(&shell);
+    blocking(move || shell.add_island_scan(&SystemDialogs(window))).await?
+}
+
+/// 清空用户数据，回到默认岛。原来的文件改名留底。
+#[tauri::command]
+async fn clear_my_island(shell: State<'_, Shared>) -> Result<IslandOutcome, String> {
+    let shell = Shared::clone(&shell);
+    blocking(move || shell.clear_my_island()).await
 }
 
 /// 选择素材包文件夹，返回读取要用的编号；取消时返回空，失败时返回错误码。
@@ -579,6 +604,9 @@ fn main() {
             open_blueprint,
             close_blueprint,
             save_blueprint,
+            read_my_island,
+            add_island_scan,
+            clear_my_island,
             open_asset_pack,
             keep_asset_pack,
             close_asset_pack,
