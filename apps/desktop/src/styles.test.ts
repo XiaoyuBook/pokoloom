@@ -252,6 +252,15 @@ describe("类名", () => {
     });
     expect(loose.map(({ selector }) => selector)).toEqual([]);
   });
+  // 引用了没有定义的变量，整条样式都不生效，色块就成了透明的。
+  it("用到的变量都有定义，或者写了备用值", () => {
+    const sheets = OWNERS.flatMap((owner) => read(owner, /\.css$/)).map(({ text }) => text).join("\n");
+    const scripts = OWNERS.flatMap((owner) => read(owner, /\.tsx?$/)).map(({ text }) => text).join("\n");
+    const defined = new Set([...(sheets.match(/--[\w-]+(?=\s*:)/g) ?? []), ...(scripts.match(/(?<=")--[\w-]+(?=")/g) ?? [])]);
+    const needed = new Set(sheets.match(/(?<=var\(\s*)--[\w-]+(?=\s*\))/g));
+    expect(needed.size).toBeGreaterThan(20);
+    expect([...needed].filter((name) => !defined.has(name))).toEqual([]);
+  });
   // 关键帧的名字全页共用，重名时只剩最后加载的一份。
   it("动画的名字不重复", () => {
     const all = OWNERS.flatMap((owner) => read(owner, /\.css$/)).flatMap(({ text }) => text.match(/(?<=@keyframes\s+)[\w-]+/g) ?? []);

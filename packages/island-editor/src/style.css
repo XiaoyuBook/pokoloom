@@ -18,6 +18,8 @@
   /* 底下一排东西的高度，加上离窗口边缘的距离 */
   --_foot: 80px;
   --_sea: #3eaade;
+  /* 图例里的草地，与地图一致 */
+  --_turf: #a6d84c;
   /* 与 render/materials.ts 里的 MARK 一致 */
   --_mark-plan: var(--pl-mark-plan, #d96a00);
   --_mark-confirmed: var(--pl-mark-confirmed, #00705a);
@@ -314,11 +316,11 @@
   white-space: nowrap;
 }
 .pl-survey > button {
-  text-decoration: underline;
-  text-underline-offset: 3px;
+  border-bottom: 2px solid currentColor;
+  line-height: 18px;
 }
 .pl-survey > button:hover {
-  text-decoration-thickness: 2px;
+  border-bottom-style: dashed;
 }
 /* 在地块里排在坐标右边，不能往下长到工具条上。 */
 .pl-where[data-inside] > .pl-survey {
