@@ -1207,7 +1207,7 @@ fn a_release_overtaken_by_automation_still_succeeds() {
 
 /// The first release is written but its confirmation gets lost.
 #[test]
-fn a_release_succeeds_if_the_side_taking_over_confirms_it() {
+fn a_missing_release_reply_forbids_handover() {
     let (r, lease) = Rig::new();
     r.link.inject(Injection::DropReply);
     thread::scope(|scope| {
@@ -1225,11 +1225,10 @@ fn a_release_succeeds_if_the_side_taking_over_confirms_it() {
         while !(settled(&r.link, &release) & settled(&r.link, &automation)) {
             r.link.turn(ms(1))
         }
-        let automation = automation.join().unwrap().unwrap();
-        during(&r.link, || drop(automation));
-        assert_eq!(release.join().unwrap(), Ok(()));
+        assert!(automation.join().unwrap().is_err());
+        assert_eq!(release.join().unwrap(), Err(ActionError::Closed));
     });
-    assert!(r.link.is_open());
+    assert_eq!(r.closed().release, StopResult::HostWritten);
 
     // With nobody taking over, the same loss ends the connection.
     let (r, lease) = Rig::new();

@@ -4,6 +4,7 @@ export * from "./assetPack";
 export * from "./blueprint";
 export * from "./catalog";
 export * from "./distance";
+export * from "./field";
 export * from "./geometry";
 export * from "./iconColor";
 export * from "./iconCube";

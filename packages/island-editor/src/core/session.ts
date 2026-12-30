@@ -2,6 +2,7 @@ import { type Plot, inPlot, plotAround, plotHolds, seat, standingOn, wholePlot }
 import { groundLevel } from "./areas";
 import { parseBlueprint, writeBlueprint } from "./blueprint";
 import { type Catalog, type Placeable, nextRotation, rotationAllowed } from "./catalog";
+import type { Field } from "./field";
 import {
   type Box,
   type Rotation,
@@ -18,7 +19,7 @@ import {
   turn,
   vec,
 } from "./geometry";
-import { type Change, type Draft, type Piece, Plan, type Problem, tile } from "./plan";
+import { type Change, DEFAULT_LIMITS, type Draft, type Piece, Plan, type Problem, tile } from "./plan";
 import { SiteIndex, type SiteObservation } from "./site";
 import { starterItems } from "./starter";
 
@@ -149,6 +150,14 @@ export class EditorSession {
   /** 在示意小岛上从头开始。 */
   static island(catalog: Catalog): EditorSession {
     return new EditorSession(Plan.island(catalog));
+  }
+
+  /** 在实地量出来的一块地上从头开始。 */
+  static field(catalog: Catalog, { size, terrain, site }: Field): EditorSession {
+    const bounds = { min: vec(0, 0, 0), size };
+    const session = new EditorSession(new Plan(catalog, bounds, [], undefined, DEFAULT_LIMITS, terrain));
+    session.setSite(site);
+    return session;
   }
 
   get state(): SessionState {
