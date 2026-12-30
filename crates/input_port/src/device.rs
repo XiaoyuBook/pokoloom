@@ -152,6 +152,11 @@ impl TwinJoy {
             switching: false,
         })
     }
+    pub fn require_both(&mut self) {
+        if let Some(s) = &mut self.manual {
+            s.require_both();
+        }
+    }
     fn begin(&mut self, now: Duration) -> Result<(), Error> {
         match (self.side, &mut self.automation, &mut self.manual) {
             (Side::Automation, Some(session), _) => session.connect(now).map(|_| ()),

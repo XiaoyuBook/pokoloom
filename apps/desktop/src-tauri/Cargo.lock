@@ -2298,6 +2298,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "video_hub",
+ "windows",
 ]
 
 [[package]]

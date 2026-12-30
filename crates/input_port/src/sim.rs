@@ -463,6 +463,15 @@ impl SimDevice {
         }
         self.now = time;
     }
+    /// A transient link loss: both events are already queued by the next poll.
+    /// A status query alone will see both controllers connected.
+    pub fn bounce_left(&mut self) {
+        self.board.linked[0] = true;
+        self.enqueue(vec![
+            "left DISCONNECT reason=8".into(),
+            "left CONNECT".into(),
+        ]);
+    }
     /// Write faults apply once. Reply faults affect the next nonempty reply batch.
     pub fn inject(&mut self, fault: Injection) {
         use Injection::*;

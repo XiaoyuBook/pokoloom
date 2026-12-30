@@ -443,6 +443,10 @@ pub fn evaluate_recording_dir_with_sink(
         issues.push(format!("录制丢帧 {}", manifest.dropped_frames));
     }
 
+    if let Some(count) = manifest.incomplete_frames.filter(|count| *count > 0) {
+        issues.push(format!("采集残缺样本 {count}"));
+    }
+
     let reader = RecordingReader::open_dir(dir)?;
     let mut stream = FreezeInjectingReader::new(reader, freeze_windows);
     let mut pipeline = match calibration {
@@ -524,6 +528,8 @@ pub fn evaluate_recording_dir_with_sink(
         events_sink,
     )?;
     report.dropped_frames = manifest.dropped_frames;
+    report.incomplete_frames = manifest.incomplete_frames;
+    report.unverified_frames = manifest.unverified_frames;
     report.validity_issues.extend(issues);
     report.valid = report.validity_issues.is_empty();
     Ok(SessionEvalDetail {

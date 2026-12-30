@@ -5,23 +5,29 @@ use crate::{
     sight::Shot,
 };
 use input_port::{
+    cli::Interrupt,
     manual::{Buttons, PadButton, PadState, Snapshot, StickPosition},
-    port::{DeviceKind, InputPort, SharedOptions},
+    manual::{ControlMode, Grip},
+    port::{CloseReason, InputPort, StopHandle},
     session::StopResult,
+    status::{LinkState, Owner},
 };
+#[cfg(any(windows, test))]
+use std::num::NonZeroUsize;
 use std::{
     collections::VecDeque,
-    num::NonZeroUsize,
     sync::{
         Arc, Condvar, Mutex,
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
     },
     thread::{JoinHandle, sleep, spawn},
     time::{Duration, Instant},
 };
-use video_hub::{
-    CaptureSource, CaptureStatus, DeviceMode, RawFrame, RawSubscription, VideoCapture, monotonic_ms,
-};
+#[cfg(any(windows, test))]
+use video_hub::CaptureSource;
+#[cfg(windows)]
+use video_hub::DeviceMode;
+use video_hub::{CaptureStatus, RawFrame, RawSubscription, VideoCapture, monotonic_ms};
 
 /// 固件的手动控制需要持续续期，间隔须明显短于其超时。
 const RENEW: Duration = Duration::from_millis(40);
@@ -35,11 +41,16 @@ struct Script {
     /// 首段的截止时刻。
     until: Option<Instant>,
     stop: bool,
+    landing: bool,
+    failure: Option<String>,
 }
 
 impl Script {
     /// 当前应输出的状态，以及它还剩多久。
     fn now(&mut self, now: Instant) -> (PadState, Option<Duration>) {
+        if self.stop {
+            return (PadState::default(), None);
+        }
         while let Some(&(pad, length)) = self.parts.front() {
             let until = *self.until.get_or_insert(now + length);
             if now < until {
@@ -57,126 +68,317 @@ impl Script {
 struct Shared {
     script: Mutex<Script>,
     changed: Condvar,
-    failure: Mutex<Option<String>>,
+    last: AtomicU64,
+    fault: AtomicBool,
+}
+impl Shared {
+    fn stop(&self, s: &mut Script, handle: &StopHandle, reason: Option<String>) {
+        s.stop = true;
+        s.parts.clear();
+        s.until = None;
+        if s.failure.is_none() {
+            s.failure = reason;
+        }
+        handle.request();
+        self.changed.notify_all();
+    }
+}
+fn permitted(landing: bool, pad: PadState) -> bool {
+    !landing
+        || pad.is_neutral()
+        || [PadButton::A, PadButton::B]
+            .iter()
+            .any(|&k| pad == press(k))
+}
+pub fn combine(a: Result<(), String>, b: Result<(), String>) -> Result<(), String> {
+    match (a, b) {
+        (Err(a), Err(b)) => Err(format!("{a}；{b}")),
+        (a, b) => a.and(b),
+    }
+}
+fn join_until<T>(h: JoinHandle<T>, until: Instant) -> Result<T, String> {
+    while !h.is_finished() {
+        if Instant::now() >= until {
+            return Err("线程未在收尾时限内退出".into());
+        }
+        sleep(Duration::from_millis(5));
+    }
+    h.join().map_err(|_| "线程异常退出".into())
+}
+fn valid(raw: &RawFrame, generation: u64, last: Option<(u64, u64)>) -> bool {
+    raw.video_generation == generation
+        && last.is_none_or(|(seq, at)| raw.frame_seq > seq && raw.captured_at_ms > at)
+        && matches!(
+            raw.integrity,
+            video_hub::FrameIntegrity::StrictDecoded | video_hub::FrameIntegrity::Unverified
+        )
+        && (raw.width, raw.height) == (1920, 1080)
+        && raw.validate_layout().is_ok()
+}
+impl Script {
+    fn check(&self) -> Result<(), String> {
+        if self.stop {
+            Err(self.failure.clone().unwrap_or_else(|| "已停止".into()))
+        } else {
+            Ok(())
+        }
+    }
 }
 
 /// 手柄输出。丢弃时停止、松键并归中。
 pub struct Pad {
     shared: Arc<Shared>,
     port: Option<InputPort>,
-    worker: Option<JoinHandle<()>>,
+    workers: Vec<JoinHandle<()>>,
+    interrupt: Interrupt,
 }
 
 impl Pad {
-    pub fn open(port: &str) -> Result<Self, String> {
-        let (port, grant) = InputPort::connect_shared(SharedOptions {
-            device: DeviceKind::TwinJoy,
-            port: port.into(),
-            automation: None,
-        })
-        .map_err(|e| format!("控制板连接失败：{e:?}"))?;
-        let lease = port
+    pub(crate) fn open(port: &str, eye: &mut Eye, interrupt: Interrupt) -> Result<Self, String> {
+        if interrupt.is_raised() {
+            return Err("开机前中断".into());
+        }
+        let port_pair = InputPort::connect_shared_strict(port.into())
+            .map_err(|e| format!("控制板连接失败：{e:?}"))?;
+        Self::from_port(port_pair, eye, interrupt)
+    }
+    fn from_port(
+        (port, grant): (InputPort, input_port::port::ManualGrant),
+        eye: &mut Eye,
+        interrupt: Interrupt,
+    ) -> Result<Self, String> {
+        let stop = port.stop_handle();
+        interrupt.attach(stop.clone());
+        eye.interrupt = interrupt.clone();
+        let watch = port.status();
+        let connection = port.info().connection;
+        let mut pad = Self {
+            shared: Arc::default(),
+            port: Some(port),
+            workers: vec![],
+            interrupt: interrupt.clone(),
+        };
+        let lease = pad
+            .port
+            .as_ref()
+            .unwrap()
             .acquire_manual(&grant)
             .map_err(|e| format!("取得手动控制失败：{e:?}"))?;
-        let shared = Arc::new(Shared::default());
-        let mine = shared.clone();
-        let worker = spawn(move || {
-            let mut seq = lease.resume_point().seq;
+        let held = move || {
+            let s = watch.get();
+            let m = s.manual?;
+            let h = m.host;
+            (s.connection == connection
+                && s.link == LinkState::Ready
+                && s.owner == Owner::Manual
+                && m.mode == ControlMode::Gamepad
+                && h.left_ready
+                && h.right_ready
+                && !h.paused
+                && !h.waking
+                && !h.pairing
+                && h.grip == Some(Grip::Both))
+            .then_some(m.held)
+        };
+        let start = Instant::now();
+        while held() != Some(PadState::default()) {
+            if interrupt.is_raised() || start.elapsed() > RENEW * 10 {
+                return Err("双柄未就绪或未归中".into());
+            }
+            sleep(Duration::from_millis(5));
+        }
+        let (at, _) = eye.now()?;
+        let hub = eye.capture.hub();
+        let generation = eye.generation;
+        let mut frames = hub.subscribe();
+        let video = pad.shared.clone();
+        video.last.store(at, Ordering::Release);
+        let cancel = stop.clone();
+        pad.workers.push(spawn(move || {
+            let mut prev = None;
             loop {
-                let (pad, stop) = {
-                    let mut script = mine.script.lock().unwrap();
-                    (script.now(Instant::now()).0, script.stop)
-                };
+                if video.script.lock().unwrap().stop {
+                    return;
+                }
+                let good = matches!(hub.status(generation), Ok(CaptureStatus::Live))
+                    && match frames.try_next() {
+                        Ok(Some(raw)) if valid(&raw, generation, prev) => {
+                            prev = Some((raw.frame_seq, raw.captured_at_ms));
+                            video.last.store(raw.captured_at_ms, Ordering::Release);
+                            true
+                        }
+                        Ok(None) => true,
+                        _ => false,
+                    };
+                if !good {
+                    video.fault.store(true, Ordering::Release);
+                    video.stop(
+                        &mut video.script.lock().unwrap(),
+                        &cancel,
+                        Some("视频中断或帧换代".into()),
+                    );
+                    return;
+                }
+                sleep(RENEW);
+            }
+        }));
+        let mine = pad.shared.clone();
+        pad.workers.push(spawn(move || {
+            let mut seq = lease.resume_point().seq;
+            let mut s = mine.script.lock().unwrap();
+            loop {
+                if s.stop {
+                    return;
+                }
+                let (next, left) = s.now(Instant::now());
+                if interrupt.is_raised()
+                    || held().is_none()
+                    || mine.fault.load(Ordering::Acquire)
+                    || monotonic_ms().saturating_sub(mine.last.load(Ordering::Acquire)) >= 1000
+                {
+                    mine.stop(&mut s, &stop, Some("外部急停、双柄失联或视频超时".into()));
+                    return;
+                }
                 seq += 1;
-                let sent = lease.submit(&Snapshot {
+                if let Err(e) = lease.submit(&Snapshot {
                     seq,
-                    buttons: pad.buttons,
-                    left: pad.left,
-                    right: pad.right,
+                    buttons: next.buttons,
+                    left: next.left,
+                    right: next.right,
                     pointer: lease.resume_point().pointer,
                     ..Default::default()
-                });
-                if let Err(e) = sent {
-                    *mine.failure.lock().unwrap() = Some(format!("{e:?}"));
+                }) {
+                    mine.stop(&mut s, &stop, Some(format!("输入失效：{e:?}")));
                     return;
                 }
-                if stop {
-                    return;
-                }
-                let mut script = mine.script.lock().unwrap();
-                let (next, left) = script.now(Instant::now());
-                if (next, script.stop) == (pad, stop) {
-                    let wait = left.map_or(RENEW, |l| l.min(RENEW));
-                    let _ = mine.changed.wait_timeout(script, wait).unwrap();
-                }
+                mine.changed.notify_all();
+                s = mine
+                    .changed
+                    .wait_timeout(s, left.map_or(RENEW, |d| d.min(RENEW)))
+                    .unwrap()
+                    .0;
             }
-        });
-        Ok(Self {
-            shared,
-            port: Some(port),
-            worker: Some(worker),
-        })
+        }));
+        Ok(pad)
     }
-
-    /// 立即改为输出这几段并返回，走完后自动松开归中。会取代尚未走完的旧输出。
-    pub fn begin(&self, parts: &[(PadState, u64)]) {
-        let mut script = self.shared.script.lock().unwrap();
-        script.parts = parts
+    pub(crate) fn begin(&self, parts: &[(PadState, u64)]) -> Result<(), String> {
+        let mut s = self.shared.script.lock().unwrap();
+        s.check()?;
+        if self.interrupt.is_raised()
+            || parts
+                .iter()
+                .any(|&(p, d)| d == 0 || !permitted(s.landing, p))
+        {
+            return Err("急停或不允许的输出".into());
+        }
+        s.parts = parts
             .iter()
-            .map(|&(pad, ms)| (pad, Duration::from_millis(ms)))
+            .map(|&(p, d)| (p, Duration::from_millis(d)))
             .collect();
-        script.until = None;
+        s.until = None;
         self.shared.changed.notify_all();
+        Ok(())
     }
-
-    /// 立即松开归中。
-    pub fn release(&self) {
-        self.begin(&[]);
+    pub(crate) fn release(&self) {
+        let _ = self.begin(&[]);
     }
-
-    /// 保持指定输出一段时间后松开。
-    pub fn hold(&self, pad: PadState, ms: u64) -> Result<(), String> {
+    pub(crate) fn hold(&self, pad: PadState, ms: u64) -> Result<(), String> {
         self.play(&[(pad, ms)])
     }
-
-    /// 连续输出多段，中间不松开，结束后松开并归中。
-    pub fn play(&self, parts: &[(PadState, u64)]) -> Result<(), String> {
-        self.begin(parts);
-        sleep(Duration::from_millis(parts.iter().map(|p| p.1).sum()));
-        self.check()
+    fn held(&self) -> Option<PadState> {
+        self.port.as_ref()?.status().get().manual.map(|m| m.held)
     }
-
-    pub fn check(&self) -> Result<(), String> {
-        match &*self.shared.failure.lock().unwrap() {
-            Some(e) => Err(format!("控制板连接已失效：{e}")),
-            None => Ok(()),
+    pub(crate) fn play(&self, parts: &[(PadState, u64)]) -> Result<(), String> {
+        self.begin(parts)?;
+        let start = Instant::now();
+        let mut seen = 0;
+        let mut s = self.shared.script.lock().unwrap();
+        loop {
+            s.check()?;
+            if let Some(&(p, _)) = parts.get(seen)
+                && self.held() == Some(p)
+            {
+                seen += 1;
+            }
+            if s.parts.is_empty() && self.held() == Some(PadState::default()) {
+                if seen == parts.len() {
+                    return Ok(());
+                }
+                break;
+            }
+            if start.elapsed() > Duration::from_millis(parts.iter().map(|p| p.1).sum::<u64>() + 500)
+            {
+                break;
+            }
+            s = self
+                .shared
+                .changed
+                .wait_timeout(s, Duration::from_millis(5))
+                .unwrap()
+                .0;
         }
+        self.shared.stop(
+            &mut s,
+            &self.port.as_ref().unwrap().stop_handle(),
+            Some("未观察到完整按键或松键".into()),
+        );
+        s.check()
     }
-
-    /// 停止并关闭。只有固件确认处理了松键才算成功。
+    pub(crate) fn enter_landing_mode(&self) -> Result<(), String> {
+        {
+            let mut s = self.shared.script.lock().unwrap();
+            s.check()?;
+            s.parts.clear();
+            s.until = None;
+            s.landing = true;
+            self.shared.changed.notify_all();
+        }
+        self.hold(PadState::default(), 300)
+    }
+    pub(crate) fn holding_zl(&self) -> bool {
+        self.held() == Some(press(PadButton::Zl))
+            && self
+                .shared
+                .script
+                .lock()
+                .unwrap()
+                .until
+                .is_some_and(|t| t > Instant::now() + RENEW)
+    }
+    pub(crate) fn check(&self) -> Result<(), String> {
+        if self.interrupt.is_raised() {
+            return Err("外部急停".into());
+        }
+        self.shared.script.lock().unwrap().check()
+    }
     pub fn close(mut self) -> Result<(), String> {
         self.finish()
     }
-
     fn finish(&mut self) -> Result<(), String> {
-        self.shared.script.lock().unwrap().stop = true;
-        self.release();
-        if let Some(worker) = self.worker.take() {
-            let _ = worker.join();
-        }
         let Some(port) = self.port.take() else {
             return Ok(());
         };
+        let mut s = self.shared.script.lock().unwrap();
+        self.shared.stop(&mut s, &port.stop_handle(), None);
+        let failure = s.failure.clone();
+        drop(s);
         let closed = port.close();
         eprintln!("控制板关闭：{:?}，{:?}", closed.reason, closed.release);
-        if closed.release == StopResult::FirmwareProcessed {
-            Ok(())
+        let mut result = if closed.release != StopResult::FirmwareProcessed {
+            Err(format!("未确认松键（{:?}），请人工复核", closed.release))
+        } else if self.interrupt.is_raised() || closed.reason != CloseReason::Stopped {
+            Err("输入中断".into())
         } else {
-            Err(format!(
-                "未确认松键（{:?}），请人工检查，必要时断开控制板电源",
-                closed.release
-            ))
+            Ok(())
+        };
+        if let Some(e) = failure {
+            result = combine(result, Err(e));
         }
+        let deadline = Instant::now() + Duration::from_millis(250);
+        for w in self.workers.drain(..) {
+            result = combine(result, join_until(w, deadline));
+        }
+        result
     }
 }
 
@@ -219,32 +421,39 @@ pub struct Filming {
 }
 
 impl Filming {
-    pub fn finish(mut self) -> Result<(), String> {
-        self.end()
+    pub fn finish(mut self, deadline: Instant) -> Result<(), String> {
+        self.end(deadline)
     }
 
-    fn end(&mut self) -> Result<(), String> {
+    fn end(&mut self, deadline: Instant) -> Result<(), String> {
         self.stop.store(true, Ordering::Relaxed);
-        match self.work.take().map(JoinHandle::join) {
+        match self.work.take().map(|h| join_until(h, deadline)) {
             None | Some(Ok(Ok(()))) => Ok(()),
             Some(Ok(Err(e))) => Err(format!("录像没有写完整：{e}")),
-            Some(Err(_)) => Err("录像线程异常退出".into()),
+            Some(Err(e)) => Err(format!("录像可能不完整：{e}")),
         }
     }
 }
 
 impl Drop for Filming {
     fn drop(&mut self) {
-        let _ = self.end();
+        if let Err(e) = self.end(Instant::now() + Duration::from_millis(1500)) {
+            eprintln!("{e}");
+        }
     }
 }
 
 /// 常驻的 1080p 视频流。
 pub struct Eye {
+    interrupt: Interrupt,
+    #[cfg(test)]
+    reads: Arc<AtomicU64>,
     capture: VideoCapture,
     frames: RawSubscription,
     last: Option<Arc<RawFrame>>,
     generation: u64,
+    shots: Option<std::sync::mpsc::SyncSender<(Arc<RawFrame>, std::path::PathBuf)>>,
+    writer: Option<JoinHandle<()>>,
 }
 
 impl Eye {
@@ -276,12 +485,35 @@ impl Eye {
         let source: Box<dyn CaptureSource> =
             Box::new(video_hub::dshow::open(id, Some(mode), generation, 5_000).map_err(e)?);
         capture.start(source, 5_000).map_err(e)?;
-        Ok(Self {
+        Ok(Self::from_capture(capture))
+    }
+    #[cfg(any(windows, test))]
+    fn from_capture(capture: VideoCapture) -> Self {
+        let hub = capture.hub();
+        let generation = hub.generation();
+        let (tx, rx) = std::sync::mpsc::sync_channel::<(Arc<RawFrame>, std::path::PathBuf)>(3);
+        let writer = spawn(move || {
+            for (raw, path) in rx {
+                if Shot::from_raw(&raw)
+                    .and_then(|s| vision_ops::pixel::encode_jpeg(s.image(), 60).ok())
+                    .and_then(|jpg| std::fs::write(path, jpg).ok())
+                    .is_none()
+                {
+                    eprintln!("诊断图写入失败");
+                }
+            }
+        });
+        Self {
+            #[cfg(test)]
+            reads: Arc::default(),
+            interrupt: Interrupt::default(),
+            shots: Some(tx),
+            writer: Some(writer),
             frames: hub.subscribe(),
             last: None,
             capture,
             generation,
-        })
+        }
     }
 
     #[cfg(not(windows))]
@@ -291,10 +523,25 @@ impl Eye {
 
     /// 等待在 `after_ms`（进程单调时钟）之后采到的第一张画面。
     pub fn after(&mut self, after_ms: u64) -> Result<(u64, Shot), String> {
+        #[cfg(test)]
+        self.reads.fetch_add(1, Ordering::Relaxed);
         let end = Instant::now() + VIDEO_LOST;
         loop {
+            if self.interrupt.is_raised() {
+                return Err("等帧中断".into());
+            }
             match self.frames.try_next() {
                 Ok(Some(raw)) if raw.captured_at_ms > after_ms => {
+                    if !valid(
+                        &raw,
+                        self.generation,
+                        self.last.as_ref().map(|r| (r.frame_seq, r.captured_at_ms)),
+                    ) || !matches!(
+                        self.capture.hub().status(self.generation),
+                        Ok(CaptureStatus::Live)
+                    ) {
+                        return Err("视频帧不可信".into());
+                    }
                     let shot = Shot::from_raw(&raw).ok_or("画面不是完整的 1080p")?;
                     let at = raw.captured_at_ms;
                     self.last = Some(raw);
@@ -314,16 +561,16 @@ impl Eye {
     }
 
     /// 从现在起在后台把画面录进 `path`，与施工各看各的，互不等待。
-    pub fn film(&self, path: &std::path::Path) -> Result<Filming, String> {
+    pub fn film(&self, file: std::fs::File, interrupt: Interrupt) -> Result<Filming, String> {
         let e = |e: std::io::Error| format!("录像不可写：{e}");
-        let file = std::io::BufWriter::new(std::fs::File::create(path).map_err(e)?);
+        let file = std::io::BufWriter::new(file);
         let mut film = Film::new(file, FILM, 100).map_err(e)?;
         let mut frames = self.capture.hub().subscribe();
         let stop = Arc::new(AtomicBool::new(false));
         let done = stop.clone();
         let work = spawn(move || {
             // 视频中断时也走到收尾，已录的部分仍能播放。
-            while !done.load(Ordering::Relaxed) {
+            while !done.load(Ordering::Relaxed) && !interrupt.is_raised() {
                 match frames.try_next() {
                     Ok(Some(raw)) => {
                         let jpg = Shot::from_raw(&raw)
@@ -339,7 +586,8 @@ impl Eye {
                     Err(_) => break,
                 }
             }
-            film.finish().map(drop)
+            use std::io::Write;
+            film.finish()?.flush()
         });
         Ok(Filming {
             stop,
@@ -348,17 +596,37 @@ impl Eye {
     }
 
     /// 在后台把最近用过的画面存成 JPEG，不耽误施工。
-    pub fn keep(&self, path: std::path::PathBuf) -> Option<JoinHandle<()>> {
-        let raw = self.last.clone()?;
-        Some(spawn(move || {
-            if let Some(shot) = Shot::from_raw(&raw)
-                && let Ok(jpg) = vision_ops::pixel::encode_jpeg(shot.image(), 60)
-            {
-                let _ = std::fs::write(path, jpg);
-            }
-        }))
+    pub fn keep(&self, path: std::path::PathBuf) {
+        if let (Some(last), Some(tx)) = (&self.last, &self.shots)
+            && tx.try_send((last.clone(), path)).is_err()
+        {
+            eprintln!("诊断图队列已满，跳过");
+        }
     }
-
+    pub(crate) fn key(&self) -> Result<(u64, u64, u64, String), String> {
+        let r = self.last.as_ref().ok_or("无有效帧")?;
+        Ok((
+            r.video_generation,
+            r.frame_seq,
+            r.captured_at_ms,
+            format!("{:?}", r.integrity),
+        ))
+    }
+    pub(crate) fn finish(mut self, end: Instant) -> Result<(), String> {
+        self.shots.take();
+        let stop = self
+            .capture
+            .stop(
+                end.saturating_duration_since(Instant::now())
+                    .as_millis()
+                    .min(500) as u64,
+            )
+            .map_err(|e| format!("停止采集失败：{e}"));
+        combine(
+            stop,
+            self.writer.take().map_or(Ok(()), |w| join_until(w, end)),
+        )
+    }
     pub fn now(&mut self) -> Result<(u64, Shot), String> {
         self.after(monotonic_ms())
     }
@@ -391,3 +659,71 @@ mod tests {
         assert_eq!(script.now(at(9000)).0, PadState::default());
     }
 }
+
+#[cfg(test)]
+mod regression {
+    use super::*;
+    #[test]
+    fn stopped_script_is_neutral() {
+        let mut s = Script {
+            stop: true,
+            ..Default::default()
+        };
+        s.parts.push_back((press(PadButton::A), RENEW));
+        assert_eq!(s.now(Instant::now()).0, PadState::default());
+    }
+}
+#[test]
+fn landing_only() {
+    for key in [
+        PadButton::Y,
+        PadButton::Zr,
+        PadButton::X,
+        PadButton::Plus,
+        PadButton::L,
+    ] {
+        assert!(!permitted(true, press(key)));
+    }
+    assert!(!permitted(true, left(20, 30)));
+    assert!(permitted(true, press(PadButton::B)));
+}
+#[test]
+fn both_errors() {
+    let e = combine(Err("业务".into()), Err("未确认松键".into())).unwrap_err();
+    assert!(e.contains("业务") && e.contains("松键"));
+}
+
+#[test]
+fn integrity_and_generation() {
+    use video_hub::{FrameIntegrity::*, PlaneLayout};
+    let mut raw = RawFrame {
+        source_id: String::new(),
+        frame_id: 2,
+        frame_seq: 2,
+        video_generation: 1,
+        captured_at_ms: 20,
+        width: 1920,
+        height: 1080,
+        pixel_format: video_hub::PixelFormat::Gray8,
+        integrity: StrictDecoded,
+        planes: vec![PlaneLayout {
+            offset: 0,
+            stride: 1920,
+        }],
+        bytes: Arc::new(vec![0; 1920 * 1080]),
+    };
+    assert!(valid(&raw, 1, Some((1, 10))));
+    assert!(!valid(&raw, 2, None));
+    assert!(!valid(&raw, 1, Some((2, 10))));
+    assert!(!valid(&raw, 1, Some((1, 20))));
+    for bad in [Generated, HeaderAndEndMarker] {
+        raw.integrity = bad;
+        assert!(!valid(&raw, 1, None));
+    }
+    raw.integrity = Unverified;
+    raw.bytes = Arc::new(vec![0; 100]);
+    assert!(!valid(&raw, 1, None));
+}
+
+#[cfg(test)]
+pub(crate) mod offline;

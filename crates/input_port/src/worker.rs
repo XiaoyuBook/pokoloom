@@ -209,6 +209,23 @@ impl<T: SerialTransport> Worker<T> {
             self.emergency_stop();
             return false;
         }
+        // A timed drain cannot restore ownership of untagged replies.
+        if self.device.side() == Side::Manual
+            && matches!(
+                self.fault,
+                Some(
+                    Fault::Timeout
+                        | Fault::UnexpectedReply
+                        | Fault::Malformed
+                        | Fault::CounterRollback
+                )
+            )
+        {
+            if let Some(reply) = self.operating.take() {
+                reply.send(Err(ActionError::Closed));
+            }
+            return false;
+        }
         if !self.device.restartable() {
             return false;
         }

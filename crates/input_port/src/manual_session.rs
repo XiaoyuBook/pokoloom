@@ -114,8 +114,8 @@ pub(crate) struct ManualSession {
     script: VecDeque<Step>,
     flight: Option<Flight>,
     waiting: Option<(Step, Duration)>,
-    /// The last periodic listing was incomplete and has been asked for again.
-    asked_again: bool,
+    strict: bool,
+    owed_deadline: Option<Duration>,
     seen: Seen,
     /// `MOTION` lines still owed to commands sent before the final `CENTER`.
     owed_motion: u32,
@@ -149,7 +149,8 @@ impl ManualSession {
             script: VecDeque::new(),
             flight: None,
             waiting: None,
-            asked_again: false,
+            strict: false,
+            owed_deadline: None,
             seen: Seen::default(),
             owed_motion: 0,
             ambiguous: false,
@@ -169,6 +170,7 @@ impl ManualSession {
     /// Requires a transport without replies in transit.
     pub fn start(&mut self, now: Duration) {
         *self = Self {
+            strict: self.strict,
             state: State::Starting,
             now: self.now.max(now),
             write_seq: self.write_seq,
@@ -187,6 +189,9 @@ impl ManualSession {
             Step::Query,
         ]
         .into();
+    }
+    pub fn require_both(&mut self) {
+        self.strict = true;
     }
     pub fn is_off(&self) -> bool {
         self.state == State::Off
@@ -265,7 +270,7 @@ impl ManualSession {
     }
     /// The worker calls this between writes, never with one in flight.
     pub fn stop(&mut self, now: Duration) {
-        self.now = self.now.max(now);
+        self.tick(now);
         if matches!(self.state, State::Starting | State::Ready) {
             self.begin_stop(None)
         }
@@ -279,10 +284,11 @@ impl ManualSession {
         self.desk.set_gate(Gate::Closed);
         self.state = State::Stopping;
         self.invalidating = fault;
-        if let Some((step, _)) = self.waiting.take()
+        if let Some((step, deadline)) = self.waiting.take()
             && self.owes_motion(step)
             && !self.seen.motion
         {
+            self.owed_deadline = Some(deadline);
             self.owed_motion += 1
         }
         self.script = [Step::Zero, Step::Center].into();
@@ -334,6 +340,7 @@ impl ManualSession {
         match self.state {
             State::Off => {}
             State::Stopping => {
+                self.invalidating.get_or_insert(fault);
                 if matches!(self.recovery, Recovery::WriteTimeout { .. }) {
                     // Noise during bounded recovery cannot cancel the
                     // Sync/Zero/Center release attempt.
@@ -375,18 +382,13 @@ impl ManualSession {
             self.begin_timeout_recovery();
             return;
         }
+        if self.owed_motion > 0
+            && self.owed_deadline.is_some_and(|d| self.now >= d)
+            && !self.ambiguous
+        {
+            self.fail(Fault::Timeout);
+        }
         if self.waiting.is_some_and(|(_, at)| self.now >= at) {
-            // The periodic listing changes nothing on the board, so one lost
-            // line is worth a second question. Input keeps being refreshed.
-            let periodic = self.state == State::Ready
-                && self.operation.is_none()
-                && matches!(self.waiting, Some((Step::Query, _)));
-            if periodic && !self.asked_again {
-                self.asked_again = true;
-                self.waiting = None;
-                self.poll_at = self.now;
-                return;
-            }
             return self.fail(Fault::Timeout);
         }
         if self.now >= self.moved_at.saturating_add(POINTER_IDLE) {
@@ -561,7 +563,29 @@ impl ManualSession {
             self.fail(fault)
         }
     }
+    fn qualified(&self) -> bool {
+        self.mode == ControlMode::Gamepad
+            && self.periods.iter().all(Option::is_some)
+            && self.host.grip == Some(Grip::Both)
+            && !self.host.paused
+            && !self.host.waking
+            && !self.host.pairing
+    }
     fn consume(&mut self, reply: BoardReply) -> Result<(), Fault> {
+        if self.strict
+            && self.state == State::Ready
+            && matches!(
+                &reply,
+                BoardReply::LinkChanged
+                    | BoardReply::Side(_, None)
+                    | BoardReply::Host { paused: true, .. }
+                    | BoardReply::Host { waking: true, .. }
+                    | BoardReply::Grip { idle: false, .. }
+            )
+        {
+            self.begin_stop(Some(Fault::NotReady));
+            return Ok(());
+        }
         let waiting = self.waiting.map(|(step, _)| step);
         match reply {
             BoardReply::Log => return Ok(()),
@@ -612,6 +636,10 @@ impl ManualSession {
                 self.host.grip = grip;
                 self.host.pairing = !idle;
                 self.seen.grip = true;
+                if self.strict && self.is_ready() && !self.qualified() {
+                    self.begin_stop(Some(Fault::Grip));
+                    return Ok(());
+                }
             }
             BoardReply::HostRefused(refusal) => self.refuse(refusal),
             BoardReply::GripRefused => self.refuse(Refusal::Device),
@@ -678,7 +706,6 @@ impl ManualSession {
                 return;
             }
             self.waiting = None;
-            self.asked_again = false;
         }
         if !self.script.is_empty() {
             return;
@@ -686,6 +713,9 @@ impl ManualSession {
         match self.state {
             State::Stopping => self.stopped(StopResult::FirmwareProcessed),
             State::Starting => {
+                if self.strict && !self.qualified() {
+                    return self.begin_stop(Some(Fault::NotReady));
+                }
                 self.state = State::Ready;
                 self.events.push_back(Event::Ready);
             }
@@ -774,28 +804,98 @@ mod tests {
     }
 
     #[test]
-    fn one_lost_status_line_is_asked_again() {
-        let (mut s, _) = ready_session();
-        // Twice: the allowance is per outage, not used up for good.
-        for at in [1000, 3000] {
-            s.poll_at = ms(at);
-            lose_a_line(&mut s, at);
-            assert!(s.is_ready(), "one lost line must not stop the session");
-            let write = s.next_write(ms(at + 500)).expect("second query");
-            assert_eq!(s.flight.unwrap().step, Step::Query);
-            s.on_write_result(write.write_id, WriteResult::Written, ms(at + 500));
-            feed_status(&mut s, ms(at + 510));
-            assert!(s.is_ready());
-            assert_eq!(s.next_event(), None);
+    fn regression_expired_query_cannot_confirm_stop_or_neutralize() {
+        for stop in [true, false] {
+            for replies in 0..=3 {
+                let (mut s, _) = ready_session();
+                s.poll_at = ms(1000);
+                lose_a_line(&mut s, 1000);
+                if stop {
+                    if let Some(w) = s.next_write(ms(1501)) {
+                        s.on_write_result(w.write_id, WriteResult::Written, ms(1501));
+                    }
+                    s.stop(ms(1502));
+                } else {
+                    let _ = s.operate(Operation::Neutralize, ms(1501));
+                }
+                for _ in 0..2 {
+                    if let Some(w) = s.next_write(ms(1503)) {
+                        s.on_write_result(w.write_id, WriteResult::Written, ms(1503));
+                    }
+                }
+                for _ in 0..replies {
+                    s.on_line(ReceivedLine(b"MOTION mode=0 mouse=100 gyro=75 accel=1 ix=1 iy=1 swap=1 moves=0 pointer=0 rotation=0".to_vec()),ms(1504));
+                }
+                while let Some(e) = s.next_event() {
+                    assert!(
+                        !matches!(
+                            e,
+                            Event::Stopped(StopResult::FirmwareProcessed)
+                                | Event::OperationDone(Ok(()))
+                        ),
+                        "{stop} {replies} {e:?}"
+                    );
+                }
+            }
         }
     }
-
     #[test]
-    fn two_incomplete_listings_in_a_row_stop() {
+    fn strict_session_latches_before_reconnect() {
+        for reply in [
+            BoardReply::LinkChanged,
+            BoardReply::Side(0, None),
+            BoardReply::Side(1, None),
+            BoardReply::Grip {
+                grip: None,
+                idle: true,
+            },
+            BoardReply::Host {
+                paused: true,
+                waking: false,
+            },
+        ] {
+            let (mut s, _) = ready_session();
+            s.require_both();
+            s.consume(reply).unwrap();
+            feed_status_without_motion(&mut s);
+            assert_eq!(s.state, State::Stopping);
+            for step in [Step::Zero, Step::Center] {
+                let w = s.next_write(ms(2)).unwrap();
+                assert_eq!(s.flight.unwrap().step, step);
+                s.on_write_result(w.write_id, WriteResult::Written, ms(2));
+            }
+            s.on_line(ReceivedLine(b"MOTION mode=0 mouse=100 gyro=75 accel=1 ix=1 iy=1 swap=1 moves=0 pointer=0 rotation=0".to_vec()),ms(3));
+            assert!(matches!(s.next_event(), Some(Event::Invalid(_))));
+            assert_eq!(
+                s.next_event(),
+                Some(Event::Stopped(StopResult::FirmwareProcessed))
+            );
+        }
+    }
+    fn feed_status_without_motion(s: &mut ManualSession) {
+        s.consume(BoardReply::Grip {
+            grip: Some(Grip::Both),
+            idle: true,
+        })
+        .unwrap();
+    }
+    #[test]
+    fn preemption_does_not_refresh_deadline() {
+        for t in [1499, 1500, 1501] {
+            let (mut s, _) = ready_session();
+            s.poll_at = ms(1000);
+            let w = s.next_write(ms(1000)).unwrap();
+            s.on_write_result(w.write_id, WriteResult::Written, ms(1000));
+            s.stop(ms(t));
+            s.tick(ms(1501));
+            assert!(s.ambiguous);
+        }
+    }
+    #[test]
+    fn first_incomplete_listing_stops() {
         let (mut s, _) = ready_session();
         s.poll_at = ms(1000);
         lose_a_line(&mut s, 1000);
-        lose_a_line(&mut s, 1500);
         assert_eq!(s.state, State::Stopping);
         assert_eq!(s.invalidating, Some(Fault::Timeout));
     }

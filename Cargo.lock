@@ -27,6 +27,7 @@ dependencies = [
 name = "auto_build"
 version = "0.1.0"
 dependencies = [
+ "console_shutdown",
  "input_port",
  "jpeg-encoder",
  "loom_core",

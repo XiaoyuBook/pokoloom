@@ -56,6 +56,15 @@ pub struct Recovery {
     pub incomplete: bool,
     pub reason: Option<String>,
     pub manifest_complete: bool,
+    /// 整段录像拒收的残缺样本数（不等于丢失的帧数），不限于导出窗口。`None` 表示录制时未检查。
+    #[serde(default)]
+    pub incomplete_frames: Option<u64>,
+    /// 整段录像无法确认完整性的帧数。`None` 表示录制时未检查。
+    #[serde(default)]
+    pub unverified_frames: Option<u64>,
+    /// 整段录像中只检查了文件头和结束标记的 MJPG 帧数。`None` 表示录制时没有记录核验范围。
+    #[serde(default)]
+    pub mjpg_header_and_end_marker_only_frames: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -80,6 +89,12 @@ struct ManifestStatus {
     written_frames: u64,
     #[serde(default)]
     frames_file_bytes: u64,
+    #[serde(default)]
+    incomplete_frames: Option<u64>,
+    #[serde(default)]
+    unverified_frames: Option<u64>,
+    #[serde(default)]
+    mjpg_header_and_end_marker_only_frames: Option<u64>,
 }
 
 pub(crate) fn frame_filename(frame: &StreamFrame, anchor: u64) -> String {
@@ -139,6 +154,11 @@ where
         .ok()
         .and_then(|s| serde_json::from_str::<ManifestStatus>(&s).ok());
     let manifest_complete = manifest.as_ref().and_then(|m| m.status.as_deref()) == Some("complete");
+    let incomplete_frames = manifest.as_ref().and_then(|m| m.incomplete_frames);
+    let unverified_frames = manifest.as_ref().and_then(|m| m.unverified_frames);
+    let mjpg_header_and_end_marker_only_frames = manifest
+        .as_ref()
+        .and_then(|m| m.mjpg_header_and_end_marker_only_frames);
     let mut reader = match RecordingReader::open_file(dir.join("frames.bin")) {
         Ok(r) => r,
         Err(e) => {
@@ -148,6 +168,9 @@ where
                 incomplete: true,
                 reason: Some(stable_error_code(&e.to_string()).into()),
                 manifest_complete,
+                incomplete_frames,
+                unverified_frames,
+                mjpg_header_and_end_marker_only_frames,
             });
         }
     };
@@ -196,6 +219,9 @@ where
         incomplete: !manifest_complete || reason.is_some() || !counts_match,
         reason,
         manifest_complete,
+        incomplete_frames,
+        unverified_frames,
+        mjpg_header_and_end_marker_only_frames,
     })
 }
 
@@ -783,6 +809,29 @@ fn export_window_with_anchor_and_limit(
             "REASON_CODE: {}",
             recovery.reason.as_deref().unwrap_or("NONE")
         )?;
+        for (name, count) in [
+            ("RECORDING_INCOMPLETE_FRAMES", recovery.incomplete_frames),
+            ("RECORDING_UNVERIFIED_FRAMES", recovery.unverified_frames),
+            (
+                "RECORDING_MJPG_HEADER_AND_END_MARKER_ONLY_FRAMES",
+                recovery.mjpg_header_and_end_marker_only_frames,
+            ),
+        ] {
+            match count {
+                Some(count) => writeln!(summary, "{name}: {count}")?,
+                None => writeln!(summary, "{name}: UNKNOWN")?,
+            }
+        }
+        if recovery
+            .mjpg_header_and_end_marker_only_frames
+            .is_some_and(|count| count > 0)
+        {
+            writeln!(
+                summary,
+                "NOTE: MJPG scan data was not checked while recording; frames damaged mid-scan \
+                 are only found when pixels are read or by offline strict decoding"
+            )?;
+        }
         for g in &recovery.gaps {
             writeln!(
                 summary,
@@ -808,6 +857,10 @@ fn export_window_with_anchor_and_limit(
             "anchor_source": anchor_source,
             "events_truncated": events_truncated,
             "reason_code": recovery.reason.as_deref().unwrap_or("NONE"),
+            "recording_incomplete_frames": recovery.incomplete_frames,
+            "recording_unverified_frames": recovery.unverified_frames,
+            "recording_mjpg_header_and_end_marker_only_frames":
+                recovery.mjpg_header_and_end_marker_only_frames,
             "gaps": recovery.gaps,
         });
         let manifest_text = serde_json::to_string_pretty(&manifest).map_err(io::Error::other)?;
@@ -983,6 +1036,7 @@ mod tests {
                 width: w,
                 height: h,
                 pixel_format: PixelFormat::Rgba8,
+                integrity: video_hub::FrameIntegrity::Generated,
                 planes: vec![PlaneLayout {
                     offset: 0,
                     stride: (w * 4) as usize,
@@ -999,6 +1053,7 @@ mod tests {
                     captured_at_ms: seq * 16,
                     width: w,
                     height: h,
+                    integrity: video_hub::FrameIntegrity::Generated,
                     payload: RecordedPayload::Raw(Arc::new(raw)),
                 },
                 &mut pack,
