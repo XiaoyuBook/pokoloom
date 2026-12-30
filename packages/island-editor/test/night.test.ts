@@ -77,10 +77,12 @@ describe("灯火", () => {
         const slots = Array.from({ length: LAMPS }, () => new Vector4(-1, -1, -1, -1));
         const count = nearest(lamps, eye, slots);
         expect(count).toBe(Math.min(LAMPS, lamps.length));
-        const far = ({ x, z }: Vector4) => Math.hypot(x - ex, z - ez);
+        // 坐标都是整数，平方是精确的。开方以后，同样远的两盏可能差在最后一位上。
+        const far = ({ x, z }: Vector4) => (x - ex) ** 2 + (z - ez) ** 2;
         const expected = lamps.map(far).sort((a, b) => a - b).slice(0, LAMPS);
         expect(slots.slice(0, count).map(far)).toEqual(expected);
       }),
+      { examples: [[[[112, 3], [56, 39]], [147, 119]]] },
     );
   });
 });
