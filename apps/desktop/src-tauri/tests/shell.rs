@@ -182,7 +182,12 @@ fn every_dialog_waits_for_a_confirmed_release<B: Board>() {
     type Show<B> = fn(&Shell, &FakeDialogs<B>) -> Result<Value, String>;
     let text = fs::read_to_string(repo(BLUEPRINT)).unwrap();
     let folder = tempfile::tempdir().unwrap();
-    let cases: [(Show<B>, PathBuf, &str); 4] = [
+    let cases: [(Show<B>, PathBuf, &str); 5] = [
+        (
+            |shell, d| shell.add_island_scan(d).map(json),
+            repo("crates/island_map/tests/data/base.json"),
+            "failed",
+        ),
         (
             |shell, d| shell.open_catalog(d).map(json),
             repo(CATALOG),

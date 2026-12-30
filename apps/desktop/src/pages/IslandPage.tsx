@@ -1,5 +1,6 @@
 import { Suspense, lazy, useEffect, useRef } from "react";
 import { FileOpener } from "../components/FileOpener";
+import { IslandBar } from "../components/IslandBar";
 import { href } from "../routes";
 import type { WorkspaceState } from "../useWorkspace";
 
@@ -35,6 +36,7 @@ export function IslandPage({ files }: { files: WorkspaceState }) {
                   : "还没有保存成文件"}
           </span>
         </p>
+        <IslandBar files={files} />
         <div
           className="pl-app-editor"
           inert={waiting}
