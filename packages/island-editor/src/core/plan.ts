@@ -20,6 +20,7 @@ import {
   cellsOf,
   contains,
   overlaps,
+  same,
   sub,
   vec,
   volume,
@@ -124,10 +125,15 @@ export class Plan {
   }
 
   /**
-   * 蓝图里没有地形。范围与示意小岛一致、又没有物件埋在地里时，按在岛上规划的打开，
-   * 否则当作空白平台。地形不影响蓝图是否有效，判定始终与 loom_core 一致。
+   * 蓝图里没有地形。`land` 是现在用的岛：范围一致、定位点对得上它的原点、又没有物件埋在地里时，
+   * 按在它上面规划的打开；再看是不是示意小岛；都不是就当作空白平台。地形不影响蓝图是否有效，判定始终与 loom_core 一致。
    */
-  static fromBlueprint(json: BlueprintJson, catalog: Catalog, limits = DEFAULT_LIMITS): Plan {
+  static fromBlueprint(
+    json: BlueprintJson,
+    catalog: Catalog,
+    limits = DEFAULT_LIMITS,
+    land: Terrain | null = null,
+  ): Plan {
     const ref = json.catalog_ref;
     if (ref.catalog_id !== catalog.id || ref.catalog_version !== catalog.version) {
       throw new BlueprintError(
@@ -202,8 +208,10 @@ export class Plan {
       if (problem) throw new BlueprintError(path, problem.message);
       plan.#insert({ ...draft, id: plan.#nextId++ });
     }
-    const terrain = landscapeFor(bounds.size);
+    // 岛的范围会随数据变，只比大小会错位；定位点对得上才是同一处。
+    const onLand = land?.origin && anchor && same(anchor, add(bounds.min, land.origin));
     const boxes = [...plan.#pieces.values()].map((p) => plan.boxOf(p));
+    const terrain = onLand && terrainFits(land, bounds, boxes) ? land : landscapeFor(bounds.size);
     if (terrain && terrainFits(terrain, bounds, boxes)) plan.#terrain = terrain;
     return plan;
   }

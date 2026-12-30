@@ -34,6 +34,17 @@ export function markSpots(terrain: Terrain): { x: number; y: number; z: number }
   return spots;
 }
 
+/** 与默认岛不同的地方，每个 `markBlock` 见方的小块取一处，供逐处去看。 */
+export function changeSpots(terrain: Terrain): { x: number; z: number }[] {
+  const size = markBlock(terrain);
+  const blocks = new Map<string, { x: number; z: number }>();
+  for (const at of terrain.changes) {
+    const key = `${Math.floor(at.x / size)},${Math.floor(at.z / size)}`;
+    if (!blocks.has(key)) blocks.set(key, at);
+  }
+  return [...blocks.values()];
+}
+
 /**
  * 矛盾格上立着的倒锥标记。离得越远画得越大，缩到全岛时仍然看得见；
  * 形状本身就是记号，不靠颜色辨认。

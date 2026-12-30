@@ -348,6 +348,7 @@ export function IslandEditor({ session, host = browserHost, assetPack = null }: 
           session={session}
           dialog={newPlan}
           onClose={releaseModalHold}
+          land={host.land}
           onCreate={host.newPlan && ((plan) => void run("新建", () => host.newPlan!(plan)))}
         />
       </div>

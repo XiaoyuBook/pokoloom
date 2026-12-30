@@ -21,6 +21,9 @@ const UNKNOWN: readonly [Rgb, Rgb] = [
   [128, 135, 153],
 ];
 const CONFLICT: Rgb = [92, 26, 51];
+/** 改正过的列是深蓝色；只有默认岛数据的列在平常的颜色上加疏点。 */
+const EDITED: Rgb = [44, 62, 140];
+const PRESET_DOT: Rgb = [92, 98, 112];
 
 const mix = (a: Rgb, b: Rgb, t: number): Rgb => [
   a[0] + (b[0] - a[0]) * t,
@@ -43,6 +46,8 @@ export function paintTerrain(terrain: Terrain): Pixels {
         color = UNKNOWN[(x + z) % 4 < 2 ? 0 : 1];
       } else if (state === SURVEY.conflict) {
         color = CONFLICT;
+      } else if (state === SURVEY.edited) {
+        color = EDITED;
       } else if (water > ground) {
         color = water === sea ? mix(SHALLOW, SEA, Math.min(1, (sea - ground) / 4)) : SHALLOW;
       } else {
@@ -53,6 +58,7 @@ export function paintTerrain(terrain: Terrain): Pixels {
         const base = LAND[terrain.surface[i]!]!;
         color = [base[0] * light, base[1] * light, base[2] * light];
       }
+      if (state === SURVEY.preset && x % 4 === 0 && z % 4 === 0) color = mix(color, PRESET_DOT, 0.6);
       data.set([color[0], color[1], color[2], 255], i * 4);
     }
   }

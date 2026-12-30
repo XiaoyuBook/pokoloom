@@ -1,5 +1,5 @@
 import { type RefObject, useState } from "react";
-import { type EditorSession, Plan, messageOf, vec } from "../core";
+import { type EditorSession, type Field, Plan, messageOf, planOn, vec } from "../core";
 import type { AssetPack } from "../render/packLoader";
 import { useSession } from "./useSession";
 
@@ -39,19 +39,22 @@ export function NewPlanDialog({
   dialog,
   onClose,
   onCreate,
+  land,
 }: {
   session: EditorSession;
   dialog: RefObject<HTMLDialogElement | null>;
   onClose?: (() => void) | undefined;
   /** 宿主接管新建。不传时在当前会话里替换。 */
   onCreate?: ((plan: Plan) => void) | undefined;
+  /** 现在用的岛。不传时用示意小岛。 */
+  land?: Field | undefined;
 }) {
   const [blank, setBlank] = useState(false);
   const [size, setSize] = useState({ x: 24, y: 8, z: 24 });
   const [error, setError] = useState<string | null>(null);
   const { limits, catalog } = session.state.plan;
   const create = () => {
-    if (!blank) return Plan.island(catalog, limits);
+    if (!blank) return land ? planOn(catalog, land, limits) : Plan.island(catalog, limits);
     const box = { min: vec(0, 0, 0), size: vec(size.x, size.y, size.z) };
     return new Plan(catalog, box, [], undefined, limits);
   };
@@ -86,7 +89,10 @@ export function NewPlanDialog({
           try {
             const plan = create();
             if (onCreate) onCreate(plan);
-            else session.replace(plan);
+            else {
+              session.replace(plan);
+              if (land && plan.terrain === land.terrain) session.setSite(land.site);
+            }
             setError(null);
           } catch (cause) {
             e.preventDefault();
@@ -97,7 +103,9 @@ export function NewPlanDialog({
         <h3>新建规划</h3>
         <fieldset className="pl-choices">
           <legend>建在哪里</legend>
-          {ground(false, "示意小岛", "有草地、沙滩、树林和石山，地形只作参考")}
+          {land
+            ? ground(false, land.name, "初始地形，加上你自己扫描和改正过的地方")
+            : ground(false, "示意小岛", "有草地、沙滩、树林和石山，地形只作参考")}
           {ground(true, "空白平台", "一块平地，大小自己定")}
         </fieldset>
         {blank && (

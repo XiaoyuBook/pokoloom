@@ -113,7 +113,7 @@ pub struct IslandMap {
     pub objects: Vec<Object>,
 }
 
-fn split(p: Pos) -> ((i32, i32), usize) {
+pub(crate) fn split(p: Pos) -> ((i32, i32), usize) {
     let key = (p.east.div_euclid(CHUNK), p.south.div_euclid(CHUNK));
     let i = p.south.rem_euclid(CHUNK) * CHUNK + p.east.rem_euclid(CHUNK);
     (key, i as usize)
@@ -276,6 +276,20 @@ impl IslandMap {
                 reading,
                 date,
                 manual: true,
+            },
+        )
+    }
+
+    /// 程序搭或拆了这一格，并且已经看画面核对过：直接换成新读数，不与旧读数标矛盾，
+    /// 人工改正也随之作废。结果是普通的扫描读数，以后扫描照常核对它。
+    /// 没有核对过的不要写进来。
+    pub fn record_work(&mut self, p: Pos, reading: Reading, date: Date) -> bool {
+        self.put(
+            p,
+            Cell::Seen {
+                reading,
+                date,
+                manual: false,
             },
         )
     }

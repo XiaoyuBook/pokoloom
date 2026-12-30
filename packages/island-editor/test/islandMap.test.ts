@@ -52,7 +52,7 @@ describe("整岛模型文件", () => {
     const { terrain, count } = island;
     expect([terrain.width, terrain.depth]).toEqual([128, 128]);
     // 模拟扫描自己报的数：看清 14613，未知 1613，矛盾 158。
-    expect(count).toEqual({ cells: 16384, clear: 14613, unknown: 1613, conflict: 158 });
+    expect(count).toEqual({ cells: 16384, clear: 14613, edited: 0, preset: 0, unknown: 1613, conflict: 158 });
     expect(surveyCount(terrain)).toEqual(count);
     expect(island.conflicts).toHaveLength(158);
     // 宝可梦中心在原点，向东是 x，向南是 z。
@@ -200,6 +200,8 @@ describe("几百格见方的岛", () => {
     expect(wide.count).toEqual({
       cells: 384 * 384,
       clear: clear * 9,
+      edited: 0,
+      preset: 0,
       unknown: unknown * 9,
       conflict: conflict * 9,
     });

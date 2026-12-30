@@ -1,6 +1,6 @@
 import { useMemo, useRef } from "react";
-import { type EditorSession, surveyCount } from "../core";
-import { markSpots } from "../render/world/SurveyMarks";
+import { type EditorSession, SURVEY, surveyCount } from "../core";
+import { changeSpots, markSpots } from "../render/world/SurveyMarks";
 import { useSession } from "./useSession";
 
 const share = (part: number, all: number) => {
@@ -10,8 +10,8 @@ const share = (part: number, all: number) => {
 };
 
 /**
- * 扫描得到的地形上，看清、未知、矛盾各占多少。在地块里时只算这一块。
- * 色块上的图案与画面里的一致：未知是斜条纹，矛盾是叉；文字和数字也各自写明，不靠颜色辨认。
+ * 地形的数据从哪来、各占多少。在地块里时只算这一块。没有默认岛或没改正过时，不列那一项。
+ * 色块上的图案与画面里的一致：默认是圆点，改正过的是方框，未知是斜条纹，矛盾是叉；文字和数字也各自写明，不靠颜色辨认。
  */
 export function SurveyLegend({
   session,
@@ -25,20 +25,34 @@ export function SurveyLegend({
   const { terrain } = plan;
   const count = useMemo(() => surveyCount(terrain, plot), [terrain, plot]);
   const spots = useMemo(() => markSpots(terrain), [terrain]);
+  const changes = useMemo(() => changeSpots(terrain), [terrain]);
   const next = useRef(0);
+  const nextChange = useRef(0);
   if (!count) return null;
   const { min } = plan.bounds;
-  const visitNext = () => {
-    const spot = spots[next.current++ % spots.length]!;
+  const visitNext = (list: readonly { x: number; z: number }[], turn: { current: number }) => {
+    const spot = list[turn.current++ % list.length]!;
     onVisit(min.x + spot.x + 0.5, min.z + spot.z + 0.5);
   };
   return (
     <div className="pl-group pl-survey pl-num" role="group" aria-label="勘测状态">
       <span className="pl-survey-scope">{plot && session.hasOverview ? "这块地" : "全岛"}</span>
-      <span title="扫描时看清了、可以照着规划的格子">
+      {terrain.survey?.includes(SURVEY.preset) && (
+        <span title="随软件带的初始地形，大家一样。你岛上是不是还这样，没有核实过">
+          <i className="pl-swatch pl-swatch-preset" />
+          默认 {share(count.preset, count.cells)}
+        </span>
+      )}
+      <span title="在你岛上扫描时看清了的格子">
         <i className="pl-swatch pl-swatch-clear" />
-        看清 {share(count.clear, count.cells)}
+        扫描看清 {share(count.clear, count.cells)}
       </span>
+      {terrain.survey?.includes(SURVEY.edited) && (
+        <span title="你自己改正过的格子，扫描不会再改它">
+          <i className="pl-swatch pl-swatch-edited" />
+          改过 {count.edited} 格
+        </span>
+      )}
       <span title="没扫到或没看清的格子。不要当成空地">
         <i className="pl-swatch pl-swatch-unknown" />
         未知 {share(count.unknown, count.cells)}
@@ -52,9 +66,19 @@ export function SurveyLegend({
           type="button"
           className="pl-button"
           title={`全岛共有 ${spots.length} 处矛盾，逐处去看`}
-          onClick={visitNext}
+          onClick={() => visitNext(spots, next)}
         >
           下一处矛盾
+        </button>
+      )}
+      {changes.length > 0 && (
+        <button
+          type="button"
+          className="pl-button"
+          title={`全岛有 ${terrain.changes.length} 格与初始地形不同，逐处去看`}
+          onClick={() => visitNext(changes, nextChange)}
+        >
+          下一处改动
         </button>
       )}
     </div>

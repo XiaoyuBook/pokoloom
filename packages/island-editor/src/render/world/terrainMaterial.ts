@@ -37,7 +37,8 @@ export function surveyTexture(terrain: Terrain): DataTexture {
 }
 
 /**
- * 勘测状态画在地面上的图案，不只靠颜色区分：未知是灰底斜条纹，矛盾是深色底上的叉。
+ * 勘测状态画在地面上的图案，不只靠颜色区分：未知是灰底斜条纹，矛盾是深色底上的叉，
+ * 只有默认岛数据的是平常的地面上加圆点，改正过的每格有一圈深色方框。
  * 图案按世界坐标画，离得远时条纹自动变宽，缩到全岛也看得出哪一片是未知。
  */
 export const SURVEY_FRAGMENT = /* glsl */ `
@@ -51,8 +52,25 @@ export const SURVEY_FRAGMENT = /* glsl */ `
   }
   vec3 surveyMark(vec3 color, vec2 column, vec2 at, bool flatTop) {
     int state = surveyAt(column);
-    if (state == 0) return color;
+    if (state == 0 || state == 5) return color;
     float px = max(max(length(dFdx(at)), length(dFdy(at))), 1e-4);
+    if (state == 3) {
+      if (!flatTop) return color;
+      // 圆点的直径至少三个像素，离得远时变稀，不会糊成一片。
+      float period = exp2(ceil(log2(max(1.0, px * 8.0))));
+      float away = length(fract(at / period) - 0.5) * period;
+      float mark = 1.0 - smoothstep(period * 0.17, period * 0.17 + px * 1.5, away);
+      return mix(color, vec3(0.2, 0.23, 0.3), mark * 0.55);
+    }
+    if (state == 4) {
+      vec3 ink = vec3(0.1, 0.16, 0.45);
+      if (!flatTop) return color;
+      vec2 e = min(fract(at), 1.0 - fract(at));
+      float rim = min(e.x, e.y);
+      float frame = smoothstep(0.08, 0.08 + px, rim) * (1.0 - smoothstep(0.2, 0.2 + px, rim));
+      // 一格不足几个像素时框画不出来，整格换成深色。
+      return mix(color, ink, mix(frame, 0.8, smoothstep(0.15, 0.3, px)));
+    }
     if (state == 1) {
       vec3 paper = vec3(0.78, 0.8, 0.84);
       if (!flatTop) return paper * 0.9;

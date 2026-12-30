@@ -1,12 +1,65 @@
-//! 岛模型文件的小工具：导入场地、合并、看覆盖情况。
-use island_map::{Date, IslandMap, export_field, import_field};
-use std::{env, fs, process::ExitCode};
+//! 岛模型文件的小工具：导入场地、合并、看覆盖情况，以及把扫描总图转成默认岛。
+use island_map::{
+    BaseIsland, Date, Island, IslandMap, Surface, export_field, import_field, import_survey,
+    read_exclusions,
+};
+use std::{collections::BTreeMap, env, fs, process::ExitCode};
 
 const USAGE: &str = "用法：
   pokoloom-island import-field <场地.json> <日期 YYYY-MM-DD> <输出.json> [--manual]
   pokoloom-island export-field <岛.json> <输出.json>
   pokoloom-island merge <原有.json> <新扫.json> <输出.json>
-  pokoloom-island stats <岛.json>";
+  pokoloom-island stats <岛.json>
+  pokoloom-island import-default <总图.csv> <默认岛.json> [--exclude <排除区.csv>]... [--surface <说法>=<g|p|w|s|r|o>]... [--name <名称>]
+  pokoloom-island diff <默认岛.json> <我的岛.json>";
+
+/// 总图转默认岛，返回说明。出错时不写任何文件。
+fn import_default(csv: &str, out: &str, options: &[&String]) -> Result<(), String> {
+    let read = |path: &str| fs::read_to_string(path).map_err(|e| format!("读不了 {path}：{e}"));
+    let (mut areas, mut words, mut name) = (Vec::new(), BTreeMap::new(), "默认岛".to_owned());
+    for pair in options.chunks(2) {
+        match pair {
+            [flag, path] if *flag == "--exclude" => areas.extend(read_exclusions(&read(path)?)?),
+            [flag, rule] if *flag == "--surface" => {
+                let (word, letter) = rule.split_once('=').ok_or(USAGE)?;
+                let mut letters = letter.chars();
+                let surface = letters
+                    .next()
+                    .and_then(Surface::from_letter)
+                    .filter(|_| letters.next().is_none())
+                    .ok_or(USAGE)?;
+                words.insert(word.trim().to_owned(), surface);
+            }
+            [flag, text] if *flag == "--name" => name.clone_from(text),
+            _ => return Err(USAGE.into()),
+        }
+    }
+    let (island, report) = import_survey(&read(csv)?, &name, &areas, &words)?;
+    fs::write(out, island.to_json()).map_err(|e| format!("写不了 {out}：{e}"))?;
+    for (state, count) in &report.states {
+        println!("{state} {count} 格");
+    }
+    println!("写成已知高度 {} 格", report.known);
+    if report.dropped_heights > 0 {
+        println!(
+            "{} 格不是“看清”却带着高度，高度没有采用",
+            report.dropped_heights
+        );
+    }
+    if report.no_surface > 0 {
+        println!("{} 格看清了但没写地表，记作认不出", report.no_surface);
+    }
+    for (area, count) in areas.iter().zip(&report.excluded) {
+        println!("排除区“{}”盖住 {count} 格", area.note);
+        if *count == 0 {
+            println!("  注意：一格也没盖住，核对一下坐标");
+        }
+    }
+    if !report.extra_columns.is_empty() {
+        println!("没有用到的列：{}", report.extra_columns.join("、"));
+    }
+    Ok(())
+}
 
 fn run(args: &[String]) -> Result<(), String> {
     let read = |path: &String| fs::read_to_string(path).map_err(|e| format!("读不了 {path}：{e}"));
@@ -56,6 +109,24 @@ fn run(args: &[String]) -> Result<(), String> {
                 println!(
                     "范围：东 {}..{}，南 {}..{}",
                     lo.east, hi.east, lo.south, hi.south
+                );
+            }
+            Ok(())
+        }
+        [cmd, csv, out, options @ ..] if *cmd == "import-default" => {
+            import_default(csv, out, options)
+        }
+        [cmd, base, mine] if *cmd == "diff" => {
+            let island = Island::new(
+                BaseIsland::from_json(&read(base)?)?,
+                IslandMap::from_json(&read(mine)?)?,
+            );
+            let changed = island.differences();
+            println!("与默认岛不同 {} 格", changed.len());
+            for d in changed {
+                println!(
+                    "  东 {} 南 {}：{:?} → {:?}",
+                    d.pos.east, d.pos.south, d.default, d.mine
                 );
             }
             Ok(())
