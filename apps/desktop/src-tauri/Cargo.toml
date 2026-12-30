@@ -34,6 +34,7 @@ tauri-build = "2"
 
 [dependencies]
 input_port = { path = "../../../crates/input_port" }
+island_map = { path = "../../../crates/island_map" }
 loom_core = { path = "../../../crates/loom_core" }
 pc_input = { path = "../../../crates/pc_input" }
 serde = { version = "1", features = ["derive"] }

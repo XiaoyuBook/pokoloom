@@ -1,6 +1,6 @@
 /** 前端调用桌面后端的唯一入口。实验性接口，见 `types.ts`。 */
 import { invoke, isTauri } from "@tauri-apps/api/core";
-import type { FileKind, OpenOutcome, Restored, SaveOutcome, Snapshot } from "./types";
+import type { FileKind, IslandOutcome, OpenOutcome, Restored, SaveOutcome, Snapshot } from "./types";
 
 export type * from "./types";
 export { DEVICES, DeviceController, beginModalRest, endModalRest } from "./controller";
@@ -27,6 +27,15 @@ export const closeBlueprint = (): Promise<Snapshot> => invoke("close_blueprint")
 
 /** 由 Rust 端校验、选位置并写入。成功后，写入的文件就是当前蓝图。 */
 export const saveBlueprint = (text: string): Promise<SaveOutcome> => invoke("save_blueprint", { text });
+
+/** 用户自己的岛数据，盖在默认岛上面。 */
+export const readMyIsland = (): Promise<IslandOutcome> => invoke("read_my_island");
+
+/** 选一份扫描结果并进用户自己的岛数据。 */
+export const addIslandScan = (): Promise<IslandOutcome> => invoke("add_island_scan");
+
+/** 清空用户自己的岛数据，回到默认岛。原来的文件在本机改名留底。 */
+export const clearMyIsland = (): Promise<IslandOutcome> => invoke("clear_my_island");
 
 /** 页面加载或刷新后向后端申请新的关闭保护会话编号。 */
 export const beginCloseSession = (): Promise<number> => invoke("begin_close_session");

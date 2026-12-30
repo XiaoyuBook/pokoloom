@@ -21,6 +21,12 @@ import mismatched from "./api/fixtures/mismatched-blueprint.json";
 import padViews from "./api/fixtures/pad.json";
 import unchecked from "./api/fixtures/unchecked.json";
 import { ROUTES, href } from "./routes";
+import presetFile from "../../../crates/island_map/tests/data/base.json?raw";
+import mineFile from "../../../crates/island_map/tests/data/mine.json?raw";
+
+// 随软件发布的默认岛会随扫描进度更换，测试里另给一份，不受它影响。
+const shipped = vi.hoisted(() => ({ load: async (): Promise<string | null> => null }));
+vi.mock("./preset", () => ({ loadPreset: () => shipped.load() }));
 
 const GROUND = snapshot(ground, groundFile);
 const FURNITURE = snapshot(furniture, furnitureFile);
@@ -44,6 +50,7 @@ function desktop(start: Snapshot, replies: Record<string, Reply> = {}) {
     calls.push([command, known]);
     if (command === "get_snapshot" && !replies[command]) return start;
     if (command === "restore_recent" && !replies[command]) return { catalog: false, pack: null, problems: [] };
+    if (command === "read_my_island" && !replies[command]) return { status: "loaded", island: null, added: null };
     if (command === "begin_close_session") return replies[command]?.(known) ?? ++epoch;
     if (command === "set_unsaved") return replies[command]?.(known) ?? undefined;
     if (command === "gamepad_state" && !replies[command]) return gamepadViews.idle;
@@ -60,7 +67,7 @@ function desktop(start: Snapshot, replies: Record<string, Reply> = {}) {
     if (!reply) throw new Error(`没有预期的命令 ${command}`);
     return reply(known);
   }, { shouldMockEvents: true });
-  const quiet = ["set_unsaved", "begin_close_session", "restore_recent"];
+  const quiet = ["read_my_island", "set_unsaved", "begin_close_session", "restore_recent"];
   const files = (name: string) =>
     !quiet.includes(name) && !/^(gamepad|pad|capture)_/.test(name) && !name.startsWith("plugin:event");
   return { calls, names: () => calls.map(([name]) => name).filter(files) };
@@ -90,6 +97,7 @@ beforeEach(() => {
   vi.stubGlobal("scrollTo", () => {});
   vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
   localStorage.clear();
+  shipped.load = async () => null;
   // jsdom 没有 WebGL。
   vi.spyOn(console, "error").mockImplementation(() => {});
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
@@ -948,6 +956,130 @@ describe("岛屿沙盘", () => {
     await click("新建规划");
     await waitFor(() => expect(pieces()).toContain("0 个物件，范围 160×64×160"));
     expect(names().at(-1)).toBe("close_blueprint");
+  });
+
+  describe("默认岛与自己的扫描数据", () => {
+    const loaded = (island: string | null, added: unknown = null) => ({ status: "loaded", island, added });
+    const start = blank();
+    const terrain = () => screen.getByText(/^沙盘地形：/).textContent;
+    const empty = JSON.stringify({ ...JSON.parse(presetFile), layers: [{ id: "open-air", chunks: [] }] });
+    // 样本岛占一格宽两个块，见 crates/island_map/tests/data。
+    const SAMPLE = /0 个物件，范围 \d+×\d+×\d+/;
+    const DEMO = "0 个物件，范围 160×64×160";
+
+    it("没有用户数据时打开默认岛，不再是示意小岛", async () => {
+      shipped.load = async () => presetFile;
+      desktop(start);
+      await show("island");
+      await waitFor(() => expect(pieces()).toMatch(SAMPLE));
+      expect(pieces()).not.toContain(DEMO);
+      expect(terrain()).toBe("沙盘地形：默认岛");
+      expect(screen.queryByRole("button", { name: "清空扫描数据" })).toBeNull();
+    });
+
+    it.each([
+      ["缺失", async () => null, /软件里缺少默认岛文件/],
+      ["不是 JSON", async () => "{坏", /默认岛文件已损坏/],
+      ["错拿成用户的岛", async () => mineFile, /默认岛文件已损坏/],
+      ["读取出错", async () => Promise.reject(new Error("载入失败")), /默认岛文件已损坏/],
+      ["还没有数据", async () => empty, /还没有带上默认岛的数据/],
+    ])("默认岛%s时说明情况，改用示意小岛", async (_, load, text) => {
+      shipped.load = load;
+      desktop(start);
+      await show("island");
+      await waitFor(() => expect(pieces()).toContain(DEMO));
+      expect(screen.getByText(text)).toBeTruthy();
+      expect(document.body.textContent).toContain("示意小岛，不是真实地形");
+    });
+
+    it("默认岛坏了也不影响用户自己的数据", async () => {
+      shipped.load = async () => "{坏";
+      desktop(start, { read_my_island: () => loaded(mineFile) });
+      await show("island");
+      await waitFor(() => expect(pieces()).toMatch(SAMPLE));
+      expect(pieces()).not.toContain(DEMO);
+      expect(terrain()).toBe("沙盘地形：你的扫描数据");
+      expect(document.body.textContent).toContain("现在只显示你自己的扫描数据");
+    });
+
+    it.each([
+      ["后端读不出", () => ({ status: "failed", failure: { fileName: "my-island.json", code: "my_island_invalid", detail: "x" } })],
+      ["内容不对", () => loaded("{}")],
+    ])("用户数据%s时说明原因，仍显示默认岛，并可以清空", async (_, reply) => {
+      shipped.load = async () => presetFile;
+      desktop(start, { read_my_island: reply });
+      await show("island");
+      await waitFor(() => expect(pieces()).toMatch(SAMPLE));
+      expect(screen.getByText("本机保存的扫描数据读不出来")).toBeTruthy();
+      expect(terrain()).toBe("沙盘地形：默认岛");
+      expect(screen.getByRole("button", { name: "清空扫描数据" })).toBeTruthy();
+    });
+
+    it("读取命令没有执行成功时照常打开", async () => {
+      desktop(start, {
+        read_my_island: () => {
+          throw new Error("boom");
+        },
+      });
+      await show("island");
+      await waitFor(() => expect(pieces()).toContain(DEMO));
+      expect(screen.getByText("桌面后端没有响应")).toBeTruthy();
+    });
+
+    it("导入后盖在默认岛上，清空要再确认一次，之后回到默认岛", async () => {
+      shipped.load = async () => presetFile;
+      const added = { filled: 9, confirmed: 0, conflicts: 1, keptCorrections: 2 };
+      const { names } = desktop(start, {
+        add_island_scan: () => loaded(mineFile, added),
+        clear_my_island: () => loaded(null),
+      });
+      await show("island");
+      await waitFor(() => expect(pieces()).toMatch(SAMPLE));
+      await click("导入扫描结果");
+      expect(await screen.findByText(/新看清 9 格.*前后矛盾 1 格；2 格与你改正过的不符/)).toBeTruthy();
+      expect(terrain()).toBe("沙盘地形：默认岛，加上你的扫描数据");
+      await click("清空扫描数据");
+      expect(names()).not.toContain("clear_my_island");
+      await click("返回");
+      await click("清空扫描数据");
+      await click("确定清空");
+      await waitFor(() => expect(terrain()).toBe("沙盘地形：默认岛"));
+      expect(names().filter((n) => n.endsWith("_my_island"))).toEqual(["clear_my_island"]);
+    });
+
+    it("导入不成时原来的都不变", async () => {
+      shipped.load = async () => presetFile;
+      const failure = { fileName: "总图.csv", code: "island_invalid", detail: "x" };
+      const { names } = desktop(start, { add_island_scan: () => ({ status: "failed", failure }) });
+      await show("island");
+      await click("导入扫描结果");
+      expect(await screen.findByText("这不是能用的扫描结果")).toBeTruthy();
+      expect(document.body.textContent).toContain("你的扫描数据没有改动");
+      expect(terrain()).toBe("沙盘地形：默认岛");
+      expect(names()).toEqual(["get_snapshot", "add_island_scan"]);
+    });
+
+    it("换地形前先问未保存的改动", async () => {
+      const { names } = desktop(FURNITURE, { add_island_scan: () => loaded(mineFile) });
+      await show("island");
+      await edit();
+      await click("导入扫描结果");
+      expect(dialog()).toBeTruthy();
+      await click("返回");
+      expect(names()).not.toContain("add_island_scan");
+      expect(screen.getByText("有未保存的改动")).toBeTruthy();
+    });
+
+    it("新建规划用的是现在的岛", async () => {
+      shipped.load = async () => presetFile;
+      desktop(FURNITURE, { close_blueprint: () => start });
+      await show("island");
+      await waitFor(() => expect(editor()).toBeTruthy());
+      fireEvent.submit(document.querySelector(".pl-dialog form")!);
+      await screen.findByText("新规划");
+      expect(pieces()).toMatch(SAMPLE);
+      expect(pieces()).not.toContain(DEMO);
+    });
   });
 
   it("没有素材目录时引导先打开", async () => {

@@ -1,0 +1,12 @@
+{
+  "format": "pokoloom-default-island",
+  "format_version": "0.1",
+  "name": "默认岛",
+  "chunk_size": 32,
+  "layers": [
+    {
+      "id": "open-air",
+      "chunks": []
+    }
+  ]
+}

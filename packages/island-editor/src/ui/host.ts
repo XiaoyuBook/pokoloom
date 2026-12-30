@@ -1,4 +1,4 @@
-import type { AssetPackSource, Plan } from "../core";
+import type { AssetPackSource, Field, Plan } from "../core";
 import { filesSource } from "../render/packLoader";
 
 /**
@@ -9,6 +9,8 @@ export interface EditorHost {
   openBlueprint(): Promise<string | null>;
   saveBlueprint(json: string): Promise<boolean>;
   openAssetPack(): Promise<AssetPackSource | null>;
+  /** 现在用的岛（默认岛加上用户自己的数据）。提供后，新建时用它代替示意小岛。 */
+  land?: Field | undefined;
   /** 提供后，新建的规划交给宿主处理；否则在当前会话里替换，可以撤销。 */
   newPlan?(plan: Plan): Promise<void>;
   /**

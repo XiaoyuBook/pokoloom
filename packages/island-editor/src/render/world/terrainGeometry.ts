@@ -83,11 +83,20 @@ function grow<T extends Float32Array | Int8Array | Uint8Array | Uint32Array>(old
   return next;
 }
 
-/** 把地形切成若干块，每块一个几何体，便于剔除画面外的部分。 */
-export function terrainGeometries(terrain: Terrain): BufferGeometry[] {
+/** 列数超过它的地形不做圆角：几百格见方的岛，圆角要多出几倍的三角形，远看又看不出来。 */
+export const PLAIN_COLUMNS = 40_000;
+
+/**
+ * 把地形切成若干块，每块一个几何体，便于剔除画面外的部分。
+ * `plain` 为真时每列只画一个顶面、每个外露的侧面只画一个面，不做圆角。
+ */
+export function terrainGeometries(
+  terrain: Terrain,
+  plain = terrain.width * terrain.depth > PLAIN_COLUMNS,
+): BufferGeometry[] {
   const { width, depth } = terrain;
   const step = Math.max(32, Math.ceil(Math.max(width, depth) / 8));
-  const mesher = new Mesher(terrain);
+  const mesher = new Mesher(terrain, plain);
   const chunks: BufferGeometry[] = [];
   for (let z = 0; z < depth; z += step) {
     for (let x = 0; x < width; x += step) {
@@ -128,7 +137,10 @@ class Mesher {
   #out = new Vertices();
   readonly #valley: Uint8Array;
 
-  constructor(readonly terrain: Terrain) {
+  constructor(
+    readonly terrain: Terrain,
+    readonly plain = false,
+  ) {
     this.#valley = valleys(terrain);
   }
 
@@ -199,12 +211,34 @@ class Mesher {
   #column(x: number, z: number): void {
     const { terrain: t } = this;
     const y = this.#begin(x, z);
+    if (this.plain) return this.#block(x, y, z);
     if (!this.#sunken(y)) this.#cap(x, y, z);
     for (const [dx, dz] of SIDES) {
       const below = t.height(x + dx, z + dz);
       for (let level = Math.max(below, t.sea - 4); level < y; level++) {
         this.#wall(x, level, z, dx, dz, below, y);
       }
+    }
+  }
+
+  /** 不做圆角的一列：一个顶面，每个外露的侧面从上到下一个面。 */
+  #block(x: number, y: number, z: number): void {
+    const { terrain: t } = this;
+    const out = this.#out;
+    const valley = this.#valley[z * t.width + x]!;
+    if (!this.#sunken(y)) {
+      const v = (px: number, pz: number) => out.vertex(px, y, pz, 0, 1, 0, 255, valley);
+      out.quad(v(x, z), v(x, z + 1), v(x + 1, z + 1), v(x + 1, z));
+    }
+    for (const [dx, dz] of SIDES) {
+      const low = Math.max(t.height(x + dx, z + dz), t.sea - 4);
+      if (low >= y) continue;
+      const [rx, rz] = [dz, -dx];
+      const [ox, oz] = [x + 0.5 + dx / 2 - rx / 2, z + 0.5 + dz / 2 - rz / 2];
+      // 墙脚略暗，看得出高低。
+      const v = (u: number, py: number, shade: number) =>
+        out.vertex(ox + rx * u, py, oz + rz * u, dx, 0, dz, shade, valley);
+      out.quad(v(0, low, SHADE[1]), v(1, low, SHADE[1]), v(1, y, 255), v(0, y, 255));
     }
   }
 

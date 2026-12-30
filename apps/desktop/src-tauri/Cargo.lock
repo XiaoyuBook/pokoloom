@@ -1494,6 +1494,14 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "007d6e6b91097094791302ccc6cd0588e0700ddac5c6829035bcd71eff4dc433"
 
 [[package]]
+name = "island_map"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "itoa"
 version = "1.0.19"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2287,6 +2295,7 @@ name = "pokoloom_desktop"
 version = "0.1.0"
 dependencies = [
  "input_port",
+ "island_map",
  "loom_core",
  "pc_input",
  "rfd",

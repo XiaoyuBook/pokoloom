@@ -1,0 +1,102 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "PokoLoom Island",
+  "description": "整座岛的格子模型。坐标以宝可梦中心地面为原点，east 向东、south 向南，高度以该处地面为 0。跨字段的一致性（各层未知格一致、矛盾格与 conflicts 一一对应、日期下标不越界）由读入程序核对，见 docs/island-schema.md。",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["format", "format_version", "name", "chunk_size", "dates", "chunks", "sites", "objects"],
+  "properties": {
+    "format": { "const": "pokoloom-island" },
+    "format_version": { "const": "0.1" },
+    "name": { "type": "string" },
+    "chunk_size": { "const": 32 },
+    "dates": {
+      "type": "array",
+      "items": { "type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$" }
+    },
+    "chunks": { "type": "array", "items": { "$ref": "#/$defs/chunk" } },
+    "sites": { "type": "array", "items": { "$ref": "#/$defs/site" } },
+    "objects": { "type": "array", "items": { "$ref": "#/$defs/object" } }
+  },
+  "$defs": {
+    "coord": { "type": "integer", "minimum": -1000000, "maximum": 1000000 },
+    "height": { "type": "integer", "minimum": -1000, "maximum": 1000 },
+    "date_index": { "type": "integer", "minimum": 0 },
+    "chunk": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["east", "south", "state", "surface", "occupied", "height", "date", "conflicts"],
+      "properties": {
+        "east": { "$ref": "#/$defs/coord", "multipleOf": 32 },
+        "south": { "$ref": "#/$defs/coord", "multipleOf": 32 },
+        "state": { "$ref": "#/$defs/rows", "items": { "pattern": "^[?ucmx]{32}$" } },
+        "surface": { "$ref": "#/$defs/rows", "items": { "pattern": "^[?gpwsro]{32}$" } },
+        "occupied": { "$ref": "#/$defs/rows", "items": { "pattern": "^[?.#]{32}$" } },
+        "height": {
+          "$ref": "#/$defs/rows",
+          "items": {
+            "type": "array",
+            "minItems": 32,
+            "maxItems": 32,
+            "items": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/height" }] }
+          }
+        },
+        "date": {
+          "$ref": "#/$defs/rows",
+          "items": {
+            "type": "array",
+            "minItems": 32,
+            "maxItems": 32,
+            "items": { "anyOf": [{ "type": "null" }, { "$ref": "#/$defs/date_index" }] }
+          }
+        },
+        "conflicts": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["east", "south", "height", "surface", "occupied", "date"],
+            "properties": {
+              "east": { "$ref": "#/$defs/coord" },
+              "south": { "$ref": "#/$defs/coord" },
+              "height": { "$ref": "#/$defs/height" },
+              "surface": { "type": "string", "pattern": "^[gpwsro]$" },
+              "occupied": { "type": "boolean" },
+              "date": { "$ref": "#/$defs/date_index" }
+            }
+          }
+        }
+      }
+    },
+    "rows": { "type": "array", "minItems": 32, "maxItems": 32 },
+    "site": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "anchor_name", "anchor_east", "anchor_south", "origin_x", "origin_z", "width", "depth", "clear_layers"],
+      "properties": {
+        "name": { "type": "string" },
+        "anchor_name": { "type": "string" },
+        "anchor_east": { "$ref": "#/$defs/coord" },
+        "anchor_south": { "$ref": "#/$defs/coord" },
+        "anchor_note": { "type": "string" },
+        "origin_x": { "$ref": "#/$defs/coord" },
+        "origin_z": { "$ref": "#/$defs/coord" },
+        "width": { "type": "integer", "minimum": 1, "maximum": 1000000 },
+        "depth": { "type": "integer", "minimum": 1, "maximum": 1000000 },
+        "clear_layers": { "type": "integer", "minimum": 0 }
+      }
+    },
+    "object": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["name", "east", "south", "width", "depth"],
+      "properties": {
+        "name": { "type": "string" },
+        "east": { "$ref": "#/$defs/coord" },
+        "south": { "$ref": "#/$defs/coord" },
+        "width": { "type": "integer", "minimum": 1, "maximum": 1000000 },
+        "depth": { "type": "integer", "minimum": 1, "maximum": 1000000 }
+      }
+    }
+  }
+}

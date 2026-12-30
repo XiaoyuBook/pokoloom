@@ -7,6 +7,7 @@ pub mod capture;
 pub mod close;
 pub mod error_codes;
 pub mod gamepad;
+pub mod island;
 pub mod pad;
 pub mod placement;
 pub mod recent;

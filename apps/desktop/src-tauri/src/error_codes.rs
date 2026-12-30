@@ -99,6 +99,12 @@ pub const CAPTURE_ISSUE_CODES: &[&str] = &[
     "capture_internal",
 ];
 
+/// 用户自己的岛数据产生的错误码，与前端 `messages.ts` 严格对齐。
+pub const ISLAND_ISSUE_CODES: &[&str] = &[
+    crate::island::ISLAND_INVALID,
+    crate::island::MY_ISLAND_INVALID,
+];
+
 pub const ISSUE_CODES: &[&str] = IssueCode::strings();
 pub const LIMIT_CODES: &[&str] = LimitCode::strings();
 
@@ -109,11 +115,15 @@ pub struct ErrorCodes {
 }
 pub fn all() -> ErrorCodes {
     let mut issues = Vec::with_capacity(
-        ISSUE_CODES.len() + GAMEPAD_ISSUE_CODES.len() + CAPTURE_ISSUE_CODES.len(),
+        ISSUE_CODES.len()
+            + GAMEPAD_ISSUE_CODES.len()
+            + CAPTURE_ISSUE_CODES.len()
+            + ISLAND_ISSUE_CODES.len(),
     );
     issues.extend_from_slice(ISSUE_CODES);
     issues.extend_from_slice(GAMEPAD_ISSUE_CODES);
     issues.extend_from_slice(CAPTURE_ISSUE_CODES);
+    issues.extend_from_slice(ISLAND_ISSUE_CODES);
     ErrorCodes {
         issues,
         limits: LIMIT_CODES,

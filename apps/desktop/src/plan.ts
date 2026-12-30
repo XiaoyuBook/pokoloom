@@ -1,4 +1,5 @@
 import { EditorSession, Plan, messageOf, readBlueprint, readCatalog } from "@pokoloom/island-editor/core";
+import type { Field } from "@pokoloom/island-editor/core";
 import type { EditorSource } from "./api";
 
 export interface EditorState {
@@ -8,16 +9,26 @@ export interface EditorState {
   blocked: string | null;
 }
 
-/** 用当前打开的目录和蓝图建立编辑会话。没有蓝图时在示意小岛上从头规划。 */
-export function startEditing({ catalog, blueprint }: EditorSource): EditorState {
+/**
+ * 用当前打开的目录和蓝图建立编辑会话。`land` 是现在用的岛，没有蓝图时在它上面从头规划；
+ * 没有岛可用时换成示意小岛。
+ */
+export function startEditing({ catalog, blueprint }: EditorSource, land: Field | null = null): EditorState {
   if (!catalog) return { session: null, blocked: null };
   try {
     const known = readCatalog(catalog);
-    const session = blueprint
-      ? new EditorSession(Plan.fromBlueprint(readBlueprint(blueprint), known))
-      : EditorSession.island(known);
-    return { session, blocked: null };
+    if (blueprint) {
+      return editPlan(Plan.fromBlueprint(readBlueprint(blueprint), known, undefined, land?.terrain ?? null), land);
+    }
+    return { session: land ? EditorSession.field(known, land) : EditorSession.island(known), blocked: null };
   } catch (cause) {
     return { session: null, blocked: messageOf(cause) };
   }
+}
+
+/** 编辑一份已有的规划。它就在现在用的岛上时，带上自己扫描过的现场情况。 */
+export function editPlan(plan: Plan, land: Field | null): EditorState {
+  const session = new EditorSession(plan);
+  if (land && plan.terrain === land.terrain) session.setSite(land.site);
+  return { session, blocked: null };
 }

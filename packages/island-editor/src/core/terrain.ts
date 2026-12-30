@@ -3,6 +3,16 @@ import { type Box, type Vec3, contains, vec } from "./geometry";
 /** 每列最上面一格的材质。 */
 export const SURFACE = { turf: 0, sand: 1, soil: 2, rock: 3, path: 4 } as const;
 
+/**
+ * 每列的勘测状态，也说明数据从哪来。只有从扫描得到的地形才有。
+ * `clear` 本人扫描看清；`edited` 本人改正过；`preset` 只有随软件带的默认岛数据，没有核实过；
+ * `unknown` 没有读数；`conflict` 前后读数矛盾；`outside` 不属于岛。
+ */
+export const SURVEY = { clear: 0, unknown: 1, conflict: 2, preset: 3, edited: 4, outside: 5 } as const;
+
+/** 在用户自己的岛上核实过。只有默认岛数据的列不算。 */
+export const isVerified = (state: number): boolean => state === SURVEY.clear || state === SURVEY.edited;
+
 export type DecorKind = "tree" | "palm" | "bush" | "flower" | "tuft" | "rock" | "lily" | "reed";
 
 /** 地形上的草木石头。只作装饰，规划物件占了它的位置时不再显示。 */
@@ -40,6 +50,12 @@ export interface TerrainData {
   readonly floor: number;
   readonly places: readonly Place[];
   readonly decor: readonly Decor[];
+  /** 每列的勘测状态（`SURVEY`），下标同 `ground`。示意地形和空白平台不填。 */
+  readonly survey?: Uint8Array;
+  /** 本人的岛与默认岛不同的列。 */
+  readonly changes?: readonly { readonly x: number; readonly z: number }[];
+  /** 宝可梦中心门前的地面在哪一格。有它时，规划以这里为定位点，存成蓝图再打开仍对得上。 */
+  readonly origin?: Vec3;
 }
 
 /**
@@ -57,6 +73,9 @@ export class Terrain {
   readonly floor: number;
   readonly places: readonly Place[];
   readonly decor: readonly Decor[];
+  readonly survey: Uint8Array | null;
+  readonly changes: readonly { readonly x: number; readonly z: number }[];
+  readonly origin: Vec3 | null;
   /** 最高的地面，用来跳过不可能相交的检查。 */
   readonly peak: number;
 
@@ -71,6 +90,9 @@ export class Terrain {
     this.floor = data.floor;
     this.places = data.places;
     this.decor = data.decor;
+    this.survey = data.survey ?? null;
+    this.changes = data.changes ?? [];
+    this.origin = data.origin ?? null;
     this.peak = data.ground.reduce((a, b) => Math.max(a, b), 0);
   }
 
@@ -96,6 +118,11 @@ export class Terrain {
   }
   height(x: number, z: number): number {
     return this.inside(x, z) ? this.ground[z * this.width + x]! : this.floor;
+  }
+  /** 这一列的勘测状态。没有勘测数据的地形一律算看清，范围以外算未知。 */
+  surveyAt(x: number, z: number): number {
+    if (!this.survey) return SURVEY.clear;
+    return this.inside(x, z) ? this.survey[z * this.width + x]! : SURVEY.unknown;
   }
   /** 水面高度，没有水的列返回 0。 */
   waterAt(x: number, z: number): number {
