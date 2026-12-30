@@ -1,5 +1,6 @@
 //! 用户自己的岛数据：能并入、能清空，读不出来时不覆盖、不当作没有。
 
+use island_map::{Date, IslandMap, Pos, Reading, Surface};
 use pokoloom_desktop::island::{Added, IslandOutcome, MyIsland};
 use serde_json::Value;
 use std::fs;
@@ -66,6 +67,49 @@ fn a_bad_scan_changes_nothing() {
     }
     assert_eq!(code(mine.add(&dir.path().join("没有"))), "file_not_found");
     assert_eq!(loaded(mine.read()).0, before);
+}
+
+/// 坐标或高度写错的文件并进来以后，沙盘铺不开，原有的数据也跟着打不开，所以并之前就要拒绝。
+#[test]
+fn a_scan_too_far_or_too_high_is_refused_before_it_spoils_the_rest() {
+    let dir = tempfile::tempdir().unwrap();
+    let mine = MyIsland::new(Some(dir.path().join("data")));
+    let before = loaded(mine.add(SAMPLE.as_ref())).0;
+    let scan = dir.path().join("扫描.json");
+    let one = |east: i32, south: i32, height: i16| {
+        let mut map = IslandMap::new("扫描");
+        let reading = Reading {
+            height,
+            surface: Surface::Grass,
+            occupied: false,
+        };
+        assert!(map.correct(
+            Pos::new(east, south),
+            reading,
+            Date::new(2026, 12, 30).unwrap()
+        ));
+        fs::write(&scan, map.to_json()).unwrap();
+    };
+    for (east, south, height) in [
+        (512, 0, 0),
+        (-513, 0, 0),
+        (0, 512, 0),
+        (0, -513, 0),
+        (0, 0, 101),
+        (0, 0, -101),
+    ] {
+        one(east, south, height);
+        assert_eq!(
+            code(mine.add(&scan)),
+            "island_invalid",
+            "{east} {south} {height}"
+        );
+        assert_eq!(loaded(mine.read()).0, before);
+    }
+    for (east, south, height) in [(511, -512, 100), (-512, 511, -100)] {
+        one(east, south, height);
+        assert!(loaded(mine.add(&scan)).1.is_some());
+    }
 }
 
 #[test]

@@ -3,7 +3,7 @@
 
 use crate::error_codes::DesktopIssueCode;
 use crate::workspace::{Failure, MAX_FILE_BYTES, file_name, read, replace_file};
-use island_map::IslandMap;
+use island_map::{Cell, IslandMap, Reading};
 use serde::Serialize;
 use std::fs;
 use std::io;
@@ -13,6 +13,10 @@ const FILE_NAME: &str = "my-island.json";
 /// 清空时原来的数据改成这个名字，万一清错了还找得回来。只留最近一次。
 const CLEARED_NAME: &str = "my-island.cleared.json";
 const NAME: &str = "我的岛";
+/// 离宝可梦中心最远多少格、高低最多差多少级。沙盘最多铺开 1024 格见方、上下 200 级，
+/// 超出的多半是坐标写错；并进来就连原有的数据也打不开了，所以不收。
+const FAR: i32 = 512;
+const HIGH: i16 = 100;
 
 /// 选的文件不是岛模型。
 pub const ISLAND_INVALID: &str = "island_invalid";
@@ -75,6 +79,27 @@ fn load(path: &Path, invalid: &str) -> Result<IslandMap, Failure> {
     IslandMap::from_json(&text).map_err(|detail| failure(invalid, detail))
 }
 
+/// 这份扫描结果里有没有沙盘放不下的格。
+fn check_reach(scan: &IslandMap) -> Result<(), String> {
+    let near = |v: i32| (-FAR..FAR).contains(&v);
+    let level = |r: &Reading| (-HIGH..=HIGH).contains(&r.height);
+    for (p, cell) in scan.cells() {
+        let at = format!("东 {} 南 {}", p.east, p.south);
+        if !near(p.east) || !near(p.south) {
+            return Err(format!("{at} 离宝可梦中心超过 {FAR} 格"));
+        }
+        let fits = match &cell {
+            Cell::Seen { reading, .. } => level(reading),
+            Cell::Conflict { kept, seen, .. } => level(kept) && level(seen),
+            Cell::Unseen | Cell::Unclear { .. } => true,
+        };
+        if !fits {
+            return Err(format!("{at} 的高度超出上下 {HIGH} 级"));
+        }
+    }
+    Ok(())
+}
+
 impl MyIsland {
     pub fn new(folder: Option<PathBuf>) -> Self {
         Self { folder }
@@ -106,7 +131,13 @@ impl MyIsland {
     pub fn add(&self, scan: &Path) -> IslandOutcome {
         let work = || {
             let mut map = self.map()?.unwrap_or_else(|| IslandMap::new(NAME));
-            let report = map.merge(&load(scan, ISLAND_INVALID)?);
+            let found = load(scan, ISLAND_INVALID)?;
+            check_reach(&found).map_err(|detail| Failure {
+                file_name: file_name(scan),
+                code: ISLAND_INVALID.to_owned(),
+                detail,
+            })?;
+            let report = map.merge(&found);
             let text = map.to_json();
             let missing = io::Error::from(io::ErrorKind::NotFound);
             let folder = self.folder.as_ref().ok_or(missing);

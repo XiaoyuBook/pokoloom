@@ -112,7 +112,7 @@ const ISSUES: Record<string, Message> = {
   // 岛数据
   island_invalid: {
     title: "这不是能用的扫描结果",
-    fix: "选择扫岛程序写出的岛模型文件。总图表格和默认岛文件不能在这里导入。",
+    fix: "选择扫岛程序写出的岛模型文件。总图表格和默认岛文件不能在这里导入；坐标或高度离谱的文件也不收。",
   },
   my_island_invalid: {
     title: "本机保存的扫描数据读不出来",
