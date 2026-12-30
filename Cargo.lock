@@ -266,6 +266,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "island_scan"
+version = "0.1.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "vision_ops",
+]
+
+[[package]]
 name = "island_sim"
 version = "0.1.0"
 dependencies = [
