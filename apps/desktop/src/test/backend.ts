@@ -67,6 +67,8 @@ export class FakeBackend {
         return { workspace: { catalog: null, blueprint: null }, editor: { catalog: null, blueprint: null } };
       case "restore_recent":
         return { catalog: false, blueprint: false, pack: null, problems: [] };
+      case "read_my_island":
+        return { status: "loaded", island: null, added: null };
       case "begin_close_session":
         return ++this.#closeEpoch;
       case "set_unsaved":

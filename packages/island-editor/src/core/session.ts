@@ -2,6 +2,7 @@ import { type Plot, inPlot, plotAround, plotHolds, seat, standingOn, wholePlot }
 import { groundLevel } from "./areas";
 import { parseBlueprint, writeBlueprint } from "./blueprint";
 import { type Catalog, type Placeable, nextRotation, rotationAllowed } from "./catalog";
+import type { Field } from "./field";
 import {
   type Box,
   type Rotation,
@@ -18,7 +19,7 @@ import {
   turn,
   vec,
 } from "./geometry";
-import { type Change, type Draft, type Piece, Plan, type Problem, tile } from "./plan";
+import { type Change, DEFAULT_LIMITS, type Draft, type Piece, Plan, type Problem, tile } from "./plan";
 import { SiteIndex, type SiteObservation } from "./site";
 import { starterItems } from "./starter";
 
@@ -149,6 +150,13 @@ export class EditorSession {
   /** 在示意小岛上从头开始。 */
   static island(catalog: Catalog): EditorSession {
     return new EditorSession(Plan.island(catalog));
+  }
+
+  /** 在实地量出来的一块地上从头开始。 */
+  static field(catalog: Catalog, field: Field): EditorSession {
+    const session = new EditorSession(planOn(catalog, field));
+    session.setSite(field.site);
+    return session;
   }
 
   get state(): SessionState {
@@ -749,6 +757,12 @@ export class EditorSession {
     }
     return { kind: "area", box, drafts, problems: plan.check(drafts) };
   }
+}
+
+/** 在一块量过的地上新建的空规划。地形写明了原点时，以它为定位点。 */
+export function planOn(catalog: Catalog, { size, terrain }: Field, limits = DEFAULT_LIMITS): Plan {
+  const bounds = { min: vec(0, 0, 0), size };
+  return new Plan(catalog, bounds, [], terrain.origin ?? undefined, limits, terrain);
 }
 
 const clampToPlot = (cell: Vec3, plot: Plot): Vec3 =>

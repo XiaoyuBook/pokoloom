@@ -1,4 +1,14 @@
-import { Color, type DataArrayTexture, MeshLambertMaterial } from "three";
+import {
+  Color,
+  type DataArrayTexture,
+  DataTexture,
+  MeshLambertMaterial,
+  NearestFilter,
+  RedFormat,
+  type Texture,
+  UnsignedByteType,
+} from "three";
+import type { Terrain } from "../../core";
 import { STAGE_FRAGMENT, STAGE_VERTEX, type Stage, onStage, splice } from "./stage";
 import { TILE_CELLS, tileIndex } from "./tiles";
 
@@ -11,10 +21,86 @@ const TONES = [
   ["#ebe0c8", "#faf4e4"],
 ] as const;
 
-export function terrainMaterial(stage: Stage, tiles: DataArrayTexture): MeshLambertMaterial {
+/**
+ * 每列一个像素的勘测状态图。没有勘测数据的地形给一张 1×1 的“看清”。
+ * 用完由调用方释放。
+ */
+export function surveyTexture(terrain: Terrain): DataTexture {
+  const { survey, width, depth } = terrain;
+  const texture = survey
+    ? new DataTexture(new Uint8Array(survey), width, depth, RedFormat, UnsignedByteType)
+    : new DataTexture(new Uint8Array(1), 1, 1, RedFormat, UnsignedByteType);
+  texture.minFilter = texture.magFilter = NearestFilter;
+  texture.unpackAlignment = 1;
+  texture.needsUpdate = true;
+  return texture;
+}
+
+/**
+ * 勘测状态画在地面上的图案，不只靠颜色区分：未知是灰底斜条纹，矛盾是深色底上的叉，
+ * 只有默认岛数据的是平常的地面上加圆点，改正过的每格有一圈深色方框。
+ * 图案按世界坐标画，离得远时条纹自动变宽，缩到全岛也看得出哪一片是未知。
+ */
+export const SURVEY_FRAGMENT = /* glsl */ `
+  uniform highp sampler2D survey;
+  int surveyAt(vec2 column) {
+    ivec2 size = textureSize(survey, 0);
+    if (size.x <= 1 && size.y <= 1) return 0;
+    ivec2 at = ivec2(floor(column));
+    if (at.x < 0 || at.y < 0 || at.x >= size.x || at.y >= size.y) return 1;
+    return int(texelFetch(survey, at, 0).r * 255.0 + 0.5);
+  }
+  vec3 surveyMark(vec3 color, vec2 column, vec2 at, bool flatTop) {
+    int state = surveyAt(column);
+    if (state == 0 || state == 5) return color;
+    float px = max(max(length(dFdx(at)), length(dFdy(at))), 1e-4);
+    if (state == 3) {
+      if (!flatTop) return color;
+      // 圆点的直径至少三个像素，离得远时变稀，不会糊成一片。
+      float period = exp2(ceil(log2(max(1.0, px * 8.0))));
+      float away = length(fract(at / period) - 0.5) * period;
+      float mark = 1.0 - smoothstep(period * 0.17, period * 0.17 + px * 1.5, away);
+      return mix(color, vec3(0.2, 0.23, 0.3), mark * 0.55);
+    }
+    if (state == 4) {
+      vec3 ink = vec3(0.1, 0.16, 0.45);
+      if (!flatTop) return color;
+      vec2 e = min(fract(at), 1.0 - fract(at));
+      float rim = min(e.x, e.y);
+      float frame = smoothstep(0.08, 0.08 + px, rim) * (1.0 - smoothstep(0.2, 0.2 + px, rim));
+      // 一格不足几个像素时框画不出来，整格换成深色。
+      return mix(color, ink, mix(frame, 0.8, smoothstep(0.15, 0.3, px)));
+    }
+    if (state == 1) {
+      vec3 paper = vec3(0.78, 0.8, 0.84);
+      if (!flatTop) return paper * 0.9;
+      // 条纹至少宽三个像素，周期取 1、2、4……格。
+      float period = exp2(ceil(log2(max(1.0, px * 7.0))));
+      float wave = abs(fract((at.x + at.y) / period) - 0.5) * 2.0;
+      float w = 2.0 * px / period;
+      float stripe = smoothstep(0.5 - w, 0.5 + w, wave);
+      return mix(paper, vec3(0.5, 0.53, 0.6), stripe * 0.85);
+    }
+    vec3 warn = vec3(0.36, 0.1, 0.2);
+    if (!flatTop) return warn;
+    vec2 f = fract(at);
+    float cross = min(abs(f.x - f.y), abs(f.x + f.y - 1.0));
+    float inside = step(0.14, min(min(f.x, 1.0 - f.x), min(f.y, 1.0 - f.y)));
+    float line = (1.0 - smoothstep(0.07, 0.07 + px * 1.5, cross)) * inside;
+    // 一格不足四个像素时叉画不出来，整格用深色；远处另有立着的标记。
+    return mix(warn, vec3(1.0, 0.93, 0.78), line * (1.0 - smoothstep(0.2, 0.3, px)));
+  }
+`;
+
+export function terrainMaterial(
+  stage: Stage,
+  tiles: DataArrayTexture,
+  survey: Texture,
+): MeshLambertMaterial {
   const tones = { value: TONES.flat().map((c) => new Color(c)) };
   const tileOf = (["turf", "sand", "soil", "rock", "path"] as const).map(tileIndex);
-  return onStage(new MeshLambertMaterial(), stage, { tones, tiles: { value: tiles } }, (shader) => {
+  const uniforms = { tones, tiles: { value: tiles }, survey: { value: survey } };
+  return onStage(new MeshLambertMaterial(), stage, uniforms, (shader) => {
     shader.vertexShader = splice(
       splice(shader.vertexShader, "common", (c) => `${c}
         ${STAGE_VERTEX}
@@ -29,6 +115,7 @@ export function terrainMaterial(stage: Stage, tiles: DataArrayTexture): MeshLamb
     let f = shader.fragmentShader;
     f = splice(f, "common", (c) => `${c}
       ${STAGE_FRAGMENT}
+      ${SURVEY_FRAGMENT}
       varying vec4 vCell;
       uniform vec3 tones[10];
       uniform highp sampler2DArray tiles;
@@ -79,7 +166,7 @@ export function terrainMaterial(stage: Stage, tiles: DataArrayTexture): MeshLamb
       base *= 1.0 - (kind == 4 ? 0.05 : 0.13) * groove * close;
       base *= 1.0 - 0.34 * shadeUnder;
       base *= 0.965 + 0.07 * luck;
-      diffuseColor.rgb = base;`);
+      diffuseColor.rgb = surveyMark(base, block.xz + 0.5, vWorld.xz, flatTop);`);
     f = splice(f, "normal_fragment_begin", (c) => `${c}
       {
         vec2 bend = sign(f - 0.5) * smoothstep(vec2(0.36), vec2(0.5), abs(f - 0.5)) * 0.42 * close;

@@ -1,6 +1,6 @@
 import { EditorSession, readCatalog } from "@pokoloom/island-editor/core";
 import type { GamepadSession } from "@pokoloom/virtual-gamepad";
-import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import type { ReactNode, SyntheticEvent } from "react";
 import type { CaptureController, DeviceController, PadController } from "./api";
 import { UnsavedDialog } from "./components/UnsavedDialog";
@@ -48,8 +48,12 @@ export function App({ gamepad, devices, pad, capture }: Props) {
   const { open: padOpen, grab } = useSyncExternalStore(pad.subscribe, pad.getState);
   const [mode, setMode] = useControlMode(gamepad, view);
 
-  // 没有目录时也先铺开一座示意小岛，只能看，不能摆。
-  const [sketch] = useState(() => EditorSession.island(readCatalog(NO_CATALOG)));
+  // 没有目录时也先铺开现在用的岛，没有就铺示意小岛。只能看，不能摆。
+  const land = files.island?.land ?? null;
+  const sketch = useMemo(() => {
+    const none = readCatalog(NO_CATALOG);
+    return land ? EditorSession.field(none, land) : EditorSession.island(none);
+  }, [land]);
   const session = files.session ?? (files.restoring || files.busy === "start" ? null : sketch);
   const { catalog, blueprint } = files.workspace;
   const terrain = useSyncExternalStore(session?.subscribe ?? never, () => session?.state.plan.terrain.name);
@@ -127,7 +131,7 @@ export function App({ gamepad, devices, pad, capture }: Props) {
             theme={theme}
             emptyItems={files.blocked ? (
               <>
-                <p>{`打开的${blueprint ? "蓝图不能在岛上编辑" : "素材目录不能用来规划"}。这里铺的是一座示意小岛，没有物件可摆。`}</p>
+                <p>{`打开的${blueprint ? "蓝图不能在岛上编辑" : "素材目录不能用来规划"}。这里铺的${land ? "只是地形" : "是一座示意小岛"}，没有物件可摆。`}</p>
                 <button type="button" className="pl-button pl-primary" onClick={() => setPaper("plan")}>
                   看原因和办法
                 </button>
@@ -178,7 +182,7 @@ const NO_CATALOG = {
 };
 
 /** 打开、恢复没有成功，或蓝图不能编辑时，翻出写着原因和办法的那张信纸。 */
-function useProblems({ notices, restoreFailed, blocked, workspace }: WorkspaceState, open: (paper: PaperId) => void): void {
+function useProblems({ notices, island, restoreFailed, blocked, workspace }: WorkspaceState, open: (paper: PaperId) => void): void {
   const { catalog, blueprint, save, new: created, pack } = notices;
   const show = (notice: Notice | null | undefined) => {
     if (notice && notice.type !== "cancelled") open("plan");
@@ -188,6 +192,8 @@ function useProblems({ notices, restoreFailed, blocked, workspace }: WorkspaceSt
   useEffect(() => show(save), [save]);
   useEffect(() => show(created), [created]);
   useEffect(() => show(pack), [pack]);
+  useEffect(() => show(notices.island), [notices.island]);
+  useEffect(() => show(island?.problem), [island?.problem]);
   useEffect(() => show(restoreFailed), [restoreFailed]);
   // 接连两份不能编辑的原因可能一样，所以蓝图换了也要看。
   useEffect(() => {

@@ -97,7 +97,9 @@
     "source_outdated",
     "capture_not_released",
     "capture_open_timeout",
-    "capture_internal"
+    "capture_internal",
+    "island_invalid",
+    "my_island_invalid"
   ],
   "limits": [
     "empty_blueprint",

@@ -1,24 +1,26 @@
 import { type ReactNode, useId, useState } from "react";
-import { type EditorSession, Plan, messageOf, vec } from "../core";
+import { type EditorSession, type Field, Plan, messageOf, planOn, vec } from "../core";
 
 interface Props {
   session: EditorSession;
   /** 按下「新建」后交出新的规划。抛出的异常会写在表单里。 */
   onCreate: (plan: Plan) => void;
   onCancel: () => void;
+  /** 现在用的岛。不传时用示意小岛。 */
+  land?: Field | undefined;
   /** 换掉当前规划会怎样，写在按钮上面。 */
   children?: ReactNode;
 }
 
-/** 新建规划：建在示意小岛上，或者一块自己定大小的平地上。 */
-export function NewPlanForm({ session, onCreate, onCancel, children }: Props) {
+/** 新建规划：建在现在用的岛上，或者一块自己定大小的平地上。 */
+export function NewPlanForm({ session, onCreate, onCancel, land, children }: Props) {
   const name = useId();
   const [blank, setBlank] = useState(false);
   const [size, setSize] = useState({ x: 24, y: 8, z: 24 });
   const [error, setError] = useState<string | null>(null);
   const { limits, catalog } = session.state.plan;
   const create = () => {
-    if (!blank) return Plan.island(catalog, limits);
+    if (!blank) return land ? planOn(catalog, land, limits) : Plan.island(catalog, limits);
     const box = { min: vec(0, 0, 0), size: vec(size.x, size.y, size.z) };
     return new Plan(catalog, box, [], undefined, limits);
   };
@@ -67,7 +69,9 @@ export function NewPlanForm({ session, onCreate, onCancel, children }: Props) {
     >
       <fieldset className="pl-choices">
         <legend>建在哪里</legend>
-        {ground(false, "示意小岛", "有草地、沙滩、树林和石山，地形只作参考")}
+        {land
+          ? ground(false, land.name, "初始地形，加上你自己扫描和改正过的地方")
+          : ground(false, "示意小岛", "有草地、沙滩、树林和石山，地形只作参考")}
         {ground(true, "空白平台", "一块平地，大小自己定")}
       </fieldset>
       {blank && (

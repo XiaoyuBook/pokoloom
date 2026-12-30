@@ -109,6 +109,15 @@ const ISSUES: Record<string, Message> = {
   },
   capture_open_timeout: { title: "打开设备超过 5 秒没有回应", fix: "检查采集卡的连接线，或改用 OBS 窗口。" },
   capture_internal: { title: "采集画面出错", fix: "重新开始。反复出现时请反馈。" },
+  // 岛数据
+  island_invalid: {
+    title: "这不是能用的扫描结果",
+    fix: "选择扫岛程序写出的岛模型文件。总图表格和默认岛文件不能在这里导入；坐标或高度离谱的文件也不收。",
+  },
+  my_island_invalid: {
+    title: "本机保存的扫描数据读不出来",
+    fix: "文件没有改动。可以清空扫描数据（会改名留底）后重新导入。",
+  },
   // 文件格式
   invalid_json: { title: "不是有效的 JSON 文件", fix: CHECK_FILE },
   invalid_unicode: { title: "文件里有损坏的文字编码", fix: CHECK_FILE },

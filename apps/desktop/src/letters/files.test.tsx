@@ -228,14 +228,14 @@ describe("打开文件", () => {
     const stopped = () => paper().getAllByRole<HTMLButtonElement>("button").filter((one) => one.disabled).map((one) => one.textContent);
     expect([cover(), ...stopped()]).toEqual(["已保存"]);
     await press("换一份素材目录");
-    expect([cover(), ...stopped()]).toEqual(["已保存", "保存", "新建", "换一份蓝图", "正在打开…", "选择素材包文件夹"]);
+    expect([cover(), ...stopped()]).toEqual(["已保存", "保存", "新建", "换一份蓝图", "正在打开…", "导入扫描结果", "选择素材包文件夹"]);
     await choosing.finish(CANCELLED);
     await press("选择素材包文件夹");
-    expect([cover(), ...stopped()]).toEqual(["已保存", "保存", "新建", "换一份蓝图", "换一份素材目录", "正在打开…"]);
+    expect([cover(), ...stopped()]).toEqual(["已保存", "保存", "新建", "换一份蓝图", "换一份素材目录", "导入扫描结果", "正在打开…"]);
     await packing.finish(null);
     edit();
     await press("保存");
-    expect([cover(), ...stopped()]).toEqual(["正在保存…", "正在保存…", "新建", "正在保存…", "正在保存…", "选择素材包文件夹"]);
+    expect([cover(), ...stopped()]).toEqual(["正在保存…", "正在保存…", "新建", "正在保存…", "正在保存…", "导入扫描结果", "选择素材包文件夹"]);
     await saving.finish(CANCELLED);
     expect([cover(), ...stopped()]).toEqual(["有未保存的改动"]);
   });

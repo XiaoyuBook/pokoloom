@@ -287,6 +287,73 @@
   background-image: repeating-linear-gradient(135deg, var(--_muted) 0 1px, transparent 1px 4px);
 }
 
+/* 勘测状态：地形的数据从哪来、各占多少。色块上的图案与画面里的一致。 */
+.pl-survey {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 2px 12px;
+  max-width: 400px;
+  margin-top: 4px;
+  font-size: 13px;
+  line-height: 22px;
+}
+.pl-survey > * {
+  pointer-events: auto;
+}
+/* 印在这里的字收起来以后，看不见的按钮也不能点到。 */
+@container style(--pl-note-ink: 0) {
+  .pl-survey {
+    visibility: hidden;
+  }
+}
+.pl-survey > span {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  white-space: nowrap;
+}
+.pl-survey > button {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.pl-survey > button:hover {
+  text-decoration-thickness: 2px;
+}
+/* 在地块里排在坐标右边，不能往下长到工具条上。 */
+.pl-where[data-inside] > .pl-survey {
+  align-content: flex-start;
+  flex: 0 1 300px;
+  margin-top: 5px;
+}
+.pl-swatch {
+  width: 16px;
+  height: 16px;
+  flex: none;
+  border: 1.5px solid var(--_text);
+  border-radius: 3px;
+}
+.pl-swatch-clear {
+  background: var(--_turf);
+}
+.pl-swatch-preset {
+  background: radial-gradient(circle, #4a5263 0 2px, transparent 2.5px) 0 0 / 6.5px 6.5px var(--_turf);
+}
+.pl-swatch-edited {
+  background: var(--_turf);
+  box-shadow:
+    inset 0 0 0 1.5px var(--_turf),
+    inset 0 0 0 4px #1a2973;
+}
+.pl-swatch-unknown {
+  background: repeating-linear-gradient(135deg, #c7ccd6 0 3px, #808799 3px 6px);
+}
+.pl-swatch-conflict {
+  background:
+    linear-gradient(45deg, transparent 42%, #ffedc7 42% 58%, transparent 58%),
+    linear-gradient(-45deg, transparent 42%, #ffedc7 42% 58%, transparent 58%), #5c1a33;
+}
+
 /* ---- 左侧：工具与物件 ---- */
 
 .pl-left {
@@ -1213,6 +1280,10 @@
 
 /* 底下一排放不下，快捷栏挪到上面一排。 */
 @container pl-island (width < 1010px) {
+  /* 坐标右边放不下了。回到全岛还看得到。 */
+  .pl-where[data-inside] > .pl-survey {
+    display: none;
+  }
   .pl-dock {
     right: 16px;
     bottom: calc(var(--_foot) + 12px);
@@ -1260,6 +1331,10 @@
   }
   /* 说明要换行，再多一行就把坐标挤到物件列表上了，不写范围。 */
   .pl-where[data-inside] .pl-note > p {
+    display: none;
+  }
+  .pl-survey,
+  .pl-coordinates > .pl-source:not(.pl-unseen) {
     display: none;
   }
   /* 再窄就写不下说明了，坐标也要小一点，才不会伸到右上角宿主的东西下面。 */

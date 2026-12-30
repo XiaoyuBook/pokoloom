@@ -1,6 +1,6 @@
 /**
  * 实验性接口：字段随后端调整，暂不承诺兼容。
- * 与 `src-tauri/src/` 里的 `view.rs`、`shell.rs`、`gamepad.rs`、`pad.rs` 一一对应，
+ * 与 `src-tauri/src/` 里的 `view.rs`、`shell.rs`、`island.rs`、`gamepad.rs`、`pad.rs` 一一对应，
  * `fixtures/` 由 Rust 测试生成，两边不一致时测试会失败。
  */
 
@@ -127,6 +127,22 @@ export type SaveOutcome =
   | { status: "failed"; failure: Failure };
 
 export type FileKind = "catalog" | "blueprint";
+
+
+/** 并入一份扫描结果后的变化，单位为格。 */
+export interface AddedCells {
+  filled: number;
+  confirmed: number;
+  conflicts: number;
+  /** 与手动改正不符、没有采用的。 */
+  keptCorrections: number;
+}
+
+export type IslandOutcome =
+  /** `island` 是岛模型文件的内容，没有用户数据时为 null。`added` 只在并入扫描结果后有。 */
+  | { status: "loaded"; island: string | null; added: AddedCells | null }
+  | { status: "cancelled" }
+  | { status: "failed"; failure: Failure };
 
 /** 恢复上次内容的结果。目录和蓝图要用 `getSnapshot` 取，素材包给出读取用的编号。 */
 export interface Restored {

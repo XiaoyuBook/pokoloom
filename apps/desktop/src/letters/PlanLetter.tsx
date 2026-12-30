@@ -12,6 +12,7 @@ import type { PaperId } from "../desk/papers";
 import { count } from "../format";
 import { usePieces } from "../stage/Island";
 import type { WorkspaceState } from "../useWorkspace";
+import { LandFold } from "./LandFold";
 
 // 和岛在同一块里，用到时多半已经载入。
 const NewPlanForm = lazy(() => import("@pokoloom/island-editor").then((all) => ({ default: all.NewPlanForm })));
@@ -63,6 +64,7 @@ export function PlanLetter({ files, title, onOpen, onClose }: Props) {
           <Suspense>
             <NewPlanForm
               session={session}
+              land={files.island?.land ?? undefined}
               onCreate={(plan) => void files.newPlan(plan)}
               onCancel={() => setAsked(null)}
             >
@@ -120,6 +122,7 @@ export function PlanLetter({ files, title, onOpen, onClose }: Props) {
         </Fold>
       )}
       {catalog && <CatalogFold files={files} onOpen={onOpen} />}
+      <LandFold files={files} />
       <Fold title="素材包">
         <Pack files={files} />
       </Fold>

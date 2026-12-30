@@ -5,10 +5,19 @@ import {
   PACK_MANIFEST,
   type Rotation,
   type SiteObservation,
+  layIsland,
+  readDefaultIsland,
+  readField,
+  readIslandMap,
+  readPersonalIsland,
   tile,
   vec,
 } from "../src";
+import fieldFile from "../../../examples/field_test_site.json?raw";
+import scanFile from "./data/sim-island-128.json?raw";
 import { hamlet } from "./hamlet";
+import { demoLayers } from "./layers";
+import { mirrorTile } from "./mirrorTile";
 
 export const SCENES = {
   hamlet: "小岛上的村庄",
@@ -16,6 +25,11 @@ export const SCENES = {
   empty: "空平台",
   village: "有建筑",
   site: "有现场核对结果（模拟）",
+  field: "施工场地（实地量出）",
+  preset: "只有默认岛（模拟）",
+  layers: "默认岛＋我的数据（模拟）",
+  scan: "模拟扫描的岛（128×128）",
+  wide: "模拟扫描的岛（384×384，拼出来的）",
   stress: "20,000 个方块",
 } as const;
 export type SceneName = keyof typeof SCENES;
@@ -23,6 +37,14 @@ export type SceneName = keyof typeof SCENES;
 export function buildScene(name: SceneName, catalog: Catalog): EditorSession {
   if (name === "stress") return stress(catalog);
   if (name === "island") return EditorSession.island(catalog);
+  if (name === "field") return EditorSession.field(catalog, readField(fieldFile));
+  if (name === "preset" || name === "layers") {
+    const { preset, mine } = demoLayers(scanFile);
+    const own = name === "layers" ? readPersonalIsland(mine) : null;
+    return EditorSession.field(catalog, layIsland(readDefaultIsland(preset), own));
+  }
+  if (name === "scan") return EditorSession.field(catalog, readIslandMap(scanFile));
+  if (name === "wide") return EditorSession.field(catalog, readIslandMap(mirrorTile(scanFile, 3)));
   if (name === "hamlet") return hamlet(catalog);
   const session = EditorSession.empty(catalog, vec(24, 8, 24));
   if (name !== "empty") village(session);

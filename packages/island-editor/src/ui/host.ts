@@ -1,4 +1,4 @@
-import type { AssetPackSource } from "../core";
+import type { AssetPackSource, Field } from "../core";
 import { filesSource } from "../render/packLoader";
 
 /** 编辑器自带的几个文件按钮怎么做事。取消时返回 null / false。 */
@@ -6,6 +6,8 @@ export interface EditorHost {
   openBlueprint(): Promise<string | null>;
   saveBlueprint(json: string): Promise<boolean>;
   openAssetPack(): Promise<AssetPackSource | null>;
+  /** 现在用的岛（默认岛加上用户自己的数据）。提供后，新建时用它代替示意小岛。 */
+  land?: Field | undefined;
 }
 
 function pickFiles(setup: (input: HTMLInputElement) => void): Promise<File[]> {

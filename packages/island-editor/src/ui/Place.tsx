@@ -3,6 +3,7 @@ import { type EditorSession, placeNear } from "../core";
 import { Icon, Numeral } from "../paper";
 import type { IslandView } from "../render/IslandView";
 import { MiniMap } from "./MiniMap";
+import { SurveyLegend, sourceText, trustText } from "./Survey";
 import { keepClear } from "./layout";
 import { useSession } from "./useSession";
 
@@ -66,7 +67,8 @@ export function Place({
         <div ref={print} className="pl-note pl-printed">
           <Status session={session} />
           {view && <p>{`点岛上任意一处，${session.canBuild ? "去那里建造" : "走近看看"}`}</p>}
-          <p>{name ? "地形是示意的，不是你岛上的实际地形" : "地面是空白的，不代表实际地形"}</p>
+          <p>{trustText(plan.terrain)}</p>
+          <SurveyLegend session={session} onVisit={onVisit} />
         </div>
       </div>
     );
@@ -94,6 +96,7 @@ export function Place({
         </div>
         <Coordinates session={session} />
       </div>
+      <SurveyLegend session={session} onVisit={onVisit} />
     </div>
   );
 }
@@ -101,8 +104,12 @@ export function Place({
 /** 光标的坐标，像信封上的邮政编码，一格一个数字。没有指着地面时空着。 */
 function Coordinates({ session }: { session: EditorSession }) {
   const cursor = useSession(session, (s) => s.cursor);
-  const size = useSession(session, (s) => s.plan.bounds.size);
-  const text = cursor ? `x ${cursor.x}，y ${cursor.y}，z ${cursor.z}` : "指向地面查看坐标";
+  const { terrain, bounds } = useSession(session, (s) => s.plan);
+  const { min, size } = bounds;
+  const source = cursor && sourceText(terrain, cursor.x - min.x, cursor.z - min.z);
+  const text = cursor
+    ? `x ${cursor.x}，y ${cursor.y}，z ${cursor.z}${source ? `，${source}` : ""}`
+    : "指向地面查看坐标";
   return (
     <p className="pl-coordinates" title={text}>
       <span className="pl-unseen">{text}</span>
@@ -124,6 +131,11 @@ function Coordinates({ session }: { session: EditorSession }) {
           </span>
         );
       })}
+      {source && (
+        <span className="pl-source pl-printed" aria-hidden="true">
+          {source}
+        </span>
+      )}
     </p>
   );
 }
@@ -139,7 +151,7 @@ function Status({ session }: { session: EditorSession }) {
     <div className="pl-status">
       <p>
         <strong>
-          {count > 0 ? `${count.toLocaleString("en")} 件` : session.canBuild ? "还没放东西" : "示意小岛，还不能摆东西"}
+          {count > 0 ? `${count.toLocaleString("en")} 件` : session.canBuild ? "还没放东西" : `${plan.terrain.survey ? "" : "示意小岛，"}还不能摆东西`}
         </strong>
         {count > 0 && !hasSite && "，都还在纸上"}
         {dirty && "，改动没保存"}

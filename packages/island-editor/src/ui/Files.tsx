@@ -65,9 +65,11 @@ export function Files({
           <div className="pl-fold">
             <NewPlanForm
               session={session}
+              land={host.land}
               onCancel={() => setAsking(false)}
               onCreate={(plan) => {
                 session.replace(plan);
+                if (host.land && plan.terrain === host.land.terrain) session.setSite(host.land.site);
                 setAsking(false);
               }}
             >

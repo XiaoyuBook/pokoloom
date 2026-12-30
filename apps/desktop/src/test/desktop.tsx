@@ -1,7 +1,7 @@
 import { GamepadSession } from "@pokoloom/virtual-gamepad";
 import type { ControllerClient } from "@pokoloom/virtual-gamepad";
 import { clearMocks, mockIPC } from "@tauri-apps/api/mocks";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, render, screen, waitFor } from "@testing-library/react";
 import type { RenderResult } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { afterEach, beforeEach, expect, vi } from "vitest";
@@ -17,6 +17,11 @@ import gamepadViews from "../api/fixtures/gamepad.json";
 import ground from "../api/fixtures/ground.json";
 import padViews from "../api/fixtures/pad.json";
 import type { PaperId, TicketId } from "../desk/papers";
+
+const preset = vi.hoisted(() => ({ load: async (): Promise<string | null> => null }));
+vi.mock("../preset", () => ({ loadPreset: () => preset.load() }));
+/** 随软件发布的默认岛会随扫描进度更换，测试里另给一份，不受它影响。 */
+export const shipped = preset;
 
 // jsdom 不排版，说不出哪个位置上是谁。
 document.elementFromPoint = () => null;
@@ -42,6 +47,7 @@ export function desktop(start: Snapshot, replies: Record<string, Reply> = {}) {
   const usual: Record<string, Reply> = {
     get_snapshot: () => start,
     restore_recent: () => ({ catalog: false, blueprint: false, pack: null, problems: [] }),
+    read_my_island: () => ({ status: "loaded", island: null, added: null }),
     begin_close_session: () => ++epoch,
     set_unsaved: () => undefined,
     gamepad_state: () => gamepadViews.idle,
@@ -58,7 +64,7 @@ export function desktop(start: Snapshot, replies: Record<string, Reply> = {}) {
     if (!reply) throw new Error(`没有预期的命令 ${command}`);
     return reply(known);
   }, { shouldMockEvents: true });
-  const quiet = ["set_unsaved", "begin_close_session", "restore_recent"];
+  const quiet = ["read_my_island", "set_unsaved", "begin_close_session", "restore_recent"];
   const files = (name: string) =>
     !quiet.includes(name) && !/^(gamepad|pad|capture)_/.test(name) && !name.startsWith("plugin:event");
   return {
@@ -83,6 +89,8 @@ export async function start(client?: ControllerClient): Promise<void> {
     expect(button?.disabled ?? false).toBe(false);
     expect(document.querySelector(".pl-app-opening")).toBeNull();
   });
+  // 画面刚换好时，自己要翻出来的信纸可能还差一步。这时点票签，会把它又收回去。
+  await act(async () => {});
 }
 
 /** 让主机画面真的画得出来：每隔一小会儿来一帧。返回值用来答复 `capture_frame`。 */
@@ -105,6 +113,7 @@ export function isolate(): void {
   beforeEach(() => {
     vi.stubGlobal("matchMedia", () => ({ matches: false, addEventListener() {}, removeEventListener() {} }));
     localStorage.clear();
+    shipped.load = async () => null;
     // jsdom 没有 WebGL。
     vi.spyOn(console, "error").mockImplementation(() => {});
     vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);

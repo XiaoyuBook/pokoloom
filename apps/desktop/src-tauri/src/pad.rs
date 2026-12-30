@@ -465,8 +465,9 @@ impl Pad {
             self.0.follow(&view);
             let now = self.0.now();
             let mut state = self.0.state();
-            // 设备状态刚刚又变了，重新看一次。
-            if state.device > view.version {
+            // 设备状态刚刚又变了，重新看一次。变化可能已经记下、还没推送过来，所以不能只看收到的推送。
+            // 推送时不持有设备的锁，这里先后拿两把锁不会互相等。
+            if state.device > view.version || self.0.gamepad.outdated(&view) {
                 continue;
             }
             if state.session.is_none() {
