@@ -128,7 +128,6 @@ export type SaveOutcome =
 
 export type FileKind = "catalog" | "blueprint";
 
-
 /** 并入一份扫描结果后的变化，单位为格。 */
 export interface AddedCells {
   filled: number;
