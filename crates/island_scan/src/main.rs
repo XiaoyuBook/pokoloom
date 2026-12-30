@@ -25,17 +25,18 @@ const USAGE: &str = "用法：pokoloom-scan stitch <清单.json> <照片目录> 
   --field <场地.json>     与已有的场地文件对照
   --out <结果.json>       写出读数
   --views <目录>          写出拉平后的俯视图，供人查看
-  --area x,z,宽,深        只读这一片；默认是各张照片看得到的范围
+  --area x,z,宽,深        只输出这一片；默认是各张照片看得到的范围。整批可不可用总按默认的范围判断
   --scale N               俯视图每格多少像素，默认 32
   --lens 焦距,俯角,离地,角色高[,水平偏角]   镜头已知时不再求；俯角 1.5708 表示垂直往下拍
   --probe \"x,z;x,z\"       打印这些格在各个高度有几张照片对得上
   --truth \"x,z,高;...\"    与贴地实测的高度对照
   --tune 0                不按花样细调各张照片的位置和镜头
   --starts \"焦距,俯角,离地,角色高;...\"  另给几个候选镜头，细调或标定时先挑最好的当起点
-  --force 1               整批被判为对不上也照样给读数，只供排查
+  --force 1               整批被判为对不上也照样给读数，只供排查；这样的读数不能写成 --survey
   --pairs 高              配合 --probe，打印这个高度上照片两两有多像；与 --probe 打印的层数同口径（已加上 --base）
-  --survey <记录.json>    另写一份实机扫描程序能读的记录（pokoloom-survey 0.1），只含看清的格；要同时给 --day
+  --survey <记录.json>    另写一份实机扫描程序能读的记录（pokoloom-survey 0.1），只含看清的格；要同时给 --day 和 --anchor
   --day 年-月-日          写进扫描记录的测量日期
+  --anchor 东,南          清单里 (0,0) 那格的岛坐标。清单的 x 向西增大、z 向南增大，记录里换算成：东 = 锚点东 - x，南 = 锚点南 + z
   --free 1                扫描记录里把看清的格记成没被占（照片读不出这一项，默认留空、状态记未知）";
 
 /// 一次扫描拍下的照片清单。
@@ -90,6 +91,8 @@ struct Options {
     /// 另写一份实机扫描程序能读的记录。
     survey: Option<PathBuf>,
     day: Option<String>,
+    /// 清单里 (0,0) 那格的岛坐标（东、南）。
+    anchor: Option<(i32, i32)>,
     free: bool,
     views: Option<PathBuf>,
     /// 探查时另打印这个高度上两两的相像程度。
@@ -133,6 +136,10 @@ fn options(args: &[String]) -> Result<Options, String> {
             "--out" => o.out = Some(value.into()),
             "--survey" => o.survey = Some(value.into()),
             "--day" => o.day = Some(value.clone()),
+            "--anchor" => {
+                let v = numbers::<i32>(value, 2)?;
+                o.anchor = Some((v[0], v[1]));
+            }
             "--free" => o.free = value == "1",
             "--views" => o.views = Some(value.into()),
             "--tune" => o.plain = value == "0",
@@ -184,6 +191,13 @@ fn options(args: &[String]) -> Result<Options, String> {
             }
             _ => return Err(format!("不认识的选项：{flag}\n{USAGE}")),
         }
+    }
+    // 读一批要几分钟，缺东西先说。
+    if o.survey.is_some() && o.day.is_none() {
+        return Err("--survey 需要 --day 年-月-日".into());
+    }
+    if o.survey.is_some() && o.anchor.is_none() {
+        return Err("--survey 需要 --anchor 东,南（清单里 (0,0) 那格的岛坐标）：清单的 x 向西增大，不换算会左右颠倒".into());
     }
     Ok(o)
 }
@@ -253,7 +267,21 @@ fn write_views(
 ///
 /// 照片读不出“地面上有没有东西占着”。`free` 为假时这一项留空、状态记“未知”；为真时按没被占记
 /// （读得出草、泥路、石面、水面的格，顶面就是地面本身，但小花小草之类分不出来）。
-fn survey(reading: &Reading, base: i32, day: &str, free: bool, shot: &[(i32, i32)]) -> String {
+///
+/// 清单里的格 x 向西、z 向南增大，记录要的是岛坐标，按 `anchor`（(0,0) 那格的岛坐标）换算。
+/// 整批不可用时不写：记录里没有地方标明，写出去就会被当成可用的读数。
+fn survey(
+    reading: &Reading,
+    base: i32,
+    day: &str,
+    free: bool,
+    anchor: (i32, i32),
+    shot: &[(i32, i32)],
+) -> Result<String, String> {
+    if !reading.sound {
+        return Err("整批照片互相对不上，读数不可用，没有写扫描记录".into());
+    }
+    let island = |x: i32, z: i32| (anchor.0 - x, anchor.1 + z);
     let area = &reading.area;
     let mut cells = vec![];
     for (x, z) in area.cells() {
@@ -268,9 +296,10 @@ fn survey(reading: &Reading, base: i32, day: &str, free: bool, shot: &[(i32, i32
             Kind::Sand => "sand",
             Kind::Other => continue,
         };
+        let (east, south) = island(x, z);
         cells.push(serde_json::json!({
-            "east": x,
-            "south": z,
+            "east": east,
+            "south": south,
             "height": c.height + base,
             "surface": surface,
             "taken": free.then_some(false),
@@ -280,12 +309,12 @@ fn survey(reading: &Reading, base: i32, day: &str, free: bool, shot: &[(i32, i32
             "fixed": false,
         }));
     }
-    let mut shot: Vec<(i32, i32)> = shot.to_vec();
+    let mut shot: Vec<(i32, i32)> = shot.iter().map(|&(x, z)| island(x, z)).collect();
     shot.sort_unstable();
     shot.dedup();
     let shot: Vec<_> = shot
         .iter()
-        .map(|(x, z)| serde_json::json!({ "east": x, "south": z }))
+        .map(|(east, south)| serde_json::json!({ "east": east, "south": south }))
         .collect();
     let out = serde_json::json!({
         "format": "pokoloom-survey",
@@ -293,10 +322,11 @@ fn survey(reading: &Reading, base: i32, day: &str, free: bool, shot: &[(i32, i32
         "cells": cells,
         "shot": shot,
     });
-    serde_json::to_string_pretty(&out).expect("只有数字、字符串和布尔")
+    Ok(serde_json::to_string_pretty(&out).expect("只有数字、字符串和布尔"))
 }
 
-fn write_out(path: &Path, fit: &Fit, reading: &Reading, base: i32) -> Result<(), String> {
+/// 读数文件的内容。`sound` 为假时整批不可用，哪怕有的格标着看清（`--force 1` 才会这样）。
+fn reading_file(fit: &Fit, reading: &Reading, base: i32) -> serde_json::Value {
     let (_, surface) = rows(reading, base);
     let area = &reading.area;
     let height: Vec<Vec<Option<i32>>> = (0..area.depth as i32)
@@ -325,17 +355,22 @@ fn write_out(path: &Path, fit: &Fit, reading: &Reading, base: i32) -> Result<(),
                 .collect()
         })
         .collect();
-    let out = serde_json::json!({
+    serde_json::json!({
         "format": "pokoloom-scan-reading",
-        "format_version": "0.2",
+        "format_version": "0.3",
+        "sound": reading.sound,
         "lens": { "focal": fit.lens.focal, "pitch": fit.lens.pitch, "height": fit.lens.height, "yaw": fit.lens.yaw },
         "origin": { "x": area.x0, "z": area.z0 },
         "base": base,
         "height": height,
         "surface": surface,
         "trust": trust,
-    });
-    let text = serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?;
+    })
+}
+
+fn write_out(path: &Path, fit: &Fit, reading: &Reading, base: i32) -> Result<(), String> {
+    let text = serde_json::to_string_pretty(&reading_file(fit, reading, base))
+        .map_err(|e| e.to_string())?;
     std::fs::write(path, text + "\n").map_err(|e| format!("写不出结果：{e}"))
 }
 
@@ -404,20 +439,23 @@ fn main() -> Result<(), String> {
             },
             5.15,
         ));
-        if o.area.is_none() {
-            // 垂直时一张照片盖住角色四周东西各 8 格、南北各 4 格。
-            let xs = frames.iter().map(|f| f.cell.0);
-            let zs = frames.iter().map(|f| f.cell.1);
-            let (x0, x1) = (xs.clone().min().unwrap_or(0) - 8, xs.max().unwrap_or(0) + 8);
-            let (z0, z1) = (zs.clone().min().unwrap_or(0) - 5, zs.max().unwrap_or(0) + 4);
-            o.area = Some(Area {
-                x0,
-                z0,
-                width: (x1 - x0 + 1) as usize,
-                depth: (z1 - z0 + 1) as usize,
-            });
-        }
     }
+    // 整批可不可用按这一片判断，不随 --area 变。
+    let whole = if command == "down" {
+        // 垂直时一张照片盖住角色四周东西各 8 格、南北各 4 格。
+        let xs = frames.iter().map(|f| f.cell.0);
+        let zs = frames.iter().map(|f| f.cell.1);
+        let (x0, x1) = (xs.clone().min().unwrap_or(0) - 8, xs.max().unwrap_or(0) + 8);
+        let (z0, z1) = (zs.clone().min().unwrap_or(0) - 5, zs.max().unwrap_or(0) + 4);
+        Area {
+            x0,
+            z0,
+            width: (x1 - x0 + 1) as usize,
+            depth: (z1 - z0 + 1) as usize,
+        }
+    } else {
+        Area::around(&frames)
+    };
     if command == "edges" {
         let (lens, body) = o.lens.ok_or("edges 需要 --lens")?;
         check::run(&frames, &lens, body);
@@ -455,7 +493,7 @@ fn main() -> Result<(), String> {
         );
         return Ok(());
     }
-    let area = o.area.unwrap_or_else(|| Area::around(&frames));
+    let area = o.area.unwrap_or(whole);
     let (frames, fit) = if !o.plain {
         let wide = Area::around(&frames);
         let starts = o.starts.clone();
@@ -539,7 +577,14 @@ fn main() -> Result<(), String> {
             }
         }
     }
-    let reading = island_scan::read::read_even_if(&frames, &fit, area, o.force);
+    let outside = area
+        .cells()
+        .filter(|&(x, z)| whole.index(x, z).is_none())
+        .count();
+    if outside > 0 {
+        println!("--area 里有 {outside} 格在照片看得到的范围以外，不读");
+    }
+    let reading = island_scan::read::read_part(&frames, &fit, whole, area, o.force);
     println!(
         "至少三张照片拍到 {} 格，其中看清 {} 格",
         reading.looked, reading.clear
@@ -620,10 +665,89 @@ fn main() -> Result<(), String> {
         write_out(path, &fit, &reading, o.base)?;
     }
     if let Some(path) = &o.survey {
-        let day = o.day.as_deref().ok_or("--survey 需要 --day 年-月-日")?;
+        let (Some(day), Some(anchor)) = (o.day.as_deref(), o.anchor) else {
+            unreachable!("读选项时核对过");
+        };
         let cells: Vec<(i32, i32)> = frames.iter().map(|f| f.cell).collect();
-        let text = survey(&reading, o.base, day, o.free, &cells);
+        let text = survey(&reading, o.base, day, o.free, anchor, &cells)?;
         std::fs::write(path, text + "\n").map_err(|e| format!("写不出扫描记录：{e}"))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use island_scan::read::Column;
+
+    fn reading(sound: bool) -> Reading {
+        let column = |trust| {
+            Some(Column {
+                height: 1,
+                kind: Kind::Grass,
+                trust,
+            })
+        };
+        Reading {
+            area: Area {
+                x0: 5,
+                z0: -2,
+                width: 3,
+                depth: 1,
+            },
+            columns: vec![column(Trust::Seen), column(Trust::Guess), None],
+            sound,
+            looked: 3,
+            clear: 1,
+        }
+    }
+
+    fn args(text: &str) -> Vec<String> {
+        text.split_whitespace().map(str::to_owned).collect()
+    }
+
+    #[test]
+    fn a_survey_is_written_in_island_coordinates() {
+        let text = survey(&reading(true), 4, "2026-12-30", false, (-7, 46), &[(5, -2)]).unwrap();
+        let v: serde_json::Value = serde_json::from_str(&text).unwrap();
+        assert_eq!(v["cells"].as_array().unwrap().len(), 1, "只写看清的格");
+        // 清单的 x 向西增大：锚点以西 5 格，不是以东 5 格。
+        let cell = &v["cells"][0];
+        assert_eq!((&cell["east"], &cell["south"]), (&(-12).into(), &44.into()));
+        assert_eq!(cell["height"], 5);
+        assert_eq!(
+            v["shot"][0],
+            serde_json::json!({ "east": -12, "south": 44 })
+        );
+    }
+
+    #[test]
+    fn a_survey_needs_a_day_and_an_anchor() {
+        let why = |text: &str| options(&args(text)).err().unwrap_or_default();
+        assert!(why("--survey a.json --day 2026-12-30").contains("--anchor"));
+        assert!(why("--survey a.json --anchor -7,46").contains("--day"));
+        let o = options(&args("--survey a.json --day 2026-12-30 --anchor -7,46")).unwrap();
+        assert_eq!(o.anchor, Some((-7, 46)));
+    }
+
+    #[test]
+    fn readings_that_do_not_hold_are_never_passed_on_as_good() {
+        // `--force 1` 时整批不可用也留着标为看清的格。
+        let bad = reading(false);
+        assert!(survey(&bad, 4, "2026-12-30", true, (0, 0), &[]).is_err());
+        let fit = Fit {
+            lens: Lens {
+                focal: 1330.0,
+                pitch: 1.0,
+                height: 9.0,
+                yaw: 0.0,
+            },
+            body_height: 5.0,
+            eyes: vec![],
+            nudge: vec![],
+            miss: 0.0,
+        };
+        assert_eq!(reading_file(&fit, &bad, 4)["sound"], false);
+        assert_eq!(reading_file(&fit, &reading(true), 4)["sound"], true);
+    }
 }

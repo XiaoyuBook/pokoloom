@@ -114,7 +114,7 @@ impl Photo {
 
     /// 画面外返回 `None`。
     pub fn rgb(&self, u: f64, v: f64) -> Option<[u8; 3]> {
-        let (x, y) = ((u * self.scale).floor(), (v * self.scale).floor());
+        let (x, y) = (u * self.scale, v * self.scale);
         if x < 0.0 || y < 0.0 || x >= self.width as f64 || y >= self.height as f64 {
             return None;
         }

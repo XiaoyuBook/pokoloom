@@ -22,32 +22,55 @@ impl Lens {
     /// 比镜头低 `down` 格的平面上一点在画面上的位置；`(x, z)` 是相对镜头的水平位置。
     /// 落在镜头背后或太近时返回 `None`。
     pub fn project(&self, x: f64, z: f64, down: f64) -> Option<(f64, f64)> {
+        self.projector()(x, z, down)
+    }
+
+    /// 同 [`project`](Self::project)，但朝向的正弦余弦只算一次：同一张照片上要投很多点时用。
+    pub fn projector(&self) -> impl Fn(f64, f64, f64) -> Option<(f64, f64)> {
         let (ys, yc) = self.yaw.sin_cos();
-        let (x, z) = (x * yc - z * ys, x * ys + z * yc);
         let (s, c) = self.pitch.sin_cos();
-        let depth = z * c + down * s;
-        (depth > 0.5).then(|| {
-            (
-                x / depth * self.focal + CENTER.0,
-                (down * c - z * s) / depth * self.focal + CENTER.1,
-            )
-        })
+        let focal = self.focal;
+        move |x, z, down| {
+            let (x, z) = (x * yc - z * ys, x * ys + z * yc);
+            let depth = z * c + down * s;
+            (depth > 0.5).then(|| {
+                (
+                    x / depth * focal + CENTER.0,
+                    (down * c - z * s) / depth * focal + CENTER.1,
+                )
+            })
+        }
     }
 
     /// 画面上一点沿视线落到比镜头低 `down` 格的平面上，相对镜头的水平位置。
     /// 视线不朝下时返回 `None`。
     pub fn land(&self, u: f64, v: f64, down: f64) -> Option<(f64, f64)> {
-        let [x, up, z] = self.ray(u, v);
-        (up < -0.05).then(|| (x * down / -up, z * down / -up))
+        self.lander()(u, v, down)
+    }
+
+    /// 同 [`land`](Self::land)，但朝向的正弦余弦只算一次：同一张照片上要投很多点时用。
+    pub fn lander(&self) -> impl Fn(f64, f64, f64) -> Option<(f64, f64)> {
+        let ray = self.caster();
+        move |u, v, down| {
+            let [x, up, z] = ray(u, v);
+            (up < -0.05).then(|| (x * down / -up, z * down / -up))
+        }
     }
 
     /// 画面上一点的视线方向：右、上、前。
     pub fn ray(&self, u: f64, v: f64) -> [f64; 3] {
+        self.caster()(u, v)
+    }
+
+    fn caster(&self) -> impl Fn(f64, f64) -> [f64; 3] + use<> {
         let (s, c) = self.pitch.sin_cos();
-        let (x, y) = ((u - CENTER.0) / self.focal, (v - CENTER.1) / self.focal);
-        let z = c - y * s;
         let (ys, yc) = self.yaw.sin_cos();
-        [x * yc + z * ys, -(s + y * c), z * yc - x * ys]
+        let focal = self.focal;
+        move |u, v| {
+            let (x, y) = ((u - CENTER.0) / focal, (v - CENTER.1) / focal);
+            let z = c - y * s;
+            [x * yc + z * ys, -(s + y * c), z * yc - x * ys]
+        }
     }
 }
 

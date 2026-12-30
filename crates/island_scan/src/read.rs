@@ -49,6 +49,15 @@ impl Reading {
     pub fn at(&self, x: i32, z: i32) -> Option<Column> {
         self.area.index(x, z).and_then(|i| self.columns[i])
     }
+
+    /// 只留 `area` 这一片。整批可不可用的结论和两个格数不变；原来没读的格仍是没有读数。
+    pub fn crop(&self, area: Area) -> Self {
+        Self {
+            area,
+            columns: area.cells().map(|(x, z)| self.at(x, z)).collect(),
+            ..*self
+        }
+    }
 }
 
 /// 哪种地表占到这么多才算数，否则算“其他”。
@@ -81,6 +90,14 @@ const REACH: i32 = 2;
 
 pub fn read(frames: &[Frame], fit: &Fit, area: Area) -> Reading {
     read_even_if(frames, fit, area, false)
+}
+
+/// 只要 `area` 这一片的读数，但照样读完 `whole`（照片看得到的整片），再裁出来。
+///
+/// 整批可不可用只能按固定的范围判断：按要读的那一片判断的话，把范围缩到碰巧对上的几格附近，
+/// 看清的比例就够了，本该拦下的错误读数会放行。先读整片再裁，读哪一片都不会改变任何一格的结果。
+pub fn read_part(frames: &[Frame], fit: &Fit, whole: Area, area: Area, unsound: bool) -> Reading {
+    read_even_if(frames, fit, whole, unsound).crop(area)
 }
 
 /// 同 [`read`]；`unsound` 为真时，整批被判为对不上也照样给出读数（`sound` 仍如实标出）。只供排查用。

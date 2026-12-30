@@ -23,12 +23,16 @@ const SPAN: f64 = 0.84;
 const SLIP: usize = 2;
 /// 连同多取的一圈，每边多少点。
 const SIDE: usize = GRID + 2 * SLIP;
+/// 一个方向上有几种错开法。
+const SLIPS: usize = 2 * SLIP + 1;
 
 /// 一张照片在某格某高度上取到的花样，已减去周围的平均。
 pub struct Tile {
     /// 取自第几张照片。
     pub view: usize,
     value: Vec<f32>,
+    /// 整块在各种错开法下的平均和起伏，先算好，两两比时不用再算。
+    stat: [(f32, f32); SLIPS * SLIPS],
     /// 这一格里（不含多取的边）各种地表各有多少点，按 `Kind::ALL` 的顺序。
     pub kinds: [u16; 6],
     /// 起伏有多大（细花样的标准差）；太小说明这片没有花样可比。
@@ -61,11 +65,22 @@ fn tile_around(
     let mut raw = Vec::with_capacity(SIDE * SIDE);
     let mut kinds = [0u16; 6];
     let pace = SPAN / GRID as f64;
+    let drop = lens.height - level;
+    let project = lens.projector();
+    // 四角有一个看不到就不必逐点取了。
+    let far = (SIDE as f64 - 1.0) / 2.0 * pace;
+    for (dx, dz) in [(-far, -far), (far, -far), (-far, far), (far, far)] {
+        let (x, z) = (center.0 + dx - eye.0, center.1 + dz - eye.1);
+        let (u, v) = project(x, z, drop)?;
+        if !frame.open(u, v) {
+            return None;
+        }
+    }
     for j in 0..SIDE {
         for i in 0..SIDE {
             let x = center.0 + (i as f64 + 0.5 - SIDE as f64 / 2.0) * pace;
             let z = center.1 + (j as f64 + 0.5 - SIDE as f64 / 2.0) * pace;
-            let (u, v) = lens.project(x - eye.0, z - eye.1, lens.height - level)?;
+            let (u, v) = project(x - eye.0, z - eye.1, drop)?;
             if !frame.open(u, v) {
                 return None;
             }
@@ -82,23 +97,34 @@ fn tile_around(
     }
     let n = raw.len() as f32;
     let mut value = raw.clone();
-    let g = SIDE as i32;
-    for j in 0..g {
-        for i in 0..g {
-            let (mut sum, mut count) = (0f32, 0f32);
-            for b in (j - FINE).max(0)..=(j + FINE).min(g - 1) {
-                for a in (i - FINE).max(0)..=(i + FINE).min(g - 1) {
-                    sum += raw[(b * g + a) as usize];
-                    count += 1.0;
-                }
-            }
-            value[(j * g + i) as usize] -= sum / count;
+    // 先求从左上角起的累加，周围一方块的和就只要四个数。
+    let mut total = [0f64; (SIDE + 1) * (SIDE + 1)];
+    for j in 0..SIDE {
+        let mut row = 0.0;
+        for i in 0..SIDE {
+            row += f64::from(raw[j * SIDE + i]);
+            total[(j + 1) * (SIDE + 1) + i + 1] = total[j * (SIDE + 1) + i + 1] + row;
+        }
+    }
+    let fine = FINE as usize;
+    for j in 0..SIDE {
+        let (top, bottom) = (j.saturating_sub(fine), (j + fine + 1).min(SIDE));
+        for i in 0..SIDE {
+            let (left, right) = (i.saturating_sub(fine), (i + fine + 1).min(SIDE));
+            let at = |j: usize, i: usize| total[j * (SIDE + 1) + i];
+            let sum = at(bottom, right) - at(top, right) - at(bottom, left) + at(top, left);
+            value[j * SIDE + i] -= (sum / ((bottom - top) * (right - left)) as f64) as f32;
         }
     }
     let rough = (value.iter().map(|v| v * v).sum::<f32>() / n).sqrt();
+    let mut stat = [(0f32, 0f32); SLIPS * SLIPS];
+    for (k, s) in stat.iter_mut().enumerate() {
+        *s = spread_of(&value, k % SLIPS, k / SLIPS, WHOLE);
+    }
     Some(Tile {
         view,
         value,
+        stat,
         kinds,
         rough,
     })
@@ -130,20 +156,43 @@ const HALVES: [Part; 4] = [
     (0, GRID / 2, GRID, GRID / 2),
 ];
 
+/// 错开 `(di, dj)` 时这一块里第 `j` 行的点。
+fn row(value: &[f32], di: usize, dj: usize, (i0, j0, w, _): Part, j: usize) -> &[f32] {
+    &value[(dj + j0 + j) * SIDE + di + i0..][..w]
+}
+
+/// 两行点逐个相乘再加起来。分四路加，编译器才会成批算。块的宽都是 4 的倍数。
+fn dot(a: &[f32], b: &[f32]) -> f32 {
+    let mut sum = [0f32; 4];
+    for (a, b) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
+        for k in 0..4 {
+            sum[k] += a[k] * b[k];
+        }
+    }
+    sum.iter().sum()
+}
+
+/// 一块的平均和起伏。
+fn spread_of(value: &[f32], di: usize, dj: usize, part: Part) -> (f32, f32) {
+    let n = (part.2 * part.3) as f32;
+    let (mut sum, mut square) = (0f32, 0f32);
+    for j in 0..part.3 {
+        let row = row(value, di, dj, part, j);
+        sum += row.iter().sum::<f32>();
+        square += dot(row, row);
+    }
+    let mean = sum / n;
+    (mean, (square / n - mean * mean).max(0.0).sqrt().max(1e-3))
+}
+
 fn compare(a: &Tile, b: &Tile, slip: bool, part: Part) -> f32 {
-    let (i0, j0, w, h) = part;
-    let count = w * h;
-    let window = |t: &Tile, di: usize, dj: usize, k: usize| {
-        t.value[(dj + j0 + k / w) * SIDE + di + i0 + k % w]
-    };
+    let n = (part.2 * part.3) as f32;
     let stat = |t: &Tile, di: usize, dj: usize| {
-        let n = count as f32;
-        let mean = (0..count).map(|k| window(t, di, dj, k)).sum::<f32>() / n;
-        let var = (0..count)
-            .map(|k| (window(t, di, dj, k) - mean).powi(2))
-            .sum::<f32>()
-            / n;
-        (mean, var.sqrt().max(1e-3))
+        if part == WHOLE {
+            t.stat[dj * SLIPS + di]
+        } else {
+            spread_of(&t.value, di, dj, part)
+        }
     };
     let (ma, sa) = stat(a, SLIP, SLIP);
     let mut best = -1f32;
@@ -151,10 +200,15 @@ fn compare(a: &Tile, b: &Tile, slip: bool, part: Part) -> f32 {
     for dj in slips.clone() {
         for di in slips.clone() {
             let (mb, sb) = stat(b, di, dj);
-            let dot = (0..count)
-                .map(|k| (window(a, SLIP, SLIP, k) - ma) * (window(b, di, dj, k) - mb))
-                .sum::<f32>();
-            best = best.max(dot / (count as f32 * sa * sb));
+            let both: f32 = (0..part.3)
+                .map(|j| {
+                    dot(
+                        row(&a.value, SLIP, SLIP, part, j),
+                        row(&b.value, di, dj, part, j),
+                    )
+                })
+                .sum();
+            best = best.max((both / n - ma * mb) / (sa * sb));
         }
     }
     best
@@ -400,7 +454,7 @@ pub struct Height {
     pub lead: Option<f32>,
     /// 垂直往下拍、平均不够但剔掉个别照片后其余的很一致：直接算看清。
     pub firm: bool,
-    /// 垂直往下拍时，看着对得上、其实对上的不是这格自己的顶面（见 [`height`]）：不算看清。
+    /// 看着对得上、其实对上的不是这格自己的顶面（见 [`height`]）：不算看清。
     pub borrowed: bool,
 }
 
@@ -533,7 +587,7 @@ fn repeats(
     Repeat(sum.map(|(sum, count)| (count > 0.0).then(|| sum / count)))
 }
 
-/// 垂直往下拍时，各张照片在 `level` 上对得上、相像程度为 `value`，会不会其实是地面在别的高度、
+/// 各张照片在 `level` 上对得上、相像程度为 `value`，会不会其实是地面在别的高度、
 /// 而花样逐格重复造成的。只要有一个别的高度排除不掉就返回真。
 ///
 /// 地面真在离镜头 `near` 处、却按离镜头 `far` 处取样时，镜头隔开 b 格的两张照片取到的点错开
@@ -710,13 +764,19 @@ pub fn height(
         .map(|l| l.agree)
         .max()
         .unwrap_or(0);
-    Some(Height {
+    let mut found = Height {
         best,
         rival,
         lead: None,
         firm: false,
         borrowed: false,
-    })
+    };
+    // 花样逐格重复时照片错开多少只看站位和两个高度离镜头多远，与俯角无关，所以斜着拍也要查。
+    if found.clear() {
+        let b = &found.best;
+        found.borrowed = elsewhere(frames, lens, eyes, cell, (b.level, b.score), &b.members);
+    }
+    Some(found)
 }
 
 /// 俯角是不是垂直往下（右摇杆推到头的硬限位）。垂直时俯角是已知的，细调和标定都不动它。
@@ -975,17 +1035,18 @@ fn adjust(
                             .sum::<f32>()
                     })
             };
-        let best_move = |gain: &dyn Fn((f64, f64)) -> f32| {
-            let mut top = (gain((0.0, 0.0)), (0.0, 0.0));
+        // `gain` 一次收一批挪法，各给一个得分：一批只开一次线程，开得太勤比算还慢。
+        let best_move = |gain: &Gain| {
+            let mut top = (gain(&[(0.0, 0.0)])[0], (0.0, 0.0));
             for (reach, pace) in [(3i32, 0.1), (2, 0.04), (2, 0.015)] {
                 let from = top.1;
-                for a in -reach..=reach {
-                    for b in -reach..=reach {
-                        let d = (from.0 + f64::from(a) * pace, from.1 + f64::from(b) * pace);
-                        let g = gain(d);
-                        if g > top.0 * 1.002 {
-                            top = (g, d);
-                        }
+                let tries: Vec<(f64, f64)> = (-reach..=reach)
+                    .flat_map(|a| (-reach..=reach).map(move |b| (f64::from(a), f64::from(b))))
+                    .map(|(a, b)| (from.0 + a * pace, from.1 + b * pace))
+                    .collect();
+                for (g, d) in gain(&tries).into_iter().zip(tries) {
+                    if g > top.0 * 1.002 {
+                        top = (g, d);
                     }
                 }
             }
@@ -996,10 +1057,16 @@ fn adjust(
             // 两团各自挪到对方原来的位置，换来换去总也对不到一起。
             let mut moves = vec![(0.0, 0.0); frames.len()];
             for i in shots {
-                let step = best_move(&|d| {
-                    spread_over(&order, |&k| gain_at(&eyes, &others, i, d, k))
-                        .iter()
-                        .sum()
+                let step = best_move(&|tries| {
+                    let each = spread_over(&order, |&k| {
+                        tries
+                            .iter()
+                            .map(|&d| gain_at(&eyes, &others, i, d, k))
+                            .collect::<Vec<_>>()
+                    });
+                    (0..tries.len())
+                        .map(|t| each.iter().map(|gains| gains[t]).sum())
+                        .collect()
                 });
                 if step == (0.0, 0.0) {
                     continue;
@@ -1017,11 +1084,16 @@ fn adjust(
             moves
         } else {
             spread_over(&shots, |&i| {
-                best_move(&|d| {
-                    order
+                best_move(&|tries| {
+                    tries
                         .iter()
-                        .map(|&k| gain_at(&eyes, &others, i, d, k))
-                        .sum()
+                        .map(|&d| {
+                            order
+                                .iter()
+                                .map(|&k| gain_at(&eyes, &others, i, d, k))
+                                .sum()
+                        })
+                        .collect()
                 })
             })
         };
@@ -1145,6 +1217,9 @@ fn adjust(
         anchors: anchors.len(),
     }
 }
+
+/// 照片挪开若干格的一批挪法，各与其余照片一共有多像。
+type Gain<'a> = dyn Fn(&[(f64, f64)]) -> Vec<f32> + 'a;
 
 /// 分给几个线程各算一部分，结果按原来的顺序。
 fn spread_over<T: Sync, R: Send>(items: &[T], work: impl Fn(&T) -> R + Sync) -> Vec<R> {

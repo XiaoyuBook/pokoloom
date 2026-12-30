@@ -183,15 +183,19 @@ type Seen = Vec<(u32, bool)>;
 const NOWHERE: u32 = u32::MAX;
 
 fn see(points: &[(f64, f64, bool)], lens: &Lens, eye: (f64, f64), area: &Area) -> Seen {
+    let land = lens.lander();
     points
         .iter()
-        .map(|&(u, v, mud)| {
-            let cell = lens.land(u, v, lens.height).and_then(|(x, z)| {
-                area.index((x + eye.0).round() as i32, (z + eye.1).round() as i32)
-            });
-            (cell.map_or(NOWHERE, |c| c as u32), mud)
-        })
+        .map(|&(u, v, mud)| (at(land(u, v, lens.height), eye, area), mud))
         .collect()
+}
+
+/// 相对镜头 `spot` 处的一点落在哪一格。
+fn at(spot: Option<(f64, f64)>, eye: (f64, f64), area: &Area) -> u32 {
+    // 四舍五入；`f64::round` 每次都是一次函数调用，这里一次求镜头要算上亿次。
+    let near = |v: f64| (v + 0.5f64.copysign(v)) as i32;
+    spot.and_then(|(x, z)| area.index(near(x + eye.0), near(z + eye.1)))
+        .map_or(NOWHERE, |c| c as u32)
 }
 
 fn cast(seen: &Seen, votes: &mut [(i32, i32)], sign: i32) {
@@ -499,6 +503,13 @@ pub fn solve(frames: &[Frame], known: Option<(Lens, f64)>) -> Result<Fit, String
         for i in 0..frames.len() {
             cast(&seen[i], &mut votes, -1);
             let base = (eyes[i].0 - nudge[i].0, eyes[i].1 - nudge[i].1);
+            // 只挪镜头的水平位置，各点相对镜头落在哪里不变，投一次就够。
+            let land = lens.lander();
+            let spots: Vec<_> = fine[i]
+                .iter()
+                .map(|&(u, v, mud)| (land(u, v, lens.height), mud))
+                .collect();
+            let mut seen = Seen::with_capacity(spots.len());
             let mut best = (f64::INFINITY, (0.0, 0.0));
             for (reach, pace, from) in [(5i32, 0.05, (0.0, 0.0)), (4, 0.01, (9.0, 9.0))] {
                 let from = if from.0 > 1.0 { best.1 } else { from };
@@ -508,10 +519,10 @@ pub fn solve(frames: &[Frame], known: Option<(Lens, f64)>) -> Result<Fit, String
                         if n.0.abs() > SLACK || n.1.abs() > SLACK {
                             continue;
                         }
-                        let (wrong, mud) = misses(
-                            &see(&fine[i], &lens, (base.0 + n.0, base.1 + n.1), &area),
-                            &votes,
-                        );
+                        let eye = (base.0 + n.0, base.1 + n.1);
+                        seen.clear();
+                        seen.extend(spots.iter().map(|&(s, mud)| (at(s, eye, &area), mud)));
+                        let (wrong, mud) = misses(&seen, &votes);
                         let got = wrong / mud.max(50.0) + STIFF * (n.0 * n.0 + n.1 * n.1);
                         if got < best.0 {
                             best = (got, n);
