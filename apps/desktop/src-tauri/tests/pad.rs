@@ -24,6 +24,7 @@ on_each_board! {
     keys_that_are_not_mapped_stay_with_the_computer
     every_interruption_releases_and_pauses_until_the_user_returns
     a_device_lost_while_taking_over_is_never_missed
+    a_loss_not_yet_pushed_still_stops_taking_over
     holding_escape_is_an_emergency_stop
     closing_gives_everything_back
     waiting_costs_nothing
@@ -313,6 +314,52 @@ fn a_device_lost_while_taking_over_is_never_missed<B: Board>() {
     assert_eq!(state(&rig), (Grab::Paused, Some(Notice::NotConnected)));
     rig.advance(ms(0));
     assert!(!rig.hands.key("KeyL", true), "键盘还归电脑");
+}
+
+/// 断开已经记下、推送却还卡着时单击继续：不能等推送到了才知道，也不能被卡住的推送拖住。
+fn a_loss_not_yet_pushed_still_stops_taking_over<B: Board>() {
+    let endings = [
+        Some(EndCause::EmergencyStop),
+        Some(EndCause::Disconnect),
+        None,
+    ];
+    for ending in endings {
+        let rig = playing::<B>(Mode::Gamepad, Grab::Paused);
+        let recorded = Arc::new(AtomicBool::new(false));
+        let answered = Arc::new(AtomicBool::new(false));
+        let wait = |flag: &AtomicBool| {
+            let start = Instant::now();
+            while !flag.load(Ordering::SeqCst) && start.elapsed() < PATIENCE {
+                thread::sleep(ms(1));
+            }
+            flag.load(Ordering::SeqCst)
+        };
+        let (reached, release) = (recorded.clone(), answered.clone());
+        *rig.bench.before_end_pushed_hook.lock().unwrap() = Some(Box::new(move || {
+            reached.store(true, Ordering::SeqCst);
+            assert!(wait(&release), "推送卡着时，接管没有返回");
+        }));
+        let entered = rig.during(|| {
+            let (gamepad, link) = (rig.gamepad.clone(), rig.link());
+            before_next_clock(move || {
+                match ending {
+                    Some(cause) => gamepad.request_end(cause),
+                    None => link.unplug(),
+                }
+                assert!(wait(&recorded), "连接没有结束");
+            });
+            let entered = rig.pad.enter(Grab::Keys);
+            let shown = state(&rig);
+            answered.store(true, Ordering::SeqCst);
+            (entered, shown)
+        });
+        let paused = (Grab::Paused, Some(Notice::NotConnected));
+        assert_eq!(entered, (Err("connection_closed"), paused), "{ending:?}");
+        rig.advance(ms(0));
+        assert!(!rig.hands.key("KeyL", true), "{ending:?}：键盘还归电脑");
+        let cause = rig.gamepad.last_release().unwrap().cause;
+        assert_eq!(cause, ending.unwrap_or(EndCause::LinkLost));
+    }
 }
 
 fn holding_escape_is_an_emergency_stop<B: Board>() {

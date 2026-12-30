@@ -75,6 +75,8 @@ pub trait Backend: Send + Sync + 'static {
     fn open(&self, kind: DeviceKind, port: &str) -> Result<(InputPort, ManualGrant), ConnectError>;
     /// 测试钩子：`acquire_manual` / `set_mode` 完成后、切入 `Connected` 之前触发。
     fn before_connected(&self) {}
+    /// 连接结束已经记下、还没推送时调用，供测试固定先后。
+    fn before_end_pushed(&self) {}
 }
 pub struct SystemBackend;
 impl Backend for SystemBackend {
@@ -693,6 +695,21 @@ impl Gamepad {
         let latest = Self::refresh(&mut self.slot());
         self.publish(latest)
     }
+    /// `view` 取出之后，能不能操作设备是否又变了。直接看现在的状态，不等推送到达。
+    pub(crate) fn outdated(&self, view: &View) -> bool {
+        let now = self.slot().view();
+        let key = |v: &View| {
+            (
+                v.connection,
+                v.generation,
+                v.epoch,
+                v.mode,
+                v.operating,
+                v.occupied,
+            )
+        };
+        key(&now) != key(view)
+    }
     pub fn last_release(&self) -> Option<ReleaseReport> {
         self.slot().release
     }
@@ -1035,6 +1052,7 @@ impl Gamepad {
             (slot.lease.take(), slot.live.take(), live)
         };
         drop(ended);
+        self.0.backend.before_end_pushed();
         self.state();
     }
 
