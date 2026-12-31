@@ -653,3 +653,5 @@ pub(crate) fn actions(board: &SimLink) -> Vec<&'static str> {
         keys
     })
 }
+
+pub(crate) mod easycon;

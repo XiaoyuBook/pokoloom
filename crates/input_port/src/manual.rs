@@ -625,6 +625,11 @@ impl Desk {
     pub fn capabilities(&self) -> Capabilities {
         self.capabilities
     }
+    /// The position the device makes of `position`. Pure; the same mapping
+    /// every submitted stick goes through.
+    pub fn expressible(&self, position: StickPosition) -> StickPosition {
+        (self.stick)(position)
+    }
     pub fn resume_point(&self) -> ResumePoint {
         self.lock().1.resume
     }

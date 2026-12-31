@@ -536,3 +536,19 @@ fn repair_conflicting_calibration_never_starts() {
     std::fs::remove_file(image).unwrap();
     std::fs::remove_file(path).unwrap();
 }
+
+/// 标定入口的串口是第一个参数；控制板前缀写错同样在读标定和开设备之前拒绝。
+#[test]
+fn calibration_rejects_an_unknown_board_first() {
+    for fly in [false, true] {
+        for port in ["other:x", "EasyCon:x", "easycon:"] {
+            let args = [port, "missing", "unused", "3", "9", "shot"]
+                .iter()
+                .chain(&["--confirm-real-device"])
+                .map(|s| s.to_string())
+                .collect();
+            let e = calibrate(fly, args).unwrap_err();
+            assert!(e.contains("控制板"), "{port}: {e}");
+        }
+    }
+}

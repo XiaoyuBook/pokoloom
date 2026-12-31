@@ -76,3 +76,32 @@ fn have_never_grants_ownership() {
         std::fs::remove_file(&path).unwrap();
     }
 }
+
+/// 控制板前缀写错，要在读标定、建记录目录和开任何设备之前拒绝。
+#[test]
+fn unknown_board_is_rejected_before_anything_is_created() {
+    let out = std::env::temp_dir().join(format!("poko-board-{}", std::process::id()));
+    let dir = out.to_str().unwrap();
+    for port in ["other:x", "EasyCon:x", "easycon:"] {
+        reject(
+            &[
+                "build",
+                "--confirm-real-device",
+                "--blueprint",
+                "../../examples/blueprint_house_5x5x5.json",
+                "--stock",
+                "99,50",
+                "--slot",
+                "3",
+                "--port",
+                port,
+                "--out",
+                dir,
+                "--memory",
+                "missing",
+            ],
+            "控制板",
+        );
+        assert!(!out.exists());
+    }
+}
