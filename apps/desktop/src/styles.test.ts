@@ -268,3 +268,8 @@ describe("类名", () => {
     expect(all.filter((name, i) => all.indexOf(name) !== i)).toEqual([]);
   });
 });
+
+it("岛的画布单独合成，上面贴着活的游戏画面时不会缺一块", () => {
+  // 浏览器略过被小图挡住的部分时，会把画布的上下弄反，在另一头露出底色。jsdom 画不出来，只能守住这条样式。
+  expect(values("pl-island-canvas", "filter")).toEqual(["opacity(1)"]);
+});
