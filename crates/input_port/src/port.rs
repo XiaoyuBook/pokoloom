@@ -142,6 +142,10 @@ pub enum ConnectError {
     /// The worker thread could not be started.
     Thread,
     /// Opening the port or draining its old input failed. No command was sent.
+    ///
+    /// `ResourceBusy`: this process still holds a handle of this port, most
+    /// likely because the system has not yet given back the one of an earlier
+    /// connection. The port was not touched; a later attempt may succeed.
     Open(io::ErrorKind),
     /// The port was opened but the handshake did not complete.
     Closed(Closed),
@@ -172,6 +176,11 @@ pub enum CloseReason {
 }
 /// Final and immutable once reported. `reason` is for logs and names faults of
 /// one protocol; a user interface shows [`Cause`] from the [`Status`] instead.
+///
+/// Both fields describe the stop sequence only. Normally the port handle has
+/// been given back when this is reported and the port can be opened again at
+/// once. If the system is slow with that, this is reported regardless, and
+/// opening the same port fails with `ResourceBusy` until the handle is back.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Closed {
     pub reason: CloseReason,
@@ -224,11 +233,21 @@ enum Phase {
 #[derive(Debug)]
 struct Progress {
     phase: Phase,
+    /// The connection was handed to the caller that asked for it; see
+    /// [`Shared::hand_over`]. Never true of a connection that was over first.
+    handed_over: bool,
+    /// The worker's result, final from the moment its stop sequence is over.
+    /// It becomes the phase when the port handle is back, when the worker has
+    /// waited long enough for that, or when a caller gives up before either.
+    settled: Option<Closed>,
     status: Status,
 }
 #[derive(Debug)]
 pub(crate) struct Shared {
     stop_latch: AtomicU64,
+    /// Over without ever having been handed to a caller; see
+    /// [`Shared::abandoned`].
+    abandoned: AtomicBool,
     pointer_asleep: AtomicBool,
     progress: Mutex<Progress>,
     changed: Condvar,
@@ -245,9 +264,12 @@ impl Shared {
         };
         Self {
             stop_latch: AtomicU64::new(0),
+            abandoned: AtomicBool::new(false),
             pointer_asleep: AtomicBool::new(false),
             progress: Mutex::new(Progress {
                 phase: Phase::Connecting,
+                handed_over: false,
+                settled: None,
                 status,
             }),
             changed: Condvar::new(),
@@ -300,11 +322,23 @@ impl Shared {
         progress.status = status;
         self.notify(&progress);
     }
+    /// The worker has finished and only has the port handle left to give
+    /// back, which no longer affects `closed`. Whoever gives up on the worker
+    /// from here on is told this, not that it does not respond.
+    pub fn settle(&self, closed: Closed) {
+        self.progress().settled.get_or_insert(closed);
+    }
     /// The first report wins, so repeated stops always see the same result.
     pub fn close(&self, closed: Closed) -> Closed {
-        let mut progress = self.progress();
+        self.close_in(self.progress(), closed)
+    }
+    fn close_in(&self, mut progress: MutexGuard<'_, Progress>, closed: Closed) -> Closed {
         if let Phase::Closed(first) = progress.phase {
             return first;
+        }
+        // Under the lock that handing over takes: it is one or the other.
+        if !progress.handed_over {
+            self.abandoned.store(true, Ordering::SeqCst);
         }
         progress.phase = Phase::Closed(closed);
         progress.status = Status {
@@ -319,11 +353,15 @@ impl Shared {
     }
     /// Wait until `poll` answers. Returns `None` after `timeout`. Once a stop
     /// is raised by anyone, a worker that does not finish in time is given up.
-    fn wait<T>(&self, timeout: Duration, poll: impl Fn(&Progress) -> Option<T>) -> Option<T> {
+    fn wait<T>(
+        &self,
+        timeout: Duration,
+        mut poll: impl FnMut(&mut Progress) -> Option<T>,
+    ) -> Option<T> {
         let started = Instant::now();
         let mut progress = self.progress();
         loop {
-            if let Some(answer) = poll(&progress) {
+            if let Some(answer) = poll(&mut progress) {
                 return Some(answer);
             }
             let mut left = timeout.saturating_sub(started.elapsed());
@@ -359,7 +397,36 @@ impl Shared {
             self.time.clock.wait_ended();
         }
     }
-    fn wait_closed(&self, timeout: Duration) -> Option<Closed> {
+    /// The connection is over and was never handed to a caller: nobody ever
+    /// held it, so nothing was pressed through it. A worker that was given up
+    /// while connecting finds out here once it gets on again, and then leaves
+    /// the port alone. Lock-free, so asking never delays a stop.
+    ///
+    /// Whether the worker had reported itself ready does not matter: one
+    /// that did so just as its caller stopped waiting was given up all the
+    /// same, and its caller was told that connecting had failed.
+    pub fn abandoned(&self) -> bool {
+        self.abandoned.load(Ordering::SeqCst)
+    }
+    /// Waits for the worker to come up and hands the connection to the
+    /// caller, or tells why there is none. The only way a connection gets to
+    /// a caller.
+    ///
+    /// Taking the connection and ending it are decided under one lock, so a
+    /// connection is either handed over or, once over, abandoned: never both
+    /// and never neither.
+    pub(crate) fn hand_over(&self, timeout: Duration) -> Result<Info, Closed> {
+        let taken = self.wait(timeout, |progress| match progress.phase {
+            Phase::Connecting => None,
+            Phase::Ready(info) => {
+                progress.handed_over = true;
+                Some(Ok(info))
+            }
+            Phase::Closed(closed) => Some(Err(closed)),
+        });
+        taken.unwrap_or_else(|| Err(self.give_up()))
+    }
+    pub(crate) fn wait_closed(&self, timeout: Duration) -> Option<Closed> {
         self.wait(timeout, |progress| match progress.phase {
             Phase::Closed(closed) => Some(closed),
             _ => None,
@@ -369,12 +436,17 @@ impl Shared {
         self.request_stop();
         self.wait_closed(GUARD).unwrap_or_else(|| self.give_up())
     }
-    fn give_up(&self) -> Closed {
+    /// Stop waiting for the worker. If its stop sequence is over and only the
+    /// port handle is outstanding, its own result is the answer; otherwise
+    /// nothing is known about the release.
+    pub(crate) fn give_up(&self) -> Closed {
         self.request_stop();
-        self.close(Closed {
+        let progress = self.progress();
+        let closed = progress.settled.unwrap_or(Closed {
             reason: CloseReason::Unresponsive,
             release: StopResult::Unconfirmed,
-        })
+        });
+        self.close_in(progress, closed)
     }
 }
 
@@ -549,29 +621,23 @@ impl InputPort {
             .name("input-port".into())
             .spawn(move || worker.run(name))
             .map_err(|_| ConnectError::Thread)?;
-        let settled = shared.wait(CONNECT_GUARD, |progress| match progress.phase {
-            Phase::Connecting => None,
-            phase => Some(phase),
-        });
-        let closed = match settled {
-            Some(Phase::Ready(info)) => {
+        match shared.hand_over(CONNECT_GUARD) {
+            Ok(info) => {
                 let longest = |(_, limits): (_, Limits)| limits.max_move.max(limits.place_hold);
-                return Ok(Self {
+                Ok(Self {
                     shared,
                     commands,
                     info,
                     longest_hold: automation.map(longest).unwrap_or_default(),
                     time,
                     desk,
-                });
+                })
             }
-            Some(Phase::Closed(closed)) => closed,
-            _ => shared.give_up(),
-        };
-        Err(match closed.reason {
-            CloseReason::Open(kind) => ConnectError::Open(kind),
-            _ => ConnectError::Closed(closed),
-        })
+            Err(closed) => Err(match closed.reason {
+                CloseReason::Open(kind) => ConnectError::Open(kind),
+                _ => ConnectError::Closed(closed),
+            }),
+        }
     }
     pub fn info(&self) -> Info {
         self.info
@@ -637,6 +703,10 @@ impl InputPort {
         self.shared.wait_closed(timeout)
     }
     /// Stop, neutralize, close the port and report how far the release got.
+    ///
+    /// Bounded by the stop guard. The port can normally be reopened at once.
+    /// If the system is slow to give the handle back, the result is reported
+    /// without it; see [`Closed`].
     pub fn close(self) -> Closed {
         self.shared.stop()
     }
@@ -853,8 +923,9 @@ fn call<T, E: From<Error>>(
         .send(command(answer.waiter()))
         .map_err(|_| Error::Closed)?;
     answer.wait(timeout).unwrap_or_else(|timed_out| {
-        if timed_out {
-            shared.give_up();
+        // The worker may have finished without answering and only be giving
+        // the port handle back: then the connection has ended, nothing hangs.
+        if timed_out && shared.give_up().reason == CloseReason::Unresponsive {
             return Err(Error::Unresponsive.into());
         }
         Err(Error::Closed.into())
@@ -883,6 +954,162 @@ impl From<session::Error> for Error {
 mod tests {
     use super::*;
     use std::sync::Arc;
+    const UNRESPONSIVE: Closed = Closed {
+        reason: CloseReason::Unresponsive,
+        release: StopResult::Unconfirmed,
+    };
+    const WRITTEN: Closed = Closed {
+        reason: CloseReason::Stopped,
+        release: StopResult::HostWritten,
+    };
+    fn shared() -> Arc<Shared> {
+        Arc::new(Shared::new(Timebase::new(SystemClock)))
+    }
+    /// The worker is past its stop sequence and only waits for the handle.
+    #[test]
+    fn a_settled_result_is_what_giving_up_reports() {
+        let shared = shared();
+        shared.settle(WRITTEN);
+        assert!(shared.wait_closed(Duration::ZERO).is_none(), "not yet");
+        assert_eq!(shared.give_up(), WRITTEN);
+        // The worker's own report, once the handle is back, changes nothing.
+        assert_eq!(shared.close(WRITTEN), WRITTEN);
+        assert_eq!(shared.stop(), WRITTEN);
+    }
+    #[test]
+    fn settling_after_the_worker_was_given_up_does_not_rewrite_the_result() {
+        let shared = shared();
+        assert_eq!(shared.give_up(), UNRESPONSIVE);
+        shared.settle(WRITTEN);
+        assert_eq!(shared.close(WRITTEN), UNRESPONSIVE);
+        assert_eq!(shared.stop(), UNRESPONSIVE);
+    }
+    #[test]
+    fn an_unconfirmed_result_stays_unconfirmed_when_settled() {
+        let fault = Closed {
+            reason: CloseReason::Fault(session::Fault::Write),
+            release: StopResult::Unconfirmed,
+        };
+        let shared = shared();
+        shared.settle(fault);
+        assert_eq!(shared.stop(), fault);
+    }
+    /// A command that is not answered because the worker has finished has met
+    /// the end of the connection, not a hung worker; and one that is not
+    /// answered by a worker that has not finished still has.
+    #[test]
+    fn a_call_that_times_out_is_unresponsive_only_if_the_worker_is() {
+        let timeout = Duration::from_millis(10);
+        let ask = |shared: &Arc<Shared>| -> Result<(), Error> {
+            let (commands, _kept) = mpsc::channel();
+            call(shared, &commands, timeout, Command::Acquire)
+        };
+        // Either way the command must not take effect later: the stop is
+        // raised and the connection is over when the call returns, without
+        // anyone asking for that afterwards.
+        let over = |shared: &Arc<Shared>| {
+            assert!(shared.stop_requested(), "the stop was not raised");
+            shared.wait_closed(Duration::ZERO)
+        };
+        let finished = shared();
+        finished.settle(WRITTEN);
+        assert_eq!(ask(&finished), Err(Error::Closed));
+        assert_eq!(over(&finished), Some(WRITTEN));
+        assert_eq!(finished.stop(), WRITTEN);
+        let hung = shared();
+        assert_eq!(ask(&hung), Err(Error::Unresponsive));
+        assert_eq!(over(&hung), Some(UNRESPONSIVE));
+        assert_eq!(hung.stop(), UNRESPONSIVE);
+    }
+    fn info() -> Info {
+        Info {
+            connection: 1,
+            capabilities: TwinJoy::CAPABILITIES,
+            route: None,
+            report_period: None,
+            capability: DisconnectCapability::HostTimedOnly,
+        }
+    }
+    const SOON: Duration = Duration::from_millis(10);
+    /// The worker reports itself ready in the instant after its caller
+    /// stopped waiting and before the caller gave it up (review, round
+    /// five). Nobody got this connection, so it is abandoned like any other
+    /// that was given up while connecting.
+    #[test]
+    fn ready_too_late_to_be_handed_over_is_abandoned() {
+        let shared = shared();
+        shared.ready(info());
+        assert!(!shared.abandoned(), "it is not over yet");
+        assert_eq!(shared.give_up(), UNRESPONSIVE);
+        assert!(shared.abandoned());
+        // Nor can it be had afterwards.
+        assert_eq!(shared.hand_over(SOON), Err(UNRESPONSIVE));
+        assert!(shared.abandoned());
+    }
+    /// A connection that was handed over has an owner who may have pressed
+    /// something: it is never abandoned, however it ends.
+    #[test]
+    fn handed_over_is_never_abandoned() {
+        let shared = shared();
+        shared.ready(info());
+        assert_eq!(shared.hand_over(SOON), Ok(info()));
+        assert_eq!(shared.give_up(), UNRESPONSIVE);
+        assert!(!shared.abandoned());
+        let shared = self::shared();
+        shared.ready(info());
+        assert_eq!(shared.hand_over(SOON), Ok(info()));
+        assert_eq!(shared.close(WRITTEN), WRITTEN);
+        assert!(!shared.abandoned());
+    }
+    /// Every way of there being no connection for the caller is abandoning.
+    #[test]
+    fn not_handed_over_is_abandoned_however_it_ended() {
+        // The worker did not come up in time. Bounded by the time given.
+        let late = shared();
+        let started = Instant::now();
+        assert_eq!(late.hand_over(SOON), Err(UNRESPONSIVE));
+        assert!(started.elapsed() < Duration::from_secs(1));
+        assert!(late.abandoned() && late.stop_requested());
+        // Coming up now changes nothing.
+        late.ready(info());
+        assert_eq!(late.hand_over(SOON), Err(UNRESPONSIVE));
+        assert!(late.abandoned());
+        // The worker ended it itself, before or after it was ready.
+        let failed = shared();
+        failed.close(WRITTEN);
+        assert_eq!(failed.hand_over(SOON), Err(WRITTEN));
+        assert!(failed.abandoned());
+        let failed = shared();
+        failed.ready(info());
+        failed.close(WRITTEN);
+        assert_eq!(failed.hand_over(SOON), Err(WRITTEN));
+        assert!(failed.abandoned());
+    }
+    /// The two exclude each other also when they meet: with a worker that
+    /// comes up at any moment around the end of the wait, the caller either
+    /// has the connection or the connection is abandoned.
+    #[test]
+    fn handing_over_and_giving_up_exclude_each_other() {
+        for round in 0..200u64 {
+            let shared = shared();
+            let worker = shared.clone();
+            let wait = Duration::from_micros(200 + round % 7 * 100);
+            let coming_up = thread::spawn(move || {
+                thread::sleep(wait.saturating_sub(Duration::from_micros(round % 5 * 60)));
+                worker.ready(info())
+            });
+            let handed = shared.hand_over(wait);
+            coming_up.join().unwrap();
+            let ended = shared.give_up();
+            match handed {
+                Ok(_) => assert!(!shared.abandoned(), "handed over and abandoned"),
+                Err(closed) => {
+                    assert_eq!((closed, ended), (UNRESPONSIVE, UNRESPONSIVE));
+                    assert!(shared.abandoned(), "neither handed over nor abandoned");
+                }
+            }
+        }
+    }
     #[test]
     fn stop_request_is_lock_free_and_first_timestamp_wins() {
         let shared = Arc::new(Shared::new(Timebase::new(SystemClock)));

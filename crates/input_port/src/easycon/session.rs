@@ -752,6 +752,17 @@ impl Session {
         self.check_overdue();
         self.flight.take()
     }
+    /// The owner could begin the outstanding open only `by` later, because
+    /// the system was still giving back the handle it replaces. The budget of
+    /// the open does not pay for that.
+    pub fn open_delayed(&mut self, open_id: u64, by: Duration) {
+        if let Some(flight) = &mut self.flight
+            && flight.id == open_id
+            && flight.step == Step::Open
+        {
+            flight.deadline = flight.deadline.saturating_add(by);
+        }
+    }
     pub fn on_open_result(&mut self, open_id: u64, opened: bool, now: Duration) {
         let Some(Flight { overdue, .. }) = self.land(open_id, true, now) else {
             return;
@@ -985,6 +996,32 @@ mod tests {
             ..Default::default()
         };
         desk.submit(&snapshot, now).unwrap()
+    }
+
+    /// The time an open had to wait for the old handle is given to that open
+    /// and to nothing else: not to an open that is no longer outstanding, and
+    /// not to a write, which must stay as overdue as it is.
+    #[test]
+    fn only_the_open_that_waited_is_given_more_time() {
+        let desk = Arc::new(Desk::new(pad::CAPABILITIES, pad::nearest));
+        let mut s = Session::build(None, Some(desk)).unwrap();
+        s.connect(ms(0)).unwrap();
+        let Some(Io::Open(open)) = s.next_io(ms(0)) else {
+            panic!()
+        };
+        let deadline = |s: &Session| s.flight.as_ref().expect("in flight").deadline;
+        let given = deadline(&s);
+        s.open_delayed(open.open_id + 1, ms(300));
+        assert_eq!(deadline(&s), given, "another open's wait");
+        s.open_delayed(open.open_id, ms(300));
+        assert_eq!(deadline(&s), given + ms(300));
+        s.on_open_result(open.open_id, true, ms(0));
+        let Some(Io::Write(write)) = s.next_io(ms(0)) else {
+            panic!("nothing to write")
+        };
+        let given = deadline(&s);
+        s.open_delayed(write.write_id, ms(300));
+        assert_eq!(deadline(&s), given, "a write is not an open");
     }
 
     /// The first packet may have been spoiled. If only it counted, the next

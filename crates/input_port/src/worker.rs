@@ -17,6 +17,9 @@ use std::{
     sync::{Arc, mpsc::Receiver},
     time::Duration,
 };
+use wire::{Abandoned, Wire};
+
+mod wire;
 
 /// Upper bound on how long a quiet or chatty line can delay a stop, refresh or release.
 const POLL: Duration = Duration::from_millis(2);
@@ -65,10 +68,13 @@ pub(crate) struct Worker<T> {
     port: String,
     /// Tag of the handle being read.
     link: u64,
+    /// The port has been open at some time, so something may have been sent.
     opened: bool,
+    /// Nothing is left to do on the port; see [`Worker::leave`].
+    leaving: bool,
     /// Why the port did not open.
     open_error: Option<io::ErrorKind>,
-    transport: T,
+    wire: Wire<T>,
     time: Timebase,
     shared: Arc<Shared>,
     desk: Arc<Desk>,
@@ -108,8 +114,9 @@ impl<T: SerialTransport> Worker<T> {
             port: String::new(),
             link: 0,
             opened: false,
+            leaving: false,
             open_error: None,
-            transport,
+            wire: Wire::new(transport, shared.clone()),
             time,
             connection: shared.connection(),
             shared,
@@ -145,18 +152,16 @@ impl<T: SerialTransport> Worker<T> {
                 self.drive()
             }));
         }
-        let _ = catch_unwind(AssertUnwindSafe(|| self.transport.close()));
-        // Published after closing, so the caller can reopen the port at once.
-        self.shared.close(Closed {
-            reason: reason
-                .or(self.fault.map(|fault| match self.open_error {
-                    // Otherwise something may have been sent before.
-                    Some(kind) if fault == Fault::Open && !self.opened => CloseReason::Open(kind),
-                    _ => CloseReason::Fault(fault),
-                }))
-                .unwrap_or(CloseReason::Stopped),
+        let reason = reason.or(self.fault.map(|fault| match self.open_error {
+            // Otherwise something may have been sent before.
+            Some(kind) if fault == Fault::Open && !self.opened => CloseReason::Open(kind),
+            _ => CloseReason::Fault(fault),
+        }));
+        let closed = Closed {
+            reason: reason.unwrap_or(CloseReason::Stopped),
             release: self.release.unwrap_or(StopResult::Unconfirmed),
-        });
+        };
+        self.wire.finish(closed);
     }
     /// The previous side has finished, and no reply to it is in transit.
     fn start(&mut self, side: Side) -> bool {
@@ -168,11 +173,11 @@ impl<T: SerialTransport> Worker<T> {
     /// after a fault, and then hands over if that was the point of stopping.
     fn drive(&mut self) {
         loop {
-            while !self.device.finished() {
+            while !self.device.finished() && !self.leaving {
                 self.turn();
                 self.publish();
             }
-            if !self.hand_over() {
+            if self.leaving || !self.hand_over() {
                 return;
             }
         }
@@ -495,15 +500,39 @@ impl<T: SerialTransport> Worker<T> {
     fn open(&mut self, open: PendingOpen) {
         self.outstanding = Some(Outstanding::Open(open.open_id));
         self.link = open.link;
-        self.transport.close();
-        let deadline = self.time.epoch + open.deadline;
-        let opened = self
-            .transport
-            .open(&self.port, open.baud_rate, deadline)
-            .and_then(|()| {
+        let before = self.time.now();
+        // The device budgets the opening. The time the system takes to give
+        // the previous handle back is not part of that.
+        let mut waited = Duration::ZERO;
+        if self.wire.close() {
+            waited = self.time.now().saturating_sub(before);
+            self.device.open_delayed(open.open_id, waited);
+        }
+        let deadline = self.time.epoch + open.deadline.saturating_add(waited);
+        let Ok(opening) = self.wire.open(&self.port, open.baud_rate, deadline) else {
+            return self.leave();
+        };
+        // This process holds a handle of the port that is not this
+        // connection's: the port is not its to try. To the device this would
+        // be one failed attempt, and it would go on to the next baud rate,
+        // which opens the port wrongly should it come free meanwhile.
+        if let Err(error) = &opening
+            && error.kind() == io::ErrorKind::ResourceBusy
+        {
+            self.open_error = Some(error.kind());
+            self.fault = Some(Fault::Open);
+            return self.leave();
+        }
+        let opened = match opening {
+            Ok(()) => {
                 let deadline = self.time.instant() + SERIAL_TIMEOUT;
-                self.transport.clear_input(deadline)
-            });
+                match self.wire.clear_input(deadline) {
+                    Ok(cleared) => cleared,
+                    Err(Abandoned) => return self.leave(),
+                }
+            }
+            Err(error) => Err(error),
+        };
         self.outstanding = None;
         match &opened {
             Ok(()) => self.opened = true,
@@ -514,30 +543,38 @@ impl<T: SerialTransport> Worker<T> {
             .on_open_result(open.open_id, opened.is_ok(), now);
         self.drain_events();
     }
+    /// Nothing is asked of the port any more and the device is told nothing
+    /// more: either the port is not this connection's to open, or its callers
+    /// gave it up before it came up. The handle, if there is one, goes back.
+    fn leave(&mut self) {
+        self.outstanding = None;
+        self.leaving = true;
+    }
     fn write(&mut self, write: PendingWrite) {
         self.outstanding = Some(Outstanding::Write(write.write_id));
-        let result =
-            match self
-                .transport
-                .write_if(write.frame, self.time.epoch + write.deadline, &|| {
-                    !self.shared.stop_requested() || self.device.is_stop_write(write.write_id)
-                }) {
-                Ok(WriteCommit::Submitted) => WriteResult::Written,
-                Ok(WriteCommit::Rejected) => {
-                    let _ = self.device.cancel_unsubmitted_write(write.write_id);
-                    self.outstanding = None;
-                    return;
+        let allowed = || !self.shared.stop_requested() || self.device.is_stop_write(write.write_id);
+        let deadline = self.time.epoch + write.deadline;
+        let Ok(written) = self.wire.write_if(write.frame, deadline, &allowed) else {
+            return self.leave();
+        };
+        let result = match written {
+            Ok(WriteCommit::Submitted) => WriteResult::Written,
+            Ok(WriteCommit::Rejected) => {
+                let _ = self.device.cancel_unsubmitted_write(write.write_id);
+                self.outstanding = None;
+                return;
+            }
+            Err(error) => {
+                let Ok(connected) = self.wire.is_connected() else {
+                    return self.leave();
+                };
+                match error.kind() {
+                    _ if !connected => WriteResult::Disconnected,
+                    io::ErrorKind::TimedOut => WriteResult::TimedOut,
+                    _ => WriteResult::Failed,
                 }
-                Err(error)
-                    if error.kind() == io::ErrorKind::TimedOut
-                        && !self.transport.is_connected() =>
-                {
-                    WriteResult::Disconnected
-                }
-                Err(error) if error.kind() == io::ErrorKind::TimedOut => WriteResult::TimedOut,
-                Err(_) if !self.transport.is_connected() => WriteResult::Disconnected,
-                Err(_) => WriteResult::Failed,
-            };
+            }
+        };
         self.outstanding = None;
         let now = self.time.now();
         self.device.on_write_result(write.write_id, result, now);
@@ -547,13 +584,29 @@ impl<T: SerialTransport> Worker<T> {
     fn receive(&mut self) -> Option<()> {
         let from = self.time.now();
         let mut buffer = [0; 256];
-        let result = self.transport.read(&mut buffer, self.time.instant() + POLL);
+        let deadline = self.time.instant() + POLL;
+        let Ok(result) = self.wire.read(&mut buffer, deadline) else {
+            self.leave();
+            return Some(());
+        };
         let now = self.time.now();
         let link = self.link;
+        if let Ok(count) = result
+            && count > 0
+        {
+            self.device.on_bytes(link, &buffer[..count], from, now);
+            return Some(());
+        }
+        // Some drivers return nothing instead of failing.
+        match self.wire.is_connected() {
+            Ok(true) => {}
+            Ok(false) => return None,
+            Err(Abandoned) => {
+                self.leave();
+                return Some(());
+            }
+        }
         match result {
-            Ok(count) if count > 0 => self.device.on_bytes(link, &buffer[..count], from, now),
-            // Some drivers return nothing instead of failing.
-            _ if !self.transport.is_connected() => return None,
             Err(error)
                 if matches!(
                     error.kind(),

@@ -394,6 +394,8 @@ fn cause_code(cause: Cause) -> &'static str {
         // 端口不存在和被其他程序占用，Windows 串口库给出同一种错误。
         Cause::Open(io::ErrorKind::NotFound | io::ErrorKind::NotConnected)
         | Cause::Open(io::ErrorKind::PermissionDenied) => "port_unavailable",
+        // 本程序上一次连接的句柄系统还没有还回来，端口没有打开，稍后再连即可。
+        Cause::Open(io::ErrorKind::ResourceBusy) => "port_unavailable",
         Cause::Open(_) => "port_open_failed",
         Cause::Incompatible => "device_incompatible",
         Cause::ConsoleNotReady => "console_not_ready",
@@ -884,11 +886,13 @@ impl Gamepad {
         let lease = match ready {
             Ok(lease) => lease,
             Err(code) => {
-                // 连接自己先结束了，以它的原因为准。
+                // 连接自己先结束了，以它的原因为准。结果可能还在等串口句柄归还、没有公布，
+                // 这时由下面的关闭带回来：不是我们停下的，就是它自己结束的。
                 let ended = port.wait_closed(Duration::ZERO);
-                let release = port.close().release;
-                let code = ended.map_or(code, |closed| close_code(closed.reason));
-                return self.fail(attempt_id, kind, name, code, Some(release));
+                let closed = port.close();
+                let own = (closed.reason != CloseReason::Stopped).then_some(closed);
+                let code = ended.or(own).map_or(code, |ended| close_code(ended.reason));
+                return self.fail(attempt_id, kind, name, code, Some(closed.release));
             }
         };
         self.0.backend.before_connected();

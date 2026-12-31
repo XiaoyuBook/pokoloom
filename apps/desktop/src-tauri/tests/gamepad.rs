@@ -540,6 +540,8 @@ fn failures_are_reported_and_allow_another_try<B: Board>() {
     let rig = Rig::<B>::new();
     for (kind, code) in [
         (io::ErrorKind::NotConnected, "port_unavailable"),
+        // 本程序上一次连接的句柄系统还没收回去：端口不可用，稍后再试。
+        (io::ErrorKind::ResourceBusy, "port_unavailable"),
         (io::ErrorKind::TimedOut, "port_open_failed"),
     ] {
         *rig.bench.refuse.lock().unwrap() = Some(kind);
@@ -1301,4 +1303,212 @@ fn views_are_pushed_in_order_and_hide_the_port<B: Board>() {
         }
         assert!(!serde_json::to_string(&view).unwrap().contains("COM3"));
     }
+}
+
+// ---- 串口句柄释放慢（议题 93）----
+
+/// 系统归还串口句柄慢的开发板：`close` 卡在闸上，由测试放行，不真的等几秒。
+/// 句柄没有还回来之前，同一个端口再打开会被拒绝，和系统的做法一样。
+mod slow {
+    use super::*;
+    use input_port::Frame;
+    use input_port::port::{InputPort, ManualGrant, SharedOptions};
+    use input_port::serial::SerialTransport;
+    use std::sync::{Arc, Condvar, Mutex};
+
+    #[derive(Clone, Default)]
+    pub struct Gate(Arc<(Mutex<bool>, Condvar)>);
+    impl Gate {
+        pub fn set(&self, shut: bool) {
+            *self.0.0.lock().unwrap() = shut;
+            self.0.1.notify_all();
+        }
+        fn pass(&self) {
+            let shut = self.0.0.lock().unwrap();
+            drop(self.0.1.wait_while(shut, |shut| *shut).unwrap());
+        }
+    }
+    struct Slow<T> {
+        inner: T,
+        bench: Bench,
+        mine: bool,
+    }
+    impl<T: SerialTransport> SerialTransport for Slow<T> {
+        fn open(&mut self, port: &str, baud_rate: u32, deadline: Instant) -> io::Result<()> {
+            self.close();
+            if self.bench.held.swap(true, Ordering::SeqCst) {
+                return Err(io::ErrorKind::ResourceBusy.into());
+            }
+            self.mine = true;
+            self.inner.open(port, baud_rate, deadline)
+        }
+        fn write_all(&mut self, frame: Frame, deadline: Instant) -> io::Result<()> {
+            let result = self.inner.write_all(frame, deadline);
+            let bench = &self.bench;
+            let mode = |device: &input_port::sim::SimDevice| {
+                matches!(device.trace().last(), Some(Observed::Mode(_)))
+            };
+            if bench.connected.load(Ordering::SeqCst)
+                && bench.link.with_device(mode)
+                && bench.unplug_on_mode.swap(false, Ordering::SeqCst)
+            {
+                bench.link.inject(Injection::Unplug);
+            }
+            result
+        }
+        fn read(&mut self, buffer: &mut [u8], deadline: Instant) -> io::Result<usize> {
+            self.inner.read(buffer, deadline)
+        }
+        fn clear_input(&mut self, deadline: Instant) -> io::Result<()> {
+            self.inner.clear_input(deadline)
+        }
+        fn is_connected(&self) -> bool {
+            self.inner.is_connected()
+        }
+        fn close(&mut self) {
+            if std::mem::take(&mut self.mine) {
+                self.bench.connected.store(false, Ordering::SeqCst);
+                self.bench.closing.pass();
+                self.inner.close();
+                self.bench.held.store(false, Ordering::SeqCst);
+            }
+        }
+    }
+    /// 一块实时的模拟 TwinJoy，句柄归还由 `closing` 控制。
+    #[derive(Clone)]
+    pub struct Bench {
+        pub link: SimLink,
+        pub closing: Gate,
+        /// 系统还占着句柄。
+        pub held: Arc<AtomicBool>,
+        /// 连上之后切模式的命令一写出就拔线：回应读不到，这次操作半路失败。
+        pub unplug_on_mode: Arc<AtomicBool>,
+        connected: Arc<AtomicBool>,
+    }
+    impl Bench {
+        pub fn new() -> Self {
+            Self {
+                link: SimLink::realtime(PERIOD),
+                closing: Gate::default(),
+                held: Arc::default(),
+                unplug_on_mode: Arc::default(),
+                connected: Arc::default(),
+            }
+        }
+    }
+    impl Backend for Bench {
+        fn ports(&self) -> io::Result<Vec<String>> {
+            Ok(vec!["COM3".into()])
+        }
+        fn open(
+            &self,
+            kind: DeviceKind,
+            port: &str,
+        ) -> Result<(InputPort, ManualGrant), ConnectError> {
+            let options = SharedOptions {
+                device: kind.board(),
+                port: port.into(),
+                automation: None,
+            };
+            let transport = Slow {
+                inner: self.link.transport(),
+                bench: self.clone(),
+                mine: false,
+            };
+            let link = self.link.clone();
+            let opened = InputPort::connect_shared_with(options, transport, link);
+            self.connected.store(opened.is_ok(), Ordering::SeqCst);
+            opened
+        }
+    }
+    pub fn until(gamepad: &Gamepad, what: &str, done: impl Fn(&View) -> bool) -> View {
+        let started = Instant::now();
+        loop {
+            let view = gamepad.state();
+            if done(&view) {
+                return view;
+            }
+            assert!(started.elapsed() < PATIENCE, "没有等到：{what}，{view:?}");
+            thread::sleep(ms(1));
+        }
+    }
+}
+
+fn gamepad_release(view: &View) -> Option<(u64, Release)> {
+    let report = view.release.as_ref()?;
+    Some((report.generation, report.result))
+}
+
+/// 整条链路：连着的开发板断开时系统归还句柄慢。断开照常有结果，不误报“无法确认”；
+/// 句柄还没还回来就再连，立刻报端口不可用，不卡住也不多报松键；还回来之后再连就连上。
+#[test]
+fn reconnecting_before_the_handle_is_back_says_unavailable_and_works_afterwards() {
+    let bench = slow::Bench::new();
+    let gamepad = Gamepad::new(bench.clone(), |_| {});
+    let connect = || {
+        gamepad
+            .connect(DeviceKind::Twinjoy, "COM3".into(), Mode::Gamepad)
+            .unwrap();
+        slow::until(&gamepad, "连接有结果", |view| {
+            view.connection != Phase::Connecting
+        })
+    };
+    assert_eq!(connect().connection, Phase::Connected);
+    bench.closing.set(true);
+    let started = Instant::now();
+    gamepad.end(false);
+    assert_eq!(gamepad.ended(), Some(Release::FirmwareProcessed));
+    assert!(started.elapsed() < Duration::from_secs(1), "断开在等句柄");
+    assert!(bench.held.load(Ordering::SeqCst), "句柄还在归还");
+    assert!(gamepad.state().unreleased.is_empty());
+
+    let started = Instant::now();
+    let refused = connect();
+    assert!(started.elapsed() < Duration::from_secs(1), "重连在等句柄");
+    assert_eq!(refused.connection, Phase::Disconnected);
+    assert_eq!(refused.error, Some("port_unavailable"));
+    // 这次没有打开端口，松键报告仍是上次断开留下的那一份，没有新的。
+    let left = gamepad_release(&refused);
+    assert_eq!(left, Some((1, Release::FirmwareProcessed)));
+    assert!(refused.unreleased.is_empty(), "{:?}", refused.unreleased);
+
+    bench.closing.set(false);
+    let started = Instant::now();
+    while bench.held.load(Ordering::SeqCst) {
+        assert!(started.elapsed() < PATIENCE, "句柄一直没有还回来");
+        thread::sleep(ms(1));
+    }
+    let again = connect();
+    assert_eq!((again.connection, again.error), (Phase::Connected, None));
+    gamepad.end(false);
+    assert_eq!(gamepad.ended(), Some(Release::FirmwareProcessed));
+}
+
+/// 连接阶段因为开发板不支持所选模式而失败：连接本身没有结束，是我们随后把它关掉的。
+/// 报的是不支持，不能被这次关闭盖成“已停止”。
+#[test]
+fn an_unsupported_mode_is_reported_as_that_and_not_as_a_stop() {
+    let rig = Rig::<EasyLink>::new();
+    rig.gamepad
+        .connect(DeviceKind::Easycon, "COM3".into(), Mode::Pointer)
+        .unwrap();
+    let view = rig.until("连接失败", |v| v.connection == Phase::Disconnected);
+    assert_eq!(view.error, Some("action_unsupported"));
+}
+
+/// 连上后切模式时断线，句柄又归还得慢。报的仍是断线，不是笼统的“连接已关闭”。
+#[test]
+fn a_link_lost_while_connecting_keeps_its_reason_when_the_handle_is_slow() {
+    let bench = slow::Bench::new();
+    let gamepad = Gamepad::new(bench.clone(), |_| {});
+    bench.closing.set(true);
+    bench.unplug_on_mode.store(true, Ordering::SeqCst);
+    gamepad
+        .connect(DeviceKind::Twinjoy, "COM3".into(), Mode::Pointer)
+        .unwrap();
+    let view = slow::until(&gamepad, "连接失败", |view| {
+        view.connection == Phase::Disconnected
+    });
+    assert_eq!(view.error, Some("link_lost"));
+    bench.closing.set(false);
 }

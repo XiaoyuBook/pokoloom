@@ -107,6 +107,9 @@ impl Device for EasyCon {
     fn next_io(&mut self, now: Duration) -> Option<Io> {
         self.session.next_io(now)
     }
+    fn open_delayed(&mut self, id: u64, by: Duration) {
+        self.session.open_delayed(id, by)
+    }
     fn on_open_result(&mut self, id: u64, opened: bool, now: Duration) {
         self.session.on_open_result(id, opened, now)
     }
