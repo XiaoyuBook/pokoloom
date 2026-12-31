@@ -803,7 +803,7 @@
 }
 
 /* 矮一点：两个两个并排。标尺在左，旗子和显示范围在右。 */
-@container pl-right (height < 474px) {
+@container pl-right (height < 570px) {
   .pl-right-stack {
     width: 136px;
   }
@@ -846,18 +846,47 @@
     margin-top: 29px;
   }
 }
-/* 再矮就排不下标尺了，收成四行，每样都还点得到。 */
+/* 再矮一点：视角那几个按钮三个一排，给标尺留出地方。 */
+@container pl-right (height < 306px) {
+  .pl-camera {
+    grid-template-columns: repeat(3, 45px);
+  }
+  .pl-view-button {
+    width: 45px;
+    font-size: 11px;
+  }
+}
+/* 窗口又窄又矮时，左边的工具条会压到带字的按钮，只留图标。 */
+@container pl-island (width < 500px) {
+  @container pl-right (height < 306px) {
+    .pl-camera {
+      grid-template-columns: repeat(3, 36px);
+      justify-content: end;
+    }
+    .pl-view-button {
+      width: 36px;
+    }
+    .pl-view-button > span {
+      position: absolute;
+      overflow: hidden;
+      width: 1px;
+      height: 1px;
+      clip-path: inset(50%);
+    }
+  }
+}
+/* 再矮就排不下标尺了，收成五行，每样都还点得到。 */
 @container pl-right (height < 262px) {
   .pl-right-stack {
     gap: 4px;
     width: 108px;
   }
   .pl-camera {
-    grid-template-columns: repeat(4, 27px);
+    grid-template-columns: repeat(3, 36px);
     gap: 0;
   }
   .pl-view-button {
-    width: 27px;
+    width: 36px;
     padding: 2px 0;
   }
   .pl-view-button > span {
