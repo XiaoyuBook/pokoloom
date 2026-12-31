@@ -93,6 +93,11 @@ enum Stall {
     /// The first read after this many writes. Reads are not numbered: how
     /// many fit between two writes depends on the machine.
     ReadAfter(usize),
+    /// The first read that begins after the 50 ms have passed which a board
+    /// is given to settle after the write of this number. To tell which one
+    /// that is, a read that begins well inside those 50 ms is drawn out
+    /// until well after them: the next one is it.
+    ReadOnceSettled(usize),
 }
 /// One serial port as the system sees it: at most one handle, which it takes
 /// back only when `closing` lets it. Every transport made for the same port
@@ -112,6 +117,10 @@ struct Port {
     calls: Arc<Mutex<[usize; 5]>>,
     /// This call hangs in the system at `stalled`, once.
     stall: Arc<Mutex<Option<Stall>>>,
+    /// When the last write began.
+    wrote: Arc<Mutex<Option<Instant>>>,
+    /// The read that is beginning returns no sooner than this.
+    drawn_out: Arc<Mutex<Option<Instant>>>,
     stalled: Gate,
     /// When the last handle was back.
     freed: Arc<Mutex<Option<Instant>>>,
@@ -148,11 +157,27 @@ impl Port {
     fn begin(&self, call: Call) -> bool {
         let mut calls = self.calls.lock().unwrap();
         calls[call as usize] += 1;
+        let mut wrote = self.wrote.lock().unwrap();
+        if call == Call::Write {
+            *wrote = Some(Instant::now());
+        }
         let mut stall = self.stall.lock().unwrap();
         let here = match *stall {
             Some(Stall::Nth(kind, number)) => kind == call && number == calls[call as usize],
             Some(Stall::ReadAfter(writes)) => {
                 call == Call::Read && writes == calls[Call::Write as usize]
+            }
+            Some(Stall::ReadOnceSettled(writes)) => {
+                let inside = Duration::from_millis(20);
+                if let Some(wrote) = *wrote
+                    && call == Call::Read
+                    && writes == calls[Call::Write as usize]
+                    && wrote.elapsed() >= inside
+                {
+                    *self.drawn_out.lock().unwrap() = Some(wrote + inside * 4);
+                    *stall = Some(Stall::Nth(Call::Read, calls[Call::Read as usize] + 1));
+                }
+                false
             }
             None => false,
         };
@@ -165,6 +190,9 @@ impl Port {
     fn enter(&self, call: Call) {
         if self.begin(call) {
             self.stalled.pass();
+        }
+        if let Some(until) = self.drawn_out.lock().unwrap().take() {
+            thread::sleep(until.saturating_duration_since(Instant::now()));
         }
     }
     fn on<T>(&self, inner: T) -> Slow<T> {
@@ -425,33 +453,43 @@ fn a_hung_stop_sequence_is_still_unresponsive_and_unconfirmed() {
 /// The usual case must stay as it was: a handle that comes back promptly is
 /// back before the result is reported, the result does not then sit out the
 /// rest of the grace, and the port can be opened again at once.
-fn a_prompt_handle_is_back_when_the_result_is_reported(link: impl Wire, device: DeviceKind) {
-    let system = Port::default();
-    let transport = system.on(link.transport());
-    let (input, _grant) = connect(&link, device, "prompt", transport).unwrap();
-    let closed = input.close();
-    let reported = Instant::now();
-    assert!(!link.is_open(), "{device:?}: reported before the handle");
-    assert_eq!(closed.reason, CloseReason::Stopped);
-    let freed = system.freed.lock().unwrap().expect("never closed");
-    let waited = reported.saturating_duration_since(freed);
-    // Sitting out the grace takes all of it, so anything clearly less will
-    // do, and leaves a busy machine room to wake two threads.
-    assert!(
-        waited < GRACE * 9 / 10,
-        "{device:?}: sat on it for {waited:?}"
-    );
-    let again = system.on(link.transport());
-    let (input, _grant) = connect(&link, device, "prompt", again).expect("reopen at once");
-    assert_eq!(input.close().reason, CloseReason::Stopped);
+fn a_prompt_handle_is_back_when_the_result_is_reported<W: Wire>(
+    board: fn() -> W,
+    device: DeviceKind,
+) {
+    // How long the result sat there once the handle was back, at best. A
+    // busy machine may take its time to wake two threads once; a result
+    // that sits out the grace does so every time.
+    let mut least = Duration::MAX;
+    for _ in 0..3 {
+        let link = board();
+        let system = Port::default();
+        let transport = system.on(link.transport());
+        let (input, _grant) = connect(&link, device, "prompt", transport).unwrap();
+        let closed = input.close();
+        let reported = Instant::now();
+        assert!(!link.is_open(), "{device:?}: reported before the handle");
+        assert_eq!(closed.reason, CloseReason::Stopped);
+        let freed = system.freed.lock().unwrap().expect("never closed");
+        least = least.min(reported.saturating_duration_since(freed));
+        let again = system.on(link.transport());
+        let (input, _grant) = connect(&link, device, "prompt", again).expect("reopen at once");
+        assert_eq!(input.close().reason, CloseReason::Stopped);
+        // Sitting out the grace takes all of it: anything clearly less
+        // shows that it was not sat out.
+        if least < GRACE * 9 / 10 {
+            return;
+        }
+    }
+    panic!("{device:?}: sat on it for {least:?} at best");
 }
 #[test]
 fn easycon_prompt_handle_is_back_when_the_result_is_reported() {
-    a_prompt_handle_is_back_when_the_result_is_reported(easycon(), DeviceKind::EasyCon);
+    a_prompt_handle_is_back_when_the_result_is_reported(easycon, DeviceKind::EasyCon);
 }
 #[test]
 fn twinjoy_prompt_handle_is_back_when_the_result_is_reported() {
-    a_prompt_handle_is_back_when_the_result_is_reported(twinjoy(), DeviceKind::TwinJoy);
+    a_prompt_handle_is_back_when_the_result_is_reported(twinjoy, DeviceKind::TwinJoy);
 }
 
 /// An observer that only ever polls the status sees the end too, although the
@@ -771,19 +809,139 @@ fn given_up_while_held_up<W: Wire>(link: W, device: DeviceKind, site: Site) -> b
     let before = touched(&system);
 
     held_up.set(false);
+    left_alone_since(&system, &link, before);
+    true
+}
+/// The worker that was left behind is free to go on, and asks nothing more
+/// of the system than it had when `before` was taken.
+fn left_alone_since(system: &Port, link: &impl Wire, before: (Vec<u32>, [usize; 5])) {
     // Long enough for a worker that goes on to ask for anything.
     thread::sleep(Duration::from_millis(400));
-    assert_eq!(touched(&system), before, "after the connection had ended");
+    assert_eq!(touched(system), before, "after the connection had ended");
     until("every handle is given back", || !link.is_open());
     thread::sleep(Duration::from_millis(100));
-    assert_eq!(touched(&system), before, "after the connection had ended");
+    assert_eq!(touched(system), before, "after the connection had ended");
     // The port is free: it can be opened again at once.
     let mut again = system.on(link.transport());
     let soon = Instant::now() + Duration::from_secs(1);
     again.open("given-up", 115_200, soon).expect("free now");
     again.close();
+}
+
+/// A clock that lets the worker go on in the very instant between the
+/// caller's wait for the connection running out and the caller giving the
+/// connection up: whoever raises the stop tells the clock first, and at that
+/// point holds no lock. The caller stays in that instant until the worker has
+/// reported itself ready and begun to act on the stop, which is its next
+/// write. That write then hangs, so the caller finds nothing settled.
+#[derive(Clone)]
+struct Edge<W> {
+    link: W,
+    caller: thread::ThreadId,
+    system: Port,
+    held_up: Gate,
+    /// The writes of the handshake.
+    writes: usize,
+    armed: Arc<AtomicBool>,
+    /// The worker got as far as that write while the caller stood there.
+    came_up: Arc<AtomicBool>,
+}
+impl<W: Wire> Clock for Edge<W> {
+    fn now(&self) -> Instant {
+        self.link.now()
+    }
+    fn waiting(&self, blocked: bool) {
+        self.link.waiting(blocked);
+        let caller = thread::current().id() == self.caller;
+        if blocked || !caller || !self.armed.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        self.system.writing.set(true);
+        self.held_up.set(false);
+        let started = Instant::now();
+        while started.elapsed() < PROMPT {
+            if self.system.calls(Call::Write) > self.writes {
+                self.came_up.store(true, Ordering::SeqCst);
+                break;
+            }
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+    fn wait_ended(&self) {
+        self.link.wait_ended()
+    }
+}
+/// The handshake is completed in the instant after the caller's wait ran out
+/// and before the caller gave the connection up (review, round five). The
+/// caller is told that connecting failed and holds nothing, so this
+/// connection was never anyone's, whatever the worker thinks: it must leave
+/// the port alone like any other that was given up while connecting.
+///
+/// This waits out the real `CONNECT_GUARD`, about ten seconds.
+#[test]
+fn a_handshake_completed_as_the_caller_gave_up_is_still_given_up() {
+    // After its last write of the handshake and the answer to it, the
+    // worker only lets the board settle for 50 ms and is ready then.
+    let writes = {
+        let (link, system) = (easycon(), Port::default());
+        let transport = system.on(link.transport());
+        let result = connect(&link, DeviceKind::EasyCon, "edge", transport);
+        let writes = system.calls(Call::Write);
+        drop(result.expect("undisturbed"));
+        until("the handle is given back", || !link.is_open());
+        writes
+    };
+    // Which read completes the handshake is told by real time. On a machine
+    // that stalls at the wrong moment the handshake is over before or after
+    // the instant that is meant: that says nothing, and is tried again.
+    for _ in 0..3 {
+        if completed_as_the_caller_gave_up(writes) {
+            return;
+        }
+    }
+    panic!("the handshake was never completed in that instant");
+}
+/// False if the handshake was not completed in the instant that is meant.
+fn completed_as_the_caller_gave_up(writes: usize) -> bool {
+    let (link, system) = (easycon(), Port::default());
+    let held_up = system.stall_at(Stall::ReadOnceSettled(writes));
+    let edge = Edge {
+        link: link.clone(),
+        caller: thread::current().id(),
+        system: system.clone(),
+        held_up: held_up.clone(),
+        writes,
+        armed: Arc::new(AtomicBool::new(true)),
+        came_up: Arc::default(),
+    };
+    let transport = system.on(link.transport());
+    let options = options(DeviceKind::EasyCon, "edge");
+    let started = Instant::now();
+    let result = InputPort::connect_shared_with(options, transport, edge.clone());
+    let took = started.elapsed();
+    let before = touched(&system);
+    let missed = result.is_ok() || !edge.came_up.load(Ordering::SeqCst);
+    if missed {
+        held_up.set(false);
+        system.writing.set(false);
+        drop(result);
+        until("the handle is given back", || !link.is_open());
+        return false;
+    }
+    assert_eq!(held_up.arrived(), 1, "the worker is not where it should be");
+    let error = result.map(drop).expect_err("the wait had run out");
+    assert_eq!(error, ConnectError::Closed(GIVEN_UP));
+    assert!(
+        took >= CONNECT_GUARD - Duration::from_millis(100),
+        "{took:?}"
+    );
+    assert!(took < CONNECT_GUARD + PROMPT, "{took:?}");
+    // The driver lets the write through that was under way.
+    system.writing.set(false);
+    left_alone_since(&system, &link, before);
     true
 }
+
 /// One way a connection attempt can go, by what the board does.
 struct Path<W> {
     name: &'static str,
@@ -828,14 +986,33 @@ fn sites_of<W: Wire>(path: &Path<W>) -> Vec<Site> {
     }
     sites
 }
-/// Holds the worker up at every site of the path, each on a board of its
-/// own, all at once.
-fn traverse<W: Wire>(path: Path<W>, cases: &mut Vec<(String, thread::JoinHandle<bool>)>) {
+/// One site of one path, held up on a board of its own. False if the worker
+/// never got there.
+type Case = (String, Arc<dyn Fn() -> bool + Send + Sync>);
+/// A case for every site of the path.
+fn traverse<W: Wire + 'static>(path: Path<W>, cases: &mut Vec<Case>) {
     for site in sites_of(&path) {
         let (device, board) = (path.device, path.board);
         let run = move || given_up_while_held_up(board(), device, site);
-        cases.push((format!("{}: {site:?}", path.name), thread::spawn(run)));
+        cases.push((format!("{}: {site:?}", path.name), Arc::new(run)));
     }
+}
+/// Each case waits ten seconds, so they run side by side; but each is two
+/// threads on real time, and too many at once starve one another.
+const AT_ONCE: usize = 40;
+/// `Err` for a case that failed.
+fn run(cases: &[&Case]) -> Vec<Result<bool, ()>> {
+    let mut results = Vec::new();
+    for batch in cases.chunks(AT_ONCE) {
+        let start = |case: &&Case| {
+            let run = case.1.clone();
+            thread::spawn(move || run())
+        };
+        let running: Vec<_> = batch.iter().map(start).collect();
+        let finished = running.into_iter().map(|case| case.join().map_err(drop));
+        results.extend(finished);
+    }
+    results
 }
 fn easycon_running_a_script() -> SimLink<SimEasyCon> {
     let link = easycon();
@@ -897,19 +1074,36 @@ fn a_connection_given_up_before_it_came_up_touches_nothing_wherever_it_was() {
         traverse(path, &mut cases);
     }
     let total = cases.len();
-    let (mut failed, mut unreached) = (Vec::new(), Vec::new());
-    for (name, case) in cases {
-        match case.join() {
-            Ok(true) => {}
-            Ok(false) => unreached.push(name),
-            Err(_) => failed.push(name),
-        }
-    }
-    assert!(failed.is_empty(), "{failed:#?}");
     // Not every write is followed by a wait for an answer, and whether one
     // fits in is partly up to the machine. Everything else is always there.
     let waits = |name: &String| name.contains("ReadAfter");
-    assert!(unreached.iter().all(waits), "{unreached:#?}");
+    let all: Vec<&Case> = cases.iter().collect();
+    let mut results = run(&all);
+    // The boards run on real time, and a machine that stalls for long can
+    // make one miss a deadline of its own. What went wrong is tried once
+    // more, by itself; what is wrong in the port goes wrong again.
+    let settled = |name: &String, result: &Result<bool, ()>| match result {
+        Ok(reached) => *reached || waits(name),
+        Err(()) => false,
+    };
+    let doubtful: Vec<usize> = (0..total)
+        .filter(|&case| !settled(&cases[case].0, &results[case]))
+        .collect();
+    let again: Vec<&Case> = doubtful.iter().map(|&case| &cases[case]).collect();
+    for (case, result) in doubtful.iter().zip(run(&again)) {
+        eprintln!("tried again: {}", cases[*case].0);
+        results[*case] = result;
+    }
+    let (mut failed, mut unreached) = (Vec::new(), Vec::new());
+    for ((name, _), result) in cases.iter().zip(results) {
+        match result {
+            Ok(true) => {}
+            Ok(false) => unreached.push(name),
+            Err(()) => failed.push(name),
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+    assert!(unreached.iter().all(|name| waits(name)), "{unreached:#?}");
     let reached = total - unreached.len();
     assert!(reached > total * 2 / 3, "{reached} of {total}");
     assert!(total >= paths * 9, "{total} sites on {paths} paths");

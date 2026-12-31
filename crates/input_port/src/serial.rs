@@ -354,6 +354,121 @@ mod tests {
         drop(claim);
         assert!(reserve(&mut other, name).is_ok());
     }
+    /// 只为占住传输里的句柄位置：除了被丢弃，什么都不该发生在它身上。
+    struct FakeHandle(mpsc::Sender<()>);
+    impl Drop for FakeHandle {
+        fn drop(&mut self) {
+            let _ = self.0.send(());
+        }
+    }
+    impl io::Read for FakeHandle {
+        fn read(&mut self, _: &mut [u8]) -> io::Result<usize> {
+            unreachable!()
+        }
+    }
+    impl io::Write for FakeHandle {
+        fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+            unreachable!()
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            unreachable!()
+        }
+    }
+    impl serialport::SerialPort for FakeHandle {
+        fn name(&self) -> Option<String> {
+            unreachable!()
+        }
+        fn baud_rate(&self) -> serialport::Result<u32> {
+            unreachable!()
+        }
+        fn data_bits(&self) -> serialport::Result<serialport::DataBits> {
+            unreachable!()
+        }
+        fn flow_control(&self) -> serialport::Result<serialport::FlowControl> {
+            unreachable!()
+        }
+        fn parity(&self) -> serialport::Result<serialport::Parity> {
+            unreachable!()
+        }
+        fn stop_bits(&self) -> serialport::Result<serialport::StopBits> {
+            unreachable!()
+        }
+        fn timeout(&self) -> Duration {
+            unreachable!()
+        }
+        fn set_baud_rate(&mut self, _: u32) -> serialport::Result<()> {
+            unreachable!()
+        }
+        fn set_data_bits(&mut self, _: serialport::DataBits) -> serialport::Result<()> {
+            unreachable!()
+        }
+        fn set_flow_control(&mut self, _: serialport::FlowControl) -> serialport::Result<()> {
+            unreachable!()
+        }
+        fn set_parity(&mut self, _: serialport::Parity) -> serialport::Result<()> {
+            unreachable!()
+        }
+        fn set_stop_bits(&mut self, _: serialport::StopBits) -> serialport::Result<()> {
+            unreachable!()
+        }
+        fn set_timeout(&mut self, _: Duration) -> serialport::Result<()> {
+            unreachable!()
+        }
+        fn write_request_to_send(&mut self, _: bool) -> serialport::Result<()> {
+            unreachable!()
+        }
+        fn write_data_terminal_ready(&mut self, _: bool) -> serialport::Result<()> {
+            unreachable!()
+        }
+        fn read_clear_to_send(&mut self) -> serialport::Result<bool> {
+            unreachable!()
+        }
+        fn read_data_set_ready(&mut self) -> serialport::Result<bool> {
+            unreachable!()
+        }
+        fn read_ring_indicator(&mut self) -> serialport::Result<bool> {
+            unreachable!()
+        }
+        fn read_carrier_detect(&mut self) -> serialport::Result<bool> {
+            unreachable!()
+        }
+        fn bytes_to_read(&self) -> serialport::Result<u32> {
+            unreachable!()
+        }
+        fn bytes_to_write(&self) -> serialport::Result<u32> {
+            unreachable!()
+        }
+        fn clear(&self, _: serialport::ClearBuffer) -> serialport::Result<()> {
+            unreachable!()
+        }
+        fn try_clone(&self) -> serialport::Result<Box<dyn serialport::SerialPort>> {
+            unreachable!()
+        }
+        fn set_break(&self) -> serialport::Result<()> {
+            unreachable!()
+        }
+        fn clear_break(&self) -> serialport::Result<()> {
+            unreachable!()
+        }
+    }
+    /// 真实传输的 `open` 把自己手里的句柄交给 `reserve`：不先关闭就重开自己占着的端口，
+    /// 旧句柄先还掉，也不会被自己的占用登记挡成“端口忙”。期限已过，所以系统不会被问到。
+    #[test]
+    fn the_real_transport_gives_its_own_handle_back_when_it_reopens() {
+        let name = "claim-test-own";
+        let (dropped, seen) = mpsc::channel();
+        let mut transport = SystemSerialTransport::new();
+        transport.port = Some(Held {
+            port: Box::new(FakeHandle(dropped)),
+            _claim: Claim::take(name).unwrap(),
+        });
+        let error = transport.open(name, 115_200, Instant::now()).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::TimedOut, "refused by itself");
+        seen.try_recv().expect("the old handle was not given back");
+        assert!(transport.port.is_none());
+        // 没打开成，占用也不留下。
+        assert!(Claim::take(name).is_some());
+    }
     #[test]
     fn a_claim_is_for_one_port_and_ends_when_dropped() {
         let first = Claim::take("claim-test-a").unwrap();

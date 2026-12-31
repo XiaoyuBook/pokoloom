@@ -998,6 +998,32 @@ mod tests {
         desk.submit(&snapshot, now).unwrap()
     }
 
+    /// The time an open had to wait for the old handle is given to that open
+    /// and to nothing else: not to an open that is no longer outstanding, and
+    /// not to a write, which must stay as overdue as it is.
+    #[test]
+    fn only_the_open_that_waited_is_given_more_time() {
+        let desk = Arc::new(Desk::new(pad::CAPABILITIES, pad::nearest));
+        let mut s = Session::build(None, Some(desk)).unwrap();
+        s.connect(ms(0)).unwrap();
+        let Some(Io::Open(open)) = s.next_io(ms(0)) else {
+            panic!()
+        };
+        let deadline = |s: &Session| s.flight.as_ref().expect("in flight").deadline;
+        let given = deadline(&s);
+        s.open_delayed(open.open_id + 1, ms(300));
+        assert_eq!(deadline(&s), given, "another open's wait");
+        s.open_delayed(open.open_id, ms(300));
+        assert_eq!(deadline(&s), given + ms(300));
+        s.on_open_result(open.open_id, true, ms(0));
+        let Some(Io::Write(write)) = s.next_io(ms(0)) else {
+            panic!("nothing to write")
+        };
+        let given = deadline(&s);
+        s.open_delayed(write.write_id, ms(300));
+        assert_eq!(deadline(&s), given, "a write is not an open");
+    }
+
     /// The first packet may have been spoiled. If only it counted, the next
     /// press could follow without a gap the console can see.
     #[test]

@@ -24,13 +24,14 @@ use std::{
 /// issue 93) costs every close this much and no more.
 const RELEASE_GRACE: Duration = Duration::from_millis(250);
 
-/// The call was not made: the callers gave this connection up before it ever
-/// came up. They were told that it is over, and nothing can be held down on a
-/// connection nobody was given, so there is nothing left to do on the port
-/// but to give its handle back.
+/// The call was not made: this connection was over before it was handed to
+/// the caller that asked for it. That caller was told that connecting had
+/// failed, and nothing can be held down on a connection nobody was given, so
+/// there is nothing left to do on the port but to give its handle back.
+/// Whether the handshake was completed meanwhile makes no difference.
 ///
-/// A connection that had come up is never answered this: it may hold a key
-/// down, and its release is carried through however late.
+/// A connection that was handed over is never answered this: it may hold a
+/// key down, and its release is carried through however late.
 #[derive(Debug)]
 pub(super) struct Abandoned;
 
@@ -181,8 +182,13 @@ mod tests {
         Option<Arc<Shared>>,
         /// The call that fails inside the system.
         Arc<Mutex<&'static str>>,
+        /// The system refuses to open the port.
+        Arc<Mutex<Option<io::ErrorKind>>>,
     );
     impl Recorded {
+        fn refuse(&self, kind: io::ErrorKind) {
+            *self.3.lock().unwrap() = Some(kind);
+        }
         fn panic_in(&self, name: &'static str) {
             *self.2.lock().unwrap() = name;
         }
@@ -202,7 +208,10 @@ mod tests {
     impl SerialTransport for Recorded {
         fn open(&mut self, _: &str, _: u32, _: Instant) -> io::Result<()> {
             self.call("open");
-            Ok(())
+            match *self.3.lock().unwrap() {
+                Some(kind) => Err(kind.into()),
+                None => Ok(()),
+            }
         }
         fn write_all(&mut self, _: Frame, _: Instant) -> io::Result<()> {
             self.call("write");
@@ -233,7 +242,12 @@ mod tests {
     };
     fn wire() -> (Wire<Recorded>, Recorded, Arc<Shared>) {
         let shared = Arc::new(Shared::new(Timebase::new(SystemClock)));
-        let handle = Recorded(Arc::default(), Some(shared.clone()), Arc::default());
+        let handle = Recorded(
+            Arc::default(),
+            Some(shared.clone()),
+            Arc::default(),
+            Arc::default(),
+        );
         (Wire::new(handle.clone(), shared.clone()), handle, shared)
     }
     fn soon() -> Instant {
@@ -295,19 +309,58 @@ mod tests {
         assert!(wire.close());
         assert_eq!(handle.calls(), ["open", "close, reported"]);
     }
-    /// Given up after it had come up: a key may be down, so the release goes
-    /// through, and the answer to it is still listened for.
-    #[test]
-    fn a_connection_that_had_come_up_still_releases_after_it_was_given_up() {
-        let (mut wire, handle, shared) = wire();
-        wire.open("port", 9_600, soon()).unwrap().unwrap();
-        shared.ready(Info {
+    fn info() -> Info {
+        Info {
             connection: 1,
             capabilities: DeviceKind::TwinJoy.capabilities(),
             route: None,
             report_period: None,
             capability: DisconnectCapability::HostTimedOnly,
-        });
+        }
+    }
+    /// The handshake was completed, but too late for the caller, who gave
+    /// the connection up without ever having had it (review, round five).
+    /// Nobody can have pressed anything: the port is left alone all the same.
+    #[test]
+    fn ready_but_never_handed_over_is_abandoned_too() {
+        let (mut wire, handle, shared) = wire();
+        wire.open("port", 9_600, soon()).unwrap().unwrap();
+        shared.ready(info());
+        shared.give_up();
+        let frame = Frame(b"x".to_vec());
+        assert!(wire.write_if(frame, soon(), &|| true).is_err());
+        assert!(wire.read(&mut [0; 8], soon()).is_err());
+        assert!(wire.is_connected().is_err());
+        assert_eq!(handle.calls(), ["open"]);
+    }
+    /// An open that the system refused left no handle: there is nothing to
+    /// give back, so no thread is started for that, and the worker is not
+    /// told that it had held one.
+    #[test]
+    fn a_refused_open_leaves_no_handle_to_give_back() {
+        let (mut wire, handle, _shared) = wire();
+        handle.refuse(io::ErrorKind::ResourceBusy);
+        let refused = wire.open("port", 9_600, soon()).unwrap().unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::ResourceBusy);
+        assert!(!wire.close(), "no handle was held");
+
+        let (mut wire, handle, shared) = self::wire();
+        handle.refuse(io::ErrorKind::PermissionDenied);
+        wire.open("port", 9_600, soon()).unwrap().unwrap_err();
+        wire.finish_with(WRITTEN, |_| panic!("a thread for no handle"));
+        assert_eq!(shared.wait_closed(Duration::ZERO), Some(WRITTEN));
+        // Closing a transport that holds nothing is harmless, and is done
+        // before the result is reported.
+        assert_eq!(handle.calls(), ["open", "close"]);
+    }
+    /// Given up after it had been handed to a caller: a key may be down, so
+    /// the release goes through, and the answer to it is still listened for.
+    #[test]
+    fn a_connection_that_had_come_up_still_releases_after_it_was_given_up() {
+        let (mut wire, handle, shared) = wire();
+        wire.open("port", 9_600, soon()).unwrap().unwrap();
+        shared.ready(info());
+        shared.hand_over(Duration::ZERO).expect("it is ready");
         shared.give_up();
         let frame = Frame(b"x".to_vec());
         assert!(wire.write_if(frame, soon(), &|| true).is_ok());
