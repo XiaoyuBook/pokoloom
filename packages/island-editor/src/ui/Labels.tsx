@@ -95,49 +95,6 @@ export function PlaceLabels({
   );
 }
 
-/** 每次挪动半块地，两边都看得到刚才建的东西。 */
-const HOP = 16;
-
-/** 地块四边的箭头，挪到旁边继续建。 */
-export function PlotArrows({ session, view }: Props) {
-  const plot = useSession(session, (s) => s.plot);
-  const plan = useSession(session, (s) => s.plan);
-  if (!plot || !session.hasOverview) return null;
-  const { min, size } = plan.bounds;
-  const [cx, cz] = [plot.x + plot.width / 2, plot.z + plot.depth / 2];
-  const sides = [
-    { dx: 0, dz: -1, room: plot.z > min.z, name: "北" },
-    { dx: 1, dz: 0, room: plot.x + plot.width < min.x + size.x, name: "东" },
-    { dx: 0, dz: 1, room: plot.z + plot.depth < min.z + size.z, name: "南" },
-    { dx: -1, dz: 0, room: plot.x > min.x, name: "西" },
-  ];
-  return (
-    <>
-      {sides.map(({ dx, dz, room, name }) => {
-        if (!room) return null;
-        const [x, z] = [
-          cx + dx * (plot.width / 2 + 2.2),
-          cz + dz * (plot.depth / 2 + 2.2),
-        ];
-        const y = view.surfaceAt(Math.floor(x), Math.floor(z)) + 0.6;
-        return (
-          <Pin key={name} view={view} at={vec(x, y, z)} toward={vec(x + dx * 3, y, z + dz * 3)}>
-            <button
-              type="button"
-              className="pl-hop"
-              aria-label={`挪到${name}边`}
-              title="挪到这边继续建"
-              onClick={() => session.shiftPlot(dx * HOP, dz * HOP)}
-            >
-              <Icon name="forward" />
-            </button>
-          </Pin>
-        );
-      })}
-    </>
-  );
-}
-
 /** 放不下的原因，写在预览旁边。 */
 export function ProblemBubble({ session, view }: Props) {
   const preview = useSession(session, (s) => s.preview);

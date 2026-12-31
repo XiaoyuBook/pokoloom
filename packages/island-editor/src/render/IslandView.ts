@@ -13,15 +13,19 @@ import {
 } from "three";
 import {
   type Aim,
+  type Box,
   type Change,
   type EditorSession,
   type Piece,
+  PLOT_SIDE,
   type Plot,
   type SessionState,
+  SURVEY,
   UP,
   type Vec3,
   aimAt,
   inBounds,
+  isBlock,
   plotAround,
   raycastCells,
   same,
@@ -38,11 +42,12 @@ import type { AssetPack } from "./packLoader";
 import { Pieces } from "./Pieces";
 import { Pins } from "./Pins";
 import { Portraits } from "./Portraits";
-import { Quality, isSoftware } from "./Quality";
+import { Quality, type QualityChoice, type TierName, isSoftware } from "./Quality";
+import { LEAFY, OVERHANGING, shapeOf } from "./shapes";
 import { Skins } from "./Skins";
-import { SUN, World } from "./world/World";
+import { LEAN_BELOW, SUN, World } from "./world/World";
 import { POP_SECONDS, propMaterial } from "./world/propMaterial";
-import { createStage } from "./world/stage";
+import { createStage, disposeStage } from "./world/stage";
 import { paintTiles } from "./world/tiles";
 
 /** 镜头连续移动的方向，按住对应的键期间一直有效。 */
@@ -53,11 +58,17 @@ const PLOT_POLAR = 0.88;
 /** 俯瞰时放大到这个比例就进入地块，建造时缩小到这个倍数就回到俯瞰。 */
 const ENTER_AT = 0.45;
 const LEAVE_AT = 2.1;
+/** 建造时最远能缩小到俯瞰距离的这么多，再缩小就回到俯瞰。比进来的界线（ENTER_AT）远，来回不会跳。 */
+const LEAVE_HOME = 0.58;
+/** 镜头看的地方离“这附近”的中心超过这么多格，“这附近”就跟过去。 */
+const FOLLOW_SLACK = 6;
 /** 环境动画的帧间隔。没有操作这么久之后停下来，单位为秒。 */
 const AMBIENT_STEP = 1 / 31;
 const REST_AFTER = 45;
 /** 取景时四角上方留出的高度，放得下一层楼。 */
 const HEADROOM = 5;
+/** 画面停下多久后补画清晰的一张，单位为毫秒。 */
+const REST_SHARP = 250;
 /** 一张阴影图最多照顾多大的范围（半径，格）。 */
 const SHADOW_REACH = 130;
 /** 画面里的物件达到此数量时改为 12 面方块，降回滞回阈值以下再恢复圆角倒角。 */
@@ -74,6 +85,11 @@ interface Relief {
   readonly points: readonly Vector3[];
   /** 地面的平均高度，镜头绕着这个高度转。 */
   readonly level: number;
+}
+
+export interface IslandViewOptions {
+  /** 画质怎么定，默认自动。之后可以用 `setQuality` 改。 */
+  readonly quality?: QualityChoice;
 }
 
 /** Three.js 画面。读取会话状态并把指针操作交回会话，自身不保存计划。 */
@@ -106,9 +122,17 @@ export class IslandView {
   readonly #calm = matchMedia("(prefers-reduced-motion: reduce)");
 
   #world!: World;
+  #pack: AssetPack | null = null;
   #seen: SessionState;
   #size = { width: 1, height: 1 };
   /** 俯瞰和当前地块刚好看全时的距离。 */
+  #following = false;
+  /** 按住右键在飞。 */
+  #airborne = false;
+  /** 镜头速度的倍数。 */
+  #pace = 1;
+  /** “这附近”上一次定下来时镜头看着哪里。 */
+  #roamed: { readonly plot: Plot; readonly x: number; readonly z: number } | null = null;
   #homeRadius = 1;
   #plotRadius = 1;
   /** 云退开、地块以外淡化的程度。 */
@@ -120,6 +144,9 @@ export class IslandView {
   /** 最近一次量过的地块。 */
   #relief: Relief | null = null;
   readonly #watchers = new Set<(azimuth: number) => void>();
+  readonly #tierWatchers = new Set<(tier: TierName) => void>();
+  /** 每种物件在影子图里算不算数，见 `#casts`。 */
+  readonly #casting = new Map<string, boolean>();
   #pointer: { x: number; y: number } | null = null;
   #pointerMoved = false;
   /** 指针上一次定下的光标。键盘移动过光标后，镜头转动不再把它拉回指针处。 */
@@ -132,6 +159,7 @@ export class IslandView {
   #disposed = false;
   #request = 0;
   #urgent = false;
+  #resting: ReturnType<typeof setTimeout> | undefined;
   /** 动画还没播完，上一帧自己要了这一帧。 */
   #rolling = false;
   #last = 0;
@@ -139,12 +167,12 @@ export class IslandView {
   /** 刚放下的物件弹完的时刻。 */
   #settledAt = 0;
 
-  constructor(host: HTMLElement, session: EditorSession) {
+  constructor(host: HTMLElement, session: EditorSession, { quality = "auto" }: IslandViewOptions = {}) {
     this.#host = host;
     this.#session = session;
     this.#seen = session.state;
     this.#renderer = new WebGLRenderer({ antialias: true, powerPreference: "high-performance" });
-    this.#quality = new Quality(isSoftware(this.#renderer));
+    this.#quality = new Quality(isSoftware(this.#renderer), quality);
     this.#renderer.toneMapping = NeutralToneMapping;
     this.#renderer.shadowMap.enabled = true;
     this.#renderer.shadowMap.type = PCFShadowMap;
@@ -210,6 +238,9 @@ export class IslandView {
         },
         zoomed: (factor, anchor) => this.#zoomed(factor, anchor),
         visit: (x, y) => this.#visit(x, y),
+        flying: () => this.#airborne,
+        pace: () => this.#pace,
+        released: () => this.#land(),
         invalidate: this.invalidate,
       },
     );
@@ -224,7 +255,10 @@ export class IslandView {
       this.#driving.clear();
       if (!document.hidden) this.invalidate();
     });
-    listen(window, "blur", () => this.#driving.clear());
+    listen(window, "blur", () => {
+      this.#driving.clear();
+      this.#land();
+    });
     listen(this.#calm, "change", () => this.#applyQuality());
     listen(canvas, "webglcontextrestored", () => this.#shadowsChanged());
     this.#cleanup.push(
@@ -242,6 +276,7 @@ export class IslandView {
   dispose(): void {
     this.#disposed = true;
     cancelAnimationFrame(this.#request);
+    clearTimeout(this.#resting);
     for (const undo of this.#cleanup) undo();
     this.#gestures.dispose();
     this.portraits.dispose();
@@ -251,6 +286,7 @@ export class IslandView {
     this.#looks.dispose();
     this.#world.dispose();
     for (const o of [this.#prop, this.#ghostProp, this.#tiles, this.#skins, this.#sun]) o.dispose();
+    disposeStage(this.#stage);
     this.#renderer.dispose();
     // 不等垃圾回收。来回切换页面时，关掉的画面不会一直占着显存。
     this.#renderer.forceContextLoss();
@@ -263,6 +299,8 @@ export class IslandView {
     this.#pieces.clear();
     this.#overlay.clear();
     this.#looks.use(pack);
+    this.#pack = pack;
+    this.#world.dress(pack?.icons ?? null, this.invalidate);
     this.portraits.refresh();
     this.#resetPieces();
     this.#overlay.update(this.#seen);
@@ -279,6 +317,26 @@ export class IslandView {
   setGreenery(shown: boolean): void {
     this.#green = this.#world.green = shown;
     this.#shadowsChanged();
+  }
+  /**
+   * 镜头速度的倍数：按键平移、转动、飞行，鼠标转动，滚轮缩放和升降都乘上它。1 是标准。
+   * 拖着平移是跟手的，不受影响。
+   */
+  setPace(scale: number): void {
+    this.#pace = Number.isFinite(scale) ? Math.min(4, Math.max(0.1, scale)) : 1;
+  }
+  /** 画质：自动（按这台电脑画得快慢自己调），或者固定在某一档。 */
+  setQuality(choice: QualityChoice): void {
+    if (this.#disposed) return;
+    if (this.#quality.choose(choice)) this.#applyQuality();
+  }
+  /** 实际用的是哪一档。自动调节换了档时再调用，开始时先调用一次。 */
+  watchQuality(listener: (tier: TierName) => void): () => void {
+    this.#tierWatchers.add(listener);
+    listener(this.#quality.tier.name);
+    return () => {
+      this.#tierWatchers.delete(listener);
+    };
   }
   /** 把网页元素钉在三维位置上，坐标是规划里的，可以有小数。`toward` 和 `weight` 见 {@link Pins}。 */
   pin(element: HTMLElement, at: Vec3, toward?: Vec3, weight = 0): () => void {
@@ -324,14 +382,73 @@ export class IslandView {
     this.invalidate();
   }
   zoom(factor: number): void {
-    this.#rig.zoom(factor);
-    this.#zoomed(factor, this.#rig.pose.target);
+    const scaled = factor ** this.#pace;
+    this.#rig.zoom(scaled);
+    this.#zoomed(scaled, this.#rig.pose.target);
     this.invalidate();
   }
   /** 按住方向键期间连续移动镜头。 */
   drive(direction: Drive, on: boolean): void {
+    // 建造时按着鼠标右键再按移动键：开始飞，直到松开右键。
+    if (on && this.#gestures.rightHeld && this.#seen.plot) this.#airborne = true;
     if (on) this.#driving.add(direction);
     else this.#driving.delete(direction);
+    this.invalidate();
+  }
+  /** 镜头的姿态和它自己的位置，坐标从规划范围的最小角算起。只读。 */
+  get camera(): Pose & { readonly eye: Vector3; readonly sight: Vector3 } {
+    const { target, ...rest } = this.#rig.pose;
+    return { ...rest, target: target.clone(), eye: this.#rig.eye, sight: this.#rig.sight };
+  }
+  /** 正在按住右键飞。 */
+  get airborne(): boolean {
+    return this.#airborne;
+  }
+  /**
+   * 把环绕的中心定到选中的物件（没有就定到光标指着的格），高度也跟过去，角度不变；离得太远就拉近。
+   * 都没有时不动。
+   */
+  focus(): void {
+    const { plan, selection, cursor, plot } = this.#seen;
+    if (!plot) return;
+    const { min } = plan.bounds;
+    const boxes = [...selection].flatMap((id) => {
+      const piece = plan.pieces.get(id);
+      return piece ? [plan.boxOf(piece)] : [];
+    });
+    let at: Vector3 | null = null;
+    if (boxes.length > 0) {
+      const low = new Vector3(Infinity, Infinity, Infinity);
+      const high = new Vector3(-Infinity, -Infinity, -Infinity);
+      for (const box of boxes) {
+        low.min(new Vector3(box.min.x, box.min.y, box.min.z));
+        high.max(new Vector3(box.min.x + box.size.x, box.min.y + box.size.y, box.min.z + box.size.z));
+      }
+      at = low.add(high).multiplyScalar(0.5);
+    } else if (cursor) at = new Vector3(cursor.x + 0.5, cursor.y + 0.5, cursor.z + 0.5);
+    if (!at) return;
+    this.#rig.focus(at.sub(new Vector3(min.x, min.y, min.z)), this.#plotRadius);
+    this.invalidate();
+  }
+  /** 松开右键：飞完落回环绕。视线上不远处指到东西就绕着它转，否则镜头原样不动。 */
+  #land(): void {
+    if (!this.#airborne) return;
+    this.#airborne = false;
+    const { near, far } = this.#rig.reach;
+    const [eye, sight] = [this.#rig.eye, this.#rig.sight];
+    const hit = aimAt(
+      this.#seen.plan,
+      eye,
+      sight,
+      (piece) => this.#session.visible(piece),
+      this.#stage.ceiling.value,
+    );
+    const { min } = this.#seen.plan.bounds;
+    const away = hit
+      ? new Vector3(hit.solid.x - min.x + 0.5, hit.solid.y - min.y + 0.5, hit.solid.z - min.z + 0.5).sub(eye).dot(sight)
+      : null;
+    const reachable = away !== null && away >= near && away <= Math.min(far, this.#plotRadius * 1.5);
+    this.#rig.land(reachable ? away : null);
     this.invalidate();
   }
   /** 屏幕“向右、向下”最接近的网格方向，用于方向键。 */
@@ -345,7 +462,10 @@ export class IslandView {
   #pose(polar: number, azimuth: number): Pose {
     const { plot } = this.#seen;
     if (!plot) {
-      return this.#rig.fit(this.#outline, this.#world.terrain.sea + 2, polar, azimuth, 1.04);
+      const { sea, undersea, origin } = this.#world.terrain;
+      // 整座岛在海里时，镜头绕着水底的城镇转，不绕着海面。
+      const level = undersea && origin ? origin.y : sea + 2;
+      return this.#rig.fit(this.#outline, level, polar, azimuth, 1.04);
     }
     const { points, level } = this.#survey(plot);
     return this.#rig.fit(points, level, polar, azimuth);
@@ -386,7 +506,8 @@ export class IslandView {
     for (let z = 0; z < depth; z++) {
       for (let x = 0; x < width; x++) {
         const y = terrain.height(x, z);
-        if (y < terrain.sea) continue;
+        // 整座岛在海里时，水底也算岛的一部分。
+        if (terrain.undersea ? terrain.surveyAt(x, z) === SURVEY.outside : y < terrain.sea) continue;
         if (y > summit.y) summit.set(x + 0.5, y, z + 0.5);
         for (const f of far) {
           const reach = x * f.dx + z * f.dz;
@@ -411,7 +532,7 @@ export class IslandView {
         if ((dx + dz) % 2 !== 0) continue;
         const [x, z] = [x0 + dx, z0 + dz];
         const at = new Vector3(x + 0.5, terrain.standing(x, z) + 0.05, z + 0.5);
-        spots.push({ at, wet: terrain.waterAt(x, z) > terrain.height(x, z) });
+        spots.push({ at, wet: terrain.floats && terrain.waterAt(x, z) > terrain.height(x, z) });
       }
     }
     // 水面到处看得见，不能抵作陆地看得清。
@@ -467,18 +588,18 @@ export class IslandView {
   }
   #limit(): void {
     const { plot, plan } = this.#seen;
-    const { min, size } = plan.bounds;
-    const margin = 10;
+    const { size } = plan.bounds;
     this.#rig.reach = plot
       ? {
-          min: new Vector3(plot.x - min.x - margin, 0, plot.z - min.z - margin),
+          // 建造时镜头在整个规划范围里随便走，不圈在一块地里。小到没有俯瞰的规划留一圈余地。
+          min: new Vector3(this.#session.hasOverview ? 0 : -10, 0, this.#session.hasOverview ? 0 : -10),
           max: new Vector3(
-            plot.x - min.x + plot.width + margin,
+            size.x + (this.#session.hasOverview ? 0 : 10),
             size.y,
-            plot.z - min.z + plot.depth + margin,
+            size.z + (this.#session.hasOverview ? 0 : 10),
           ),
-          near: 7,
-          far: this.#plotRadius * (LEAVE_AT + 0.4),
+          near: 4,
+          far: this.#leaveRadius * 1.15,
         }
       : {
           min: new Vector3(0, 0, 0),
@@ -488,6 +609,29 @@ export class IslandView {
         };
   }
 
+  /** 建造时缩小到这么远就回到俯瞰。 */
+  get #leaveRadius(): number {
+    return Math.max(this.#homeRadius * LEAVE_HOME, this.#plotRadius * LEAVE_AT);
+  }
+  /** 镜头平移走远了：“这附近”跟过去。环绕中心的高度不动，复位、俯视或跳到别处时才回到地面。 */
+  #follow(): void {
+    const { plot } = this.#seen;
+    if (!plot || !this.#session.hasOverview) return;
+    const { target } = this.#rig.pose;
+    // 取景时镜头看的不一定是正中间（有山、有面板挡着），所以只看镜头从那以后挪了多远。
+    if (this.#roamed?.plot !== plot) this.#roamed = { plot, x: target.x, z: target.z };
+    if (this.#rig.flying) return;
+    const [dx, dz] = [target.x - this.#roamed.x, target.z - this.#roamed.z];
+    if (Math.max(Math.abs(dx), Math.abs(dz)) < FOLLOW_SLACK) return;
+    this.#following = true;
+    try {
+      this.#session.follow(plot.x + plot.width / 2 + dx, plot.z + plot.depth / 2 + dz);
+    } finally {
+      this.#following = false;
+    }
+    const now = this.#seen.plot;
+    this.#roamed = { plot: now ?? plot, x: target.x, z: target.z };
+  }
   #zoomed(factor: number, anchor: Vector3): void {
     const session = this.#session;
     if (!session.hasOverview) return;
@@ -495,7 +639,7 @@ export class IslandView {
     const { min } = this.#seen.plan.bounds;
     if (!this.#seen.plot && factor < 1 && radius < this.#homeRadius * ENTER_AT) {
       session.enterPlot(anchor.x + min.x, anchor.z + min.z);
-    } else if (this.#seen.plot && factor > 1 && radius > this.#plotRadius * LEAVE_AT) {
+    } else if (this.#seen.plot && factor > 1 && radius > this.#leaveRadius) {
       session.leavePlot();
     }
   }
@@ -527,6 +671,8 @@ export class IslandView {
     }
     this.#urgent = false;
     this.#last = now;
+    clearTimeout(this.#resting);
+    this.#sharpen(false);
     if (urgent) this.#touched = now;
     // 只量动画自己接着画的帧。等下一次操作等了多久，与画得快慢无关。
     if (this.#rolling && this.#quality.note(gap)) this.#applyQuality();
@@ -535,6 +681,8 @@ export class IslandView {
     const dt = gap <= 0.25 ? gap : this.#rolling ? 0.25 : 1 / 60;
     const driven = this.#steer(dt);
     const flying = this.#rig.update(now, dt);
+    if (flying || driven) this.#follow();
+    this.#refine(flying || driven);
     if (flying) {
       this.#followSun();
       for (const watch of this.#watchers) watch(this.#rig.azimuth);
@@ -545,20 +693,53 @@ export class IslandView {
     const { clock, time } = this.#stage;
     clock.value = now;
     if (this.#lively) time.value += dt;
-    this.#world.update(time.value, this.#near);
     if (this.#crowded) this.#clearRoom();
 
     this.portraits.draw(this.#renderer);
-    this.#renderer.render(this.#scene, this.#rig.camera);
+    this.#draw();
     if (flying || this.#pins.stale) {
       this.#pins.place(this.#rig.camera, this.#size.width, this.#size.height, this.#insets);
     }
     this.#rolling = flying || driven || easing || now < this.#settledAt;
     if (this.#rolling) this.invalidate();
+    else if (this.#quality.tier.still > this.#quality.tier.ratio) {
+      this.#resting = setTimeout(() => {
+        if (this.#disposed || this.#request) return;
+        const sharper = this.#sharpen(true);
+        if (this.#refine(false) || sharper) this.#draw();
+      }, REST_SHARP);
+    }
     else if (this.#lively && now - this.#touched < REST_AFTER && !document.hidden) {
       this.#request ||= requestAnimationFrame(this.#tick);
     }
   };
+  #draw(): void {
+    const pixels = this.#size.height * this.#renderer.getPixelRatio();
+    this.#world.update(this.#stage.time.value, this.#near, this.#rig.pose.target, this.#rig.camera, pixels);
+    this.#renderer.render(this.#scene, this.#rig.camera);
+  }
+  /** 跟不上的机器动起来画得粗一些，停下后补一张清晰的。返回分辨率有没有变。 */
+  #sharpen(still: boolean): boolean {
+    const { tier } = this.#quality;
+    const ratio = Math.min(devicePixelRatio, still ? tier.still : tier.ratio);
+    if (this.#renderer.getPixelRatio() === ratio) return false;
+    this.#renderer.setPixelRatio(ratio);
+    return true;
+  }
+  /**
+   * 镜头在动时，水和远处的地面按这一档画得省一些；镜头不动就画到最细。
+   * 只看镜头，不看别的重画：否则鼠标一动，水纹和砖缝就跟着闪。返回画出来会不会不一样。
+   */
+  #refine(moving: boolean): boolean {
+    const { tier } = this.#quality;
+    const fine = moving ? tier.water : 2;
+    const lean = moving ? tier.lean : LEAN_BELOW;
+    const { fine: water } = this.#stage;
+    const same = water.value === fine && this.#world.leanBelow === lean;
+    water.value = fine;
+    this.#world.leanBelow = lean;
+    return !same;
+  }
   get #lively(): boolean {
     return this.#quality.tier.lively && !this.#calm.matches;
   }
@@ -577,7 +758,12 @@ export class IslandView {
     const wide = this.#session.hasOverview;
     if (plot) {
       const [x, z] = [plot.x - plan.bounds.min.x, plot.z - plan.bounds.min.z];
-      const goal = [x, z, x + plot.width, z + plot.depth] as const;
+      // 有俯瞰的规划，范围跟着镜头走，镜头拉远了范围也跟着大。
+      const { target, radius } = this.#rig.pose;
+      const half = (PLOT_SIDE / 2) * Math.max(1, radius / this.#plotRadius);
+      const goal = wide
+        ? ([target.x - half, target.z - half, target.x + half, target.z + half] as const)
+        : ([x, z, x + plot.width, z + plot.depth] as const);
       if (focus.value < 0.05) rect.value.set(...goal);
       else {
         const v = rect.value;
@@ -598,18 +784,29 @@ export class IslandView {
   #steer(dt: number): boolean {
     const on = (d: Drive) => Number(this.#driving.has(d));
     if (this.#driving.size === 0) return false;
-    const speed = 780 * dt;
+    const speed = 780 * dt * this.#pace;
     const [x, y] = [on("right") - on("left"), on("back") - on("forward")];
-    if (x || y) this.#rig.pan(-x * speed, -y * speed);
     const turn = on("turnRight") - on("turnLeft");
-    if (turn) this.#rig.rotate(turn * 1.7 * dt, 0);
+    if (this.#airborne) {
+      // 按住右键飞：W S 沿视线，A D 横移，E Q 直上直下。拉得越远飞得越快。
+      const pace = Math.max(10, this.#rig.pose.radius * 0.6) * dt * this.#pace;
+      this.#rig.flyBy(-y * pace, x * pace, turn * pace);
+      return true;
+    }
+    if (x || y) this.#rig.pan(-x * speed, -y * speed);
+    if (turn) this.#rig.rotate(turn * 1.7 * dt * this.#pace, 0);
     return true;
   }
 
   #applyQuality(): void {
-    const { ratio, shadows } = this.#quality.tier;
-    this.#renderer.setPixelRatio(Math.min(devicePixelRatio, ratio));
+    const { shadows, name } = this.#quality.tier;
+    this.#sharpen(false);
+    // 画质低时不画阴影贴图，影子查按列算好的影子图。灯不再投影，着色器里连带少一段。
+    const baked = shadows === 0;
     const { shadow } = this.#sun;
+    this.#sun.castShadow = this.portraits.casting = !baked;
+    this.#stage.baked.value = baked ? 1 : 0;
+    if (baked) this.#bake();
     if (shadow.mapSize.x !== shadows) {
       shadow.mapSize.set(shadows, shadows);
       shadow.map?.dispose();
@@ -618,7 +815,69 @@ export class IslandView {
     }
     this.#stage.breeze.value = this.#lively ? 1 : 0;
     this.#syncDetail();
+    for (const watch of this.#tierWatchers) watch(name);
     this.invalidate();
+  }
+  /** 影子图用到时才算。刚算好时，把规划里的物件也算进去。 */
+  #bake(): void {
+    if (this.#world?.bake()) this.#recast(null);
+  }
+  /** 规划里的这件东西在影子图里算不算数：方块、房屋、树算，花草不算，否则每朵花都投下一整格的影子。 */
+  #casts(piece: Piece): boolean {
+    let casts = this.#casting.get(piece.placeableId);
+    if (casts === undefined) {
+      const placeable = this.#seen.plan.catalog.placeables.get(piece.placeableId);
+      const kind = placeable && !isBlock(placeable) ? shapeOf(placeable).kind : null;
+      casts = !!placeable && (kind === null || !LEAFY.has(kind) || OVERHANGING.has(kind) || kind === "hedge");
+      this.#casting.set(piece.placeableId, casts);
+    }
+    return casts;
+  }
+  /**
+   * 规划里的物件在影子图里投的影子。`boxes` 是有变化的地方，null 为整份规划重算。
+   * 还没有影子图（画质不低）时什么也不做。
+   */
+  #recast(boxes: readonly Box[] | null): void {
+    if (!this.#world.baked) return;
+    const { plan } = this.#seen;
+    const { min, size } = plan.bounds;
+    const { terrain } = this.#world;
+    if (boxes === null) {
+      // 每列最高的物件顶在哪里。
+      const tops = new Map<number, number>();
+      for (const piece of plan.pieces.values()) {
+        if (!this.#casts(piece)) continue;
+        const box = plan.boxOf(piece);
+        const top = box.min.y + box.size.y - min.y;
+        for (let z = box.min.z - min.z; z < box.min.z - min.z + box.size.z; z++) {
+          for (let x = box.min.x - min.x; x < box.min.x - min.x + box.size.x; x++) {
+            const i = z * terrain.width + x;
+            if (top > (tops.get(i) ?? 0)) tops.set(i, top);
+          }
+        }
+      }
+      this.#world.shadow(0, 0, terrain.width, terrain.depth, (x, z) => {
+        const top = tops.get(z * terrain.width + x);
+        return top === undefined ? 0 : Math.max(0, top - terrain.height(x, z));
+      });
+      return;
+    }
+    if (boxes.length === 0) return;
+    let [x0, z0, x1, z1] = [Infinity, Infinity, -Infinity, -Infinity];
+    for (const box of boxes) {
+      x0 = Math.min(x0, box.min.x - min.x);
+      z0 = Math.min(z0, box.min.z - min.z);
+      x1 = Math.max(x1, box.min.x - min.x + box.size.x);
+      z1 = Math.max(z1, box.min.z - min.z + box.size.z);
+    }
+    this.#world.shadow(x0, z0, x1, z1, (x, z) => {
+      const ground = terrain.height(x, z);
+      for (let y = size.y - 1; y >= ground; y--) {
+        const piece = plan.pieceAt(vec(x + min.x, y + min.y, z + min.z));
+        if (piece && this.#casts(piece)) return y + 1 - ground;
+      }
+      return 0;
+    });
   }
   #wantSimple(count = this.#pieces.size): boolean {
     if (!this.#quality.tier.bevel) return true;
@@ -680,7 +939,13 @@ export class IslandView {
     if (now.plan !== was.plan) return; // 随后的计划事件会整体重建。
     const changed = (...keys: (keyof SessionState)[]) => keys.some((k) => now[k] !== was[k]);
     if (changed("layer", "view")) this.#syncVisible();
-    if (changed("plot")) this.#travel(was.plot);
+    // 按层放时换工作层，环绕的中心跟到那一层。
+    if (changed("layer") && now.snap === "layer" && now.plot) {
+      this.#rig.level(now.layer - now.plan.bounds.min.y);
+      this.invalidate();
+    }
+    // 跟着镜头换“这附近”时镜头已经在那里了，不用再取景。
+    if (changed("plot") && !this.#following) this.#travel(was.plot);
     if (changed("site")) {
       for (const id of this.#pieces.ids) this.#pieces.restyle(id, now.plan);
     } else if (changed("selection")) {
@@ -709,6 +974,7 @@ export class IslandView {
     if (change.added.length > 0) this.#settledAt = now + POP_SECONDS;
     this.#syncDetail();
     this.#crowded = true;
+    this.#recast([...change.removed, ...change.added].map((p) => plan.boxOf(p)));
     this.#shadowsChanged();
   }
 
@@ -723,9 +989,14 @@ export class IslandView {
       }
       this.#world = new World(terrain, this.#stage, this.#tiles, this.#prop);
       this.#world.green = this.#green;
+      this.#world.dress(this.#pack?.icons ?? null, this.invalidate);
       this.#scene.add(this.#world.group);
       this.#outline = this.#coast();
+      if (this.#stage.baked.value > 0) this.#world.bake();
     }
+    // 换了规划，物件目录可能也换了。
+    this.#casting.clear();
+    this.#recast(null);
     this.#settle();
     // 整份计划替换后不继承旧计划的滞回状态，按新计划重新评估是否简化。
     this.#looks.setSimple(false);

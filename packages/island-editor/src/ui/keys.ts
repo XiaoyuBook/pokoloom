@@ -90,12 +90,19 @@ function act(
   switch (key) {
     case "r":
       return session.rotate(e.shiftKey ? -1 : 1);
+    case "f":
+      return view?.focus();
+    case "c":
+      return session.pick();
     case "delete":
     case "backspace":
       return session.removeSelected();
+    // 没有独立翻页键的键盘用方括号。
+    case "]":
+    case "[":
     case "pageup":
     case "pagedown": {
-      const step = key === "pageup" ? 1 : -1;
+      const step = key === "pageup" || key === "]" ? 1 : -1;
       if (e.shiftKey && selection.size > 0) return session.nudge(vec(0, step, 0));
       return session.setLayer(layer + step);
     }

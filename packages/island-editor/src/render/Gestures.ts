@@ -21,12 +21,19 @@ interface Stagehand {
   zoomed(factor: number, anchor: Vector3): void;
   /** 俯瞰时点了一下。 */
   visit(x: number, y: number): void;
+  /** 镜头速度的倍数，1 是标准。转动、滚轮缩放和升降都按它算；拖着平移跟手，不受影响。 */
+  pace(): number;
+  /** 按住右键时是不是在飞：是的话拖动改成站在原地转头。 */
+  flying(): boolean;
+  /** 松开了、或被打断了。 */
+  released(): void;
   invalidate(): void;
 }
 
 type Press =
   | { readonly kind: "look"; readonly tap: (() => void) | null }
-  | { readonly kind: "pan" }
+  /** `lift`：按着 Shift，上下拖动改高度。 */
+  | { readonly kind: "pan"; readonly lift: boolean }
   /** 按住拖动，一路放置或擦除。 */
   | { readonly kind: "stroke"; readonly axis: Axis; readonly level: number; readonly fixed: number }
   | { readonly kind: "area"; readonly level: number }
@@ -48,7 +55,7 @@ const DRAG_PX = 5;
 const TURN = 0.0052;
 
 /**
- * 指针操作。左键按工具做事，右键转动，中键平移，滚轮缩放；
+ * 指针操作。左键按工具做事，右键转动（按住时再按移动键就飞），中键平移（加 Shift 升降），滚轮缩放；
  * 触屏单指转动、点一下放置，双指平移和缩放。
  */
 export class Gestures {
@@ -60,6 +67,7 @@ export class Gestures {
   readonly #cleanup: (() => void)[] = [];
   readonly #touches = new Map<number, { x: number; y: number }>();
   #held: Held | null = null;
+  #rightHeld = false;
 
   constructor(
     canvas: HTMLCanvasElement,
@@ -92,6 +100,13 @@ export class Gestures {
     on("contextmenu", (e) => e.preventDefault());
   }
 
+  get #turn(): number {
+    return TURN * this.#stage.pace();
+  }
+  /** 正按着鼠标右键（不算触屏）。 */
+  get rightHeld(): boolean {
+    return this.#rightHeld;
+  }
   /** 正在按住拖动。 */
   get busy(): boolean {
     return this.#held !== null || this.#touches.size > 1;
@@ -117,6 +132,7 @@ export class Gestures {
     }
     if (this.#touches.size > 1) return;
     const press = this.#begin(e, at);
+    this.#rightHeld = e.button === 2 && e.pointerType === "mouse";
     this.#held = {
       id: e.pointerId,
       startX: at.x,
@@ -133,7 +149,7 @@ export class Gestures {
   #begin(e: PointerEvent, { x, y }: { x: number; y: number }): Press {
     const session = this.#session;
     const { plot, tool } = session.state;
-    if (e.button === 1) return { kind: "pan" };
+    if (e.button === 1) return { kind: "pan", lift: e.shiftKey && plot !== null };
     if (e.button !== 0 || e.altKey) return { kind: "look", tap: null };
     if (!plot) return { kind: "look", tap: () => this.#stage.visit(x, y) };
 
@@ -205,9 +221,11 @@ export class Gestures {
     const session = this.#session;
     switch (press.kind) {
       case "look":
-        if (dragged) this.#rig.rotate(-dx * TURN, -dy * TURN);
+        if (this.#rightHeld && this.#stage.flying()) this.#rig.turnHead(-dx * this.#turn, -dy * this.#turn);
+        else if (dragged) this.#rig.rotate(-dx * this.#turn, -dy * this.#turn);
         return;
       case "pan":
+        if (press.lift) return this.#rig.lift(dy);
         return this.#rig.pan(dx, dy);
       case "stroke": {
         const cell = this.#sight.onPlane(x, y, press.axis, press.level, press.fixed);
@@ -260,6 +278,8 @@ export class Gestures {
   }
   #release(): void {
     this.#held = null;
+    this.#rightHeld = false;
+    this.#stage.released();
     delete this.#canvas.dataset.press;
   }
 
@@ -275,9 +295,15 @@ export class Gestures {
     // 飞行途中的滚动多半是上一次的余势。
     if (this.#rig.flying) return;
     const unit = e.deltaMode === 1 ? 32 : e.deltaMode === 2 ? 400 : 1;
-    const delta = Math.min(240, Math.max(-240, e.deltaY * unit));
+    // 按着 Shift 时，有的浏览器把滚动报成横向的。
+    const delta = Math.min(240, Math.max(-240, (e.deltaY || (e.shiftKey ? e.deltaX : 0)) * unit));
+    // 建造时 Shift+滚轮：升降环绕的中心，往上滚升高。远近不变。
+    if (e.shiftKey && !e.ctrlKey && this.#session.state.plot) {
+      this.#rig.lift(delta * 0.5 * this.#stage.pace());
+      return this.#stage.invalidate();
+    }
     const { x, y } = this.#at(e);
-    this.#zoom(Math.exp(delta * (e.ctrlKey ? 0.01 : 0.0014)), x, y);
+    this.#zoom(Math.exp(delta * (e.ctrlKey ? 0.01 : 0.0014) * this.#stage.pace()), x, y);
   };
   #zoom(factor: number, x: number, y: number): void {
     const anchor = this.#sight.anchor(x, y);

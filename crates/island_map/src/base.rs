@@ -256,6 +256,11 @@ impl BaseIsland {
 
     /// 写成文件内容。同一份默认岛总是写出同样的字节。
     pub fn to_json(&self) -> String {
+        self.to_json_with(&[])
+    }
+
+    /// 同上，露天层后面再接上写好的其他层。
+    pub(crate) fn to_json_with(&self, layers: &[String]) -> String {
         let mut chunks = Vec::new();
         for (&(cx, cz), chunk) in &self.chunks {
             if chunk.iter().all(|c| *c == BaseCell::default()) {
@@ -304,8 +309,12 @@ impl BaseIsland {
             format!("[\n{}\n      ]", chunks.join(",\n"))
         };
         format!(
-            "{{\n  \"format\": \"{BASE_FORMAT}\",\n  \"format_version\": \"{BASE_VERSION}\",\n  \"name\": {},\n  \"chunk_size\": {CHUNK},\n  \"layers\": [\n    {{\n      \"id\": \"{OPEN_AIR}\",\n      \"chunks\": {chunks}\n    }}\n  ]\n}}\n",
+            "{{\n  \"format\": \"{BASE_FORMAT}\",\n  \"format_version\": \"{BASE_VERSION}\",\n  \"name\": {},\n  \"chunk_size\": {CHUNK},\n  \"layers\": [\n    {{\n      \"id\": \"{OPEN_AIR}\",\n      \"chunks\": {chunks}\n    }}{}\n  ]\n}}\n",
             serde_json::to_string(&self.name).expect("字符串总能写成 JSON"),
+            layers
+                .iter()
+                .map(|l| format!(",\n    {l}"))
+                .collect::<String>(),
         )
     }
 }

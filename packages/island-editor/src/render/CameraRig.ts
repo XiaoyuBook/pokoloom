@@ -160,6 +160,103 @@ export class CameraRig {
     });
   }
 
+  /** 镜头自己的位置（目标姿态下）。 */
+  get eye(): Vector3 {
+    const { target, radius, polar, azimuth } = this.#goal;
+    return new Vector3().setFromSpherical(new Spherical(radius, Math.max(POLAR.min, polar), azimuth)).add(target);
+  }
+  /** 镜头看出去的方向（单位向量）。 */
+  get sight(): Vector3 {
+    const { polar, azimuth } = this.#goal;
+    return new Vector3().setFromSpherical(new Spherical(1, Math.max(POLAR.min, polar), azimuth)).negate();
+  }
+
+  // ---- 飞行：镜头自己当“人”，站着不动转头，朝哪看往哪飞。飞行时不做缓动，手一动画面就到位。 ----
+
+  /** 站在原地转头：镜头的位置不变，看的方向变。 */
+  turnHead(azimuth: number, polar: number): void {
+    this.#take();
+    const eye = this.eye;
+    const { radius } = this.#goal;
+    const next = {
+      azimuth: this.#goal.azimuth + azimuth,
+      polar: clamp(this.#goal.polar + polar, POLAR.min, POLAR.max),
+    };
+    const back = new Vector3().setFromSpherical(new Spherical(radius, next.polar, next.azimuth));
+    this.#place({ ...next, radius, target: eye.sub(back) });
+  }
+  /**
+   * 飞：`forward` 沿视线方向，`side` 水平向右，`up` 竖直向上，单位为格。
+   * 镜头不出范围、不钻进地里（离地至少 2 格）。
+   */
+  flyBy(forward: number, side: number, up: number): void {
+    this.#take();
+    const { azimuth } = this.#goal;
+    const before = this.eye;
+    const eye = before
+      .clone()
+      .addScaledVector(this.sight, forward)
+      .add(new Vector3(Math.cos(azimuth) * side, up, -Math.sin(azimuth) * side));
+    const { min, max } = this.reach;
+    eye.x = clamp(eye.x, min.x, max.x);
+    eye.z = clamp(eye.z, min.z, max.z);
+    eye.y = clamp(eye.y, Math.max(min.y, this.groundAt(eye.x, eye.z) + 2), Math.max(max.y, before.y));
+    this.#place({ ...this.#goal, target: this.#goal.target.clone().add(eye.sub(before)) });
+  }
+  /**
+   * 飞完落回环绕：镜头的位置和朝向一点不变，只换环绕的中心。
+   * `hit` 是视线上指到的点（离镜头的距离），有就绕着它转；没有就在视线上找一个不出范围的点。
+   */
+  land(hit: number | null): void {
+    const eye = this.eye;
+    const sight = this.sight;
+    const { min, max, near, far } = this.reach;
+    let radius = hit ?? this.#goal.radius;
+    if (hit === null) {
+      // 视线上离镜头多远就出了范围（或到了范围的底）。
+      for (const k of ["x", "y", "z"] as const) {
+        if (Math.abs(sight[k]) < 1e-6) continue;
+        const edge = ((sight[k] > 0 ? max[k] : min[k]) - eye[k]) / sight[k];
+        if (edge > 0) radius = Math.min(radius, edge);
+      }
+    }
+    radius = clamp(radius, near, far);
+    this.#touched = true;
+    this.#place({ ...this.#goal, radius, target: eye.addScaledVector(sight, radius) });
+  }
+  #place(pose: Pose): void {
+    this.#touched = true;
+    this.#goal = this.#now = pose;
+    this.#frame();
+  }
+
+  /** 把环绕的中心（连同高度）挪到 `point`，角度不变；离得比 `within` 远就顺便拉近。平滑地过去。 */
+  focus(point: Vector3, within: number): void {
+    this.#take();
+    this.#aim({ target: point.clone(), radius: Math.min(this.#goal.radius, Math.max(this.reach.near, within)) });
+  }
+  /** 按画面上的像素竖直升降环绕的中心：往上拖就升高。 */
+  lift(dy: number): void {
+    const unit = (2 * this.#goal.radius * Math.tan((FOV * Math.PI) / 360)) / this.#size.height;
+    this.raise(-dy * unit / Math.max(0.35, Math.sin(this.#goal.polar)));
+  }
+  /** 环绕的中心升高或降低这么多格，镜头跟着上下。返回实际动了多少（到了范围的顶或底就停）。 */
+  raise(dy: number): number {
+    this.#take();
+    const { target } = this.#goal;
+    const to = clamp(target.y + dy, this.reach.min.y, this.reach.max.y);
+    if (to !== target.y) this.#aim({ target: new Vector3(target.x, to, target.z) });
+    return to - target.y;
+  }
+  /** 把环绕的中心平滑挪到这个高度（按层放时换层用），水平位置不动。飞行途中不管。 */
+  level(y: number): void {
+    if (this.#flight) return;
+    const { target } = this.#goal;
+    const to = clamp(y, this.reach.min.y, this.reach.max.y);
+    if (Math.abs(target.y - to) < 0.01) return;
+    this.#goal = { ...this.#goal, target: new Vector3(target.x, to, target.z) };
+  }
+
   /** 推进一帧。返回画面是否还在动。 */
   update(now: number, dt: number): boolean {
     const goal = this.#goal;

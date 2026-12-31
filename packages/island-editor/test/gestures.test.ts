@@ -53,6 +53,8 @@ describe("拖着连放", () => {
         fc.pre(view.surfaceAt(from.x, from.z) === 6 && view.surfaceAt(to.x, to.z) === 6);
         if (layer === null) session.setSnap("surface");
         else session.setLayer(layer);
+        // 按层放时换层，镜头会跟到那一层：等它停稳再量像素。
+        run(1);
         const [a, b] = [from, to].map(({ x, z }) => over(vec(x, y, z))!);
         send("pointermove", a!);
         send("pointerdown", a!, down);

@@ -5,6 +5,7 @@ import {
   cubeFaces,
   dominantColor,
   iconOutline,
+  isBlock,
   isUnit,
   plantColors,
   vividColor,
@@ -167,7 +168,7 @@ export class Looks {
       const { leaf, bloom } = plantColors(pixels);
       return this.#plain(p, shape, leaf ? new Color(leaf) : color, bloom ? new Color(bloom) : undefined);
     }
-    const faces = isUnit(p) || p.category === "方块" ? cubeFaces(pixels, SKIN_SIDE) : null;
+    const faces = isUnit(p) || isBlock(p) ? cubeFaces(pixels, SKIN_SIDE) : null;
     if (faces) {
       let layer: number | null = this.#skinLayers.get(p.assetKey) ?? null;
       if (layer === null) {

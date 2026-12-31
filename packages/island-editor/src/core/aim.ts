@@ -41,7 +41,7 @@ export function aimAt(
         if (piece && visible(piece)) return at(x, y, z, face, piece);
         if (y >= ceiling) return undefined;
         if (terrain.solid(x, y, z)) return at(x, y, z, face, null);
-        if (y === terrain.waterAt(x, z) - 1 && direction.y < 0) {
+        if (terrain.floats && y === terrain.waterAt(x, z) - 1 && direction.y < 0) {
           const cell = add(vec(x, y, z), min);
           return { piece: null, solid: cell, free: cell, face: UP };
         }

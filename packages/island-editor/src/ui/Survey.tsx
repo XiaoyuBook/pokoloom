@@ -36,7 +36,7 @@ export function SurveyLegend({
   };
   return (
     <div className="pl-group pl-survey pl-num" role="group" aria-label="勘测状态">
-      <span className="pl-survey-scope">{plot && session.hasOverview ? "这块地" : "全岛"}</span>
+      <span className="pl-survey-scope">{plot && session.hasOverview ? "这附近" : "全岛"}</span>
       {terrain.survey?.includes(SURVEY.preset) && (
         <span title="随软件带的初始地形，大家一样。你岛上是不是还这样，没有核实过">
           <i className="pl-swatch pl-swatch-preset" />

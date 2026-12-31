@@ -565,6 +565,35 @@
 .pl-camera .pl-button[aria-pressed="false"] {
   color: var(--_muted);
 }
+.pl-quality {
+  flex: none;
+  align-items: center;
+  gap: 8px;
+  width: 156px;
+  padding: 4px 4px 4px 12px;
+  border-radius: 16px;
+  font-size: 12px;
+}
+.pl-quality > span:first-child {
+  flex: none;
+  color: var(--_muted);
+}
+.pl-quality .pl-select {
+  flex: 1;
+  min-width: 0;
+}
+.pl-quality select {
+  min-width: 0;
+  min-height: 30px;
+  padding-left: 9px;
+  padding-right: 24px;
+  border-radius: 12px;
+  font-size: 12px;
+  text-overflow: ellipsis;
+}
+.pl-quality option {
+  background: var(--_surface);
+}
 .pl-layers {
   display: flex;
   flex-direction: column;
@@ -950,25 +979,6 @@
 .pl-place:is(:hover, :focus-visible) .pl-built {
   background: #fff4d2;
 }
-.pl-hop {
-  display: grid;
-  place-items: center;
-  width: 38px;
-  height: 38px;
-  padding: 0;
-  border: 0;
-  border-radius: 50%;
-  background: var(--_surface);
-  box-shadow: var(--_lift);
-  transform: translate(-50%, -50%);
-}
-.pl-hop:hover {
-  background: var(--_pick);
-  color: var(--_pick-ink);
-}
-.pl-hop .pl-icon {
-  rotate: var(--pl-turn, 0);
-}
 .pl-problem {
   width: max-content;
   max-width: 260px;
@@ -1158,8 +1168,20 @@
   }
   .pl-map,
   .pl-camera,
+  .pl-quality,
   .pl-layers {
     width: 116px;
+  }
+  /* 窄的时候“画质”两个字挪到选择框上面。 */
+  .pl-quality {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 1px;
+    padding: 5px 4px 4px;
+  }
+  .pl-quality > span:first-child {
+    padding-left: 9px;
+    font-size: 11px;
   }
   .pl-staff-views {
     flex-direction: column;

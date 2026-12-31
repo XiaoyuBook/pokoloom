@@ -1,7 +1,7 @@
 //! 岛模型文件的小工具：导入场地、合并、看覆盖情况，以及把扫描总图转成默认岛。
 use island_map::{
-    BaseIsland, Date, Island, IslandMap, Surface, export_field, import_field, import_survey,
-    read_exclusions,
+    BaseIsland, Date, Island, IslandMap, ModelObjects, Surface, export_field, import_field,
+    import_model, import_objects, import_survey, read_exclusions,
 };
 use std::{collections::BTreeMap, env, fs, process::ExitCode};
 
@@ -11,6 +11,7 @@ const USAGE: &str = "用法：
   pokoloom-island merge <原有.json> <新扫.json> <输出.json>
   pokoloom-island stats <岛.json>
   pokoloom-island import-default <总图.csv> <默认岛.json> [--exclude <排除区.csv>]... [--surface <说法>=<g|p|w|s|r|o>]... [--name <名称>]
+  pokoloom-island import-model <网格.obj> <说明.json> <默认岛.json> <中心x,地面y,中心z> [名称] [物件对照.json] [--drain <液体名称>]...
   pokoloom-island diff <默认岛.json> <我的岛.json>";
 
 /// 总图转默认岛，返回说明。出错时不写任何文件。
@@ -115,6 +116,45 @@ fn run(args: &[String]) -> Result<(), String> {
         }
         [cmd, csv, out, options @ ..] if *cmd == "import-default" => {
             import_default(csv, out, options)
+        }
+        [cmd, obj, meta, out, center, rest @ ..] if *cmd == "import-model" => {
+            let split = rest.iter().position(|a| *a == "--drain");
+            let (rest, options) = rest.split_at(split.unwrap_or(rest.len()));
+            let mut drained = Vec::new();
+            for pair in options.chunks(2) {
+                match pair {
+                    [flag, liquid] if *flag == "--drain" => drained.push(liquid.as_str()),
+                    _ => return Err(USAGE.into()),
+                }
+            }
+            if rest.len() > 2 {
+                return Err(USAGE.into());
+            }
+            let center = center
+                .split(',')
+                .map(|n| n.trim().parse::<i32>())
+                .collect::<Result<Vec<_>, _>>()
+                .ok()
+                .and_then(|c| <[i32; 3]>::try_from(c).ok())
+                .ok_or(USAGE)?;
+            let name = rest.first().map_or("默认岛", |n| n.as_str());
+            let meta = read(meta)?;
+            let (island, blocks, r) = import_model(&read(obj)?, &meta, name, center, &drained)?;
+            let objects = match rest.get(1) {
+                Some(table) => import_objects(&meta, &read(table)?, center, &island, &blocks)?,
+                None => ModelObjects::default(),
+            };
+            write(out, blocks.to_json(&island, &objects))?;
+            println!(
+                "物件 {} 件，另有 {} 件从上面看不见，没有记",
+                objects.placed.len(),
+                objects.hidden
+            );
+            println!(
+                "有高度 {} 格（水面 {}，其中有水底 {}；压在物件底下 {}），没读出 {} 格，岛外 {} 格",
+                r.known, r.water, r.beds, r.under_objects, r.unread, r.outside
+            );
+            Ok(())
         }
         [cmd, base, mine] if *cmd == "diff" => {
             let island = Island::new(

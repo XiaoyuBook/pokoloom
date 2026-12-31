@@ -2,6 +2,8 @@
 import * as fc from "fast-check";
 import { afterEach, describe, expect, it } from "vitest";
 import { PLOT_SIDE, type Plan, type Plot, type Vec3, same, vec } from "../src/core";
+import { Vector3 } from "three";
+import { CameraRig } from "../src/render/CameraRig";
 import { type Island, NONE, closeAll, flatCells, open } from "./openIsland";
 
 afterEach(closeAll);
@@ -175,7 +177,313 @@ describe("取景", () => {
     );
   });
 
-  it("不管从哪边进哪块地，要缩小一倍多才回到全岛", async () => {
+  // 反例：以前镜头最多平移出地块 10 格，想去旁边只能点箭头或退回全岛。
+  it("建造时按住平移一直走，镜头不被圈住，“这附近”跟着走，不会重新取景", () => {
+    const island = open();
+    const { session, view, run } = island;
+    let azimuth = NaN;
+    view.watchAzimuth((a) => (azimuth = a));
+    session.enterPlot(60, 90);
+    run(1.1);
+    const [from, facing] = [session.state.plot!, azimuth];
+    view.drive("right", true);
+    run(2.5);
+    view.drive("right", false);
+    run(0.6);
+    const now = session.state.plot!;
+    expect(now).not.toBeNull();
+    expect(Math.hypot(now.x - from.x, now.z - from.z)).toBeGreaterThan(PLOT_SIDE);
+    expect(Math.abs(azimuth - facing)).toBeLessThan(1e-6);
+    // 镜头看着的地方就在“这附近”里。
+    const middle = island.pixel(vec(now.x + PLOT_SIDE / 2, session.state.layer, now.z + PLOT_SIDE / 2))!;
+    expect(middle).not.toBeNull();
+    expect(Math.abs(middle.x - island.size.width / 2)).toBeLessThan(island.size.width / 2);
+  });
+
+  it("飞的时候站在原地转头、朝哪看往哪飞、不钻地；落回环绕时镜头的位置和朝向都不变", () => {
+    const rig = new CameraRig();
+    rig.groundAt = () => 40;
+    rig.reach = { min: new Vector3(0, 0, 0), max: new Vector3(200, 120, 200), near: 4, far: 300 };
+    rig.jump({ target: new Vector3(100, 50, 100), radius: 60, polar: Math.PI / 4, azimuth: 0.3 });
+    const eye = rig.eye;
+    rig.turnHead(0.4, 0.2);
+    expect(rig.eye.distanceTo(eye)).toBeLessThan(1e-9);
+    expect(rig.pose.azimuth).toBeCloseTo(0.7);
+    // 沿视线往前 10 格。
+    const sight = rig.sight;
+    rig.flyBy(10, 0, 0);
+    expect(rig.eye.distanceTo(eye.clone().addScaledVector(sight, 10))).toBeLessThan(1e-9);
+    // 横移不改高度，升降不改水平位置。
+    const here = rig.eye;
+    rig.flyBy(0, 5, 0);
+    expect(rig.eye.y).toBeCloseTo(here.y);
+    expect(rig.eye.distanceTo(here)).toBeCloseTo(5);
+    rig.flyBy(0, -5, 3);
+    expect(rig.eye.distanceTo(new Vector3(here.x, here.y + 3, here.z))).toBeLessThan(1e-9);
+    // 一直往下飞也钻不进地里，离地至少 2 格。
+    for (let i = 0; i < 30; i++) rig.flyBy(10, 0, 0);
+    expect(rig.eye.y).toBeCloseTo(42);
+    // 镜头真正画出来的位置就是这里，没有缓动的尾巴。
+    expect(rig.camera.position.distanceTo(rig.eye)).toBeLessThan(1e-9);
+
+    for (const hit of [17, null, 1000, 1]) {
+      const [at, facing] = [rig.eye, rig.sight];
+      rig.land(hit);
+      expect(rig.eye.distanceTo(at)).toBeLessThan(1e-9);
+      expect(rig.sight.distanceTo(facing)).toBeLessThan(1e-9);
+      if (hit === 17) expect(rig.pose.radius).toBeCloseTo(17);
+      const { target, radius } = rig.pose;
+      expect(radius).toBeGreaterThanOrEqual(4);
+      expect(radius).toBeLessThanOrEqual(300);
+      // 没指到东西时，新的中心不出范围，之后转动、平移不会被拽一下。
+      // （贴着范围的边往外看时，最近也要隔开 near 那么远，会探出去一点。）
+      if (hit === null) expect(target.clone().clamp(rig.reach.min, rig.reach.max).distanceTo(target)).toBeLessThan(4);
+      rig.turnHead(0.3, -0.1);
+      rig.flyBy(-6, 2, 1);
+    }
+  });
+
+  const hold = (island: Island, way: Parameters<Island["view"]["drive"]>[0], seconds: number) => {
+    island.view.drive(way, true);
+    island.run(seconds);
+    island.view.drive(way, false);
+    island.run(0.6);
+  };
+  const MIDDLE = { x: 600, y: 350 };
+
+  // 反例：上一版裸按 W 沿视线往下钻，降到地面就卡住。
+  it("平常按 W A S D 只在水平面上走；定过高度以后怎么走高度都不变，复位才回到地面", () => {
+    const island = open();
+    const { session, view, run, send } = island;
+    session.enterPlot(60, 90);
+    run(1.1);
+    const ground = view.camera.target.y;
+    hold(island, "forward", 0.2);
+    hold(island, "left", 0.2);
+    expect(view.camera.target.y).toBeCloseTo(ground, 6);
+
+    // Shift+中键往上拖：中心升高，水平位置不动；不加 Shift 是平移，不改高度。
+    const before = view.camera.target;
+    send("pointerdown", MIDDLE, { button: 1, shiftKey: true });
+    send("pointermove", { x: 600, y: 250 }, { buttons: 4, shiftKey: true });
+    send("pointerup", { x: 600, y: 250 }, { button: 1 });
+    run(0.6);
+    const lifted = view.camera.target;
+    expect(lifted.y).toBeGreaterThan(before.y + 3);
+    expect([lifted.x, lifted.z]).toEqual([before.x, before.z]);
+    // Shift+滚轮也是升降：往上滚升高，往下滚降低，远近和水平位置不变；有的浏览器把它报成横向滚动。
+    const { radius } = view.camera;
+    island.wheel(MIDDLE, -100, { shiftKey: true });
+    run(0.6);
+    expect(view.camera.target.y).toBeGreaterThan(lifted.y + 1);
+    expect([view.camera.target.x, view.camera.target.z, view.camera.radius]).toEqual([lifted.x, lifted.z, radius]);
+    island.wheel(MIDDLE, 0, { shiftKey: true, deltaX: 100 });
+    run(0.6);
+    expect(view.camera.target.y).toBeCloseTo(lifted.y, 6);
+    expect(view.camera.radius).toBe(radius);
+    send("pointerdown", MIDDLE, { button: 1 });
+    send("pointermove", { x: 640, y: 300 }, { buttons: 4 });
+    send("pointerup", { x: 640, y: 300 }, { button: 1 });
+    run(0.6);
+    expect(view.camera.target.y).toBeCloseTo(lifted.y, 6);
+    expect(view.camera.target.x).not.toBeCloseTo(lifted.x, 1);
+
+    // 一路走出好几块地，高度还是刚才定的。
+    const from = session.state.plot!;
+    hold(island, "right", 2.5);
+    expect(Math.hypot(session.state.plot!.x - from.x, session.state.plot!.z - from.z)).toBeGreaterThan(PLOT_SIDE);
+    expect(view.camera.target.y).toBeCloseTo(lifted.y, 6);
+
+    view.resetCamera();
+    run(1.2);
+    expect(Math.abs(view.camera.target.y - lifted.y)).toBeGreaterThan(3);
+  });
+
+  it("镜头速度调慢一半：按键平移、转动、鼠标转动、滚轮缩放和升降都只走一半；拖着平移照旧跟手", () => {
+    const measure = (pace: number) => {
+      const island = open();
+      const { session, view, run, send } = island;
+      view.setPace(pace);
+      session.enterPlot(60, 90);
+      run(1.1);
+      const from = view.camera;
+      hold(island, "right", 0.3);
+      const walked = Math.hypot(view.camera.target.x - from.target.x, view.camera.target.z - from.target.z);
+      hold(island, "turnRight", 0.3);
+      const turned = Math.abs(view.camera.azimuth - from.azimuth);
+      const facing = view.camera.azimuth;
+      send("pointerdown", MIDDLE, { button: 2 });
+      send("pointermove", { x: 660, y: 350 }, { buttons: 2 });
+      send("pointerup", { x: 660, y: 350 }, { button: 2 });
+      run(0.6);
+      const swung = Math.abs(view.camera.azimuth - facing);
+      const high = view.camera.target.y;
+      island.wheel(MIDDLE, -100, { shiftKey: true });
+      run(0.6);
+      const risen = view.camera.target.y - high;
+      const far = view.camera.radius;
+      island.wheel(MIDDLE, -100);
+      run(0.6);
+      const zoomed = Math.log(far / view.camera.radius);
+      const before = view.camera.target;
+      send("pointerdown", MIDDLE, { button: 1 });
+      send("pointermove", { x: 640, y: 350 }, { buttons: 4 });
+      send("pointerup", { x: 640, y: 350 }, { button: 1 });
+      run(0.6);
+      const dragged = view.camera.target.distanceTo(before);
+      return { walked, turned, swung, risen, zoomed, dragged };
+    };
+    const [normal, half] = [measure(1), measure(0.5)];
+    for (const what of ["walked", "turned", "swung", "risen", "zoomed"] as const) {
+      expect(normal[what], what).toBeGreaterThan(0);
+      expect(half[what] / normal[what], what).toBeCloseTo(0.5, 1);
+    }
+    expect(half.dragged / normal.dragged).toBeGreaterThan(0.9);
+  });
+
+  it("只按住右键拖动仍是绕着中心转；按住右键再按移动键才飞，松开右键落回环绕，画面不跳", () => {
+    const island = open();
+    const { session, view, run, send } = island;
+    session.enterPlot(60, 90);
+    run(1.1);
+    const start = view.camera;
+    send("pointerdown", MIDDLE, { button: 2 });
+    send("pointermove", { x: 660, y: 350 }, { buttons: 2 });
+    run(0.6);
+    // 老习惯：中心不动，镜头绕着它转。
+    expect(view.airborne).toBe(false);
+    expect(view.camera.target.distanceTo(start.target)).toBeLessThan(1e-6);
+    expect(view.camera.azimuth).not.toBeCloseTo(start.azimuth, 2);
+    expect(view.camera.eye.distanceTo(start.eye)).toBeGreaterThan(1);
+
+    // 按下 W：沿视线飞，朝下看着就降下去。
+    const [eye, sight] = [view.camera.eye, view.camera.sight];
+    view.drive("forward", true);
+    run(0.3);
+    view.drive("forward", false);
+    expect(view.airborne).toBe(true);
+    const flown = view.camera.eye;
+    expect(flown.y).toBeLessThan(eye.y - 1);
+    expect(flown.clone().sub(eye).normalize().distanceTo(sight)).toBeLessThan(1e-3);
+    // 飞着的时候拖动鼠标是站在原地转头。
+    send("pointermove", { x: 700, y: 330 }, { buttons: 2 });
+    run(0.1);
+    expect(view.camera.eye.distanceTo(flown)).toBeLessThan(1e-6);
+    expect(view.camera.sight.distanceTo(sight)).toBeGreaterThan(0.01);
+    // E 直着升，Q 直着降，方向不转。
+    const facing = view.camera.azimuth;
+    view.drive("turnRight", true);
+    run(0.2);
+    view.drive("turnRight", false);
+    expect(view.camera.eye.y).toBeGreaterThan(flown.y + 1);
+    expect(Math.hypot(view.camera.eye.x - flown.x, view.camera.eye.z - flown.z)).toBeLessThan(1e-6);
+    expect(view.camera.azimuth).toBe(facing);
+
+    // 松开右键：镜头的位置和朝向一点不变，之后也不会自己动。
+    const [at, toward] = [view.camera.eye, view.camera.sight];
+    send("pointerup", { x: 700, y: 330 }, { button: 2 });
+    expect(view.airborne).toBe(false);
+    for (const wait of [0, 0.05, 1]) {
+      run(wait);
+      expect(view.camera.eye.distanceTo(at)).toBeLessThan(1e-6);
+      expect(view.camera.sight.distanceTo(toward)).toBeLessThan(1e-6);
+    }
+    // 环绕的中心落在视线指着的地面上。
+    const { target } = view.camera;
+    const { terrain } = session.state.plan;
+    expect(Math.abs(target.y - terrain.height(Math.floor(target.x), Math.floor(target.z)))).toBeLessThanOrEqual(1);
+    // 松开以后 Q E 又是转动。
+    hold(island, "turnRight", 0.2);
+    expect(view.camera.azimuth).not.toBeCloseTo(facing, 2);
+
+    // 窗口失去焦点也会退出飞行；俯瞰全岛和触屏不会进入飞行。
+    send("pointerdown", MIDDLE, { button: 2 });
+    view.drive("forward", true);
+    run(0.1);
+    expect(view.airborne).toBe(true);
+    window.dispatchEvent(new Event("blur"));
+    expect(view.airborne).toBe(false);
+    send("pointerup", MIDDLE, { button: 2 });
+    send("pointerdown", MIDDLE, { button: 0, pointerType: "touch" });
+    view.drive("forward", true);
+    expect(view.airborne).toBe(false);
+    view.drive("forward", false);
+    send("pointerup", MIDDLE, { button: 0, pointerType: "touch" });
+    session.leavePlot();
+    run(1.2);
+    send("pointerdown", MIDDLE, { button: 2 });
+    view.drive("forward", true);
+    expect(view.airborne).toBe(false);
+    view.drive("forward", false);
+    send("pointerup", MIDDLE, { button: 2 });
+  });
+
+  it("按 F 把环绕的中心定到光标指着的格或选中的物件，高度也跟过去，角度不变，太远就拉近", () => {
+    const island = open();
+    const { session, view, run } = island;
+    session.enterPlot(60, 90);
+    run(1.1);
+    const { min } = session.state.plan.bounds;
+    const { polar, azimuth, radius } = view.camera;
+    // 什么都没指着时不动。
+    session.hover(null);
+    view.focus();
+    run(0.6);
+    expect(view.camera.radius).toBe(radius);
+
+    view.zoom(1.6);
+    run(0.6);
+    const cell = vec(session.state.plot!.x + 5, session.state.layer + 9, session.state.plot!.z + 20);
+    session.setLayer(cell.y);
+    session.hover(cell);
+    view.focus();
+    run(1);
+    const { target } = view.camera;
+    expect(target.distanceTo(new Vector3(cell.x - min.x + 0.5, cell.y - min.y + 0.5, cell.z - min.z + 0.5))).toBeLessThan(0.05);
+    expect([view.camera.polar, view.camera.azimuth]).toEqual([polar, azimuth]);
+    expect(view.camera.radius).toBeLessThanOrEqual(radius * 1.001);
+
+    // 选中了物件就对准它的正中。
+    session.choose("furn_table_2x1x2");
+    session.hover(cell);
+    expect(session.apply()).toBe(true);
+    session.selectVisible();
+    const piece = [...session.state.plan.pieces.values()][0]!;
+    const box = session.state.plan.boxOf(piece);
+    session.hover(vec(cell.x + 8, cell.y, cell.z));
+    view.focus();
+    run(1);
+    expect(view.camera.target.x).toBeCloseTo(box.min.x + box.size.x / 2 - min.x, 1);
+    expect(view.camera.target.y).toBeCloseTo(box.min.y + box.size.y / 2 - min.y, 1);
+    // 定过的高度，平移时不变。
+    const held = view.camera.target.y;
+    hold(island, "right", 2);
+    expect(view.camera.target.y).toBeCloseTo(held, 6);
+  });
+
+  it("按层放时换工作层，环绕的中心跟到那一层；贴着放时不跟", () => {
+    const island = open();
+    const { session, view, run } = island;
+    session.enterPlot(60, 90);
+    run(1.1);
+    const { min } = session.state.plan.bounds;
+    const ground = view.camera.target.y;
+    expect(session.state.snap).toBe("surface");
+    const layer = session.state.layer;
+    session.setLayer(layer + 7);
+    expect(session.state.snap).toBe("layer");
+    run(1);
+    expect(view.camera.target.y).toBeCloseTo(layer + 7 - min.y, 2);
+    expect(view.camera.target.y).not.toBeCloseTo(ground, 0);
+    session.setLayer(layer + 2);
+    run(1);
+    expect(view.camera.target.y).toBeCloseTo(layer + 2 - min.y, 2);
+    // 换层定下的高度，平移时不变。
+    hold(island, "right", 2);
+    expect(view.camera.target.y).toBeCloseTo(layer + 2 - min.y, 2);
+  });
+
+  it("不管从哪边进哪块地，缩小一倍不会退出，一直缩小才回到全岛", async () => {
     const { session, view, run } = open();
     await fc.assert(
       fc.property(spot, turns, fc.boolean(), fc.integer({ min: 101, max: 200 }), (at, turn, above, out) => {
@@ -187,7 +495,7 @@ describe("取景", () => {
         run(1.1);
         view.zoom(out / 100);
         expect(session.state.plot).not.toBeNull();
-        view.zoom(220 / out);
+        for (let i = 0; i < 40 && session.state.plot; i++) view.zoom(1.3);
         expect(session.state.plot).toBeNull();
       }),
       // 北边的海滩，背后是山。转过来看的话，刚好看全的距离差出七成。

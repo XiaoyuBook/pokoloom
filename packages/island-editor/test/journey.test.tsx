@@ -9,10 +9,17 @@ import { sampleCatalog } from "./helpers";
 // jsdom 没有 WebGL，用一个只记录调用的替身代替三维画面，核对界面与会话之间的配合。
 const view = vi.hoisted(() => ({
   setGreenery: vi.fn(),
+  setQuality: vi.fn(),
+  setPace: vi.fn(),
+  watchQuality: vi.fn((listener: (tier: string) => void) => {
+    listener("low");
+    return () => {};
+  }),
   setInsets: vi.fn(),
   setPack: vi.fn(),
   resetCamera: vi.fn(),
   topView: vi.fn(),
+  focus: vi.fn(),
   zoom: vi.fn(),
   drive: vi.fn(),
   dispose: vi.fn(),
@@ -110,6 +117,19 @@ describe("从全岛到地块", () => {
     expect(session.state.placeableId).toBe(session.state.slots[2]);
     await key("PageUp");
     expect(session.state).toMatchObject({ layer: 7, snap: "layer" });
+    // 没有翻页键的键盘用方括号；F 聚焦；Z、C 不再升降镜头。
+    await key("]");
+    expect(session.state.layer).toBe(8);
+    await key("[");
+    await key("[");
+    expect(session.state.layer).toBe(6);
+    await key("]");
+    await key("f");
+    expect(view.focus).toHaveBeenCalledTimes(1);
+    view.drive.mockClear();
+    await key("z");
+    await key("c");
+    expect(view.drive).not.toHaveBeenCalled();
     await key("Escape");
     expect(session.state.plot).toBeNull();
     // 俯瞰时方向键移动镜头，数字键和回车都没有作用。
@@ -121,15 +141,9 @@ describe("从全岛到地块", () => {
     expect(placed()).toEqual([]);
   });
 
-  it("箭头把地块挪半块，到了岛边就不再给出那个方向", async () => {
+  it("建造时没有挪地块的箭头，镜头自己走", async () => {
     await click("中央草地");
-    const { x, z } = session.state.plot!;
-    await click("挪到东边");
-    expect(session.state.plot).toMatchObject({ x: x + 16, z });
-    await act(async () => session.enterPlot(0, 0));
-    expect([button("挪到西边"), button("挪到北边")]).toEqual([undefined, undefined]);
-    expect(button("挪到东边")).toBeDefined();
-    expect(button("挪到南边")).toBeDefined();
+    for (const side of ["东", "南", "西", "北"]) expect(button(`挪到${side}边`)).toBeUndefined();
   });
 
   it("放不下时在预览旁边写明原因，规划不变", async () => {
@@ -144,6 +158,61 @@ describe("从全岛到地块", () => {
     expect(container.querySelector(".pl-message")?.textContent).toContain("与地形重叠");
     await act(async () => session.hover(vec(98, 6, 86)));
     expect(container.querySelector(".pl-problem")).toBeNull();
+  });
+
+  it("镜头速度可以选：默认标准，选了以后记住，下次打开还是它", async () => {
+    const select = () => container.querySelector<HTMLSelectElement>('select[aria-label="镜头速度"]')!;
+    const choose = (value: string) =>
+      act(async () => {
+        Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")!.set!.call(select(), value);
+        select().dispatchEvent(new Event("change", { bubbles: true }));
+      });
+    expect(select().value).toBe("normal");
+    expect([...select().options].map((o) => o.textContent)).toEqual(["很慢", "慢", "标准", "快"]);
+    expect(view.setPace).toHaveBeenLastCalledWith(1);
+
+    await choose("slow");
+    expect(view.setPace).toHaveBeenLastCalledWith(0.55);
+    await act(async () => root.unmount());
+    root = createRoot(container);
+    await show(EditorSession.island(sampleCatalog));
+    expect(select().value).toBe("slow");
+    expect(view.setPace).toHaveBeenLastCalledWith(0.55);
+
+    await choose("normal");
+    expect(view.setPace).toHaveBeenLastCalledWith(1);
+    expect(localStorage.getItem("pokoloom.island.pace")).toBeNull();
+  });
+
+  it("画质可以选：默认自动并写出现在用的是哪一档，选了以后记住，下次打开还是它", async () => {
+    const select = () => container.querySelector<HTMLSelectElement>('select[aria-label="画质"]')!;
+    const choose = (value: string) =>
+      act(async () => {
+        // React 自己接管了 value，要用原生的设置方法它才认。
+        Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value")!.set!.call(select(), value);
+        select().dispatchEvent(new Event("change", { bubbles: true }));
+      });
+    expect(select().value).toBe("auto");
+    expect([...select().options].map((o) => o.textContent)).toEqual(["自动 · 低", "极高", "高", "中", "低", "最低"]);
+    expect(view.setQuality).toHaveBeenLastCalledWith("auto");
+
+    await choose("high");
+    expect(select().value).toBe("high");
+    expect(view.setQuality).toHaveBeenLastCalledWith("high");
+    // 固定在一档时，自动那一项不再写现在用的是哪一档。
+    expect(select().options[0]!.textContent).toBe("自动");
+
+    // 关掉再打开，还是上次选的。
+    await act(async () => root.unmount());
+    root = createRoot(container);
+    await show(EditorSession.island(sampleCatalog));
+    expect(select().value).toBe("high");
+    expect(view.setQuality).toHaveBeenLastCalledWith("high");
+
+    // 选回自动就不再记着。
+    await choose("auto");
+    expect(view.setQuality).toHaveBeenLastCalledWith("auto");
+    expect(localStorage.getItem("pokoloom.island.quality")).toBeNull();
   });
 
   it("草木可以隐藏，空白平台没有这个开关，也没有全岛可回", async () => {
@@ -236,7 +305,7 @@ describe("快捷键", () => {
     );
   });
 
-  it("在快捷栏上按 Esc、滚轮缩小、挪到岛边之后，方向键仍归画面管", async () => {
+  it("在快捷栏上按 Esc、滚轮缩小之后，方向键仍归画面管", async () => {
     const leave: Record<string, () => Promise<void>> = {
       "在快捷栏上按 Esc": async () => {
         container.querySelectorAll<HTMLElement>(".pl-slot")[1]!.focus();
@@ -245,12 +314,6 @@ describe("快捷键", () => {
       滚轮缩小: async () => {
         container.querySelectorAll<HTMLElement>(".pl-slot")[1]!.focus();
         await act(async () => session.leavePlot());
-      },
-      挪到岛边: async () => {
-        await act(async () => session.enterPlot(98, 24));
-        button("挪到北边")!.focus();
-        await click("挪到北边");
-        expect(button("挪到北边")).toBeUndefined();
       },
     };
     for (const go of Object.values(leave)) {

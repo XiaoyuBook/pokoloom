@@ -13,7 +13,7 @@ import {
 } from "../src/core";
 import { markSpots } from "../src/render/world/SurveyMarks";
 import { terrainGeometries } from "../src/render/world/terrainGeometry";
-import { surveyTexture } from "../src/render/world/terrainMaterial";
+import { groundData, groundTexture } from "../src/render/world/groundMap";
 import { paintTerrain } from "../src/ui/mapImage";
 import { sampleCatalog } from "./helpers";
 
@@ -242,9 +242,8 @@ describe("几百格见方的岛", () => {
     const down = new Vector3(0, -1, 0);
     for (let z = 0; z < small.depth; z++) {
       for (let x = 0; x < small.width; x++) {
+        // 水底也画，再深也有顶面：透过水看到的是真实的水底。
         const ground = small.height(x, z);
-        // 深水里的海底不画。
-        if (small.sea - ground >= 4) continue;
         const ray = new Ray(new Vector3(x + 0.5, 300, z + 0.5), down);
         const hits = (tops.get(z * small.width + x) ?? [])
           .map(([a, b, c]) => ray.intersectTriangle(a!, b!, c!, true, new Vector3())?.y)
@@ -262,14 +261,22 @@ describe("三种状态的画法", () => {
     return { x: i % terrain.width, z: Math.floor(i / terrain.width), i };
   };
 
-  it("状态图每列一个像素，与地形一一对应；没有勘测数据的地形是一张 1×1 的“看清”", () => {
-    const texture = surveyTexture(terrain);
+  it("地面图每列一个像素，与地形一一对应：状态、地表、水面都记在里面；没有勘测数据的地形全是“看清”", () => {
+    const texture = groundTexture(terrain);
     expect([texture.image.width, texture.image.height]).toEqual([128, 128]);
-    expect([...(texture.image.data as Uint8Array)]).toEqual([...terrain.survey!]);
-    const none = surveyTexture(Terrain.flat(4, 4));
-    expect([none.image.width, none.image.height, (none.image.data as Uint8Array)[0]]).toEqual([1, 1, 0]);
+    const data = groundData(terrain);
+    const every = (pick: (i: number) => number) => Array.from({ length: 128 * 128 }, (_, i) => pick(i));
+    expect(every((i) => data[i * 4]! & 7)).toEqual([...terrain.survey!]);
+    expect(every((i) => data[i * 4]! >> 3)).toEqual([...terrain.surface]);
+    expect(every((i) => data[i * 4 + 1]!)).toEqual(
+      every((i) => (terrain.water[i]! > terrain.ground[i]! ? terrain.water[i]! : 0)),
+    );
+    // 洼地暗一些，但不会全黑。
+    expect(Math.min(...every((i) => data[i * 4 + 3]!))).toBeGreaterThan(120);
+    const none = groundData(Terrain.flat(4, 4));
+    expect(none).toHaveLength(64);
+    expect([...none].filter((_, i) => i % 4 === 0)).toEqual(Array(16).fill(none[0]! & ~7));
     texture.dispose();
-    none.dispose();
   });
 
   it("矛盾格上立着标记：每一小块最多一个，都立在矛盾格上", () => {

@@ -48,7 +48,7 @@ export function paintTerrain(terrain: Terrain): Pixels {
         color = CONFLICT;
       } else if (state === SURVEY.edited) {
         color = EDITED;
-      } else if (water > ground) {
+      } else if (water > ground && !(terrain.undersea && state !== SURVEY.outside)) {
         color = water === sea ? mix(SHALLOW, SEA, Math.min(1, (sea - ground) / 4)) : SHALLOW;
       } else {
         const around = (dx: number, dz: number) =>
@@ -57,6 +57,8 @@ export function paintTerrain(terrain: Terrain): Pixels {
         const light = 0.94 + Math.min(0.12, ground * 0.005) + Math.max(-0.2, Math.min(0.1, slope * 0.05));
         const base = LAND[terrain.surface[i]!]!;
         color = [base[0] * light, base[1] * light, base[2] * light];
+        // 整座岛在海里：照样看得出水底的地形，只是蒙着一层水色。
+        if (water > ground) color = mix(color, SEA, 0.38);
       }
       if (state === SURVEY.preset && x % 4 === 0 && z % 4 === 0) color = mix(color, PRESET_DOT, 0.6);
       data.set([color[0], color[1], color[2], 255], i * 4);
