@@ -1,6 +1,8 @@
 //! The worker's only way to the serial port. The transport is private here,
-//! so every call that opens the port, clears it or writes to it passes
-//! [`Wire::admit`] first and cannot be made around it.
+//! so every call that asks anything of the port (opening it, clearing it,
+//! writing, reading, asking whether the handle is still good) passes
+//! [`Wire::admit`] first and cannot be made around it. Only giving the handle
+//! back is always allowed.
 use crate::{
     Frame,
     port::{Closed, Shared},
@@ -77,14 +79,26 @@ impl<T: SerialTransport> Wire<T> {
         allow: &dyn Fn() -> bool,
     ) -> Result<io::Result<WriteCommit>, Abandoned> {
         self.admit()?;
-        Ok(self.transport.write_if(frame, deadline, allow))
+        // A transport asks again before every part of a frame it has to send
+        // in several: the rest of a frame is not sent after the end either.
+        let shared = &self.shared;
+        let allow = || !shared.abandoned() && allow();
+        Ok(self.transport.write_if(frame, deadline, &allow))
     }
-    /// Sends nothing, so it needs no leave: what follows it does.
-    pub fn read(&mut self, buffer: &mut [u8], deadline: Instant) -> io::Result<usize> {
-        self.transport.read(buffer, deadline)
+    /// A read sends nothing, but it is a call into a driver that may not
+    /// return, and then the handle is never given back.
+    pub fn read(
+        &mut self,
+        buffer: &mut [u8],
+        deadline: Instant,
+    ) -> Result<io::Result<usize>, Abandoned> {
+        self.admit()?;
+        Ok(self.transport.read(buffer, deadline))
     }
-    pub fn is_connected(&self) -> bool {
-        self.transport.is_connected()
+    /// A question to the driver about the handle, so a call like the others.
+    pub fn is_connected(&self) -> Result<bool, Abandoned> {
+        self.admit()?;
+        Ok(self.transport.is_connected())
     }
     /// Gives the handle back and waits for the system. True if there was one.
     pub fn close(&mut self) -> bool {
@@ -162,13 +176,23 @@ mod tests {
 
     /// A handle that records what was asked of it.
     #[derive(Clone, Default)]
-    struct Recorded(Arc<Mutex<Vec<&'static str>>>, Option<Arc<Shared>>);
+    struct Recorded(
+        Arc<Mutex<Vec<&'static str>>>,
+        Option<Arc<Shared>>,
+        /// The call that fails inside the system.
+        Arc<Mutex<&'static str>>,
+    );
     impl Recorded {
+        fn panic_in(&self, name: &'static str) {
+            *self.2.lock().unwrap() = name;
+        }
         fn calls(&self) -> Vec<&'static str> {
             self.0.lock().unwrap().clone()
         }
         fn call(&self, name: &'static str) {
-            self.0.lock().unwrap().push(name)
+            self.0.lock().unwrap().push(name);
+            let fails = *self.2.lock().unwrap();
+            assert!(!name.starts_with(fails) || fails.is_empty(), "{name}");
         }
         fn reported(&self) -> bool {
             let shared = self.1.as_ref().unwrap();
@@ -193,6 +217,7 @@ mod tests {
             Ok(())
         }
         fn is_connected(&self) -> bool {
+            self.call("probe");
             true
         }
         fn close(&mut self) {
@@ -208,7 +233,7 @@ mod tests {
     };
     fn wire() -> (Wire<Recorded>, Recorded, Arc<Shared>) {
         let shared = Arc::new(Shared::new(Timebase::new(SystemClock)));
-        let handle = Recorded(Arc::default(), Some(shared.clone()));
+        let handle = Recorded(Arc::default(), Some(shared.clone()), Arc::default());
         (Wire::new(handle.clone(), shared.clone()), handle, shared)
     }
     fn soon() -> Instant {
@@ -262,18 +287,18 @@ mod tests {
         shared.give_up();
         assert!(wire.open("port", 9_600, soon()).is_err());
         assert!(wire.clear_input(soon()).is_err());
-        assert!(
-            wire.write_if(Frame(b"x".to_vec()), soon(), &|| true)
-                .is_err()
-        );
+        let frame = Frame(b"x".to_vec());
+        assert!(wire.write_if(frame, soon(), &|| true).is_err());
+        assert!(wire.read(&mut [0; 8], soon()).is_err());
+        assert!(wire.is_connected().is_err());
         assert_eq!(handle.calls(), ["open"]);
         assert!(wire.close());
         assert_eq!(handle.calls(), ["open", "close, reported"]);
     }
     /// Given up after it had come up: a key may be down, so the release goes
-    /// through.
+    /// through, and the answer to it is still listened for.
     #[test]
-    fn a_connection_that_had_come_up_still_writes_after_it_was_given_up() {
+    fn a_connection_that_had_come_up_still_releases_after_it_was_given_up() {
         let (mut wire, handle, shared) = wire();
         wire.open("port", 9_600, soon()).unwrap().unwrap();
         shared.ready(Info {
@@ -284,10 +309,97 @@ mod tests {
             capability: DisconnectCapability::HostTimedOnly,
         });
         shared.give_up();
-        assert!(
-            wire.write_if(Frame(b"x".to_vec()), soon(), &|| true)
-                .is_ok()
-        );
-        assert_eq!(handle.calls(), ["open", "write"]);
+        let frame = Frame(b"x".to_vec());
+        assert!(wire.write_if(frame, soon(), &|| true).is_ok());
+        assert!(wire.read(&mut [0; 8], soon()).is_ok());
+        assert!(wire.is_connected().is_ok());
+        assert_eq!(handle.calls(), ["open", "write", "read", "probe"]);
+    }
+    /// A handle that was given back is not held any more: the worker does
+    /// not wait for it twice, and the end has no handle to hand to a thread.
+    #[test]
+    fn a_handle_that_was_given_back_is_not_given_back_again() {
+        let (mut wire, handle, shared) = wire();
+        wire.open("port", 9_600, soon()).unwrap().unwrap();
+        assert!(wire.close());
+        assert!(!wire.close());
+        wire.finish_with(WRITTEN, |_| panic!("there is no handle to wait for"));
+        assert_eq!(shared.wait_closed(Duration::ZERO), Some(WRITTEN));
+        assert_eq!(handle.calls(), ["open", "close", "close", "close"]);
+    }
+    /// The system fails inside an open. Whether a handle came of it is not
+    /// known, so it is treated as one: given back where it cannot hold the
+    /// worker up.
+    #[test]
+    fn an_open_that_did_not_return_may_have_left_a_handle() {
+        let (mut wire, handle, shared) = wire();
+        handle.panic_in("open");
+        let opening = catch_unwind(AssertUnwindSafe(|| wire.open("port", 9_600, soon())));
+        assert!(opening.is_err());
+        handle.panic_in("");
+        let mut handed_over = false;
+        wire.finish_with(WRITTEN, |close| {
+            handed_over = true;
+            thread::spawn(close);
+            Ok(())
+        });
+        assert!(handed_over, "closed where the worker has to wait for it");
+        assert_eq!(shared.wait_closed(Duration::ZERO), Some(WRITTEN));
+        assert_eq!(handle.calls(), ["open", "close"]);
+    }
+    /// Giving back fails inside the system. The result is reported all the
+    /// same, with or without a handle.
+    #[test]
+    fn a_close_that_fails_does_not_take_the_result_with_it() {
+        let (wire, handle, shared) = wire();
+        handle.panic_in("close");
+        wire.finish_with(WRITTEN, |_| panic!("there is no handle to wait for"));
+        assert_eq!(shared.wait_closed(Duration::ZERO), Some(WRITTEN));
+
+        let (mut wire, handle, shared) = self::wire();
+        wire.open("port", 9_600, soon()).unwrap().unwrap();
+        handle.panic_in("close");
+        wire.finish_with(WRITTEN, |_| Err(io::ErrorKind::WouldBlock.into()));
+        assert_eq!(shared.wait_closed(Duration::ZERO), Some(WRITTEN));
+        assert_eq!(handle.calls(), ["open", "close, reported"]);
+    }
+    /// A transport that sends a frame in two parts and asks before each.
+    struct InParts(Arc<Shared>, Arc<Mutex<Vec<bool>>>);
+    impl SerialTransport for InParts {
+        fn open(&mut self, _: &str, _: u32, _: Instant) -> io::Result<()> {
+            Ok(())
+        }
+        fn write_all(&mut self, _: Frame, _: Instant) -> io::Result<()> {
+            unreachable!()
+        }
+        fn write_if(
+            &mut self,
+            _: Frame,
+            _: Instant,
+            allow: &dyn Fn() -> bool,
+        ) -> io::Result<WriteCommit> {
+            let first = allow();
+            // The callers give the connection up while the first part is out.
+            self.0.give_up();
+            *self.1.lock().unwrap() = vec![first, allow()];
+            Err(io::ErrorKind::WriteZero.into())
+        }
+        fn read(&mut self, _: &mut [u8], _: Instant) -> io::Result<usize> {
+            Ok(0)
+        }
+        fn clear_input(&mut self, _: Instant) -> io::Result<()> {
+            Ok(())
+        }
+        fn close(&mut self) {}
+    }
+    /// Given up in the middle of a frame: what is left of it stays unsent.
+    #[test]
+    fn the_rest_of_a_frame_is_not_sent_after_the_end() {
+        let shared = Arc::new(Shared::new(Timebase::new(SystemClock)));
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let mut wire = Wire::new(InParts(shared.clone(), asked.clone()), shared);
+        let frame = Frame(b"xy".to_vec());
+        assert!(wire.write_if(frame, soon(), &|| true).is_ok());
+        assert_eq!(*asked.lock().unwrap(), [true, false]);
     }
 }

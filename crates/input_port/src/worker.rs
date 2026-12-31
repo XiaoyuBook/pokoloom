@@ -564,12 +564,16 @@ impl<T: SerialTransport> Worker<T> {
                 self.outstanding = None;
                 return;
             }
-            Err(error) if error.kind() == io::ErrorKind::TimedOut && !self.wire.is_connected() => {
-                WriteResult::Disconnected
+            Err(error) => {
+                let Ok(connected) = self.wire.is_connected() else {
+                    return self.leave();
+                };
+                match error.kind() {
+                    _ if !connected => WriteResult::Disconnected,
+                    io::ErrorKind::TimedOut => WriteResult::TimedOut,
+                    _ => WriteResult::Failed,
+                }
             }
-            Err(error) if error.kind() == io::ErrorKind::TimedOut => WriteResult::TimedOut,
-            Err(_) if !self.wire.is_connected() => WriteResult::Disconnected,
-            Err(_) => WriteResult::Failed,
         };
         self.outstanding = None;
         let now = self.time.now();
@@ -580,13 +584,29 @@ impl<T: SerialTransport> Worker<T> {
     fn receive(&mut self) -> Option<()> {
         let from = self.time.now();
         let mut buffer = [0; 256];
-        let result = self.wire.read(&mut buffer, self.time.instant() + POLL);
+        let deadline = self.time.instant() + POLL;
+        let Ok(result) = self.wire.read(&mut buffer, deadline) else {
+            self.leave();
+            return Some(());
+        };
         let now = self.time.now();
         let link = self.link;
+        if let Ok(count) = result
+            && count > 0
+        {
+            self.device.on_bytes(link, &buffer[..count], from, now);
+            return Some(());
+        }
+        // Some drivers return nothing instead of failing.
+        match self.wire.is_connected() {
+            Ok(true) => {}
+            Ok(false) => return None,
+            Err(Abandoned) => {
+                self.leave();
+                return Some(());
+            }
+        }
         match result {
-            Ok(count) if count > 0 => self.device.on_bytes(link, &buffer[..count], from, now),
-            // Some drivers return nothing instead of failing.
-            _ if !self.wire.is_connected() => return None,
             Err(error)
                 if matches!(
                     error.kind(),

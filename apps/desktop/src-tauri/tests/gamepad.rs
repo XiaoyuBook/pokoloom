@@ -1434,6 +1434,56 @@ mod slow {
     }
 }
 
+fn gamepad_release(view: &View) -> Option<(u64, Release)> {
+    let report = view.release.as_ref()?;
+    Some((report.generation, report.result))
+}
+
+/// 整条链路：连着的开发板断开时系统归还句柄慢。断开照常有结果，不误报“无法确认”；
+/// 句柄还没还回来就再连，立刻报端口不可用，不卡住也不多报松键；还回来之后再连就连上。
+#[test]
+fn reconnecting_before_the_handle_is_back_says_unavailable_and_works_afterwards() {
+    let bench = slow::Bench::new();
+    let gamepad = Gamepad::new(bench.clone(), |_| {});
+    let connect = || {
+        gamepad
+            .connect(DeviceKind::Twinjoy, "COM3".into(), Mode::Gamepad)
+            .unwrap();
+        slow::until(&gamepad, "连接有结果", |view| {
+            view.connection != Phase::Connecting
+        })
+    };
+    assert_eq!(connect().connection, Phase::Connected);
+    bench.closing.set(true);
+    let started = Instant::now();
+    gamepad.end(false);
+    assert_eq!(gamepad.ended(), Some(Release::FirmwareProcessed));
+    assert!(started.elapsed() < Duration::from_secs(1), "断开在等句柄");
+    assert!(bench.held.load(Ordering::SeqCst), "句柄还在归还");
+    assert!(gamepad.state().unreleased.is_empty());
+
+    let started = Instant::now();
+    let refused = connect();
+    assert!(started.elapsed() < Duration::from_secs(1), "重连在等句柄");
+    assert_eq!(refused.connection, Phase::Disconnected);
+    assert_eq!(refused.error, Some("port_unavailable"));
+    // 这次没有打开端口，松键报告仍是上次断开留下的那一份，没有新的。
+    let left = gamepad_release(&refused);
+    assert_eq!(left, Some((1, Release::FirmwareProcessed)));
+    assert!(refused.unreleased.is_empty(), "{:?}", refused.unreleased);
+
+    bench.closing.set(false);
+    let started = Instant::now();
+    while bench.held.load(Ordering::SeqCst) {
+        assert!(started.elapsed() < PATIENCE, "句柄一直没有还回来");
+        thread::sleep(ms(1));
+    }
+    let again = connect();
+    assert_eq!((again.connection, again.error), (Phase::Connected, None));
+    gamepad.end(false);
+    assert_eq!(gamepad.ended(), Some(Release::FirmwareProcessed));
+}
+
 /// 连接阶段因为开发板不支持所选模式而失败：连接本身没有结束，是我们随后把它关掉的。
 /// 报的是不支持，不能被这次关闭盖成“已停止”。
 #[test]

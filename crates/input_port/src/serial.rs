@@ -91,6 +91,13 @@ struct Held<P> {
     _claim: Claim,
 }
 
+/// 打开端口之前：先把这个传输自己手里的句柄还掉（可能正是同一个端口，否则会被自己的占用挡住），
+/// 再登记占用。本进程别处还占着这个端口的句柄（多半是上一次连接的，系统还没收回去）时不碰它。
+fn reserve<P>(held: &mut Option<Held<P>>, port: &str) -> io::Result<Claim> {
+    *held = None;
+    Claim::take(port).ok_or(io::ErrorKind::ResourceBusy.into())
+}
+
 /// 基于系统驱动的真实串口传输。实例初始未打开，从首选波特率开始握手。
 #[derive(Default)]
 pub struct SystemSerialTransport {
@@ -162,9 +169,7 @@ impl SystemSerialTransport {
 
 impl SerialTransport for SystemSerialTransport {
     fn open(&mut self, port: &str, baud_rate: u32, deadline: Instant) -> io::Result<()> {
-        self.close();
-        // 本进程还占着这个端口的句柄（多半是上一次连接的，系统还没收回去）：不碰它。
-        let claim = Claim::take(port).ok_or(io::ErrorKind::ResourceBusy)?;
+        let claim = reserve(&mut self.port, port)?;
         let mut port = serialport::new(port, baud_rate)
             .data_bits(serialport::DataBits::Eight)
             .parity(serialport::Parity::None)
@@ -331,6 +336,23 @@ mod tests {
         release.send(()).unwrap();
         closing.join().unwrap();
         assert!(Claim::take(name).is_some());
+    }
+    /// 同一个传输不先关闭就重开自己正占着的端口：先还掉自己的句柄，不会被自己挡住。
+    #[test]
+    fn reopening_its_own_port_gives_the_old_handle_back_first() {
+        let name = "claim-test-reopen";
+        let mut held = Some(Held {
+            port: (),
+            _claim: Claim::take(name).unwrap(),
+        });
+        let claim = reserve(&mut held, name).expect("its own handle is in the way");
+        assert!(held.is_none());
+        // 别人占着的照旧拒绝。
+        let mut other: Option<Held<()>> = None;
+        let refused = reserve(&mut other, name).map(drop).unwrap_err();
+        assert_eq!(refused.kind(), io::ErrorKind::ResourceBusy);
+        drop(claim);
+        assert!(reserve(&mut other, name).is_ok());
     }
     #[test]
     fn a_claim_is_for_one_port_and_ends_when_dropped() {
