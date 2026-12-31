@@ -1,7 +1,7 @@
 //! Giving the port handle back to the system may take seconds, or never end
 //! (issue 93). That must not change what is reported about the release; the
-//! port must not be opened again while the handle is still held; and an
-//! attempt that was stopped before it opened the port must leave it alone.
+//! port must not be opened again while the handle is still held; and a
+//! connection that was given up meanwhile must leave the port alone.
 //!
 //! Nothing here sleeps for the slow step: a gate holds whoever closes the
 //! handle until the test lets go.
@@ -21,7 +21,7 @@ use std::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, Ordering},
     },
-    thread::{self, ThreadId},
+    thread,
     time::{Duration, Instant},
 };
 
@@ -33,6 +33,9 @@ const GUARD: Duration = Duration::from_secs(2);
 const PROMPT: Duration = Duration::from_millis(1500);
 /// How long a final result waits for the handle at most (`RELEASE_GRACE`).
 const GRACE: Duration = Duration::from_millis(250);
+/// How long connecting waits for the handshake before it gives the worker up
+/// (`CONNECT_GUARD`).
+const CONNECT_GUARD: Duration = Duration::from_secs(10);
 
 #[derive(Default)]
 struct Latch {
@@ -80,12 +83,8 @@ struct Port {
     opens: Arc<Mutex<usize>>,
     /// When the last handle was back.
     freed: Arc<Mutex<Option<Instant>>>,
-    /// Requested as soon as a handle has been opened.
-    abort_once_open: Arc<Mutex<Option<Abort>>>,
-    /// The stop of the attempt under test, and how often a first handle was
-    /// asked for although it had already been requested.
-    stop: Arc<Mutex<Option<Abort>>>,
-    opened_after_stop: Arc<Mutex<usize>>,
+    /// Opening hangs in the system while this is shut, except the first time.
+    reopening: Gate,
 }
 impl Port {
     /// The system is slow from the start.
@@ -114,21 +113,25 @@ struct Slow<T> {
 impl<T: SerialTransport> SerialTransport for Slow<T> {
     fn open(&mut self, port: &str, baud_rate: u32, deadline: Instant) -> io::Result<()> {
         self.close();
-        let stopped = |abort: &Abort| abort.is_requested();
-        if self.port.opens() == 0 && self.port.stop.lock().unwrap().as_ref().is_some_and(stopped) {
-            *self.port.opened_after_stop.lock().unwrap() += 1;
-        }
-        // Like the system and the real transport: one handle per port.
+        // Like the system and the real transport: one handle per port, and
+        // the system is not even asked once the time for it has run out. The
+        // boards here run on real time.
         if self.port.held.swap(true, Ordering::SeqCst) {
             return Err(io::ErrorKind::ResourceBusy.into());
         }
-        self.mine = true;
-        *self.port.opens.lock().unwrap() += 1;
-        self.inner.open(port, baud_rate, deadline)?;
-        if let Some(abort) = self.port.abort_once_open.lock().unwrap().take() {
-            abort.request();
+        if Instant::now() >= deadline {
+            self.port.held.store(false, Ordering::SeqCst);
+            return Err(io::ErrorKind::TimedOut.into());
         }
-        Ok(())
+        self.mine = true;
+        let mut opens = self.port.opens.lock().unwrap();
+        *opens += 1;
+        let again = *opens > 1;
+        drop(opens);
+        if again {
+            self.port.reopening.pass();
+        }
+        self.inner.open(port, baud_rate, deadline)
     }
     fn write_all(&mut self, frame: Frame, deadline: Instant) -> io::Result<()> {
         self.port.writing.pass();
@@ -487,42 +490,23 @@ fn a_slow_handle_between_baud_rates_does_not_fail_the_connection() {
     assert_eq!(closed.release, StopResult::HostWritten);
 }
 
-// ---- a connection attempt that is stopped before it returns ----
+// ---- a connection that was given up while its worker was held up ----
 
-/// Requested before the attempt began: no thread, no port, no byte.
-fn an_abort_before_connecting(link: impl Wire, device: DeviceKind) {
-    let system = Port::default();
-    let abort = Abort::new();
-    abort.request();
-    let transport = system.on(link.transport());
-    let options = options(device, "aborted");
-    let error = InputPort::connect_shared_abortable_with(options, transport, link.clone(), &abort)
-        .unwrap_err();
-    assert_eq!(error, ConnectError::Open(io::ErrorKind::Interrupted));
-    thread::sleep(Duration::from_millis(50));
-    assert_eq!((system.opens(), link.frames()), (0, 0), "{device:?}");
-}
-/// Requests the stop from the worker's own thread, the `at`-th time it looks
-/// at the clock: after the attempt has begun, at a point of the worker's own
-/// sequence that does not depend on how fast any thread is.
+const GIVEN_UP: Closed = Closed {
+    reason: CloseReason::Unresponsive,
+    release: StopResult::Unconfirmed,
+};
+/// A clock that can be stopped, so that what the system holds up does not
+/// also run out of time: the two are separate reasons for not going on.
 #[derive(Clone)]
-struct AbortOnWorker<C> {
+struct Stoppable<C> {
     inner: C,
-    abort: Abort,
-    caller: ThreadId,
-    at: usize,
-    looks: Arc<Mutex<usize>>,
+    stopped: Arc<Mutex<Option<Instant>>>,
 }
-impl<C: Clock> Clock for AbortOnWorker<C> {
+impl<C: Clock> Clock for Stoppable<C> {
     fn now(&self) -> Instant {
-        if thread::current().id() != self.caller {
-            let mut looks = self.looks.lock().unwrap();
-            *looks += 1;
-            if *looks == self.at {
-                self.abort.request();
-            }
-        }
-        self.inner.now()
+        let stopped = *self.stopped.lock().unwrap();
+        stopped.unwrap_or_else(|| self.inner.now())
     }
     fn waiting(&self, blocked: bool) {
         self.inner.waiting(blocked)
@@ -531,115 +515,76 @@ impl<C: Clock> Clock for AbortOnWorker<C> {
         self.inner.wait_ended()
     }
 }
-/// Requested once the worker runs but has not opened the port: it never does.
-fn an_abort_before_the_port_opens(link: impl Wire, device: DeviceKind) {
-    let system = Port::default();
-    let abort = Abort::new();
-    let clock = AbortOnWorker {
+/// Connects to a board at the second baud rate through a system that holds
+/// the worker up at `held_up` for longer than connecting waits. The caller is
+/// told that the worker does not respond, as before. From then on the
+/// connection is over: when the system lets go at last, the worker that was
+/// left behind must not open the port again and must not write a byte.
+///
+/// With `in_time`, the worker's clock stands still while it is held up, so
+/// that it has no other reason to stop than that the connection is over.
+///
+/// This waits out the real `CONNECT_GUARD`, about ten seconds.
+fn given_up_while_held_up(system: Port, held_up: &Gate, port: &str, in_time: bool) {
+    let link = easycon_9600();
+    let transport = system.on(link.transport());
+    let clock = Stoppable {
         inner: link.clone(),
-        abort: abort.clone(),
-        caller: thread::current().id(),
-        at: 1,
-        looks: Arc::default(),
+        stopped: Arc::default(),
     };
-    let transport = system.on(link.transport());
-    let options = options(device, "aborted");
-    let started = Instant::now();
-    let error =
-        InputPort::connect_shared_abortable_with(options, transport, clock, &abort).unwrap_err();
-    assert!(abort.is_requested());
-    assert_eq!(error, ConnectError::Open(io::ErrorKind::Interrupted));
-    assert!(started.elapsed() < PROMPT, "{:?}", started.elapsed());
-    thread::sleep(Duration::from_millis(50));
-    assert_eq!((system.opens(), link.frames()), (0, 0), "{device:?}");
-}
-#[test]
-fn an_aborted_attempt_that_has_not_opened_the_port_never_touches_it() {
-    an_abort_before_connecting(easycon(), DeviceKind::EasyCon);
-    an_abort_before_connecting(twinjoy(), DeviceKind::TwinJoy);
-    an_abort_before_the_port_opens(easycon(), DeviceKind::EasyCon);
-    an_abort_before_the_port_opens(twinjoy(), DeviceKind::TwinJoy);
-}
-/// The bottom line, at every point of the worker's sequence up to and past
-/// its first open, including the one between its last look at the stop and
-/// the open itself: once the stop is requested, a port that was not open is
-/// not opened. If it was not opened, nothing reached the board and the
-/// attempt says so; if the stop came later, it is an ordinary stop.
-fn a_stop_never_precedes_the_first_open(
-    link: impl Fn() -> SimLink<SimEasyCon>,
-    device: DeviceKind,
-) {
-    let mut untouched = 0;
-    for at in 1..=8 {
-        let link = link();
-        let system = Port::default();
-        let abort = Abort::new();
-        *system.stop.lock().unwrap() = Some(abort.clone());
-        let clock = AbortOnWorker {
-            inner: link.clone(),
-            abort: abort.clone(),
-            caller: thread::current().id(),
-            at,
-            looks: Arc::default(),
-        };
-        let transport = system.on(link.transport());
-        let options = options(device, "stop-then-open");
-        let result = InputPort::connect_shared_abortable_with(options, transport, clock, &abort);
-        let error = result.map(drop).expect_err("it was stopped");
-        assert_eq!(*system.opened_after_stop.lock().unwrap(), 0, "at {at}");
-        if system.opens() == 0 {
-            untouched += 1;
-            assert_eq!(error, ConnectError::Open(io::ErrorKind::Interrupted));
-            assert_eq!(Wire::frames(&link), 0, "at {at}");
-        } else {
-            assert!(
-                matches!(error, ConnectError::Closed(_)),
-                "at {at}: {error:?}"
-            );
+    let (stopped, there) = (clock.stopped.clone(), held_up.clone());
+    thread::spawn(move || {
+        if in_time && there.await_arrival() {
+            *stopped.lock().unwrap() = Some(Instant::now());
         }
-    }
-    // Both sides of the first open were visited.
-    assert!((2..8).contains(&untouched), "{untouched}");
-}
-#[test]
-fn a_requested_stop_never_precedes_the_first_open() {
-    a_stop_never_precedes_the_first_open(easycon, DeviceKind::EasyCon);
-    a_stop_never_precedes_the_first_open(easycon_9600, DeviceKind::EasyCon);
-}
-/// Requested right after the port opened: that is a connection like any
-/// other, which releases before it ends and reports how far that got.
-#[test]
-fn an_abort_after_the_port_opened_stops_like_any_connection() {
-    let link = easycon();
-    let system = Port::default();
-    let abort = Abort::new();
-    *system.abort_once_open.lock().unwrap() = Some(abort.clone());
-    let transport = system.on(link.transport());
-    let options = options(DeviceKind::EasyCon, "aborted-open");
+    });
     let started = Instant::now();
-    let error = InputPort::connect_shared_abortable_with(options, transport, link.clone(), &abort)
-        .unwrap_err();
-    assert!(started.elapsed() < PROMPT, "{:?}", started.elapsed());
-    let ConnectError::Closed(closed) = error else {
-        panic!("{error:?}")
-    };
-    // How far the release got is for the device to say: before the board has
-    // answered at this baud rate, a written release proves nothing.
-    assert_eq!(closed.reason, CloseReason::Stopped);
-    assert_eq!(system.opens(), 1);
-    assert!(!link.is_open());
+    let options = options(DeviceKind::EasyCon, port);
+    let result = InputPort::connect_shared_with(options, transport, clock);
+    let took = started.elapsed();
+    let error = result.map(drop).expect_err("nothing answered");
+    assert_eq!(error, ConnectError::Closed(GIVEN_UP));
+    assert!(
+        took >= CONNECT_GUARD - Duration::from_millis(100),
+        "{took:?}"
+    );
+    assert!(took < CONNECT_GUARD + PROMPT, "{took:?}");
+    assert_eq!(held_up.arrived(), 1, "the worker is not where it should be");
+    let (frames, written) = (link.frames(), system.writing.arrived());
+
+    held_up.set(false);
+    // Long enough for a worker that goes on to open the port and write.
+    thread::sleep(Duration::from_millis(400));
+    assert_eq!(
+        link.frames(),
+        frames,
+        "wrote after the connection had ended"
+    );
+    assert_eq!(system.writing.arrived(), written, "tried to write");
+    until("every handle is given back", || !link.is_open());
+    let opens = system.opens();
+    thread::sleep(Duration::from_millis(100));
+    assert_eq!(system.opens(), opens);
+    assert_eq!(link.frames(), frames);
+    // The port is free: a new connection is made at once.
+    let again = system.on(link.transport());
+    let (input, _grant) = connect(&link, DeviceKind::EasyCon, port, again).expect("free now");
+    assert_eq!(input.close().reason, CloseReason::Stopped);
 }
-/// Kept after the attempt succeeded, it stops the connection it became.
+/// The system keeps the handle of the first baud rate (review, round two).
 #[test]
-fn an_abort_stops_the_connection_its_attempt_became() {
-    let link = twinjoy();
-    let abort = Abort::new();
-    let options = options(DeviceKind::TwinJoy, "aborted-late");
-    let transport = link.transport();
-    let (input, _grant) =
-        InputPort::connect_shared_abortable_with(options, transport, link.clone(), &abort).unwrap();
-    abort.request();
-    let closed = input.wait_closed(PROMPT).expect("still connected");
-    assert_eq!(closed.reason, CloseReason::Stopped);
-    assert!(!link.is_open());
+fn given_up_while_the_old_handle_was_held_the_port_is_not_opened_again() {
+    let system = Port::slow();
+    let closing = system.closing.clone();
+    given_up_while_held_up(system.clone(), &closing, "given-up-closing", false);
+    assert_eq!(system.opens(), 1 + 2, "only the new connection opened it");
+}
+/// The system is already opening the second handle and cannot be called
+/// back. Once it has, the handle is given back unused.
+#[test]
+fn given_up_while_the_port_was_being_opened_nothing_is_written() {
+    let system = Port::default();
+    system.reopening.set(true);
+    let reopening = system.reopening.clone();
+    given_up_while_held_up(system, &reopening, "given-up-opening", true);
 }

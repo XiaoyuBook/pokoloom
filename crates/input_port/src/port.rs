@@ -146,9 +146,6 @@ pub enum ConnectError {
     /// `ResourceBusy`: this process still holds a handle of this port, most
     /// likely because the system has not yet given back the one of an earlier
     /// connection. The port was not touched; a later attempt may succeed.
-    ///
-    /// `Interrupted`: the attempt was stopped through its [`Abort`] before the
-    /// port was opened. The port was not touched.
     Open(io::ErrorKind),
     /// The port was opened but the handshake did not complete.
     Closed(Closed),
@@ -384,6 +381,11 @@ impl Shared {
             self.time.clock.wait_ended();
         }
     }
+    /// The connection is over for its callers, whoever ended it. A worker
+    /// that was given up finds out here once it gets on again.
+    pub fn is_closed(&self) -> bool {
+        matches!(self.progress().phase, Phase::Closed(_))
+    }
     fn wait_closed(&self, timeout: Duration) -> Option<Closed> {
         self.wait(timeout, |progress| match progress.phase {
             Phase::Closed(closed) => Some(closed),
@@ -447,48 +449,6 @@ impl<T> Reply<T> {
     }
 }
 
-/// Stops a connection attempt that has not returned yet, which no
-/// [`StopHandle`] can reach. Make one, keep a clone, and pass it to
-/// [`InputPort::connect_shared_abortable`].
-///
-/// Once requested, an attempt that has not opened the port never opens it and
-/// never writes a byte: it fails with `ConnectError::Open(Interrupted)`. One
-/// that has opened it stops like any connection, releasing first. The request
-/// is sticky, and after the attempt has succeeded it stops that connection.
-/// Use a new one for every attempt.
-#[derive(Clone, Debug, Default)]
-pub struct Abort(Arc<AbortState>);
-#[derive(Debug, Default)]
-struct AbortState {
-    requested: AtomicBool,
-    attempt: Mutex<Option<Arc<Shared>>>,
-}
-impl Abort {
-    pub fn new() -> Self {
-        Self::default()
-    }
-    /// Returns at once. May be called from any thread, any number of times.
-    pub fn request(&self) {
-        // Raised before looking for the attempt, which looks for this flag
-        // after it has made itself known: neither can miss the other.
-        self.0.requested.store(true, Ordering::SeqCst);
-        if let Some(shared) = &*self.attempt() {
-            shared.request_stop();
-        }
-    }
-    pub fn is_requested(&self) -> bool {
-        self.0.requested.load(Ordering::SeqCst)
-    }
-    fn attempt(&self) -> MutexGuard<'_, Option<Arc<Shared>>> {
-        (self.0.attempt.lock()).unwrap_or_else(PoisonError::into_inner)
-    }
-    /// False if the attempt must not even begin.
-    fn admit(&self, shared: &Arc<Shared>) -> bool {
-        *self.attempt() = Some(shared.clone());
-        !self.is_requested()
-    }
-}
-
 /// Emergency stop for one connection. Bypasses the command channel, may be used
 /// from any thread at any time, and never affects a later connection.
 #[derive(Clone)]
@@ -533,7 +493,6 @@ impl InputPort {
             None,
             transport,
             clock,
-            None,
         )
     }
     /// Construction cannot continue with one controller, or after reconnecting.
@@ -554,7 +513,6 @@ impl InputPort {
             Some(true),
             transport,
             clock,
-            None,
         )?;
         let grant = ManualGrant(port.shared.clone());
         Ok((port, grant))
@@ -571,39 +529,12 @@ impl InputPort {
         transport: impl SerialTransport,
         clock: impl Clock,
     ) -> Result<(Self, ManualGrant), ConnectError> {
-        Self::connect_shared_within(options, transport, clock, None)
-    }
-    /// Like [`InputPort::connect_shared`], but `abort` can stop the attempt
-    /// while this call is still waiting for it; see [`Abort`].
-    pub fn connect_shared_abortable(
-        options: SharedOptions,
-        abort: &Abort,
-    ) -> Result<(Self, ManualGrant), ConnectError> {
-        let transport = SystemSerialTransport::new();
-        Self::connect_shared_within(options, transport, SystemClock, Some(abort))
-    }
-    /// `transport` must interpret deadlines on `clock`.
-    pub fn connect_shared_abortable_with(
-        options: SharedOptions,
-        transport: impl SerialTransport,
-        clock: impl Clock,
-        abort: &Abort,
-    ) -> Result<(Self, ManualGrant), ConnectError> {
-        Self::connect_shared_within(options, transport, clock, Some(abort))
-    }
-    fn connect_shared_within(
-        options: SharedOptions,
-        transport: impl SerialTransport,
-        clock: impl Clock,
-        abort: Option<&Abort>,
-    ) -> Result<(Self, ManualGrant), ConnectError> {
         let SharedOptions {
             device,
             port,
             automation,
         } = options;
-        let manual = Some(false);
-        let port = Self::launch(device, port, automation, manual, transport, clock, abort)?;
+        let port = Self::launch(device, port, automation, Some(false), transport, clock)?;
         let grant = ManualGrant(port.shared.clone());
         Ok((port, grant))
     }
@@ -614,7 +545,6 @@ impl InputPort {
         manual: Option<bool>,
         transport: impl SerialTransport,
         clock: impl Clock,
-        abort: Option<&Abort>,
     ) -> Result<Self, ConnectError> {
         let route = automation.map(|(route, _)| route);
         let desk = Arc::new(match device {
@@ -637,11 +567,6 @@ impl InputPort {
         };
         let time = Timebase::new(clock);
         let shared = Arc::new(Shared::new(time.clone()));
-        // Stopped before it began: no thread, no port. From here on the stop
-        // reaches the worker, which looks at it before it opens the port.
-        if abort.is_some_and(|abort| !abort.admit(&shared)) {
-            return Err(ConnectError::Open(io::ErrorKind::Interrupted));
-        }
         let (commands, receiver) = mpsc::channel();
         let worker = Worker::new(
             device,
@@ -1052,19 +977,6 @@ mod tests {
         let hung = shared();
         assert_eq!(ask(&hung), Err(Error::Unresponsive));
         assert_eq!(hung.stop(), UNRESPONSIVE);
-    }
-    #[test]
-    fn an_abort_reaches_an_attempt_whichever_comes_first() {
-        let early = Abort::new();
-        early.request();
-        let attempt = shared();
-        assert!(!early.admit(&attempt), "must not begin");
-        let late = Abort::new();
-        let attempt = shared();
-        assert!(late.admit(&attempt));
-        assert!(!attempt.stop_requested());
-        late.request();
-        assert!(attempt.stop_requested() && late.is_requested());
     }
     #[test]
     fn stop_request_is_lock_free_and_first_timestamp_wins() {

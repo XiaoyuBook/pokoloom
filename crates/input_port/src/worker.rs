@@ -81,6 +81,8 @@ pub(crate) struct Worker<T> {
     opened: bool,
     /// The transport holds a handle that the system has yet to take back.
     holding: bool,
+    /// Given up by its callers between two handles; see [`Worker::abandon`].
+    abandoned: bool,
     /// Why the port did not open.
     open_error: Option<io::ErrorKind>,
     transport: T,
@@ -124,6 +126,7 @@ impl<T: SerialTransport> Worker<T> {
             link: 0,
             opened: false,
             holding: false,
+            abandoned: false,
             open_error: None,
             transport,
             time,
@@ -166,12 +169,8 @@ impl<T: SerialTransport> Worker<T> {
             Some(kind) if fault == Fault::Open && !self.opened => CloseReason::Open(kind),
             _ => CloseReason::Fault(fault),
         }));
-        // Stopped before the port was ever open: nothing was sent, which is
-        // what a port that did not open means.
-        let untouched = !self.opened && self.shared.stop_requested();
-        let untouched = untouched.then_some(CloseReason::Open(io::ErrorKind::Interrupted));
         let closed = Closed {
-            reason: reason.or(untouched).unwrap_or(CloseReason::Stopped),
+            reason: reason.unwrap_or(CloseReason::Stopped),
             release: self.release.unwrap_or(StopResult::Unconfirmed),
         };
         // Nothing is sent any more, so the result is final here. Giving the
@@ -216,11 +215,11 @@ impl<T: SerialTransport> Worker<T> {
     /// after a fault, and then hands over if that was the point of stopping.
     fn drive(&mut self) {
         loop {
-            while !self.device.finished() {
+            while !self.device.finished() && !self.abandoned {
                 self.turn();
                 self.publish();
             }
-            if !self.hand_over() {
+            if self.abandoned || !self.hand_over() {
                 return;
             }
         }
@@ -553,19 +552,21 @@ impl<T: SerialTransport> Worker<T> {
             self.device.open_delayed(open.open_id, waited);
         }
         let deadline = self.time.epoch + open.deadline.saturating_add(waited);
-        // Nothing has been sent on this connection, so there is nothing to
-        // release: once stopped, it does not touch the port at all. Looked at
-        // last, with nothing left to do before the system is asked.
-        if !self.opened && self.shared.stop_requested() {
-            self.outstanding = None;
-            let now = self.time.now();
-            self.device.on_open_result(open.open_id, false, now);
-            return self.drain_events();
+        // The system may have kept the old handle for so long that the
+        // callers gave this worker up, and were told that the connection is
+        // over. It is: the port is not opened for it again.
+        if self.shared.is_closed() {
+            return self.abandon();
         }
         // Set first: if the call does not return here, a handle may exist.
         self.holding = true;
         let opening = self.transport.open(&self.port, open.baud_rate, deadline);
         self.holding = opening.is_ok();
+        // Likewise if they gave up while the system was opening it, which
+        // cannot be called back: the handle is given back unused.
+        if self.shared.is_closed() {
+            return self.abandon();
+        }
         let opened = opening.and_then(|()| {
             let deadline = self.time.instant() + SERIAL_TIMEOUT;
             self.transport.clear_input(deadline)
@@ -579,6 +580,12 @@ impl<T: SerialTransport> Worker<T> {
         self.device
             .on_open_result(open.open_id, opened.is_ok(), now);
         self.drain_events();
+    }
+    /// The connection ended without this worker while it had no open handle,
+    /// so it has nothing to release and nothing to say: it only leaves.
+    fn abandon(&mut self) {
+        self.outstanding = None;
+        self.abandoned = true;
     }
     fn write(&mut self, write: PendingWrite) {
         self.outstanding = Some(Outstanding::Write(write.write_id));
