@@ -131,6 +131,9 @@ pub struct Pad {
     port: Option<InputPort>,
     workers: Vec<JoinHandle<()>>,
     interrupt: Interrupt,
+    /// 与 `Eye` 共用的前态年龄，见 `Clock::Script`。
+    #[cfg(test)]
+    aged: Arc<AtomicU64>,
 }
 
 impl Pad {
@@ -157,6 +160,8 @@ impl Pad {
             port: Some(port),
             workers: vec![],
             interrupt: interrupt.clone(),
+            #[cfg(test)]
+            aged: eye.aged.clone(),
         };
         let lease = pad
             .port
@@ -302,6 +307,9 @@ impl Pad {
             }
             if s.parts.is_empty() && self.held() == Some(PadState::default()) {
                 if seen == parts.len() {
+                    // 只计脚本规定的时长，不计宿主实际等了多久。
+                    #[cfg(test)]
+                    age(&self.aged, parts.iter().map(|p| p.1));
                     return Ok(());
                 }
                 break;
@@ -443,21 +451,33 @@ impl Drop for Filming {
     }
 }
 
-/// 常驻的 1080p 视频流。
 /// 判断前态过没过期时用的“现在”。
 enum Clock {
     /// 进程单调时钟。实机只有这一种。
     Real,
-    /// 离线测试台：最近一张已用画面采到之后过了多少毫秒，由测试设定，不随机器快慢变。
+    /// 离线测试台：最近一张已用画面的年龄取 `Eye::aged`，不看宿主的钟。
     #[cfg(test)]
-    Since(u64),
+    Script,
+}
+/// 前态年龄加上几段手柄脚本的时长，到顶为止。
+#[cfg(test)]
+fn age(aged: &AtomicU64, parts: impl Iterator<Item = u64>) {
+    let ms = parts.fold(0, u64::saturating_add);
+    let _ = aged.fetch_update(Ordering::AcqRel, Ordering::Acquire, |v| {
+        Some(v.saturating_add(ms))
+    });
 }
 
+/// 常驻的 1080p 视频流。
 pub struct Eye {
     interrupt: Interrupt,
     clock: Clock,
     #[cfg(test)]
     reads: Arc<AtomicU64>,
+    /// 最近一张已用画面采到之后过了多少毫秒：采到新画面归零，`Pad::play` 每走完一段
+    /// 脚本加上脚本规定的时长，测试还可用 `elapse` 直接设定。宿主算得、写得快慢不计入。
+    #[cfg(test)]
+    aged: Arc<AtomicU64>,
     capture: VideoCapture,
     frames: RawSubscription,
     last: Option<Arc<RawFrame>>,
@@ -516,6 +536,8 @@ impl Eye {
         Self {
             #[cfg(test)]
             reads: Arc::default(),
+            #[cfg(test)]
+            aged: Arc::default(),
             interrupt: Interrupt::default(),
             clock: Clock::Real,
             shots: Some(tx),
@@ -556,6 +578,8 @@ impl Eye {
                     let shot = Shot::from_raw(&raw).ok_or("画面不是完整的 1080p")?;
                     let at = raw.captured_at_ms;
                     self.last = Some(raw);
+                    #[cfg(test)]
+                    self.aged.store(0, Ordering::Release);
                     return Ok((at, shot));
                 }
                 Ok(_) => {}
@@ -628,13 +652,21 @@ impl Eye {
         match self.clock {
             Clock::Real => monotonic_ms(),
             #[cfg(test)]
-            Clock::Since(ms) => self.last.as_ref().map_or(0, |r| r.captured_at_ms) + ms,
+            Clock::Script => self
+                .last
+                .as_ref()
+                .map_or(0, |r| r.captured_at_ms)
+                .saturating_add(self.aged.load(Ordering::Acquire)),
         }
     }
-    /// 把最近一张已用画面采到之后过去的时间定为 `ms` 毫秒；`None` 换回实机用的真实时钟。
+    /// 把最近一张已用画面的年龄定为 `ms` 毫秒，此后照常随手柄脚本增长、随新画面归零；
+    /// `None` 换回实机用的真实时钟。
     #[cfg(test)]
     pub(crate) fn elapse(&mut self, ms: Option<u64>) {
-        self.clock = ms.map_or(Clock::Real, Clock::Since);
+        self.clock = ms.map_or(Clock::Real, |ms| {
+            self.aged.store(ms, Ordering::Release);
+            Clock::Script
+        });
     }
     pub(crate) fn finish(mut self, end: Instant) -> Result<(), String> {
         self.shots.take();

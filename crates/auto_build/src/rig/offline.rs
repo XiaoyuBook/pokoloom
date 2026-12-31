@@ -114,7 +114,7 @@ fn open(
     capture.start(Source { seq: 0, next }, 5000).unwrap();
     let mut eye = Eye::from_capture(capture);
     // 正式构造出来的必须是真实时钟。测试台里画面核对、写记录要多久看机器快慢，
-    // 所以前态过没过期改由测试设定，默认刚采到；300 毫秒的界线不变。
+    // 所以前态的年龄只算手柄脚本规定的时长，采到新画面归零；300 毫秒的界线不变。
     assert!(matches!(eye.clock, Clock::Real));
     eye.elapse(Some(0));
     eye.now().unwrap();
