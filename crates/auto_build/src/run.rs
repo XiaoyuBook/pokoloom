@@ -289,7 +289,7 @@ impl Site {
     }
     fn pre_press_guard(&self, float: bool) -> Result<(), String> {
         self.pad.check()?;
-        if !fresh(self.eye.key()?.2, monotonic_ms()) {
+        if !fresh(self.eye.key()?.2, self.eye.clock_ms()) {
             return Err("前态过期，未发键，请复核".into());
         }
         if float && !self.pad.holding_zl() {
