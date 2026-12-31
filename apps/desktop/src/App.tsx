@@ -71,7 +71,8 @@ export function App({ gamepad, devices, pad, capture }: Props) {
   // 单击画面就开始操作，与单击浮窗相同。看不到主机此刻在做什么时，不能一点就把键盘交出去。
   const picture = useSyncExternalStore(capture.subscribe, capture.getState);
   const watching = describeCapture(picture).state === "connected";
-  // 键盘归主机时，按 F 是在操作主机。
+  // 键盘归主机时，按键是在操作主机。钩子只拦下有键位、设备也有的键，其余的照样送到这里，
+  // 所以 F 和岛的快捷键这时都不能响应。
   const shortcut = !padOpen || grab === "paused";
   const wanted = mode === "pointer" ? "all" : "keys";
   const click =
@@ -112,7 +113,7 @@ export function App({ gamepad, devices, pad, capture }: Props) {
   const letter = paper && papers[paper];
   if (paper && !letter) setPaper(null);
   const asking = files.question !== null;
-  useShortcuts({ asking, reading: paper !== null, padOpen, onSwap: swap, onClosePad: () => pad.close() });
+  useShortcuts({ asking, reading: paper !== null, padOpen, shortcut, onSwap: swap, onClosePad: () => pad.close() });
   return (
     <div
       className="pl-app pl-paper"
@@ -129,6 +130,7 @@ export function App({ gamepad, devices, pad, capture }: Props) {
             session={session}
             title={title}
             theme={theme}
+            shortcuts={shortcut}
             emptyItems={files.blocked ? (
               <>
                 <p>{`打开的${blueprint ? "蓝图不能在岛上编辑" : "素材目录不能用来规划"}。这里铺的${land ? "只是地形" : "是一座示意小岛"}，没有物件可摆。`}</p>
@@ -206,17 +208,19 @@ interface Shortcuts {
   /** 开着信纸。 */
   reading: boolean;
   padOpen: boolean;
+  /** 键盘在电脑这边。 */
+  shortcut: boolean;
   onSwap: () => void;
   onClosePad: () => void;
 }
-/** F 互换。浮窗开着、键盘又在电脑这边时，Esc 关掉浮窗；先轮到打开的信纸。 */
-function useShortcuts({ asking, reading, padOpen, onSwap, onClosePad }: Shortcuts): void {
+/** 键盘在电脑这边时 F 互换。浮窗开着、键盘又在电脑这边时，Esc 关掉浮窗；先轮到打开的信纸。 */
+function useShortcuts({ asking, reading, padOpen, shortcut, onSwap, onClosePad }: Shortcuts): void {
   useEffect(() => {
     const plain = (event: KeyboardEvent) =>
       !asking && !event.repeat && !event.defaultPrevented && !event.ctrlKey && !event.altKey && !event.metaKey;
     // 等到最后才轮到互换：正在录新键位时，按 F 是在选键。
     const onSwapKey = (event: KeyboardEvent) => {
-      if (!plain(event) || event.key.toLowerCase() !== "f" || isTextField(event.target)) return;
+      if (!shortcut || !plain(event) || event.key.toLowerCase() !== "f" || isTextField(event.target)) return;
       event.preventDefault();
       onSwap();
     };
@@ -233,5 +237,5 @@ function useShortcuts({ asking, reading, padOpen, onSwap, onClosePad }: Shortcut
       removeEventListener("keydown", onSwapKey);
       removeEventListener("keydown", onEscape, true);
     };
-  }, [asking, reading, padOpen, onSwap, onClosePad]);
+  }, [asking, reading, padOpen, shortcut, onSwap, onClosePad]);
 }

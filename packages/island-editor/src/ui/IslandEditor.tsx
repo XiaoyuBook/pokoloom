@@ -29,6 +29,11 @@ export interface IslandEditorProps {
   night?: boolean;
   /** 整个编辑器被宿主缩小显示时的比例。小于 1 时只剩画面，不接受操作，画得也省一些。 */
   scale?: number;
+  /**
+   * 键盘现在归不归编辑器。宿主把键盘交给了别处（例如正在操作游戏主机）时传 false：
+   * 漏过来的键不是按给编辑器的，快捷键都不响应。鼠标照常。
+   */
+  shortcuts?: boolean;
   /** 接在右侧视角按钮下面的东西，用 `ViewButton` 才排得整齐。 */
   extras?: ReactNode;
   /** 目录里一个物件也没有时，物件列表的位置写什么。 */
@@ -153,6 +158,7 @@ export function IslandEditor({
   title,
   night = false,
   scale = 1,
+  shortcuts = true,
   extras,
   emptyItems,
 }: IslandEditorProps) {
@@ -266,10 +272,11 @@ export function IslandEditor({
   useEffect(() => {
     // 焦点没有落在任何控件上时，按键也算画面的。按钮用完就消失或停用，或者点了面板的空白处，都会这样。
     const down = (e: KeyboardEvent) => {
-      if (e.target !== document.body) return;
+      if (!shortcuts || e.target !== document.body) return;
       // 编辑器缩成了小图，或者外层把它设为不可操作。
       if (!frame.current?.closest("[inert]")) onKeyDown(e, session, view, true);
     };
+    // 松开一直听着：按住移动镜头时键盘归了别处，松手也要停下来。
     const up = (e: KeyboardEvent) => onKeyUp(e, view);
     document.addEventListener("keydown", down);
     document.addEventListener("keyup", up);
@@ -277,7 +284,7 @@ export function IslandEditor({
       document.removeEventListener("keydown", down);
       document.removeEventListener("keyup", up);
     };
-  }, [session, view]);
+  }, [session, view, shortcuts]);
 
   // 按下的按钮随界面一起消失，焦点交给画面，用 Tab 时从这里接着走。
   const focusView = () => viewport.current?.focus({ preventScroll: true });
@@ -295,7 +302,7 @@ export function IslandEditor({
   return (
     <div
       className="pl-island pl-paper"
-      onKeyDown={(e) => onKeyDown(e, session, view, e.target === viewport.current)}
+      onKeyDown={(e) => shortcuts && onKeyDown(e, session, view, e.target === viewport.current)}
     >
       <div
         className="pl-island-frame"

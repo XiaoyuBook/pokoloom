@@ -1201,6 +1201,10 @@ describe("设备界面", () => {
     await show();
     await backend.ready();
     await backend.pushPad({ open: true, grab: "keys" });
+    // 键盘归主机时 F 是按给主机的，不互换，也不惊动浮窗。
+    await swap();
+    expect(lead()).toBe("island");
+    await backend.pushPad({ grab: "paused" });
     await swap();
     expect(lead()).toBe("game");
     for (const id of ["plan", "picture", "device"] as const) await openLetter(id);

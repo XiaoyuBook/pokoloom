@@ -14,12 +14,14 @@ interface Props {
   session: EditorSession | null;
   title: string;
   theme: Theme;
+  /** 键盘现在归不归电脑。归主机时漏过来的键不是按给岛的。 */
+  shortcuts: boolean;
   /** 没有物件可摆时，物件列表的位置写什么。 */
   emptyItems: ReactNode;
 }
 
 /** 岛。缩成小图时只剩画面，规划、镜头和撤销记录都不变。 */
-export function Island({ files, session, title, theme, emptyItems }: Props) {
+export function Island({ files, session, title, theme, shortcuts, emptyItems }: Props) {
   const { lead, layout, moving } = useStage();
   const small = lead !== "island";
   // 互换途中还占着大半个窗口，不能马上换成小图的清晰度。
@@ -62,6 +64,7 @@ export function Island({ files, session, title, theme, emptyItems }: Props) {
               title={title}
               theme={theme}
               scale={scale}
+              shortcuts={shortcuts}
               emptyItems={emptyItems}
             />
           </Suspense>

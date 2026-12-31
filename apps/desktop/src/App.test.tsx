@@ -340,6 +340,44 @@ describe("互换", () => {
     expect(says()).toEqual(both);
   });
 
+  // 键盘钩子只拦下有键位、设备也有的键，其余的照样送到还拿着焦点的主窗口。
+  // 反例：把 F 的键位解绑或改掉以后，操作主机时按 F，正看着的游戏画面被换走。
+  it.each(["keys", "all"] as const)("键盘归主机（%s）时，漏到主窗口的 F 不互换；还回来就可以", async (grab) => {
+    const backend = await boot({ live: true, linked: true });
+    await backend.pushPad({ open: true, grab });
+    await userEvent.keyboard("f");
+    expect(lead()).toBe("island");
+    await backend.pushPad({ grab: "paused" });
+    await userEvent.keyboard("f");
+    expect(lead()).toBe("game");
+  });
+
+  // 反例：看着小图操作主机时按 Delete，岛上选中的物件被删掉；按 X 换了工具。
+  it("键盘归主机时，漏到主窗口的键不动岛上的规划；还回来照旧", async () => {
+    const backend = await boot({ linked: true });
+    const tool = () => view().dataset.tool;
+    touchIsland();
+    await selectAll();
+    await backend.pushPad({ open: true, grab: "keys" });
+    const before = tool();
+    // 焦点在画面上，和焦点不在任何控件上，走的是两条路。
+    for (const rest of [false, true]) {
+      if (rest) act(() => view().blur());
+      expect(document.activeElement === view()).toBe(!rest);
+      for (const press of ["{Delete}", "{Backspace}", "x"]) {
+        await userEvent.keyboard(press);
+        expect(screen.queryByText("还没放东西"), press).toBeNull();
+        expect(tool(), press).toBe(before);
+      }
+    }
+    await backend.pushPad({ grab: "paused" });
+    await userEvent.keyboard("{Delete}");
+    expect(screen.getByText("还没放东西")).toBeTruthy();
+    await backend.pushPad({ grab: "keys" });
+    await userEvent.keyboard("{Control>}z{/Control}");
+    expect(screen.getByText("还没放东西")).toBeTruthy();
+  });
+
   it("小图占着右上角多大一块，告诉了编辑器；收起来就只占一条边", async () => {
     await boot({ live: true });
     const stage = document.querySelector<HTMLElement>(".pl-app-stage")!;

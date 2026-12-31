@@ -169,6 +169,33 @@ describe("编辑器界面", () => {
     expect(session.state.tool).toBe("erase");
   });
 
+  // 反例：宿主正把键盘交给游戏主机，漏过来的 Delete 删掉了选中的物件，X 换了工具。
+  it("宿主把键盘交给别处时快捷键都不响应，交回来照旧", async () => {
+    const show = (shortcuts: boolean) =>
+      act(async () => root.render(<IslandEditor session={session} host={host} shortcuts={shortcuts} />));
+    await act(async () => {
+      session.hover(vec(1, 0, 1));
+      session.apply();
+      session.select([...session.state.plan.pieces.keys()]);
+    });
+    const view = container.querySelector(".pl-viewport")!;
+    await show(false);
+    // 焦点在画面上，和焦点不在任何控件上，走的是两条路。
+    for (const target of [view, document.body]) {
+      await key(target, "Delete");
+      expect(session.state.plan.pieces.size).toBe(1);
+      await key(target, "x");
+      expect(session.state.tool).toBe("place");
+    }
+    await key(view, "z", { ctrlKey: true });
+    expect(session.state.plan.pieces.size).toBe(1);
+    await show(true);
+    await key(view, "Delete");
+    expect(session.state.plan.pieces.size).toBe(0);
+    await key(document.body, "x");
+    expect(session.state.tool).toBe("erase");
+  });
+
   it("旧导出完成后不清掉新编辑的脏标记", async () => {
     let finish!: (saved: boolean) => void;
     host.saveBlueprint.mockImplementationOnce(

@@ -364,13 +364,15 @@ describe("询问没保存的改动", () => {
     ["焦点在询问上", async () => {}],
     ["焦点点到旁边去了", clickAside],
   ])("%s，按 Esc 都只取消询问，其余不变，焦点回到原来的按钮", async (_, move) => {
-    const { calls } = desktop(FURNITURE, { pad_state: () => padViews.keys });
+    const { calls } = desktop(FURNITURE);
     await begin();
     // 全选再转一下：有没保存的改动，也有选中的物件。
     fireEvent.keyDown(editor(), { key: "a", ctrlKey: true });
     fireEvent.keyDown(editor(), { key: "r" });
     expect(written().textContent).toBe("4 件，都还在纸上，改动没保存");
     expect(within(editor()).getByText("已选 4 个物件")).toBeTruthy();
+    // 之后才打开浮窗、把键盘交给主机：键盘归主机时，岛的快捷键不响应，上面那两下就按不出来。
+    await act(() => emit("pad", { ...padViews.keys, version: 1000 }));
     await openLetter("plan");
     await click("换一份蓝图");
     const seen = () => [lead(), editor().textContent, ticket("plan").textContent, calls.length];
