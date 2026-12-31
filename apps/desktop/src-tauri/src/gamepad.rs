@@ -72,7 +72,7 @@ impl DeviceKind {
 /// 枚举端口和打开设备。测试换成受控的模拟设备。
 pub trait Backend: Send + Sync + 'static {
     fn ports(&self) -> io::Result<Vec<String>>;
-    /// `abort` 由急停、取消和关窗触发：此后还没打开的端口不得再打开，见 `input_port::port::Abort`。
+    /// `abort` 由急停、断开和退出触发：此后还没打开的端口不得再打开，见 `input_port::port::Abort`。
     fn open(
         &self,
         kind: DeviceKind,
@@ -686,14 +686,7 @@ impl Gamepad {
         }))
     }
     pub(crate) fn set_close_gate(&self, active: bool) {
-        // 在 `line` 锁内改门禁：与“开始连接”“连接成功装入”两处的复核互斥，
-        // 关窗要么赶在它们之前（那次连接不开始、不装入），要么在之后（连接已建立，不受影响）。
-        let line = lock(&self.0.line);
         self.0.close_gate.store(active, Ordering::SeqCst);
-        // 还在连接中的那一次就此中止：还没打开的端口不再打开。
-        if let Some(abort) = line.abort.as_ref().filter(|_| active) {
-            abort.request();
-        }
     }
     fn is_closing(&self) -> bool {
         self.0.close_gate.load(Ordering::SeqCst)
@@ -830,13 +823,13 @@ impl Gamepad {
         let abort = Abort::new();
         let attempt_id = {
             let mut slot = self.slot();
-            let mut line = lock(&self.0.line);
             if self.is_closing() {
                 return Err("closing");
             }
             if matches!(slot.phase, Phase::Connecting | Phase::Connected) {
                 return Err("device_busy");
             }
+            let mut line = lock(&self.0.line);
             *line = Line {
                 abort: Some(abort.clone()),
                 ..Line::default()
@@ -872,7 +865,7 @@ impl Gamepad {
             Ok(opened) => opened,
             Err(error) => {
                 let (code, release) = match error {
-                    // 端口还没打开就被急停、取消或关窗中止：没有碰过串口，没有松键结果可报。
+                    // 端口还没打开就被急停、断开或退出中止：没有碰过串口，没有松键结果可报。
                     ConnectError::Open(io::ErrorKind::Interrupted) => ("device_stopped", None),
                     ConnectError::Open(kind) => (cause_code(Cause::Open(kind)), None),
                     ConnectError::Closed(closed) => {
@@ -943,7 +936,7 @@ impl Gamepad {
             {
                 Err((lease, port))
             } else {
-                // 连接已建立：此后关窗门禁不再中止它，急停和断开走 `stop`。
+                // 连接已建立：此后急停和断开走 `stop`。
                 line.abort = None;
                 slot.phase = Phase::Connected;
                 slot.generation += 1;
@@ -1485,72 +1478,5 @@ mod tests {
         assert_eq!(sent.recv_timeout(Duration::from_secs(5)), Ok(()));
         let ending = lock(&gamepad.0.line).ending;
         assert_eq!(ending, Some(EndCause::EmergencyStop));
-    }
-
-    /// 卡在打开端口之前的模拟开发板。
-    #[derive(Clone)]
-    struct Waiting {
-        link: SimLink,
-        hold: Arc<AtomicBool>,
-    }
-    impl Backend for Waiting {
-        fn ports(&self) -> io::Result<Vec<String>> {
-            Ok(vec!["COM3".into()])
-        }
-        fn open(
-            &self,
-            kind: DeviceKind,
-            port: &str,
-            abort: &Abort,
-        ) -> Result<(InputPort, ManualGrant), ConnectError> {
-            while self.hold.load(Ordering::SeqCst) {
-                thread::sleep(Duration::from_millis(1));
-            }
-            let options = SharedOptions {
-                device: kind.board(),
-                port: port.to_owned(),
-                automation: None,
-            };
-            let (transport, link) = (self.link.transport(), self.link.clone());
-            InputPort::connect_shared_abortable_with(options, transport, link, abort)
-        }
-    }
-    /// 关窗门禁落下时还没打开串口的那次连接：之后不再打开串口，不写任何报文。
-    /// 门禁抬起后可以照常再连，连上之后门禁不会把它断开。
-    #[test]
-    fn the_close_gate_keeps_a_port_shut_that_was_not_open_yet() {
-        let bench = Waiting {
-            link: SimLink::realtime(Duration::from_millis(15)),
-            hold: Arc::new(AtomicBool::new(true)),
-        };
-        let gamepad = Gamepad::new(bench.clone(), |_| {});
-        let settle = |what: Phase| {
-            let slot = gamepad.slot();
-            let waiting = |slot: &mut Slot| slot.phase != what;
-            let patience = Duration::from_secs(20);
-            let (slot, timeout) = (gamepad.0.settled)
-                .wait_timeout_while(slot, patience, waiting)
-                .unwrap();
-            assert!(!timeout.timed_out(), "{:?}", slot.phase);
-        };
-        let connect = || gamepad.connect(DeviceKind::Twinjoy, "COM3".into(), Mode::Gamepad);
-        connect().unwrap();
-        gamepad.set_close_gate(true);
-        bench.hold.store(false, Ordering::SeqCst);
-        settle(Phase::Disconnected);
-        thread::sleep(Duration::from_millis(200));
-        let frames = bench.link.with_device(|device| device.trace().len());
-        assert!(!bench.link.is_open() && frames == 0, "{frames}");
-        assert_eq!(connect().map(drop), Err("closing"));
-
-        gamepad.set_close_gate(false);
-        connect().unwrap();
-        settle(Phase::Connected);
-        gamepad.set_close_gate(true);
-        thread::sleep(Duration::from_millis(200));
-        assert_eq!(gamepad.slot().phase, Phase::Connected);
-        assert!(bench.link.is_open());
-        gamepad.request_end(EndCause::Disconnect);
-        gamepad.ended();
     }
 }

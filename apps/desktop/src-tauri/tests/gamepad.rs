@@ -1520,6 +1520,31 @@ fn a_stop_before_the_port_opens_keeps_it_shut() {
     assert_eq!((bench.opens(), bench.frames()), (0, 0));
 }
 
+/// 确认退出、断开时也一样：还没打开的串口不再打开。
+#[test]
+fn leaving_before_the_port_opens_keeps_it_shut() {
+    for quit in [true, false] {
+        let bench = slow::Bench::new();
+        let gamepad = Gamepad::new(bench.clone(), |_| {});
+        bench.hold.store(true, Ordering::SeqCst);
+        gamepad
+            .connect(DeviceKind::Twinjoy, "COM3".into(), Mode::Gamepad)
+            .unwrap();
+        if quit {
+            assert!(gamepad.shut_down().is_empty());
+        } else {
+            gamepad.end(false);
+        }
+        bench.hold.store(false, Ordering::SeqCst);
+        let view = slow::until(&gamepad, "连接结束", |view| {
+            view.connection == Phase::Disconnected
+        });
+        assert_eq!((view.error, view.release), (None, None));
+        thread::sleep(ms(300));
+        assert_eq!((bench.opens(), bench.frames()), (0, 0), "quit={quit}");
+    }
+}
+
 /// 评审反例 3：连上后切模式时断线，句柄又归还得慢。报的仍是断线，不是笼统的“连接已关闭”。
 #[test]
 fn a_link_lost_while_connecting_keeps_its_reason_when_the_handle_is_slow() {
