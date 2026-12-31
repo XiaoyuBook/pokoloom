@@ -258,7 +258,7 @@ fn repair_missing_zl_before_pending() {
             assert!(!site.job().unwrap().has_pending());
             assert!(fresh(100, 400));
             assert!(!fresh(100, 401));
-            std::thread::sleep(std::time::Duration::from_millis(301));
+            site.eye.elapse(Some(301));
             assert!(
                 site.checked_mark(false, &[Cell { z: 1, ..at }], false)
                     .unwrap_err()
@@ -266,10 +266,10 @@ fn repair_missing_zl_before_pending() {
             );
             assert!(!site.job().unwrap().has_pending());
             // 模拟同步写入过程中超时：复检不得撤销已写记录。
-            site.eye.now().unwrap();
+            site.eye.elapse(Some(300));
             site.pre_press_guard(false).unwrap();
             site.mark(false, &[Cell { z: 1, ..at }]).unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(301));
+            site.eye.elapse(Some(301));
             assert!(site.pre_press_guard(false).is_err());
             assert!(site.job().unwrap().has_pending());
             assert!(actions(board).is_empty());
@@ -277,6 +277,33 @@ fn repair_missing_zl_before_pending() {
     );
 }
 
+/// 议题 #89：离线测试台里，前态过没过期不能看机器快慢。
+#[test]
+fn repair_offline_guard_clock() {
+    let mut c = base(13, 1);
+    power(&mut c, 61);
+    let data = bytes(c);
+    with_site(
+        move |_| data.clone(),
+        |site, board, _| {
+            // 最小反例：取帧后真实地拖过 300 毫秒，相当于一台慢机器。
+            site.eye.now().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(350));
+            site.pre_press_guard(false).unwrap();
+            // 界线仍是 300 毫秒，只是过了多久由测试说了算。
+            site.eye.elapse(Some(300));
+            site.pre_press_guard(false).unwrap();
+            site.eye.elapse(Some(301));
+            assert!(site.pre_press_guard(false).unwrap_err().contains("过期"));
+            // 换回实机用的真实时钟：同样拖过 300 毫秒，必须判过期。
+            site.eye.elapse(None);
+            site.eye.now().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(301));
+            assert!(site.pre_press_guard(false).unwrap_err().contains("过期"));
+            assert!(actions(board).is_empty());
+        },
+    );
+}
 #[test]
 fn repair_stride_bounds() {
     for dir in Dir::ALL {

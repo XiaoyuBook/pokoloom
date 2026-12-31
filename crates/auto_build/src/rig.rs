@@ -444,8 +444,18 @@ impl Drop for Filming {
 }
 
 /// 常驻的 1080p 视频流。
+/// 判断前态过没过期时用的“现在”。
+enum Clock {
+    /// 进程单调时钟。实机只有这一种。
+    Real,
+    /// 离线测试台：最近一张已用画面采到之后过了多少毫秒，由测试设定，不随机器快慢变。
+    #[cfg(test)]
+    Since(u64),
+}
+
 pub struct Eye {
     interrupt: Interrupt,
+    clock: Clock,
     #[cfg(test)]
     reads: Arc<AtomicU64>,
     capture: VideoCapture,
@@ -507,6 +517,7 @@ impl Eye {
             #[cfg(test)]
             reads: Arc::default(),
             interrupt: Interrupt::default(),
+            clock: Clock::Real,
             shots: Some(tx),
             writer: Some(writer),
             frames: hub.subscribe(),
@@ -611,6 +622,19 @@ impl Eye {
             r.captured_at_ms,
             format!("{:?}", r.integrity),
         ))
+    }
+    /// 判断最近一张已用画面是否过期时用的“现在”，与它的采集时刻同一时间轴。
+    pub(crate) fn clock_ms(&self) -> u64 {
+        match self.clock {
+            Clock::Real => monotonic_ms(),
+            #[cfg(test)]
+            Clock::Since(ms) => self.last.as_ref().map_or(0, |r| r.captured_at_ms) + ms,
+        }
+    }
+    /// 把最近一张已用画面采到之后过去的时间定为 `ms` 毫秒；`None` 换回实机用的真实时钟。
+    #[cfg(test)]
+    pub(crate) fn elapse(&mut self, ms: Option<u64>) {
+        self.clock = ms.map_or(Clock::Real, Clock::Since);
     }
     pub(crate) fn finish(mut self, end: Instant) -> Result<(), String> {
         self.shots.take();
