@@ -258,7 +258,7 @@ fn repair_missing_zl_before_pending() {
             assert!(!site.job().unwrap().has_pending());
             assert!(fresh(100, 400));
             assert!(!fresh(100, 401));
-            std::thread::sleep(std::time::Duration::from_millis(301));
+            site.eye.elapse(Some(301));
             assert!(
                 site.checked_mark(false, &[Cell { z: 1, ..at }], false)
                     .unwrap_err()
@@ -269,7 +269,7 @@ fn repair_missing_zl_before_pending() {
             site.eye.now().unwrap();
             site.pre_press_guard(false).unwrap();
             site.mark(false, &[Cell { z: 1, ..at }]).unwrap();
-            std::thread::sleep(std::time::Duration::from_millis(301));
+            site.eye.elapse(Some(301));
             assert!(site.pre_press_guard(false).is_err());
             assert!(site.job().unwrap().has_pending());
             assert!(actions(board).is_empty());
@@ -277,6 +277,112 @@ fn repair_missing_zl_before_pending() {
     );
 }
 
+/// 议题 #89：离线测试台里，前态过没过期不能看机器快慢。
+#[test]
+fn repair_offline_guard_clock() {
+    let mut c = base(13, 1);
+    power(&mut c, 61);
+    let data = bytes(c);
+    with_site(
+        move |_| data.clone(),
+        |site, board, _| {
+            // 最小反例：取帧后真实地拖过 300 毫秒，相当于一台慢机器。
+            site.eye.now().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(350));
+            site.pre_press_guard(false).unwrap();
+            // 界线仍是 300 毫秒，只是过了多久由测试说了算。
+            site.eye.elapse(Some(300));
+            site.pre_press_guard(false).unwrap();
+            site.eye.elapse(Some(301));
+            assert!(site.pre_press_guard(false).unwrap_err().contains("过期"));
+            // 换回实机用的真实时钟：同样拖过 300 毫秒，必须判过期。
+            site.eye.elapse(None);
+            site.eye.now().unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(301));
+            assert!(site.pre_press_guard(false).unwrap_err().contains("过期"));
+            assert!(actions(board).is_empty());
+        },
+    );
+}
+/// 每个离线前态时效用例共用的静止画面。
+fn still(test: impl FnOnce(&mut Site, &input_port::sim::SimLink)) {
+    let mut c = base(13, 1);
+    power(&mut c, 61);
+    let data = bytes(c);
+    with_site(move |_| data.clone(), |site, board, _| test(site, board));
+}
+fn stale(site: &Site) -> bool {
+    match site.pre_press_guard(false) {
+        Ok(()) => false,
+        Err(e) => {
+            assert!(e.contains("过期"), "{e}");
+            true
+        }
+    }
+}
+/// 手柄脚本规定的时长算进前态的年龄：做完动作不重新采帧，离线台也必须判过期。
+#[test]
+fn repair_guard_clock_counts_pad_time() {
+    still(|site, board| {
+        let idle = PadState::default();
+        site.eye.now().unwrap();
+        site.pad.hold(idle, 150).unwrap();
+        site.pad.hold(idle, 150).unwrap();
+        assert!(!stale(site), "累计 300 毫秒仍在界内");
+        site.pad.hold(idle, 1).unwrap();
+        assert!(stale(site), "累计 301 毫秒未重采");
+        site.eye.now().unwrap();
+        assert!(!stale(site), "重采后恢复");
+        // 一段脚本里的各段都算。
+        site.pad.play(&[(idle, 150), (idle, 151)]).unwrap();
+        assert!(stale(site), "多段脚本共 301 毫秒未重采");
+        site.eye.now().unwrap();
+        // 与当前帧上已花的计算、写盘时间累加。
+        site.eye.elapse(Some(200));
+        site.pad.hold(idle, 100).unwrap();
+        assert!(!stale(site));
+        site.pad.hold(idle, 1).unwrap();
+        assert!(stale(site));
+        // 真正的按键同样计时。
+        site.eye.now().unwrap();
+        site.pad.hold(press(PadButton::Zl), 301).unwrap();
+        assert!(stale(site), "按住 301 毫秒未重采");
+        site.eye.now().unwrap();
+        assert!(!stale(site));
+        assert_eq!(actions(board), ["ZL"]);
+    });
+}
+/// 采到新帧，年龄从零算起：过期后重新采帧即恢复。
+#[test]
+fn repair_guard_clock_restarts_on_new_frame() {
+    still(|site, board| {
+        for _ in 0..2 {
+            site.eye.elapse(Some(301));
+            assert!(stale(site));
+            site.eye.now().unwrap();
+            assert!(!stale(site), "新帧不应带着旧帧的年龄");
+        }
+        site.eye.elapse(Some(u64::MAX));
+        let at = site.eye.key().unwrap().2;
+        site.eye.after(at).unwrap();
+        assert!(!stale(site), "`after` 采到的新帧同样从零算起");
+        assert!(actions(board).is_empty());
+    });
+}
+/// 界线两侧与极端值：只有不超过 300 毫秒才放行，再大也只是判过期。
+#[test]
+fn repair_guard_clock_bounds() {
+    still(|site, board| {
+        for ms in [0, 1, 299, 300, 301, 1_000, u64::MAX - 1, u64::MAX] {
+            site.eye.elapse(Some(ms));
+            assert_eq!(stale(site), ms > 300, "{ms}");
+        }
+        // 已到上限后再做手柄动作，只饱和，不回绕成“刚采到”。
+        site.pad.hold(PadState::default(), 80).unwrap();
+        assert!(stale(site));
+        assert!(actions(board).is_empty());
+    });
+}
 #[test]
 fn repair_stride_bounds() {
     for dir in Dir::ALL {
