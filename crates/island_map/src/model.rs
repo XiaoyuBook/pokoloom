@@ -103,6 +103,20 @@ pub const BLOCKS_LAYER: &str = "open-air-blocks";
 pub const BEDS_LAYER: &str = "open-air-beds";
 /// 一列最多往下记几格。
 const DEEPEST: i32 = 200;
+/// 编辑器最多认这么多种方块，多一种就整份文件都不读。
+/// 与 packages/island-editor/src/core/terrain.ts 的 `MAX_BLOCK_KEYS` 是同一个数。
+pub const MAX_BLOCK_KEYS: usize = 128;
+
+/// 编辑器认的素材标识：`命名空间:名字`，只有小写字母、数字和下划线，名字里还可以有 `/` 和 `-`。
+/// 与 packages/island-editor/src/core/assetPack.ts 的 `ASSET_KEY` 是同一条规则。
+fn is_asset_key(key: &str) -> bool {
+    let word = |s: &str, more: &[char]| {
+        let plain = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_';
+        !s.is_empty() && s.chars().all(|c| plain(c) || more.contains(&c))
+    };
+    key.split_once(':')
+        .is_some_and(|(space, name)| word(space, &[]) && word(name, &['/', '-']))
+}
 
 /// 从上到下的几段，各是方块下标和格数。
 type Runs = Vec<(i32, i32)>;
@@ -116,6 +130,8 @@ pub struct ModelBlocks {
     columns: BTreeMap<(i32, i32), [Runs; (CHUNK * CHUNK) as usize]>,
     /// 水面的格：水底的高度和地表。网格里没有水底的格不记。
     pub beds: BTreeMap<Pos, (i16, Surface)>,
+    /// 种数超过 `MAX_BLOCK_KEYS`、没有留下的方块。它们的格记作不知道是什么。
+    pub dropped: Vec<String>,
 }
 
 /// 物件外观层的名字。只管外观，不参与施工和核对。
@@ -135,6 +151,36 @@ pub struct ObjectKind {
     pub color: Option<String>,
 }
 
+impl ObjectKind {
+    /// 编辑器读得进的写法，颜色统一成小写。有一项它不认，它就整份文件都不读，所以这里先拒绝。
+    fn checked(&self, id: u32) -> Result<Self, String> {
+        let bad = |what: &str| format!("物件对照表无效：编号 {id} 的{what}");
+        if !is_asset_key(&self.asset_key) {
+            return Err(bad(
+                "素材标识要写成“命名空间:名字”，只用小写字母、数字和 _ / -",
+            ));
+        }
+        if self
+            .size
+            .is_some_and(|size| size.iter().any(|n| !(1..=16).contains(n)))
+        {
+            return Err(bad("大小每一边要在 1 到 16 格之间"));
+        }
+        let color = self.color.as_ref().map(|c| c.to_ascii_lowercase());
+        let hex = |c: &str| c.len() == 6 && c.bytes().all(|b| b.is_ascii_hexdigit());
+        if color
+            .as_ref()
+            .is_some_and(|c| !c.strip_prefix('#').is_some_and(hex))
+        {
+            return Err(bad("颜色要写成 #rrggbb"));
+        }
+        Ok(Self {
+            color,
+            ..self.clone()
+        })
+    }
+}
+
 /// 从上面看得见的物件：立在露天地面上，或贴着墙、架在半空，头顶没有方块。
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ModelObjects {
@@ -146,6 +192,7 @@ pub struct ModelObjects {
 }
 
 /// 按对照表取出物件。表是 `{"编号": {"asset_key", "look", "size"?, "color"?}}`，表里没有的编号不管。
+/// 摆出来的种类有一项编辑器读不进就整份拒绝，没摆出来的不看。
 /// 水里的物件以水底为地面：立在水底的珊瑚、海草都算看得见。
 pub fn import_objects(
     meta: &str,
@@ -177,9 +224,10 @@ pub fn import_objects(
                 continue;
             }
         };
-        let k = out.kinds.iter().position(|k| k == kind);
+        let kind = kind.checked(o.variation)?;
+        let k = out.kinds.iter().position(|k| *k == kind);
         let k = k.unwrap_or_else(|| {
-            out.kinds.push(kind.clone());
+            out.kinds.push(kind);
             out.kinds.len() - 1
         });
         if out
@@ -213,6 +261,45 @@ impl ModelBlocks {
     pub fn column(&self, p: Pos) -> &[(i32, i32)] {
         let (key, i) = split(p);
         self.columns.get(&key).map_or(&[], |c| &c[i])
+    }
+
+    /// 种数超过编辑器认的上限时，留下露出格数最多的那些，一样多的留先遇到的。
+    /// 其余的格记作不知道是什么：地形照旧，只是那几格没有贴图。
+    fn keep_most_seen(&mut self) {
+        if self.keys.len() <= MAX_BLOCK_KEYS {
+            return;
+        }
+        let mut seen = vec![0u64; self.keys.len()];
+        for &(k, n) in self.columns.values().flatten().flatten() {
+            if let Ok(k) = usize::try_from(k) {
+                seen[k] += u64::from(n.unsigned_abs());
+            }
+        }
+        let mut order: Vec<usize> = (0..self.keys.len()).collect();
+        order.sort_by_key(|&k| (std::cmp::Reverse(seen[k]), k));
+        let mut kept = order[..MAX_BLOCK_KEYS].to_vec();
+        kept.sort_unstable();
+        let mut renamed = vec![-1; self.keys.len()];
+        for (new, &old) in kept.iter().enumerate() {
+            renamed[old] = new as i32;
+        }
+        for (old, key) in std::mem::take(&mut self.keys).into_iter().enumerate() {
+            match renamed[old] {
+                -1 => self.dropped.push(key),
+                _ => self.keys.push(key),
+            }
+        }
+        for runs in self.columns.values_mut().flatten() {
+            let mut merged = Runs::new();
+            for &(k, n) in runs.iter() {
+                let k = usize::try_from(k).map_or(k, |k| renamed[k]);
+                match merged.last_mut() {
+                    Some(run) if run.0 == k => run.1 += n,
+                    _ => merged.push((k, n)),
+                }
+            }
+            *runs = merged;
+        }
     }
 
     fn put(&mut self, p: Pos, runs: Runs) {
@@ -387,7 +474,7 @@ pub fn import_model(
                     .collect::<Result<Vec<_>, _>>()
                     .ok()
                     .and_then(|p| <[i32; 3]>::try_from(p).ok())
-                    .filter(|p| p.iter().all(|v| v.abs() <= 1 << 20))
+                    .filter(|p| p.iter().all(|v| v.unsigned_abs() <= 1 << 20))
                     .ok_or_else(|| wrong("的顶点不是整数坐标"))?;
                 points.push(p);
             }
@@ -490,17 +577,18 @@ pub fn import_model(
             }
         }
     }
-    let blocks = blocks(&island, beds, &columns, &meta.block_palette);
+    let blocks = blocks(&island, beds, &columns, &meta.block_palette).map_err(bad)?;
     Ok((island, blocks, report))
 }
 
 /// 每列画得出来的那几格各是什么方块。水面的列从水底记起；没有水底的水和没读出的列不记。
+/// 用到的素材标识有一个编辑器读不进就拒绝；种数太多时只留露出最多的，见 `ModelBlocks::dropped`。
 fn blocks(
     island: &BaseIsland,
     beds: BTreeMap<Pos, (i16, Surface)>,
     columns: &HashMap<(i32, i32), Column>,
     palette: &BTreeMap<String, Block>,
-) -> ModelBlocks {
+) -> Result<ModelBlocks, String> {
     // 实心的最上面一格：陆地是地面，水是水底。没有水底的水，画的时候垫在水面下一格。
     let ground = |p: Pos| match (island.get(p), beds.get(&p)) {
         (BaseCell::Ground { .. }, Some(&(bed, surface))) => Some((i32::from(bed), surface)),
@@ -535,11 +623,16 @@ fn blocks(
             .clamp(top - DEEPEST, top - 1);
         let mut runs = Runs::new();
         for y in (low..top).rev() {
-            let key = column
-                .blocks
-                .get(&y)
-                .map(|id| &palette[&id.to_string()].asset_key)
-                .filter(|key| !key.is_empty());
+            let named = column.blocks.get(&y);
+            let named = named.map(|id| (id, &palette[&id.to_string()].asset_key));
+            let key = match named.filter(|(_, key)| !key.is_empty()) {
+                Some((id, key)) if !is_asset_key(key) => {
+                    return Err(format!(
+                        "方块 {id} 的素材标识要写成“命名空间:名字”，只用小写字母、数字和 _ / -"
+                    ));
+                }
+                found => found.map(|(_, key)| key),
+            };
             let k = match key {
                 Some(key) => *index.entry(key.clone()).or_insert_with(|| {
                     out.keys.push(key.clone());
@@ -574,7 +667,9 @@ fn blocks(
             .collect();
         if fills.is_empty() {
             out.beds = beds;
-            return out;
+            // 先照旁边补完再删减：被丢掉的方块不能拿旁边的样子顶替。
+            out.keep_most_seen();
+            return Ok(out);
         }
         for (p, k) in fills {
             let mut runs = out.column(p).to_vec();

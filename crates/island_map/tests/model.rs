@@ -51,14 +51,15 @@ fn mesh(blocks: &Blocks, offset: [i32; 3]) -> (String, String) {
             faces += 1;
         }
     }
-    let block = |name: &str, kind: &str, natural: bool| json!({ "item_id": 1, "asset_key": format!("sample:{name}"), "kind": kind, "natural_ground": natural, "name_zh": name });
+    // 素材标识要是编辑器认的写法，见 `block_asset_keys_are_what_the_editor_reads`。
+    let block = |key: &str, name: &str, kind: &str, natural: bool| json!({ "item_id": 1, "asset_key": format!("sample:{key}"), "kind": kind, "natural_ground": natural, "name_zh": name });
     let meta = json!({
         "export": { "faces": faces, "origin_offset": offset },
         "block_palette": {
-            "1": block("草原草皮", "terrain", true),
-            "2": block("普通土", "terrain", true),
-            "3": block("海水", "liquid", false),
-            "4": block("方形砖", "build", false),
+            "1": block("grass", "草原草皮", "terrain", true),
+            "2": block("soil", "普通土", "terrain", true),
+            "3": block("sea", "海水", "liquid", false),
+            "4": block("brick", "方形砖", "build", false),
             "9": { "count": 1 },
         },
     });
@@ -164,10 +165,10 @@ fn the_bed_under_clear_water_is_kept_beside_the_surface() {
             .collect::<Vec<_>>()
     };
     // 水底的列从水底记起，朝着深坑露出的侧面也记；坑底只有最上面一格。
-    assert_eq!(named(1, 2), [("sample:草原草皮", 1), ("sample:普通土", 1)]);
-    assert_eq!(named(2, 2), [("sample:普通土", 1)]);
+    assert_eq!(named(1, 2), [("sample:grass", 1), ("sample:soil", 1)]);
+    assert_eq!(named(2, 2), [("sample:soil", 1)]);
     // 岸上的列不受影响。
-    assert_eq!(named(1, 1), [("sample:草原草皮", 1)]);
+    assert_eq!(named(1, 1), [("sample:grass", 1)]);
 
     let table = json!({ "7": { "asset_key": "sample:coral", "look": "coral" } }).to_string();
     let found = import_objects(&meta, &table, center, &island, &blocks).unwrap();
@@ -308,7 +309,7 @@ fn objects_stand_on_the_open_ground() {
     let (island, blocks, _) = import_model(&obj, &meta, "样本", center, &[]).unwrap();
     for x in 0..3 {
         let runs = blocks.column(Pos::new(x, 1));
-        assert_eq!(blocks.keys[runs[0].0 as usize], "sample:草原草皮");
+        assert_eq!(blocks.keys[runs[0].0 as usize], "sample:grass");
     }
     let found = import_objects(&meta, &table, center, &island, &blocks).unwrap();
     let list: Vec<_> = found
@@ -385,6 +386,155 @@ fn damaged_files_are_rejected() {
     assert!(load(&obj, "{}").is_err());
 }
 
+/// 编辑器认的素材标识：`命名空间:名字`，只有小写字母、数字、下划线，名字里还可以有 `/` 和 `-`。
+/// 与 packages/island-editor/src/core/assetPack.ts 的 `ASSET_KEY` 是同一条规则。
+fn editor_reads_key(key: &str) -> bool {
+    let word = |s: &str, more: &str| {
+        let ok = |c: char| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_';
+        !s.is_empty() && s.chars().all(|c| ok(c) || more.contains(c))
+    };
+    key.split_once(':')
+        .is_some_and(|(space, name)| word(space, "") && word(name, "/-"))
+}
+
+/// 一排各不相同的方块，第 i 列是 `ids[i]`。说明里每种方块的素材标识由 `key` 给出。
+fn row(ids: &[u32], key: impl Fn(u32) -> String) -> (String, String) {
+    let blocks: Blocks = (0..).zip(ids).map(|(x, &id)| ((x, 0, 0), id)).collect();
+    let (obj, meta) = mesh(&blocks, [0; 3]);
+    let mut meta: serde_json::Value = serde_json::from_str(&meta).unwrap();
+    let palette = ids.iter().map(|&id| {
+        let block = json!({ "item_id": id, "asset_key": key(id), "kind": "build", "natural_ground": false, "name_zh": "砖" });
+        (id.to_string(), block)
+    });
+    meta["block_palette"] = palette.collect::<serde_json::Map<_, _>>().into();
+    (obj, meta.to_string())
+}
+
+/// 编辑器最多认 128 种方块，多一种就整份文件都不读。超出时留下露出最多的 128 种，
+/// 其余的格记作不知道是什么，并且说出丢了哪些。
+/// 反例：130 种方块原样写出，编辑器打开就说“默认岛文件已损坏”。
+#[test]
+fn no_more_block_kinds_than_the_editor_reads() {
+    // 两种只露出一格的排在最前面，其余 128 种各露出两格：留下的不能是“先遇到的 128 种”。
+    let ids: Vec<u32> = [1000, 1001]
+        .into_iter()
+        .chain((0..128).flat_map(|i| [100 + i, 100 + i]))
+        .collect();
+    let key = |id: u32| format!("sample:kind_{id}");
+    let (obj, meta) = row(&ids, key);
+    let (island, blocks, _) = import_model(&obj, &meta, "样本", [0, 1, 0], &[]).unwrap();
+    assert_eq!(blocks.keys.len(), 128);
+    assert!(blocks.keys.iter().all(|k| editor_reads_key(k)));
+    assert!(!blocks.keys.contains(&key(1000)) && !blocks.keys.contains(&key(1001)));
+    assert_eq!(blocks.dropped, [key(1000), key(1001)]);
+    // 丢掉的格不照旁边的画，也不留着越界的下标。
+    assert_eq!(blocks.column(Pos::new(0, 0)), [(-1, 1)]);
+    assert_eq!(blocks.column(Pos::new(1, 0)), [(-1, 1)]);
+    for x in 2..ids.len() as i32 {
+        let &[(k, 1)] = blocks.column(Pos::new(x, 0)) else {
+            panic!("第 {x} 列");
+        };
+        assert_eq!(blocks.keys[k as usize], key(ids[x as usize]));
+    }
+    // 地形不受影响。
+    assert_eq!(island.get(Pos::new(0, 0)), ground(0, Surface::Other));
+    let text = blocks.to_json(&island, &ModelObjects::default());
+    let file: serde_json::Value = serde_json::from_str(&text).unwrap();
+    assert_eq!(file["layers"][1]["keys"].as_array().unwrap().len(), 128);
+
+    // 正好 128 种时一种也不丢。
+    let (obj, meta) = row(&ids[2..], key);
+    let (_, blocks, _) = import_model(&obj, &meta, "样本", [0, 1, 0], &[]).unwrap();
+    assert_eq!((blocks.keys.len(), blocks.dropped.len()), (128, 0));
+    assert!((0..256).all(|x| blocks.column(Pos::new(x, 0))[0].0 >= 0));
+}
+
+/// 写出去的方块素材标识得是编辑器读得进的，不然它整份文件都不读。
+/// 反例：带大写或汉字的标识原样写出，转换却说成功。
+#[test]
+fn block_asset_keys_are_what_the_editor_reads() {
+    for bad in [
+        "sample:Grass",
+        "sample:草皮",
+        "grass",
+        "sample:",
+        ":grass",
+        "a:b:c",
+        "sample:gr ass",
+    ] {
+        assert!(!editor_reads_key(bad), "{bad}");
+        let (obj, meta) = row(&[100, 101], |id| match id {
+            100 => bad.to_owned(),
+            _ => "sample:brick".to_owned(),
+        });
+        let failed = import_model(&obj, &meta, "样本", [0, 1, 0], &[]);
+        assert!(failed.is_err_and(|why| why.contains("素材标识")), "{bad}");
+    }
+    // 没有标识的方块照旧记作不知道是什么，说明里用不到的方块写错了也不管。
+    let (obj, meta) = row(&[100], |_| String::new());
+    let mut unused: serde_json::Value = serde_json::from_str(&meta).unwrap();
+    unused["block_palette"]["7"] = json!({ "item_id": 7, "asset_key": "Not Used" });
+    let (_, blocks, _) = import_model(&obj, &unused.to_string(), "样本", [0, 1, 0], &[]).unwrap();
+    assert!(blocks.keys.is_empty());
+    assert_eq!(blocks.column(Pos::new(0, 0)), [(-1, 1)]);
+}
+
+/// 物件的素材标识、大小和颜色也一样。对照表里没摆出来的种类写错了不管。
+/// 反例：大写的颜色 `#C4854C`、0 或 17 格宽的物件原样写出，编辑器打开就说“默认岛文件已损坏”。
+#[test]
+fn object_kinds_are_what_the_editor_reads() {
+    let (obj, meta) = mesh(&yard(), [0; 3]);
+    let mut meta: serde_json::Value = serde_json::from_str(&meta).unwrap();
+    meta["placed_objects"] =
+        json!([{ "variation": 7, "x": 1, "y": 3, "z": 1, "direction": "south" }]);
+    let meta = meta.to_string();
+    let center = [0, 3, 0];
+    let (island, blocks, _) = import_model(&obj, &meta, "样本", center, &[]).unwrap();
+    let load = |kind: serde_json::Value| {
+        let table = json!({ "7": kind, "8": { "asset_key": "Not Placed", "look": "x", "size": [0, 0, 0] } });
+        import_objects(&meta, &table.to_string(), center, &island, &blocks)
+    };
+    let kind = |patch: serde_json::Value| {
+        let mut kind = json!({ "asset_key": "sample:tree", "look": "bare-tree" });
+        kind.as_object_mut()
+            .unwrap()
+            .extend(patch.as_object().unwrap().clone());
+        kind
+    };
+    let mut passed = Vec::new();
+    for bad in [
+        json!({ "asset_key": "sample:Tree" }),
+        json!({ "asset_key": "树" }),
+        json!({ "size": [0, 1, 1] }),
+        json!({ "size": [1, 17, 1] }),
+        json!({ "size": [1, 1, 255] }),
+        json!({ "color": "red" }),
+        json!({ "color": "#c4854" }),
+        json!({ "color": "#c4854cff" }),
+        json!({ "color": "#c4854g" }),
+        json!({ "color": "c4854c0" }),
+    ] {
+        if load(kind(bad.clone())).is_ok() {
+            passed.push(bad.to_string());
+        }
+    }
+    assert_eq!(passed, [] as [String; 0], "这些该拒绝");
+    // 颜色不分大小写，写出去一律小写。
+    let found = load(kind(json!({ "size": [16, 1, 16], "color": "#C4854C" }))).unwrap();
+    assert_eq!(found.kinds[0].color.as_deref(), Some("#c4854c"));
+    assert!(blocks.to_json(&island, &found).contains("\"#c4854c\""));
+}
+
+/// 反例：坐标是 i32 的最小值时取绝对值会溢出，调试版直接崩，发布版当成合法坐标。
+#[test]
+fn a_vertex_at_the_far_end_of_the_range_is_rejected() {
+    let (obj, meta) = mesh(&yard(), [0; 3]);
+    let broken = obj.replacen("v 0 0 0", "v 0 0 -2147483648", 1);
+    assert_ne!(broken, obj);
+    let failed = std::panic::catch_unwind(|| import_model(&broken, &meta, "", [0; 3], &[]));
+    assert!(failed.expect("不能崩").is_err());
+}
+
 #[test]
 fn cliffs_record_the_blocks_seen_from_the_side() {
     // 一根柱子立在平地上：砖、土、砖，再往下是平地里的方块。
@@ -402,13 +552,9 @@ fn cliffs_record_the_blocks_seen_from_the_side() {
     };
     assert_eq!(
         named(2, 2),
-        [
-            ("sample:方形砖", 1),
-            ("sample:普通土", 2),
-            ("sample:方形砖", 1)
-        ]
+        [("sample:brick", 1), ("sample:soil", 2), ("sample:brick", 1)]
     );
-    assert_eq!(named(1, 3), [("sample:草原草皮", 1)]);
+    assert_eq!(named(1, 3), [("sample:grass", 1)]);
     assert_eq!(named(0, 0), []);
     // 旧的读法跳过这一层，露天层不变。
     let mut read =

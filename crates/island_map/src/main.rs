@@ -1,7 +1,7 @@
 //! 岛模型文件的小工具：导入场地、合并、看覆盖情况，以及把扫描总图转成默认岛。
 use island_map::{
-    BaseIsland, Date, Island, IslandMap, ModelObjects, Surface, export_field, import_field,
-    import_model, import_objects, import_survey, read_exclusions,
+    BaseIsland, Date, Island, IslandMap, MAX_BLOCK_KEYS, ModelObjects, Surface, export_field,
+    import_field, import_model, import_objects, import_survey, read_exclusions,
 };
 use std::{collections::BTreeMap, env, fs, process::ExitCode};
 
@@ -145,6 +145,14 @@ fn run(args: &[String]) -> Result<(), String> {
                 None => ModelObjects::default(),
             };
             write(out, blocks.to_json(&island, &objects))?;
+            if !blocks.dropped.is_empty() {
+                println!(
+                    "方块有 {} 种，编辑器最多认 {MAX_BLOCK_KEYS} 种：留下露出最多的，下面 {} 种的格没有贴图，地形不受影响\n  {}",
+                    blocks.keys.len() + blocks.dropped.len(),
+                    blocks.dropped.len(),
+                    blocks.dropped.join("\n  ")
+                );
+            }
             println!(
                 "物件 {} 件，另有 {} 件从上面看不见，没有记",
                 objects.placed.len(),
