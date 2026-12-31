@@ -126,6 +126,8 @@ export type SaveOutcome =
   | { status: "cancelled" }
   | { status: "failed"; failure: Failure };
 
+export type FileKind = "catalog" | "blueprint";
+
 /** 并入一份扫描结果后的变化，单位为格。 */
 export interface AddedCells {
   filled: number;
@@ -141,15 +143,15 @@ export type IslandOutcome =
   | { status: "cancelled" }
   | { status: "failed"; failure: Failure };
 
-/** 恢复上次内容的结果。目录要用 `getSnapshot` 取，素材包给出读取用的编号。 */
+/** 恢复上次内容的结果。目录和蓝图要用 `getSnapshot` 取，素材包给出读取用的编号。 */
 export interface Restored {
   /** 后端现在有没有打开的素材目录。 */
   catalog: boolean;
+  /** 后端现在有没有打开的蓝图。 */
+  blueprint: boolean;
   pack: number | null;
-  problems: { kind: "catalog" | "pack"; failure: Failure }[];
+  problems: { kind: FileKind | "pack"; failure: Failure }[];
 }
-
-export type FileKind = "catalog" | "blueprint";
 
 export type DeviceKind = "twinjoy" | "easycon" | "simulatedTwinjoy" | "simulatedEasycon";
 

@@ -1,0 +1,508 @@
+/* ---- 左下角：三枚票签 ---- */
+
+.pl-app-desk {
+  position: absolute;
+  bottom: 16px;
+  left: 16px;
+  z-index: 30;
+  display: flex;
+}
+.pl-app-desk-links {
+  display: flex;
+}
+.pl-app-ticket {
+  position: relative;
+  display: grid;
+  flex: none;
+  width: 128px;
+  height: 106.7px;
+}
+.pl-app-desk > .pl-app-ticket {
+  width: 160px;
+}
+.pl-app-ticket.pl-blank {
+  padding: 4px;
+}
+/* 打开的那枚抽高一点，信纸就从它后面出来。 */
+.pl-app-ticket.pl-stamp {
+  transition: translate 0.16s;
+}
+.pl-app-ticket.pl-stamp:has(.pl-app-ticket-face:hover) {
+  translate: 0 -3px;
+}
+.pl-app-ticket.pl-stamp[data-open] {
+  z-index: 1;
+  translate: 0 -7px;
+}
+.pl-app-ticket-face {
+  display: grid;
+  grid-template-rows: 1fr auto auto;
+  justify-items: start;
+  min-width: 0;
+  padding: 9px 3px 7px 10px;
+}
+.pl-app-ticket-face > b {
+  overflow: hidden;
+  max-width: 100%;
+  font-size: 15px;
+  line-height: 20px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.pl-app-ticket-face > small {
+  font-size: 12px;
+  line-height: 16px;
+  white-space: nowrap;
+}
+/* 还没贴的位置：指着或打开时，先看见要贴上来的那枚是什么颜色。 */
+.pl-app-ticket.pl-blank:is([data-open], :hover) {
+  background: var(--tone);
+  color: var(--on-tone);
+}
+.pl-app-ticket {
+  --tone: var(--pl-blue);
+  --on-tone: var(--pl-on-blue);
+}
+.pl-app-ticket[data-tone="lilac"] {
+  --tone: var(--pl-lilac);
+  --on-tone: var(--pl-on-spot);
+}
+.pl-app-ticket[data-tone="mint"] {
+  --tone: var(--pl-mint);
+  --on-tone: var(--pl-on-spot);
+}
+.pl-app-ticket-value {
+  display: flex;
+  align-items: baseline;
+  gap: 4px;
+  line-height: 1;
+}
+.pl-app-ticket-value i {
+  font-size: 13px;
+  font-weight: 700;
+}
+/* 盖戳的地方。圈里写着下一步时，点它就做；只是说明时，点它和点整枚一样。 */
+.pl-app-ticket-mark {
+  --_face: var(--tone);
+  position: absolute;
+  top: 8px;
+  right: 8px;
+  color: var(--on-tone);
+  pointer-events: none;
+}
+.pl-app-ticket.pl-blank:not([data-open], :hover) .pl-app-ticket-mark {
+  color: inherit;
+}
+/* 贴在上沿的一小条提醒，和顶上的字条是一种纸。 */
+.pl-app-ticket-note {
+  position: absolute;
+  bottom: calc(100% - 12px);
+  left: 7px;
+  padding: 1px 7px 1px 6px;
+  border-left: 5px solid var(--pl-yellow);
+  background: var(--pl-surface);
+  color: var(--pl-text);
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 18px;
+  white-space: nowrap;
+  -webkit-text-stroke: 0;
+  pointer-events: none;
+}
+/* 直接印在画面上的小字，外面留一圈白才看得清。 */
+:is(.pl-app-ticket.pl-blank:not([data-open]), .pl-app-pad.pl-blank):not(:hover),
+.pl-app-estop:disabled {
+  -webkit-text-stroke: 3px var(--pl-halo);
+  paint-order: stroke fill;
+}
+.pl-app-ticket-mark > button {
+  display: block;
+  border-radius: 50%;
+  pointer-events: auto;
+}
+.pl-app-ticket-mark > button:hover:not(:disabled) {
+  background: var(--pl-yellow);
+  color: var(--pl-on-spot);
+}
+.pl-app-ticket-mark > button:disabled {
+  opacity: 0.6;
+}
+
+/* 建造或看游戏时缩成一小排 */
+.pl-app-desk[data-small] .pl-app-ticket {
+  width: 96px;
+  height: 64px;
+}
+.pl-app-desk[data-small] > .pl-app-ticket {
+  width: 117.3px;
+}
+.pl-app-desk[data-small] .pl-app-ticket-face {
+  grid-template-rows: 1fr auto;
+  padding: 7px 7px 4px;
+}
+.pl-app-desk[data-small] .pl-app-ticket.pl-blank .pl-app-ticket-face {
+  padding: 7px 8px 6px;
+}
+.pl-app-desk[data-small] .pl-app-ticket-face > b {
+  font-size: 12px;
+  line-height: 16px;
+}
+.pl-app-desk[data-small] .pl-app-ticket-face > small {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+.pl-app-desk[data-small] .pl-app-ticket-face .pl-icon {
+  width: 22px;
+  height: 22px;
+}
+.pl-app-desk[data-small] .pl-app-ticket-value i {
+  font-size: 12px;
+}
+.pl-app-desk[data-small] .pl-app-ticket-mark {
+  top: 11px;
+  right: 10px;
+}
+.pl-app-desk[data-small] .pl-unmarked {
+  font-size: 12px;
+}
+.pl-app-ticket-word {
+  display: none;
+  align-self: center;
+  font-size: 17px;
+  font-weight: 700;
+  line-height: 1;
+}
+
+/* ---- 右下角：手柄和急停，永远在最上层 ----
+   占的地方变了，src-tauri/src/placement.rs 里的 HAND 也要跟着改。 */
+
+.pl-app-hand {
+  position: absolute;
+  right: 16px;
+  bottom: 16px;
+  z-index: 90;
+  display: flex;
+  flex-direction: row-reverse;
+  align-items: flex-end;
+  /* 离急停远一点，不会按错。 */
+  gap: 28px;
+}
+.pl-app-hand-pad {
+  position: relative;
+}
+.pl-app-hand-pad[inert] {
+  opacity: 0.4;
+}
+.pl-app-pad {
+  display: grid;
+  width: 96px;
+  height: 64px;
+  font-size: 13px;
+  font-weight: 700;
+  line-height: 1.25;
+}
+.pl-app-pad > span {
+  display: grid;
+  align-content: center;
+  justify-items: center;
+}
+.pl-app-pad .pl-face[data-tone="blue"] {
+  color: var(--pl-mint);
+}
+.pl-app-pad.pl-blank:hover {
+  background: var(--pl-mint);
+  color: var(--pl-on-spot);
+}
+.pl-app-hand-slip {
+  position: absolute;
+  right: 0;
+  bottom: calc(100% + 12px);
+  width: 260px;
+  padding: 12px 14px;
+  background: var(--pl-surface);
+  color: var(--pl-text);
+  font-size: 13px;
+  filter: drop-shadow(0 1px 0 rgb(var(--pl-drop) / 30%)) drop-shadow(0 8px 14px rgb(var(--pl-drop) / 28%));
+}
+.pl-app-hand-slip p {
+  margin: 2px 0 8px;
+}
+.pl-app-estop {
+  position: relative;
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  width: 76px;
+  height: 76px;
+  color: #ffffff;
+  font-size: 12px;
+  line-height: 14px;
+  filter: drop-shadow(0 1px 0 rgb(var(--pl-drop) / 40%)) drop-shadow(0 3px 5px rgb(var(--pl-drop) / 35%));
+}
+/* 一直到窗口的角上都算，把鼠标甩到角落也按得到。 */
+.pl-app-estop::before {
+  position: absolute;
+  inset: 0 -16px -16px -8px;
+  content: "";
+}
+.pl-app-estop svg {
+  position: absolute;
+  inset: 0;
+  overflow: visible;
+  width: 76px;
+  height: 76px;
+}
+/* 焦点框也是八角的。 */
+.pl-app-estop:focus-visible {
+  outline: none;
+  box-shadow: none;
+}
+.pl-app-estop-focus {
+  display: none;
+  fill: var(--pl-print);
+  stroke: var(--pl-halo);
+  stroke-width: 3;
+}
+.pl-app-estop:focus-visible .pl-app-estop-focus {
+  display: inline;
+}
+.pl-app-estop :is(strong, span) {
+  position: relative;
+}
+.pl-app-estop strong {
+  font-size: 21px;
+  line-height: 23px;
+}
+.pl-app-estop-rim {
+  fill: #ffffff;
+}
+.pl-app-estop-face {
+  fill: var(--pl-stop);
+}
+/* 按住 Esc 时，黄圈在一秒里合拢。 */
+.pl-app-estop-hold {
+  fill: none;
+  stroke: var(--pl-yellow);
+  stroke-dasharray: 100;
+  stroke-dashoffset: 100;
+  stroke-width: 5;
+}
+.pl-app-estop[data-holding] .pl-app-estop-hold {
+  animation: pl-app-hold 1s linear forwards;
+}
+@keyframes pl-app-hold {
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+/* 系统要求减少动态效果时，还要看得出按了多久，所以不去掉，改成一格一格地走。 */
+@media (prefers-reduced-motion: reduce) {
+  .pl-app-estop[data-holding] .pl-app-estop-hold {
+    animation: pl-app-hold 1s steps(5, end) forwards !important;
+  }
+}
+/* 只缩图案，不缩按钮。能点的范围跟着缩，紧接着点在边上的那一下就落空了。 */
+.pl-app-estop:active:not(:disabled) > * {
+  scale: 0.94;
+}
+.pl-app-estop:disabled {
+  color: var(--pl-print);
+  filter: none;
+}
+.pl-app-estop:disabled :is(.pl-app-estop-rim, .pl-app-estop-hold) {
+  display: none;
+}
+.pl-app-estop:disabled .pl-app-estop-face {
+  fill: none;
+  stroke: currentColor;
+  stroke-dasharray: 0.1 5.24;
+  stroke-linecap: round;
+  stroke-width: 3;
+}
+
+/* 游戏铺满时，这一带一半是白边一半是海，没贴的位置自带一块纸底。还没有画面时，四周都是海，不用垫。 */
+[data-lead="game"]:not(:has(.pl-app-slot)) {
+  & :is(.pl-app-ticket.pl-blank, .pl-app-pad.pl-blank):not(:hover, [data-open]) {
+    border-color: var(--pl-on-spot);
+    background: var(--pl-edge);
+    color: var(--pl-on-spot);
+    -webkit-text-stroke: 0;
+  }
+  & .pl-app-estop:disabled {
+    color: var(--pl-on-spot);
+    -webkit-text-stroke: 0;
+  }
+  & .pl-app-estop:disabled .pl-app-estop-face {
+    fill: var(--pl-edge);
+  }
+}
+
+/* ---- 顶上的字条 ---- */
+
+/* 排在小图左边，不挡左上角的岛名和说明。 */
+.pl-app-slips {
+  /* 小图下面从哪里起有空。 */
+  --under: calc(var(--shot) * 9 / 16 + 68px);
+  position: absolute;
+  top: 16px;
+  right: calc(var(--card) + 32px);
+  z-index: 85;
+  display: grid;
+  justify-items: end;
+  gap: 8px;
+  width: clamp(240px, 100vw - var(--card) - 290px, 340px);
+  pointer-events: none;
+}
+/* 游戏做主角时小图是岛，画幅和窗口一样，按它最高的时候算。 */
+[data-lead="game"] > .pl-app-slips {
+  --under: calc(27vh + 68px);
+}
+/* 窄窗口左右都没有地方，排到小图下面。急停之后要看游戏画面，不能盖住它。 */
+@media (max-width: 759px) {
+  .pl-app-slips {
+    top: var(--under);
+    right: 16px;
+    width: min(360px, 100vw - 32px);
+  }
+  /* 信纸有长有短，只有底边的位置是定的，所以靠着急停往上排。 */
+  .pl-app:has(.pl-app-letter) .pl-app-slips {
+    top: auto;
+    bottom: 100px;
+  }
+}
+/* 小图左边让信纸占了，也排到小图下面，信纸上的「收起」才点得到。 */
+@media (min-width: 760px) and (max-width: 1039px) {
+  .pl-app:has(.pl-app-letter) .pl-app-slips {
+    top: var(--under);
+    right: 16px;
+    width: var(--card);
+  }
+}
+@media (min-width: 1200px) {
+  .pl-app:has(.pl-app-letter[data-wide]) .pl-app-slips {
+    top: var(--under);
+    right: 16px;
+    width: var(--card);
+  }
+}
+.pl-app-stop-result {
+  display: grid;
+  justify-items: end;
+  gap: 8px;
+  width: 100%;
+}
+.pl-app-slip {
+  --mark: var(--pl-text);
+  display: flex;
+  align-items: flex-start;
+  gap: 14px;
+  padding: 12px 14px 12px 18px;
+  background:
+    linear-gradient(var(--mark), var(--mark)) 0 0 / 6px 100% no-repeat,
+    var(--pl-surface);
+  color: var(--pl-text);
+  line-height: 1.55;
+  text-wrap: pretty;
+  filter: drop-shadow(0 1px 0 rgb(var(--pl-drop) / 30%)) drop-shadow(0 8px 14px rgb(var(--pl-drop) / 28%));
+  pointer-events: auto;
+}
+.pl-app-slip strong {
+  display: block;
+  font-size: 16px;
+  line-height: 1.4;
+}
+.pl-app-slip[data-result="firmwareProcessed"] {
+  --mark: var(--pl-ok);
+}
+.pl-app-slip[data-result="hostWritten"] {
+  --mark: var(--pl-yellow);
+}
+.pl-app-slip[data-result="unconfirmed"] {
+  --mark: var(--pl-danger);
+  outline: 2px solid var(--pl-danger);
+}
+.pl-app-slip > button {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 30px;
+  height: 28px;
+}
+.pl-app-slip > button:hover {
+  background: var(--pl-yellow);
+  color: var(--pl-on-spot);
+}
+.pl-app-slip[data-folded] {
+  align-items: center;
+  padding-block: 5px;
+}
+.pl-app-slip[data-folded] strong {
+  font-size: 14px;
+}
+
+/* ---- 询问没保存的改动。盖住整个桌面，但盖不住右下角 ---- */
+
+.pl-app-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 80;
+  display: grid;
+  place-items: center;
+  overflow: auto;
+  padding: 16px 16px 108px;
+  background: rgb(var(--pl-drop) / 45%);
+}
+.pl-app-ask {
+  width: min(420px, 100%);
+}
+.pl-app-ask h2 {
+  font-size: 22px;
+  line-height: 1.3;
+}
+.pl-app-ask .pl-fold:last-child {
+  display: grid;
+  gap: 14px;
+}
+/* 窄窗口里字条排在中间，会盖住询问里的按钮。两样一上一下分开。 */
+@media (max-width: 759px) {
+  .pl-app-overlay {
+    place-items: end center;
+  }
+  .pl-app:has(.pl-app-overlay) .pl-app-slips {
+    top: 16px;
+    bottom: auto;
+  }
+}
+
+/* 最窄的窗口里放不下图标和邮戳，只留状态和名字，给右下角让路。 */
+@media (max-width: 559px) {
+  .pl-app-desk[data-small] .pl-app-ticket {
+    width: 64px;
+  }
+  .pl-app-desk[data-small] > .pl-app-ticket {
+    width: 74.7px;
+  }
+  .pl-app-desk[data-small] .pl-app-ticket-mark {
+    display: none;
+  }
+  .pl-app-desk[data-small] .pl-app-ticket-face .pl-icon {
+    display: none;
+  }
+  .pl-app-ticket-word {
+    display: block;
+  }
+  .pl-app-hand {
+    gap: 8px;
+  }
+  .pl-app-pad {
+    width: 64px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .pl-app-ticket.pl-stamp {
+    transition: none;
+  }
+}

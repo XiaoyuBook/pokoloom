@@ -5,7 +5,7 @@ import {
   Mesh,
   type ShaderMaterial,
 } from "three";
-import { type SessionState, contains, fromBox, vec } from "../core";
+import { SURVEY, type SessionState, contains, fromBox, vec } from "../core";
 import { CELL, layerMaterial } from "./materials";
 
 /** 工作层所在的平面：按层放置时的格线，以及这一层的现场状态和区域。 */
@@ -46,7 +46,12 @@ export class LayerPlane {
       for (let x = 0; x < width; x++) {
         const at = (z * width + x) * 4;
         const box = { min: vec(plot.x + x, layer, plot.z + z), size: vec(1, 1, 1) };
-        if (site) data[at] = CELL[site.at(box.min)];
+        if (site) {
+          const state = site.at(box.min);
+          // 默认岛的地面上已经有圆点。贴着地面放时再把它上方画满斜线，什么都看不清。
+          const plain = snap === "surface" && state === "unknown" && plan.terrain.surveyAt(box.min.x - min.x, box.min.z - min.z) === SURVEY.preset;
+          if (!plain) data[at] = CELL[state];
+        }
         if (zones.length > 0) data[at + 1] = zones.find((q) => contains(q.box, box))?.kind ?? 0;
       }
     }

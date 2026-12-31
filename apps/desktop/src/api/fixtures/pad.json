@@ -8,6 +8,7 @@
     },
     "notice": null,
     "open": true,
+    "stopping": false,
     "version": 0
   },
   "away": {
@@ -19,6 +20,7 @@
     },
     "notice": "away",
     "open": true,
+    "stopping": false,
     "version": 0
   },
   "closed": {
@@ -30,6 +32,7 @@
     },
     "notice": null,
     "open": false,
+    "stopping": false,
     "version": 0
   },
   "elevated": {
@@ -41,6 +44,7 @@
     },
     "notice": "elevated",
     "open": true,
+    "stopping": false,
     "version": 0
   },
   "keys": {
@@ -52,6 +56,7 @@
     },
     "notice": null,
     "open": true,
+    "stopping": false,
     "version": 0
   },
   "lost": {
@@ -63,6 +68,19 @@
     },
     "notice": "lost",
     "open": true,
+    "stopping": false,
+    "version": 0
+  },
+  "stopping": {
+    "beat": 0,
+    "grab": "paused",
+    "moved": {
+      "x": 120,
+      "y": -45
+    },
+    "notice": null,
+    "open": true,
+    "stopping": true,
     "version": 0
   }
 }

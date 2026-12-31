@@ -1,5 +1,5 @@
 import { useMemo, useRef } from "react";
-import { type EditorSession, SURVEY, surveyCount } from "../core";
+import { type EditorSession, SURVEY, type Terrain, surveyCount } from "../core";
 import { changeSpots, markSpots } from "../render/world/SurveyMarks";
 import { useSession } from "./useSession";
 
@@ -35,8 +35,8 @@ export function SurveyLegend({
     onVisit(min.x + spot.x + 0.5, min.z + spot.z + 0.5);
   };
   return (
-    <div className="pl-group pl-survey pl-num" role="group" aria-label="勘测状态">
-      <span className="pl-survey-scope">{plot && session.hasOverview ? "这块地" : "全岛"}</span>
+    <div className="pl-survey pl-printed pl-num" role="group" aria-label="勘测状态">
+      <span>{plot && session.hasOverview ? "这附近" : "全岛"}</span>
       {terrain.survey?.includes(SURVEY.preset) && (
         <span title="随软件带的初始地形，大家一样。你岛上是不是还这样，没有核实过">
           <i className="pl-swatch pl-swatch-preset" />
@@ -64,7 +64,6 @@ export function SurveyLegend({
       {spots.length > 0 && (
         <button
           type="button"
-          className="pl-button"
           title={`全岛共有 ${spots.length} 处矛盾，逐处去看`}
           onClick={() => visitNext(spots, next)}
         >
@@ -74,7 +73,6 @@ export function SurveyLegend({
       {changes.length > 0 && (
         <button
           type="button"
-          className="pl-button"
           title={`全岛有 ${terrain.changes.length} 格与初始地形不同，逐处去看`}
           onClick={() => visitNext(changes, nextChange)}
         >
@@ -83,4 +81,26 @@ export function SurveyLegend({
       )}
     </div>
   );
+}
+
+const SOURCES: Record<number, string> = {
+  [SURVEY.clear]: "本人扫描",
+  [SURVEY.edited]: "本人改过",
+  [SURVEY.preset]: "默认，没有核实过",
+  [SURVEY.unknown]: "未知",
+  [SURVEY.conflict]: "本人扫描，前后矛盾",
+  [SURVEY.outside]: "默认，不属于岛",
+};
+/** 这一列的数据从哪来。没有勘测数据的地形返回 null。 */
+export function sourceText(terrain: Terrain, x: number, z: number): string | null {
+  if (!terrain.survey || !terrain.inside(x, z)) return null;
+  const changed = terrain.changes.some((c) => c.x === x && c.z === z);
+  return `来源：${SOURCES[terrain.surveyAt(x, z)]}${changed ? "，与默认不同" : ""}`;
+}
+
+/** 这片地形能信到什么程度。 */
+export function trustText({ survey, name }: Terrain): string {
+  if (survey?.includes(SURVEY.preset)) return "带圆点的是初始地形，没有核实过你岛上是不是还这样；带条纹的是未知";
+  if (survey) return "地形来自扫描，只代表扫的那一刻；带条纹的是未知，带叉的是矛盾";
+  return name ? "地形是示意的，不是你岛上的实际地形" : "地面是空白的，不代表实际地形";
 }

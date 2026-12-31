@@ -382,22 +382,64 @@ fn a_pack_is_replaced_and_remembered_only_after_it_is_kept() {
     assert_eq!(manifest(&restarted, pack).unwrap(), "甲".as_bytes());
 }
 
+/// 保存到选好的位置。没有连接设备时使用。
+struct Saves(PathBuf);
+impl Dialogs for Saves {
+    fn pick_json(&self, _: &str) -> Result<Option<PathBuf>, String> {
+        Ok(None)
+    }
+    fn save_json(&self, _: &str, _: &str) -> Result<Option<PathBuf>, String> {
+        Ok(Some(self.0.clone()))
+    }
+    fn pick_folder(&self, _: &str) -> Result<Option<PathBuf>, String> {
+        Ok(None)
+    }
+}
+fn plan(shell: &Shell) -> Option<String> {
+    shell.workspace().view().blueprint.map(|b| b.file_name)
+}
+
+/// 打开软件，看到的就是上次的岛：最后打开或保存的那张蓝图，连同它的目录。
 #[test]
-fn an_opened_catalog_is_remembered_and_a_blueprint_is_not() {
+fn the_last_catalog_and_plan_come_back_after_a_restart() {
     let (rig, files) = (Rig::<SimLink>::new(), Files::new());
     let shell = files.start(&rig);
     let opened = shell.open_catalog(&Picks(files.at("目录.json"))).unwrap();
     assert_eq!(json(opened)["status"], "opened");
-    shell.open_blueprint(&Picks(repo(BLUEPRINT))).unwrap();
     // 打不开的不会取代记住的那一份。
     let failed = shell.open_catalog(&Picks(repo(BLUEPRINT))).unwrap();
     assert_eq!(json(failed)["status"], "failed");
+    let restored = files.start(&rig).restore_recent();
+    assert!(restored.catalog && !restored.blueprint && restored.problems.is_empty());
 
-    let restarted = files.start(&rig);
-    let restored = restarted.restore_recent();
-    assert!(restored.catalog && restored.problems.is_empty());
-    assert_eq!(catalog(&restarted).as_deref(), Some("目录.json"));
-    assert!(restarted.workspace().view().blueprint.is_none());
+    fs::copy(repo(BLUEPRINT), files.at("我的岛.json")).unwrap();
+    shell
+        .open_blueprint(&Picks(files.at("我的岛.json")))
+        .unwrap();
+    let failed = shell.open_blueprint(&Picks(files.at("没有.json"))).unwrap();
+    assert_eq!(json(failed)["status"], "failed");
+    let last = |expected: &str| {
+        let restarted = files.start(&rig);
+        let restored = restarted.restore_recent();
+        assert!(restored.catalog && restored.blueprint);
+        assert!(restored.problems.is_empty());
+        assert_eq!(catalog(&restarted).as_deref(), Some("目录.json"));
+        assert_eq!(plan(&restarted).as_deref(), Some(expected));
+    };
+    last("我的岛.json");
+
+    let text = fs::read_to_string(files.at("我的岛.json")).unwrap();
+    let cancelled = shell.save_blueprint(&Picks(files.at("没存")), &text);
+    assert_eq!(json(cancelled.unwrap())["status"], "cancelled");
+    last("我的岛.json");
+    let saved = shell.save_blueprint(&Saves(files.at("新家.json")), &text);
+    assert_eq!(json(saved.unwrap())["status"], "saved");
+    last("新家.json");
+
+    // 新建的还没有文件，没保存就退出时，下次仍回到上次保存的岛。
+    let snapshot = shell.close_blueprint();
+    assert!(snapshot.workspace.blueprint.is_none());
+    last("新家.json");
 }
 
 /// 停用后旧编号都读不到，之后的编号也不会与它们相同；下次启动不再读取。
@@ -498,9 +540,10 @@ fn file_operations_never_deadlock() {
     let (rig, files) = (Rig::<SimLink>::new(), Files::new());
     let shell = files.start(&rig);
     type Work = fn(&Shell, &Files);
-    let works: [Work; 6] = [
+    let works: [Work; 7] = [
         |shell, files| drop(shell.open_catalog(&Picks(files.at("目录.json")))),
         |shell, _| drop(shell.open_blueprint(&Picks(repo(BLUEPRINT)))),
+        |shell, _| drop(shell.close_blueprint()),
         |shell, files| {
             if let Ok(Some(id)) = shell.open_asset_pack(&Picks(files.at("甲"))) {
                 let _ = shell.keep_asset_pack(id);
@@ -1332,6 +1375,28 @@ fn the_window_keeps_browser_shortcuts_off() {
     for window in config["app"]["windows"].as_array().unwrap() {
         assert_eq!(window["browserAcceleratorKeys"], false);
     }
+}
+
+/// 1366×768 或放大到 150% 的笔记本上，默认大小的窗口比屏幕还高，右下角的急停会落在屏幕外面。
+#[test]
+fn the_main_window_opens_inside_the_screen() {
+    let config = Path::new(env!("CARGO_MANIFEST_DIR")).join("tauri.conf.json");
+    let config: Value = serde_json::from_str(&fs::read_to_string(config).unwrap()).unwrap();
+    let main = &config["app"]["windows"][0];
+    assert_eq!(main["label"], "main");
+    assert_eq!(main["center"], true);
+    // 标题栏按 100% 估高，放大时会估矮，留出的高度就是补这一段的。
+    assert!(main["preventOverflow"]["height"].as_u64().unwrap() >= 32);
+}
+
+/// 悬浮窗总在最前面。打开时会避开急停，主窗口后来挪到它底下时，也要让开。
+#[test]
+fn the_pad_gives_way_when_the_main_window_moves() {
+    let main = source("src/main.rs");
+    let moved = "(MAIN, WindowEvent::Moved(_) | WindowEvent::Resized(_)) => {";
+    let (_, handler) = main.split_once(moved).unwrap();
+    let (handler, _) = handler.split_once("(PAD,").unwrap();
+    assert!(handler.contains("uncover_hand(window.app_handle())"));
 }
 
 /// PR #43 P1 最小反例（TwinJoy 与伊机控双路径）：关窗完成松键后、等待采集释放期间，

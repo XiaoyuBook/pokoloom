@@ -5,6 +5,7 @@ import {
   cubeFaces,
   dominantColor,
   iconOutline,
+  isBlock,
   isUnit,
   plantColors,
   vividColor,
@@ -15,6 +16,7 @@ import { chamferBox } from "./chamferBox";
 import { type AssetPack, fitModel } from "./packLoader";
 import {
   LEAFY,
+  LUMINOUS,
   type Shape,
   VIVID,
   buildShape,
@@ -26,6 +28,7 @@ import {
 } from "./shapes";
 import { SKIN_SIDE, type Skins } from "./Skins";
 import { STANDEE_MARGIN, standee, standeeSkin } from "./standee";
+import { type Lamp, lampAtop, lampIn } from "./world/lamps";
 import { type Ghost, dressed } from "./world/propMaterial";
 import type { Stage } from "./world/stage";
 
@@ -41,6 +44,8 @@ export interface Look {
   readonly accent: Color;
   /** 图标贴图的层号加一，0 表示没有。 */
   readonly skin: number;
+  /** 夜里从哪里发光、照多远，不发光时为 null。 */
+  readonly lamp: Lamp | null;
   /** 涂装能不能盖住贴图。立牌的图案不能盖。 */
   readonly paintable: boolean;
   /** 是否依赖默认形体缓存（可在低面数/高面数模式之间切换）。 */
@@ -64,6 +69,7 @@ export class Looks {
   readonly #tools: Tools;
   readonly #looks = new Map<string, Look>();
   readonly #shapes = new Map<string, BufferGeometry>();
+  readonly #lamps = new WeakMap<BufferGeometry, Lamp | null>();
   readonly #icons: Arrivals<{ pixels: Pixels; color: Color | null }>;
   readonly #placeables = new Map<string, Placeable>();
   /** 当前素材包里已写入贴图阵列的方块图标层号，切换高低面数时复用而不重复占槽。 */
@@ -167,7 +173,7 @@ export class Looks {
       const { leaf, bloom } = plantColors(pixels);
       return this.#plain(p, shape, leaf ? new Color(leaf) : color, bloom ? new Color(bloom) : undefined);
     }
-    const faces = isUnit(p) || p.category === "方块" ? cubeFaces(pixels, SKIN_SIDE) : null;
+    const faces = isUnit(p) || isBlock(p) ? cubeFaces(pixels, SKIN_SIDE) : null;
     if (faces) {
       let layer: number | null = this.#skinLayers.get(p.assetKey) ?? null;
       if (layer === null) {
@@ -186,7 +192,8 @@ export class Looks {
         const geometry = standee(outline, pixels, p.size, shape.mount);
         this.#owned.push(geometry);
         const look = this.#shaped(`standee:${p.id}`, geometry, color, WHITE);
-        return { ...look, skin: layer + 1, paintable: false };
+        const lamp = LUMINOUS.has(shape.kind) ? lampAtop(p.size) : null;
+        return { ...look, lamp, skin: layer + 1, paintable: false };
       }
     }
     return this.#plain(p, shape, color);
@@ -211,8 +218,14 @@ export class Looks {
       color,
       accent,
       skin: 0,
+      lamp: this.#lampIn(geometry),
       paintable: true,
     };
+  }
+  #lampIn(geometry: BufferGeometry): Lamp | null {
+    let lamp = this.#lamps.get(geometry);
+    if (lamp === undefined) this.#lamps.set(geometry, (lamp = lampIn(geometry)));
+    return lamp;
   }
   /** 素材包自带材质的外观。 */
   #dress(key: string, parts: readonly MeshPart[], color: Color | null): Look {
@@ -231,6 +244,7 @@ export class Looks {
       color: color ?? WHITE,
       accent: WHITE,
       skin: 0,
+      lamp: null,
       paintable: true,
     };
   }

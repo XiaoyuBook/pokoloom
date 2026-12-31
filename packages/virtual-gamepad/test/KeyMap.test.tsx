@@ -76,6 +76,22 @@ describe("改键位", () => {
     expect(settings.keys.gamepad).toMatchObject({ a: "KeyK", x: "KeyI" });
   });
 
+  it("正在问要不要抢过来时，按 Esc 只收回这个问题，外面的信纸不会跟着收走", () => {
+    show();
+    fireEvent.click(key("a"));
+    type("KeyK");
+    const outside = vi.fn();
+    document.body.addEventListener("keydown", outside);
+    const press = (init: KeyboardEventInit) => fireEvent.keyDown(document.activeElement!, init);
+    press({ key: "Tab", code: "Tab" });
+    expect(outside).toHaveBeenCalledTimes(1);
+    press({ key: "Escape", code: "Escape" });
+    document.body.removeEventListener("keydown", outside);
+    expect(outside).toHaveBeenCalledTimes(1);
+    expect(says()).toMatch(/^点手柄上的键/);
+    expect(settings).toEqual(DEFAULT_SETTINGS);
+  });
+
   it("留给电脑的键不接受，可以接着换一个", () => {
     show();
     fireEvent.click(key("a"));
@@ -182,6 +198,19 @@ describe("显示", () => {
     const { buttons } = MOCK_EASYCON.capabilities;
     for (const name of CONTROLLER_BUTTONS) expect(key(name).disabled).toBe(!buttons.includes(name));
     expect(key("c").title).toMatch(/普通手柄，没有这些按键/);
+  });
+
+  // 摇杆帽上的标签在正中间，窄的时候「左 Shift」会盖住两旁的 A 和 D。
+  it("按下摇杆用的键名字长时，推左推右的标签往两边让", () => {
+    show();
+    const aside = () =>
+      (["leftStickLeft", "leftStickRight", "rightStickLeft", "rightStickRight"] as const).map((action) =>
+        Math.sign(Number(key(action).style.getPropertyValue("--tag-x"))),
+      );
+    expect(aside()).toEqual([0, 0, 0, 0]);
+    fireEvent.click(key("ls"));
+    type("ShiftLeft");
+    expect(aside()).toEqual([-1, 1, 0, 0]);
   });
 
   it("只在用鼠标时才有鼠标的设置和 Tab 的说明", () => {

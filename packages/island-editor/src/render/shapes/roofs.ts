@@ -1,6 +1,6 @@
 import { type BufferGeometry, Color, Vector3 } from "three";
 import { type Finish, facets, sheet, slice, tube } from "../world/sculpt";
-import { type Builder, CREAM, DARK, GLASS, Model, PALE, type Roofing, type Size, fixed, main } from "./model";
+import { type Builder, CREAM, DARK, Model, PALE, PANE, type Roofing, type Size, fixed, main } from "./model";
 
 // 屋顶：斜面、外角、内角、平顶和屋脊，表面铺着一片片的瓦。
 
@@ -219,7 +219,7 @@ export const ROOFS = {
     const y = (s: number) => 0.12 + s * (h - 0.2);
     const m = new Model().add(lean(size, [y(1), y(1), y(0), y(0)]));
     const at = (x: number, s: number, up: number) => new Vector3(x * w, y(s) + up, (0.5 - s) * d);
-    m.add(facets([[at(-0.38, 0.12, 0.012), at(0.38, 0.12, 0.012), at(0.38, 0.88, 0.012), at(-0.38, 0.88, 0.012)]]), GLASS);
+    m.add(facets([[at(-0.38, 0.12, 0.012), at(0.38, 0.12, 0.012), at(0.38, 0.88, 0.012), at(-0.38, 0.88, 0.012)]]), PANE);
     for (const [a, b] of [
       [at(-0.42, 0.06, 0.02), at(-0.42, 0.94, 0.02)], [at(0.42, 0.06, 0.02), at(0.42, 0.94, 0.02)],
       [at(-0.42, 0.06, 0.02), at(0.42, 0.06, 0.02)], [at(-0.42, 0.94, 0.02), at(0.42, 0.94, 0.02)],

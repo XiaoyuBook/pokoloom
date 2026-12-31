@@ -12,7 +12,7 @@ use pokoloom_desktop::error_codes::{self, DesktopIssueCode};
 use pokoloom_desktop::gamepad::{DeviceKind, Mode, Release, SystemBackend, View};
 use pokoloom_desktop::island::IslandOutcome;
 use pokoloom_desktop::pad::{self, Grab, Notice, Pad, PadView, SystemSource};
-use pokoloom_desktop::placement::{Screen, place};
+use pokoloom_desktop::placement::{Area, covers_hand, place};
 use pokoloom_desktop::shell::{Closing, Dialogs, Restored, Shell, Warning};
 use pokoloom_desktop::view::Snapshot;
 use pokoloom_desktop::workspace::{OpenOutcome, SaveOutcome};
@@ -88,7 +88,7 @@ impl Dialogs for SystemDialogs {
     }
 }
 
-/// 恢复上次的素材目录和素材包，与 `get_snapshot` 分开，慢的时候不挡住界面。
+/// 恢复上次的素材目录、蓝图和素材包，与 `get_snapshot` 分开，慢的时候不挡住界面。
 #[tauri::command]
 async fn restore_recent(shell: State<'_, Shared>) -> Result<Restored, String> {
     let shell = Shared::clone(&shell);
@@ -127,12 +127,7 @@ async fn open_blueprint(
 #[tauri::command]
 async fn close_blueprint(shell: State<'_, Shared>) -> Result<Snapshot, String> {
     let shell = Shared::clone(&shell);
-    blocking(move || {
-        let mut workspace = shell.workspace();
-        workspace.close_blueprint();
-        workspace.snapshot()
-    })
-    .await
+    blocking(move || shell.close_blueprint()).await
 }
 
 #[tauri::command]
@@ -312,9 +307,13 @@ async fn pad_open(
     if app.get_webview_window(PAD).is_some() {
         return Ok(());
     }
-    open_pad_window(&app, size, place).map_err(|error| {
-        eprintln!("打不开悬浮窗：{error}");
+    let opened = open_pad_window(&app, size, place);
+    // 窗口还没建好，用户就又关掉了：关闭时找不到窗口，要在这里补上。
+    if opened.is_err() || !pad.state().open {
         close_pad(&app);
+    }
+    opened.map_err(|error| {
+        eprintln!("打不开悬浮窗：{error}");
         "pad_window_failed".into()
     })
 }
@@ -359,24 +358,41 @@ fn pad_place(app: AppHandle, size: (f64, f64), reset: bool) -> Result<(), String
     };
     moved().map_err(|e| e.to_string())
 }
-/// 拖动悬浮窗：`start` 为真时记下起点，之后每次移到光标现在的位置。
+/// 拖动悬浮窗：`start` 为真时记下起点，之后每次移到光标现在的位置，并回答挪到了哪里。
 /// 不用系统的拖动，那个只认左键。
+/// 页面只把这里回答的位置当作用户拖到的地方记住；窗口自己让位时不经过这里。
 #[tauri::command]
-fn pad_drag(window: WebviewWindow, from: State<'_, DragStart>, start: bool) -> Result<(), String> {
+fn pad_drag(
+    window: WebviewWindow,
+    from: State<'_, DragStart>,
+    start: bool,
+) -> Result<Option<(i32, i32)>, String> {
     let mut from = from.0.lock().unwrap_or_else(PoisonError::into_inner);
     let mut drag = || {
         let cursor = window.cursor_position()?;
         if start {
             *from = Some((cursor, window.outer_position()?));
-        } else if let Some((grabbed, at)) = *from {
-            window.set_position(PhysicalPosition::new(
-                at.x + (cursor.x - grabbed.x).round() as i32,
-                at.y + (cursor.y - grabbed.y).round() as i32,
-            ))?;
+            return Ok(None);
         }
-        tauri::Result::Ok(())
+        let Some((grabbed, at)) = *from else {
+            return Ok(None);
+        };
+        let to = dragged_to(at, grabbed, cursor);
+        window.set_position(PhysicalPosition::new(to.0, to.1))?;
+        tauri::Result::Ok(Some(to))
     };
     drag().map_err(|e| e.to_string())
+}
+/// 窗口跟着光标走了多远就挪多远。
+fn dragged_to(
+    at: PhysicalPosition<i32>,
+    grabbed: PhysicalPosition<f64>,
+    cursor: PhysicalPosition<f64>,
+) -> (i32, i32) {
+    (
+        at.x + (cursor.x - grabbed.x).round() as i32,
+        at.y + (cursor.y - grabbed.y).round() as i32,
+    )
 }
 /// 光标和窗口在拖动开始时的位置。
 #[derive(Default)]
@@ -422,28 +438,69 @@ fn close_pad(app: &AppHandle) {
         eprintln!("关闭悬浮窗失败：{error}");
     }
 }
+/// 用户在悬浮手柄里按了 Esc。这时已经松开并暂停，关窗口交给主线程。
+fn leave_pad(app: &OnceLock<AppHandle>) {
+    let Some(app) = app.get() else {
+        return;
+    };
+    let here = app.clone();
+    if let Err(error) = app.run_on_main_thread(move || close_pad(&here)) {
+        eprintln!("关闭悬浮窗失败：{error}");
+    }
+}
 fn put(window: &WebviewWindow, size: (f64, f64), at: Option<(i32, i32)>) -> tauri::Result<()> {
     let mut screens: Vec<_> = window.available_monitors()?.iter().map(screen).collect();
     // 默认放在主窗口所在的屏幕上。
     let main = window.app_handle().get_webview_window(MAIN);
-    let home = main.map(|main| main.current_monitor()).transpose()?;
+    let home = main
+        .as_ref()
+        .map(|main| main.current_monitor())
+        .transpose()?;
     if let Some(home) = home.flatten().map(|home| screen(&home)) {
         screens.sort_by_key(|screen| *screen != home);
     }
-    match place(at, size, &screens) {
+    match place(at, main.as_ref().and_then(canvas), size, &screens) {
         Some((x, y)) => window.set_position(PhysicalPosition::new(x, y)),
         None => Ok(()),
     }
 }
-fn screen(monitor: &Monitor) -> Screen {
+/// 主窗口挪动或改变大小以后，悬浮窗可能正好压在它的急停上，这时让开。
+fn uncover_hand(app: &AppHandle) -> tauri::Result<()> {
+    let Some(pad) = app.get_webview_window(PAD) else {
+        return Ok(());
+    };
+    let main = app.get_webview_window(MAIN);
+    match (canvas(&pad), main.as_ref().and_then(canvas)) {
+        (Some(at), Some(main)) if covers_hand(at, main) => {
+            let size = pad.outer_size()?.to_logical::<f64>(at.scale);
+            put(&pad, (size.width, size.height), Some((at.x, at.y)))
+        }
+        _ => Ok(()),
+    }
+}
+fn screen(monitor: &Monitor) -> Area {
     let area = monitor.work_area();
-    Screen {
+    Area {
         x: area.position.x,
         y: area.position.y,
         width: area.size.width,
         height: area.size.height,
         scale: monitor.scale_factor(),
     }
+}
+/// 窗口里能画东西的部分。最小化时没有位置可言。
+fn canvas(window: &WebviewWindow) -> Option<Area> {
+    if window.is_minimized().ok()? {
+        return None;
+    }
+    let (at, size) = (window.inner_position().ok()?, window.inner_size().ok()?);
+    Some(Area {
+        x: at.x,
+        y: at.y,
+        width: size.width,
+        height: size.height,
+        scale: window.scale_factor().ok()?,
+    })
 }
 /// 窗口中心在屏幕上的位置。
 fn center(window: &WebviewWindow) -> Option<(i32, i32)> {
@@ -557,11 +614,13 @@ fn main() {
     let app: Arc<OnceLock<AppHandle>> = Arc::default();
     let emitter = app.clone();
     let pad_emitter = app.clone();
+    let leaver = app.clone();
     let (gamepad, pad) = Pad::wire(
         SystemBackend,
         SystemSource,
         move |view| push(&emitter, "gamepad", view),
         move |view| push(&pad_emitter, "pad", view),
+        move || leave_pad(&leaver),
     );
     let emitter = app.clone();
     let capture = Capture::new(capture::SystemBackend, move |view| {
@@ -587,6 +646,11 @@ fn main() {
                 api.prevent_close();
                 let shell = window.state::<Shared>();
                 shell.close_requested(ClosingWindow(window.clone()));
+            }
+            (MAIN, WindowEvent::Moved(_) | WindowEvent::Resized(_)) => {
+                if let Err(error) = uncover_hand(window.app_handle()) {
+                    eprintln!("悬浮窗没能让开急停：{error}");
+                }
             }
             (PAD, WindowEvent::Moved(_) | WindowEvent::Resized(_)) => {
                 let shown = window.get_webview_window(PAD);

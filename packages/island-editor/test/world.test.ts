@@ -10,7 +10,7 @@ import {
 import { describe, expect, it } from "vitest";
 import { type Decor, Plan, Terrain, demoIsland, vec } from "../src/core";
 import { Greenery } from "../src/render/world/Greenery";
-import { SHORE_MARGIN, SHORE_REACH, shoreMap } from "../src/render/world/shoreMap";
+import { DEPTH_STEP, SHORE_MARGIN, SHORE_REACH, flowField, shoreMap } from "../src/render/world/shoreMap";
 import { BEVEL, cutGeometry, terrainGeometries } from "../src/render/world/terrainGeometry";
 import { landReach, paintPlan, paintTerrain } from "../src/ui/mapImage";
 import { sampleCatalog, smallTerrain } from "./helpers";
@@ -122,7 +122,7 @@ describe("地形的网格", () => {
 });
 
 describe("水面的岸线", () => {
-  it("记下的是离最近陆地的距离和地面高度", async () => {
+  it("记下的是水有多深和离最近陆地的距离", async () => {
     await fc.assert(
       fc.property(smallTerrain(5, 4), (terrain) => {
         const { width, height, scale, data } = shoreMap(terrain);
@@ -140,15 +140,76 @@ describe("水面的岸线", () => {
         // 四角、中心和一条斜线上各取几点。
         for (let i = 0; i < 40; i++) {
           const [x, y] = [(i * 37) % width, (i * 53) % height];
-          const at = (y * width + x) * 2;
+          const at = (y * width + x) * 4;
           const cell = [Math.floor(x / scale) - SHORE_MARGIN, Math.floor(y / scale) - SHORE_MARGIN] as const;
-          expect(data[at]).toBe(terrain.height(...cell) - terrain.floor);
+          // 地图以外是海；没有水的地方深度为 0。
+          const level = terrain.inside(...cell) ? terrain.waterAt(...cell) : terrain.sea;
+          const deep = Math.max(0, level - terrain.height(...cell));
+          expect(data[at]).toBe(Math.min(255, deep * DEPTH_STEP));
           const away = Math.min(...dry.map(([dx, dy]) => Math.hypot(dx - x, dy - y)));
           const cells = Math.min(SHORE_REACH, Math.max(0, away - 0.5) / scale);
           expect(data[at + 1]).toBe(Math.round((cells / SHORE_REACH) * 255));
         }
       }),
       { numRuns: 25 },
+    );
+  });
+});
+
+describe("水往哪边流", () => {
+  /** 一行地形：`levels` 是每列的水面高度，0 为陆地（高 9）。水底都在 1。 */
+  const strip = (levels: readonly number[], sea = 2) =>
+    new Terrain({
+      name: "测试",
+      width: levels.length,
+      depth: 1,
+      ground: Uint8Array.from(levels, (l) => (l === 0 ? 9 : 1)),
+      water: Uint8Array.from(levels),
+      surface: new Uint8Array(levels.length),
+      sea,
+      floor: 0,
+      places: [],
+      decor: [],
+    });
+  const eastward = (terrain: Terrain) => Array.from({ length: terrain.width }, (_, x) => flowField(terrain)[x * 2]!);
+
+  it("高处的水朝落差流，越靠近落差越快；海和没有出口的水潭不动", () => {
+    // 两头是陆地，中间一段高 6 的溪水往东落进高 4 的水潭。
+    const flow = eastward(strip([0, 6, 6, 6, 6, 4, 4, 0]));
+    expect(flow[4]).toBe(1);
+    for (const x of [1, 2, 3]) {
+      expect(flow[x]).toBeGreaterThan(0);
+      expect(flow[x]).toBeLessThan(flow[x + 1]!);
+    }
+    // 底下的水潭四周都比它高，没有地方流。
+    expect([flow[0], flow[5], flow[6], flow[7]]).toEqual([0, 0, 0, 0]);
+    // 海面不流动，哪怕旁边有更低的地方。
+    expect(eastward(strip([2, 2, 2, 2])).every((v) => v === 0)).toBe(true);
+    // 往西流的是负的；流进地图外面的海也算落差。
+    const west = eastward(strip([5, 5, 5, 0]));
+    expect(west[0]).toBe(-1);
+    expect(west[2]).toBeLessThan(0);
+    expect(west[2]).toBeGreaterThan(west[0]!);
+  });
+
+  it("每一处的流速都不超过 1，写进岸线图时不会溢出", async () => {
+    await fc.assert(
+      fc.property(smallTerrain(6, 5), (terrain) => {
+        const flow = flowField(terrain);
+        for (let i = 0; i < terrain.width * terrain.depth; i++) {
+          const speed = Math.hypot(flow[i * 2]!, flow[i * 2 + 1]!);
+          expect(speed).toBeLessThanOrEqual(1 + 1e-6);
+          const wet = terrain.water[i]! > terrain.ground[i]!;
+          // 陆地和海面上没有流动。
+          if (!wet || terrain.water[i] === terrain.sea) expect(speed).toBe(0);
+        }
+        const { data } = shoreMap(terrain);
+        for (let i = 2; i < data.length; i += 4) {
+          expect(data[i]).toBeGreaterThanOrEqual(1);
+          expect(data[i + 1]).toBeGreaterThanOrEqual(1);
+        }
+      }),
+      { numRuns: 40 },
     );
   });
 });

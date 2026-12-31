@@ -17,10 +17,17 @@ export interface CaptureState {
   /** 没有列过来源时为 null。 */
   readonly groups: readonly SourceGroup[] | null;
   readonly listing: boolean;
-  /** 页面上看到的画面是不是最新的。没有页面在看时为 null。 */
+  /** 界面上看到的画面是不是最新的。还没有画出来过，或没有在采集时为 null。 */
   readonly picture: "fresh" | "stale" | null;
   /** 命令没有执行成功的错误码。 */
   readonly problem: string | null;
+}
+
+/** 画面有多连贯。 */
+export interface CaptureRate {
+  readonly fps: number;
+  /** 最近一秒里，相邻两帧到达的最长间隔，毫秒。 */
+  readonly gap: number;
 }
 
 const IDLE: CaptureView = { version: -1, generation: 0, phase: "idle", source: null, error: null, unreleased: false };
@@ -33,6 +40,8 @@ export const isCapturing = ({ phase }: CaptureView): boolean =>
 /** 采集通道。从不自动打开设备；窗口标题和设备名只留在来源列表里。 */
 export class CaptureController {
   readonly #listeners = new Set<() => void>();
+  readonly #watchers = new Set<() => void>();
+  #rate: CaptureRate | null = null;
   #state: CaptureState = {
     available: isTauri(),
     view: IDLE,
@@ -81,9 +90,21 @@ export class CaptureController {
     }
   }
 
-  /** 正在看画面的页面报告它看到的情况：后端正常时，也可能卡在传输或显示上。 */
+  /** 显示画面的地方报告它看到的情况：后端正常时，也可能卡在传输或显示上。 */
   readonly report = (picture: CaptureState["picture"]): void => {
     if (picture !== this.#state.picture) this.#set({ picture });
+  };
+
+  /** 没有实时画面时为 null。一秒要变几次，所以和上面的状态分开，只有写着它的地方才跟着更新。 */
+  readonly getRate = (): CaptureRate | null => this.#rate;
+  readonly subscribeRate = (listener: () => void): (() => void) => {
+    this.#watchers.add(listener);
+    return () => this.#watchers.delete(listener);
+  };
+  readonly measure = (rate: CaptureRate | null): void => {
+    if (rate?.fps === this.#rate?.fps && rate?.gap === this.#rate?.gap) return;
+    this.#rate = rate;
+    for (const listener of this.#watchers) listener();
   };
 
   /** 取比 `after` 新的最新一帧。暂时没有时返回 null。 */

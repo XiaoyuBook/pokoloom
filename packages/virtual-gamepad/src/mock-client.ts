@@ -180,7 +180,13 @@ export class MockControllerClient implements ControllerClient {
 export class MockPadClient implements PadClient {
   readonly calls: (string | boolean)[][] = [];
   readonly #changes = new Store();
-  #state: PadState = { open: true, grab: "paused", notice: null, moved: { x: 0, y: 0 } };
+  #state: PadState = {
+    open: true,
+    grab: "paused",
+    notice: null,
+    stopping: false,
+    moved: { x: 0, y: 0 },
+  };
 
   getState(): PadState {
     return this.#state;

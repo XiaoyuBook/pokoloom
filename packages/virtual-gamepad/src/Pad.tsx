@@ -1,10 +1,19 @@
-import { useId, useRef, useState, useSyncExternalStore, type PointerEvent, type ReactNode } from "react";
-import type { ControllerState, ControlMode, HeldInput, PadClient, PadState } from "./client.ts";
-import { Half, describeHeld } from "./Drawing.tsx";
-import { HALF, JOIN } from "./layout.ts";
+import {
+  useId,
+  useRef,
+  useState,
+  useSyncExternalStore,
+  type CSSProperties,
+  type PointerEvent,
+  type ReactNode,
+} from "react";
+import type { ControllerState, ControlMode, HeldInput, PadClient, PadState, StickSide } from "./client.ts";
+import { Face, Half, describeHeld } from "./Drawing.tsx";
 import { describePad, describeStopButton, type PadReport } from "./labels.ts";
 import type { GamepadSession, SessionView } from "./session.ts";
 import type { PadSize } from "./settings.ts";
+import { SHEETS, type Box, type Sheet } from "./sheet.ts";
+import { usePress } from "./usePress.ts";
 
 export interface PadProps {
   readonly session: GamepadSession;
@@ -32,28 +41,58 @@ export function Pad({ session, pad, size }: PadProps) {
   });
   // 鼠标归主机期间，光标停在悬浮窗里，不算用户指着它。
   const pointed = hovered && state.grab !== "all";
+  const sheet = SHEETS[size];
+  const simulated = view.controller.device?.simulated ?? false;
 
   return (
     <div
       className="pl-pad"
       data-size={size}
       data-grab={state.grab}
+      data-stopping={state.stopping || undefined}
       onPointerEnter={() => setHovered(true)}
       onPointerLeave={() => setHovered(false)}
       onContextMenu={(event) => event.preventDefault()}
       {...gestures}
     >
-      <div className="pl-pad-stage" data-covered={report.card !== null || undefined}>
-        <Art controller={view.controller} held={held} moved={state.moved} />
-        {view.controller.device?.simulated && <span className="pl-pad-tag">模拟设备</span>}
-        {report.card && <Card {...report.card} />}
+      <svg className="pl-pad-sheet" viewBox={`0 0 ${sheet.width} ${sheet.height}`} aria-hidden="true">
+        <path className="pl-pad-paper" fillRule="evenodd" d={sheet.paper} />
+        <path className="pl-pad-foot" d={sheet.foot.paper} />
+      </svg>
+      <div
+        className="pl-pad-stage"
+        style={place(sheet, { x: 0, y: 0, width: sheet.width, height: sheet.foot.y })}
+        data-covered={report.card !== null || undefined}
+      >
+        <Art sheet={sheet} controller={view.controller} held={held} moved={state.moved} />
+        {report.card ? <Card {...report.card} simulated={simulated} /> : simulated && <Tag style={blank(sheet)} />}
       </div>
-      <div className="pl-pad-strip">
-        {pointed ? <Tools session={session} view={view} pad={pad} /> : <Status report={report} />}
-        <StopButton session={session} view={view} />
+      <div className="pl-pad-strip" style={place(sheet, sheet.foot)}>
+        {pointed && !state.stopping ? <Tools session={session} view={view} pad={pad} /> : <Status report={report} />}
+        <StopButton session={session} view={view} width={sheet.stop.width / sheet.foot.width} />
       </div>
     </div>
   );
+}
+
+/** 以百分比写出的位置。窗口按屏幕缩放取整后可能差不到一个像素，这样文字和纸仍对得齐。 */
+function place({ width, height }: Sheet, box: Box): CSSProperties {
+  const share = (part: number, whole: number) => `${(part / whole) * 100}%`;
+  return {
+    left: share(box.x, width),
+    top: share(box.y, height),
+    width: share(box.width, width),
+    height: share(box.height, height),
+  };
+}
+
+/** 左边大票上的空处，贴模拟设备的标记。 */
+function blank({ blank: { x, y }, width, foot }: Sheet): CSSProperties {
+  return { left: `${(x / width) * 100}%`, top: `${(y / foot.y) * 100}%` };
+}
+
+function Tag({ style }: { style?: CSSProperties }) {
+  return <span className="pl-pad-tag" style={style}>模拟设备</span>;
 }
 
 function Status({ report: { label, hint } }: { report: PadReport }) {
@@ -66,25 +105,44 @@ function Status({ report: { label, hint } }: { report: PadReport }) {
   );
 }
 
-function Card({ title, next, alarm }: NonNullable<PadReport["card"]>) {
+/** 说明有这么长时，小窗口要排得紧一些才放得下。后端最长的一条有 73 个字。 */
+const LONG = 60;
+
+function Card({ title, next, alarm, simulated }: NonNullable<PadReport["card"]> & { simulated: boolean }) {
   return (
-    <div className="pl-pad-card" role="alert" data-alarm={alarm || undefined}>
+    <div
+      className="pl-pad-card"
+      role="alert"
+      data-alarm={alarm || undefined}
+      data-long={next.length > LONG || undefined}
+    >
+      {/* 手柄被盖住了，标记挪到标题右边 */}
+      {simulated && <Tag />}
       <strong>{title}</strong>
       <p>{next}</p>
     </div>
   );
 }
 
-function StopButton({ session, view }: { session: GamepadSession; view: SessionView }) {
+interface StopButtonProps {
+  readonly session: GamepadSession;
+  readonly view: SessionView;
+  /** 占白边的几分之几。 */
+  readonly width: number;
+}
+
+function StopButton({ session, view, width }: StopButtonProps) {
   const { disabled, busy } = describeStopButton(view);
+  const press = usePress(!disabled, () => void session.emergencyStop());
   return (
     <button
+      {...press}
       type="button"
       className="pl-pad-stop"
+      style={{ width: `${width * 100}%` }}
       disabled={disabled}
       aria-busy={busy}
       title="松开全部按键并停用设备。按住 Esc 一秒也可以"
-      onClick={() => void session.emergencyStop()}
     >
       急停
     </button>
@@ -114,10 +172,10 @@ function Tools({ session, view, pad }: { session: GamepadSession; view: SessionV
         ))}
       </div>
       <IconButton label="打开主窗口" onClick={() => pad.showMain()}>
-        <path d="M2.5 3.5h11v9h-11zM2.5 6.5h11" />
+        <path d="M1.4 2.4H14.6V13.6H1.4ZM3.2 7V11.8H12.8V7Z" fillRule="evenodd" />
       </IconButton>
       <IconButton label="关闭虚拟手柄" onClick={() => pad.close()}>
-        <path d="M4 4l8 8M12 4l-8 8" />
+        <path d="M4.2 2.2 8 6 11.8 2.2 13.8 4.2 10 8 13.8 11.8 11.8 13.8 8 10 4.2 13.8 2.2 11.8 6 8 2.2 4.2Z" />
       </IconButton>
     </div>
   );
@@ -133,35 +191,45 @@ function IconButton({ label, onClick, children }: { label: string; onClick: () =
 
 // ---- 手柄图 ----
 
-/** 外圈的描边伸出版面 6。 */
-const STAGE = { width: 566, height: HALF.height + 12 } as const;
-/** 两侧手柄的左边缘。用鼠标时右侧取下来，放到图纸垫上。 */
-const PLACES = {
-  gamepad: { left: 51, right: 51 + JOIN },
-  pointer: { left: 4, right: 291 },
-} as const;
-const MAT = { x: 254, y: 4, width: 308, height: 392, rx: 12 } as const;
-/** 图纸的格子，和电脑鼠标移动一格时图纸移动多少。 */
+/** 图纸的格子，和电脑鼠标移动一格时图纸移动多少，与大票上的图用同一种单位。 */
 const CELL = 28;
 const SCROLL = 0.25;
+const SHOULDERS = ["zl", "l", "r", "zr"] as const;
 
 interface ArtProps {
+  readonly sheet: Sheet;
   readonly controller: ControllerState;
   readonly held: HeldInput | null;
   readonly moved: PadState["moved"];
 }
 
-function Art({ controller: { mode, device }, held, moved }: ArtProps) {
+function Art({ sheet, controller: { mode, device }, held, moved }: ArtProps) {
   const grid = useId();
   const pointer = mode === "pointer";
   const buttons = device?.capabilities.buttons;
+  const { scale, halves } = sheet;
   // 手柄向右移，看上去就是下面的图纸向左走。
   const shift = (distance: number) => -((distance * SCROLL) % CELL);
-  const at = PLACES[mode];
+
+  const half = (side: StickSide) => {
+    const { face, rail, print } = halves[side];
+    return (
+      <g className="pl-pad-ink">
+        <rect className="pl-pad-face" {...face} />
+        <rect className="pl-pad-rail" {...rail} />
+        <g transform={`translate(${print.x} ${print.y}) scale(${scale})`}>
+          <Half side={side} held={held} buttons={buttons} />
+        </g>
+      </g>
+    );
+  };
+  const { torn, face: { x, y, width, height } } = halves.right;
+  const [cx, cy] = [x + width / 2, y + height / 2];
+
   return (
     <svg
       className="pl-pad-art"
-      viewBox={`0 -6 ${STAGE.width} ${STAGE.height}`}
+      viewBox={`0 0 ${sheet.width} ${sheet.foot.y}`}
       role="img"
       aria-label={describeHeld(held)}
     >
@@ -171,20 +239,42 @@ function Art({ controller: { mode, device }, held, moved }: ArtProps) {
           width={CELL}
           height={CELL}
           patternUnits="userSpaceOnUse"
-          patternTransform={`translate(${shift(moved.x)} ${shift(moved.y)})`}
+          patternTransform={`scale(${scale}) translate(${shift(moved.x)} ${shift(moved.y)})`}
         >
-          <path className="pl-mat-line" d={`M${CELL} 0H0V${CELL}`} />
+          <path className="pl-pad-mat-line" d={`M${CELL} 0H0V${CELL}`} />
         </pattern>
       </defs>
-      <g className="pl-mat" data-shown={pointer || undefined}>
-        <rect {...MAT} />
-        <rect {...MAT} fill={`url(#${grid})`} />
+      {SHOULDERS.map((button, i) => {
+        const face = sheet.shoulders[i]!;
+        return (
+          <g
+            key={button}
+            className="pl-pad-ink pl-pad-shoulder"
+            data-button={button}
+            data-on={held?.buttons.includes(button) || undefined}
+            data-missing={(buttons && !buttons.includes(button)) || undefined}
+          >
+            <rect className="pl-pad-face" {...face} />
+            <Face button={button} x={face.x + face.width / 2} y={face.y + face.height / 2} size={face.height * 0.46} />
+          </g>
+        );
+      })}
+      {half("left")}
+      {/* 用鼠标时，右边那枚撕下来放到图纸上。 */}
+      <g className="pl-pad-mat" data-shown={pointer || undefined}>
+        <path d={torn} />
+        <path className="pl-pad-ink" d={torn} fill={`url(#${grid})`} />
       </g>
-      <g className="pl-art-half" style={{ transform: `translateX(${at.left}px)` }}>
-        <Half side="left" held={held} buttons={buttons} />
-      </g>
-      <g className="pl-art-half" style={{ transform: `translateX(${at.right}px)` }}>
-        <Half side="right" held={held} buttons={buttons} />
+      <g
+        className="pl-pad-half"
+        data-torn={pointer || undefined}
+        style={{
+          transform: `translate(${cx}px, ${cy}px) ${pointer ? "rotate(4deg) scale(0.76)" : "rotate(0deg) scale(1)"} translate(${-cx}px, ${-cy}px)`,
+        }}
+      >
+        <path className="pl-pad-shade" d={torn} />
+        <path className="pl-pad-paper" d={torn} />
+        {half("right")}
       </g>
     </svg>
   );

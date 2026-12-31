@@ -13,7 +13,7 @@ export type { DeviceChoice, DeviceState, DeviceView } from "./controller";
 /** 在普通浏览器中打开时为 false，此时不能调用下面的命令。 */
 export const hasBackend = (): boolean => isTauri();
 
-/** 恢复上次的素材目录和素材包。每次运行只会真正读取一次，刷新界面后得到同样的结果。 */
+/** 恢复上次的素材目录、蓝图和素材包。每次运行只会真正读取一次，刷新界面后得到同样的结果。 */
 export const restoreRecent = (): Promise<Restored> => invoke("restore_recent");
 
 export const getSnapshot = (): Promise<Snapshot> => invoke("get_snapshot");

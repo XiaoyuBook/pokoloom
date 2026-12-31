@@ -24,6 +24,10 @@
       "types": "./dist/icons/index.d.ts",
       "import": "./dist/icons/index.js"
     },
+    "./paper": {
+      "types": "./dist/paper/index.d.ts",
+      "import": "./dist/paper/index.js"
+    },
     "./style.css": "./dist/style.css"
   },
   "scripts": {

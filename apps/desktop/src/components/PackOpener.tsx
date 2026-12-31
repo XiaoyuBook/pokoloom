@@ -18,7 +18,7 @@ export function PackOpener({ files, children }: Props) {
       <div className="pl-app-actions">
         <button
           type="button"
-          className="pl-app-button pl-app-secondary"
+          className="pl-button"
           disabled={!available || busy !== null}
           onClick={() => void chooseAssetPack()}
         >
@@ -27,7 +27,7 @@ export function PackOpener({ files, children }: Props) {
         {(assetPack || packRemembered) && (
           <button
             type="button"
-            className="pl-app-button pl-app-secondary"
+            className="pl-button"
             disabled={busy !== null}
             onClick={() => void dropAssetPack()}
           >
@@ -38,11 +38,9 @@ export function PackOpener({ files, children }: Props) {
       {children}
       <div role="status">
         {notice?.type === "cancelled" && <p className="pl-app-hint">没有选择文件夹。{kept}</p>}
-        {notice && notice.type !== "cancelled" && (
-          <NoticeView notice={notice} what="素材包没有打开">
-            {kept}
-          </NoticeView>
-        )}
+        <NoticeView notice={notice} what="素材包没有打开">
+          {kept}
+        </NoticeView>
       </div>
     </div>
   );

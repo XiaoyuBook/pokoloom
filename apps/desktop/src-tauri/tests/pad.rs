@@ -25,9 +25,11 @@ on_each_board! {
     every_interruption_releases_and_pauses_until_the_user_returns
     a_device_lost_while_taking_over_is_never_missed
     a_loss_not_yet_pushed_still_stops_taking_over
+    a_short_escape_releases_first_and_then_asks_to_leave
     holding_escape_is_an_emergency_stop
     closing_gives_everything_back
     waiting_costs_nothing
+    a_shortcut_with_escape_releases_without_waiting
     nothing_sticks_on_either_side
     reloading_the_page_keeps_held_keys_released
     a_failed_automation_start_keeps_held_keys_released
@@ -362,29 +364,74 @@ fn a_loss_not_yet_pushed_still_stops_taking_over<B: Board>() {
     }
 }
 
-fn holding_escape_is_an_emergency_stop<B: Board>() {
+/// 短按 Esc：按下的瞬间就全部松开、还回键盘，松开时才要求关掉悬浮窗，只要求一次。
+fn a_short_escape_releases_first_and_then_asks_to_leave<B: Board>() {
     let rig = playing::<B>(Mode::Gamepad, Grab::Keys);
-    rig.hands.key("KeyL", true);
-    rig.hands.key("Escape", true);
-    rig.advance(ms(900));
-    rig.hands.key("Escape", false);
-    rig.advance(ms(1000));
-    assert!(rig.is_neutral());
-    assert_eq!(state(&rig), (Grab::Paused, None));
+    assert!(rig.hands.key("KeyL", true));
+    rig.advance(LAG);
+    assert_eq!(rig.keys(), ["a"]);
+
+    assert!(rig.hands.key("Escape", true));
+    rig.advance(LAG);
+    assert!(rig.is_neutral(), "不等松开 Esc");
+    let view = rig.pad.state();
+    assert_eq!(
+        (view.open, view.grab, view.stopping),
+        (true, Grab::Paused, true)
+    );
+    assert_eq!(rig.leaves(), 0, "可能是要急停，先不关");
+    assert!(rig.hands.key("Escape", false), "按下归主机，松开也归主机");
+    rig.advance(ms(0));
+    assert_eq!(rig.leaves(), 1);
+    assert!(!rig.pad.state().stopping);
+    rig.advance(ms(2000));
+    assert_eq!(rig.leaves(), 1);
     assert_eq!(rig.gamepad.state().connection, Phase::Connected);
 
+    // 还没来得及处理就已经关了，再打开时不能马上又关掉。
     rig.pad.enter(Grab::Keys).unwrap();
     rig.advance(ms(0));
-    assert!(rig.hands.key("Escape", true));
-    rig.advance(ms(1000));
-    rig.during(|| rig.gamepad.ended());
-    let view = rig.gamepad.state();
-    assert_eq!(view.connection, Phase::Stopped);
-    let report = view.release.unwrap();
-    assert_eq!(
-        (report.cause, report.result),
-        (EndCause::EmergencyStop, B::BEST)
-    );
+    rig.hands.tap("Escape");
+    rig.pad.close();
+    rig.hands.key("KeyL", false);
+    rig.play(Grab::Keys);
+    rig.advance(ms(2000));
+    assert_eq!(state(&rig), (Grab::Keys, None));
+    assert_eq!(rig.leaves(), 1);
+}
+
+fn holding_escape_is_an_emergency_stop<B: Board>() {
+    // 处理线程来晚了，先看到松开也一样。
+    for late in [false, true] {
+        let rig = playing::<B>(Mode::Gamepad, Grab::Keys);
+        rig.hands.key("KeyL", true);
+        assert!(rig.hands.key("Escape", true));
+        rig.advance(ms(999));
+        assert!(rig.is_neutral());
+        assert_eq!(rig.gamepad.state().connection, Phase::Connected);
+        assert!(rig.pad.state().stopping);
+        if late {
+            rig.stall(ms(1));
+            rig.hands.key("Escape", false);
+            rig.advance(ms(0));
+        } else {
+            rig.advance(ms(1));
+        }
+        rig.during(|| rig.gamepad.ended());
+        let view = rig.gamepad.state();
+        assert_eq!(view.connection, Phase::Stopped);
+        let report = view.release.unwrap();
+        assert_eq!(
+            (report.cause, report.result),
+            (EndCause::EmergencyStop, B::BEST)
+        );
+        // 悬浮窗留着，急停的结果才看得到。
+        rig.hands.key("Escape", false);
+        rig.advance(ms(2000));
+        assert_eq!(rig.leaves(), 0);
+        let view = rig.pad.state();
+        assert_eq!((view.open, view.stopping), (true, false));
+    }
 }
 
 fn closing_gives_everything_back<B: Board>() {
@@ -440,7 +487,56 @@ fn waiting_costs_nothing<B: Board>() {
     }
 }
 
+/// Ctrl+Esc、Alt+Esc 这类系统快捷键：键留给电脑，但主机这边马上暂停。
+fn system_escape(hands: &Hands) -> bool {
+    hands.send(Input::Key {
+        key: Some(Key::ESCAPE),
+        down: true,
+        held_by_pc: false,
+        shortcut: true,
+    })
+}
+/// 最近一次推送给界面的状态。不用 `Pad::state`，它自己就会推送一次。
+fn pushed<B: Board>(rig: &Rig<B>) -> (Grab, Option<Notice>) {
+    let view = rig.pad_views.lock().unwrap().last().cloned().unwrap();
+    (view.grab, view.notice)
+}
+
+/// 用系统快捷键暂停时，按着的键马上松开，不等下一次重复。
+/// 反例：只在事件归主机时才叫醒处理线程，松开要等到下一次重复，界面要等到下一次心跳。
+fn a_shortcut_with_escape_releases_without_waiting<B: Board>() {
+    let rig = playing::<B>(Mode::Gamepad, Grab::Keys);
+    assert!(rig.hands.key("KeyL", true));
+    rig.advance(LAG);
+    assert_eq!(rig.gamepad.state().held.unwrap().buttons, ["a"]);
+    // 刚重复过一次，离下一次还有一整个间隔。
+    rig.advance(ms(100));
+    assert!(!system_escape(&rig.hands), "系统快捷键留给电脑");
+    rig.idle(ms(2));
+    assert!(rig.gamepad.state().held.unwrap().buttons.is_empty());
+    assert_eq!(pushed(&rig), (Grab::Paused, None));
+    rig.idle(LAG);
+    assert!(rig.is_neutral());
+    // 还按着的那个键松开以后，键盘就归电脑了。
+    rig.hands.key("KeyL", false);
+    assert!(!rig.hands.key("KeyL", true), "暂停以后键盘归电脑");
+}
+
 // ---- 鼠标 ----
+
+/// 鼠标归主机、什么键都没按着时用系统快捷键暂停：界面马上知道，鼠标马上还回来。
+#[test]
+fn a_shortcut_with_escape_gives_the_mouse_back_without_waiting() {
+    let rig = playing::<SimLink>(Mode::Pointer, Grab::All);
+    assert_eq!(pushed(&rig), (Grab::All, None));
+    assert_eq!(rig.hands.wants().cursor, Some(CENTER));
+    assert!(!system_escape(&rig.hands));
+    rig.idle(ms(2));
+    assert_eq!(pushed(&rig), (Grab::Paused, None));
+    let wants = rig.hands.wants();
+    assert!(!wants.mouse && wants.cursor.is_none());
+    assert!(!rig.hands.slide(5, 5) && !rig.hands.click(MouseInput::Left, true));
+}
 
 #[test]
 fn the_mouse_goes_over_only_on_request_and_always_comes_back() {
@@ -774,6 +870,7 @@ fn it_works_with_real_time_and_its_own_thread() {
             let changed = before.is_none_or(|before| before.beat != view.beat);
             *count.lock().unwrap() += u32::from(changed);
         },
+        || {},
     );
     let kind = DeviceKind::SimulatedTwinjoy;
     gamepad.connect(kind, String::new(), Mode::Gamepad).unwrap();
@@ -812,6 +909,55 @@ fn it_works_with_real_time_and_its_own_thread() {
     assert_eq!(gamepad.ended(), Some(Release::FirmwareProcessed));
 }
 
+/// 软件收到要求后关掉悬浮窗。不论在处理线程里直接关，还是交给别的线程，都不会互相等。
+#[test]
+fn a_short_escape_can_close_the_pad_from_any_thread() {
+    for elsewhere in [false, true] {
+        let hands = Hands::default();
+        let slot = Arc::<Mutex<Option<Pad>>>::default();
+        let closing = slot.clone();
+        let (gamepad, pad) = Pad::wire(
+            SystemBackend,
+            hands.clone(),
+            |_| {},
+            |_| {},
+            move || {
+                let pad = closing.lock().unwrap().clone().unwrap();
+                match elsewhere {
+                    true => drop(thread::spawn(move || pad.close())),
+                    false => pad.close(),
+                }
+            },
+        );
+        *slot.lock().unwrap() = Some(pad.clone());
+        let kind = DeviceKind::SimulatedTwinjoy;
+        gamepad.connect(kind, String::new(), Mode::Gamepad).unwrap();
+        let wait = |what: &str, holds: &dyn Fn() -> bool| {
+            let start = Instant::now();
+            while !holds() {
+                assert!(start.elapsed() < PATIENCE, "没有等到：{what}");
+                thread::sleep(ms(5));
+            }
+        };
+        let held = || gamepad.state().held.map(|held| held.buttons);
+        wait("连接", &|| gamepad.state().connection == Phase::Connected);
+        // 关掉以后还能再打开。
+        for _ in 0..2 {
+            pad.open(config(bindings()).unwrap()).unwrap();
+            pad.ready();
+            wait("接管键盘", &|| hands.wants().keyboard);
+            assert!(hands.key("KeyL", true));
+            wait("按下", &|| held() == Some(vec!["a"]));
+            hands.tap("Escape");
+            wait("关闭", &|| !pad.state().open && !hands.listening());
+            wait("松开", &|| held() == Some(vec![]));
+            assert_eq!(gamepad.state().connection, Phase::Connected);
+            hands.key("KeyL", false);
+        }
+        *slot.lock().unwrap() = None;
+    }
+}
+
 /// 处理线程里出错时放开键鼠，马上告诉界面，之后还能接着用。
 #[test]
 fn an_error_while_processing_lets_go_and_does_not_end_the_pad() {
@@ -831,6 +977,7 @@ fn an_error_while_processing_lets_go_and_does_not_end_the_pad() {
             );
             *told.lock().unwrap() = Some((view.grab, view.notice));
         },
+        || {},
     );
     let kind = DeviceKind::SimulatedTwinjoy;
     gamepad.connect(kind, String::new(), Mode::Gamepad).unwrap();
@@ -1249,9 +1396,14 @@ fn views_match_frontend_fixtures() {
         rig.pad.state()
     });
     rig.pad.pause(None);
+    rig.pad.enter(Grab::Keys).unwrap();
+    rig.advance(ms(0));
+    rig.hands.key("Escape", true);
+    let stopping = rig.pad.state();
     let mut actual = json!({
         "closed": closed, "keys": keys, "all": all,
         "elevated": elevated, "away": away, "lost": lost,
+        "stopping": stopping,
     });
     for view in actual.as_object_mut().unwrap().values_mut() {
         view["version"] = json!(0); // 取决于推送次数

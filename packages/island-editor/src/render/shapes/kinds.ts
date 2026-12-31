@@ -36,6 +36,11 @@ export const LEAFY = kinds(
   "tree", "fruitTree", "fir", "partyTree", "palm", "bush", "flowerBush", "hedge", "flower", "tulip",
   "tallGrass", "grass", "sprout", "sprigs", "pads", "vine", "vineCrop", "rootCrop", "melon", "pot",
 );
+/** 夜里会亮的形体。 */
+export const LUMINOUS = kinds(
+  "stoneLantern", "campfire", "streetLamp", "twinLamp", "wallLamp", "hangingLamp", "lamp",
+  "litCurb", "litCurbCorner", "litCurbStub",
+);
 /** 底色浅、另有一种鲜艳颜色的形体，主色取鲜艳的那种：条纹布、屋顶、伞面。 */
 export const VIVID = kinds(
   "awning", "parasol", "lounger", "tent", "house", "hut", "pavilion", "counter",

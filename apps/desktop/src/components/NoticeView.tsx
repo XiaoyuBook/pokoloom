@@ -4,7 +4,7 @@ import type { Notice } from "../useWorkspace";
 
 const CRASHED = { title: "桌面后端没有响应", fix: "再试一次。仍然失败时，重新启动 PokoLoom。" };
 
-export const noticeMessage = (notice: Exclude<Notice, { type: "cancelled" }>) => {
+const noticeMessage = (notice: Exclude<Notice, { type: "cancelled" }>) => {
   if (notice.type === "failed") return issueMessage(notice.failure.code);
   if (notice.type === "unusable") {
     return { title: notice.reason, fix: "选择直接包含 pack.json 的那一层文件夹，或换一个素材包。" };
@@ -13,7 +13,8 @@ export const noticeMessage = (notice: Exclude<Notice, { type: "cancelled" }>) =>
 };
 
 interface Props {
-  notice: Exclude<Notice, { type: "cancelled" }>;
+  /** 已经完成或用户自己取消的，什么都不写。 */
+  notice: Notice | null | undefined;
   /** 没有完成的操作，如「没有打开蓝图」。 */
   what: string;
   children?: ReactNode;
@@ -21,6 +22,7 @@ interface Props {
 
 /** 操作失败的原因、处理办法和技术信息。 */
 export function NoticeView({ notice, what, children }: Props) {
+  if (!notice || notice.type === "cancelled") return null;
   const { title, fix } = noticeMessage(notice);
   const file = notice.type === "failed" ? notice.failure.fileName : "";
   return (

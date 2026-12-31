@@ -1,7 +1,10 @@
 // @vitest-environment jsdom
 import * as fc from "fast-check";
+import { act, createElement } from "react";
+import { createRoot } from "react-dom/client";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EditorSession, type Vec3, vec } from "../src/core";
+import { ProblemBubble } from "../src/ui/Labels";
 import { sampleCatalog } from "./helpers";
 import { type Island, NONE, closeAll, drawn, open, slowDown } from "./openIsland";
 
@@ -118,6 +121,167 @@ describe("画面与规划", () => {
 });
 
 describe("钉在画面上的按钮", () => {
+  it("地名和印在画面上的说明重叠时不显示，说明移开就回来；焦点在上面的一直显示", () => {
+    const { view, run, pixel } = open();
+    const at = vec(80, 8, 80);
+    const { x, y } = pixel(at);
+    const name = () => {
+      const mark = document.body.appendChild(document.createElement("button"));
+      Object.defineProperties(mark, { offsetWidth: { value: 60 }, offsetHeight: { value: 20 } });
+      view.pin(mark, at);
+      return mark;
+    };
+    const plain = name();
+    let free = () => {};
+    const seen = (left: number, top: number) => {
+      free();
+      free = view.keepClear({ left, top, width: 200, height: 40 });
+      run(0.05);
+      return plain.style.visibility === "visible";
+    };
+    // 地名以底边中点定位，占 (x ± 30, y - 20 … y)。
+    const around: [string, number, number, boolean][] = [
+      ["正压着", x - 100, y - 30, false],
+      ["压着左边一截", x - 220, y - 30, false],
+      ["压着下边一截", x - 100, y - 10, false],
+      ["在左边", x - 231, y - 30, true],
+      ["在上边", x - 100, y - 61, true],
+      ["在下边", x - 100, y + 1, true],
+    ];
+    expect(around.map(([where, left, top]) => [where, seen(left, top)])).toEqual(around.map(([where, , , shown]) => [where, shown]));
+    expect(seen(x - 100, y - 30)).toBe(false);
+    plain.focus();
+    expect(seen(x - 100, y - 30)).toBe(true);
+    plain.blur();
+    expect(seen(x - 100, y - 30)).toBe(false);
+    free();
+    run(0.05);
+    expect(plain.style.visibility).toBe("visible");
+  });
+
+  it("放不下的原因总是整句读得到：旁边有别的东西，或者到了画面边上，就挪到最近的空处", () => {
+    vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
+    const { session, view, run, size } = open();
+    session.enterPlot(98, 86);
+    run(1.5);
+    const root = createRoot(document.body.appendChild(document.createElement("div")));
+    act(() => root.render(createElement(ProblemBubble, { session, view })));
+    // 地面以下放不了。
+    session.choose("blk_brick");
+    act(() => session.hover(vec(98, 0, 86)));
+    const why = document.querySelector<HTMLElement>(".pl-pin:has(.pl-problem)")!;
+    Object.defineProperties(why, { offsetWidth: { value: 260 }, offsetHeight: { value: 47 } });
+    /** 整句话占着哪里，以底边中点定位。 */
+    const at = () => {
+      run(0.05);
+      expect(why.style.visibility).toBe("visible");
+      const [x, y] = why.style.transform.match(/-?[\d.]+/g)!.map(Number) as [number, number];
+      return { x, y };
+    };
+    const { x, y } = at();
+    // 左边、右边、上面各来一块，压住它一点。
+    const around: [string, number, number, { x: number; y: number }][] = [
+      ["左边", x - 330, y - 100, { x: x + 11, y }],
+      ["右边", x + 119, y - 100, { x: x - 11, y }],
+      ["上面", x - 100, y - 236, { x, y: y + 11 }],
+    ];
+    const moved = around.map(([where, left, top]) => {
+      const free = view.keepClear({ left, top, width: 211, height: 200 });
+      const now = at();
+      free();
+      return [where, Math.round(now.x - x), Math.round(now.y - y)];
+    });
+    expect(moved).toEqual(around.map(([where, , , to]) => [where, to.x - x, to.y - y]));
+    expect(at()).toEqual({ x, y });
+
+    // 凑近了看，这个物件的上面和左边都在画面外。
+    for (const [dx, dz] of [
+      [0, -16],
+      [-16, 0],
+      [16, 0],
+      [0, 15],
+    ] as const) {
+      act(() => session.hover(vec(98 + dx, 0, 86 + dz)));
+      view.zoom(0.2);
+      run(1.5);
+      const now = at();
+      expect(now.x).toBeGreaterThanOrEqual(130);
+      expect(now.x).toBeLessThanOrEqual(size.width - 130);
+      expect(now.y).toBeGreaterThanOrEqual(47);
+      expect(now.y).toBeLessThanOrEqual(size.height);
+    }
+    act(() => root.unmount());
+  });
+
+  it("箭头落在画面上别的东西底下时不显示，免得看得见却点不到；几处都要避开，移开一处不影响另一处", () => {
+    const { session, view, run } = open();
+    session.enterPlot(98, 86);
+    run(1.5);
+    const arrow = document.body.appendChild(document.createElement("div"));
+    view.pin(arrow, vec(114, 7, 86), vec(117, 7, 86));
+    const shown = () => {
+      run(0.05);
+      return arrow.style.visibility === "visible";
+    };
+    expect(shown()).toBe(true);
+    const [x, y] = arrow.style.transform.match(/-?[\d.]+/g)!.map(Number) as [number, number];
+    // 箭头是半径 19 的圆，以中心定位。
+    const around: [string, number, number, boolean][] = [
+      ["正压着", x - 100, y - 20, false],
+      ["压着左边一点", x - 215, y - 20, false],
+      ["压着上边一点", x - 100, y - 55, false],
+      ["在左边", x - 220, y - 20, true],
+      ["在上边", x - 100, y - 60, true],
+      ["在下边", x - 100, y + 20, true],
+    ];
+    const seen = around.map(([where, left, top]) => {
+      const free = view.keepClear({ left, top, width: 200, height: 40 });
+      const result = [where, shown()];
+      free();
+      return result;
+    });
+    expect(seen).toEqual(around.map(([where, , , visible]) => [where, visible]));
+    expect(shown()).toBe(true);
+
+    const [here, there] = [x - 100, 0].map((left) => view.keepClear({ left, top: y - 20, width: 200, height: 40 }));
+    there!();
+    expect(shown()).toBe(false);
+    here!();
+    expect(shown()).toBe(true);
+  });
+
+  it("箭头平时在正中，那里被挡住就沿着边挪开，指的方向不变；处处都被挡住才不显示", () => {
+    const { session, view, run } = open();
+    session.enterPlot(98, 86);
+    run(1.5);
+    const arrow = document.body.appendChild(document.createElement("div"));
+    const spots = [0, 4, -4].map((along) => vec(114, 7, 86 + along));
+    view.pin(arrow, spots, vec(117, 7, 86));
+    const at = () => {
+      run(0.05);
+      return arrow.style.transform.match(/-?[\d.]+/g)!.map(Number) as [number, number];
+    };
+    const turn = () => parseFloat(arrow.style.getPropertyValue("--pl-turn"));
+    // 每次把它现在待着的地方占掉。
+    const seen = spots.map((spot) => {
+      const mark = document.createElement("i");
+      const unpin = view.pin(mark, spot, vec(spot.x + 3, spot.y, spot.z));
+      const [x, y] = at();
+      const [mine, there] = [[x, y, turn()], [...mark.style.transform.match(/-?[\d.]+/g)!.map(Number), parseFloat(mark.style.getPropertyValue("--pl-turn"))]];
+      unpin();
+      expect(arrow.style.visibility).toBe("visible");
+      return { mine, there, free: view.keepClear({ left: x - 5, top: y - 5, width: 10, height: 10 }) };
+    });
+    for (const { mine, there } of seen) expect(mine).toEqual(there);
+    expect(new Set(seen.map(({ mine }) => mine.join())).size).toBe(3);
+    at();
+    expect(arrow.style.visibility).toBe("hidden");
+    // 正中空出来就回到正中。
+    seen[0]!.free();
+    expect(at()).toEqual(seen[0]!.mine.slice(0, 2));
+    expect(arrow.style.visibility).toBe("visible");
+  });
+
   it("转到画面外就看不见，但焦点还在上面，转回来接着能用", () => {
     const { session, view, run } = open();
     session.enterPlot(98, 86);
@@ -178,7 +342,7 @@ describe("动画", () => {
         expect(pending()).toBe(0);
         closeAll();
       }),
-      { numRuns: 20, examples: [[16, 10], [260, 10], [900, 10]] },
+      { numRuns: 20, examples: [[16, 10], [260, 10], [900, 10], [5, 0]] },
     );
   });
 
@@ -314,6 +478,7 @@ describe("关掉画面", () => {
     const late: Record<string, (island: Island) => () => void> = {
       取消对地名的指向: ({ view }) => view.hint(80, 80),
       取下地名: ({ view }) => view.pin(document.createElement("i"), vec(80, 8, 80)),
+      说明移开: ({ view }) => view.keepClear({ left: 0, top: 0, width: 9, height: 9 }),
       停用素材包: ({ view }) => () => view.setPack(null),
       松开方向键: ({ view }) => () => view.drive("left", false),
       不再显示缩略图: ({ view, session }) => {

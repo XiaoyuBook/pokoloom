@@ -3,7 +3,7 @@ use input_port::manual::{Buttons, PadButton, PadState, StickPosition};
 use std::collections::VecDeque;
 use std::time::Duration;
 
-/// 按住 Esc 这么久就是急停。
+/// 按住 Esc 这么久就是急停，不到就松开是关闭。
 const STOP_HOLD: Duration = Duration::from_secs(1);
 /// 滚轮每格按一下。按住和两下之间的间隔都要让主机采样得到。
 const NOTCH: i32 = 120;
@@ -166,8 +166,10 @@ pub struct Mapper {
     taps: Vec<Tap>,
     drag: Option<Drag>,
     wheel: i32,
+    /// 从什么时候起按着 Esc，还不知道是关闭还是急停。
     escape_since: Option<Duration>,
     stop: bool,
+    leave: bool,
     mouse_used_at: Duration,
     /// 不足一格的位移留到下次，慢慢移动也不会丢。
     motion: (f64, f64),
@@ -212,7 +214,7 @@ impl Mapper {
             self.retire(|_| true);
         } else {
             self.retire(|source| matches!(source, Source::Mouse(_)));
-            self.escape_since = None;
+            self.stay();
         }
         self.phase = phase;
         self.mouse_used_at = self.now;
@@ -227,7 +229,12 @@ impl Mapper {
     pub fn lost(&mut self) {
         self.enter(Phase::Paused, self.now);
         self.holds.clear();
+        self.stay();
+    }
+    /// 之前的 Esc 不再算数。已经满一秒的急停不收回。
+    fn stay(&mut self) {
         self.escape_since = None;
+        self.leave = false;
     }
 
     /// 返回 true 表示归主机，不能再交给电脑。
@@ -247,8 +254,9 @@ impl Mapper {
     }
     fn key(&mut self, key: Key, down: bool, held_by_pc: bool, shortcut: bool) -> bool {
         let source = Source::Key(key);
-        if key == Key::ESCAPE && !down {
-            self.escape_since = None;
+        // 处理线程可能来晚了，先看是不是已经按满。
+        if key == Key::ESCAPE && !down && !self.hold_escape() {
+            self.leave |= self.escape_since.take().is_some();
         }
         if let Some(taken) = self.follow(source, down) {
             return taken;
@@ -391,14 +399,20 @@ impl Mapper {
     /// 时间到了就该发生的事。
     pub fn tick(&mut self, now: Duration) {
         self.now = self.now.max(now);
-        if (self.escape_since).is_some_and(|since| self.now >= since + STOP_HOLD) {
-            self.escape_since = None;
-            self.stop = true;
-        }
+        self.hold_escape();
         if self.phase == Phase::All && self.now >= self.mouse_used_at + MOUSE_IDLE {
             self.enter(Phase::Keys, self.now);
         }
         self.settle();
+    }
+    /// Esc 按满了时间就要急停，返回是不是刚刚按满。
+    fn hold_escape(&mut self) -> bool {
+        let full = (self.escape_since).is_some_and(|since| self.now >= since + STOP_HOLD);
+        if full {
+            self.escape_since = None;
+            self.stop = true;
+        }
+        full
     }
     /// 最晚什么时候要再调用一次 [`Mapper::tick`]。
     pub fn deadline(&self) -> Option<Duration> {
@@ -412,6 +426,14 @@ impl Mapper {
     /// 按住 Esc 够久了，要急停。只报告一次。
     pub fn take_stop(&mut self) -> bool {
         std::mem::take(&mut self.stop)
+    }
+    /// Esc 没按满就松开了，要关闭悬浮手柄。只报告一次。
+    pub fn take_leave(&mut self) -> bool {
+        std::mem::take(&mut self.leave)
+    }
+    /// 正按着 Esc，按满就急停。
+    pub fn stopping(&self) -> bool {
+        self.escape_since.is_some()
     }
     /// `cursor` 不由这里决定，留空。
     pub fn wants(&self) -> Wants {

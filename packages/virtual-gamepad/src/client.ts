@@ -122,6 +122,8 @@ export interface PadState {
   readonly open: boolean;
   readonly grab: Grab;
   readonly notice: PadNotice | null;
+  /** 正按着 Esc。不到一秒松手就关闭悬浮窗，按满一秒就急停。 */
+  readonly stopping: boolean;
   /** 鼠标归主机期间一共移动了多少，右、下为正。 */
   readonly moved: { readonly x: number; readonly y: number };
 }

@@ -66,6 +66,7 @@ function flatContext(): CanvasRenderingContext2D {
     createImageData: image,
     createLinearGradient: () => ({ addColorStop() {} }),
     createRadialGradient: () => ({ addColorStop() {} }),
+    measureText: (text: string) => ({ width: text.length * 10 }),
   };
   return new Proxy(answers, {
     get: (known, key) => known[key as string] ?? (() => undefined),
@@ -123,7 +124,7 @@ export function fakeBrowser({ calm = false, renderer = "test", density = 1 } = {
   vi.spyOn(HTMLCanvasElement.prototype, "toBlob").mockImplementation((done) => {
     setTimeout(() => done(new Blob(["png"], { type: "image/png" })), 1);
   });
-  Object.assign(HTMLCanvasElement.prototype, { setPointerCapture() {}, releasePointerCapture() {} });
+  Object.assign(HTMLCanvasElement.prototype, { setPointerCapture() {}, hasPointerCapture: () => true, releasePointerCapture() {} });
   return {
     pending: () => vi.getTimerCount(),
     run: (seconds) => vi.advanceTimersByTime(seconds * 1000),

@@ -70,6 +70,15 @@ impl Workspace {
         self.catalog = other.catalog;
     }
 
+    pub fn has_blueprint(&self) -> bool {
+        self.blueprint.is_some()
+    }
+
+    /// 换上另一份里已经打开的蓝图，目录不变。
+    pub(crate) fn adopt_blueprint(&mut self, other: Self) {
+        self.blueprint = other.blueprint;
+    }
+
     pub fn open_blueprint(&mut self, path: &Path) -> Result<(), Failure> {
         self.blueprint = Some(open(path, |bytes| {
             let text = std::str::from_utf8(bytes).map_err(|e| ("invalid_json", e.to_string()))?;

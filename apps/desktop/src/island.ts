@@ -16,7 +16,7 @@ export type PresetState = { state: "ready" | "blank" | "missing" } | { state: "b
 
 /** 现在用的岛：默认岛垫底，用户自己的数据盖在上面。 */
 export interface IslandState {
-  /** 两层都没有数据可用时为 null，沙盘改用示意小岛。 */
+  /** 两层都没有数据可用时为 null，改用示意小岛。 */
   land: IslandSurvey | null;
   preset: PresetState;
   /** 用户自己的数据用上了没有。 */
@@ -27,12 +27,12 @@ export interface IslandState {
   added: AddedCells | null;
 }
 
-/** 叠好后还要放得下一份规划，否则打开沙盘时才失败。 */
+/** 叠好后还要放得下一份规划，否则铺开时才失败。 */
 function spread(preset: DefaultIsland | null, mine: PersonalIsland | null): IslandSurvey {
   const land = layIsland(preset, mine);
   const { x, z } = land.size;
   if (Math.max(x, z) > DEFAULT_LIMITS.side) {
-    throw new Error(`岛的范围 ${x}×${z} 超过了沙盘的上限 ${DEFAULT_LIMITS.side}`);
+    throw new Error(`岛的范围 ${x}×${z} 超过了能铺开的上限 ${DEFAULT_LIMITS.side}`);
   }
   return land;
 }

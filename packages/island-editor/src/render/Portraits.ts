@@ -30,6 +30,7 @@ export class Portraits {
   readonly #stage: Stage;
   readonly #invalidate: () => void;
   readonly #scene = new Scene();
+  readonly #sun = new DirectionalLight("#fff3dc", 2.75);
   readonly #camera = new OrthographicCamera();
   readonly #canvas = document.createElement("canvas");
   /** 按最近使用排序，最久没用的在前。值是图片地址，不用了必须释放。 */
@@ -45,11 +46,14 @@ export class Portraits {
     this.#stage = stage;
     this.#invalidate = invalidate;
     this.#canvas.width = this.#canvas.height = SIDE;
-    const sun = new DirectionalLight("#fff3dc", 2.75);
-    sun.position.set(-3, 6, 5);
-    // 与主画面的灯光同样多，着色器不必另外编译一份。
-    sun.castShadow = true;
-    this.#scene.add(sun, new HemisphereLight("#cfeaff", "#c9b48a", 1.7), new AmbientLight("#fff8ec", 0.7));
+    this.#sun.position.set(-3, 6, 5);
+    this.#sun.castShadow = true;
+    this.#scene.add(this.#sun, new HemisphereLight("#cfeaff", "#c9b48a", 1.7), new AmbientLight("#fff8ec", 0.7));
+  }
+
+  /** 与主画面的灯光同样多、同样投不投影子，着色器不必另外编译一份。 */
+  set casting(on: boolean) {
+    this.#sun.castShadow = on;
   }
 
   /** 开始显示一件物件的缩略图，画好后调用 `notify`。不再显示时必须调用返回的函数。 */
@@ -95,9 +99,10 @@ export class Portraits {
     const { domElement: canvas, shadowMap } = renderer;
     const context = this.#canvas.getContext("2d");
     if (this.#waiting.size === 0 || !context || Math.min(canvas.width, canvas.height) < SIDE) return;
-    const { ceiling, focus, breeze } = this.#stage;
-    const kept = [ceiling.value, focus.value, breeze.value] as const;
-    [ceiling.value, focus.value, breeze.value] = [1e4, 0, 0];
+    // 缩略图里的东西不在岛上：不切、不淡化、不摆动，也不算岛上的水和影子；总在白天，夜里也看得清颜色。
+    const { ceiling, focus, breeze, night, wet, baked } = this.#stage;
+    const kept = [ceiling.value, focus.value, breeze.value, night.value, wet.value, baked.value] as const;
+    [ceiling.value, focus.value, breeze.value, night.value, wet.value, baked.value] = [1e4, 0, 0, 0, 0, 0];
     // 这里不画阴影，主画面要更新的阴影留到主画面再画。
     const shadows = shadowMap.needsUpdate;
     shadowMap.needsUpdate = false;
@@ -123,7 +128,7 @@ export class Portraits {
     const { width, height } = canvas;
     renderer.setViewport(0, 0, width / renderer.getPixelRatio(), height / renderer.getPixelRatio());
     shadowMap.needsUpdate = shadows;
-    [ceiling.value, focus.value, breeze.value] = kept;
+    [ceiling.value, focus.value, breeze.value, night.value, wet.value, baked.value] = kept;
     if (this.#waiting.size > 0) this.#invalidate();
   }
 

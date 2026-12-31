@@ -1,4 +1,4 @@
-import { createReadStream, existsSync, readdirSync, statSync } from "node:fs";
+import { createReadStream, existsSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { join, normalize, sep } from "node:path";
 import react from "@vitejs/plugin-react";
 import type { Plugin } from "vite";
@@ -14,9 +14,21 @@ function localData(root = process.env.POKOLOOM_LOCAL_ROOT): Plugin {
     packs && existsSync(packs)
       ? readdirSync(packs).find((name) => existsSync(join(packs, name, "pack.json")))
       : undefined;
+  const islands = root && join(root, "local-assets/islands");
+  /** 可以切换的几座岛：文件名（不带后缀）和文件里写的名称。 */
+  const listIslands = () =>
+    (islands && existsSync(islands) ? readdirSync(islands) : [])
+      .filter((file) => file.endsWith(".json"))
+      .sort()
+      .map((file) => ({
+        id: file.slice(0, -".json".length),
+        name: (JSON.parse(readFileSync(join(islands!, file), "utf8")) as { name: string }).name,
+      }));
   const locate = (url: string): string | null => {
     if (!root) return null;
     if (url === "/catalog.json") return join(root, "local-assets/catalog/catalog.json");
+    if (url === "/default-island.json" || url === "/my-island.json") return join(root, "local-assets", url);
+    if (islands && /^\/islands\/\w+\.json$/.test(url)) return join(root, "local-assets", url);
     if (!packs || !pack || !url.startsWith("/pack/")) return null;
     const base = join(packs, pack) + sep;
     const path = normalize(join(base, decodeURIComponent(url.slice("/pack/".length))));
@@ -27,7 +39,13 @@ function localData(root = process.env.POKOLOOM_LOCAL_ROOT): Plugin {
     apply: "serve",
     configureServer(server) {
       server.middlewares.use("/@local", (request, response) => {
-        const path = locate((request.url ?? "").split("?")[0]!);
+        const url = (request.url ?? "").split("?")[0]!;
+        if (url === "/islands.json") {
+          response.setHeader("Content-Type", "application/json");
+          response.end(JSON.stringify(listIslands()));
+          return;
+        }
+        const path = locate(url);
         if (!path || !existsSync(path) || !statSync(path).isFile()) {
           response.statusCode = 404;
           response.end();
@@ -54,6 +72,7 @@ export default defineConfig(({ mode }) => ({
               index: "src/index.ts",
               "core/index": "src/core/index.ts",
               "icons/index": "src/icons/index.ts",
+              "paper/index": "src/paper/index.ts",
             },
             formats: ["es"],
             cssFileName: "style",

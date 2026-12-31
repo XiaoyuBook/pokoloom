@@ -1,113 +1,44 @@
+@import "./paper/paper.css";
+
 /*
- * 面板的颜色取自宿主的共用变量，默认值为深色主题；岛上的颜色不随主题变，画面始终是白天。
- * 所有选择器限定在 .pl-island 内。
+ * 编辑器铺满它所在的方框，工具浮在三维画面的四周。所有选择器限定在 .pl-island 内，
+ * 只有新建规划的表单（.pl-new）宿主也会用到。
+ *
+ * 宿主在角上放了自己的东西时，用这几个变量把地方让出来：
+ *   --pl-keep-top     右上角占多高，右侧一列从这里往下排
+ *   --pl-keep-left    左下角占多宽，快捷栏从这里往右排
+ *   --pl-keep-right   右下角占多宽
+ *   --pl-keep-corner  右上角占多宽，地名和箭头不会落在它底下
+ * 左上角被宿主的东西盖住一半时，把 --pl-note-ink 设为 0，收起印在那里的字。
  */
 .pl-island {
-  --_surface: var(--pl-surface, #1a2226);
-  --_surface-2: var(--pl-surface-2, #222c31);
-  --_text: var(--pl-text, #e6ece9);
-  --_muted: var(--pl-muted, #8fa09c);
-  --_border: var(--pl-border, #2e3b40);
-  --_accent: var(--pl-accent, #4fb39a);
-  --_plan: var(--pl-plan, #e6b450);
-  --_danger: var(--pl-danger, #e5484d);
-
-  /* 岛上的颜色 */
-  --_turf: #a6d84c;
-  --_turf-deep: #83bd34;
-  --_soil: #dfb07a;
-  --_soil-deep: #ba8450;
-  --_soil-ink: #4a2c10;
+  --_keep-top: var(--pl-keep-top, 16px);
+  --_keep-left: var(--pl-keep-left, 340px);
+  --_keep-right: var(--pl-keep-right, 16px);
+  /* 底下一排东西的高度，加上离窗口边缘的距离 */
+  --_foot: 80px;
   --_sea: #3eaade;
-  --_ink: #1c4a57;
-  /* 拿在手上、正在使用的东西 */
-  --_pick: #ffd24d;
-  --_pick-deep: #d99a1c;
-  --_pick-ink: #33260a;
+  /* 图例里的草地，与地图一致 */
+  --_turf: #a6d84c;
   /* 与 render/materials.ts 里的 MARK 一致 */
   --_mark-plan: var(--pl-mark-plan, #d96a00);
   --_mark-confirmed: var(--pl-mark-confirmed, #00705a);
 
-  /* 面板像一块有厚度的板子，下沿露出侧面。 */
-  --_edge: color-mix(in srgb, var(--_surface) 72%, #04222c);
-  --_lift: 0 3px 0 var(--_edge), 0 7px 16px rgb(9 48 62 / 24%);
-
-  container: pl-island / inline-size;
+  container: pl-island / size;
   height: 100%;
   min-height: 0;
   color: var(--_text);
   font-size: 13px;
   line-height: 1.5;
 }
-/* 清掉浏览器和宿主的默认样式。优先级压到最低，后面的类都能盖过它。 */
-:where(.pl-island) :where(*, *::before, *::after) {
-  box-sizing: border-box;
-}
-:where(.pl-island) :is(h2, h3, p, dl, dd, ul, ol, fieldset, hr) {
-  margin: 0;
-  padding: 0;
-  border: 0;
-}
-:where(.pl-island) :is(ul, ol) {
-  list-style: none;
-}
-:where(.pl-island) h3 {
-  font-size: 15px;
-  font-weight: 700;
-}
-:where(.pl-island) :is(button, input, select, kbd) {
-  font: inherit;
-  color: inherit;
-}
-:where(.pl-island) button:not(:disabled) {
-  cursor: pointer;
-}
-.pl-island :focus-visible {
-  outline: 3px solid var(--_accent);
-  outline-offset: 1px;
-}
-.pl-num {
-  font-variant-numeric: tabular-nums;
-}
-.pl-muted {
-  color: var(--_muted);
-}
-.pl-icon {
-  width: 18px;
-  height: 18px;
-  flex: none;
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 1.6;
-  stroke-linejoin: round;
-  stroke-linecap: round;
-}
-
-/* 画面铺满，面板浮在四周。中间一列留空，快捷栏正好在空地的中央。 */
 .pl-island-frame {
   position: relative;
-  display: grid;
-  grid-template:
-    "top top top" auto
-    "left . right" minmax(0, 1fr)
-    "left dock right" auto
-    "status status status" auto / auto minmax(0, 1fr) auto;
   height: 100%;
-  overflow: hidden;
+  /* 不用 hidden：焦点落到边上时，浏览器会把整个画面滚走。 */
+  overflow: clip;
   background: var(--_sea);
 }
-.pl-island-frame > :not(.pl-stage, dialog) {
-  position: relative;
-  z-index: 1;
-}
-/* 俯瞰时两侧没有面板，提示放在整个画面的中央。 */
-.pl-island-frame[data-overview] > .pl-dock {
-  grid-column: 1 / -1;
-}
-.pl-stage {
-  position: absolute;
-  inset: 0;
-}
+.pl-stage,
 .pl-viewport {
   position: absolute;
   inset: 0;
@@ -123,16 +54,27 @@
 }
 .pl-island .pl-viewport:focus-visible {
   outline: none;
+  box-shadow: none;
 }
 .pl-island .pl-viewport[data-tabbed] {
-  outline: 3px solid var(--_accent);
-  outline-offset: -3px;
+  outline: 4px solid var(--_yellow);
+  outline-offset: -4px;
 }
 .pl-island-canvas {
   display: block;
   width: 100%;
   height: 100%;
+  /* 看不出变化，只为单独合成。WebView2 略过被小图挡住的部分时会弄反上下，露出一块底色。 */
+  filter: opacity(1);
   touch-action: none;
+}
+/* 缩成小图后只看画面。四周的工具留着位置，镜头的取景才不会变。 */
+.pl-island-frame[data-small] > :not(.pl-stage) {
+  visibility: hidden;
+}
+/* 钉子各自决定看不看得见，所以整层拿掉。 */
+.pl-island-frame[data-small] .pl-pins {
+  display: none;
 }
 .pl-failure {
   position: absolute;
@@ -144,124 +86,230 @@
   background: var(--_surface);
   text-align: center;
 }
-
-/* 按钮与输入 */
-.pl-group {
-  display: flex;
-  padding: 3px;
-  gap: 2px;
-  border-radius: 13px;
-  background: var(--_surface);
-  box-shadow: var(--_lift);
-}
-.pl-button {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: 6px;
-  min-width: 36px;
-  min-height: 34px;
-  padding: 0 10px;
-  border: 0;
-  border-radius: 10px;
-  background: none;
-  white-space: nowrap;
-}
-.pl-button:hover:not(:disabled) {
-  background: var(--_surface-2);
-}
-.pl-button:disabled {
-  color: var(--_muted);
-  opacity: 0.5;
-}
-.pl-primary.pl-primary {
-  background: var(--_pick);
-  color: var(--_pick-ink);
-  font-weight: 700;
-  box-shadow: 0 2px 0 var(--_pick-deep);
-}
-.pl-primary:active {
-  translate: 0 2px;
-  box-shadow: none;
-}
-.pl-input {
-  min-height: 34px;
-  padding: 0 10px;
-  border: 0;
-  border-radius: 10px;
-  background: var(--_surface-2);
-}
-.pl-input::placeholder {
-  color: var(--_muted);
-  opacity: 1;
+.pl-failure h3 {
+  font-size: 22px;
 }
 
-/* 顶上：在哪里、撤销、文件 */
-.pl-top {
-  grid-area: top;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: flex-start;
-  gap: 8px;
-  padding: 12px 12px 0;
+/* ---- 左上：在哪里 ---- */
+
+/* 右上角宿主占着的地方。看不见，只用来量大小。 */
+.pl-corner {
+  position: absolute;
+  top: 0;
+  right: 0;
+  width: var(--pl-keep-corner, 0px);
+  height: var(--_keep-top);
+  visibility: hidden;
   pointer-events: none;
 }
-.pl-top > .pl-group {
+.pl-where {
+  position: absolute;
+  top: 16px;
+  left: 16px;
+  z-index: 1;
+  display: flex;
+  gap: 14px;
+  pointer-events: none;
+}
+.pl-where :is(.pl-stamp, .pl-coordinates > span:not(.pl-unseen)) {
   pointer-events: auto;
 }
-.pl-where {
-  margin-right: auto;
-  padding: 0 4px;
-}
-.pl-where[data-inside] {
+.pl-name {
   display: flex;
-  align-items: center;
-  gap: 12px;
-  padding: 0;
+  color: var(--_print);
+  line-height: 1;
+  white-space: nowrap;
 }
-/* 直接写在画面上的字，像地图上的地名：白字，深色描边。 */
-:is(.pl-where h2, .pl-where p, .pl-place-name) {
-  color: #fff;
-  -webkit-text-stroke: 5px var(--_ink);
-  paint-order: stroke fill;
+.pl-name-lead > span {
+  display: block;
+  font-size: 28px;
+  line-height: 29px;
 }
-.pl-where h2 {
-  font-size: 32px;
-  font-weight: 800;
-  line-height: 1.25;
+.pl-name-lead {
+  padding-top: 5px;
 }
-.pl-where[data-inside] h2 {
-  font-size: 23px;
+/* 三个字以内时小字也放大，与大字一样高。 */
+.pl-name-lead > span:first-child:nth-last-child(-n + 2),
+.pl-name-lead > span:first-child:nth-last-child(2) ~ span {
+  font-size: 42px;
+  line-height: 44px;
 }
-.pl-where p {
-  font-size: 13px;
+.pl-name-last {
+  margin: -9px 0 0 6px;
+  font-size: 98px;
+  line-height: 104px;
+  -webkit-text-stroke: 3px currentColor;
+}
+.pl-name-line {
+  max-width: 340px;
+  overflow: hidden;
+  padding: 2px 0 6px;
+  font-size: 34px;
+  line-height: 1.15;
+  text-overflow: ellipsis;
+}
+.pl-note,
+.pl-coordinates,
+.pl-where[data-inside] .pl-name {
+  opacity: var(--pl-note-ink, 1);
+  transition: opacity 160ms;
+}
+.pl-note {
+  font-size: 14px;
   font-weight: 600;
-  -webkit-text-stroke-width: 4px;
+  line-height: 25px;
+}
+/* 在地块里，这一块停在右上角宿主的东西左边，写不下的说明就换行。 */
+.pl-where[data-inside] {
+  max-width: calc(100% - 16px - var(--pl-keep-corner, 0px) - 10px);
+}
+/* 俯瞰时，说明接在海面上那几个大字的旁边。 */
+.pl-where:not([data-inside]) {
+  top: 0;
+  left: 0;
+}
+.pl-where:not([data-inside]) .pl-note {
+  position: absolute;
+  top: 31px;
+  left: calc(var(--pl-title-right) + 16px);
+  width: max-content;
+}
+.pl-where:not([data-inside]) .pl-name {
+  padding: 24px 0 0 28px;
+}
+.pl-where-line {
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+}
+.pl-where[data-inside] .pl-note {
+  margin-top: 5px;
+  font-size: 13px;
+  line-height: 20px;
+  word-break: keep-all;
+}
+.pl-map-stamp {
+  --rim: 8px;
+  flex: none;
+  grid-template-rows: 95px 25px;
+  align-self: start;
+  width: 117px;
+  height: 128px;
+  padding-bottom: 0;
+}
+.pl-minimap {
+  background: var(--_sea);
+  cursor: pointer;
+  touch-action: none;
+}
+.pl-minimap-disc {
+  position: absolute;
+  inset: 0;
+  transform: rotate(var(--pl-azimuth, 0));
+}
+.pl-minimap-disc canvas {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  translate: -50% -50%;
+}
+.pl-minimap-disc i {
+  position: absolute;
+  border: 3px solid #1a1d85;
+  outline: 1.5px solid #fff;
 }
 .pl-back {
-  display: inline-flex;
+  display: flex;
   align-items: center;
-  gap: 6px;
-  min-height: 40px;
-  padding: 0 16px 0 11px;
-  border: 0;
-  border-radius: 13px;
-  background: var(--_surface);
-  box-shadow: var(--_lift);
+  justify-content: center;
+  gap: 2px;
+  font-size: 12px;
   font-weight: 700;
-  pointer-events: auto;
+  line-height: 1;
+}
+.pl-back::before {
+  position: absolute;
+  inset: auto 0 0;
+  height: 25px;
+  content: "";
+}
+.pl-back .pl-icon {
+  width: 11px;
+  height: 11px;
 }
 .pl-back:hover {
-  background: var(--_surface-2);
+  text-decoration: underline;
+  text-decoration-thickness: 2px;
+  text-underline-offset: 3px;
+}
+.pl-coordinates {
+  display: flex;
+  gap: 10px;
+  margin-top: 5px;
+}
+.pl-coordinates > span:not(.pl-unseen) {
+  display: flex;
+  align-items: center;
+  gap: 3px;
+}
+.pl-coordinates i {
+  margin-right: 2px;
+  font-size: 14px;
+  line-height: 1;
+}
+.pl-coordinates b {
+  display: grid;
+  place-items: center;
+  width: 18px;
+  height: 24px;
+  background: var(--_edge);
+  box-shadow: 0 1px 0 rgb(var(--_drop) / 35%);
+  color: var(--_on-spot);
+}
+.pl-legend {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+.pl-key {
+  width: 14px;
+  height: 14px;
+  margin-left: 6px;
+  background-color: var(--_halo);
+}
+.pl-key:first-child {
+  margin-left: 0;
+}
+.pl-key-plan {
+  border: 1.5px dashed var(--_mark-plan);
+}
+.pl-key-confirmed {
+  border: 1.5px solid var(--_mark-confirmed);
+  background-image: linear-gradient(135deg, var(--_mark-confirmed) 38%, transparent 38%);
+}
+.pl-key-unknown {
+  background-image: repeating-linear-gradient(135deg, var(--_muted) 0 1px, transparent 1px 4px);
 }
 
-/* 勘测状态：色块上的图案与画面里的一致。 */
+/* 勘测状态：地形的数据从哪来、各占多少。色块上的图案与画面里的一致。 */
 .pl-survey {
+  display: flex;
+  flex-wrap: wrap;
   align-items: center;
-  gap: 10px;
-  padding: 3px 3px 3px 12px;
-  min-height: 40px;
+  gap: 2px 12px;
+  max-width: 400px;
+  margin-top: 4px;
+  font-size: 13px;
+  line-height: 22px;
+}
+.pl-survey > * {
   pointer-events: auto;
+}
+/* 印在这里的字收起来以后，看不见的按钮也不能点到。 */
+@container style(--pl-note-ink: 0) {
+  .pl-survey {
+    visibility: hidden;
+  }
 }
 .pl-survey > span {
   display: inline-flex;
@@ -269,11 +317,18 @@
   gap: 5px;
   white-space: nowrap;
 }
-.pl-survey > span:last-child {
-  padding-right: 9px;
+.pl-survey > button {
+  border-bottom: 2px solid currentColor;
+  line-height: 18px;
 }
-.pl-survey-scope {
-  font-weight: 700;
+.pl-survey > button:hover {
+  border-bottom-style: dashed;
+}
+/* 在地块里排在坐标右边，不能往下长到工具条上。 */
+.pl-where[data-inside] > .pl-survey {
+  align-content: flex-start;
+  flex: 0 1 300px;
+  margin-top: 5px;
 }
 .pl-swatch {
   width: 16px;
@@ -303,155 +358,217 @@
     linear-gradient(-45deg, transparent 42%, #ffedc7 42% 58%, transparent 58%), #5c1a33;
 }
 
-/* 左侧：工具与物件 */
+/* ---- 左侧：工具与物件 ---- */
+
 .pl-left {
-  grid-area: left;
-  display: flex;
-  align-items: flex-start;
-  gap: 8px;
-  min-height: 0;
-  padding: 12px 0 14px 12px;
+  position: absolute;
+  top: 160px;
+  bottom: calc(var(--_foot) - 12px);
+  left: 16px;
+  z-index: 1;
+  width: 276px;
+  pointer-events: none;
   transition:
-    transform 0.38s cubic-bezier(0.2, 0.9, 0.3, 1.15),
+    transform 0.34s cubic-bezier(0.15, 0.8, 0.3, 1),
     visibility 0s;
+}
+.pl-left > * {
+  pointer-events: auto;
 }
 .pl-left[data-away] {
   visibility: hidden;
-  transform: translateX(calc(-100% - 24px));
+  transform: translateX(calc(-100% - 32px));
   transition:
-    transform 0.25s ease-in,
-    visibility 0s 0.25s;
+    transform 0.22s ease-in,
+    visibility 0s 0.22s;
 }
-.pl-rail {
+.pl-items {
+  display: flex;
+  flex-direction: column;
+}
+.pl-items[data-open] {
+  height: 100%;
+}
+.pl-tools {
   display: grid;
-  gap: 3px;
-  width: 60px;
-  padding: 4px;
-  border-radius: 16px;
-  background: var(--_surface);
-  box-shadow: var(--_lift);
-}
-.pl-rail hr {
-  height: 2px;
-  margin: 2px 8px;
-  border-radius: 1px;
-  background: var(--_surface-2);
+  flex: none;
+  grid-template-columns: repeat(4, 1fr) 30px;
+  gap: 2px;
+  padding: 8px 6px 11px 10px;
 }
 .pl-tool {
   display: grid;
-  justify-items: center;
   align-content: center;
-  gap: 2px;
-  height: 52px;
-  padding: 0;
-  border: 0;
-  border-radius: 12px;
-  background: none;
+  justify-items: center;
+  gap: 3px;
+  height: 58px;
   font-size: 12px;
+  font-weight: 700;
   line-height: 1.2;
 }
 .pl-tool .pl-icon {
-  width: 21px;
-  height: 21px;
+  width: 26px;
+  height: 26px;
 }
-.pl-tool:hover {
-  background: var(--_surface-2);
+.pl-tools :is(.pl-tool, .pl-tools-fold):hover {
+  box-shadow: inset 0 0 0 2px var(--_yellow);
+}
+.pl-tools :focus-visible {
+  outline-color: var(--_yellow);
+  outline-offset: -3px;
+  box-shadow: none;
 }
 .pl-tool[aria-pressed="true"] {
-  height: 50px;
-  margin-bottom: 2px;
-  background: var(--_pick);
-  color: var(--_pick-ink);
-  font-weight: 700;
-  box-shadow: 0 2px 0 var(--_pick-deep);
+  background: var(--_yellow);
+  color: var(--_on-spot);
 }
-.pl-items {
-  width: 244px;
-  height: 100%;
-  overflow: hidden;
-  border-radius: 16px;
-  background: var(--_surface);
-  box-shadow: var(--_lift);
+.pl-tools-fold {
+  display: grid;
+  place-items: center;
 }
-.pl-items[hidden] {
-  display: none;
+.pl-tools-fold .pl-icon {
+  width: 14px;
+  height: 14px;
+}
+.pl-items-empty {
+  flex: 1;
+  overflow: auto;
 }
 .pl-palette {
   display: flex;
+  flex: 1;
   flex-direction: column;
-  height: 100%;
+  min-height: 0;
+  margin-top: -1px;
 }
 .pl-palette-find {
-  display: grid;
-  gap: 6px;
-  padding: 10px 10px 6px;
+  flex: none;
+  padding: 12px 16px 6px;
 }
-.pl-palette-find p {
-  padding: 0 2px;
-  font-size: 12px;
+.pl-items .pl-palette-find {
+  background: linear-gradient(var(--_surface-2), var(--_surface) 34px);
+  clip-path: polygon(4px 0, calc(100% - 4px) 0, 100% 100%, 0 100%);
+}
+.pl-palette-search {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  border-bottom: 2px solid var(--_text);
+}
+.pl-palette-search:focus-within {
+  border-color: var(--_yellow);
+  box-shadow: 0 2px 0 var(--_yellow);
+}
+.pl-palette-search .pl-icon {
+  width: 17px;
+  height: 17px;
+}
+.pl-palette-search .pl-input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  box-shadow: none;
+  font-size: 14px;
 }
 .pl-select {
   position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 34px;
+  padding-right: 20px;
+  font-size: 12px;
 }
 .pl-select select {
+  position: absolute;
+  inset: 0;
   width: 100%;
   appearance: none;
-  padding-right: 28px;
+  padding: 0 116px 0 0;
+  border: 0;
+  background: none;
+  font-size: 13px;
+  font-weight: 700;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+.pl-select option {
+  background: var(--_surface);
+  color: var(--_text);
+}
+.pl-select p {
+  margin-left: auto;
+  pointer-events: none;
 }
 .pl-select .pl-icon {
   position: absolute;
-  top: calc(50% - 7px);
-  right: 8px;
-  width: 14px;
-  color: var(--_muted);
+  right: 0;
+  width: 13px;
+  height: 13px;
   pointer-events: none;
-}
-.pl-palette-find option {
-  background: var(--_surface);
 }
 .pl-palette-list {
   flex: 1;
-  overflow-y: auto;
+  overflow: hidden auto;
+  background: var(--_surface);
   scrollbar-width: thin;
   scrollbar-color: var(--_border) transparent;
 }
 .pl-palette-list ul {
   position: relative;
 }
+/* 行与行之间是撕开用的小孔。 */
 .pl-palette-list li {
   position: absolute;
-  inset-inline: 8px;
+  inset-inline: 0;
+  background: radial-gradient(circle, var(--_border) 1.3px, transparent 1.7px) 16px 100% / 7px 3px repeat-x;
 }
 .pl-item {
+  position: relative;
   display: grid;
-  grid-template-columns: 38px minmax(0, 1fr);
+  grid-template-columns: 34px minmax(0, 1fr);
   align-items: center;
-  gap: 9px;
+  gap: 11px;
+  isolation: isolate;
   width: 100%;
-  height: calc(100% - 2px);
-  padding: 0 8px 0 5px;
-  border: 0;
-  border-radius: 11px;
-  background: none;
-  text-align: left;
-}
-.pl-item:hover {
-  background: var(--_surface-2);
+  height: 100%;
+  padding: 0 14px 1px 16px;
 }
 .pl-item[aria-pressed="true"] {
-  background: var(--_pick);
-  color: var(--_pick-ink);
+  color: var(--_on-spot);
+}
+.pl-item[aria-pressed="true"]::before {
+  --cut: #0000 2.6px, #000 3.2px;
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background: var(--_yellow);
+  content: "";
+  mask:
+    radial-gradient(circle at 50% 0, var(--cut)) 0 0 / 10.67px 100% round no-repeat,
+    radial-gradient(circle at 50% 100%, var(--cut)) 0 0 / 10.67px 100% round no-repeat;
+  mask-composite: intersect;
+}
+.pl-item:focus-visible {
+  outline-offset: -3px;
 }
 .pl-item-text {
   display: grid;
   grid-template-columns: minmax(0, 1fr);
-  line-height: 1.4;
 }
 .pl-item-name {
   overflow: hidden;
-  font-weight: 600;
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 18px;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+.pl-item:hover:not(:disabled) .pl-item-name {
+  text-decoration: underline;
+  text-decoration-thickness: 2px;
+  text-underline-offset: 3px;
 }
 .pl-item-info {
   display: flex;
@@ -459,18 +576,23 @@
   gap: 8px;
   color: var(--_muted);
   font-size: 12px;
+  line-height: 16px;
   white-space: nowrap;
 }
 .pl-item[aria-pressed="true"] .pl-item-info {
   color: inherit;
+}
+.pl-item:disabled .pl-item-name {
+  color: var(--_muted);
+  font-weight: 400;
 }
 .pl-item-info span:first-child {
   overflow: hidden;
   text-overflow: ellipsis;
 }
 .pl-item :is(.pl-asset-icon, .pl-footprint) {
-  width: 38px;
-  height: 38px;
+  width: 34px;
+  height: 34px;
   object-fit: contain;
 }
 .pl-footprint {
@@ -478,7 +600,7 @@
 }
 .pl-footprint :is(rect, path) {
   fill: none;
-  stroke: var(--_muted);
+  stroke: currentColor;
 }
 .pl-footprint .pl-footprint-grid {
   stroke: var(--_border);
@@ -488,156 +610,110 @@
   stroke-width: 2.5;
 }
 
-/* 右侧：小地图、视角、高度 */
+/* ---- 右侧：视角与高度 ---- */
+
+/* 上面让给宿主，下面让给底下那一排。剩下多高，决定里面怎么排，见这一节的末尾。 */
 .pl-right {
-  grid-area: right;
+  position: absolute;
+  top: var(--_keep-top);
+  right: 16px;
+  bottom: calc(var(--_foot) + 28px);
+  z-index: 1;
+  container: pl-right / size;
+  width: 136px;
+  pointer-events: none;
+}
+.pl-right-stack {
   display: flex;
   flex-direction: column;
   align-items: flex-end;
-  gap: 10px;
-  min-height: 0;
-  padding: 12px 12px 14px 0;
-  pointer-events: none;
+  gap: 6px;
+  width: 64px;
+  height: 100%;
+  margin-left: auto;
 }
-.pl-right > * {
+.pl-right-stack > * {
   pointer-events: auto;
-}
-.pl-map {
-  position: relative;
-  flex: none;
-  width: 156px;
-  aspect-ratio: 1;
-  overflow: hidden;
-  border: 5px solid var(--_surface);
-  border-radius: 50%;
-  background: var(--_sea);
-  box-shadow: var(--_lift);
-  cursor: pointer;
-  touch-action: none;
-  animation: pl-arrive 0.38s cubic-bezier(0.2, 0.9, 0.3, 1.15);
-}
-/* 正上方的缺口就是正在看的方向 */
-.pl-map::after {
-  position: absolute;
-  top: -1px;
-  left: calc(50% - 8px);
-  border: 8px solid transparent;
-  border-top: 9px solid var(--_surface);
-  border-bottom: 0;
-  content: "";
-}
-.pl-map-disc {
-  position: absolute;
-  inset: 0;
-  transform: rotate(var(--pl-azimuth, 0));
-}
-.pl-map-disc canvas {
-  position: absolute;
-  top: 50%;
-  left: 50%;
-  translate: -50% -50%;
-}
-.pl-map-disc i {
-  position: absolute;
-  border: 2.5px solid #fff;
-  border-radius: 3px;
-  box-shadow: 0 0 0 1.5px var(--_ink);
 }
 .pl-camera {
   display: grid;
-  grid-auto-columns: 1fr;
-  grid-auto-flow: column;
-  width: 156px;
-  padding: 4px;
-  border-radius: 16px;
-}
-.pl-camera .pl-button {
-  flex-direction: column;
   gap: 1px;
-  min-width: 0;
-  padding: 5px 0 6px;
-  border-radius: 12px;
+}
+.pl-view-button {
+  display: grid;
+  justify-items: center;
+  width: 52px;
+  padding: 5px 0 3px;
   font-size: 12px;
+  line-height: 1.25;
 }
-.pl-camera .pl-button[aria-pressed="true"] .pl-icon {
-  color: color-mix(in srgb, var(--_turf-deep) 78%, var(--_text));
+.pl-view-button:hover,
+.pl-view-button[aria-expanded="true"] {
+  --_halo: var(--_yellow);
+  color: var(--_on-spot);
 }
-.pl-camera .pl-button[aria-pressed="false"] {
-  color: var(--_muted);
+/* 透明的选单盖满整个按钮，点哪里都打得开。 */
+.pl-view-choice {
+  position: relative;
+}
+.pl-view-choice > span {
+  white-space: nowrap;
+}
+.pl-view-choice select {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  appearance: none;
+  border: 0;
+  opacity: 0;
+  font-size: 13px;
+  cursor: pointer;
+}
+.pl-view-choice:focus-within {
+  --_halo: var(--_yellow);
+  color: var(--_on-spot);
+}
+.pl-view-choice option {
+  background: var(--_surface);
+  color: var(--_text);
 }
 .pl-layers {
   display: flex;
+  flex: 0 1 auto;
   flex-direction: column;
-  width: 156px;
+  align-items: flex-end;
   min-height: 0;
-  padding: 4px;
-  border-radius: 16px;
-  background: var(--_surface);
-  box-shadow: var(--_lift);
-  animation: pl-arrive 0.38s 0.05s cubic-bezier(0.2, 0.9, 0.3, 1.15) backwards;
 }
-.pl-segments {
+.pl-snaps {
   display: grid;
-  grid-template-columns: 1fr 1fr;
-  gap: 3px;
 }
-.pl-segments button {
+.pl-snaps .pl-stamp {
+  width: 64px;
+  height: 53px;
+}
+.pl-snaps .pl-face {
   display: grid;
+  align-content: center;
   justify-items: center;
   gap: 1px;
-  padding: 5px 0 6px;
-  border: 0;
-  border-radius: 12px;
-  background: none;
   font-size: 12px;
-}
-.pl-segments button:hover {
-  background: var(--_surface-2);
-}
-.pl-segments button[aria-pressed="true"] {
-  background: var(--_pick);
-  color: var(--_pick-ink);
   font-weight: 700;
+  line-height: 1.25;
+}
+.pl-snaps .pl-icon {
+  width: 20px;
+  height: 20px;
 }
 .pl-staff {
-  display: grid;
-  grid-template: auto minmax(90px, 260px) auto / auto 1fr auto;
-  gap: 6px 4px;
-  min-height: 0;
-  padding: 8px 5px 5px;
-}
-.pl-staff-step {
-  display: grid;
-  place-items: center;
-  width: 28px;
-  height: 28px;
-  padding: 0;
-  border: 0;
-  border-radius: 9px;
-  background: var(--_surface-2);
-}
-.pl-staff-step:disabled {
-  opacity: 0.45;
-}
-.pl-staff-now {
-  align-self: center;
-  color: var(--_muted);
-  text-align: center;
-}
-.pl-staff-now b {
-  color: var(--_text);
-  font-size: 17px;
-}
-.pl-staff-rod,
-.pl-staff-views {
-  grid-column: 1 / -1;
+  flex: 0 1 192px;
+  width: 64px;
+  min-height: 96px;
 }
 .pl-staff-rod {
   display: flex;
   flex-direction: column-reverse;
-  overflow: hidden;
-  border-radius: 9px;
-  background: var(--_surface-2);
+  padding: 0 5px 0 24px;
   cursor: ns-resize;
   touch-action: none;
 }
@@ -645,130 +721,324 @@
   position: relative;
   flex: 1 1 0;
   min-height: 0;
+  border-left: 2px solid currentColor;
 }
 .pl-staff-layer i {
   position: absolute;
-  inset: 0 auto 0 0;
-  background: var(--_mark-plan);
-  opacity: 0.75;
+  inset: 0.5px auto 0.5px 0;
+  background: currentColor;
 }
 .pl-staff-layer small {
   position: absolute;
-  right: 7px;
+  top: 50%;
+  right: calc(100% + 5px);
+  translate: 0 -50%;
+}
+/* 最底下那一层的数字往上提，不然会被裁掉一半。 */
+.pl-staff-layer:first-child small {
+  top: auto;
   bottom: 0;
-  z-index: 1;
-  color: var(--_muted);
-  font-size: 11px;
-  line-height: 1;
+  translate: none;
 }
 .pl-staff-layer[data-current] {
-  z-index: 2;
-  box-shadow: 0 0 0 2px var(--_pick-deep);
-  background: var(--_pick);
+  z-index: 1;
+  background: var(--_yellow);
+  box-shadow: 0 0 0 2px var(--_yellow);
+}
+/* 旗子插在标尺左边，跟着当前层上下走。 */
+.pl-staff-flag {
+  position: absolute;
+  right: calc(100% - 7px);
+  bottom: calc(5px + (100% - 10px) * var(--pl-height) - 12px);
+  display: flex;
+  align-items: center;
+  height: 24px;
+  background: var(--_yellow);
+  box-shadow: 0 0 0 2.5px var(--_edge);
+  color: var(--_on-spot);
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1;
+}
+.pl-staff-flag output {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 3px;
+  min-width: 34px;
+}
+.pl-staff-flag button {
+  display: grid;
+  place-items: center;
+  width: 22px;
+  height: 24px;
+}
+.pl-staff-flag button:hover:not(:disabled) {
+  background: var(--_on-spot);
+  color: var(--_yellow);
+}
+.pl-staff-flag button:disabled {
+  opacity: 0.4;
 }
 .pl-staff-views {
-  display: flex;
-  justify-content: space-between;
+  flex: none;
+  width: 64px;
+}
+.pl-staff-views .pl-face {
+  display: grid;
+  padding: 2px 0;
 }
 .pl-staff-views button {
-  padding: 3px 6px;
-  border: 0;
-  border-radius: 8px;
-  background: none;
+  height: 21px;
   font-size: 12px;
+  text-align: center;
 }
 .pl-staff-views button:hover {
-  background: var(--_surface-2);
+  text-decoration: underline;
+  text-decoration-thickness: 2px;
+  text-underline-offset: 2px;
 }
 .pl-staff-views button[aria-pressed="true"] {
-  background: var(--_surface-2);
+  background: var(--_yellow);
+  color: var(--_on-spot);
   font-weight: 700;
 }
 
-/* 底部：手上的东西与快捷栏 */
+/* 矮一点：两个两个并排。标尺在左，旗子和显示范围在右。 */
+@container pl-right (height < 570px) {
+  .pl-right-stack {
+    width: 136px;
+  }
+  .pl-camera {
+    grid-template-columns: 68px 68px;
+    justify-items: center;
+  }
+  .pl-layers {
+    display: grid;
+    grid-template: auto minmax(0, 192px) / 64px 72px;
+    align-items: stretch;
+  }
+  .pl-snaps {
+    grid-column: 1 / -1;
+    grid-template-columns: 1fr 1fr;
+  }
+  .pl-snaps .pl-stamp {
+    width: auto;
+  }
+  .pl-staff {
+    min-height: 0;
+  }
+  .pl-staff-flag {
+    top: 2.5px;
+    right: auto;
+    bottom: auto;
+    left: calc(100% + 2.5px);
+    justify-content: space-between;
+    width: 67px;
+  }
+  .pl-staff-flag button {
+    width: 20px;
+  }
+  .pl-staff-flag output {
+    min-width: 0;
+  }
+  .pl-staff-views {
+    align-self: start;
+    width: auto;
+    margin-top: 29px;
+  }
+}
+/* 再矮一点：视角那几个按钮三个一排，给标尺留出地方。 */
+@container pl-right (height < 306px) {
+  .pl-camera {
+    grid-template-columns: repeat(3, 45px);
+  }
+  .pl-view-button {
+    width: 45px;
+    font-size: 11px;
+  }
+}
+/* 窗口又窄又矮时，左边的工具条会压到带字的按钮，只留图标。 */
+@container pl-island (width < 500px) {
+  @container pl-right (height < 306px) {
+    .pl-camera {
+      grid-template-columns: repeat(3, 36px);
+      justify-content: end;
+    }
+    .pl-view-button {
+      width: 36px;
+    }
+    .pl-view-button > span {
+      position: absolute;
+      overflow: hidden;
+      width: 1px;
+      height: 1px;
+      clip-path: inset(50%);
+    }
+  }
+}
+/* 再矮就排不下标尺了，收成五行，每样都还点得到。 */
+@container pl-right (height < 262px) {
+  .pl-right-stack {
+    gap: 4px;
+    width: 108px;
+  }
+  .pl-camera {
+    grid-template-columns: repeat(3, 36px);
+    gap: 0;
+  }
+  .pl-view-button {
+    width: 36px;
+    padding: 2px 0;
+  }
+  .pl-view-button > span {
+    position: absolute;
+    overflow: hidden;
+    width: 1px;
+    height: 1px;
+    clip-path: inset(50%);
+  }
+  .pl-layers {
+    display: grid;
+    grid-template: none / 108px;
+    gap: 4px;
+  }
+  .pl-snaps {
+    grid-column: auto;
+  }
+  .pl-snaps .pl-stamp {
+    height: 30px;
+  }
+  .pl-snaps .pl-icon,
+  .pl-staff-rod {
+    display: none;
+  }
+  .pl-staff {
+    width: auto;
+  }
+  .pl-staff-flag {
+    position: static;
+    width: auto;
+    box-shadow: none;
+  }
+  .pl-staff-flag button {
+    width: 30px;
+  }
+  .pl-staff-views {
+    margin-top: 0;
+  }
+  .pl-staff-views .pl-face {
+    grid-template-columns: auto auto auto;
+    padding: 0;
+  }
+  .pl-staff-views button {
+    height: 24px;
+  }
+}
+
+/* ---- 底部：手上的东西与快捷栏 ---- */
+
 .pl-dock {
-  container-type: inline-size;
-  grid-area: dock;
+  position: absolute;
+  right: var(--_keep-right);
+  bottom: 16px;
+  left: var(--_keep-left);
+  z-index: 1;
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 9px;
-  min-width: 0;
-  padding: 0 12px 14px;
+  container: pl-dock / inline-size;
   pointer-events: none;
 }
-.pl-dock > * {
-  max-width: 100%;
+.pl-dock > * > * {
   pointer-events: auto;
 }
+.pl-bench {
+  --slot: min(53.33px, 100cqi / 9);
+  position: relative;
+  display: flex;
+  align-items: flex-end;
+  justify-content: flex-end;
+  gap: 8px;
+  width: calc(var(--slot) * 9);
+  max-width: 100%;
+}
+.pl-island-frame[data-overview] .pl-bench {
+  justify-content: center;
+}
+/* 停在拿着的那一格上面，太靠右时往回收。 */
 .pl-hand {
+  --rim: 5px;
+  flex: 0 1 auto;
+  min-width: 0;
+  min-height: 43px;
+  margin-bottom: 10px;
+  margin-right: auto;
+  margin-left: min(var(--slot) * var(--pl-slot), 100% - 400px);
+}
+.pl-hand:not(:has(.pl-numeral)) {
+  margin-left: 0;
+}
+.pl-hand > .pl-face {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  justify-content: center;
   gap: 2px 12px;
-  padding: 5px 14px;
-  border-radius: 13px;
-  background: var(--_surface);
-  box-shadow: var(--_lift);
+  padding: 4px 12px;
+  font-size: 13px;
 }
 .pl-hand strong {
-  font-size: 14px;
-}
-.pl-hand > span.pl-num {
-  color: var(--_muted);
+  font-size: 15px;
 }
 .pl-hand-button {
   display: inline-flex;
   align-items: center;
   gap: 5px;
-  min-height: 28px;
-  padding: 0 9px;
-  border: 0;
-  border-radius: 9px;
-  background: var(--_surface-2);
+  min-height: 26px;
+  padding: 0 7px;
+  font-size: 13px;
+  font-weight: 700;
 }
-.pl-hand-button:hover {
-  box-shadow: inset 0 0 0 2px var(--_border);
+.pl-hand :is(.pl-hand-button, .pl-stepper button):hover:not(:disabled) {
+  background: var(--_on-spot);
+  color: var(--_yellow);
 }
 .pl-hand-button .pl-icon {
-  width: 15px;
-  height: 15px;
+  width: 16px;
+  height: 16px;
 }
 .pl-hand-actions {
   display: flex;
-  gap: 6px;
+  gap: 2px;
 }
-.pl-hand-tip {
-  color: var(--_muted);
+.pl-hand-area {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }
 .pl-stepper {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 4px;
 }
 .pl-stepper button {
-  width: 26px;
-  height: 26px;
-  padding: 0;
-  border: 0;
-  border-radius: 8px;
-  background: var(--_surface-2);
-  font-size: 16px;
+  width: 24px;
+  height: 24px;
+  font-size: 17px;
+  font-weight: 700;
   line-height: 1;
+  text-align: center;
 }
 .pl-stepper button:disabled {
-  opacity: 0.45;
+  opacity: 0.4;
 }
 .pl-stepper output {
-  min-width: 1.4em;
-  font-weight: 700;
+  min-width: 1.2em;
   text-align: center;
 }
 .pl-selection dl {
   display: flex;
   flex-wrap: wrap;
-  justify-content: center;
   gap: 0 12px;
 }
 .pl-selection dl div {
@@ -776,119 +1046,105 @@
   gap: 5px;
 }
 .pl-selection dt {
-  color: var(--_muted);
+  opacity: 0.8;
 }
-
-/* 从岛上切下来的一条地：草皮的下沿垂到土上，格子嵌在土里。 */
-.pl-hotbar {
-  --slot: clamp(27px, (100cqw - 76px) / 9, 52px);
-  --scallop: 15px;
-  position: relative;
-  display: flex;
-  gap: 5px;
-  padding: 21px 12px 11px;
-  border-radius: 15px;
-  background:
-    radial-gradient(
-        circle at 50% 0,
-        var(--_turf) calc(var(--scallop) * 0.52),
-        var(--_turf-deep) calc(var(--scallop) * 0.52 + 0.5px) calc(var(--scallop) * 0.52 + 2px),
-        transparent calc(var(--scallop) * 0.52 + 2.5px)
-      )
-      0 9px / var(--scallop) 12px repeat-x,
-    linear-gradient(var(--_turf) 10px, var(--_soil) 10px);
-  box-shadow:
-    0 4px 0 var(--_soil-deep),
-    0 9px 18px rgb(9 48 62 / 28%);
-  animation: pl-rise 0.42s cubic-bezier(0.2, 0.9, 0.3, 1.2);
+.pl-history {
+  flex: none;
+  width: 85px;
+  height: 43px;
+  margin-bottom: 10px;
 }
-.pl-slot {
-  position: relative;
+.pl-history .pl-face {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+}
+.pl-history button {
   display: grid;
   place-items: center;
-  width: var(--slot);
-  height: var(--slot);
-  padding: 0;
-  border: 0;
-  border-radius: 11px;
-  background: color-mix(in srgb, var(--_soil-deep) 62%, var(--_soil));
-  box-shadow: inset 0 3px 0 rgb(74 44 16 / 28%);
-  color: var(--_soil-ink);
-  transition:
-    translate 0.16s cubic-bezier(0.2, 0.9, 0.3, 1.4),
-    background-color 0.12s;
 }
-.pl-slot:hover:not(:disabled) {
-  background: color-mix(in srgb, var(--_soil-deep) 34%, var(--_soil));
+.pl-history button:hover:not(:disabled) {
+  background: var(--_yellow);
+  color: var(--_on-spot);
+}
+.pl-history button:disabled {
+  opacity: 0.35;
+}
+.pl-history .pl-icon {
+  width: 18px;
+  height: 18px;
+}
+.pl-hotbar {
+  --slot: min(53.33px, 100cqi / 9);
+  display: flex;
+}
+.pl-slot {
+  --rim: 5px;
+  width: var(--slot);
+  height: 64px;
+  transition: translate 0.14s;
+}
+.pl-slot.pl-slot:hover:not(:disabled) {
+  translate: 0 -4px;
 }
 .pl-slot[aria-pressed="true"],
-.pl-slot[aria-pressed="true"]:hover {
-  translate: 0 -9px;
-  background: var(--_pick);
-  box-shadow:
-    0 4px 0 var(--_pick-deep),
-    0 9px 9px rgb(74 44 16 / 34%);
+.pl-slot[aria-pressed="true"].pl-slot:hover {
+  z-index: 1;
+  translate: 0 -10px;
+}
+.pl-slot .pl-face {
+  display: grid;
+  place-items: center;
+  padding-top: 12px;
+}
+.pl-slot .pl-numeral {
+  position: absolute;
+  top: 5px;
+  left: 5px;
 }
 .pl-slot :is(.pl-asset-icon, .pl-footprint) {
-  width: calc(var(--slot) - 9px);
-  height: calc(var(--slot) - 9px);
+  width: min(36px, 100%);
+  height: 36px;
   object-fit: contain;
 }
 .pl-slot .pl-footprint {
-  padding: 7px;
-}
-.pl-slot .pl-footprint :is(rect, path) {
-  stroke: var(--_soil-ink);
-}
-.pl-slot kbd {
-  position: absolute;
-  top: 2px;
-  left: 5px;
-  font-size: 11px;
-  font-weight: 700;
-  line-height: 1.2;
-}
-.pl-slot:not(:disabled) kbd {
-  -webkit-text-stroke: 3px color-mix(in srgb, var(--_soil) 80%, #fff);
-  paint-order: stroke fill;
-}
-.pl-invite {
-  padding: 9px 20px;
-  border-radius: 15px;
-  background: var(--_surface);
-  box-shadow: var(--_lift);
-  font-size: 15px;
-  font-weight: 700;
+  padding: 5px;
 }
 
+/* 夹在画面和工具之间的一张小条子。 */
 .pl-message-area {
   display: flex;
   justify-content: center;
+  max-width: 100%;
 }
 .pl-message {
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 7px 8px 7px 14px;
-  border-radius: 13px;
+  gap: 8px;
+  max-width: 560px;
+  margin-bottom: 12px;
+  padding: 7px 6px 7px 14px;
   background: var(--_surface);
-  box-shadow: var(--_lift);
+  color: var(--_text);
+  font-size: 14px;
+  filter: drop-shadow(0 1px 0 rgb(var(--_drop) / 30%)) drop-shadow(0 5px 9px rgb(var(--_drop) / 28%));
 }
 .pl-message[data-tone="error"] {
   border-left: 6px solid var(--_danger);
 }
 .pl-message button {
   display: grid;
-  padding: 4px;
-  border: 0;
-  border-radius: 8px;
-  background: none;
+  flex: none;
+  place-items: center;
+  width: 28px;
+  height: 28px;
 }
-.pl-message button:hover {
-  background: var(--_surface-2);
+.pl-message .pl-icon {
+  width: 12px;
+  height: 12px;
 }
 
-/* 钉在三维位置上的东西 */
+/* ---- 钉在三维位置上的东西 ---- */
+
 .pl-pins {
   position: absolute;
   inset: 0;
@@ -907,150 +1163,62 @@
 .pl-place {
   display: grid;
   justify-items: center;
-  gap: 1px;
-  padding: 2px 8px 6px;
-  border: 0;
-  background: none;
+  gap: 3px;
+  padding: 4px 8px 6px;
   white-space: nowrap;
   transform: translate(-50%, -100%);
 }
 .pl-place-name {
-  font-size: 19px;
-  font-weight: 800;
+  font-size: 17px;
+  line-height: 1.2;
+  -webkit-text-stroke-width: 5px;
 }
 .pl-place:is(:hover, :focus-visible) .pl-place-name {
-  color: var(--_pick);
+  --_halo: var(--_yellow);
+  color: var(--_on-spot);
 }
 .pl-built {
-  position: relative;
-  display: flex;
-  align-items: center;
-  gap: 5px;
-  padding: 3px 11px 3px 8px;
-  border-radius: 12px;
-  background: #fff;
-  box-shadow:
-    0 3px 0 #c9d6d8,
-    0 7px 14px rgb(9 48 62 / 26%);
-  color: var(--_ink);
-  font-weight: 700;
+  --hole: 2.4px;
+  --pitch: 8px;
+  --rim: 5px;
 }
-.pl-built::after {
-  position: absolute;
-  top: 100%;
-  left: calc(50% - 7px);
-  border: 7px solid transparent;
-  border-top: 9px solid #c9d6d8;
-  border-bottom: 0;
-  content: "";
+.pl-built .pl-face {
+  padding: 4px 8px;
 }
-.pl-built .pl-icon {
-  color: var(--_mark-plan);
-}
-.pl-place:is(:hover, :focus-visible) .pl-built {
-  background: #fff4d2;
-}
-.pl-hop {
-  display: grid;
-  place-items: center;
-  width: 38px;
-  height: 38px;
-  padding: 0;
-  border: 0;
-  border-radius: 50%;
-  background: var(--_surface);
-  box-shadow: var(--_lift);
-  transform: translate(-50%, -50%);
-}
-.pl-hop:hover {
-  background: var(--_pick);
-  color: var(--_pick-ink);
-}
-.pl-hop .pl-icon {
-  rotate: var(--pl-turn, 0);
+.pl-place:is(:hover, :focus-visible) .pl-built .pl-face {
+  --_face: var(--_yellow);
+  color: var(--_on-spot);
 }
 .pl-problem {
   width: max-content;
-  max-width: 260px;
+  max-width: 320px;
+  margin-bottom: 12px;
   padding: 4px 12px;
-  border-radius: 11px;
-  background: #cf2430;
-  box-shadow:
-    0 3px 0 #96121c,
-    0 7px 14px rgb(9 48 62 / 26%);
-  color: #fff;
+  border-left: 6px solid var(--_danger);
+  background: var(--_surface);
+  color: var(--_text);
   font-weight: 700;
+  filter: drop-shadow(0 3px 5px rgb(var(--_drop) / 35%));
   transform: translate(-50%, calc(-100% - 12px));
 }
 
-/* 状态栏 */
-.pl-status {
-  grid-area: status;
-  display: flex;
-  flex-wrap: wrap;
-  align-items: center;
-  gap: 0 20px;
-  padding: 3px 14px;
-  background: var(--_surface);
-  color: var(--_muted);
-  font-size: 12px;
-}
-.pl-status-cursor {
-  min-width: 118px;
-  color: var(--_text);
-  white-space: pre;
-}
-.pl-status-end {
-  margin-left: auto;
-}
-.pl-legend {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-}
-.pl-key {
-  width: 14px;
-  height: 14px;
-  margin-left: 6px;
-}
-.pl-key:first-child {
-  margin-left: 0;
-}
-.pl-key-plan {
-  border: 1.5px dashed var(--_mark-plan);
-}
-.pl-key-confirmed {
-  border: 1.5px solid var(--_mark-confirmed);
-  background: linear-gradient(135deg, var(--_mark-confirmed) 38%, transparent 38%);
-}
-.pl-key-unknown {
-  background: repeating-linear-gradient(135deg, var(--_muted) 0 1px, transparent 1px 4px);
-}
+/* ---- 素材包的问题 ---- */
 
-/* 素材包的问题 */
 .pl-pack-report {
   position: absolute;
-  top: 66px;
+  top: 16px;
   left: 50%;
   z-index: 3;
-  width: min(440px, calc(100% - 32px));
-  padding: 10px 14px;
-  border-radius: 16px;
-  background: var(--_surface);
-  box-shadow: var(--_lift);
+  width: min(420px, calc(100% - 32px));
   translate: -50%;
 }
-.pl-island-frame > .pl-pack-report {
-  position: absolute;
-  z-index: 3;
-}
 .pl-pack-report summary {
-  font-weight: 600;
-  cursor: pointer;
+  font-size: 14px;
+  font-weight: 700;
 }
 .pl-pack-report ul {
   max-height: 180px;
-  margin: 6px 0;
+  margin: 8px 0 14px;
   overflow: auto;
 }
 .pl-pack-report li {
@@ -1060,138 +1228,179 @@
 }
 .pl-pack-report b {
   color: var(--_text);
-  font-weight: 600;
-}
-.pl-pack-report .pl-button {
-  background: var(--_surface-2);
 }
 
-/* 对话框 */
-.pl-dialog {
-  width: min(400px, calc(100vw - 32px));
-  padding: 20px;
-  border: 0;
-  border-radius: 20px;
-  background: var(--_surface);
-  box-shadow: var(--_lift);
-  color: var(--_text);
+/* ---- 文件，以及新建规划 ---- */
+
+.pl-files {
+  position: absolute;
+  bottom: 16px;
+  left: 16px;
+  z-index: 2;
 }
-.pl-dialog::backdrop {
-  background: rgb(5 36 48 / 50%);
+.pl-files-row {
+  display: flex;
+}
+.pl-files-row .pl-stamp {
+  width: 75px;
+  height: 64px;
+}
+.pl-files-row .pl-face {
+  display: grid;
+  align-content: center;
+  justify-items: center;
+  gap: 3px;
+  font-size: 12px;
+  font-weight: 700;
+  line-height: 1.2;
+}
+.pl-files > .pl-letter {
+  width: 300px;
+  margin-bottom: -12px;
+}
+.pl-files > .pl-letter > .pl-fold {
+  padding-bottom: 32px;
 }
 .pl-choices {
   display: grid;
-  gap: 6px;
+  gap: 8px;
 }
 .pl-choices legend {
-  padding: 10px 0 6px;
+  padding-bottom: 8px;
   color: var(--_muted);
 }
 .pl-choice {
   display: flex;
-  align-items: baseline;
-  gap: 10px;
-  padding: 10px 14px;
-  border-radius: 13px;
+  align-items: flex-start;
+  gap: 9px;
+  padding: 9px 12px 10px;
   background: var(--_surface-2);
   cursor: pointer;
 }
 .pl-choice:has(:checked) {
-  box-shadow: inset 0 0 0 2.5px var(--_pick-deep);
+  background: var(--_yellow);
+  color: var(--_on-spot);
 }
+/* 方格代替系统的圆点，选中时涂满。 */
 .pl-choice input {
-  accent-color: var(--_pick-deep);
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin: 3px 0 0;
+  appearance: none;
+  box-shadow: inset 0 0 0 1.75px currentColor;
+  cursor: inherit;
+}
+.pl-choice input:checked {
+  background: linear-gradient(currentColor, currentColor) center / 8px 8px no-repeat;
 }
 .pl-choice b {
   display: block;
   font-size: 14px;
 }
-.pl-dialog-fields {
+.pl-new-size {
   display: grid;
   grid-template-columns: repeat(3, 1fr);
-  gap: 10px;
-  margin: 12px 0 0;
-}
-.pl-dialog-fields .pl-input {
-  width: 100%;
-}
-.pl-dialog .pl-muted {
+  gap: 14px;
   margin-top: 12px;
 }
-.pl-dialog [role="alert"] {
+.pl-new-size .pl-input {
+  width: 100%;
+}
+.pl-new > .pl-muted {
+  margin-top: 12px;
+}
+.pl-new > [role="alert"] {
   margin-top: 8px;
   padding-left: 10px;
   border-left: 4px solid var(--_danger);
 }
-.pl-dialog-actions {
+.pl-new-actions {
   display: flex;
-  justify-content: flex-end;
   gap: 8px;
-  margin-top: 16px;
+  margin-top: 14px;
 }
 
-@keyframes pl-arrive {
-  from {
-    opacity: 0;
-    transform: translateX(40px);
-  }
-}
-@keyframes pl-rise {
-  from {
-    opacity: 0;
-    transform: translateY(50px);
-  }
-}
+/* ---- 窗口小的时候 ---- */
 
-@container pl-island (width < 1100px) {
-  .pl-top .pl-button span {
+/* 底下一排放不下，快捷栏挪到上面一排。 */
+@container pl-island (width < 1010px) {
+  /* 坐标右边放不下了。回到全岛还看得到。 */
+  .pl-where[data-inside] > .pl-survey {
     display: none;
+  }
+  .pl-dock {
+    right: 16px;
+    bottom: calc(var(--_foot) + 12px);
+    left: 16px;
+  }
+  .pl-where:not([data-inside]) .pl-note {
+    top: calc(var(--pl-title-bottom) + 6px);
+    left: 28px;
+  }
+}
+@container pl-island (width < 800px) {
+  /* 快捷栏快占满整个宽度了，停在它上面。 */
+  .pl-right {
+    bottom: calc(var(--_foot) + 124px);
   }
 }
 @container pl-island (width < 860px) {
-  /* 物件列表打开时盖在画面上，不挤压画面。 */
-  .pl-items {
-    position: absolute;
-    left: 80px;
+  /* 物件列表打开时盖在快捷栏上，不挤压画面。 */
+  .pl-left {
     z-index: 2;
-    height: calc(100% - 26px);
-  }
-  .pl-map,
-  .pl-camera,
-  .pl-layers {
-    width: 116px;
-  }
-  .pl-staff-views {
-    flex-direction: column;
   }
 }
 @container pl-island (width < 640px) {
-  /* 太窄时快捷栏占满整行。 */
-  .pl-island-frame {
-    grid-template:
-      "top top top" auto
-      "left . right" minmax(0, 1fr)
-      "dock dock dock" auto
-      "status status status" auto / auto minmax(0, 1fr) auto;
+  .pl-map-stamp {
+    grid-template-rows: 63px 23px;
+    width: 85px;
+    height: 96px;
   }
-  .pl-where h2 {
-    font-size: 24px;
+  .pl-where {
+    gap: 10px;
   }
-  .pl-where[data-inside] h2 {
-    font-size: 18px;
+  .pl-where[data-inside] .pl-name {
+    zoom: 0.62;
   }
-  .pl-tool {
-    height: 46px;
+  .pl-coordinates {
+    gap: 5px;
+    zoom: 0.86;
   }
-  .pl-tool[aria-pressed="true"] {
-    height: 44px;
+  .pl-left {
+    top: 126px;
+  }
+  .pl-where .pl-note {
+    font-size: 12px;
+    line-height: 19px;
+  }
+  /* 说明要换行，再多一行就把坐标挤到物件列表上了，不写范围。 */
+  .pl-where[data-inside] .pl-note > p {
+    display: none;
+  }
+  .pl-survey,
+  .pl-coordinates > .pl-source:not(.pl-unseen) {
+    display: none;
+  }
+  /* 再窄就写不下说明了，坐标也要小一点，才不会伸到右上角宿主的东西下面。 */
+  @container pl-island (width < 500px) {
+    .pl-where[data-inside] .pl-note {
+      display: none;
+    }
+    .pl-coordinates {
+      zoom: 0.66;
+    }
+  }
+  /* 再多一行就压到地名上了。 */
+  .pl-where:not([data-inside]) .pl-note p:nth-child(3) {
+    display: none;
   }
 }
 @media (prefers-reduced-motion: reduce) {
-  .pl-island *,
-  .pl-island *::before,
-  .pl-island *::after {
-    transition: none;
-    animation: none;
+  .pl-paper *,
+  .pl-paper *::before,
+  .pl-paper *::after {
+    transition: none !important;
+    animation: none !important;
   }
 }

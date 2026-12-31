@@ -32,23 +32,28 @@ export const fixed = (color: string, tile?: Tile, grain?: number): Finish => ({
   ...surface(tile, grain),
   color,
 });
-export const GLOW = fixed("#ffe9a6");
+/** 灯光，天黑以后发亮。 */
+export const GLOW: Finish = { ...fixed("#ffe9a6"), lit: 1 };
 export const CREAM = fixed("#fbf5e6");
 export const DARK = fixed("#5c5560");
 export const BRASS = fixed("#f3d07a");
 export const WOOD = fixed("#b98755", "plank");
 export const GLASS = fixed("#c3d9ea", "glass");
+/** 窗玻璃，天黑以后透出屋里的灯光。 */
+export const PANE: Finish = { ...GLASS, lit: 0.62 };
 /** 墙面和衬布：浅色，只带一点主色。 */
 export const PALE: Finish = { ...main(), tint: 0.14, color: "#f6eedd" };
 export const WATER = fixed("#7fdbe2", "glass", 0.5);
 
-let simpleBoxes = false;
+/** 简化盒子的程度：大件用平角，或者全用平角。 */
+export type Plain = boolean | "all";
+let simpleBoxes: Plain = false;
 
 /** 当前是否处于低面数模式（远处、大量物件或低画质档位）。 */
-export const isSimpleBoxes = (): boolean => simpleBoxes;
+export const isSimpleBoxes = (): boolean => simpleBoxes !== false;
 
-/** 仅在 `buildShape(..., true)` 同步构建期间把三边不小于 0.9 格的圆角盒替换为 12 面盒子。 */
-export function withSimpleBoxes<T>(simple: boolean, run: () => T): T {
+/** 仅在同步构建期间把圆角盒替换为 12 面盒子：`true` 只换三边不小于 0.9 格的，`"all"` 全换。 */
+export function withSimpleBoxes<T>(simple: Plain, run: () => T): T {
   const previous = simpleBoxes;
   simpleBoxes = simple;
   try {
@@ -65,7 +70,7 @@ export class Model {
   /** `at` 是底面中心。 */
   box(size: Triple, at: Triple, how: Finish = main(), radius = 0.05): this {
     const g =
-      simpleBoxes && size[0] >= 0.9 && size[1] >= 0.9 && size[2] >= 0.9
+      simpleBoxes === "all" || (simpleBoxes && size[0] >= 0.9 && size[1] >= 0.9 && size[2] >= 0.9)
         ? new BoxGeometry(size[0], size[1], size[2]).translate(at[0], at[1] + size[1] / 2, at[2])
         : roundBox(size, [at[0], at[1] + size[1] / 2, at[2]], radius);
     return this.add(g, how);

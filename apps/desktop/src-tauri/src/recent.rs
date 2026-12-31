@@ -1,5 +1,5 @@
-//! 记住上次选的素材目录和素材包，下次启动时恢复。
-//! 路径只存在本机的应用数据目录里，不交给界面；除这两项外不自动读取其他内容。
+//! 记住上次的素材目录、蓝图和素材包，下次启动时恢复：打开软件，看到的就是上次的岛。
+//! 路径只存在本机的应用数据目录里，不交给界面；除这三项外不自动读取其他内容。
 
 use crate::asset_pack::AssetPack;
 use crate::workspace::{Failure, Workspace, file_name, read, replace_file};
@@ -14,6 +14,7 @@ const MAX_BYTES: u64 = 256 * 1024;
 #[serde(rename_all = "snake_case")]
 pub enum Kind {
     Catalog,
+    Blueprint,
     Pack,
 }
 
@@ -27,6 +28,8 @@ pub struct Problem {
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
 struct Saved {
     catalog: Option<PathBuf>,
+    /// 最后打开或保存的蓝图。
+    blueprint: Option<PathBuf>,
     asset_pack: Option<PathBuf>,
 }
 
@@ -49,16 +52,22 @@ pub struct Pending(Saved);
 /// 读到的内容，或没有读到的原因。
 pub struct Loaded {
     catalog: Option<Result<Workspace, Failure>>,
+    blueprint: Option<Result<Workspace, Failure>>,
     pack: Option<Result<AssetPack, Failure>>,
 }
 
 impl Pending {
     pub fn load(self) -> Loaded {
-        Loaded {
-            catalog: self.0.catalog.map(|path| {
+        type Open = fn(&mut Workspace, &Path) -> Result<(), Failure>;
+        let open = |path: Option<PathBuf>, open: Open| {
+            path.map(|path| {
                 let mut opened = Workspace::default();
-                opened.open_catalog(&path).map(|()| opened)
-            }),
+                open(&mut opened, &path).map(|()| opened)
+            })
+        };
+        Loaded {
+            catalog: open(self.0.catalog, Workspace::open_catalog),
+            blueprint: open(self.0.blueprint, Workspace::open_blueprint),
             pack: self.0.asset_pack.map(|folder| {
                 // 清单写得对不对由界面判断，规则只有一份。
                 AssetPack::open(&folder).map_err(|_| Failure {
@@ -84,6 +93,7 @@ impl Recent {
             folder,
             saved: Saved {
                 catalog: absolute(saved.catalog),
+                blueprint: absolute(saved.blueprint),
                 asset_pack: absolute(saved.asset_pack),
             },
             started: false,
@@ -95,6 +105,17 @@ impl Recent {
     pub fn remember_catalog(&mut self, path: &Path) {
         self.saved.catalog = Some(path.to_owned());
         self.settled(Kind::Catalog);
+    }
+
+    /// 打开或保存之后调用。
+    pub fn remember_blueprint(&mut self, path: &Path) {
+        self.saved.blueprint = Some(path.to_owned());
+        self.settled(Kind::Blueprint);
+    }
+
+    /// 用户开始了新规划，它还没有文件。记着的那一张不变：没保存就退出时，下次仍回到那里。
+    pub fn start_blueprint(&mut self) {
+        self.choose(Kind::Blueprint);
     }
 
     /// `None` 表示停用素材包，下次启动不再读取。
@@ -114,16 +135,27 @@ impl Recent {
     /// 换上读到的内容，返回要启用的素材包。用户已经自己选过的那一项保持不变。
     /// 没读到的仍然记着：磁盘重新接上后，下次启动就能用。
     pub fn finish(&mut self, loaded: Loaded, workspace: &mut Workspace) -> Option<AssetPack> {
+        let chosen = |kind| self.chosen.contains(&kind);
         let mut report = |kind, failure| self.problems.push(Problem { kind, failure });
         if let Some(catalog) = loaded.catalog
-            && !self.chosen.contains(&Kind::Catalog)
+            && !chosen(Kind::Catalog)
         {
             match catalog {
                 Ok(opened) => workspace.adopt_catalog(opened),
                 Err(failure) => report(Kind::Catalog, failure),
             }
         }
-        if self.chosen.contains(&Kind::Pack) {
+        // 用户自己打开了目录，就可能已经在岛上动工，不能再换掉。
+        if let Some(blueprint) = loaded.blueprint
+            && !chosen(Kind::Catalog)
+            && !chosen(Kind::Blueprint)
+        {
+            match blueprint {
+                Ok(opened) => workspace.adopt_blueprint(opened),
+                Err(failure) => report(Kind::Blueprint, failure),
+            }
+        }
+        if chosen(Kind::Pack) {
             return None;
         }
         match loaded.pack? {
@@ -140,11 +172,15 @@ impl Recent {
         &self.problems
     }
 
-    fn settled(&mut self, kind: Kind) {
+    fn choose(&mut self, kind: Kind) {
         if !self.chosen.contains(&kind) {
             self.chosen.push(kind);
         }
         self.problems.retain(|p| p.kind != kind);
+    }
+
+    fn settled(&mut self, kind: Kind) {
+        self.choose(kind);
         if let Err(error) = self.save() {
             // 记不住只影响下次启动，这次选的内容照常使用。
             eprintln!("{}", save_failure(&error));

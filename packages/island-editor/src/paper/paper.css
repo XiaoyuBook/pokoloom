@@ -1,0 +1,411 @@
+/*
+ * 界面用的纸品。规矩只有三条：
+ *   贴上去的有白边（邮票、信纸）；直接印在画面上的是一色油墨；还没做的是一圈小点。
+ *
+ * 颜色取自宿主的 --pl-* 变量，括号里的默认值是白天。编辑器和宿主都把类名 pl-paper 加在最外层。
+ */
+.pl-paper {
+  /* 信纸 */
+  --_surface: var(--pl-surface, #ffffff);
+  --_surface-2: var(--pl-surface-2, #edf0fb);
+  --_text: var(--pl-text, #1a1d85);
+  --_muted: var(--pl-muted, #565aa6);
+  --_border: var(--pl-border, #c5caec);
+  --_accent: var(--pl-accent, #1a1d85);
+  --_plan: var(--pl-plan, #8a5300);
+  --_danger: var(--pl-danger, #d8031c);
+  /* 直接印在画面上的墨，以及它外面的一圈白 */
+  --_print: var(--pl-print, #1a1d85);
+  --_halo: var(--pl-halo, #ffffff);
+  /* 邮票的白边 */
+  --_edge: var(--pl-edge, #ffffff);
+  /* 四种油墨：蓝图是蓝的，游戏画面是紫的，设备和手柄是薄荷绿的；黄色表示选中的、拿在手上的，和要留意的 */
+  --_blue: var(--pl-blue, #1a1d85);
+  --_on-blue: var(--pl-on-blue, #ffffff);
+  --_lilac: var(--pl-lilac, #b9a6ff);
+  --_mint: var(--pl-mint, #7ee2c4);
+  --_yellow: var(--pl-yellow, #ffc91f);
+  --_on-spot: var(--pl-on-spot, #1a1d85);
+  /* 影子的颜色，写成 rgb 的三个数 */
+  --_drop: var(--pl-drop, 20 26 92);
+}
+/* 清掉浏览器的默认样式。优先级压到最低，后面的类都能盖过它。 */
+:where(.pl-paper) :where(*, *::before, *::after) {
+  box-sizing: border-box;
+}
+:where(.pl-paper) :where(h1, h2, h3, p, dl, dd, ul, ol, figure, fieldset, hr) {
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+:where(.pl-paper) :where(ul, ol) {
+  list-style: none;
+}
+:where(.pl-paper) :where(h1, h2, h3) {
+  font-size: inherit;
+  font-weight: 700;
+}
+:where(.pl-paper) :where(i, em) {
+  font-style: normal;
+}
+:where(.pl-paper) :where(button, input, select, kbd) {
+  font: inherit;
+  color: inherit;
+}
+:where(.pl-paper) :where(button) {
+  padding: 0;
+  border: 0;
+  background: none;
+  text-align: inherit;
+}
+:where(.pl-paper) :where(button:not(:disabled), summary) {
+  cursor: pointer;
+}
+.pl-paper :focus-visible {
+  outline: 3px solid var(--_accent);
+  outline-offset: 2px;
+  box-shadow: 0 0 0 2px var(--_surface);
+}
+.pl-icon {
+  flex: none;
+  width: 24px;
+  height: 24px;
+  overflow: visible;
+}
+.pl-num {
+  font-variant-numeric: tabular-nums;
+}
+.pl-muted {
+  color: var(--_muted);
+}
+/* 只给读屏软件的文字 */
+.pl-unseen {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}
+.pl-numeral {
+  position: relative;
+  display: inline-block;
+  flex: none;
+  font-weight: 700;
+  line-height: 1;
+  vertical-align: baseline;
+}
+.pl-numeral svg {
+  display: block;
+  overflow: hidden;
+}
+
+/* ---- 贴上去的 ---- */
+
+/* 邮票。边上的孔由遮罩挖出来，大小随意，每边的孔数自动取整。 */
+.pl-stamp {
+  --hole: 3px;
+  --pitch: 10.67px;
+  --rim: 7px;
+  position: relative;
+  display: grid;
+  isolation: isolate;
+  padding: var(--rim);
+  border: 0;
+  background: none;
+  color: var(--_on-spot);
+  text-align: inherit;
+  filter: drop-shadow(0 1px 0 rgb(var(--_drop) / 35%)) drop-shadow(0 3px 5px rgb(var(--_drop) / 28%));
+}
+.pl-stamp::before {
+  --cut: #0000 var(--hole), #000 calc(var(--hole) + 0.6px);
+  mask:
+    radial-gradient(circle at 50% 0, var(--cut)) 0 0 / var(--pitch) 100% round no-repeat,
+    radial-gradient(circle at 50% 100%, var(--cut)) 0 0 / var(--pitch) 100% round no-repeat,
+    radial-gradient(circle at 0 50%, var(--cut)) 0 0 / 100% var(--pitch) no-repeat round,
+    radial-gradient(circle at 100% 50%, var(--cut)) 0 0 / 100% var(--pitch) no-repeat round;
+  mask-composite: intersect;
+}
+.pl-stamp::before {
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background: var(--_edge);
+  content: "";
+}
+/* 平边的纸。齿孔只留给会贴上去、会换地方的东西，一直在原处的工具用它。 */
+.pl-stamp.pl-flat {
+  --rim: 3px;
+}
+.pl-stamp.pl-flat::before {
+  mask: none;
+}
+button.pl-stamp:hover:not(:disabled) {
+  translate: 0 -2px;
+}
+/* 邮票的票面 */
+.pl-face {
+  --_face: var(--_surface-2);
+  position: relative;
+  min-width: 0;
+  overflow: hidden;
+  background: var(--_face);
+  color: var(--_text);
+}
+:is(.pl-face, .pl-fold)[data-tone="blue"] {
+  --_face: var(--_blue);
+  color: var(--_on-blue);
+}
+:is(.pl-face, .pl-fold)[data-tone="lilac"] {
+  --_face: var(--_lilac);
+  color: var(--_on-spot);
+}
+:is(.pl-face, .pl-fold)[data-tone="mint"] {
+  --_face: var(--_mint);
+  color: var(--_on-spot);
+}
+:is(.pl-face, .pl-fold)[data-tone="yellow"] {
+  --_face: var(--_yellow);
+  color: var(--_on-spot);
+}
+
+/* 信纸：一折一件事。折痕处略微收窄，第一折是封面。 */
+.pl-letter {
+  position: relative;
+  color: var(--_text);
+  filter: drop-shadow(0 1px 0 rgb(var(--_drop) / 30%)) drop-shadow(0 10px 18px rgb(var(--_drop) / 28%));
+}
+.pl-fold {
+  position: relative;
+  padding: 18px 20px;
+  background: var(--_surface);
+}
+.pl-fold:nth-child(odd) {
+  clip-path: polygon(0 0, 100% 0, calc(100% - 4px) 100%, 4px 100%);
+}
+.pl-fold:nth-child(even) {
+  background: linear-gradient(var(--_surface-2), var(--_surface) 34px);
+  clip-path: polygon(4px 0, calc(100% - 4px) 0, 100% 100%, 0 100%);
+}
+.pl-fold[data-tone] {
+  background: var(--_face);
+}
+.pl-fold[data-tone]:not(:last-child)::after {
+  position: absolute;
+  inset: auto 0 0;
+  height: 22px;
+  background: linear-gradient(transparent, rgb(var(--_drop) / 13%));
+  content: "";
+  pointer-events: none;
+}
+
+/* ---- 印在画面上的 ---- */
+
+.pl-printed {
+  color: var(--_print);
+  font-weight: 700;
+  -webkit-text-stroke: 4px var(--_halo);
+  paint-order: stroke fill;
+}
+.pl-printed .pl-icon {
+  filter: drop-shadow(1.6px 0 0 var(--_halo)) drop-shadow(-1.6px 0 0 var(--_halo))
+    drop-shadow(0 1.6px 0 var(--_halo)) drop-shadow(0 -1.6px 0 var(--_halo));
+}
+
+/* ---- 邮戳 ---- */
+
+.pl-postmark {
+  display: block;
+  flex: none;
+  color: inherit;
+}
+.pl-postmark text {
+  fill: currentColor;
+  font-weight: 700;
+  text-anchor: middle;
+}
+/* 横条上的字是镂空的，露出票面 */
+.pl-postmark-band {
+  color: var(--_face, var(--_surface));
+}
+.pl-unmarked {
+  position: relative;
+  display: grid;
+  flex: none;
+  place-items: center;
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1.15;
+  text-align: center;
+}
+.pl-unmarked svg {
+  position: absolute;
+  inset: 0;
+}
+.pl-unmarked circle {
+  fill: none;
+  stroke: currentColor;
+  stroke-dasharray: 0.1 5.3;
+  stroke-linecap: round;
+  stroke-width: 3;
+}
+.pl-unmarked span {
+  position: relative;
+}
+/* 指着时小点转起来，像要盖下去。 */
+button:not(:disabled):hover > .pl-unmarked circle {
+  animation: pl-roll 6s linear infinite;
+}
+@keyframes pl-roll {
+  to {
+    stroke-dashoffset: -54;
+  }
+}
+.pl-waves {
+  display: block;
+  width: 118px;
+  height: 64px;
+  overflow: hidden;
+  color: var(--_print);
+}
+.pl-waves path {
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 3;
+}
+.pl-wordmark {
+  display: block;
+  flex: none;
+}
+.pl-wordmark-hole {
+  fill: var(--_edge);
+}
+/* 还没贴的地方：只印好了位置。 */
+.pl-blank {
+  border: 3px dotted var(--_print);
+  background: none;
+  color: var(--_print);
+}
+/* 方形的小戳，写一句短结论。 */
+.pl-chop {
+  display: inline-block;
+  padding: 0 5px;
+  border: 1.5px solid currentColor;
+  font-size: 12px;
+  line-height: 17px;
+  white-space: nowrap;
+  rotate: -2deg;
+}
+.pl-chop[data-todo] {
+  border-style: dashed;
+}
+
+/* ---- 信纸上的控件 ---- */
+
+.pl-button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  min-height: 34px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  box-shadow: inset 0 0 0 1.75px currentColor;
+  color: inherit;
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1.2;
+  white-space: nowrap;
+}
+.pl-button .pl-icon {
+  width: 17px;
+  height: 17px;
+}
+.pl-primary.pl-primary {
+  background: var(--_text);
+  box-shadow: none;
+  color: var(--_surface);
+}
+.pl-button.pl-button:hover:not(:disabled) {
+  background: var(--_yellow);
+  box-shadow: none;
+  color: var(--_on-spot);
+}
+.pl-button:disabled {
+  opacity: 0.45;
+}
+/* 夹在文字里的操作 */
+.pl-link {
+  padding: 0;
+  border: 0;
+  border-bottom: 1.75px solid currentColor;
+  background: none;
+  color: inherit;
+  font-weight: 700;
+  line-height: 1.45;
+}
+.pl-link:hover:not(:disabled) {
+  background: var(--_yellow);
+  color: var(--_on-spot);
+}
+.pl-link:disabled {
+  border-bottom-style: dotted;
+  opacity: 0.6;
+}
+/* 几选一：像连着的一排邮票，中间是撕开用的孔。 */
+.pl-strip {
+  display: inline-flex;
+}
+.pl-strip > button {
+  position: relative;
+  min-height: 34px;
+  padding: 0 12px;
+  border: 0;
+  background: var(--_surface-2);
+  color: inherit;
+  font-size: 14px;
+}
+.pl-strip > button + button::before {
+  position: absolute;
+  top: 1px;
+  bottom: 0;
+  left: -1.5px;
+  z-index: 1;
+  width: 3px;
+  background: radial-gradient(circle, var(--_surface) 1.5px, transparent 1.9px) 0 0 / 3px 6px;
+  content: "";
+}
+.pl-strip > button[aria-pressed="true"] {
+  background: var(--_yellow);
+  color: var(--_on-spot);
+  font-weight: 700;
+}
+.pl-strip > button:hover:not(:disabled, [aria-pressed="true"]) {
+  text-decoration: underline;
+  text-decoration-thickness: 2px;
+  text-underline-offset: 4px;
+}
+.pl-strip > button:disabled {
+  color: var(--_muted);
+  opacity: 0.6;
+}
+.pl-input {
+  min-height: 34px;
+  padding: 0 2px;
+  border: 0;
+  border-bottom: 2px solid var(--_text);
+  border-radius: 0;
+  background: none;
+  color: inherit;
+}
+.pl-input::placeholder {
+  color: var(--_muted);
+  opacity: 1;
+}
+.pl-input:focus-visible {
+  border-color: var(--_yellow);
+  outline: none;
+  box-shadow: 0 2px 0 var(--_yellow);
+}

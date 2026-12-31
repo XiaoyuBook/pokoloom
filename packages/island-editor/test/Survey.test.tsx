@@ -50,14 +50,14 @@ describe("勘测状态的图例", () => {
     expect(container.textContent).toContain("带条纹的是未知，带叉的是矛盾");
   });
 
-  it("“下一处矛盾”带到有矛盾格的地块，图例改成只算这一块", async () => {
+  it("“下一处矛盾”带到有矛盾格的地方，图例改成只算这附近", async () => {
     const session = EditorSession.field(sampleCatalog, readIslandMap(source));
     await mount(session);
     const next = [...legend()!.querySelectorAll("button")].find((b) => b.textContent === "下一处矛盾")!;
     await act(async () => next.click());
     const first = session.state.plot!;
     expect(first).not.toBeNull();
-    expect(legend()!.textContent).toContain("这块地");
+    expect(legend()!.textContent).toContain("这附近");
     expect(legend()!.textContent).toMatch(/矛盾 [1-9]\d* 格/);
     await act(async () => next.click());
     expect(session.state.plot).not.toBeNull();
@@ -100,21 +100,18 @@ describe("默认岛和用户数据叠在一起时", () => {
     expect(inside.length).toBeGreaterThan(0);
     const { x, z } = inside[0]!;
     await act(async () => session.hover(vec(x, island.terrain.standing(x, z), z)));
-    expect(container.querySelector("footer")!.textContent).toMatch(/来源：本人.*，与默认不同/);
+    expect(container.querySelector(".pl-coordinates")!.textContent).toMatch(/来源：本人.*，与默认不同/);
   });
 
   it("宿主给了现在用的岛时，新建默认在这座岛上，不再是示意小岛", async () => {
-    HTMLDialogElement.prototype.showModal = function () {
-      this.open = true;
-    };
     const land = layIsland(base, readPersonalIsland(mine));
     const session = EditorSession.empty(sampleCatalog, vec(6, 3, 6));
     await act(async () => root.render(<IslandEditor session={session} host={{ ...browserHost, land }} />));
     await act(async () => button("新建")!.click());
-    const dialog = container.querySelector("dialog")!;
+    const dialog = container.querySelector(".pl-files")!;
     expect(dialog.textContent).toContain("默认岛（模拟）");
     expect(dialog.textContent).not.toContain("示意小岛");
-    await act(async () => dialog.querySelector("form")!.requestSubmit());
+    await act(async () => dialog.querySelector<HTMLFormElement>("form")!.requestSubmit());
     expect(session.state.plan.terrain).toBe(land.terrain);
     expect(session.state.site).not.toBeNull();
   });

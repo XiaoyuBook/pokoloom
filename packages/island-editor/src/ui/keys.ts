@@ -18,14 +18,14 @@ const ARROWS: Readonly<Record<string, Drive>> = {
 const TOOLS = { v: "select", b: "place", g: "area", x: "erase" } as const;
 
 /** 浏览器和 React 的键盘事件都行。 */
-type KeyPress = Pick<KeyboardEvent, "key" | "ctrlKey" | "metaKey" | "altKey" | "shiftKey"> & {
+type KeyPress = Pick<KeyboardEvent, "key" | "repeat" | "ctrlKey" | "metaKey" | "altKey" | "shiftKey"> & {
   readonly target: EventTarget | null;
   preventDefault(): void;
 };
 
 const back = (v: Vec3) => vec(0 - v.x, 0, 0 - v.z);
 const typing = (e: KeyPress) =>
-  (e.target as HTMLElement).closest("input, textarea, select, dialog") !== null;
+  (e.target as HTMLElement).closest("input, textarea, select") !== null;
 
 /** 编辑器的快捷键。`inView` 表示焦点在三维画面上，方向键和回车只在这时有用。 */
 export function onKeyDown(
@@ -64,7 +64,8 @@ function act(
   // 以下的键俯瞰时也有用。
   switch (key) {
     case "escape":
-      return session.cancel();
+      // 按一下退一步。外层可能把按住 Esc 用作急停，那时不能一路退出地块。
+      return e.repeat || session.cancel();
     case "t":
       return view?.topView();
     case "home":
@@ -90,12 +91,20 @@ function act(
   switch (key) {
     case "r":
       return session.rotate(e.shiftKey ? -1 : 1);
+    // 不用 F：宿主拿它在岛和游戏画面之间互换，编辑器先接了，建造时就换不过去。
+    case "h":
+      return view?.focus();
+    case "c":
+      return session.pick();
     case "delete":
     case "backspace":
       return session.removeSelected();
+    // 没有独立翻页键的键盘用方括号。
+    case "]":
+    case "[":
     case "pageup":
     case "pagedown": {
-      const step = key === "pageup" ? 1 : -1;
+      const step = key === "pageup" || key === "]" ? 1 : -1;
       if (e.shiftKey && selection.size > 0) return session.nudge(vec(0, step, 0));
       return session.setLayer(layer + step);
     }

@@ -12,6 +12,7 @@ mod file;
 mod import;
 mod layered;
 mod map;
+mod model;
 
 pub use base::{BASE_FORMAT, BASE_VERSION, BaseCell, BaseIsland, Gap, OPEN_AIR};
 pub use cell::{Cell, Date, Reading, Sight, Status, Surface};
@@ -19,3 +20,7 @@ pub use field::{export_field, import_field};
 pub use import::{Exclusion, ImportReport, MAX_SIDE, import_survey, read_exclusions};
 pub use layered::{Difference, Island, Look, Source};
 pub use map::{CHUNK, Change, Coverage, IslandMap, LIMIT, MergeReport, Object, Pos, Side, Site};
+pub use model::{
+    BEDS_LAYER, BLOCKS_LAYER, MAX_BLOCK_KEYS, ModelBlocks, ModelObjects, ModelReport,
+    OBJECTS_LAYER, ObjectKind, import_model, import_objects,
+};

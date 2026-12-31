@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
 import * as fc from "fast-check";
-import { Color, InstancedMesh, MeshBasicMaterial } from "three";
+import { Color, DirectionalLight, InstancedMesh, type Mesh, MeshBasicMaterial, type ShaderMaterial, type Vector3 } from "three";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { EditorSession, Plan, vec } from "../src/core";
 import { Looks } from "../src/render/Looks";
-import { Quality } from "../src/render/Quality";
+import { QUALITY_CHOICES, QUALITY_LABEL, Quality, type TierName, isQualityChoice } from "../src/render/Quality";
 import { SKIN_SIDE, Skins } from "../src/render/Skins";
 import { createStage } from "../src/render/world/stage";
 import { sampleCatalog } from "./helpers";
@@ -34,6 +34,163 @@ function spin({ view, run }: Island, seconds: number) {
   view.drive("turnLeft", false);
   run(1);
 }
+
+describe("画质挡位", () => {
+  const NAMES: readonly TierName[] = ["ultra", "high", "medium", "low", "lowest"];
+
+  it("可以选自动和五档，每一档都有名字；不认识的不算", () => {
+    expect(QUALITY_CHOICES).toEqual(["auto", ...NAMES]);
+    expect(new Set(QUALITY_CHOICES.map((c) => QUALITY_LABEL[c])).size).toBe(6);
+    for (const choice of QUALITY_CHOICES) expect(isQualityChoice(choice)).toBe(true);
+    for (const other of ["", "AUTO", "best", null, undefined, 3]) expect(isQualityChoice(other)).toBe(false);
+  });
+
+  it("一档比一档省：分辨率、阴影、水面、远处的地面都只降不升", () => {
+    const tiers = NAMES.map((name) => new Quality(false, name).tier);
+    expect(tiers.map((t) => t.name)).toEqual(NAMES);
+    for (let i = 1; i < tiers.length; i++) {
+      const [better, worse] = [tiers[i - 1]!, tiers[i]!];
+      expect(worse.ratio).toBeLessThanOrEqual(better.ratio);
+      expect(worse.shadows).toBeLessThanOrEqual(better.shadows);
+      expect(worse.water).toBeLessThanOrEqual(better.water);
+      expect(worse.lean).toBeGreaterThanOrEqual(better.lean);
+      expect(Number(worse.lively)).toBeLessThanOrEqual(Number(better.lively));
+      expect(Number(worse.bevel)).toBeLessThanOrEqual(Number(better.bevel));
+      // 停下后补的那一张不会比动着时更糊。
+      expect(worse.still).toBeGreaterThanOrEqual(worse.ratio);
+    }
+  });
+
+  it("固定在某一档后，画得再慢再快都不变；交回自动后接着调", () => {
+    const quality = new Quality(false);
+    expect([quality.choice, quality.tier.name]).toEqual(["auto", "ultra"]);
+    expect(quality.choose("low")).toBe(true);
+    expect([quality.choice, quality.tier.name]).toEqual(["low", "low"]);
+    expect(quality.choose("low")).toBe(false);
+    for (let i = 0; i < 400; i++) expect(quality.note(0.2)).toBe(false);
+    for (let i = 0; i < 4000; i++) expect(quality.note(0.01)).toBe(false);
+    expect(quality.tier.name).toBe("low");
+    // 交回自动：回到自动原来所在的那一档，固定期间量到的不作数。
+    expect(quality.choose("auto")).toBe(true);
+    expect([quality.choice, quality.tier.name]).toEqual(["auto", "ultra"]);
+    // 之后跟不上照样降。
+    let changed = false;
+    for (let i = 0; i < 60 && !changed; i++) changed = quality.note(0.1);
+    expect(changed).toBe(true);
+    expect(quality.tier.name).toBe("high");
+    // 自动调到的那一档和选的一样时，换过去不算变了。
+    expect(quality.choose("high")).toBe(false);
+    expect(quality.choice).toBe("high");
+  });
+
+  it("没有显卡加速时自动从最低一档开始、不往上试，但仍可以手动选高的", () => {
+    const quality = new Quality(true);
+    expect(quality.tier.name).toBe("lowest");
+    for (let i = 0; i < 6000; i++) expect(quality.note(0.01)).toBe(false);
+    expect(quality.choose("high")).toBe(true);
+    expect(quality.tier.name).toBe("high");
+    expect(quality.choose("auto")).toBe(true);
+    expect(quality.tier.name).toBe("lowest");
+    expect(new Quality(true, "medium").tier.name).toBe("medium");
+  });
+
+  it("画面按选的那一档画，换档时告诉界面；固定后再卡也不降，交回自动才降", () => {
+    const island = open(undefined, { ...SHARP, quality: "medium" });
+    const sun = island.scene.children.find((o) => o instanceof DirectionalLight)!;
+    expect(island.sharpness()).toBe(1);
+    expect(sun.castShadow).toBe(true);
+    const seen: TierName[] = [];
+    const stop = island.view.watchQuality((tier) => seen.push(tier));
+    expect(seen).toEqual(["medium"]);
+
+    // 低画质不画阴影贴图，影子查按列算好的图。
+    island.view.setQuality("lowest");
+    expect(seen).toEqual(["medium", "lowest"]);
+    expect(sun.castShadow).toBe(false);
+    island.run(0.05);
+    expect(island.sharpness()).toBe(LOWEST);
+    // 停下后补一张清晰的。
+    island.run(2);
+    expect(island.sharpness()).toBe(1.5);
+    island.view.setQuality("lowest");
+    expect(seen).toHaveLength(2);
+
+    island.view.setQuality("ultra");
+    expect(sun.castShadow).toBe(true);
+    slowDown(() => 80);
+    spin(island, 10);
+    expect(island.sharpness()).toBe(2);
+    expect(seen).toEqual(["medium", "lowest", "ultra"]);
+
+    island.view.setQuality("auto");
+    expect(seen).toHaveLength(3);
+    spin(island, 10);
+    expect(island.sharpness()).toBeLessThan(2);
+    expect(seen.length).toBeGreaterThan(3);
+    expect(seen.at(-1)).not.toBe("ultra");
+
+    // 不再听了就不再通知。
+    stop();
+    const heard = seen.length;
+    island.view.setQuality("low");
+    expect(seen).toHaveLength(heard);
+  });
+
+  // 岛名按屏幕上的像素印在海面。停下补画清晰的一张时像素数变了，不告诉着色器就会印歪、印大。
+  it("动起来和停下时清晰度不同，印岛名用的画面尺寸始终等于实际画的像素数", () => {
+    const island = open(undefined, { ...SHARP, quality: "lowest" });
+    const { scene, canvas, view, run } = island;
+    let screen: Vector3 | undefined;
+    scene.traverse((o) => {
+      const { uniforms } = ((o as Mesh).material ?? {}) as Partial<ShaderMaterial>;
+      screen ??= uniforms?.screen?.value as Vector3 | undefined;
+    });
+    const fits = () => {
+      // 画布的边长要取整。
+      expect(Math.abs(screen!.x - canvas.width)).toBeLessThan(1);
+      expect(Math.abs(screen!.y - canvas.height)).toBeLessThan(1);
+      expect(screen!.z).toBe(island.sharpness());
+    };
+    run(2);
+    expect(island.sharpness()).toBe(1.5);
+    fits();
+    view.drive("turnLeft", true);
+    run(0.2);
+    expect(island.sharpness()).toBe(LOWEST);
+    fits();
+    view.setScale(0.5);
+    fits();
+    run(2);
+    fits();
+  });
+
+  it("低画质下放下、拿走方块，画面照常，关掉后显存全部交还", () => {
+    const island = open(undefined, { ...SHARP, quality: "low" });
+    const { session, run, held, view } = island;
+    session.enterPlot(98, 86);
+    run(1.5);
+    session.choose("blk_brick");
+    for (let i = 0; i < 6; i++) {
+      session.hover(vec(86 + i, 6 + (i % 3), 86));
+      expect(session.apply()).toBe(true);
+      run(0.1);
+    }
+    expect(pieceTriangles(island)).toBe(6 * 12);
+    session.select([...session.state.plan.pieces.keys()].slice(0, 3));
+    session.removeSelected();
+    run(0.1);
+    expect(pieceTriangles(island)).toBe(3 * 12);
+    // 隐藏草木、换规划时影子图跟着重算，不出错。
+    view.setGreenery(false);
+    session.replace(new Plan(sampleCatalog, { min: vec(0, 0, 0), size: vec(12, 4, 12) }));
+    run(0.2);
+    view.setQuality("high");
+    view.setQuality("lowest");
+    run(0.2);
+    view.dispose();
+    expect(held().filter((kind) => !/Framebuffer|Program/.test(kind))).toEqual(Array(4).fill("Texture"));
+  });
+});
 
 describe("画质", () => {
   it("操作断断续续不算画得慢，画质不降", async () => {
@@ -83,7 +240,15 @@ describe("画质", () => {
         spin(island, Math.max(12, ms * 0.05));
         // 每秒 30 帧是省电时的上限，再往下到 28 帧之间不作要求。
         if (ms <= 34) expect(island.sharpness()).toBe(2);
-        else if (ms >= 36) expect(island.sharpness()).toBe(LOWEST);
+        else if (ms >= 36) {
+          // 停下后补一张清晰的，一动又回到最低档。
+          island.run(12);
+          expect(island.sharpness()).toBe(1.5);
+          slowDown(() => 1);
+          island.view.drive("turnLeft", true);
+          island.run(0.05);
+          expect(island.sharpness()).toBe(LOWEST);
+        }
         closeAll();
       }),
       { numRuns: 12, examples: [[34], [36], [500], [900]] },

@@ -53,6 +53,8 @@ describe("拖着连放", () => {
         fc.pre(view.surfaceAt(from.x, from.z) === 6 && view.surfaceAt(to.x, to.z) === 6);
         if (layer === null) session.setSnap("surface");
         else session.setLayer(layer);
+        // 按层放时换层，镜头会跟到那一层：等它停稳再量像素。
+        run(1);
         const [a, b] = [from, to].map(({ x, z }) => over(vec(x, y, z))!);
         send("pointermove", a!);
         send("pointerdown", a!, down);
@@ -211,10 +213,10 @@ describe("中途放弃", () => {
     );
   });
 
-  it("系统收走指针时，没落下的放弃，已经放下的留着并且一次就能撤销", async () => {
+  it("系统收走指针，或者画面忽然缩小时，没落下的放弃，已经放下的留着并且一次就能撤销", async () => {
     const meadow = openMeadow();
-    const { session, send, over, reset, placed, contents } = meadow;
-    const lost = fc.constantFrom("pointercancel", "lostpointercapture");
+    const { session, view, send, over, reset, placed, contents } = meadow;
+    const lost = fc.constantFrom("pointercancel", "lostpointercapture", "缩小");
     await fc.assert(
       fc.property(fc.constantFrom("place", "area", "select" as const), cell, cell, lost, (tool, from, to, how) => {
         fc.pre(from.x !== to.x || from.z !== to.z);
@@ -225,9 +227,16 @@ describe("中途放弃", () => {
         send("pointermove", start);
         send("pointerdown", start, down);
         send("pointermove", over(to)!);
-        send(how, over(to)!, down);
+        const so = contents();
+        if (how === "缩小") {
+          // 按着的键没松开，画布还会收到移动，坐标已经对不上了。
+          view.setScale(0.25);
+          send("pointermove", { x: over(to)!.x / 4, y: over(to)!.y / 4 });
+        } else send(how, over(to)!, down);
         send("pointerup", over(to)!, down);
+        view.setScale(1);
         expect(session.state).toMatchObject({ corner: null, grab: null });
+        expect(contents()).toBe(tool === "select" ? before : so);
         if (tool === "place") {
           expect(placed()).toContainEqual(from);
           expect(placed()).toContainEqual(to);

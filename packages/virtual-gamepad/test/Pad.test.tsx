@@ -14,6 +14,9 @@ import { Pad } from "../src/Pad.tsx";
 import { GamepadSession, type SessionView, type StopView } from "../src/session.ts";
 import { fc } from "./replay.ts";
 
+// jsdom 不排版，说不出哪个位置上是谁。
+document.elementFromPoint = () => null;
+
 let client: MockControllerClient;
 let session: GamepadSession;
 let pad: MockPadClient;
@@ -98,6 +101,70 @@ describe("手势", () => {
   });
 });
 
+describe("急停按钮", () => {
+  const stop = () => screen.getByRole<HTMLButtonElement>("button", { name: "急停" });
+  /** 真浏览器发出的鼠标事件。`button` 是刚变的键，没有变时是 -1；`buttons` 是此刻按着的。 */
+  const mouse = (
+    type: "pointerDown" | "pointerMove",
+    target: Element,
+    button: number,
+    buttons: number,
+    [clientX, clientY]: readonly number[] = [0, 0],
+  ) => act(async () => fireEvent[type](target, { pointerId: 1, pointerType: "mouse", button, buttons, clientX, clientY }));
+  async function connected() {
+    await open();
+    return vi.spyOn(client, "emergencyStop");
+  }
+
+  it("按下就停，不等松开；松开后的那次单击不算，停过了还能再按", async () => {
+    const sent = await connected();
+    await mouse("pointerDown", stop(), 0, 1);
+    expect(sent).toHaveBeenCalledOnce();
+    await act(async () => fireEvent.click(stop(), { detail: 1 }));
+    expect(sent).toHaveBeenCalledOnce();
+    await mouse("pointerDown", stop(), 0, 1);
+    expect(sent).toHaveBeenCalledTimes(2);
+  });
+
+  it("键盘和读屏软件触发的点击也停", async () => {
+    const sent = await connected();
+    await act(async () => fireEvent.click(stop()));
+    expect(sent).toHaveBeenCalledOnce();
+  });
+
+  it("右键按着时再按左键也停，指针归悬浮窗接管时按位置算", async () => {
+    const sent = await connected();
+    vi.spyOn(document, "elementFromPoint").mockImplementation((x, y) => (x === 190 && y === 170 ? stop() : stage()));
+    await mouse("pointerDown", stage(), 2, 2, [60, 60]);
+    await mouse("pointerMove", root(), 0, 3, [60, 170]);
+    expect(sent).not.toHaveBeenCalled();
+    await mouse("pointerMove", root(), 0, 3, [190, 170]);
+    expect(sent).toHaveBeenCalledOnce();
+    // 松开左键时，报告的也是左键变了。
+    await mouse("pointerMove", root(), 0, 2, [190, 170]);
+    expect(sent).toHaveBeenCalledOnce();
+  });
+
+  it("右键、中键，和按着左键从上面拖过去，都不停", async () => {
+    const sent = await connected();
+    await mouse("pointerDown", stop(), 2, 2);
+    await mouse("pointerDown", stop(), 1, 4);
+    await mouse("pointerMove", stop(), -1, 1);
+    expect(sent).not.toHaveBeenCalled();
+  });
+
+  it("没有连接时按不动，连上以后才行", async () => {
+    const sent = await connected();
+    await act(async () => session.disconnect());
+    expect(stop().disabled).toBe(true);
+    await mouse("pointerDown", stop(), 0, 1);
+    expect(sent).not.toHaveBeenCalled();
+    await act(async () => session.connect("gamepad"));
+    await mouse("pointerDown", stop(), 0, 1);
+    expect(sent).toHaveBeenCalledOnce();
+  });
+});
+
 describe("指着悬浮窗时的工具", () => {
   it("可以换控制方式、打开主窗口和急停，移开后收起", async () => {
     await open();
@@ -149,7 +216,7 @@ describe("显示", () => {
 
   it("摇杆帽朝推的方向移动，上为正", async () => {
     await open();
-    const cap = (side: number) => document.querySelectorAll(".pl-stick-cap")[side]!;
+    const cap = (side: number) => document.querySelectorAll(".pl-pad-stick-cap")[side]!;
     hold({ sticks: { left: { x: -1, y: 0.5 }, right: { x: 0, y: 0 } } });
     expect([cap(0).getAttribute("cx"), cap(0).getAttribute("cy")]).toEqual(["-20", "-10"]);
     expect(document.querySelectorAll("[data-tilted]")).toHaveLength(1);
@@ -168,7 +235,7 @@ describe("显示", () => {
     expect(screen.queryByText("模拟设备")).toBeNull();
   });
 
-  it("设备没有的键画成虚线", async () => {
+  it("设备没有的键画成一圈小点", async () => {
     await open(MOCK_EASYCON);
     const missing = [...document.querySelectorAll("[data-missing]")].map((key) => key.getAttribute("data-button"));
     expect(missing.toSorted()).toEqual(["c", "leftSl", "leftSr", "rightSl", "rightSr"]);
@@ -239,7 +306,7 @@ describe("属性：提示说的和实际做的一致", () => {
         else if (/单击交出鼠标/.test(text)) expect(action).toEqual(["enter", "all"]);
         else if (/单击打开主窗口/.test(text)) expect(action).toEqual(["showMain"]);
         // 键盘归主机时，Esc 和 Tab 才起作用。
-        else if (actual === "keys") expect(text).toMatch(mode === "pointer" ? /Tab 交出鼠标/ : /Esc 暂停/);
+        else if (actual === "keys") expect(text).toMatch(mode === "pointer" ? /Tab 交出鼠标/ : /Esc 关闭/);
         else if (actual === "all") expect(text).toMatch(/Tab 取回鼠标|晃一下鼠标/);
         else expect([text, action]).toEqual([expect.stringMatching(/^(正在连接|设备处理中请稍候|自动施工中)$/), undefined]);
         // 不能操作、又不是在等一件马上会完成的事，就要说明原因。
@@ -255,10 +322,26 @@ describe("属性：提示说的和实际做的一致", () => {
     );
   }, 30_000);
 
+  it("按住 Esc 时说明松手和按住各会怎样；急停开始后换成急停的结果", async () => {
+    await open();
+    set({ grab: "paused", stopping: true });
+    expect(status()).toBe("按住急停松手关闭");
+    // 指着悬浮窗时也看得到，不被工具栏挡住。
+    fireEvent.pointerEnter(root());
+    expect(status()).toBe("按住急停松手关闭");
+    expect(screen.queryByRole("button", { name: "关闭虚拟手柄" })).toBeNull();
+    client.faults.stop = "hang";
+    act(() => void session.emergencyStop());
+    expect(screen.queryByText("按住急停")).toBeNull();
+    set({ stopping: false });
+    fireEvent.pointerLeave(root());
+    expect(status()).toBe("正在急停");
+  });
+
   it("每种停下的原因各有各的说法：换走桌面和收不到按键不混为一谈", async () => {
     await open();
     const view = session.getView();
-    const next = (notice: PadNotice) => describePad(view, { grab: "paused", notice }, false).card!.next;
+    const next = (notice: PadNotice) => describePad(view, { grab: "paused", notice, stopping: false }, false).card!.next;
     const reasons = NOTICES.filter((notice) => notice !== null && notice !== "mouseIdle");
     expect(new Set(reasons.map(next)).size).toBe(reasons.length);
     expect(next("away")).toMatch(/锁屏/);
@@ -323,11 +406,11 @@ it("没有固件的回报时，任何状态下都不说按键已经松开；没�
             const controller = { connection, generation: 1, operating, occupied, mode, device, release: null, error: null };
             const view: SessionView = { controller, ready: false, stop, failed: false };
             const said = describeStop(view);
-            for (const grab of ["paused", "keys", "all"] as const)
+            for (const [grab, stopping] of [["paused", false], ["paused", true], ["keys", false], ["all", false]] as const)
               for (const notice of NOTICES) {
-                const { label, hint, card } = describePad(view, { grab, notice }, false);
+                const { label, hint, card } = describePad(view, { grab, notice, stopping }, false);
                 const text = [label, hint, card?.title, card?.next, said?.title, said?.next].join("\n");
-                const where = JSON.stringify({ connection, stop, operating, occupied, mode, grab, notice });
+                const where = JSON.stringify({ connection, stop, operating, occupied, mode, grab, notice, stopping });
                 expect(text.replaceAll("不能确定按键已松开", ""), where).not.toMatch(/松开了|已松开|已经松/);
                 const result = stop?.phase === "done" ? stop.result : undefined;
                 expect(/固件已处理/.test(text), where).toBe(result === "firmwareProcessed" && said !== null);

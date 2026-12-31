@@ -14,6 +14,7 @@ use crate::gamepad::{DeviceKind, Gamepad, Mode, Release, Unreleased, View};
 use crate::island::{IslandOutcome, MyIsland};
 use crate::pad::Pad;
 use crate::recent::{Loaded, Pending, Problem, Recent};
+use crate::view::Snapshot;
 use crate::workspace::{Failure, OpenOutcome, SaveOutcome, Workspace};
 use serde::Serialize;
 use std::path::{Path, PathBuf};
@@ -143,11 +144,13 @@ impl CloseState {
     }
 }
 
-/// 恢复上次内容的结果。目录要用 `Workspace::snapshot` 取。
+/// 恢复上次内容的结果。目录和蓝图要用 `Workspace::snapshot` 取。
 #[derive(Debug, PartialEq, Eq, Serialize)]
 pub struct Restored {
     /// 现在有没有打开的素材目录。
     pub catalog: bool,
+    /// 现在有没有打开的蓝图。
+    pub blueprint: bool,
     /// 正在用的素材包编号。
     pub pack: Option<u32>,
     pub problems: Vec<Problem>,
@@ -258,7 +261,18 @@ impl Shell {
         })
     }
     pub fn open_blueprint(&self, dialogs: &impl Dialogs) -> Result<OpenOutcome, String> {
-        self.open(dialogs, "打开蓝图", Workspace::open_blueprint)
+        self.open(dialogs, "打开蓝图", |workspace, path| {
+            workspace.open_blueprint(path)?;
+            lock(&self.recent).remember_blueprint(path);
+            Ok(())
+        })
+    }
+    /// 换成一份还没有文件的新规划。
+    pub fn close_blueprint(&self) -> Snapshot {
+        let mut workspace = self.workspace();
+        workspace.close_blueprint();
+        lock(&self.recent).start_blueprint();
+        workspace.snapshot()
     }
     fn open(
         &self,
@@ -310,9 +324,12 @@ impl Shell {
         };
         let mut workspace = self.workspace();
         Ok(match workspace.save_blueprint(&path, checked) {
-            Ok(()) => SaveOutcome::Saved {
-                workspace: Box::new(workspace.view()),
-            },
+            Ok(()) => {
+                lock(&self.recent).remember_blueprint(&path);
+                SaveOutcome::Saved {
+                    workspace: Box::new(workspace.view()),
+                }
+            }
             Err(failure) => SaveOutcome::Failed { failure },
         })
     }
@@ -396,6 +413,7 @@ impl Shell {
         }
         Restored {
             catalog: workspace.has_catalog(),
+            blueprint: workspace.has_blueprint(),
             pack: packs.current(),
             problems: recent.problems().to_vec(),
         }

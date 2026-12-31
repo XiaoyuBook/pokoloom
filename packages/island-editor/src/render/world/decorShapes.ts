@@ -45,15 +45,26 @@ function roundTree(style: number, leaves: Leaves = { low: "#3f9a35", high: "#b2e
   const crown = finish(geometry, { color, tint: leaves.tint, tile: "leaf", grain: 0.85, sway: 0.6 });
   crown.translate(0, middle, 0);
   const bark = mixed("#8a5a33", "#b98452");
+  const wood = { color: (at: Vector3) => bark(at.y / 1.4), tile: "plank", grain: 0.3 } as const;
   const trunk = finish(
     tube(
       [v(0, -0.1, 0), v(0.02, 0.28, 0), v(-0.03, 0.9, 0.02), v(0.02, 1.7, 0)],
       [0.54, 0.37, 0.31, 0.34],
       10,
     ),
-    { color: (at) => bark(at.y / 1.4) },
+    wood,
   );
-  return combine([trunk, crown]);
+  // 树根往四周张开，扎进地里。
+  const roots = Array.from({ length: 5 }, (_, i) => {
+    const a = i * 1.2566 + 0.5 + style;
+    const [x, z] = [Math.cos(a), Math.sin(a)];
+    const out = 0.7 + (i % 2) * 0.1;
+    return finish(
+      tube([v(x * 0.2, 0.36, z * 0.2), v(x * 0.48, 0.13, z * 0.48), v(x * out, -0.06, z * out)], [0.18, 0.13, 0.05], 5),
+      wood,
+    );
+  });
+  return combine([trunk, ...roots, crown]);
 }
 
 function palm(style: number, leaves: Leaves = { low: "#3d9a45", high: "#a6de5b", tint: 0.7 }): BufferGeometry {
@@ -185,21 +196,23 @@ function flower(style: number): BufferGeometry {
   return combine(parts);
 }
 
-function tuft(style: number, leaves: Leaves = { low: "#6fb03a", high: "#cbe86a", tint: 0.6 }): BufferGeometry {
+function tuft(style: number, leaves: Leaves = { low: "#56a02e", high: "#d6f078", tint: 0.6 }): BufferGeometry {
   const tone = mixed(leaves.low, leaves.high);
-  const parts = Array.from({ length: 7 }, (_, i) => {
-    const a = i * 2.4 + style;
-    const out = 0.12 + (i % 3) * 0.09;
-    const height = 0.52 - (i % 3) * 0.1;
+  // 一丛尖叶往四周散开：里面几片高而直，外面一圈矮一些、往外倒；根上颜色深，叶尖发亮。
+  const parts = Array.from({ length: 11 }, (_, i) => {
+    const a = i * 2.39996 + style * 1.3;
+    const inner = i % 3 === 0;
+    const out = inner ? 0.1 : 0.3 + (i % 4) * 0.045;
+    const height = inner ? 0.8 - (i % 2) * 0.1 : 0.58 - (i % 4) * 0.06;
     const [dx, dz] = [Math.cos(a), Math.sin(a)];
     const g = blade({
-      bend: (t) => v(dx * (0.05 + out * t * t), height * Math.sin(t * 1.5), dz * (0.05 + out * t * t)),
-      width: (t) => 0.115 * (1 - t) ** 0.7 + 0.004,
+      bend: (t) => v(dx * (0.04 + out * t * t), height * Math.sin(t * 1.5), dz * (0.04 + out * t * t)),
+      width: (t) => 0.17 * Math.sin(Math.min(1, t * 0.8 + 0.2) * Math.PI) ** 0.8 * (1 - t * 0.55) + 0.004,
       across: v(-dz, 0, dx),
       steps: 3,
       lift: 0.75,
     });
-    return finish(g, { color: (at) => tone(at.y / 0.5), tint: leaves.tint, sway: 1 });
+    return finish(g, { color: (at) => tone(Math.max(0, at.y / height) ** 1.4), tint: leaves.tint, sway: 1 });
   });
   return combine(parts);
 }

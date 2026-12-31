@@ -18,7 +18,7 @@ import {
 import { changeSpots } from "../src/render/world/SurveyMarks";
 import { terrainGeometries } from "../src/render/world/terrainGeometry";
 import { paintTerrain } from "../src/ui/mapImage";
-import { sourceText } from "../src/ui/Bars";
+import { sourceText } from "../src/ui/Survey";
 import { sampleCatalog } from "./helpers";
 
 // 与 Rust 端共用的小样本，由 crates/island_map/tests/default_island.rs 生成和核对。
@@ -156,6 +156,39 @@ describe("默认岛垫底，用户数据盖在上面", () => {
     const land = layIsland(dry, null);
     expect(land.terrain.sea).toBe(land.lift - 1);
     expect(land.terrain.floor).toBeGreaterThanOrEqual(0);
+  });
+
+  it("山上的小水池不是海：比它低的陆地不会画成海底", () => {
+    // 一片高 0 的低地，(0,0) 是高 20 的水池；`ocean` 是水面高 -2 的海占几行。
+    const build = (ocean: number) =>
+      layIsland(
+        readDefaultIsland(
+          edit(baseText, (j) => {
+            const at = (x: number, z: number) => (x + z === 0 ? "pool" : z >= 32 - ocean ? "ocean" : "land");
+            const rows = <T>(pick: (kind: string) => T) =>
+              Array.from({ length: 32 }, (_, z) => Array.from({ length: 32 }, (_, x) => pick(at(x, z))));
+            j.layers[0].chunks = [
+              {
+                east: 0,
+                south: 0,
+                state: rows(() => "c").map((r) => r.join("")),
+                surface: rows((k) => (k === "land" ? "g" : "w")).map((r) => r.join("")),
+                height: rows((k) => ({ pool: 20, ocean: -2, land: 0 })[k]),
+              },
+            ];
+          }),
+        ),
+        null,
+      );
+    for (const ocean of [0, 1, 8, 31]) {
+      const { terrain, lift } = build(ocean);
+      expect(terrain.height(5, 0)).toBe(lift);
+      expect(terrain.sea).toBeLessThanOrEqual(lift);
+      if (ocean) expect(terrain.sea).toBe(lift - 2);
+      // 水池还在原来的高度。
+      expect(terrain.waterAt(0, 0)).toBe(lift + 20);
+      expect(terrain.floor).toBeGreaterThanOrEqual(0);
+    }
   });
 
   it("大片未知也能打开：几百格见方、只有几格数据的岛", () => {

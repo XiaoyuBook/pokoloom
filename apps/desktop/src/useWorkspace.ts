@@ -43,6 +43,8 @@ export type UnsavedChoice = "save" | "discard" | "cancel";
 export interface UnsavedQuestion {
   /** 刚才选了保存但没有成功的原因。 */
   problem: Notice | undefined;
+  /** 开始询问时焦点在哪里，问完要还回去。存过一次没成、又问一遍时，仍是最初那里。 */
+  from: Element | null;
   answer: (choice: UnsavedChoice) => void;
 }
 
@@ -51,23 +53,26 @@ export interface WorkspaceState extends EditorState {
   workspace: Workspace;
   /** 正在做的文件操作，期间编辑器和其他文件操作停用。`start` 表示启动时恢复内容。 */
   busy: FileKind | "start" | "save" | "new" | "pack" | "island" | null;
-  notices: Partial<Record<FileKind | "pack" | "island", Notice>>;
-  /** 沙盘用的岛。启动时还没读完则为 null。 */
+  /** 每种操作最近一次没有完成的原因。换了蓝图或目录后，上一份的保存和新建就不再提。 */
+  notices: Partial<Record<FileKind | "save" | "new" | "pack" | "island", Notice>>;
+  /** 现在用的岛。启动时还没读完则为 null。 */
   island: IslandState | null;
-  /** 沙盘里有没写入文件的改动。 */
+  /** 岛上有没写入文件的改动。 */
   unsaved: boolean;
+  /** 现在这份蓝图上次保存的时刻。打开的文件不知道是什么时候存的，为 null。 */
+  savedAt: Date | null;
   syncUncertain: boolean;
   question: UnsavedQuestion | null;
   assetPack: AssetPackSource | null;
   /** 后端可能还记着一个素材包，即使它现在不能用。 */
   packRemembered: boolean;
-  /** 正在读取上次的素材目录和素材包，期间其他操作照常可用。 */
+  /** 正在读取上次的素材目录、蓝图和素材包，期间其他操作照常可用。 */
   restoring: boolean;
   /** 恢复上次内容的命令没有执行成功。 */
   restoreFailed: Extract<Notice, { type: "crashed" }> | null;
   /** 没有成功时返回原因；用户在提示里选择返回时算取消。 */
   open: (kind: FileKind) => Promise<Notice | undefined>;
-  save: (input?: string | { text: string; revision: number }) => Promise<Notice | undefined>;
+  save: () => Promise<Notice | undefined>;
   /** 放下当前蓝图，改为编辑这份新规划。不传时用当前目录在现在用的岛上新建。 */
   newPlan: (plan?: Plan) => Promise<Notice | undefined>;
   /** 选一份扫描结果，并进自己的岛数据。 */
@@ -88,13 +93,14 @@ const settled = (outcome: IslandOutcome) =>
 const never = () => () => {};
 
 /**
- * 当前打开的素材目录、蓝图和编辑会话。所有页面共用这一份：
+ * 当前打开的素材目录、蓝图和编辑会话。岛、票签和信纸共用这一份：
  * 已保存的内容以 Rust 端为准，会话里只多出还没保存的改动。
  */
 export function useWorkspace(): WorkspaceState {
   const [available] = useState(hasBackend);
   const [workspace, setWorkspace] = useState(EMPTY);
   const [editor, setEditor] = useState<EditorState>({ session: null, blocked: null });
+  const [savedAt, setSavedAt] = useState<Date | null>(null);
   const [island, setIsland] = useState<IslandState | null>(null);
   const [busy, setBusy] = useState<WorkspaceState["busy"]>(available ? "start" : null);
   const [notices, setNotices] = useState<WorkspaceState["notices"]>({});
@@ -122,9 +128,12 @@ export function useWorkspace(): WorkspaceState {
     let shows = 0;
     /** 用户自己选过或停用过素材包，晚到的恢复结果不再生效。 */
     let packChosen = false;
-    /** 界面上已经有素材目录。 */
-    let hasCatalog = false;
-    /** 沙盘用的岛，与界面上的 `island` 相同。 */
+    /** 界面上已经有的内容。 */
+    let shown = { catalog: false, blueprint: false };
+    /** 后端有、界面上还没有。用户正在做的改动不能被晚到的内容换掉。 */
+    const lacks = ({ catalog, blueprint }: { catalog: unknown; blueprint: unknown }) =>
+      !current.current?.state.dirty && ((!!catalog && !shown.catalog) || (!!blueprint && !shown.blueprint));
+    /** 现在用的岛，与界面上的 `island` 相同。 */
     let land: IslandState["land"] = null;
     let preset: ReturnType<typeof readPreset> | undefined;
     const exclusive = async (work: () => Promise<Notice | undefined>): Promise<Notice | undefined> => {
@@ -139,23 +148,35 @@ export function useWorkspace(): WorkspaceState {
         setBusy(null);
       }
     };
+    const note = (changed: WorkspaceState["notices"]) => setNotices((all) => ({ ...all, ...changed }));
+    /** 做一件文件操作，记下结果。 */
+    const noted = async (what: FileKind | "save" | "new", work: () => Promise<Notice | undefined>) => {
+      // 被正在进行的操作挡住时什么都没发生，不能说成没有选择文件。
+      if (running) return CANCELLED;
+      const notice = await exclusive(work);
+      note({ [what]: notice });
+      return notice;
+    };
     const show = ({ workspace, editor }: Snapshot, state?: EditorState) => {
       shows++;
-      hasCatalog = workspace.catalog !== null;
+      shown = { catalog: workspace.catalog !== null, blueprint: workspace.blueprint !== null };
       setWorkspace(workspace);
       setEditor(state ?? startEditing(editor, land));
+      setSavedAt(null);
+      note({ save: undefined, new: undefined });
     };
 
-    const write = async (input?: string | { text: string; revision: number }): Promise<Notice | undefined> => {
+    const write = async (): Promise<Notice | undefined> => {
       const session = current.current;
       if (!session) return CANCELLED;
       setBusy("save");
-      const revision = typeof input === "object" ? input.revision : session.state.revision;
-      const text = typeof input === "string" ? input : input?.text ?? session.exportBlueprint();
-      const outcome = await saveBlueprint(text);
+      const { revision } = session.state;
+      const outcome = await saveBlueprint(session.exportBlueprint());
       if (outcome.status === "failed") return { type: "failed", failure: outcome.failure };
       if (outcome.status === "cancelled") return CANCELLED;
       setWorkspace(outcome.workspace);
+      setSavedAt(new Date());
+      note({ save: undefined });
       // 等待期间又改过的内容不在这份文件里。
       if (session.state.revision === revision) session.markExported();
       return undefined;
@@ -164,8 +185,9 @@ export function useWorkspace(): WorkspaceState {
     /** 返回 false 时必须放弃接下来的操作。保存失败或取消后继续询问。 */
     const mayDiscard = async (): Promise<boolean> => {
       let problem: Notice | undefined;
+      const from = document.activeElement;
       while (current.current?.state.dirty) {
-        const choice = await new Promise<UnsavedChoice>((answer) => setQuestion({ problem, answer }));
+        const choice = await new Promise<UnsavedChoice>((answer) => setQuestion({ problem, from, answer }));
         setQuestion(null);
         if (choice === "cancel") return false;
         if (choice === "discard") return true;
@@ -218,29 +240,22 @@ export function useWorkspace(): WorkspaceState {
       return notice;
     };
 
-    const open = async (kind: FileKind) => {
-      // 被正在进行的操作挡住时什么都没发生，不能说成没有选择文件。
-      if (running) return CANCELLED;
-      const notice = await exclusive(async () => {
-        if (!(await mayDiscard())) return CANCELLED;
-        setBusy(kind);
-        const outcome = await openFile(kind);
-        if (outcome.status === "failed") return { type: "failed", failure: outcome.failure };
-        if (outcome.status === "cancelled") return CANCELLED;
-        show(outcome.snapshot);
-        if (kind === "catalog") setRestoreFailed(null);
-        return undefined;
-      });
-      setNotices((all) => ({ ...all, [kind]: notice }));
-      return notice;
-    };
-
     return {
       show,
-      open,
-      save: (input?: string | { text: string; revision: number }) => exclusive(() => write(input)),
+      open: (kind: FileKind) =>
+        noted(kind, async () => {
+          if (!(await mayDiscard())) return CANCELLED;
+          setBusy(kind);
+          const outcome = await openFile(kind);
+          if (outcome.status === "failed") return { type: "failed", failure: outcome.failure };
+          if (outcome.status === "cancelled") return CANCELLED;
+          show(outcome.snapshot);
+          if (kind === "catalog") setRestoreFailed(null);
+          return undefined;
+        }),
+      save: () => noted("save", write),
       newPlan: (plan?: Plan) =>
-        exclusive(async () => {
+        noted("new", async () => {
           if (!(await mayDiscard())) return CANCELLED;
           setBusy("new");
           const snapshot = await closeBlueprint();
@@ -279,27 +294,29 @@ export function useWorkspace(): WorkspaceState {
       /** 读取上次的内容可能很慢，放在界面可用之后进行。 */
       restore: async (stale: () => boolean) => {
         const recent = await restoreRecent();
-        // 后端已经换上目录，界面还是启动时的样子。等待期间又有变化时重新取一次。
-        while (recent.catalog && !stale() && !hasCatalog) {
+        // 后端已经换上目录和蓝图，界面还是启动时的样子。等待期间又有变化时重新取一次。
+        while (!stale() && lacks(recent)) {
           const seen = shows;
           const snapshot = await getSnapshot();
           if (stale() || seen !== shows) continue;
-          show(snapshot);
+          if (lacks(snapshot.workspace)) show(snapshot);
           break;
         }
-        const problem = (kind: "catalog" | "pack"): Notice | undefined => {
+        const problem = (kind: FileKind | "pack"): Notice | undefined => {
           const failure = recent.problems.find((p) => p.kind === kind)?.failure;
           return failure && { type: "failed", failure };
         };
-        const catalog = problem("catalog");
         if (stale()) return;
-        if (catalog && !hasCatalog) setNotices((all) => ({ ...all, catalog }));
+        for (const kind of ["catalog", "blueprint"] as const) {
+          const notice = problem(kind);
+          if (notice && !shown[kind]) note({ [kind]: notice });
+        }
         if (packChosen) return;
         const source = recent.pack === null ? null : packSource(recent.pack);
         const pack = source ? await unusable(source) : problem("pack");
         if (stale() || packChosen) return;
         setPackRemembered(source !== null || pack !== undefined);
-        if (pack) setNotices((all) => ({ ...all, pack }));
+        if (pack) note({ pack });
         else setAssetPack(source);
       },
     };
@@ -308,7 +325,7 @@ export function useWorkspace(): WorkspaceState {
   useEffect(() => {
     if (!available) return;
     let stale = false;
-    // 先有地形再显示内容，免得沙盘一打开就换一次。
+    // 先有地形再显示内容，免得岛一铺开就换一次。
     actions
       .loadIsland()
       .then(getSnapshot)
@@ -412,6 +429,7 @@ export function useWorkspace(): WorkspaceState {
     notices,
     island,
     unsaved,
+    savedAt,
     syncUncertain,
     question,
     assetPack,

@@ -1,8 +1,9 @@
-import { Color, Group, Matrix4 } from "three";
+import { Color, Group, Matrix4, Vector3, Vector4 } from "three";
 import type { Piece, Plan } from "../core";
 import { Batch } from "./Batch";
 import type { Look, Looks } from "./Looks";
 import { boxMatrix, pieceMatrix } from "./orientation";
+import type { Lamp } from "./world/lamps";
 
 /** 已经放下的物件。同样的外观合成一批，增删一件只改动一个槽位。 */
 export class Pieces {
@@ -11,6 +12,8 @@ export class Pieces {
   readonly #frames: Batch;
   readonly #batches = new Map<string, Batch>();
   readonly #placed = new Map<number, { readonly batch: Batch; readonly piece: Piece }>();
+  /** 放下的灯，位置与画面一致。 */
+  readonly lamps = new Map<number, Lamp>();
 
   /** `frames` 画物件的外框，样式由 `styleOf` 决定，不需要外框时返回 null。 */
   constructor(
@@ -46,6 +49,11 @@ export class Pieces {
     const matrix = pieceMatrix(plan.boxOf(piece), piece.rotation, plan.bounds.min, SCRATCH);
     const { color, skin } = worn(piece, look);
     batch.add(piece.id, matrix, color, { born, skin, accent: look.accent });
+    if (look.lamp) {
+      const { x, y, z, w } = look.lamp;
+      const at = new Vector3(x, y, z).applyMatrix4(matrix);
+      this.lamps.set(piece.id, new Vector4(at.x, at.y, at.z, w));
+    }
     this.#placed.set(piece.id, { batch, piece });
     this.#frame(piece, plan);
   }
@@ -53,6 +61,7 @@ export class Pieces {
     this.#placed.get(id)?.batch.remove(id);
     this.#frames.remove(id);
     this.#placed.delete(id);
+    this.lamps.delete(id);
   }
 
   /** 选中或核对结果变了，重画外框。 */
@@ -75,6 +84,7 @@ export class Pieces {
     for (const batch of this.#batches.values()) batch.dispose();
     this.#batches.clear();
     this.#placed.clear();
+    this.lamps.clear();
     this.#frames.clear();
   }
 

@@ -12,7 +12,6 @@ import {
   demoIsland,
   groundLevel,
   inPlot,
-  plotHolds,
   readCatalog,
   starterItems,
   sub,
@@ -23,6 +22,8 @@ import { sampleCatalog, smallTerrain } from "./helpers";
 const island = demoIsland();
 const MEADOW = 6;
 const pieces = (s: EditorSession) => [...s.state.plan.pieces.values()];
+/** 整个规划范围。 */
+const whole = ({ min, size }: { min: Vec3; size: Vec3 }) => ({ x: min.x, z: min.z, width: size.x, depth: size.z });
 /** 中央草地上的编辑会话，地块是 x 82 到 113、z 70 到 101。 */
 function onMeadow(): EditorSession {
   const session = EditorSession.island(sampleCatalog);
@@ -144,7 +145,7 @@ describe("俯瞰与地块", () => {
     { weight: 1, arbitrary: fc.record({ do: fc.constant("nudge" as const), step: fc.constantFrom(vec(1, 0, 0), vec(0, 0, -1), vec(0, 1, 0)) }) },
   );
 
-  it("任意操作之后：新放的东西都在当前地块里，不埋进地里，光标不出地块，快捷栏不重复", async () => {
+  it("任意操作之后：新放的东西都在规划范围里，不埋进地里，光标不出规划范围，快捷栏不重复", async () => {
     let placed = 0;
     await fc.assert(
       fc.property(fc.array(command, { maxLength: 40, size: "max" }), (commands) => {
@@ -157,7 +158,7 @@ describe("俯瞰与地块", () => {
         };
         for (const c of commands) {
           const before = new Map(plan.pieces);
-          const { plot, preview, tool } = session.state;
+          const { preview, tool } = session.state;
           let adds = false;
           switch (c.do) {
             case "hover":
@@ -226,7 +227,6 @@ describe("俯瞰与地块", () => {
             expect(island.overlap(box, 1)).toEqual([]);
             if (!adds) continue;
             placed++;
-            expect(plotHolds(plot!, box)).toBe(true);
           }
           if (now.plot) {
             const box = { min: vec(now.plot.x, 0, now.plot.z), size: vec(now.plot.width, 1, now.plot.depth) };
@@ -235,7 +235,7 @@ describe("俯瞰与地块", () => {
             expect(now).toMatchObject({ cursor: null, preview: null, corner: null, grab: null });
           }
           if (now.cursor && !now.grab) {
-            expect(inPlot(now.plot!, now.cursor.x, now.cursor.z)).toBe(true);
+            expect(inPlot(whole(plan.bounds), now.cursor.x, now.cursor.z)).toBe(true);
           }
           const held = now.slots.filter((id) => id !== null);
           expect(now.slots).toHaveLength(SLOT_COUNT);
@@ -248,14 +248,75 @@ describe("俯瞰与地块", () => {
     expect(placed).toBeGreaterThan(200);
   });
 
-  it("拖动搬运移到地块外后松手或取消，光标不再停在地块外", () => {
+  it("镜头附近那一块以外照样能放，“这附近”跟着镜头换时手上的东西不动", () => {
+    const session = onMeadow();
+    session.choose("blk_brick");
+    const plot = session.state.plot!;
+    // 反例：以前出了当前地块就不让放，提示“超出当前地块”。
+    const far = vec(plot.x + plot.width + 6, MEADOW, plot.z + plot.depth + 6);
+    session.hover(far);
+    expect(session.state.cursor).toEqual(far);
+    expect(session.state.preview?.problems).toEqual([]);
+    expect(session.apply()).toBe(true);
+    // 连着放也一样。
+    session.hover(vec(far.x + 2, MEADOW, far.z));
+    session.beginStroke();
+    session.strokeTo(vec(far.x + 5, MEADOW, far.z));
+    session.endStroke();
+    expect(pieces(session).length).toBe(5);
+
+    session.hover(far);
+    session.follow(far.x, far.z);
+    const moved = session.state.plot!;
+    expect([moved.x, moved.z]).not.toEqual([plot.x, plot.z]);
+    expect(inPlot(moved, far.x, far.z)).toBe(true);
+    expect(session.state.cursor).toEqual(far);
+    // 俯瞰时不跟。
+    session.leavePlot();
+    session.follow(far.x, far.z);
+    expect(session.state.plot).toBeNull();
+  });
+
+  it("吸管：照着指着的或单选的那件拿同一种、同一个朝向，换到放置；没指着东西时不变", () => {
+    const session = onMeadow();
+    session.choose("furn_bench_2x1x1");
+    session.rotate();
+    const turned = session.state.rotation;
+    expect(turned).not.toBe(0);
+    session.hover(vec(90, MEADOW, 80));
+    expect(session.apply()).toBe(true);
+    session.choose("blk_brick");
+    session.hover(vec(96, MEADOW, 80));
+    expect(session.apply()).toBe(true);
+    expect(session.state.rotation).toBe(0);
+
+    // 指着长椅。
+    session.setTool("erase");
+    session.hover(vec(90, MEADOW, 80));
+    expect(session.pick()).toBe(true);
+    expect(session.state).toMatchObject({ placeableId: "furn_bench_2x1x1", rotation: turned, tool: "place" });
+    // 单选了砖块时，以选中的为准，不看光标。
+    session.setTool("select");
+    session.select([pieces(session).find((p) => p.placeableId === "blk_brick")!.id]);
+    session.hover(vec(90, MEADOW, 80));
+    expect(session.pick()).toBe(true);
+    expect(session.state).toMatchObject({ placeableId: "blk_brick", rotation: 0, tool: "place" });
+    // 指着空地：什么都不变。
+    session.setTool("erase");
+    session.hover(vec(100, MEADOW, 90));
+    expect(session.pick()).toBe(false);
+    expect(session.state).toMatchObject({ placeableId: "blk_brick", tool: "erase" });
+    expect(pieces(session).length).toBe(2);
+  });
+
+  it("拖动搬运移到规划范围外后松手或取消，光标不再停在范围外", () => {
     const session = onMeadow();
     session.choose("blk_brick");
     session.hover(vec(90, MEADOW, 80));
     expect(session.apply()).toBe(true);
-    const plot = session.state.plot!;
+    const plot = whole(session.state.plan.bounds);
 
-    // 最小反例：选中后开始搬动，把光标移出地块再 apply 或 cancel，结束后光标必须留在 null 或地块内。
+    // 最小反例：选中后开始搬动，把光标移出范围再 apply 或 cancel，结束后光标必须留在 null 或范围内。
     for (const end of ["apply", "cancel"] as const) {
       session.selectVisible();
       session.hover(vec(90, MEADOW, 80));
@@ -328,7 +389,7 @@ describe("按住拖动", () => {
     expect(pieces(session).map((p) => p.at.x)).toEqual([90, 92, 94, 96]);
   });
 
-  it("大件拖到地块边上就停，不会伸到地块外面", async () => {
+  it("大件拖过镜头附近那一块的边照样放，只以规划范围为界", async () => {
     const big = fc.constantFrom("furn_bench_2x1x1", "furn_table_2x1x2", "set_gazebo_01");
     let near = 0;
     await fc.assert(
@@ -340,15 +401,15 @@ describe("按住拖动", () => {
         session.hover(start!);
         session.beginStroke();
         for (const at of rest) session.strokeTo(at);
-        // 最后总是拖到地块的东边或南边。
+        // 最后总是拖到进来时那一块的东边或南边。
         const last = rest.at(-1) ?? start!;
         session.strokeTo(side === "east" ? { ...last, x: 113 } : { ...last, z: 101 });
         session.endStroke();
-        const { plan, plot } = session.state;
+        const { plan } = session.state;
         for (const piece of pieces(session)) {
           const box = plan.boxOf(piece);
-          expect(plotHolds(plot!, box)).toBe(true);
-          if (box.min.x + box.size.x === 114 || box.min.z + box.size.z === 102) near++;
+          expect(contains(plan.bounds, box)).toBe(true);
+          if (box.min.x + box.size.x > 114 || box.min.z + box.size.z > 102) near++;
         }
       }),
     );
