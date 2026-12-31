@@ -242,6 +242,8 @@ struct Progress {
 #[derive(Debug)]
 pub(crate) struct Shared {
     stop_latch: AtomicU64,
+    /// Over without ever having come up; see [`Shared::abandoned`].
+    abandoned: AtomicBool,
     pointer_asleep: AtomicBool,
     progress: Mutex<Progress>,
     changed: Condvar,
@@ -258,6 +260,7 @@ impl Shared {
         };
         Self {
             stop_latch: AtomicU64::new(0),
+            abandoned: AtomicBool::new(false),
             pointer_asleep: AtomicBool::new(false),
             progress: Mutex::new(Progress {
                 phase: Phase::Connecting,
@@ -328,6 +331,9 @@ impl Shared {
         if let Phase::Closed(first) = progress.phase {
             return first;
         }
+        if matches!(progress.phase, Phase::Connecting) {
+            self.abandoned.store(true, Ordering::SeqCst);
+        }
         progress.phase = Phase::Closed(closed);
         progress.status = Status {
             version: progress.status.version + 1,
@@ -381,12 +387,14 @@ impl Shared {
             self.time.clock.wait_ended();
         }
     }
-    /// The connection is over for its callers, whoever ended it. A worker
-    /// that was given up finds out here once it gets on again.
-    pub fn is_closed(&self) -> bool {
-        matches!(self.progress().phase, Phase::Closed(_))
+    /// The connection is over for its callers and never came up: no caller
+    /// ever held it, so nothing was pressed through it. A worker that was
+    /// given up while connecting finds out here once it gets on again, and
+    /// then leaves the port alone. Lock-free, so asking never delays a stop.
+    pub fn abandoned(&self) -> bool {
+        self.abandoned.load(Ordering::SeqCst)
     }
-    fn wait_closed(&self, timeout: Duration) -> Option<Closed> {
+    pub(crate) fn wait_closed(&self, timeout: Duration) -> Option<Closed> {
         self.wait(timeout, |progress| match progress.phase {
             Phase::Closed(closed) => Some(closed),
             _ => None,
@@ -399,7 +407,7 @@ impl Shared {
     /// Stop waiting for the worker. If its stop sequence is over and only the
     /// port handle is outstanding, its own result is the answer; otherwise
     /// nothing is known about the release.
-    fn give_up(&self) -> Closed {
+    pub(crate) fn give_up(&self) -> Closed {
         self.request_stop();
         let progress = self.progress();
         let closed = progress.settled.unwrap_or(Closed {

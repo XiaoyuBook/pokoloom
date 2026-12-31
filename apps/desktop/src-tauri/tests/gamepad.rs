@@ -1434,6 +1434,18 @@ mod slow {
     }
 }
 
+/// 连接阶段因为开发板不支持所选模式而失败：连接本身没有结束，是我们随后把它关掉的。
+/// 报的是不支持，不能被这次关闭盖成“已停止”。
+#[test]
+fn an_unsupported_mode_is_reported_as_that_and_not_as_a_stop() {
+    let rig = Rig::<EasyLink>::new();
+    rig.gamepad
+        .connect(DeviceKind::Easycon, "COM3".into(), Mode::Pointer)
+        .unwrap();
+    let view = rig.until("连接失败", |v| v.connection == Phase::Disconnected);
+    assert_eq!(view.error, Some("action_unsupported"));
+}
+
 /// 连上后切模式时断线，句柄又归还得慢。报的仍是断线，不是笼统的“连接已关闭”。
 #[test]
 fn a_link_lost_while_connecting_keeps_its_reason_when_the_handle_is_slow() {

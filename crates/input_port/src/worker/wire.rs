@@ -1,0 +1,293 @@
+//! The worker's only way to the serial port. The transport is private here,
+//! so every call that opens the port, clears it or writes to it passes
+//! [`Wire::admit`] first and cannot be made around it.
+use crate::{
+    Frame,
+    port::{Closed, Shared},
+    serial::{SerialTransport, WriteCommit},
+};
+use std::{
+    io,
+    panic::{AssertUnwindSafe, catch_unwind},
+    sync::{Arc, mpsc},
+    thread,
+    time::{Duration, Instant},
+};
+
+/// How long a result that is already final waits for the port handle, so that
+/// the port can be opened again the moment the result is reported. A handle is
+/// normally back in well under a millisecond, and then nothing waits at all.
+/// The value only has to be long enough for that and short for a person: a
+/// system that takes longer (about four seconds were seen on one board, see
+/// issue 93) costs every close this much and no more.
+const RELEASE_GRACE: Duration = Duration::from_millis(250);
+
+/// The call was not made: the callers gave this connection up before it ever
+/// came up. They were told that it is over, and nothing can be held down on a
+/// connection nobody was given, so there is nothing left to do on the port
+/// but to give its handle back.
+///
+/// A connection that had come up is never answered this: it may hold a key
+/// down, and its release is carried through however late.
+#[derive(Debug)]
+pub(super) struct Abandoned;
+
+pub(super) struct Wire<T> {
+    transport: T,
+    shared: Arc<Shared>,
+    /// The transport holds a handle that the system has yet to take back.
+    holding: bool,
+}
+impl<T: SerialTransport> Wire<T> {
+    pub fn new(transport: T, shared: Arc<Shared>) -> Self {
+        Self {
+            transport,
+            shared,
+            holding: false,
+        }
+    }
+    /// Looked at last, with nothing left to do before the system is asked.
+    fn admit(&self) -> Result<(), Abandoned> {
+        match self.shared.abandoned() {
+            true => Err(Abandoned),
+            false => Ok(()),
+        }
+    }
+    pub fn open(
+        &mut self,
+        port: &str,
+        baud_rate: u32,
+        deadline: Instant,
+    ) -> Result<io::Result<()>, Abandoned> {
+        self.admit()?;
+        // Set first: if the call does not return here, a handle may exist.
+        self.holding = true;
+        let opening = self.transport.open(port, baud_rate, deadline);
+        self.holding = opening.is_ok();
+        Ok(opening)
+    }
+    pub fn clear_input(&mut self, deadline: Instant) -> Result<io::Result<()>, Abandoned> {
+        self.admit()?;
+        Ok(self.transport.clear_input(deadline))
+    }
+    pub fn write_if(
+        &mut self,
+        frame: Frame,
+        deadline: Instant,
+        allow: &dyn Fn() -> bool,
+    ) -> Result<io::Result<WriteCommit>, Abandoned> {
+        self.admit()?;
+        Ok(self.transport.write_if(frame, deadline, allow))
+    }
+    /// Sends nothing, so it needs no leave: what follows it does.
+    pub fn read(&mut self, buffer: &mut [u8], deadline: Instant) -> io::Result<usize> {
+        self.transport.read(buffer, deadline)
+    }
+    pub fn is_connected(&self) -> bool {
+        self.transport.is_connected()
+    }
+    /// Gives the handle back and waits for the system. True if there was one.
+    pub fn close(&mut self) -> bool {
+        self.transport.close();
+        std::mem::take(&mut self.holding)
+    }
+    /// The end of the worker: `closed` is final, the handle goes back and
+    /// `closed` is reported, in the order that suits the caller best.
+    pub fn finish(self, closed: Closed)
+    where
+        T: Send + 'static,
+    {
+        let closer = thread::Builder::new().name("input-port-close".into());
+        self.finish_with(closed, |close| closer.spawn(close).map(drop))
+    }
+    /// `spawn` runs its argument on another thread, or fails.
+    fn finish_with(
+        self,
+        closed: Closed,
+        spawn: impl FnOnce(Box<dyn FnOnce() + Send>) -> io::Result<()>,
+    ) where
+        T: Send + 'static,
+    {
+        let Self {
+            transport,
+            shared,
+            holding,
+        } = self;
+        // Nothing is sent any more, so the result is final here. Giving the
+        // handle back cannot change it, however long the system takes.
+        shared.settle(closed);
+        if !holding {
+            let transport = give_back(transport);
+            shared.close(closed);
+            return drop(transport);
+        }
+        // The system may take seconds over a handle, or never return. Another
+        // thread asks it, so that this one can report without it. The
+        // transport is handed over only once that thread exists.
+        let (hand, taken) = mpsc::sync_channel::<T>(1);
+        let (done, back) = mpsc::sync_channel(1);
+        let closing = spawn(Box::new(move || {
+            if let Ok(transport) = taken.recv() {
+                let _ = done.send(give_back(transport));
+            }
+        }));
+        if closing.is_err() {
+            // No thread to be had. The result does not wait for that either:
+            // it is reported, and the handle is given back from here.
+            shared.close(closed);
+            return drop(give_back(transport));
+        }
+        let _ = hand.send(transport);
+        let transport = back.recv_timeout(RELEASE_GRACE).ok();
+        // Published after closing whenever the handle came back in time, so
+        // that the caller can reopen the port at once. The transport is
+        // dropped only after that.
+        shared.close(closed);
+        drop(transport);
+    }
+}
+fn give_back<T: SerialTransport>(mut transport: T) -> T {
+    let _ = catch_unwind(AssertUnwindSafe(|| transport.close()));
+    transport
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        link::{DisconnectCapability, StopResult},
+        port::{CloseReason, DeviceKind, Info, SystemClock, Timebase},
+    };
+    use std::sync::Mutex;
+
+    /// A handle that records what was asked of it.
+    #[derive(Clone, Default)]
+    struct Recorded(Arc<Mutex<Vec<&'static str>>>, Option<Arc<Shared>>);
+    impl Recorded {
+        fn calls(&self) -> Vec<&'static str> {
+            self.0.lock().unwrap().clone()
+        }
+        fn call(&self, name: &'static str) {
+            self.0.lock().unwrap().push(name)
+        }
+        fn reported(&self) -> bool {
+            let shared = self.1.as_ref().unwrap();
+            shared.wait_closed(Duration::ZERO).is_some()
+        }
+    }
+    impl SerialTransport for Recorded {
+        fn open(&mut self, _: &str, _: u32, _: Instant) -> io::Result<()> {
+            self.call("open");
+            Ok(())
+        }
+        fn write_all(&mut self, _: Frame, _: Instant) -> io::Result<()> {
+            self.call("write");
+            Ok(())
+        }
+        fn read(&mut self, _: &mut [u8], _: Instant) -> io::Result<usize> {
+            self.call("read");
+            Ok(0)
+        }
+        fn clear_input(&mut self, _: Instant) -> io::Result<()> {
+            self.call("clear");
+            Ok(())
+        }
+        fn is_connected(&self) -> bool {
+            true
+        }
+        fn close(&mut self) {
+            self.call(match self.reported() {
+                true => "close, reported",
+                false => "close",
+            })
+        }
+    }
+    const WRITTEN: Closed = Closed {
+        reason: CloseReason::Stopped,
+        release: StopResult::HostWritten,
+    };
+    fn wire() -> (Wire<Recorded>, Recorded, Arc<Shared>) {
+        let shared = Arc::new(Shared::new(Timebase::new(SystemClock)));
+        let handle = Recorded(Arc::default(), Some(shared.clone()));
+        (Wire::new(handle.clone(), shared.clone()), handle, shared)
+    }
+    fn soon() -> Instant {
+        Instant::now() + Duration::from_secs(1)
+    }
+
+    /// No thread can be started for giving the handle back. The handle is
+    /// still closed, not merely dropped, and the result is reported before
+    /// the system is asked for that, so that it cannot hold the result up.
+    #[test]
+    fn without_a_thread_the_handle_is_still_closed_and_the_result_reported() {
+        let (mut wire, handle, shared) = wire();
+        wire.open("port", 9_600, soon()).unwrap().unwrap();
+        let reported = shared.clone();
+        let seen = handle.clone();
+        wire.finish_with(WRITTEN, move |_| {
+            assert_eq!(
+                reported.wait_closed(Duration::ZERO),
+                None,
+                "reported too early"
+            );
+            assert_eq!(seen.calls(), ["open"]);
+            Err(io::ErrorKind::WouldBlock.into())
+        });
+        assert_eq!(shared.wait_closed(Duration::ZERO), Some(WRITTEN));
+        assert_eq!(handle.calls(), ["open", "close, reported"]);
+    }
+    /// The usual end: the handle is closed on the other thread and is back
+    /// when the result is reported.
+    #[test]
+    fn with_a_thread_the_handle_is_closed_there() {
+        let (mut wire, handle, shared) = wire();
+        wire.open("port", 9_600, soon()).unwrap().unwrap();
+        let here = thread::current().id();
+        wire.finish_with(WRITTEN, move |close| {
+            thread::spawn(move || {
+                assert_ne!(thread::current().id(), here);
+                close()
+            });
+            Ok(())
+        });
+        assert_eq!(shared.wait_closed(Duration::ZERO), Some(WRITTEN));
+        assert_eq!(handle.calls(), ["open", "close"]);
+    }
+    /// Given up before it came up: nothing is asked of the port any more,
+    /// except to give the handle back.
+    #[test]
+    fn an_abandoned_connection_is_let_through_to_nothing_but_the_close() {
+        let (mut wire, handle, shared) = wire();
+        wire.open("port", 9_600, soon()).unwrap().unwrap();
+        shared.give_up();
+        assert!(wire.open("port", 9_600, soon()).is_err());
+        assert!(wire.clear_input(soon()).is_err());
+        assert!(
+            wire.write_if(Frame(b"x".to_vec()), soon(), &|| true)
+                .is_err()
+        );
+        assert_eq!(handle.calls(), ["open"]);
+        assert!(wire.close());
+        assert_eq!(handle.calls(), ["open", "close, reported"]);
+    }
+    /// Given up after it had come up: a key may be down, so the release goes
+    /// through.
+    #[test]
+    fn a_connection_that_had_come_up_still_writes_after_it_was_given_up() {
+        let (mut wire, handle, shared) = wire();
+        wire.open("port", 9_600, soon()).unwrap().unwrap();
+        shared.ready(Info {
+            connection: 1,
+            capabilities: DeviceKind::TwinJoy.capabilities(),
+            route: None,
+            report_period: None,
+            capability: DisconnectCapability::HostTimedOnly,
+        });
+        shared.give_up();
+        assert!(
+            wire.write_if(Frame(b"x".to_vec()), soon(), &|| true)
+                .is_ok()
+        );
+        assert_eq!(handle.calls(), ["open", "write"]);
+    }
+}

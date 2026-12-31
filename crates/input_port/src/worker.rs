@@ -14,24 +14,15 @@ use crate::{
 use std::{
     io,
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::{
-        Arc,
-        mpsc::{self, Receiver},
-    },
-    thread,
+    sync::{Arc, mpsc::Receiver},
     time::Duration,
 };
+use wire::{Abandoned, Wire};
+
+mod wire;
 
 /// Upper bound on how long a quiet or chatty line can delay a stop, refresh or release.
 const POLL: Duration = Duration::from_millis(2);
-
-/// How long a result that is already final waits for the port handle, so that
-/// the port can be opened again the moment the result is reported. A handle is
-/// normally back in well under a millisecond, and then nothing waits at all.
-/// The value only has to be long enough for that and short for a person: a
-/// system that takes longer (about four seconds were seen on one board, see
-/// issue 93) costs every close this much and no more.
-const RELEASE_GRACE: Duration = Duration::from_millis(250);
 
 /// After a release the device did not confirm, replies this old belong to nobody.
 const DRAIN: Duration = Duration::from_millis(250);
@@ -79,13 +70,11 @@ pub(crate) struct Worker<T> {
     link: u64,
     /// The port has been open at some time, so something may have been sent.
     opened: bool,
-    /// The transport holds a handle that the system has yet to take back.
-    holding: bool,
-    /// Given up by its callers between two handles; see [`Worker::abandon`].
-    abandoned: bool,
+    /// Nothing is left to do on the port; see [`Worker::leave`].
+    leaving: bool,
     /// Why the port did not open.
     open_error: Option<io::ErrorKind>,
-    transport: T,
+    wire: Wire<T>,
     time: Timebase,
     shared: Arc<Shared>,
     desk: Arc<Desk>,
@@ -125,10 +114,9 @@ impl<T: SerialTransport> Worker<T> {
             port: String::new(),
             link: 0,
             opened: false,
-            holding: false,
-            abandoned: false,
+            leaving: false,
             open_error: None,
-            transport,
+            wire: Wire::new(transport, shared.clone()),
             time,
             connection: shared.connection(),
             shared,
@@ -173,37 +161,7 @@ impl<T: SerialTransport> Worker<T> {
             reason: reason.unwrap_or(CloseReason::Stopped),
             release: self.release.unwrap_or(StopResult::Unconfirmed),
         };
-        // Nothing is sent any more, so the result is final here. Giving the
-        // handle back cannot change it, however long the system takes.
-        self.shared.settle(closed);
-        let Self {
-            mut transport,
-            shared,
-            holding,
-            ..
-        } = self;
-        let close = move || {
-            let _ = catch_unwind(AssertUnwindSafe(|| transport.close()));
-            transport
-        };
-        // The system may take seconds over a handle, or never return. Another
-        // thread asks it, so that this one can report without it. If none can
-        // be started, the transport is dropped where it is.
-        let transport = if holding {
-            let (done, back) = mpsc::sync_channel(1);
-            let closer = thread::Builder::new().name("input-port-close".into());
-            let closing = closer.spawn(move || done.send(close()));
-            closing
-                .ok()
-                .and_then(|_| back.recv_timeout(RELEASE_GRACE).ok())
-        } else {
-            Some(close())
-        };
-        // Published after closing whenever the handle came back in time, so
-        // that the caller can reopen the port at once. The transport is
-        // dropped only after that.
-        shared.close(closed);
-        drop(transport);
+        self.wire.finish(closed);
     }
     /// The previous side has finished, and no reply to it is in transit.
     fn start(&mut self, side: Side) -> bool {
@@ -215,11 +173,11 @@ impl<T: SerialTransport> Worker<T> {
     /// after a fault, and then hands over if that was the point of stopping.
     fn drive(&mut self) {
         loop {
-            while !self.device.finished() && !self.abandoned {
+            while !self.device.finished() && !self.leaving {
                 self.turn();
                 self.publish();
             }
-            if self.abandoned || !self.hand_over() {
+            if self.leaving || !self.hand_over() {
                 return;
             }
         }
@@ -543,34 +501,38 @@ impl<T: SerialTransport> Worker<T> {
         self.outstanding = Some(Outstanding::Open(open.open_id));
         self.link = open.link;
         let before = self.time.now();
-        self.transport.close();
         // The device budgets the opening. The time the system takes to give
         // the previous handle back is not part of that.
         let mut waited = Duration::ZERO;
-        if std::mem::take(&mut self.holding) {
+        if self.wire.close() {
             waited = self.time.now().saturating_sub(before);
             self.device.open_delayed(open.open_id, waited);
         }
         let deadline = self.time.epoch + open.deadline.saturating_add(waited);
-        // The system may have kept the old handle for so long that the
-        // callers gave this worker up, and were told that the connection is
-        // over. It is: the port is not opened for it again.
-        if self.shared.is_closed() {
-            return self.abandon();
+        let Ok(opening) = self.wire.open(&self.port, open.baud_rate, deadline) else {
+            return self.leave();
+        };
+        // This process holds a handle of the port that is not this
+        // connection's: the port is not its to try. To the device this would
+        // be one failed attempt, and it would go on to the next baud rate,
+        // which opens the port wrongly should it come free meanwhile.
+        if let Err(error) = &opening
+            && error.kind() == io::ErrorKind::ResourceBusy
+        {
+            self.open_error = Some(error.kind());
+            self.fault = Some(Fault::Open);
+            return self.leave();
         }
-        // Set first: if the call does not return here, a handle may exist.
-        self.holding = true;
-        let opening = self.transport.open(&self.port, open.baud_rate, deadline);
-        self.holding = opening.is_ok();
-        // Likewise if they gave up while the system was opening it, which
-        // cannot be called back: the handle is given back unused.
-        if self.shared.is_closed() {
-            return self.abandon();
-        }
-        let opened = opening.and_then(|()| {
-            let deadline = self.time.instant() + SERIAL_TIMEOUT;
-            self.transport.clear_input(deadline)
-        });
+        let opened = match opening {
+            Ok(()) => {
+                let deadline = self.time.instant() + SERIAL_TIMEOUT;
+                match self.wire.clear_input(deadline) {
+                    Ok(cleared) => cleared,
+                    Err(Abandoned) => return self.leave(),
+                }
+            }
+            Err(error) => Err(error),
+        };
         self.outstanding = None;
         match &opened {
             Ok(()) => self.opened = true,
@@ -581,36 +543,34 @@ impl<T: SerialTransport> Worker<T> {
             .on_open_result(open.open_id, opened.is_ok(), now);
         self.drain_events();
     }
-    /// The connection ended without this worker while it had no open handle,
-    /// so it has nothing to release and nothing to say: it only leaves.
-    fn abandon(&mut self) {
+    /// Nothing is asked of the port any more and the device is told nothing
+    /// more: either the port is not this connection's to open, or its callers
+    /// gave it up before it came up. The handle, if there is one, goes back.
+    fn leave(&mut self) {
         self.outstanding = None;
-        self.abandoned = true;
+        self.leaving = true;
     }
     fn write(&mut self, write: PendingWrite) {
         self.outstanding = Some(Outstanding::Write(write.write_id));
-        let result =
-            match self
-                .transport
-                .write_if(write.frame, self.time.epoch + write.deadline, &|| {
-                    !self.shared.stop_requested() || self.device.is_stop_write(write.write_id)
-                }) {
-                Ok(WriteCommit::Submitted) => WriteResult::Written,
-                Ok(WriteCommit::Rejected) => {
-                    let _ = self.device.cancel_unsubmitted_write(write.write_id);
-                    self.outstanding = None;
-                    return;
-                }
-                Err(error)
-                    if error.kind() == io::ErrorKind::TimedOut
-                        && !self.transport.is_connected() =>
-                {
-                    WriteResult::Disconnected
-                }
-                Err(error) if error.kind() == io::ErrorKind::TimedOut => WriteResult::TimedOut,
-                Err(_) if !self.transport.is_connected() => WriteResult::Disconnected,
-                Err(_) => WriteResult::Failed,
-            };
+        let allowed = || !self.shared.stop_requested() || self.device.is_stop_write(write.write_id);
+        let deadline = self.time.epoch + write.deadline;
+        let Ok(written) = self.wire.write_if(write.frame, deadline, &allowed) else {
+            return self.leave();
+        };
+        let result = match written {
+            Ok(WriteCommit::Submitted) => WriteResult::Written,
+            Ok(WriteCommit::Rejected) => {
+                let _ = self.device.cancel_unsubmitted_write(write.write_id);
+                self.outstanding = None;
+                return;
+            }
+            Err(error) if error.kind() == io::ErrorKind::TimedOut && !self.wire.is_connected() => {
+                WriteResult::Disconnected
+            }
+            Err(error) if error.kind() == io::ErrorKind::TimedOut => WriteResult::TimedOut,
+            Err(_) if !self.wire.is_connected() => WriteResult::Disconnected,
+            Err(_) => WriteResult::Failed,
+        };
         self.outstanding = None;
         let now = self.time.now();
         self.device.on_write_result(write.write_id, result, now);
@@ -620,13 +580,13 @@ impl<T: SerialTransport> Worker<T> {
     fn receive(&mut self) -> Option<()> {
         let from = self.time.now();
         let mut buffer = [0; 256];
-        let result = self.transport.read(&mut buffer, self.time.instant() + POLL);
+        let result = self.wire.read(&mut buffer, self.time.instant() + POLL);
         let now = self.time.now();
         let link = self.link;
         match result {
             Ok(count) if count > 0 => self.device.on_bytes(link, &buffer[..count], from, now),
             // Some drivers return nothing instead of failing.
-            _ if !self.transport.is_connected() => return None,
+            _ if !self.wire.is_connected() => return None,
             Err(error)
                 if matches!(
                     error.kind(),
