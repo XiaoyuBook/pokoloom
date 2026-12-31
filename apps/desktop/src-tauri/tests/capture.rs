@@ -572,12 +572,7 @@ impl gamepad::Backend for Board {
     fn ports(&self) -> io::Result<Vec<String>> {
         Ok(Vec::new())
     }
-    fn open(
-        &self,
-        kind: DeviceKind,
-        _: &str,
-        _: &input_port::port::Abort,
-    ) -> Result<(InputPort, ManualGrant), ConnectError> {
+    fn open(&self, kind: DeviceKind, _: &str) -> Result<(InputPort, ManualGrant), ConnectError> {
         let options = SharedOptions {
             device: kind.board(),
             port: String::new(),

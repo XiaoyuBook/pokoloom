@@ -4,7 +4,7 @@ mod rig;
 
 use input_port::easycon::sim::{Injection as EasyFault, SimEasyCon};
 use input_port::manual::{Capabilities, ControlMode, LinkLoss, PadButton, PadState, StickPosition};
-use input_port::port::{Abort, CloseReason, Closed, ConnectError, Outcome};
+use input_port::port::{CloseReason, Closed, ConnectError, Outcome};
 use input_port::session::{Fault, StopResult};
 use input_port::sim::{Controls, Injection, Observed, SimLink};
 use pokoloom_desktop::gamepad::{
@@ -574,7 +574,7 @@ fn each_kind_opens_its_own_device() {
             asked.store(true, Ordering::SeqCst);
             Ok(vec![port.to_owned()])
         };
-        let opened = SystemBackend::open_among(kind, port, &Abort::new(), listed);
+        let opened = SystemBackend::open_among(kind, port, listed);
         assert_eq!(asked.into_inner(), real, "只有开发板才需要串口");
         match opened {
             Ok((simulated, _)) => {
@@ -587,7 +587,7 @@ fn each_kind_opens_its_own_device() {
             Err(error) => assert!(real && matches!(error, ConnectError::Open(_))),
         }
         if real {
-            let unlisted = SystemBackend.open(kind, "../not-a-port", &Abort::new());
+            let unlisted = SystemBackend.open(kind, "../not-a-port");
             let refused = Err(ConnectError::Open(io::ErrorKind::NotFound));
             assert_eq!(unlisted.map(drop), refused);
         }
@@ -1314,24 +1314,18 @@ mod slow {
     use input_port::Frame;
     use input_port::port::{InputPort, ManualGrant, SharedOptions};
     use input_port::serial::SerialTransport;
-    use std::sync::atomic::AtomicUsize;
     use std::sync::{Arc, Condvar, Mutex};
 
     #[derive(Clone, Default)]
-    pub struct Gate(Arc<(Mutex<(bool, usize)>, Condvar)>);
+    pub struct Gate(Arc<(Mutex<bool>, Condvar)>);
     impl Gate {
         pub fn set(&self, shut: bool) {
-            self.0.0.lock().unwrap().0 = shut;
+            *self.0.0.lock().unwrap() = shut;
             self.0.1.notify_all();
         }
         fn pass(&self) {
-            let mut state = self.0.0.lock().unwrap();
-            state.1 += 1;
-            self.0.1.notify_all();
-            drop(self.0.1.wait_while(state, |state| state.0).unwrap());
-        }
-        pub fn arrived(&self) -> usize {
-            self.0.0.lock().unwrap().1
+            let shut = self.0.0.lock().unwrap();
+            drop(self.0.1.wait_while(shut, |shut| *shut).unwrap());
         }
     }
     struct Slow<T> {
@@ -1346,7 +1340,6 @@ mod slow {
                 return Err(io::ErrorKind::ResourceBusy.into());
             }
             self.mine = true;
-            self.bench.opens.fetch_add(1, Ordering::SeqCst);
             self.inner.open(port, baud_rate, deadline)
         }
         fn write_all(&mut self, frame: Frame, deadline: Instant) -> io::Result<()> {
@@ -1388,10 +1381,6 @@ mod slow {
         pub closing: Gate,
         /// 系统还占着句柄。
         pub held: Arc<AtomicBool>,
-        /// 真正打开过几次。
-        pub opens: Arc<AtomicUsize>,
-        /// 为真时卡在打开端口之前。
-        pub hold: Arc<AtomicBool>,
         /// 连上之后切模式的命令一写出就拔线：回应读不到，这次操作半路失败。
         pub unplug_on_mode: Arc<AtomicBool>,
         connected: Arc<AtomicBool>,
@@ -1402,18 +1391,9 @@ mod slow {
                 link: SimLink::realtime(PERIOD),
                 closing: Gate::default(),
                 held: Arc::default(),
-                opens: Arc::default(),
-                hold: Arc::default(),
                 unplug_on_mode: Arc::default(),
                 connected: Arc::default(),
             }
-        }
-        pub fn opens(&self) -> usize {
-            self.opens.load(Ordering::SeqCst)
-        }
-        /// 开发板收到过多少条报文。
-        pub fn frames(&self) -> usize {
-            self.link.with_device(|device| device.trace().len())
         }
     }
     impl Backend for Bench {
@@ -1424,11 +1404,7 @@ mod slow {
             &self,
             kind: DeviceKind,
             port: &str,
-            abort: &Abort,
         ) -> Result<(InputPort, ManualGrant), ConnectError> {
-            while self.hold.load(Ordering::SeqCst) {
-                thread::sleep(ms(1));
-            }
             let options = SharedOptions {
                 device: kind.board(),
                 port: port.into(),
@@ -1440,7 +1416,7 @@ mod slow {
                 mine: false,
             };
             let link = self.link.clone();
-            let opened = InputPort::connect_shared_abortable_with(options, transport, link, abort);
+            let opened = InputPort::connect_shared_with(options, transport, link);
             self.connected.store(opened.is_ok(), Ordering::SeqCst);
             opened
         }
@@ -1458,94 +1434,7 @@ mod slow {
     }
 }
 
-/// 评审反例 1：上一次连接的句柄系统还没还回来，就对同一个端口再点连接，随后急停。
-/// 这次尝试没有打开过串口：急停要立刻有结果，不能凭空多出一条“未确认松键”，
-/// 之后句柄还回来了，也不能再去打开串口、写出任何报文。
-#[test]
-fn a_stop_while_the_old_handle_is_held_never_opens_the_port_later() {
-    let bench = slow::Bench::new();
-    let gamepad = Gamepad::new(bench.clone(), |_| {});
-    let connected = |view: &View| view.connection == Phase::Connected;
-    gamepad
-        .connect(DeviceKind::Twinjoy, "COM3".into(), Mode::Gamepad)
-        .unwrap();
-    slow::until(&gamepad, "连上", connected);
-    bench.closing.set(true);
-    gamepad.end(false);
-    assert_eq!(gamepad.ended(), Some(Release::FirmwareProcessed));
-    assert_eq!(bench.closing.arrived(), 1, "句柄还在归还");
-    let (opens, frames) = (bench.opens(), bench.frames());
-
-    gamepad
-        .connect(DeviceKind::Twinjoy, "COM3".into(), Mode::Gamepad)
-        .unwrap();
-    thread::sleep(ms(50));
-    let started = Instant::now();
-    gamepad.end(true);
-    let ended = gamepad.ended();
-    let took = started.elapsed();
-    let view = gamepad.state();
-    assert_ne!(ended, Some(Release::Unconfirmed), "端口没有打开过");
-    assert!(view.unreleased.is_empty(), "{:?}", view.unreleased);
-    assert!(took < Duration::from_secs(1), "急停等了 {took:?}");
-    // 这次尝试当场就被拒绝了：端口还占着，没有去碰它。
-    assert_eq!(view.connection, Phase::Disconnected);
-    assert_eq!(view.error, Some("port_unavailable"));
-
-    // 句柄还回来之后，过多久都不再碰这个端口。
-    bench.closing.set(false);
-    thread::sleep(ms(600));
-    assert_eq!((bench.opens(), bench.frames()), (opens, frames));
-    let view = gamepad.state();
-    assert!(view.unreleased.is_empty(), "{:?}", view.unreleased);
-}
-
-/// 还没打开串口就急停：之后不打开串口，不写任何报文，也不多报。
-#[test]
-fn a_stop_before_the_port_opens_keeps_it_shut() {
-    let bench = slow::Bench::new();
-    let gamepad = Gamepad::new(bench.clone(), |_| {});
-    bench.hold.store(true, Ordering::SeqCst);
-    gamepad
-        .connect(DeviceKind::Twinjoy, "COM3".into(), Mode::Gamepad)
-        .unwrap();
-    gamepad.end(true);
-    bench.hold.store(false, Ordering::SeqCst);
-    let ended = gamepad.ended();
-    let view = gamepad.state();
-    assert_eq!(view.connection, Phase::Stopped);
-    assert_eq!((ended, view.release), (None, None));
-    assert!(view.unreleased.is_empty(), "{:?}", view.unreleased);
-    thread::sleep(ms(300));
-    assert_eq!((bench.opens(), bench.frames()), (0, 0));
-}
-
-/// 确认退出、断开时也一样：还没打开的串口不再打开。
-#[test]
-fn leaving_before_the_port_opens_keeps_it_shut() {
-    for quit in [true, false] {
-        let bench = slow::Bench::new();
-        let gamepad = Gamepad::new(bench.clone(), |_| {});
-        bench.hold.store(true, Ordering::SeqCst);
-        gamepad
-            .connect(DeviceKind::Twinjoy, "COM3".into(), Mode::Gamepad)
-            .unwrap();
-        if quit {
-            assert!(gamepad.shut_down().is_empty());
-        } else {
-            gamepad.end(false);
-        }
-        bench.hold.store(false, Ordering::SeqCst);
-        let view = slow::until(&gamepad, "连接结束", |view| {
-            view.connection == Phase::Disconnected
-        });
-        assert_eq!((view.error, view.release), (None, None));
-        thread::sleep(ms(300));
-        assert_eq!((bench.opens(), bench.frames()), (0, 0), "quit={quit}");
-    }
-}
-
-/// 评审反例 3：连上后切模式时断线，句柄又归还得慢。报的仍是断线，不是笼统的“连接已关闭”。
+/// 连上后切模式时断线，句柄又归还得慢。报的仍是断线，不是笼统的“连接已关闭”。
 #[test]
 fn a_link_lost_while_connecting_keeps_its_reason_when_the_handle_is_slow() {
     let bench = slow::Bench::new();

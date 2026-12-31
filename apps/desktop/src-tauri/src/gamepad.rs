@@ -15,7 +15,7 @@ use input_port::manual::{
 };
 use input_port::policy::PolicyError;
 use input_port::port::{
-    Abort, CloseReason, ConnectError, DeviceKind as Board, Error as PortError, InputPort, Lease,
+    CloseReason, ConnectError, DeviceKind as Board, Error as PortError, InputPort, Lease,
     ManualGrant, ManualLease, Outcome, SharedOptions, StatusWatch, StopHandle,
 };
 use input_port::serial::SystemSerialTransport;
@@ -72,13 +72,7 @@ impl DeviceKind {
 /// 枚举端口和打开设备。测试换成受控的模拟设备。
 pub trait Backend: Send + Sync + 'static {
     fn ports(&self) -> io::Result<Vec<String>>;
-    /// `abort` 由急停、断开和退出触发：此后还没打开的端口不得再打开，见 `input_port::port::Abort`。
-    fn open(
-        &self,
-        kind: DeviceKind,
-        port: &str,
-        abort: &Abort,
-    ) -> Result<(InputPort, ManualGrant), ConnectError>;
+    fn open(&self, kind: DeviceKind, port: &str) -> Result<(InputPort, ManualGrant), ConnectError>;
     /// 测试钩子：`acquire_manual` / `set_mode` 完成后、切入 `Connected` 之前触发。
     fn before_connected(&self) {}
     /// 连接结束已经记下、还没推送时调用，供测试固定先后。
@@ -89,13 +83,8 @@ impl Backend for SystemBackend {
     fn ports(&self) -> io::Result<Vec<String>> {
         SystemSerialTransport::available_ports()
     }
-    fn open(
-        &self,
-        kind: DeviceKind,
-        port: &str,
-        abort: &Abort,
-    ) -> Result<(InputPort, ManualGrant), ConnectError> {
-        Self::open_among(kind, port, abort, || self.ports())
+    fn open(&self, kind: DeviceKind, port: &str) -> Result<(InputPort, ManualGrant), ConnectError> {
+        Self::open_among(kind, port, || self.ports())
     }
 }
 impl SystemBackend {
@@ -103,7 +92,6 @@ impl SystemBackend {
     pub fn open_among(
         kind: DeviceKind,
         port: &str,
-        abort: &Abort,
         ports: impl FnOnce() -> io::Result<Vec<String>>,
     ) -> Result<(InputPort, ManualGrant), ConnectError> {
         let options = SharedOptions {
@@ -118,15 +106,15 @@ impl SystemBackend {
                 if !known.iter().any(|name| name == port) {
                     return Err(ConnectError::Open(io::ErrorKind::NotFound));
                 }
-                InputPort::connect_shared_abortable(options, abort)
+                InputPort::connect_shared(options)
             }
             DeviceKind::SimulatedTwinjoy => {
                 let link = SimLink::realtime(PERIOD);
-                InputPort::connect_shared_abortable_with(options, link.transport(), link, abort)
+                InputPort::connect_shared_with(options, link.transport(), link)
             }
             DeviceKind::SimulatedEasycon => {
                 let link = SimLink::realtime_with(SimEasyCon::new(115_200, PERIOD));
-                InputPort::connect_shared_abortable_with(options, link.transport(), link, abort)
+                InputPort::connect_shared_with(options, link.transport(), link)
             }
         }
     }
@@ -487,8 +475,6 @@ fn action_code(error: ActionError) -> &'static str {
 #[derive(Default)]
 struct Line {
     stop: Option<StopHandle>,
-    /// 连接还没建立时用它中止：端口没打开就不再打开。连上之后清空，由 `stop` 接手。
-    abort: Option<Abort>,
     /// 主动结束连接的原因。急停优先于断开。
     ending: Option<EndCause>,
 }
@@ -820,7 +806,6 @@ impl Gamepad {
         port: String,
         mode: Mode,
     ) -> Result<View, &'static str> {
-        let abort = Abort::new();
         let attempt_id = {
             let mut slot = self.slot();
             if self.is_closing() {
@@ -830,10 +815,7 @@ impl Gamepad {
                 return Err("device_busy");
             }
             let mut line = lock(&self.0.line);
-            *line = Line {
-                abort: Some(abort.clone()),
-                ..Line::default()
-            };
+            *line = Line::default();
             drop(line);
             slot.attempt += 1;
             slot.phase = Phase::Connecting;
@@ -846,27 +828,18 @@ impl Gamepad {
         let name = port.clone();
         let spawned = thread::Builder::new()
             .name("gamepad-connect".into())
-            .spawn(move || this.run_connect(attempt_id, kind, &port, mode, &abort));
+            .spawn(move || this.run_connect(attempt_id, kind, &port, mode));
         if spawned.is_err() {
             self.fail(attempt_id, kind, &name, "device_internal", None);
         }
         Ok(self.state())
     }
-    fn run_connect(
-        &self,
-        attempt_id: u64,
-        kind: DeviceKind,
-        name: &str,
-        mode: Mode,
-        abort: &Abort,
-    ) {
+    fn run_connect(&self, attempt_id: u64, kind: DeviceKind, name: &str, mode: Mode) {
         let _op = lock(&self.0.ops);
-        let (port, grant) = match self.0.backend.open(kind, name, abort) {
+        let (port, grant) = match self.0.backend.open(kind, name) {
             Ok(opened) => opened,
             Err(error) => {
                 let (code, release) = match error {
-                    // 端口还没打开就被急停、断开或退出中止：没有碰过串口，没有松键结果可报。
-                    ConnectError::Open(io::ErrorKind::Interrupted) => ("device_stopped", None),
                     ConnectError::Open(kind) => (cause_code(Cause::Open(kind)), None),
                     ConnectError::Closed(closed) => {
                         (close_code(closed.reason), Some(closed.release))
@@ -928,7 +901,7 @@ impl Gamepad {
         // 遵循 `ops -> slot -> line` 锁序：装入 `live` 前原子复核 `attempt_id`、`line.ending` 与关闭门禁。
         let installed = {
             let mut slot = self.slot();
-            let mut line = lock(&self.0.line);
+            let line = lock(&self.0.line);
             if slot.attempt != attempt_id
                 || slot.phase != Phase::Connecting
                 || line.ending.is_some()
@@ -936,8 +909,6 @@ impl Gamepad {
             {
                 Err((lease, port))
             } else {
-                // 连接已建立：此后急停和断开走 `stop`。
-                line.abort = None;
                 slot.phase = Phase::Connected;
                 slot.generation += 1;
                 slot.epoch += 1;
@@ -1105,9 +1076,6 @@ impl Gamepad {
         }
         if let Some(stop) = &line.stop {
             stop.request();
-        }
-        if let Some(abort) = &line.abort {
-            abort.request();
         }
     }
     /// 等 `request_end` 的结果，最多约 2.5 秒。没有结果时如实返回无法确认；

@@ -8,7 +8,7 @@ use input_port::easycon::sim::{
 };
 use input_port::manual::PadState;
 use input_port::policy::{Button, Limits, Route};
-use input_port::port::{Abort, Clock, Closed, ConnectError, InputPort, ManualGrant, SharedOptions};
+use input_port::port::{Clock, Closed, ConnectError, InputPort, ManualGrant, SharedOptions};
 use input_port::serial::SerialTransport;
 use input_port::sim::{Injection, Observed, PadReport, SimLink};
 use pc_input::{Input, Key, Listener, Loss, MouseInput, Wants};
@@ -231,12 +231,7 @@ impl<B: Board> Backend for Bench<B> {
     fn ports(&self) -> io::Result<Vec<String>> {
         Ok(vec!["COM3".into(), "COM12".into()])
     }
-    fn open(
-        &self,
-        kind: DeviceKind,
-        port: &str,
-        abort: &Abort,
-    ) -> Result<(InputPort, ManualGrant), ConnectError> {
+    fn open(&self, kind: DeviceKind, port: &str) -> Result<(InputPort, ManualGrant), ConnectError> {
         while self.hold.load(Ordering::SeqCst) {
             thread::sleep(ms(1));
         }
@@ -252,7 +247,7 @@ impl<B: Board> Backend for Bench<B> {
             port: port.into(),
             automation: self.automation,
         };
-        InputPort::connect_shared_abortable_with(options, link.transport(), link, abort)
+        InputPort::connect_shared_with(options, link.transport(), link)
     }
     fn before_connected(&self) {
         let hook = self.before_connected_hook.lock().unwrap().take();
