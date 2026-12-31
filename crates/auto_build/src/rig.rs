@@ -2,13 +2,14 @@
 
 use crate::{
     film::{self, Film},
+    run::settled_step,
     sight::Shot,
 };
 use input_port::{
     cli::Interrupt,
     manual::{Buttons, PadButton, PadState, Snapshot, StickPosition},
     manual::{ControlMode, Grip},
-    port::{CloseReason, InputPort, StopHandle},
+    port::{CloseReason, DeviceKind, InputPort, SharedOptions, StopHandle},
     session::StopResult,
     status::{LinkState, Owner},
 };
@@ -33,6 +34,26 @@ use video_hub::{CaptureStatus, RawFrame, RawSubscription, VideoCapture, monotoni
 const RENEW: Duration = Duration::from_millis(40);
 /// 一秒没有新画面即视为视频中断。
 const VIDEO_LOST: Duration = Duration::from_millis(1000);
+/// 伊机控松键写出后，过这么久采到的画面才算数：取画面延迟标定值的上限。
+const SEEN_AFTER: u64 = 1500;
+/// 此后这么久之内须看到画面停住。
+const STILL_WITHIN: u64 = 1500;
+/// 伊机控没有固件回报：松键只知道写出了，没有看过画面。
+const UNSEEN: &str = "未确认松键（伊机控没有固件回报，松键只是写出，未经画面确认），请人工复核";
+
+/// `--port` 的写法：`<串口>` 或 `twinjoy:<串口>` 连 TwinJoy，`easycon:<串口>` 连伊机控。
+pub(crate) fn board(port: &str) -> Result<(DeviceKind, &str), String> {
+    let (kind, name) = match port.split_once(':') {
+        None => (DeviceKind::TwinJoy, port),
+        Some(("twinjoy", name)) => (DeviceKind::TwinJoy, name),
+        Some(("easycon", name)) => (DeviceKind::EasyCon, name),
+        Some((other, _)) => return Err(format!("不认识的控制板：{other}")),
+    };
+    if name.is_empty() {
+        return Err("缺少串口名".into());
+    }
+    Ok((kind, name))
+}
 
 /// 排好时限的输出。走完后自动松开归中，因此主线程掉队也不会一直按着。
 #[derive(Default)]
@@ -131,6 +152,10 @@ pub struct Pad {
     port: Option<InputPort>,
     workers: Vec<JoinHandle<()>>,
     interrupt: Interrupt,
+    /// 这种板子松键最多能确认到哪一步。只有 TwinJoy 到得了固件确认。
+    best: StopResult,
+    /// 伊机控的松键与归中写出、串口关闭之后的时刻；还须看画面停住才算松开。
+    neutral_at: Option<u64>,
 }
 
 impl Pad {
@@ -138,8 +163,16 @@ impl Pad {
         if interrupt.is_raised() {
             return Err("开机前中断".into());
         }
-        let port_pair = InputPort::connect_shared_strict(port.into())
-            .map_err(|e| format!("控制板连接失败：{e:?}"))?;
+        let (device, name) = board(port)?;
+        let port_pair = match device {
+            DeviceKind::TwinJoy => InputPort::connect_shared_strict(name.into()),
+            DeviceKind::EasyCon => InputPort::connect_shared(SharedOptions {
+                device,
+                port: name.into(),
+                automation: None,
+            }),
+        }
+        .map_err(|e| format!("控制板连接失败：{e:?}"))?;
         Self::from_port(port_pair, eye, interrupt)
     }
     fn from_port(
@@ -152,11 +185,16 @@ impl Pad {
         eye.interrupt = interrupt.clone();
         let watch = port.status();
         let connection = port.info().connection;
+        let best = port.info().capabilities.best_release;
+        // 伊机控不报告主机与双柄的状态，只能看链路与控制权。
+        let firmware = best == StopResult::FirmwareProcessed;
         let mut pad = Self {
             shared: Arc::default(),
             port: Some(port),
             workers: vec![],
             interrupt: interrupt.clone(),
+            best,
+            neutral_at: None,
         };
         let lease = pad
             .port
@@ -172,12 +210,13 @@ impl Pad {
                 && s.link == LinkState::Ready
                 && s.owner == Owner::Manual
                 && m.mode == ControlMode::Gamepad
-                && h.left_ready
-                && h.right_ready
-                && !h.paused
-                && !h.waking
-                && !h.pairing
-                && h.grip == Some(Grip::Both))
+                && (!firmware
+                    || h.left_ready
+                        && h.right_ready
+                        && !h.paused
+                        && !h.waking
+                        && !h.pairing
+                        && h.grip == Some(Grip::Both)))
             .then_some(m.held)
         };
         let start = Instant::now();
@@ -186,6 +225,11 @@ impl Pad {
                 return Err("双柄未就绪或未归中".into());
             }
             sleep(Duration::from_millis(5));
+        }
+        if !firmware {
+            // 上一次可能留着没松开的键。连接时写出的归中没有固件回报，同样要看画面。
+            eye.still(monotonic_ms() + SEEN_AFTER)
+                .map_err(|e| format!("开工前{e}，未确认松键，请人工复核"))?;
         }
         let (at, _) = eye.now()?;
         let hub = eye.capture.hub();
@@ -351,8 +395,25 @@ impl Pad {
         }
         self.shared.script.lock().unwrap().check()
     }
+    /// 停止并关闭，不看画面。只有固件确认了松键才算成功，所以伊机控这样关一律算未确认。
     pub fn close(mut self) -> Result<(), String> {
-        self.finish()
+        let closed = self.finish();
+        match self.neutral_at.take() {
+            Some(_) => combine(closed, Err(UNSEEN.into())),
+            None => closed,
+        }
+    }
+    /// 停止并关闭。TwinJoy 以固件确认为准，与 `close` 相同；伊机控在松键和归中写出之后，
+    /// 还须在画面上连续两帧看到停住才算松开，看不到就是未确认。
+    pub(crate) fn close_seen(mut self, eye: &mut Eye) -> Result<(), String> {
+        let closed = self.finish();
+        match self.neutral_at.take() {
+            Some(at) if closed.is_ok() => eye
+                .still(at + SEEN_AFTER)
+                .map_err(|e| format!("未确认松键（伊机控的松键与归中已写出，但{e}），请人工复核")),
+            Some(_) => combine(closed, Err(UNSEEN.into())),
+            None => closed,
+        }
     }
     fn finish(&mut self) -> Result<(), String> {
         let Some(port) = self.port.take() else {
@@ -364,7 +425,12 @@ impl Pad {
         drop(s);
         let closed = port.close();
         eprintln!("控制板关闭：{:?}，{:?}", closed.reason, closed.release);
-        let mut result = if closed.release != StopResult::FirmwareProcessed {
+        // 伊机控最多到“已写出”，永远到不了固件确认；写出只是看画面的前提，见 `close_seen`。
+        if self.best == StopResult::HostWritten && closed.release == StopResult::HostWritten {
+            self.neutral_at = Some(monotonic_ms());
+        }
+        let written = self.neutral_at.is_some();
+        let mut result = if closed.release != StopResult::FirmwareProcessed && !written {
             Err(format!("未确认松键（{:?}），请人工复核", closed.release))
         } else if self.interrupt.is_raised() || closed.reason != CloseReason::Stopped {
             Err("输入中断".into())
@@ -386,6 +452,9 @@ impl Drop for Pad {
     fn drop(&mut self) {
         if let Err(e) = self.finish() {
             eprintln!("{e}");
+        }
+        if self.neutral_at.is_some() {
+            eprintln!("{UNSEEN}");
         }
     }
 }
@@ -560,6 +629,30 @@ impl Eye {
         }
     }
 
+    /// 等到 `after_ms` 之后采到的画面里，连续两帧相对位移为零且变化低于门槛，才算停住。
+    /// 判据与平移到位后的停稳相同；画面没有纹理时判不出位移，同样不算停住。
+    pub(crate) fn still(&mut self, after_ms: u64) -> Result<(), String> {
+        while monotonic_ms() < after_ms {
+            if self.interrupt.is_raised() {
+                return Err("等帧中断，画面未确认停住".into());
+            }
+            sleep(Duration::from_millis(5));
+        }
+        let end = after_ms + STILL_WITHIN;
+        let (mut at, mut prev) = (after_ms, None);
+        loop {
+            let (seen, shot) = self.after(at).map_err(|e| format!("{e}，画面未确认停住"))?;
+            if seen > end {
+                return Err("画面未在时限内停住".into());
+            }
+            let now = shot.thumb();
+            if prev.as_ref().is_some_and(|last| settled_step(last, &now)) {
+                return Ok(());
+            }
+            (at, prev) = (seen, Some(now));
+        }
+    }
+
     /// 从现在起在后台把画面录进 `path`，与施工各看各的，互不等待。
     pub fn film(&self, file: std::fs::File, interrupt: Interrupt) -> Result<Filming, String> {
         let e = |e: std::io::Error| format!("录像不可写：{e}");
@@ -686,6 +779,17 @@ fn landing_only() {
     }
     assert!(!permitted(true, left(20, 30)));
     assert!(permitted(true, press(PadButton::B)));
+}
+#[test]
+fn port_names_a_board() {
+    use DeviceKind::{EasyCon, TwinJoy};
+    // 不写控制板就是 TwinJoy，与原来一样。
+    assert_eq!(board("sim"), Ok((TwinJoy, "sim")));
+    assert_eq!(board("twinjoy:sim"), Ok((TwinJoy, "sim")));
+    assert_eq!(board("easycon:sim"), Ok((EasyCon, "sim")));
+    for bad in ["easycon:", "EasyCon:sim", "other:sim", ""] {
+        assert!(board(bad).is_err(), "{bad}");
+    }
 }
 #[test]
 fn both_errors() {

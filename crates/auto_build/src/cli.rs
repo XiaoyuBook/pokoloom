@@ -79,7 +79,8 @@ pub(crate) fn finish_site(
     } else {
         Err("未确认解除变身，请人工复核".into())
     };
-    let close = site.pad.close();
+    // 伊机控没有固件回报，松键写出后还要看画面停住；TwinJoy 仍以固件确认为准。
+    let close = site.pad.close_seen(&mut site.eye);
     let safe =
         land.is_ok() && close.is_ok() && (work.is_ok() || site.controlled || site.gather_home);
     let mut result = combine(combine(work, land), close);
@@ -147,6 +148,7 @@ const HELP: &str = "\
                           （用电磁飘浮施工；后两个须加 --allow-demolish）
 
 实机参数：--blueprint <文件> --port <串口> --memory <文件> --out <记录目录>
+          （串口写 <串口> 连 TwinJoy，写 easycon:<串口> 连伊机控）
           --slot <随身栏第几格> --stock <数量[,右边一格的数量...]>
           --confirm-real-device
           [--device <采集设备>] [--start x,z] [--from-step n]

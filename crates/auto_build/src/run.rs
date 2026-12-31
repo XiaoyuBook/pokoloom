@@ -79,7 +79,8 @@ fn flight_points(ms: u64, eat: bool) -> u32 {
 fn fresh(captured: u64, now: u64) -> bool {
     now.saturating_sub(captured) <= 300
 }
-fn settled_step(last: &Thumb, now: &Thumb) -> bool {
+/// 停稳的判据：相邻两帧相对位移为零且变化低于门槛。松键后的画面确认也用它。
+pub(crate) fn settled_step(last: &Thumb, now: &Thumb) -> bool {
     now.change(last) < CALM && now.shift(last) == Some((0, 0))
 }
 fn arrived(dir: Dir, (x, y): (i32, i32)) -> bool {
