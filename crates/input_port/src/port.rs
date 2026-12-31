@@ -576,6 +576,15 @@ impl InputPort {
     pub fn info(&self) -> Info {
         self.info
     }
+    /// The stick position this board can express for `position`: what
+    /// [`crate::status::ManualStatus::held`] reports once it has been written.
+    /// Pure and read-only; it is the mapping submitted snapshots go through.
+    pub fn expressible(
+        &self,
+        position: crate::manual::StickPosition,
+    ) -> crate::manual::StickPosition {
+        self.desk.expressible(position)
+    }
     pub fn stop_handle(&self) -> StopHandle {
         StopHandle(self.shared.clone())
     }

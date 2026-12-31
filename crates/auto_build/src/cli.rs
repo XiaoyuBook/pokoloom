@@ -741,6 +741,8 @@ fn on_site(command: &str, args: &Args) -> Result<(), String> {
     let slot = slot_index(args.number("--slot")?, stock.len())?;
     let out = PathBuf::from(args.need("--out")?);
     let port = args.need("--port")?;
+    // 控制板写错要在读标定、建作业文件和开设备之前拒绝。
+    crate::rig::board(port)?;
     let memory = load_memory(&PathBuf::from(args.need("--memory")?))?;
     let data = |p: &str| -> Result<serde_json::Value, String> {
         serde_json::from_slice(&std::fs::read(p).map_err(|e| e.to_string())?)
@@ -1044,6 +1046,7 @@ pub fn calibrate(fly: bool, args: Vec<String>) -> Result<(), String> {
     let [port, path, out, slot, tail @ ..] = pos.as_slice() else {
         return Err("参数不足".into());
     };
+    crate::rig::board(port)?;
     let slot = slot_index(slot.parse().map_err(|_| "slot 无效")?, 1)?;
     let (stock, tail) = if fly {
         let (n, tail) = tail.split_first().ok_or("缺库存")?;

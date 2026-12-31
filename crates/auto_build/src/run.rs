@@ -955,4 +955,6 @@ fn regression_missed_one() {
 }
 
 #[cfg(test)]
+mod easycon;
+#[cfg(test)]
 mod repair;

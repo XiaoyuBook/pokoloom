@@ -295,3 +295,154 @@ fn easycon_lands_like_twinjoy() {
     result.unwrap();
     assert_eq!(taps(&link), [B, B, A]);
 }
+
+/// 伊机控把摇杆量化成 8 位：半推 500 在板子上是 503。核对“已写出”时须按板子表达得出的
+/// 位置比较，否则半推永远对不上。各方向、两种幅度、左右摇杆和按住 ZL 推杆都要过。
+/// 反例：拿未量化的值直接比较的实现，推右和推远的 500 会报“未观察到完整按键或松键”。
+#[test]
+fn easycon_sticks_are_compared_as_the_board_expresses_them() {
+    let _rig = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+    let zl = press(PadButton::Zl);
+    let mut cases = vec![];
+    for size in [500, 1000] {
+        for (x, y) in [(size, 0), (-size, 0), (0, size), (0, -size)] {
+            cases.push((format!("左 {x},{y}"), left(x, y)));
+            cases.push((format!("右 {x},{y}"), right(x, y)));
+            let both = PadState {
+                left: left(x, y).left,
+                ..zl
+            };
+            cases.push((format!("ZL+左 {x},{y}"), both));
+        }
+    }
+    cases.push(("左 500,-500".into(), left(500, -500)));
+    let mut failed = vec![];
+    let mut rig = None;
+    for (name, state) in cases {
+        let (link, pad, eye) = rig.take().unwrap_or_else(|| {
+            let link = board();
+            let (pad, eye) = open(
+                &link,
+                &Interrupt::default(),
+                scenery(View::Human, Arc::default()),
+            )
+            .unwrap();
+            (link, pad, eye)
+        });
+        let before = link.with_device(|d| d.trace().len());
+        match pad.hold(state, 120) {
+            Ok(()) => {
+                // 板子确实收到过非中立的摇杆，最后回到中立。
+                let pushed = link.with_device(|d| {
+                    d.trace()[before..].iter().any(|(_, seen)| {
+                        matches!(seen, Seen::Applied(r)
+                            if (r.left, r.right) != ((128, 128), (128, 128)))
+                    })
+                });
+                assert!(pushed, "{name}");
+                assert_eq!(report(&link), Report::NEUTRAL, "{name}");
+                rig = Some((link, pad, eye));
+            }
+            Err(e) => {
+                failed.push(format!("{name}：{e}"));
+                drop(pad);
+                eye.finish(Instant::now() + Duration::from_secs(1)).unwrap();
+            }
+        }
+    }
+    assert!(failed.is_empty(), "{failed:#?}");
+    if let Some((_, pad, mut eye)) = rig {
+        pad.close_seen(&mut eye).unwrap();
+        eye.finish(Instant::now() + Duration::from_secs(1)).unwrap();
+    }
+}
+
+/// 开工前等画面停住要 1.5 秒以上。这期间拔线或读不到回报，就不能开工：
+/// 不返回可用的手柄，一个键也不发。反例：等完画面不再核对链路的实现会照常开工。
+#[test]
+fn easycon_does_not_start_when_the_link_is_lost_while_waiting() {
+    let _rig = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+    for fault in [Fault::Unplug, Fault::ReadFails] {
+        let link = board();
+        let cutter = link.clone();
+        let cut = spawn(move || {
+            wait(|| cutter.with_device(|d| d.trace().iter().any(|(_, s)| *s == Seen::Hello)));
+            sleep(Duration::from_millis(400));
+            cutter.inject(fault);
+        });
+        let opened = open(
+            &link,
+            &Interrupt::default(),
+            scenery(View::Human, Arc::default()),
+        );
+        cut.join().unwrap();
+        let err = opened
+            .err()
+            .unwrap_or_else(|| panic!("{fault:?}：仍然开工"));
+        assert!(err.contains("未确认松键"), "{fault:?}: {err}");
+        assert!(taps(&link).is_empty());
+    }
+}
+
+/// 真实的正常形态施工路径用的伊机控现场：采集、续发、识别都是正式的，只有串口是模拟板。
+/// `next` 按模拟板收到的输入给出画面。
+pub(crate) fn with_site(
+    mut next: impl FnMut(&Board) -> Arc<Vec<u8>> + Send + 'static,
+    test: impl FnOnce(&mut Site, &Board),
+) {
+    let _rig = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+    let link = board();
+    let observer = link.clone();
+    let (pad, mut eye) = open(&link, &Interrupt::default(), move || {
+        Ok(frame(next(&observer), 0))
+    })
+    .unwrap();
+    eye.shots.take();
+    let log = path("steps");
+    let mut site = Site::new(
+        pad,
+        eye,
+        crate::target::tests::memory(),
+        std::env::temp_dir(),
+        File::create_new(&log).unwrap(),
+        3,
+        vec![13],
+    );
+    test(&mut site, &link);
+    site.pad.close_seen(&mut site.eye).unwrap();
+    site.eye
+        .finish(Instant::now() + Duration::from_secs(2))
+        .unwrap();
+    fs::remove_file(log).unwrap();
+}
+/// 有纹理的静止画面；`turned` 为真时中间多一大块，相当于转身后的画面。
+pub(crate) fn view(turned: bool) -> Arc<Vec<u8>> {
+    let mut bytes = (*textured(View::Human, 0)).clone();
+    if turned {
+        for row in 320..800 {
+            let p = (row * 1920 + 520) * 4;
+            bytes[p..p + 800 * 4].fill(30);
+        }
+    }
+    Arc::new(bytes)
+}
+/// 模拟板此刻的左摇杆是否被推着。
+pub(crate) fn pushing(link: &Board) -> bool {
+    report(link).left != (128, 128)
+}
+/// 模拟板收到过几次从中立推开左摇杆。
+pub(crate) fn pushes(link: &Board) -> usize {
+    link.with_device(|d| {
+        let mut prev = false;
+        d.trace()
+            .iter()
+            .filter(|(_, seen)| match seen {
+                Seen::Applied(r) => {
+                    let now = r.left != (128, 128);
+                    !std::mem::replace(&mut prev, now) && now
+                }
+                _ => false,
+            })
+            .count()
+    })
+}

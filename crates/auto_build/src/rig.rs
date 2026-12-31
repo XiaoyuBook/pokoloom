@@ -50,7 +50,7 @@ pub(crate) fn board(port: &str) -> Result<(DeviceKind, &str), String> {
         Some((other, _)) => return Err(format!("不认识的控制板：{other}")),
     };
     if name.is_empty() {
-        return Err("缺少串口名".into());
+        return Err("控制板缺少串口名".into());
     }
     Ok((kind, name))
 }
@@ -232,6 +232,10 @@ impl Pad {
                 .map_err(|e| format!("开工前{e}，未确认松键，请人工复核"))?;
         }
         let (at, _) = eye.now()?;
+        // 看画面用了一两秒，这期间链路可能已经断了：画面再静也不能开工。
+        if !firmware && held() != Some(PadState::default()) {
+            return Err("开工前等画面时控制板失联或未归中，未确认松键，请人工复核".into());
+        }
         let hub = eye.capture.hub();
         let generation = eye.generation;
         let mut frames = hub.subscribe();
@@ -332,6 +336,16 @@ impl Pad {
     fn held(&self) -> Option<PadState> {
         self.port.as_ref()?.status().get().manual.map(|m| m.held)
     }
+    /// 这块板子写出 `pad` 后回报的状态。伊机控把摇杆量化成 8 位，半推 500 回报为 503；
+    /// 用的就是驱动提交时的那个映射，所以仍是精确比较。TwinJoy 的映射是恒等的。
+    fn expressed(&self, pad: PadState) -> Option<PadState> {
+        let port = self.port.as_ref()?;
+        Some(PadState {
+            left: port.expressible(pad.left),
+            right: port.expressible(pad.right),
+            ..pad
+        })
+    }
     pub(crate) fn play(&self, parts: &[(PadState, u64)]) -> Result<(), String> {
         self.begin(parts)?;
         let start = Instant::now();
@@ -340,7 +354,7 @@ impl Pad {
         loop {
             s.check()?;
             if let Some(&(p, _)) = parts.get(seen)
-                && self.held() == Some(p)
+                && self.held().is_some_and(|h| Some(h) == self.expressed(p))
             {
                 seen += 1;
             }
