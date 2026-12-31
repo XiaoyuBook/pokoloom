@@ -358,24 +358,41 @@ fn pad_place(app: AppHandle, size: (f64, f64), reset: bool) -> Result<(), String
     };
     moved().map_err(|e| e.to_string())
 }
-/// 拖动悬浮窗：`start` 为真时记下起点，之后每次移到光标现在的位置。
+/// 拖动悬浮窗：`start` 为真时记下起点，之后每次移到光标现在的位置，并回答挪到了哪里。
 /// 不用系统的拖动，那个只认左键。
+/// 页面只把这里回答的位置当作用户拖到的地方记住；窗口自己让位时不经过这里。
 #[tauri::command]
-fn pad_drag(window: WebviewWindow, from: State<'_, DragStart>, start: bool) -> Result<(), String> {
+fn pad_drag(
+    window: WebviewWindow,
+    from: State<'_, DragStart>,
+    start: bool,
+) -> Result<Option<(i32, i32)>, String> {
     let mut from = from.0.lock().unwrap_or_else(PoisonError::into_inner);
     let mut drag = || {
         let cursor = window.cursor_position()?;
         if start {
             *from = Some((cursor, window.outer_position()?));
-        } else if let Some((grabbed, at)) = *from {
-            window.set_position(PhysicalPosition::new(
-                at.x + (cursor.x - grabbed.x).round() as i32,
-                at.y + (cursor.y - grabbed.y).round() as i32,
-            ))?;
+            return Ok(None);
         }
-        tauri::Result::Ok(())
+        let Some((grabbed, at)) = *from else {
+            return Ok(None);
+        };
+        let to = dragged_to(at, grabbed, cursor);
+        window.set_position(PhysicalPosition::new(to.0, to.1))?;
+        tauri::Result::Ok(Some(to))
     };
     drag().map_err(|e| e.to_string())
+}
+/// 窗口跟着光标走了多远就挪多远。
+fn dragged_to(
+    at: PhysicalPosition<i32>,
+    grabbed: PhysicalPosition<f64>,
+    cursor: PhysicalPosition<f64>,
+) -> (i32, i32) {
+    (
+        at.x + (cursor.x - grabbed.x).round() as i32,
+        at.y + (cursor.y - grabbed.y).round() as i32,
+    )
 }
 /// 光标和窗口在拖动开始时的位置。
 #[derive(Default)]

@@ -752,23 +752,77 @@ describe("悬浮窗", () => {
     expect(backend.sent("pad_drag")).toEqual([{ start: true }, { start: false }]);
   });
 
+  // 反例：拖过一次以后，主窗口挪动时悬浮窗给急停让位，让到的地方盖掉了用户拖好的位置。
+  it("拖过以后窗口再自己挪，记住的还是用户拖到的地方", async () => {
+    await show();
+    const saved = () => JSON.parse(localStorage.getItem("pokoloom.pad.place") ?? "null");
+    // 后端把窗口挪到光标处，系统随即说窗口动了。
+    backend.replies.pad_drag = ({ start }) => {
+      if (start) return null;
+      emit("tauri://move", { x: -300, y: 80 });
+      return [-300, 80];
+    };
+    const at = (x: number) => ({ pointerId: 1, button: 0, screenX: x, screenY: 0 });
+    fireEvent.pointerDown(root(), at(0));
+    fireEvent.pointerMove(root(), at(50));
+    fireEvent.pointerUp(root(), at(50));
+    await act(async () => {});
+    expect(saved()).toEqual([-300, 80]);
+    // 主窗口挪了，悬浮窗让开急停；换大小时被屏幕边顶回来也是这样。
+    await act(() => emit("tauri://move", { x: 640, y: 20 }));
+    expect(saved()).toEqual([-300, 80]);
+  });
+
   it("用户拖到哪里就记住哪里，下次从那里打开；窗口自己挪的不算，右键放回去就当没有拖过", async () => {
     await show();
+    const saved = () => JSON.parse(localStorage.getItem("pokoloom.pad.place") ?? "null");
+    /** 窗口自己挪了：系统只说它动了，后端没有回答过这个位置。 */
     const moved = async (x: number, y: number) => {
       await act(() => emit("tauri://move", { x, y }));
-      return JSON.parse(localStorage.getItem("pokoloom.pad.place") ?? "null");
+      return saved();
+    };
+    // 后端每挪一次，回答挪到了哪里。还没答的先攒着。
+    const answers: (() => void)[] = [];
+    let cursor = 0;
+    backend.replies.pad_drag = ({ start }) => {
+      const to = start ? null : [cursor, 80];
+      return new Promise((resolve) => answers.push(() => resolve(to)));
+    };
+    const answer = async () => {
+      await act(async () => {});
+      answers.shift()?.();
+      await act(async () => {});
     };
     const at = (x: number, button = 0) => ({ pointerId: 1, button, screenX: x, screenY: 0 });
     expect(await moved(10, 20), "刚弹出来").toBeNull();
     fireEvent.pointerDown(root(), at(0));
+    await answer();
     expect(await moved(11, 20), "只是按下").toBeNull();
+    cursor = -300;
     fireEvent.pointerMove(root(), at(50));
-    expect(await moved(-300, 80)).toEqual([-300, 80]);
-    fireEvent.pointerUp(root(), at(50));
+    await answer();
+    expect(saved()).toEqual([-300, 80]);
     // 松手以后，最后一次移动可能才轮到。
-    expect(await moved(-301, 80)).toEqual([-301, 80]);
+    cursor = -301;
+    fireEvent.pointerMove(root(), at(51));
+    fireEvent.pointerUp(root(), at(51));
+    await answer();
+    expect(saved()).toEqual([-301, 80]);
+    expect(await moved(640, 20), "松手以后自己挪的").toEqual([-301, 80]);
+
+    // 放回去之前发出的移动，回答来晚了也不能又记上。
+    cursor = -500;
+    fireEvent.pointerDown(root(), at(0));
+    await answer();
+    fireEvent.pointerMove(root(), at(60));
+    fireEvent.pointerUp(root(), at(60));
+    await act(async () => {});
+    expect(answers.length, "移动还没答").toBe(1);
     fireEvent.pointerDown(root(), at(0, 2));
     fireEvent.pointerUp(root(), at(0, 2));
+    expect(saved()).toBeNull();
+    await answer();
+    expect(saved()).toBeNull();
     expect(await moved(900, 500)).toBeNull();
   });
 

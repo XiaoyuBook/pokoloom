@@ -2,7 +2,6 @@ import { PAD_SIZES, parseSettings, toConfig } from "@pokoloom/virtual-gamepad";
 import type { Grab, PadClient, PadSettings, PadSize, PadState } from "@pokoloom/virtual-gamepad";
 import { invoke, isTauri } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
-import { getCurrentWindow } from "@tauri-apps/api/window";
 import type { PadView } from "./types";
 
 /** 键位、指针速度和大小，由主窗口保存。悬浮窗只从这里读大小。 */
@@ -26,6 +25,8 @@ function write(key: string, value: unknown): void {
 }
 const savedSettings = (): PadSettings => parseSettings(read(SETTINGS_KEY));
 export const savedSize = (): PadSize => savedSettings().size;
+/** 悬浮窗左上角在屏幕上的位置。 */
+type Place = readonly [x: number, y: number];
 function savedPlace(): readonly number[] | null {
   const at = read(PLACE_KEY);
   return Array.isArray(at) && at.length === 2 && at.every(Number.isInteger) ? at : null;
@@ -152,8 +153,8 @@ export class PadOverlay implements PadClient {
   #dragging: Promise<unknown> = Promise.resolve();
   /** 有一次移动还没执行。执行时才取光标的位置，所以排一次就够了。 */
   #waiting = false;
-  /** 用户拖动过。窗口自己挪的不算，不记下来。 */
-  #dragged = false;
+  /** 右键放回去过几次。放回去之前发出的移动回来晚了，不能又把位置记上。 */
+  #resets = 0;
 
   readonly getState = (): PadState => this.#view;
   readonly subscribe = (listener: () => void): (() => void) => {
@@ -169,9 +170,6 @@ export class PadOverlay implements PadClient {
   }
   async #start(): Promise<void> {
     await listen<PadView>("pad", (event) => this.#receive(event.payload));
-    await getCurrentWindow().onMoved(({ payload: { x, y } }) => {
-      if (this.#dragged) write(PLACE_KEY, [x, y]);
-    });
     const view = await invoke<PadView>("pad_ready");
     this.#receive(view);
     // 载入期间已经关闭，窗口不该留着。
@@ -188,17 +186,26 @@ export class PadOverlay implements PadClient {
   enter(grab: Grab): void {
     quietly(invoke("pad_enter", { grab }));
   }
+  /**
+   * 只记用户拖到的地方：后端每挪一次，回答挪到了哪里。窗口自己挪的（主窗口动了给急停让位、
+   * 换大小被屏幕边顶回来）不经过这里，所以不听窗口的移动事件。
+   */
   drag(start: boolean): void {
-    this.#dragged ||= !start;
     if (this.#waiting && !start) return;
     this.#waiting = !start;
-    this.#dragging = this.#dragging.then(() => {
+    const resets = this.#resets;
+    this.#dragging = this.#dragging.then(async () => {
       if (!start) this.#waiting = false;
-      return invoke("pad_drag", { start }).catch(() => {});
+      try {
+        const at = await invoke<Place | null>("pad_drag", { start });
+        if (at && resets === this.#resets) write(PLACE_KEY, at);
+      } catch {
+        // 这一次没挪成，后面照样拖得动。
+      }
     });
   }
   reset(): void {
-    this.#dragged = false;
+    this.#resets += 1;
     write(PLACE_KEY, null);
     quietly(invoke("pad_place", { size: PAD_SIZES[savedSize()], reset: true }));
   }
