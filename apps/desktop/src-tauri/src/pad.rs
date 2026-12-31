@@ -528,6 +528,10 @@ impl Pad {
     pub fn step(&self) -> Duration {
         self.0.step()
     }
+    /// 有没有还没处理的变化。处理线程歇着时靠它提前醒来；自己调用 `step` 的一方也要照着做。
+    pub fn pending(&self) -> bool {
+        self.0.state().work
+    }
 }
 
 impl Inner {
@@ -712,11 +716,13 @@ impl Listener for Inner {
         let mut state = self.state();
         let before = state.mapper.phase();
         let taken = state.mapper.input(input, now);
-        if state.mapper.phase() != before {
+        let switched = state.mapper.phase() != before;
+        if switched {
             // 用户自己用 Esc 或 Tab 换的，不用说明原因。
             state.notice = None;
         }
-        if taken {
+        // 带修饰键的 Esc 留给电脑，但已经暂停：松开和新的状态不能等到下一次重复或心跳。
+        if taken || switched {
             self.touch(state);
         }
         taken

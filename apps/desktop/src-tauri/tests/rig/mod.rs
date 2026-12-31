@@ -409,6 +409,8 @@ pub struct Rig<B> {
     time: Arc<AtomicU64>,
     /// 悬浮手柄处理过多少轮。
     pub rounds: AtomicU64,
+    /// 上一轮处理完说可以歇到什么时候，微秒。
+    due: AtomicU64,
     /// 悬浮窗的页面回应过的 `PadView::beat`。
     answered: AtomicU64,
     /// 为真时页面卡住，不再回应。
@@ -503,6 +505,7 @@ impl<B: Board> Rig<B> {
             pad_views,
             time,
             rounds: AtomicU64::new(0),
+            due: AtomicU64::new(0),
             answered: AtomicU64::new(0),
             frozen: AtomicBool::new(false),
             leaves,
@@ -598,6 +601,8 @@ impl<B: Board> Rig<B> {
         loop {
             self.rounds.fetch_add(1, Ordering::SeqCst);
             let rest = self.pad.step();
+            let due = self.time.load(Ordering::SeqCst) + rest.as_micros() as u64;
+            self.due.store(due, Ordering::SeqCst);
             self.answer();
             if left.is_zero() {
                 return;
@@ -607,6 +612,21 @@ impl<B: Board> Rig<B> {
             self.time.fetch_add(micros, Ordering::SeqCst);
             self.link().advance(slice);
             left -= slice;
+        }
+    }
+    /// 像真的处理线程那样等：没有人叫醒，就歇到上一轮说的时刻才处理。
+    /// `advance` 每次都先处理一轮，该叫醒却没叫醒的地方它看不出来。
+    pub fn idle(&self, time: Duration) {
+        for _ in 0..time.as_millis() {
+            if self.pad.pending()
+                || self.time.load(Ordering::SeqCst) >= self.due.load(Ordering::SeqCst)
+            {
+                self.advance(Duration::ZERO);
+            }
+            self.stall(ms(1));
+        }
+        if self.pad.pending() {
+            self.advance(Duration::ZERO);
         }
     }
     /// 处理线程一直没有轮到，时间照样过去。

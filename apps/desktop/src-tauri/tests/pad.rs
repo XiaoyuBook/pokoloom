@@ -29,6 +29,7 @@ on_each_board! {
     holding_escape_is_an_emergency_stop
     closing_gives_everything_back
     waiting_costs_nothing
+    a_shortcut_with_escape_releases_without_waiting
     nothing_sticks_on_either_side
     reloading_the_page_keeps_held_keys_released
     a_failed_automation_start_keeps_held_keys_released
@@ -486,7 +487,56 @@ fn waiting_costs_nothing<B: Board>() {
     }
 }
 
+/// Ctrl+Esc、Alt+Esc 这类系统快捷键：键留给电脑，但主机这边马上暂停。
+fn system_escape(hands: &Hands) -> bool {
+    hands.send(Input::Key {
+        key: Some(Key::ESCAPE),
+        down: true,
+        held_by_pc: false,
+        shortcut: true,
+    })
+}
+/// 最近一次推送给界面的状态。不用 `Pad::state`，它自己就会推送一次。
+fn pushed<B: Board>(rig: &Rig<B>) -> (Grab, Option<Notice>) {
+    let view = rig.pad_views.lock().unwrap().last().cloned().unwrap();
+    (view.grab, view.notice)
+}
+
+/// 用系统快捷键暂停时，按着的键马上松开，不等下一次重复。
+/// 反例：只在事件归主机时才叫醒处理线程，松开要等到下一次重复，界面要等到下一次心跳。
+fn a_shortcut_with_escape_releases_without_waiting<B: Board>() {
+    let rig = playing::<B>(Mode::Gamepad, Grab::Keys);
+    assert!(rig.hands.key("KeyL", true));
+    rig.advance(LAG);
+    assert_eq!(rig.gamepad.state().held.unwrap().buttons, ["a"]);
+    // 刚重复过一次，离下一次还有一整个间隔。
+    rig.advance(ms(100));
+    assert!(!system_escape(&rig.hands), "系统快捷键留给电脑");
+    rig.idle(ms(2));
+    assert!(rig.gamepad.state().held.unwrap().buttons.is_empty());
+    assert_eq!(pushed(&rig), (Grab::Paused, None));
+    rig.idle(LAG);
+    assert!(rig.is_neutral());
+    // 还按着的那个键松开以后，键盘就归电脑了。
+    rig.hands.key("KeyL", false);
+    assert!(!rig.hands.key("KeyL", true), "暂停以后键盘归电脑");
+}
+
 // ---- 鼠标 ----
+
+/// 鼠标归主机、什么键都没按着时用系统快捷键暂停：界面马上知道，鼠标马上还回来。
+#[test]
+fn a_shortcut_with_escape_gives_the_mouse_back_without_waiting() {
+    let rig = playing::<SimLink>(Mode::Pointer, Grab::All);
+    assert_eq!(pushed(&rig), (Grab::All, None));
+    assert_eq!(rig.hands.wants().cursor, Some(CENTER));
+    assert!(!system_escape(&rig.hands));
+    rig.idle(ms(2));
+    assert_eq!(pushed(&rig), (Grab::Paused, None));
+    let wants = rig.hands.wants();
+    assert!(!wants.mouse && wants.cursor.is_none());
+    assert!(!rig.hands.slide(5, 5) && !rig.hands.click(MouseInput::Left, true));
+}
 
 #[test]
 fn the_mouse_goes_over_only_on_request_and_always_comes_back() {
