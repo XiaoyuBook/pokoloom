@@ -394,6 +394,8 @@ fn cause_code(cause: Cause) -> &'static str {
         // 端口不存在和被其他程序占用，Windows 串口库给出同一种错误。
         Cause::Open(io::ErrorKind::NotFound | io::ErrorKind::NotConnected)
         | Cause::Open(io::ErrorKind::PermissionDenied) => "port_unavailable",
+        // 本程序上一次连接的句柄系统还没有还回来，端口没有打开，稍后再连即可。
+        Cause::Open(io::ErrorKind::ResourceBusy) => "port_unavailable",
         Cause::Open(_) => "port_open_failed",
         Cause::Incompatible => "device_incompatible",
         Cause::ConsoleNotReady => "console_not_ready",

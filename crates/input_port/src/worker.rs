@@ -8,6 +8,7 @@ use crate::{
     manual::{ActionError, Capabilities, Desk},
     policy::{Request, Route},
     port::{CloseReason, Closed, Error, Info, Outcome, Receipt, Reply, Shared, Timebase},
+    release::Releasing,
     serial::{SERIAL_TIMEOUT, SerialTransport, WriteCommit},
     status::{LinkState, ManualStatus, Owner, Status},
 };
@@ -145,9 +146,7 @@ impl<T: SerialTransport> Worker<T> {
                 self.drive()
             }));
         }
-        let _ = catch_unwind(AssertUnwindSafe(|| self.transport.close()));
-        // Published after closing, so the caller can reopen the port at once.
-        self.shared.close(Closed {
+        let closed = Closed {
             reason: reason
                 .or(self.fault.map(|fault| match self.open_error {
                     // Otherwise something may have been sent before.
@@ -156,7 +155,18 @@ impl<T: SerialTransport> Worker<T> {
                 }))
                 .unwrap_or(CloseReason::Stopped),
             release: self.release.unwrap_or(StopResult::Unconfirmed),
-        });
+        };
+        // Nothing is sent any more, so the result is final here. Giving the
+        // handle back cannot change it, however long the system takes: a
+        // caller who has waited long enough is told this, not that the worker
+        // hangs. Until the handle is back the port name stays taken.
+        let releasing = Releasing::begin(&self.port);
+        self.shared.settle(closed);
+        let _ = catch_unwind(AssertUnwindSafe(|| self.transport.close()));
+        drop(releasing);
+        // Published after closing, so that a caller normally can reopen the
+        // port at once.
+        self.shared.close(closed);
     }
     /// The previous side has finished, and no reply to it is in transit.
     fn start(&mut self, side: Side) -> bool {
