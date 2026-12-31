@@ -42,6 +42,10 @@ fn open(
     let mut capture = VideoCapture::new(NonZeroUsize::new(4).unwrap(), 1, 60).unwrap();
     capture.start(Source { seq: 0, next }, 5000).unwrap();
     let mut eye = Eye::from_capture(capture);
+    // 与 `offline::open` 一致：正式构造出来的是真实时钟，测试台里前态的年龄只算手柄脚本
+    // 规定的时长。等画面停住（`Eye::still`）仍按真实时钟走，不受这里影响。
+    assert!(matches!(eye.clock, Clock::Real));
+    eye.elapse(Some(0));
     eye.now().unwrap();
     let options = SharedOptions {
         device: DeviceKind::EasyCon,

@@ -33,7 +33,7 @@
 
 ## 控制板
 
-`--port`（`trace`、`hover` 为第一个参数）决定连哪种控制板，其余参数和命令两种板子相同：
+`--port` 决定连哪种控制板，其余参数和命令两种板子相同。`trace`、`hover` 不是 `pokoloom-build` 的子命令，而是 `crates/auto_build/examples/` 下的示例程序（`cargo run -p auto_build --example trace|hover`），串口是它们的第一个参数，写法相同：
 
 | 写法 | 控制板 | 松键怎样才算确认 |
 | --- | --- | --- |
