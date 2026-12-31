@@ -34,6 +34,33 @@ export interface Place {
   readonly at: Vec3;
 }
 
+/** 每列露在外面的方块各是什么。只影响外观，有素材包时按它贴图。 */
+export interface TerrainBlocks {
+  /** 方块的素材标识，最多 `MAX_BLOCK_KEYS` 种。 */
+  readonly keys: readonly string[];
+  /** 第 i 列的格子是 `cells` 的 `start[i]` 到 `start[i + 1]`，从最上面一格往下。 */
+  readonly start: Uint32Array;
+  /** `keys` 的下标加一，0 为不知道。 */
+  readonly cells: Uint8Array;
+}
+/** 每种方块要两层贴图，显卡保证的层数是 256。 */
+export const MAX_BLOCK_KEYS = 128;
+
+/** 默认岛上原来就立着的一件东西。只画出来看，没有核实过。 */
+export interface TerrainObject {
+  /** 画成什么样，不认识的不画。 */
+  readonly look: string;
+  readonly key: string;
+  /** 面朝南时占的宽、高、深。 */
+  readonly size: Vec3;
+  /** 主色，null 为默认。 */
+  readonly color: string | null;
+  /** 正面靠左的一格，坐标相对规划范围的最小角。其余的格往右、往后排。 */
+  readonly at: Vec3;
+  /** 朝向：0 南、1 东、2 北、3 西。 */
+  readonly turn: number;
+}
+
 export interface TerrainData {
   /** 地形的名字。空白平台没有名字。 */
   readonly name: string | null;
@@ -56,6 +83,10 @@ export interface TerrainData {
   readonly changes?: readonly { readonly x: number; readonly z: number }[];
   /** 宝可梦中心门前的地面在哪一格。有它时，规划以这里为定位点，存成蓝图再打开仍对得上。 */
   readonly origin?: Vec3;
+  readonly blocks?: TerrainBlocks;
+  readonly objects?: readonly TerrainObject[];
+  /** 整座岛在海面以下。水面只用来看，规划在水底进行。 */
+  readonly undersea?: boolean;
 }
 
 /**
@@ -76,6 +107,9 @@ export class Terrain {
   readonly survey: Uint8Array | null;
   readonly changes: readonly { readonly x: number; readonly z: number }[];
   readonly origin: Vec3 | null;
+  readonly blocks: TerrainBlocks | null;
+  readonly objects: readonly TerrainObject[];
+  readonly undersea: boolean;
   /** 最高的地面，用来跳过不可能相交的检查。 */
   readonly peak: number;
 
@@ -93,6 +127,9 @@ export class Terrain {
     this.survey = data.survey ?? null;
     this.changes = data.changes ?? [];
     this.origin = data.origin ?? null;
+    this.blocks = data.blocks ?? null;
+    this.objects = data.objects ?? [];
+    this.undersea = data.undersea ?? false;
     this.peak = data.ground.reduce((a, b) => Math.max(a, b), 0);
   }
 
@@ -153,9 +190,13 @@ export class Terrain {
     return cells;
   }
 
-  /** 从这一格往下，第一个能放东西的高度。 */
+  /** 水面当不当成能放东西的一层。整座岛在海里时不当：要放到水底去。 */
+  get floats(): boolean {
+    return !this.undersea;
+  }
+  /** 从这一格往下，第一个能放东西的高度。水可以填，水面那一格也算；整座岛在海里时只算水底。 */
   standing(x: number, z: number): number {
-    return Math.max(0, this.height(x, z), this.waterAt(x, z) - 1);
+    return Math.max(0, this.height(x, z), this.floats ? this.waterAt(x, z) - 1 : 0);
   }
 }
 

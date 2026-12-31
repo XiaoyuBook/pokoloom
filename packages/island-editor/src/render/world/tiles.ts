@@ -246,13 +246,72 @@ const PAINT: Record<Tile, (b: Brush) => void> = {
     grain(b, 500, 1.2, 0.26);
   },
   leaf(b) {
-    b.times(24, (x, y) => b.haze(x, y, b.between(24, 50), tone(b.random() < 0.5 ? 0.86 : 1.12), 0.6));
-    b.times(420, (x, y) => {
-      const turn = b.random() * Math.PI;
-      const r = b.between(5, 9);
-      b.blob(x + 1.5, y + 2.5, r, r * 0.6, tone(0.72), 0.5, turn);
-      b.blob(x, y, r, r * 0.6, tone(b.between(0.94, 1.24), 0.02), 0.85, turn);
-    });
+    // 一片压一片的叶团，像瓦一样排开：上面一排盖住下面一排的根，露出来的是垂下的叶尖。
+    // 贴到树上时图是上下颠倒的，所以这里叶尖朝上（纵坐标小的方向）。
+    const [columns, rows] = [5, 7];
+    const [w, h] = [SIDE / columns, SIDE / rows];
+    const row = (k: number) =>
+      Array.from({ length: columns }, (_, i) => ({
+        x: (i + (k % 2) * 0.5 + b.between(-0.12, 0.12)) * w,
+        y: k * h + b.between(-0.1, 0.1) * h,
+        rx: w * b.between(0.56, 0.68),
+        ry: h * b.between(1.02, 1.2),
+        level: b.between(0.94, 1.16),
+        lean: b.between(-0.12, 0.12),
+      }));
+    const scale = (c: CanvasRenderingContext2D, rx: number, ry: number) => {
+      c.beginPath();
+      c.moveTo(-rx, ry * 0.6);
+      c.lineTo(-rx, 0);
+      c.bezierCurveTo(-rx, -ry * 0.7, -rx * 0.42, -ry * 0.98, 0, -ry * 1.06);
+      c.bezierCurveTo(rx * 0.42, -ry * 0.98, rx, -ry * 0.7, rx, 0);
+      c.lineTo(rx, ry * 0.6);
+      c.closePath();
+    };
+    const lay = (leaves: ReturnType<typeof row>, down = 0) => {
+      for (const { x, y, rx, ry, level, lean } of leaves) {
+        for (const dx of [-SIDE, 0, SIDE]) {
+          const c = b.c;
+          c.save();
+          c.translate(x + dx, y + down);
+          c.rotate(lean);
+          // 叶尖在下面一排上投一道影子。
+          c.globalAlpha = 0.5;
+          c.fillStyle = tone(0.58);
+          c.save();
+          c.translate(0, -3.2);
+          c.scale(1.05, 1.05);
+          scale(c, rx, ry);
+          c.fill();
+          c.restore();
+          // 叶尖受光，越往根上越暗。
+          const fill = c.createLinearGradient(0, -ry, 0, ry * 0.6);
+          fill.addColorStop(0, tone(level * 1.14, 0.03));
+          fill.addColorStop(0.45, tone(level, 0.01));
+          fill.addColorStop(1, tone(level * 0.78));
+          c.globalAlpha = 1;
+          c.fillStyle = fill;
+          scale(c, rx, ry);
+          c.fill();
+          // 中间一道叶脉。
+          c.globalAlpha = 0.28;
+          c.strokeStyle = tone(level * 0.8);
+          c.lineWidth = 1.6;
+          c.lineCap = "round";
+          c.beginPath();
+          c.moveTo(0, -ry * 0.82);
+          c.lineTo(0, ry * 0.2);
+          c.stroke();
+          c.restore();
+        }
+      }
+    };
+    const first = row(0);
+    lay(first);
+    for (let k = 1; k < rows; k++) lay(row(k));
+    // 最上面一排接回最下面：再画一遍，盖住最后一排的根，上下才接得上。
+    lay(first, SIDE);
+    grain(b, 260, 1.3, 0.14);
   },
   plank(b) {
     const rows = 8;

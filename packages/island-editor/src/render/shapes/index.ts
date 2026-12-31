@@ -1,7 +1,7 @@
 import { type BufferGeometry, type Color, SRGBColorSpace } from "three";
 import type { Vec3 } from "../../core";
 import { BUILD, type Shape } from "./kinds";
-import { type Builder, withSimpleBoxes } from "./model";
+import { type Builder, type Plain, withSimpleBoxes } from "./model";
 
 export { BUILD, LEAFY, LUMINOUS, type Mount, OVERHANGING, type Shape, type ShapeKind, VIVID } from "./kinds";
 export { defaultAccent, defaultColor, shapeOf } from "./names";
@@ -25,7 +25,7 @@ const DETAILED = 16;
 export function buildShape(
   { kind, tile, roofing }: Solid,
   { x, y, z }: Vec3,
-  simple = false,
+  simple: Plain = false,
 ): BufferGeometry {
   const build: Builder = BUILD[kind];
   const [w, h, d] = [Math.min(x, DETAILED), Math.min(y, DETAILED), Math.min(z, DETAILED)];

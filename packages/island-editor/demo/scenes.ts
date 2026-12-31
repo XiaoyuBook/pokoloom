@@ -17,6 +17,7 @@ import fieldFile from "../../../examples/field_test_site.json?raw";
 import scanFile from "./data/sim-island-128.json?raw";
 import { hamlet } from "./hamlet";
 import { demoLayers } from "./layers";
+import type { LocalData } from "./local";
 import { mirrorTile } from "./mirrorTile";
 
 export const SCENES = {
@@ -26,6 +27,7 @@ export const SCENES = {
   village: "有建筑",
   site: "有现场核对结果（模拟）",
   field: "施工场地（实地量出）",
+  local: "本机的默认岛＋我的数据",
   preset: "只有默认岛（模拟）",
   layers: "默认岛＋我的数据（模拟）",
   scan: "模拟扫描的岛（128×128）",
@@ -34,7 +36,11 @@ export const SCENES = {
 } as const;
 export type SceneName = keyof typeof SCENES;
 
-export function buildScene(name: SceneName, catalog: Catalog): EditorSession {
+export function buildScene(name: SceneName, catalog: Catalog, local: LocalData | null): EditorSession {
+  if (name === "local") {
+    const mine = local?.mine ? readPersonalIsland(local.mine) : null;
+    return EditorSession.field(catalog, layIsland(readDefaultIsland(local!.preset!), mine));
+  }
   if (name === "stress") return stress(catalog);
   if (name === "island") return EditorSession.island(catalog);
   if (name === "field") return EditorSession.field(catalog, readField(fieldFile));

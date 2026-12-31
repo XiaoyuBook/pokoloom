@@ -5,31 +5,32 @@ import {
   Group,
   LinearFilter,
   Mesh,
-  RGFormat,
+  RGBAFormat,
   ShaderMaterial,
   UnsignedByteType,
   Vector2,
   Vector3,
 } from "three";
 import type { Terrain } from "../../core";
-import { SHORE_MARGIN, SHORE_REACH, shoreMap } from "./shoreMap";
+import { DEPTH_STEP, SHORE_MARGIN, SHORE_REACH, shoreMap } from "./shoreMap";
 import type { Daylight } from "./light";
-import { INK_FRAGMENT, type Stage } from "./stage";
+import { INK_FRAGMENT, STAGE_FRAGMENT, STAGE_VERTEX, type Stage, WATER_DROP } from "./stage";
 
-/** 水面比方块顶面低一点，岸边因此有一道台阶。 */
-const WATER_DROP = 0.24;
 const SEA_RADIUS = 2600;
 
-/** 海、溪流、水潭和瀑布。 */
+/**
+ * 海、溪流、水潭和瀑布。
+ * 水面本身只是薄薄一层：水色、水纹、岸边的白边和浪。水有多深、水底是什么样子，
+ * 由水底的地面和水里的东西自己画（见 `underwater`），所以透过水看到的是一格格真实的水底。
+ */
 export class Water {
   readonly group = new Group();
   readonly #owned: { dispose(): void }[] = [];
 
   constructor(terrain: Terrain, stage: Stage, { color }: Daylight, sun: Vector3) {
     const map = shoreMap(terrain);
-    const shores = new DataTexture(map.data, map.width, map.height, RGFormat, UnsignedByteType);
+    const shores = new DataTexture(map.data, map.width, map.height, RGBAFormat, UnsignedByteType);
     shores.magFilter = shores.minFilter = LinearFilter;
-    shores.unpackAlignment = 1;
     shores.needsUpdate = true;
     const material = new ShaderMaterial({
       transparent: true,
@@ -40,16 +41,17 @@ export class Water {
         extent: {
           value: new Vector2(terrain.width + SHORE_MARGIN * 2, terrain.depth + SHORE_MARGIN * 2),
         },
-        floorY: { value: terrain.floor },
-        sea: { value: terrain.sea },
         sun: { value: sun.clone().normalize() },
+        tint: { value: color.water },
         shallow: { value: color.shallow },
-        middle: { value: color.water },
-        deep: { value: color.deep },
-        far: { value: color.far },
         spray: { value: color.foam },
         disc: { value: color.disc },
+        // 整座岛在海里时，规划在水底进行：水面只留淡淡一层，格线和地块的框画在水底而不是水面上，
+        // 正在规划的那块地上方再淡一些，免得水纹挡着看不清水底。
+        clear: { value: terrain.undersea ? 1 : 0 },
+        calm: { value: terrain.undersea ? 0.8 : 0 },
       },
+      defines: dryBelowSea(terrain) ? { PITS: "" } : {},
       vertexShader: VERTEX,
       fragmentShader: FRAGMENT,
     });
@@ -61,6 +63,7 @@ export class Water {
       mesh.frustumCulled = false;
       this.group.add(mesh);
     };
+    add(underGeometry(terrain), 0);
     add(seaGeometry(terrain), 1);
     const inland = inlandGeometry(terrain);
     if (inland) add(inland, 2);
@@ -71,9 +74,17 @@ export class Water {
   }
 }
 
+/** 有没有比海面低、却不是海的地方：干的坑，或者更低的水潭。那里不能画海面。 */
+export function dryBelowSea({ ground, water, sea }: Terrain): boolean {
+  for (let i = 0; i < ground.length; i++) {
+    if (ground[i]! < sea && water[i] !== sea) return true;
+  }
+  return false;
+}
+
 class Sheets {
   readonly position: number[] = [];
-  /** 依次为水面高度、落水的程度、水花的程度。 */
+  /** 依次为水面高度、是什么面（-2 地图外垫在水下的底，-1 海面，0 别处的水面，1 往下落的水帘）、水花的程度。 */
   readonly flow: number[] = [];
   readonly index: number[] = [];
 
@@ -94,18 +105,35 @@ class Sheets {
   }
 }
 
+/** 地图四周多远以内垫着水底。 */
+const UNDER_REACH = 260;
+
+/**
+ * 地图以外垫在水下的一大片底，颜色就是深水。地图里的水面是透明的，斜着看过去，
+ * 视线会从地图边上穿出去：没有它就直接看到天了，地图四周一圈发白。
+ */
+export function underGeometry(terrain: Terrain): BufferGeometry {
+  const s = new Sheets();
+  // 比地图里最深的地方还低一点：地图外的海底最多垫到 12 层深，地图里的水可以比它深，垫高了会把深处盖住。
+  const y = terrain.ground.reduce((low, g) => Math.min(low, g), terrain.floor) - 0.06;
+  const [x0, z0, x1, z1] = [-UNDER_REACH, -UNDER_REACH, terrain.width + UNDER_REACH, terrain.depth + UNDER_REACH];
+  const v = (x: number, z: number) => s.vertex(x, y, z, terrain.sea, -2, 0);
+  s.quad(v(x0, z0), v(x0, z1), v(x1, z1), v(x1, z0));
+  return s.build();
+}
+
 function seaGeometry(terrain: Terrain): BufferGeometry {
   const s = new Sheets();
   const y = terrain.sea - WATER_DROP;
   const [cx, cz] = [terrain.width / 2, terrain.depth / 2];
   // 外圈切成扇形，远处的插值才不会失真。
   const ring = 48;
-  const center = s.vertex(cx, y, cz, terrain.sea, 0, 0);
+  const center = s.vertex(cx, y, cz, terrain.sea, -1, 0);
   const first = center + 1;
   for (const radius of [220, SEA_RADIUS]) {
     for (let i = 0; i < ring; i++) {
       const a = (i / ring) * Math.PI * 2;
-      s.vertex(cx + Math.cos(a) * radius, y, cz + Math.sin(a) * radius, terrain.sea, 0, 0);
+      s.vertex(cx + Math.cos(a) * radius, y, cz + Math.sin(a) * radius, terrain.sea, -1, 0);
     }
   }
   for (let i = 0; i < ring; i++) {
@@ -116,23 +144,25 @@ function seaGeometry(terrain: Terrain): BufferGeometry {
   return s.build();
 }
 
-/** 高于海面的水：每格一片水面，落差处加一道水帘。 */
-function inlandGeometry(terrain: Terrain): BufferGeometry | null {
+/** 不在海面上的水：每格一片水面，落差处加一道水帘。 */
+export function inlandGeometry(terrain: Terrain): BufferGeometry | null {
   const s = new Sheets();
   const out = 0.05;
+  const wet = (x: number, z: number) => {
+    const level = terrain.waterAt(x, z);
+    return level > terrain.height(x, z) ? level : 0;
+  };
   /** 相邻一格的水面有多高；没有水时按地面算。 */
-  const levelAt = (x: number, z: number) => terrain.waterAt(x, z) || terrain.height(x, z);
+  const levelAt = (x: number, z: number) => wet(x, z) || terrain.height(x, z);
   for (let z = 0; z < terrain.depth; z++) {
     for (let x = 0; x < terrain.width; x++) {
-      const level = terrain.waterAt(x, z);
-      if (level === 0 || level <= terrain.sea) continue;
+      const level = wet(x, z);
+      if (level === 0 || level === terrain.sea) continue;
       const y = level - WATER_DROP;
       // 上方有水落下来的那一侧翻起水花。
-      const fed = (dx: number, dz: number) =>
-        terrain.waterAt(x + dx, z + dz) > level ? 1 : 0;
+      const fed = (dx: number, dz: number) => (wet(x + dx, z + dz) > level ? 1 : 0);
       const [n, e, south, w] = [fed(0, -1), fed(1, 0), fed(0, 1), fed(-1, 0)];
-      const v = (dx: number, dz: number, rush: number) =>
-        s.vertex(x + dx, y, z + dz, level, 0, rush);
+      const v = (dx: number, dz: number, rush: number) => s.vertex(x + dx, y, z + dz, level, 0, rush);
       s.quad(
         v(0, 0, Math.max(n, w)),
         v(0, 1, Math.max(south, w)),
@@ -159,58 +189,37 @@ function inlandGeometry(terrain: Terrain): BufferGeometry | null {
 }
 
 const VERTEX = /* glsl */ `
+  ${STAGE_VERTEX}
   attribute vec3 flow;
-  varying vec3 vWorld;
   varying vec3 vFlow;
   void main() {
     vWorld = position;
+    vFace = vec3(0.0, 1.0, 0.0);
     vFlow = flow;
     gl_Position = projectionMatrix * viewMatrix * vec4(position, 1.0);
   }
 `;
 
 const FRAGMENT = /* glsl */ `
-  varying vec3 vWorld;
+  ${STAGE_FRAGMENT}
   varying vec3 vFlow;
-  uniform float time;
-  uniform vec4 plot;
-  uniform float focus;
-  uniform vec4 frame;
-  uniform float frameOn;
-  uniform vec3 line;
-  uniform vec3 haze;
   uniform sampler2D shores;
   uniform vec2 extent;
-  uniform float floorY;
-  uniform float sea;
   uniform vec3 sun;
+  uniform vec3 tint;
   uniform vec3 shallow;
-  uniform vec3 middle;
-  uniform vec3 deep;
-  uniform vec3 far;
   uniform vec3 spray;
   uniform vec3 disc;
+  uniform float calm;
+  uniform float clear;
   ${INK_FRAGMENT}
 
-  float hash21(vec2 p) {
-    vec3 q = fract(vec3(p.xyx) * 0.1031);
-    q += dot(q, q.yzx + 33.33);
-    return fract((q.x + q.y) * q.z);
-  }
-  float noise21(vec2 p) {
-    vec2 i = floor(p);
-    vec2 f = fract(p);
-    f = f * f * (3.0 - 2.0 * f);
-    return mix(
-      mix(hash21(i), hash21(i + vec2(1.0, 0.0)), f.x),
-      mix(hash21(i + vec2(0.0, 1.0)), hash21(i + vec2(1.0, 1.0)), f.x),
-      f.y
-    );
-  }
-  float toRect(vec2 at, vec4 rect) {
-    vec2 center = (rect.xy + rect.zw) * 0.5;
-    vec2 q = abs(at - center) - (rect.zw - rect.xy) * 0.5;
-    return max(q.x, q.y);
+  /** 与别的材质一样变成屏幕上的颜色。水面与地图外的海底要先各自变好再叠，才与地图里叠出来的一样。 */
+  vec3 shown(vec3 color) {
+    #if defined( TONE_MAPPING )
+      color = toneMapping(color);
+    #endif
+    return linearToOutputTexel(vec4(color, 1.0)).rgb;
   }
 
   void main() {
@@ -218,78 +227,109 @@ const FRAGMENT = /* glsl */ `
     vec3 toEye = cameraPosition - vWorld;
     float away = length(toEye);
     toEye /= away;
+    // 一个像素合多少格。先取好，后面有分支。
     float px = max(length(vec2(dFdx(at.x), dFdy(at.x))), length(vec2(dFdx(at.y), dFdy(at.y))));
+    bool alongX = abs(dFdx(at.x)) + abs(dFdy(at.x)) > abs(dFdx(at.y)) + abs(dFdy(at.y));
     float near = 1.0 - smoothstep(0.12, 0.7, px);
 
-    if (vFlow.y > 0.5) {
-      // 水帘：竖直的水纹不断往下流。
-      float along = abs(dFdx(at.x)) + abs(dFdy(at.x)) > abs(dFdx(at.y)) + abs(dFdy(at.y)) ? at.x : at.y;
-      float streak = noise21(vec2(along * 5.0, vWorld.y * 0.7 + time * 3.2));
-      streak = streak * 0.65 + noise21(vec2(along * 11.0, vWorld.y * 1.3 + time * 4.6)) * 0.35;
-      vec3 c = mix(middle, spray * vec3(0.93, 0.99, 1.0), smoothstep(0.4, 0.72, streak) * 0.85);
-      float foot = smoothstep(0.62, 1.0, vFlow.z + streak * 0.2);
-      gl_FragColor = vec4(mix(c, spray, foot * 0.8), 0.93);
-    } else {
-      vec2 st = (at + ${SHORE_MARGIN.toFixed(1)}) / extent;
-      vec2 map = texture2D(shores, clamp(st, 0.0, 1.0)).rg * 255.0;
-      float ground = map.r + floorY;
-      float shore = map.g / 255.0 * ${SHORE_REACH.toFixed(1)};
-      float depth = max(0.0, vFlow.x - ground);
-      vec2 past = max(abs(st - 0.5) - 0.5, 0.0) * extent;
-      float open = length(past) + shore;
-
-      vec3 c = mix(shallow, middle, smoothstep(0.1, 2.6, depth));
-      c = mix(c, deep, smoothstep(2.5, 15.0, open));
-      c = mix(c, far, smoothstep(40.0, 420.0, length(past)) * 0.55);
-      // 深浅不一的水色块，与方块世界的格子对齐。
-      float tone = hash21(floor(at / 2.0)) * 0.6 + noise21(at * 0.05 + time * 0.02) * 0.9;
-      c *= 0.955 + 0.075 * tone;
-
-      vec2 drift = vec2(time * 0.09, time * 0.06);
-      float n1 = noise21(at * 0.62 + drift);
-      float n2 = noise21(at * 0.74 - drift.yx + 7.0);
-      float web = 1.0 - smoothstep(0.0, 0.075, abs(n1 - n2));
-      c += web * vec3(0.10, 0.13, 0.12) * near * (1.0 - smoothstep(2.0, 5.0, depth) * 0.55);
-
-      // 岸线上的白边，以及一圈圈推向岸边的浪。
-      float wobble = noise21(at * 1.7 + time * 0.25) * 0.24;
-      float foam = 1.0 - smoothstep(0.1, 0.24, shore - wobble * 0.7);
-      float wave = fract(shore * 0.36 + time * 0.085 + noise21(at * 0.11) * 0.8);
-      float crest = smoothstep(0.0, 0.05, wave) * (1.0 - smoothstep(0.05, 0.15, wave));
-      crest *= (1.0 - smoothstep(1.2, 6.0, shore)) * smoothstep(0.42, 0.6, noise21(at * 0.42 + 3.0));
-      float still = vFlow.x > floorY + 4.5 && shore < 4.0 && depth < 2.5 ? 0.35 : 1.0;
-      foam = max(foam * 0.85, crest * 0.6 * still);
-      foam = max(foam, smoothstep(0.35, 0.85, vFlow.z * (0.6 + noise21(at * 4.0 - time * 1.6) * 0.8)));
-      c = mix(c, spray, clamp(foam, 0.0, 1.0));
-
-      // 天光倒影和零星的闪光。
-      float graze = pow(1.0 - max(toEye.y, 0.0), 4.0);
-      c = mix(c, haze, graze * 0.62);
-      vec3 ripple = normalize(vec3(n1 - 0.5, 3.4, n2 - 0.5));
-      float glint = pow(max(dot(reflect(-sun, ripple), toEye), 0.0), 90.0);
-      c += disc * glint * 0.5 * near;
-      c = mix(c, haze, smoothstep(500.0, 2200.0, away));
-
-      float outside = smoothstep(-0.02, 0.35, toRect(at, plot)) * focus;
-      c = mix(c, mix(vec3(dot(c, vec3(0.3, 0.58, 0.12))), haze, 0.4), outside * 0.42);
-      float w = max(0.07, px * 1.3);
-      c = mix(c, line, (1.0 - smoothstep(w, w + px * 1.2, abs(toRect(at, plot)))) * 0.92 * focus);
-      if (frameOn > 0.0) {
-        float f = toRect(at, frame);
-        float fw = max(0.16, px * 1.5);
-        c = mix(c, line, frameOn * 0.2 * step(f, 0.0));
-        c = mix(c, line, frameOn * (1.0 - smoothstep(fw, fw + px * 1.2, abs(f))));
-      }
-      float alpha = mix(0.62, 0.88, smoothstep(0.1, 2.4, depth));
-      alpha = max(alpha, smoothstep(2.6, 3.7, depth));
-      // 地面在最低处的地方没有画海底，离岸稍远就不能再透明。
-      alpha = max(alpha, (1.0 - step(0.5, map.r)) * smoothstep(1.0, 9.0, shore));
-      alpha = max(alpha, max(foam, smoothstep(0.0, 4.0, length(past))));
-      gl_FragColor = vec4(c, alpha);
+    if (vFlow.y < -1.5) {
+      // 地图外垫在水下的底：和地图外的海面底下垫的颜色一样，两边接得上。
+      gl_FragColor = vec4(shown(stageLight(seaDeep, at, true, 0.0)), 1.0);
+      return;
     }
-    #include <tonemapping_fragment>
-    #include <colorspace_fragment>
-    // 岛名只印在海面上，岛上的溪流和瀑布不印。
-    if (vFlow.y < 0.5 && vFlow.x < sea + 0.01) gl_FragColor = printed(gl_FragColor);
+    if (vFlow.y > 0.5) {
+      // 水帘：一道道水丝不断往下流，落到底溅起白沫。
+      float along = alongX ? at.x : at.y;
+      vec2 uv = vec2(along * 0.31, vWorld.y * 0.11 + time * 0.62);
+      float streak = rippleAt(uv, 0.31, px).b * 0.65
+        + rippleAt(uv * vec2(2.3, 1.7) + vec2(0.4, time * 0.31), 0.7, px).b * 0.35;
+      vec3 c = mix(tint, spray * vec3(0.93, 0.99, 1.0), smoothstep(0.42, 0.7, streak) * 0.85);
+      float foot = smoothstep(0.62, 1.0, vFlow.z + streak * 0.2);
+      c = stageLight(mix(c, spray, foot * 0.8), at, false, 0.0);
+      gl_FragColor = vec4(shown(c), 0.92);
+      return;
+    }
+
+    vec2 st = (at + ${SHORE_MARGIN.toFixed(1)}) / extent;
+    vec2 past = max(abs(st - 0.5) - 0.5, 0.0) * extent;
+    vec2 land = extent - ${(SHORE_MARGIN * 2).toFixed(1)};
+    bool mapped = at.x >= 0.0 && at.y >= 0.0 && at.x < land.x && at.y < land.y;
+    #ifdef PITS
+      // 比海面低却不是海的地方（干的坑、更低的水潭），海面不画。
+      if (vFlow.y < -0.5 && mapped && abs(waterLevel(at) - vFlow.x) > 0.5) discard;
+    #endif
+    vec4 map = textureLod(shores, clamp(st, 0.0, 1.0), 0.0);
+    float depth = map.r * ${(255 / DEPTH_STEP).toFixed(3)};
+    float shore = map.g * ${SHORE_REACH.toFixed(1)} + length(past);
+    vec2 flow = (map.ba - ${(128 / 255).toFixed(5)}) * ${(255 / 127).toFixed(5)};
+    float moving = length(flow);
+
+    // 水面只有淡淡一层颜色，浅处更淡。水底的深浅由水底自己画。
+    vec3 c = mix(shallow, tint, smoothstep(0.2, 3.0, depth));
+    float thin = mix(1.0, 0.35, clear);
+    float alpha = mix(0.1, 0.24, smoothstep(0.2, 4.0, depth)) * thin;
+    float foam = 1.0 - smoothstep(0.12, 0.3, shore);
+
+    if (fine > 0.5) {
+      vec2 drift = vec2(time * 0.019, time * 0.012);
+      vec2 uv = at * 0.085 + drift;
+      // 绿是缓慢的起伏，不透明度是一张疏网，拿来错开各处的节奏。
+      vec4 swell = rippleAt(at * 0.031 - drift * 0.6, 0.031, px);
+      float web;
+      if (moving > 0.03) {
+        // 流动的水：水纹顺着水流走。分两拍交替，免得越拉越长。
+        float beat = fract(time * 0.4);
+        vec2 carry = flow * 0.19;
+        float a = rippleAt(uv - carry * beat, 0.085, px).r;
+        float b = rippleAt(uv - carry * fract(beat + 0.5) + 0.37, 0.085, px).r;
+        web = mix(a, b, abs(beat * 2.0 - 1.0));
+      } else {
+        web = rippleAt(uv + (swell.g - 0.5) * 0.1, 0.085, px).r;
+      }
+      float fineness = 0.035 + px * 0.12;
+      float lines = (1.0 - smoothstep(fineness, fineness + 0.09, web)) * near;
+      // 浅处的水纹亮一些，深水上只留淡淡的；流得快的地方更明显。
+      float strength = (mix(0.5, 0.22, smoothstep(1.0, 6.0, depth)) + moving * 0.25) * mix(1.0, 0.6, clear);
+      c += lines * strength * spray * vec3(0.82, 0.95, 0.9);
+      alpha = max(alpha, lines * strength * 1.1);
+
+      // 岸线上的白边跟着起伏进退，一圈圈的浪推向岸边。
+      foam = 1.0 - smoothstep(0.12, 0.3, shore - (swell.g - 0.5) * 0.24);
+      float wave = fract(shore * 0.36 + time * 0.085 + swell.a * 0.8);
+      float crest = smoothstep(0.0, 0.05, wave) * (1.0 - smoothstep(0.05, 0.15, wave));
+      crest *= (1.0 - smoothstep(1.2, 6.0, shore)) * smoothstep(0.42, 0.6, rippleAt(at * 0.07 + 0.3, 0.07, px).g);
+      // 小水潭和溪流里没有一圈圈的浪。
+      float still = vFlow.y > -0.5 ? 0.35 : 1.0;
+      foam = max(foam * 0.85, crest * 0.6 * still);
+      // 上面有水落下来的地方翻着白沫。
+      foam = max(foam, smoothstep(0.35, 0.85, vFlow.z * (0.6 + swell.g * 0.8)));
+      if (fine > 1.5) {
+        // 零星的闪光。
+        vec3 tilt = normalize(vec3(swell.g - 0.5, 3.4, swell.a - 0.5));
+        float glint = pow(max(dot(reflect(-sun, tilt), toEye), 0.0), 90.0);
+        c += disc * glint * 0.5 * near;
+      }
+    }
+    foam = clamp(foam, 0.0, 1.0);
+    c = mix(c, spray, foam);
+    alpha = max(alpha, foam);
+
+    // 斜着看过去，水面映着天光，看不到水底。
+    float graze = pow(1.0 - max(toEye.y, 0.0), 4.0) * thin;
+    c = mix(c, haze, graze * 0.62);
+    alpha = max(alpha, graze * 0.85);
+    c = mix(c, haze, smoothstep(hazeFrom * 2.6, hazeFrom * 11.0, away));
+    c = stageLight(c, at, true, 1.0 - clear);
+    alpha *= 1.0 - calm * (1.0 - smoothstep(-0.02, 0.35, toRect(at, plot))) * focus;
+
+    if (mapped) {
+      gl_FragColor = vec4(shown(c), alpha);
+    } else {
+      // 地图以外没有画水底：自己垫上深水的颜色。地图边上的水底也渐渐变成它，两边接得上。
+      vec3 bed = stageLight(seaDeep, at, true, 0.0);
+      gl_FragColor = vec4(mix(shown(bed), shown(c), alpha), 1.0);
+    }
+    // 岛名只印在海面上，岛上的溪流和水潭不印。
+    if (vFlow.y < -0.5) gl_FragColor = printed(gl_FragColor);
   }
 `;

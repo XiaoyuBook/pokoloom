@@ -1,5 +1,5 @@
 import { Color } from "three";
-import type { Placeable } from "../../core";
+import { type Placeable, isBlock } from "../../core";
 import type { Tile } from "../world/tiles";
 import { LEAFY, ROOFED, type Shape, type ShapeKind } from "./kinds";
 import type { Roofing } from "./model";
@@ -204,7 +204,7 @@ const ROOFINGS: readonly (readonly [RegExp, Roofing])[] = [
 
 export function shapeOf(p: Placeable): Shape {
   const tile = TILES_BY_NAME.find(([pattern]) => pattern.test(p.name))?.[1] ?? null;
-  if (p.category === "方块") {
+  if (isBlock(p)) {
     const turf = /草皮|草原/.test(p.name) && !/地板/.test(p.name);
     return { kind: turf ? "turf" : "block", tile: tile ?? "plain", sure: true, mount: "floor" };
   }

@@ -490,6 +490,16 @@ describe("默认外观", () => {
     expect(defaultColor(named("红砖")).getHex()).toBe(defaultColor(named("红砖")).getHex());
     expect(defaultColor(named("红砖")).getHex()).not.toBe(defaultColor(named("蓝砖")).getHex());
   });
+  // 反例：本机目录里地形方块的分类写作“自然方块”。只认“方块”两个字时，草原草皮画成一丛草，普通土画成木箱。
+  it("分类写作“自然方块”的也是整格方块，不按名称画成草、石头或木箱", () => {
+    for (const name of ["草原草皮", "普通土", "白色岩石", "苔土", "冰块", "铜矿石"]) {
+      const natural = shapeOf(named(name, vec(1, 1, 1), "自然方块"));
+      expect([name, natural]).toEqual([name, shapeOf(named(name, vec(1, 1, 1), "方块"))]);
+      expect(["block", "turf"]).toContain(natural.kind);
+    }
+    // 别的分类照旧按名称挑形状。
+    expect(shapeOf(named("草丛", vec(1, 1, 1), "自然")).kind).toBe("tallGrass");
+  });
   it("名称里有“水”或“海”，但说的不是水的，不涂成水的颜色", () => {
     const blue = (name: string) => {
       const { r, b } = defaultColor(named(name));

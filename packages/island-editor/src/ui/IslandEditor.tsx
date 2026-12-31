@@ -3,12 +3,13 @@ import { type AssetPackSource, type EditorSession, messageOf } from "../core";
 import { Icon } from "../paper";
 import { IslandView } from "../render/IslandView";
 import { type AssetPack, disposePack, loadAssetPack } from "../render/packLoader";
+import { QUALITY_CHOICES, QUALITY_LABEL, type QualityChoice, type TierName, isQualityChoice } from "../render/Quality";
 import { Hand, History, Hotbar, Message } from "./Dock";
 import { Files } from "./Files";
 import { type EditorHost, browserHost } from "./host";
 import { Items } from "./Items";
 import { onKeyDown, onKeyUp } from "./keys";
-import { PlaceLabels, PlotArrows, ProblemBubble } from "./Labels";
+import { PlaceLabels, ProblemBubble } from "./Labels";
 import { LayerStaff } from "./LayerStaff";
 import { insetsOf, keepClear, useRoom } from "./layout";
 import { PackReport } from "./PackReport";
@@ -34,6 +35,51 @@ export interface IslandEditorProps {
   emptyItems?: ReactNode;
 }
 
+/** 上次选的画质记在浏览器里，下次打开还是它。读不到、写不了（例如禁用了存储）就当没选过。 */
+const QUALITY_KEY = "pokoloom.island.quality";
+function recallQuality(): QualityChoice {
+  try {
+    const saved = localStorage.getItem(QUALITY_KEY);
+    return isQualityChoice(saved) ? saved : "auto";
+  } catch {
+    return "auto";
+  }
+}
+/** 镜头速度：按键移动、转动、滚轮缩放都按这个倍数算。 */
+const PACES = [
+  ["slowest", "很慢", 0.3],
+  ["slow", "慢", 0.55],
+  ["normal", "标准", 1],
+  ["fast", "快", 1.6],
+] as const;
+type PaceName = (typeof PACES)[number][0];
+const PACE_KEY = "pokoloom.island.pace";
+const isPace = (name: unknown): name is PaceName => PACES.some(([known]) => known === name);
+function recallPace(): PaceName {
+  try {
+    const saved = localStorage.getItem(PACE_KEY);
+    return isPace(saved) ? saved : "normal";
+  } catch {
+    return "normal";
+  }
+}
+function rememberPace(name: PaceName): void {
+  try {
+    if (name === "normal") localStorage.removeItem(PACE_KEY);
+    else localStorage.setItem(PACE_KEY, name);
+  } catch {
+    // 存不了就只在这一次有效。
+  }
+}
+function rememberQuality(choice: QualityChoice): void {
+  try {
+    if (choice === "auto") localStorage.removeItem(QUALITY_KEY);
+    else localStorage.setItem(QUALITY_KEY, choice);
+  } catch {
+    // 记不下来不影响这一次使用。
+  }
+}
+
 /** 右侧直接印在画面上的按钮：图标在上，字在下。 */
 export function ViewButton({
   icon,
@@ -48,6 +94,54 @@ export function ViewButton({
       <Icon name={icon} />
       <span>{children}</span>
     </button>
+  );
+}
+
+/** 样子和 `ViewButton` 一样，按下去是一张可以选的单子。`shown` 是现在写着的字。 */
+function ViewChoice({
+  icon,
+  label,
+  title,
+  shown,
+  value,
+  options,
+  onChoose,
+}: {
+  icon: Parameters<typeof Icon>[0]["name"];
+  label: string;
+  title: string;
+  shown: string;
+  value: string;
+  options: readonly (readonly [value: string, label: string])[];
+  onChoose: (value: string) => void;
+}) {
+  // 用鼠标选完就放掉焦点，不然接着按 W A S D 会当成在单子里找字。用键盘选的留在原处，还能接着换。
+  const clicked = useRef(false);
+  return (
+    <label className="pl-view-button pl-view-choice pl-printed" title={title}>
+      <Icon name={icon} />
+      <span>{shown}</span>
+      <select
+        aria-label={label}
+        value={value}
+        onPointerDown={() => {
+          clicked.current = true;
+        }}
+        onKeyDown={() => {
+          clicked.current = false;
+        }}
+        onChange={(e) => {
+          onChoose(e.target.value);
+          if (clicked.current) e.target.blur();
+        }}
+      >
+        {options.map(([option, text]) => (
+          <option key={option} value={option}>
+            {text}
+          </option>
+        ))}
+      </select>
+    </label>
   );
 }
 
@@ -74,6 +168,10 @@ export function IslandEditor({
   /** 物件列表开着还是收着。没有手动开关过时，窄窗口收起，其余打开。 */
   const [items, setItems] = useState<boolean | null>(null);
   const [greenery, setGreenery] = useState(true);
+  const [quality, setQuality] = useState(recallQuality);
+  const [pace, setPace] = useState(recallPace);
+  /** 现在实际用的是哪一档，自动时显示出来。 */
+  const [tier, setTier] = useState<TierName | null>(null);
   /** 焦点是用 Tab 移到画面上的。平时按快捷键不必框出整个画面。 */
   const [tabbed, setTabbed] = useState(false);
   const room = useRoom(frame);
@@ -99,7 +197,7 @@ export function IslandEditor({
   useEffect(() => {
     let created: IslandView;
     try {
-      created = new IslandView(viewport.current!, session);
+      created = new IslandView(viewport.current!, session, { quality });
     } catch (cause) {
       setFailure(messageOf(cause));
       return;
@@ -161,6 +259,9 @@ export function IslandEditor({
   useEffect(() => view?.setNight(night), [night, view]);
   useEffect(() => view?.setTitle(name), [name, view]);
   useEffect(() => view?.setScale(scale), [scale, view]);
+  useEffect(() => view?.setQuality(quality), [quality, view]);
+  useEffect(() => view?.setPace(PACES.find(([name]) => name === pace)![2]), [pace, view]);
+  useEffect(() => view?.watchQuality(setTier), [view]);
 
   useEffect(() => {
     // 焦点没有落在任何控件上时，按键也算画面的。按钮用完就消失或停用，或者点了面板的空白处，都会这样。
@@ -222,11 +323,7 @@ export function IslandEditor({
           />
           {view && (
             <div className="pl-pins">
-              {building ? (
-                <PlotArrows session={session} view={view} />
-              ) : (
-                <PlaceLabels session={session} view={view} onVisit={visit} />
-              )}
+              {!building && <PlaceLabels session={session} view={view} onVisit={visit} />}
               <div role="status">
                 <ProblemBubble session={session} view={view} />
               </div>
@@ -282,7 +379,7 @@ export function IslandEditor({
             <div className="pl-camera" role="group" aria-label="视角">
               <ViewButton
                 icon="home"
-                title="复位视角（Home）。右键拖动转动，中键拖动平移，滚轮缩放"
+                title="复位视角（Home）。右键拖动转动，中键拖动或 W A S D 平移，滚轮缩放"
                 onClick={() => view?.resetCamera()}
               >
                 复位
@@ -300,6 +397,37 @@ export function IslandEditor({
                   草木
                 </ViewButton>
               )}
+              <ViewChoice
+                icon="quality"
+                label="画质"
+                title="画质。自动：按这台电脑画得快慢自己调，卡了降一档，顺了再升回去。也可以固定在某一档。"
+                shown={`画质${QUALITY_LABEL[quality === "auto" ? (tier ?? "auto") : quality]}`}
+                value={quality}
+                options={QUALITY_CHOICES.map((choice) => [
+                  choice,
+                  choice === "auto" && quality === "auto" && tier
+                    ? `自动 · ${QUALITY_LABEL[tier]}`
+                    : QUALITY_LABEL[choice],
+                ])}
+                onChoose={(value) => {
+                  const choice = isQualityChoice(value) ? value : "auto";
+                  setQuality(choice);
+                  rememberQuality(choice);
+                }}
+              />
+              <ViewChoice
+                icon="pace"
+                label="镜头速度"
+                title="镜头速度。按键平移、转动、飞行，鼠标转动，滚轮缩放和升降都跟着变快或变慢。"
+                shown={`镜头${PACES.find(([known]) => known === pace)![1]}`}
+                value={pace}
+                options={PACES.map(([known, label]) => [known, label])}
+                onChoose={(value) => {
+                  const known = isPace(value) ? value : "normal";
+                  setPace(known);
+                  rememberPace(known);
+                }}
+              />
               {extras}
             </div>
             {building && <LayerStaff session={session} />}

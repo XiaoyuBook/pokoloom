@@ -1,4 +1,4 @@
-import { type Plot, inPlot, plotAround, plotHolds, seat, standingOn, wholePlot } from "./aim";
+import { type Plot, inPlot, plotAround, seat, standingOn, wholePlot } from "./aim";
 import { groundLevel } from "./areas";
 import { parseBlueprint, writeBlueprint } from "./blueprint";
 import { type Catalog, type Placeable, nextRotation, rotationAllowed } from "./catalog";
@@ -199,6 +199,16 @@ export class EditorSession {
   leavePlot(): void {
     if (this.hasOverview) this.#travel(null);
   }
+  /**
+   * 镜头看到了 (x, z) 附近：“这附近”跟过去。只换范围，手上的操作、光标和选择都不动。
+   * 在俯瞰时、或规划小到没有俯瞰时不变。
+   */
+  follow(x: number, z: number): void {
+    const { plot: from, plan } = this.#state;
+    if (!from || !this.hasOverview) return;
+    const plot = plotAround(plan.bounds, x, z);
+    if (plot.x !== from.x || plot.z !== from.z) this.#set({ plot });
+  }
   /** 把地块平移几格，不会移出规划范围。 */
   shiftPlot(dx: number, dz: number): void {
     const { plot } = this.#state;
@@ -213,6 +223,20 @@ export class EditorSession {
       grab: null,
       ...(tool !== "select" && { selection: new Set() }),
     });
+  }
+
+  /**
+   * 吸管：照着指着的那件（或单选的那一件）拿同一种、同一个朝向，换到放置工具。
+   * 没指着东西时不变，返回 false。
+   */
+  pick(): boolean {
+    const { plan, cursor, selection } = this.#state;
+    const only = selection.size === 1 ? plan.pieces.get([...selection][0]!) : undefined;
+    const piece = only ?? (cursor ? plan.pieceAt(cursor) : null);
+    if (!piece || !plan.catalog.placeables.has(piece.placeableId)) return false;
+    this.choose(piece.placeableId);
+    this.#set({ rotation: piece.rotation, tool: "place" });
+    return true;
   }
 
   choose(placeableId: string): void {
@@ -272,13 +296,18 @@ export class EditorSession {
     return view === "below" || piece.at.y + plan.boxOf(piece).size.y > layer;
   }
 
+  get #room(): Plot {
+    return roomOf(this.#state.plan);
+  }
+
   /** 指针或键盘光标所在的格，以及它贴着的面。 */
   hover(cell: Vec3 | null, face: Vec3 = UP): void {
     const { cursor, plot, corner, grab } = this.#state;
+    const room = this.#room;
     let next = plot ? cell : null;
-    if (next && plot && !grab && !inPlot(plot, next.x, next.z)) {
-      // 拖动区域时停在地块边上，其余情况视为移出。
-      next = corner ? clampToPlot(next, plot) : null;
+    if (next && !grab && !inPlot(room, next.x, next.z)) {
+      // 拖动区域时停在规划范围的边上，其余情况视为移出。
+      next = corner ? clampToPlot(next, room) : null;
     }
     const kept = cursor && next && same(cursor, next) ? cursor : next;
     if (kept === cursor && (kept === null || same(face, this.#state.face))) return;
@@ -296,7 +325,7 @@ export class EditorSession {
     const { plot, snap, corner } = this.#state;
     if (!plot) return;
     const center = vec(plot.x + (plot.width >> 1), layer, plot.z + (plot.depth >> 1));
-    const to = clampToPlot(cursor ? add(cursor, delta) : center, plot);
+    const to = clampToPlot(cursor ? add(cursor, delta) : center, this.#room);
     // 贴面时跟着地面和已有物件起伏，画区域时留在第一个角的高度。
     const y = snap === "layer" ? layer : (corner?.y ?? standingOn(plan, to.x, to.z));
     if (y !== null) this.#set({ cursor: vec(to.x, y, to.z), face: UP });
@@ -305,7 +334,7 @@ export class EditorSession {
   startArea(corner: Vec3): void {
     this.endStroke();
     const { plot } = this.#state;
-    if (!plot || !inPlot(plot, corner.x, corner.z)) return;
+    if (!plot || !inPlot(this.#room, corner.x, corner.z)) return;
     this.#set({ corner, cursor: corner, face: UP, notice: null });
   }
 
@@ -338,7 +367,7 @@ export class EditorSession {
       const step = (k: "x" | "y" | "z") =>
         stroke.at[k] + Math.round(from[k] + (delta[k] * i) / count) * stroke.size[k];
       const at = vec(step("x"), step("y"), step("z"));
-      if (!inPlot(plot, at.x, at.z)) continue;
+      if (!inPlot(this.#room, at.x, at.z)) continue;
       if (tool === "erase") {
         const piece = plan.pieceAt(at);
         if (piece && this.visible(piece) && this.#quietly([piece.id], [])) stroke.steps++;
@@ -362,7 +391,7 @@ export class EditorSession {
     if (stroke.steps > 1) plan.squash(stroke.steps);
     if (reposition && stroke.steps > 0 && tool === "place") {
       const { cell } = stroke;
-      this.#set({ cursor: plot && inPlot(plot, cell.x, cell.z) ? cell : null });
+      this.#set({ cursor: plot && inPlot(this.#room, cell.x, cell.z) ? cell : null });
       this.#rest();
     }
   }
@@ -589,8 +618,7 @@ export class EditorSession {
   }
   /** 拖动途中的一步：能放就放，不能放就算了，不提示。 */
   #quietly(remove: readonly number[], drafts: readonly Draft[]): boolean {
-    const { plan, plot } = this.#state;
-    if (plot && drafts.some((d) => !plotHolds(plot, plan.boxOf(d)))) return false;
+    const { plan } = this.#state;
     const { change } = plan.commit(remove, drafts);
     if (!change) return false;
     this.#after = [];
@@ -665,8 +693,8 @@ export class EditorSession {
   #set(patch: Partial<SessionState>): void {
     const before = this.#state;
     let next = { ...before, ...patch };
-    // 搬动结束或取消后，停在地块外的光标必须收口，避免违背“非搬动时光标在地块内”。
-    if (next.cursor && next.plot && !next.grab && !inPlot(next.plot, next.cursor.x, next.cursor.z)) {
+    // 搬动结束或取消后，停在规划范围外的光标必须收口，避免违背“非搬动时光标在范围内”。
+    if (next.cursor && !next.grab && !inPlot(roomOf(next.plan), next.cursor.x, next.cursor.z)) {
       next = { ...next, cursor: null };
     }
     if (PREVIEW_INPUTS.some((k) => next[k] !== before[k])) {
@@ -729,11 +757,7 @@ export class EditorSession {
       const at = seat(cursor, face, placeable.boundsByRotation[rotation]);
       const draft = { placeableId: placeable.id, at, rotation };
       const box = plan.boxOf(draft);
-      const problems = plan.check([draft]);
-      if (problems.length === 0 && !plotHolds(plot, box)) {
-        problems.push(...problem("out_of_bounds", "超出当前地块，可以先移动地块"));
-      }
-      return { kind: "place", box, drafts: [draft], problems };
+      return { kind: "place", box, drafts: [draft], problems: plan.check([draft]) };
     }
     const flat = boxBetween(corner, cursor);
     const height = placeable.boundsByRotation[rotation].y * s.repeat;
@@ -765,6 +789,8 @@ export function planOn(catalog: Catalog, { size, terrain }: Field, limits = DEFA
   return new Plan(catalog, bounds, [], terrain.origin ?? undefined, limits, terrain);
 }
 
+/** 整个规划范围。放置、光标都以它为界，不再限在镜头附近那一块里。 */
+const roomOf = ({ bounds: { min, size } }: Plan): Plot => ({ x: min.x, z: min.z, width: size.x, depth: size.z });
 const clampToPlot = (cell: Vec3, plot: Plot): Vec3 =>
   vec(
     Math.min(plot.x + plot.width - 1, Math.max(plot.x, cell.x)),

@@ -3,6 +3,7 @@ import { vi } from "vitest";
 import { type Box, EditorSession, type Plan, type Vec3, vec } from "../src/core";
 import type { Insets } from "../src/render/CameraRig";
 import { IslandView } from "../src/render/IslandView";
+import type { QualityChoice } from "../src/render/Quality";
 import { fakeBrowser } from "./fakeBrowser";
 import { sampleCatalog } from "./helpers";
 
@@ -30,6 +31,8 @@ export function open(
     readonly size?: { readonly width: number; readonly height: number };
     /** 第一帧之前就是夜里。 */
     readonly night?: boolean;
+    /** 画质，不写为自动。 */
+    readonly quality?: QualityChoice;
   } = {},
 ) {
   const browser = fakeBrowser(options);
@@ -38,7 +41,7 @@ export function open(
   Object.defineProperty(host, "clientWidth", { get: () => size.width });
   Object.defineProperty(host, "clientHeight", { get: () => size.height });
   const adding = vi.spyOn(Object3D.prototype, "add");
-  const view = new IslandView(host, session);
+  const view = new IslandView(host, session, options.quality ? { quality: options.quality } : {});
   // 缩略图另有一个场景，里面只有灯。
   const scene = adding.mock.contexts.find(
     (o): o is Scene => o instanceof Scene && o.children.some((child) => child instanceof Group),
@@ -88,8 +91,8 @@ export function open(
       send("pointerdown", at, { button: 0 });
       send("pointerup", at, { button: 0 });
     },
-    wheel: ({ x, y }: Pixel, deltaY: number) =>
-      canvas.dispatchEvent(new WheelEvent("wheel", { clientX: x, clientY: y, deltaY, cancelable: true })),
+    wheel: ({ x, y }: Pixel, deltaY: number, init: WheelEventInit = {}) =>
+      canvas.dispatchEvent(new WheelEvent("wheel", { clientX: x, clientY: y, deltaY, cancelable: true, ...init })),
     pixels,
     pixel: (at: Vec3) => pixels([at])[0]!,
     /** 格子顶面或地面中心的像素。 */

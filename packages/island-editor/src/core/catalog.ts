@@ -86,3 +86,5 @@ export function nextRotation(p: Placeable, rotation: Rotation, direction: 1 | -1
 }
 
 export const isUnit = (p: Placeable): boolean => p.size.x === 1 && p.size.y === 1 && p.size.z === 1;
+/** 是不是方块。目录里方块的分类不止一种写法，以“方块”结尾的都算（方块、自然方块）。 */
+export const isBlock = (p: Pick<Placeable, "category">): boolean => p.category.endsWith("方块");

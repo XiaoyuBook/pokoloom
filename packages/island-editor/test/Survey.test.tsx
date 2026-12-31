@@ -50,14 +50,14 @@ describe("勘测状态的图例", () => {
     expect(container.textContent).toContain("带条纹的是未知，带叉的是矛盾");
   });
 
-  it("“下一处矛盾”带到有矛盾格的地块，图例改成只算这一块", async () => {
+  it("“下一处矛盾”带到有矛盾格的地方，图例改成只算这附近", async () => {
     const session = EditorSession.field(sampleCatalog, readIslandMap(source));
     await mount(session);
     const next = [...legend()!.querySelectorAll("button")].find((b) => b.textContent === "下一处矛盾")!;
     await act(async () => next.click());
     const first = session.state.plot!;
     expect(first).not.toBeNull();
-    expect(legend()!.textContent).toContain("这块地");
+    expect(legend()!.textContent).toContain("这附近");
     expect(legend()!.textContent).toMatch(/矛盾 [1-9]\d* 格/);
     await act(async () => next.click());
     expect(session.state.plot).not.toBeNull();

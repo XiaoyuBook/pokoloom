@@ -342,7 +342,7 @@ describe("动画", () => {
         expect(pending()).toBe(0);
         closeAll();
       }),
-      { numRuns: 20, examples: [[16, 10], [260, 10], [900, 10]] },
+      { numRuns: 20, examples: [[16, 10], [260, 10], [900, 10], [5, 0]] },
     );
   });
 

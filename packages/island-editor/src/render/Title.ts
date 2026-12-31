@@ -102,11 +102,15 @@ export class Title {
     return () => void this.#watchers.delete(listener);
   }
 
-  /** `ratio` 是每个网页像素画几个像素。 */
+  /** 画面有多大、此刻每个网页像素画几个像素。着色器靠它找到岛名印在哪里，画面的清晰度一变就要告诉它。 */
+  fit(size: { readonly width: number; readonly height: number }, ratio: number): void {
+    this.#stage.screen.value.set(size.width * ratio, size.height * ratio, ratio);
+  }
+
+  /** `ratio` 是字画得多清晰：每个网页像素几个像素。 */
   draw(name: string, size: { readonly width: number; readonly height: number }, ratio: number, font: string): void {
     this.#name = name;
-    const { inkMap, inkBox, screen } = this.#stage;
-    screen.value.set(size.width * ratio, size.height * ratio, ratio);
+    const { inkMap, inkBox } = this.#stage;
     const canvas = document.createElement("canvas");
     const context = canvas.getContext("2d")!;
     const face = (px: number) => `700 ${px}px ${font}`;

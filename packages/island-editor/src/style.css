@@ -650,6 +650,32 @@
   --_halo: var(--_yellow);
   color: var(--_on-spot);
 }
+/* 透明的选单盖满整个按钮，点哪里都打得开。 */
+.pl-view-choice {
+  position: relative;
+}
+.pl-view-choice > span {
+  white-space: nowrap;
+}
+.pl-view-choice select {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  appearance: none;
+  border: 0;
+  opacity: 0;
+  font-size: 13px;
+  cursor: pointer;
+}
+.pl-view-choice:focus-within {
+  --_halo: var(--_yellow);
+  color: var(--_on-spot);
+}
+.pl-view-choice option {
+  background: var(--_surface);
+  color: var(--_text);
+}
 .pl-layers {
   display: flex;
   flex: 0 1 auto;
@@ -1131,20 +1157,6 @@
 .pl-place:is(:hover, :focus-visible) .pl-built .pl-face {
   --_face: var(--_yellow);
   color: var(--_on-spot);
-}
-.pl-hop {
-  display: grid;
-  place-items: center;
-  width: 44px;
-  height: 44px;
-  transform: translate(-50%, -50%);
-}
-.pl-hop:hover {
-  --_halo: var(--_yellow);
-  color: var(--_on-spot);
-}
-.pl-hop .pl-icon {
-  rotate: var(--pl-turn, 0);
 }
 .pl-problem {
   width: max-content;

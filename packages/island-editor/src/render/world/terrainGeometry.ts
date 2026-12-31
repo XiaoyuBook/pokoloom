@@ -1,5 +1,5 @@
 import { BufferAttribute, BufferGeometry } from "three";
-import { SURFACE, type Terrain } from "../../core";
+import type { Terrain } from "../../core";
 
 /** 方块外露棱边的圆角半径。 */
 export const BEVEL = 0.09;
@@ -13,13 +13,16 @@ const SHADE = [132, 178, 218, 255] as const;
 class Vertices {
   position = new Float32Array(3 * 4096);
   normal = new Int8Array(4 * 4096);
-  /** 依次为列的材质、列的高度、边角的明暗、洼地的明暗。 */
+  /**
+   * 第二项是列的高度，第三项是边角的明暗，第四项是不是切口（0 是，255 不是），第一项不用。
+   * 地表种类和洼地的明暗按列记在地面图里，同高的面因此可以合并。
+   */
   cell = new Uint8Array(4 * 4096);
   index = new Uint32Array(6 * 4096);
   count = 0;
   indices = 0;
-  surface = 0;
   top = 0;
+  sliced = false;
 
   vertex(
     x: number,
@@ -29,7 +32,6 @@ class Vertices {
     ny: number,
     nz: number,
     shade: number,
-    valley: number,
   ): number {
     const at = this.count++;
     if (at * 3 === this.position.length) {
@@ -43,10 +45,10 @@ class Vertices {
     this.normal[at * 4] = nx * 127;
     this.normal[at * 4 + 1] = ny * 127;
     this.normal[at * 4 + 2] = nz * 127;
-    this.cell[at * 4] = this.surface;
+    this.cell[at * 4] = 0;
     this.cell[at * 4 + 1] = this.top;
     this.cell[at * 4 + 2] = shade;
-    this.cell[at * 4 + 3] = valley;
+    this.cell[at * 4 + 3] = this.sliced ? 0 : 255;
     return at;
   }
   triangle(a: number, b: number, c: number): void {
@@ -88,7 +90,7 @@ export const PLAIN_COLUMNS = 40_000;
 
 /**
  * 把地形切成若干块，每块一个几何体，便于剔除画面外的部分。
- * `plain` 为真时每列只画一个顶面、每个外露的侧面只画一个面，不做圆角。
+ * `plain` 为真时不做圆角，相连的同高的顶面合成一个面，侧面也一样。
  */
 export function terrainGeometries(
   terrain: Terrain,
@@ -111,14 +113,14 @@ export function terrainGeometries(
 export function cutGeometry(terrain: Terrain, level: number): BufferGeometry | null {
   const out = new Vertices();
   const { width, depth, ground } = terrain;
-  out.surface = SURFACE.rock;
+  out.sliced = true;
   out.top = level;
   for (let z = 0; z < depth; z++) {
     for (let x = 0; x < width; x++) {
       if (ground[z * width + x]! <= level) continue;
       const from = x;
       while (x + 1 < width && ground[z * width + x + 1]! > level) x++;
-      const v = (px: number, pz: number) => out.vertex(px, level, pz, 0, 1, 0, 255, 255);
+      const v = (px: number, pz: number) => out.vertex(px, level, pz, 0, 1, 0, 255);
       out.quad(v(from, z), v(from, z + 1), v(x + 1, z + 1), v(x + 1, z));
     }
   }
@@ -135,18 +137,16 @@ const SIDES = [
 
 class Mesher {
   #out = new Vertices();
-  readonly #valley: Uint8Array;
 
   constructor(
     readonly terrain: Terrain,
     readonly plain = false,
-  ) {
-    this.#valley = valleys(terrain);
-  }
+  ) {}
 
   chunk(x0: number, z0: number, x1: number, z1: number): BufferGeometry | null {
     this.#out = new Vertices();
-    this.#tiles(x0, z0, x1, z1);
+    if (this.plain) this.#merged(x0, z0, x1, z1);
+    else this.#tiles(x0, z0, x1, z1);
     return this.#out.count > 0 ? this.#out.build() : null;
   }
 
@@ -170,14 +170,10 @@ class Mesher {
 
   #uniform(x0: number, z0: number, x1: number, z1: number): boolean {
     const { terrain: t } = this;
-    const at = z0 * t.width + x0;
-    const [height, surface] = [t.ground[at]!, t.surface[at]!];
+    const height = t.ground[z0 * t.width + x0]!;
     for (let z = z0 - 1; z <= z1; z++) {
       for (let x = x0 - 1; x <= x1; x++) {
         if (t.height(x, z) !== height) return false;
-        if (x < x0 || z < z0 || x === x1 || z === z1) continue;
-        const i = z * t.width + x;
-        if (t.surface[i] !== surface || this.#valley[i] !== 255) return false;
       }
     }
     return true;
@@ -185,16 +181,13 @@ class Mesher {
 
   #begin(x: number, z: number): number {
     const { terrain: t } = this;
-    const i = z * t.width + x;
-    this.#out.surface = t.surface[i]!;
-    return (this.#out.top = t.ground[i]!);
+    return (this.#out.top = t.ground[z * t.width + x]!);
   }
 
   #flat(x0: number, z0: number, x1: number, z1: number): void {
     const y = this.#begin(x0, z0);
-    if (this.#sunken(y)) return;
     const out = this.#out;
-    const v = (x: number, z: number) => out.vertex(x, y, z, 0, 1, 0, 255, 255);
+    const v = (x: number, z: number) => out.vertex(x, y, z, 0, 1, 0, 255);
     out.quad(
       v(x0 - LAP, z0 - LAP),
       v(x0 - LAP, z1 + LAP),
@@ -203,42 +196,71 @@ class Mesher {
     );
   }
 
-  /** 深水里看不到海底，不必画。 */
-  #sunken(height: number): boolean {
-    return this.terrain.sea - height >= 4;
-  }
-
   #column(x: number, z: number): void {
     const { terrain: t } = this;
     const y = this.#begin(x, z);
-    if (this.plain) return this.#block(x, y, z);
-    if (!this.#sunken(y)) this.#cap(x, y, z);
+    this.#cap(x, y, z);
     for (const [dx, dz] of SIDES) {
       const below = t.height(x + dx, z + dz);
-      for (let level = Math.max(below, t.sea - 4); level < y; level++) {
+      for (let level = below; level < y; level++) {
         this.#wall(x, level, z, dx, dz, below, y);
       }
     }
   }
 
-  /** 不做圆角的一列：一个顶面，每个外露的侧面从上到下一个面。 */
-  #block(x: number, y: number, z: number): void {
+  /** 不做圆角的一块：顶面合成尽量大的矩形，侧面沿墙连成长条。 */
+  #merged(x0: number, z0: number, x1: number, z1: number): void {
     const { terrain: t } = this;
     const out = this.#out;
-    const valley = this.#valley[z * t.width + x]!;
-    if (!this.#sunken(y)) {
-      const v = (px: number, pz: number) => out.vertex(px, y, pz, 0, 1, 0, 255, valley);
-      out.quad(v(x, z), v(x, z + 1), v(x + 1, z + 1), v(x + 1, z));
+    const alike = (x: number, z: number, i: number) => t.ground[z * t.width + x] === t.ground[i];
+    const wide = x1 - x0;
+    const done = new Uint8Array(wide * (z1 - z0));
+    for (let z = z0; z < z1; z++) {
+      for (let x = x0; x < x1; x++) {
+        if (done[(z - z0) * wide + x - x0]) continue;
+        const i = z * t.width + x;
+        const free = (cx: number, cz: number) => !done[(cz - z0) * wide + cx - x0] && alike(cx, cz, i);
+        let [ex, ez] = [x + 1, z + 1];
+        while (ex < x1 && free(ex, z)) ex++;
+        const row = (cz: number) => {
+          for (let cx = x; cx < ex; cx++) if (!free(cx, cz)) return false;
+          return true;
+        };
+        while (ez < z1 && row(ez)) ez++;
+        for (let cz = z; cz < ez; cz++) done.fill(1, (cz - z0) * wide + x - x0, (cz - z0) * wide + ex - x0);
+        const y = this.#begin(x, z);
+        const v = (px: number, pz: number) => out.vertex(px, y, pz, 0, 1, 0, 255);
+        out.quad(v(x - LAP, z - LAP), v(x - LAP, ez + LAP), v(ex + LAP, ez + LAP), v(ex + LAP, z - LAP));
+      }
     }
     for (const [dx, dz] of SIDES) {
-      const low = Math.max(t.height(x + dx, z + dz), t.sea - 4);
-      if (low >= y) continue;
-      const [rx, rz] = [dz, -dx];
-      const [ox, oz] = [x + 0.5 + dx / 2 - rx / 2, z + 0.5 + dz / 2 - rz / 2];
-      // 墙脚略暗，看得出高低。
-      const v = (u: number, py: number, shade: number) =>
-        out.vertex(ox + rx * u, py, oz + rz * u, dx, 0, dz, shade, valley);
-      out.quad(v(0, low, SHADE[1]), v(1, low, SHADE[1]), v(1, y, 255), v(0, y, 255));
+      // 墙沿 x 或 z 延伸。
+      const [ax, az] = [Math.abs(dz), Math.abs(dx)];
+      const low = (x: number, z: number) => t.height(x + dx, z + dz);
+      const starts = (x: number, z: number) => {
+        const [px, pz] = [x - ax, z - az];
+        if (px < x0 || pz < z0) return true;
+        return !alike(px, pz, z * t.width + x) || low(px, pz) !== low(x, z);
+      };
+      for (let z = z0; z < z1; z++) {
+        for (let x = x0; x < x1; x++) {
+          const foot = low(x, z);
+          if (foot >= t.ground[z * t.width + x]! || !starts(x, z)) continue;
+          let n = 1;
+          while (x + ax * n < x1 && z + az * n < z1 && !starts(x + ax * n, z + az * n)) n++;
+          const y = this.#begin(x, z);
+          const [rx, rz] = [dz, -dx];
+          // 从外面看过去，左端在延伸方向的起点还是终点。
+          const from = rx + rz > 0 ? 0 : n;
+          const ox = x + (dx > 0 ? 1 : 0) + ax * from;
+          const oz = z + (dz > 0 ? 1 : 0) + az * from;
+          // 墙脚略暗，看得出高低。
+          const v = (u: number, py: number, shade: number) =>
+            out.vertex(ox + rx * u, py, oz + rz * u, dx, 0, dz, shade);
+          const [l, r] = [-LAP, n + LAP];
+          out.quad(v(l, foot, SHADE[1]), v(r, foot, SHADE[1]), v(r, y, 255), v(l, y, 255));
+        }
+      }
     }
   }
 
@@ -252,16 +274,10 @@ class Mesher {
       corner(higher(sx, 0), higher(0, sz), higher(sx, sz));
     // 西北、东北、西南、东南四个角。
     const light = [shade(-1, -1), shade(1, -1), shade(-1, 1), shade(1, 1)] as const;
-    const deep = [
-      this.#valleyAt(x, z),
-      this.#valleyAt(x + 1, z),
-      this.#valleyAt(x, z + 1),
-      this.#valleyAt(x + 1, z + 1),
-    ] as const;
     const mix = (c: readonly [number, number, number, number], u: number, v: number) =>
       (c[0] * (1 - u) + c[1] * u) * (1 - v) + (c[2] * (1 - u) + c[3] * u) * v;
     const v = (u: number, w: number, drop: number, nx: number, ny: number, nz: number) =>
-      out.vertex(x + u, y - drop, z + w, nx, ny, nz, mix(light, u, w), mix(deep, u, w));
+      out.vertex(x + u, y - drop, z + w, nx, ny, nz, mix(light, u, w));
 
     const open = { n: lower(0, -1), s: lower(0, 1), w: lower(-1, 0), e: lower(1, 0) };
     const notch = [lower(-1, -1), lower(1, -1), lower(-1, 1), lower(1, 1)] as const;
@@ -353,10 +369,9 @@ class Mesher {
       tl: corner(false, left > level, left > level + 1),
       tr: corner(false, ahead > level, ahead > level + 1),
     };
-    const valley = this.#valleyAt(x + (dx > 0 ? 1 : 0), z + (dz > 0 ? 1 : 0));
     const [ox, oz] = [x + 0.5 + dx / 2 - rx / 2, z + 0.5 + dz / 2 - rz / 2];
     const v = (u: number, y: number, s: number) =>
-      out.vertex(ox + rx * u, y, oz + rz * u, dx, 0, dz, s, valley);
+      out.vertex(ox + rx * u, y, oz + rz * u, dx, 0, dz, s);
     const [u0, u1] = [openLeft ? r : -LAP, openRight ? 1 - r : 1 + LAP];
     const [bl, br, tr, tl] = [
       v(u0, y0, shade.bl),
@@ -370,56 +385,20 @@ class Mesher {
     // 竖棱的圆角，由它左边的那个面负责画。
     const [cx, cz] = [ox + rx, oz + rz];
     const edge = (y: number, s: number) =>
-      out.vertex(cx - dx * r, y, cz - dz * r, rx, 0, rz, s, valley);
+      out.vertex(cx - dx * r, y, cz - dz * r, rx, 0, rz, s);
     const base = Math.max(below, right);
     const low = level === base ? level : y0;
     const [p, q] = [v(1 - r, low, shade.br), edge(low, shade.br)];
     out.quad(p, q, edge(y1, shade.tr), v(1 - r, y1, shade.tr));
     if (level === base) {
       // 圆角让出的一小块地面。
-      const up = (px: number, pz: number) => out.vertex(px, level, pz, 0, 1, 0, shade.br, valley);
+      const up = (px: number, pz: number) => out.vertex(px, level, pz, 0, 1, 0, shade.br);
       out.triangle(up(cx, cz), up(cx - dx * r, cz - dz * r), up(cx - rx * r, cz - rz * r));
     }
   }
 
-  #valleyAt(x: number, z: number): number {
-    const { width, depth } = this.terrain;
-    const at = (cx: number, cz: number) =>
-      this.#valley[
-        Math.min(depth - 1, Math.max(0, cz)) * width + Math.min(width - 1, Math.max(0, cx))
-      ]!;
-    return (at(x, z) + at(x - 1, z) + at(x, z - 1) + at(x - 1, z - 1)) / 4;
-  }
 }
 
 function corner(a: boolean, b: boolean, diagonal: boolean): number {
   return a && b ? SHADE[0] : SHADE[(3 - Number(a) - Number(b) - Number(diagonal)) as 0 | 1 | 2 | 3];
-}
-
-/** 四周比自己高得越多，天光越少。255 为完全敞开。 */
-function valleys(terrain: Terrain): Uint8Array {
-  const { width: w, depth: d, ground, peak } = terrain;
-  const out = new Uint8Array(w * d).fill(255);
-  if (peak === 0) return out;
-  const reach = 4;
-  const blur = (from: ArrayLike<number>, along: number, count: number, across: number, lines: number) => {
-    const to = new Float32Array(w * d);
-    for (let line = 0; line < lines; line++) {
-      const start = line * across;
-      let sum = 0;
-      const at = (i: number) => from[start + Math.min(count - 1, Math.max(0, i)) * along]!;
-      for (let i = -reach; i <= reach; i++) sum += at(i);
-      for (let i = 0; i < count; i++) {
-        to[start + i * along] = sum / (reach * 2 + 1);
-        sum += at(i + reach + 1) - at(i - reach);
-      }
-    }
-    return to;
-  };
-  const mean = blur(blur(ground, 1, w, w, d), w, d, 1, w);
-  for (let i = 0; i < out.length; i++) {
-    const depth = Math.max(0, mean[i]! - ground[i]! - 0.4);
-    out[i] = Math.round(255 * (1 - 0.42 * (1 - Math.exp(-depth / 3.2))));
-  }
-  return out;
 }

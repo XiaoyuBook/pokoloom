@@ -13,11 +13,15 @@ const COLORS = {
   zenith: ["#4fb2ec", "#0a1738"],
   middle: ["#a4daf4", "#1b3a70"],
   haze: ["#dff1f6", "#24457a"],
-  /** 海水由浅到深、很远的地方，以及浪花。 */
-  shallow: ["#aaf0dd", "#2f8f9e"],
-  water: ["#62d6da", "#1f6d90"],
-  deep: ["#3fa6da", "#123f74"],
-  far: ["#86cdec", "#16396b"],
+  /** 水面薄薄一层的颜色，由浅到深。 */
+  shallow: ["#b6f3e4", "#2f8f9e"],
+  water: ["#56cde0", "#1f6d90"],
+  /** 盖在水下东西上的颜色，由浅到深。地图以外的海就是深的那个。 */
+  shoal: ["#7fe3dc", "#1f6d90"],
+  deep: ["#2f9fd6", "#123f74"],
+  /** 整座岛在海里时，远处往什么颜色里隐，见 `SeaLook.veil`。 */
+  murk: ["#58b4e4", "#1a4a80"],
+  /** 浪花。 */
   foam: ["#ffffff", "#a9c9ec"],
   cloud: ["#ffffff", "#5f7bb0"],
   cloudGlow: ["#cfe6f2", "#24386b"],
