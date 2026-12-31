@@ -378,6 +378,35 @@ describe("互换", () => {
     expect(screen.getByText("还没放东西")).toBeTruthy();
   });
 
+  // 反例：用鼠标点「手柄」打开浮窗后焦点还在那个按钮上，操作主机时按到没有键位的空格或回车，
+  // 浏览器当成在按这个按钮，浮窗被关掉。别的按钮、票签也一样。
+  it("键盘归主机时，漏到主窗口的空格、回车不按动拿着焦点的按钮；还回来照旧", async () => {
+    const backend = await boot({ linked: true });
+    const device = ticket("device");
+    act(() => device.focus());
+    await backend.pushPad({ open: true, grab: "keys" });
+    for (const press of ["{Enter}", " "]) {
+      await userEvent.keyboard(press);
+      expect(expanded(), press).toEqual([]);
+      expect(document.activeElement, press).toBe(device);
+    }
+    // 「手柄」按钮也一样：点它打开浮窗以后焦点就留在它上面。
+    const pad = document.querySelector<HTMLButtonElement>(".pl-app-pad")!;
+    act(() => pad.focus());
+    await userEvent.keyboard(" {Enter}");
+    expect(backend.sent("pad_close")).toEqual([]);
+    act(() => device.focus());
+    // 系统快捷键是留给电脑的，不拦。
+    const passed = vi.fn();
+    document.addEventListener("keydown", passed);
+    await userEvent.keyboard("{Control>}c{/Control}");
+    document.removeEventListener("keydown", passed);
+    expect(passed.mock.calls.some(([event]) => (event as KeyboardEvent).key === "c")).toBe(true);
+    await backend.pushPad({ grab: "paused" });
+    await userEvent.keyboard("{Enter}");
+    expect(expanded()).toEqual(["device"]);
+  });
+
   it("小图占着右上角多大一块，告诉了编辑器；收起来就只占一条边", async () => {
     await boot({ live: true });
     const stage = document.querySelector<HTMLElement>(".pl-app-stage")!;
@@ -791,6 +820,17 @@ describe("急停", () => {
     expect(rest).toEqual([]);
     expect(result!.textContent).toContain("固件已处理松键");
     expect(result!.closest("[inert]")).toBeNull();
+  });
+
+  // 漏过来的键一律不起作用，急停是唯一的例外。
+  it.each(["{Enter}", " "])("键盘归主机时，焦点在急停上按 %s 照样停", async (press) => {
+    const backend = await boot({ live: true, linked: true });
+    await backend.pushPad({ open: true, grab: "keys" });
+    act(() => (document.activeElement as HTMLElement).blur());
+    await userEvent.tab();
+    expect(document.activeElement).toBe(stop());
+    await userEvent.keyboard(press);
+    expect(backend.sent("gamepad_end")).toEqual([{ emergency: true }]);
   });
 
   it("上次的内容还没读完，急停已经能用", async () => {

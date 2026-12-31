@@ -213,7 +213,10 @@ interface Shortcuts {
   onSwap: () => void;
   onClosePad: () => void;
 }
-/** 键盘在电脑这边时 F 互换。浮窗开着、键盘又在电脑这边时，Esc 关掉浮窗；先轮到打开的信纸。 */
+/**
+ * 键盘在电脑这边时 F 互换；在主机那边时，漏过来的键一律不起作用。
+ * 浮窗开着、键盘又在电脑这边时，Esc 关掉浮窗；先轮到打开的信纸。
+ */
 function useShortcuts({ asking, reading, padOpen, shortcut, onSwap, onClosePad }: Shortcuts): void {
   useEffect(() => {
     const plain = (event: KeyboardEvent) =>
@@ -231,9 +234,24 @@ function useShortcuts({ asking, reading, padOpen, shortcut, onSwap, onClosePad }
       event.stopPropagation();
       onClosePad();
     };
+    // 键盘归主机时漏过来的键不是按给这个窗口的：不能按动拿着焦点的按钮，也到不了任何控件。
+    // 急停永远够得着：Tab 照常挪焦点，焦点在急停上时什么都不拦；Esc 是急停和出口，也不拦。
+    // 带 Ctrl、Alt、Win 的是留给电脑的系统快捷键，照常放行。
+    // 松开只取消默认动作、仍然传下去：按住移动镜头时键盘归了主机，松手还得让镜头停下来。
+    const onLeak = (event: KeyboardEvent) => {
+      if (shortcut || event.ctrlKey || event.altKey || event.metaKey) return;
+      if (event.key === "Escape" || event.key === "Tab") return;
+      if (event.target instanceof Element && event.target.closest(".pl-app-estop")) return;
+      event.preventDefault();
+      if (event.type === "keydown") event.stopPropagation();
+    };
+    addEventListener("keydown", onLeak, true);
+    addEventListener("keyup", onLeak, true);
     addEventListener("keydown", onSwapKey);
     addEventListener("keydown", onEscape, true);
     return () => {
+      removeEventListener("keydown", onLeak, true);
+      removeEventListener("keyup", onLeak, true);
       removeEventListener("keydown", onSwapKey);
       removeEventListener("keydown", onEscape, true);
     };
