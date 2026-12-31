@@ -752,6 +752,17 @@ impl Session {
         self.check_overdue();
         self.flight.take()
     }
+    /// The owner could begin the outstanding open only `by` later, because
+    /// the system was still giving back the handle it replaces. The budget of
+    /// the open does not pay for that.
+    pub fn open_delayed(&mut self, open_id: u64, by: Duration) {
+        if let Some(flight) = &mut self.flight
+            && flight.id == open_id
+            && flight.step == Step::Open
+        {
+            flight.deadline = flight.deadline.saturating_add(by);
+        }
+    }
     pub fn on_open_result(&mut self, open_id: u64, opened: bool, now: Duration) {
         let Some(Flight { overdue, .. }) = self.land(open_id, true, now) else {
             return;

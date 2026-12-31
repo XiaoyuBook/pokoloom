@@ -8,7 +8,6 @@ use crate::{
         SubmitError,
     },
     policy::{Limits, Pointer, PolicyError, Request, Route, Stick},
-    release,
     serial::{SerialTransport, SystemSerialTransport},
     session::{self, DisconnectCapability, Fault, StopResult},
     status::{Cause, LinkState, LockStatus, Owner, Status},
@@ -31,15 +30,6 @@ use std::{
 /// is stuck inside the operating system and nothing can be confirmed any more.
 const GUARD: Duration = Duration::from_secs(2);
 const CONNECT_GUARD: Duration = Duration::from_secs(10);
-/// How long a result that is already final is held back so that the port can
-/// be reopened the moment it is reported. A handle is normally given back in
-/// well under a millisecond; a system that takes longer (four seconds were
-/// measured on one board) must not delay the result, let alone change it.
-/// Never extends [`GUARD`]: after a stop, whichever ends first applies.
-const RELEASE_GRACE: Duration = Duration::from_millis(250);
-/// How long a new connection waits for the previous one to give the handle of
-/// the same port back, before it reports the port as busy without opening it.
-const RELEASE_GUARD: Duration = Duration::from_secs(8);
 static CONNECTIONS: AtomicU64 = AtomicU64::new(0);
 static STOP_EPOCH: OnceLock<Instant> = OnceLock::new();
 fn stop_stamp() -> u64 {
@@ -152,9 +142,13 @@ pub enum ConnectError {
     /// The worker thread could not be started.
     Thread,
     /// Opening the port or draining its old input failed. No command was sent.
-    /// `ResourceBusy` means an earlier connection of this process still has
-    /// not got the handle of this port back from the system: the port was not
-    /// touched, and a later attempt may succeed.
+    ///
+    /// `ResourceBusy`: this process still holds a handle of this port, most
+    /// likely because the system has not yet given back the one of an earlier
+    /// connection. The port was not touched; a later attempt may succeed.
+    ///
+    /// `Interrupted`: the attempt was stopped through its [`Abort`] before the
+    /// port was opened. The port was not touched.
     Open(io::ErrorKind),
     /// The port was opened but the handshake did not complete.
     Closed(Closed),
@@ -187,8 +181,9 @@ pub enum CloseReason {
 /// one protocol; a user interface shows [`Cause`] from the [`Status`] instead.
 ///
 /// Both fields describe the stop sequence only. Normally the port handle has
-/// been given back when this is reported; if the system is slow with that, it
-/// is reported regardless and a new connection to the same port waits instead.
+/// been given back when this is reported and the port can be opened again at
+/// once. If the system is slow with that, this is reported regardless, and
+/// opening the same port fails with `ResourceBusy` until the handle is back.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct Closed {
     pub reason: CloseReason,
@@ -241,10 +236,10 @@ enum Phase {
 #[derive(Debug)]
 struct Progress {
     phase: Phase,
-    /// The worker's result and when it became final, while the port handle is
-    /// still being given back. It becomes the phase once that is done, or
-    /// once a waiter has run out of patience with the handle.
-    settled: Option<(Closed, u64)>,
+    /// The worker's result, final from the moment its stop sequence is over.
+    /// It becomes the phase when the port handle is back, when the worker has
+    /// waited long enough for that, or when a caller gives up before either.
+    settled: Option<Closed>,
     status: Status,
 }
 #[derive(Debug)]
@@ -323,13 +318,10 @@ impl Shared {
         self.notify(&progress);
     }
     /// The worker has finished and only has the port handle left to give
-    /// back, which no longer affects `closed`.
+    /// back, which no longer affects `closed`. Whoever gives up on the worker
+    /// from here on is told this, not that it does not respond.
     pub fn settle(&self, closed: Closed) {
-        let mut progress = self.progress();
-        if progress.settled.is_none() && !matches!(progress.phase, Phase::Closed(_)) {
-            progress.settled = Some((closed, stop_stamp()));
-            self.notify(&progress);
-        }
+        self.progress().settled.get_or_insert(closed);
     }
     /// The first report wins, so repeated stops always see the same result.
     pub fn close(&self, closed: Closed) -> Closed {
@@ -352,8 +344,6 @@ impl Shared {
     }
     /// Wait until `poll` answers. Returns `None` after `timeout`. Once a stop
     /// is raised by anyone, a worker that does not finish in time is given up.
-    /// A worker that has finished but does not get the port handle back is not
-    /// waited for either; its result stands.
     fn wait<T>(&self, timeout: Duration, poll: impl Fn(&Progress) -> Option<T>) -> Option<T> {
         let started = Instant::now();
         let mut progress = self.progress();
@@ -367,18 +357,20 @@ impl Shared {
                 // let an ordinary waiter outlive the bounded stop guard.
                 left = left.min(GUARD);
             }
-            if !matches!(progress.phase, Phase::Closed(_)) {
-                let stopped = self.stop_latch.load(Ordering::Acquire);
-                let settled = progress.settled.map(|(_, at)| at);
-                if let Some(patience) = patience(stop_stamp(), stopped, settled) {
-                    if patience.is_zero() {
-                        drop(progress);
-                        self.give_up();
-                        progress = self.progress();
-                        continue;
-                    }
-                    left = left.min(patience);
+            if self.stop_latch.load(Ordering::Acquire) != 0
+                && !matches!(progress.phase, Phase::Closed(_))
+            {
+                let elapsed = Duration::from_nanos(
+                    stop_stamp().saturating_sub(self.stop_latch.load(Ordering::Acquire)),
+                );
+                let patience = GUARD.saturating_sub(elapsed);
+                if patience.is_zero() {
+                    drop(progress);
+                    self.give_up();
+                    progress = self.progress();
+                    continue;
                 }
+                left = left.min(patience);
             }
             if started.elapsed() >= timeout {
                 return None;
@@ -402,32 +394,18 @@ impl Shared {
         self.request_stop();
         self.wait_closed(GUARD).unwrap_or_else(|| self.give_up())
     }
-    /// Stop waiting for the worker. If it had finished and only the port
-    /// handle is outstanding, its own result is the answer; otherwise nothing
-    /// is known about the release.
+    /// Stop waiting for the worker. If its stop sequence is over and only the
+    /// port handle is outstanding, its own result is the answer; otherwise
+    /// nothing is known about the release.
     fn give_up(&self) -> Closed {
         self.request_stop();
         let progress = self.progress();
-        let closed = progress.settled.map_or(
-            Closed {
-                reason: CloseReason::Unresponsive,
-                release: StopResult::Unconfirmed,
-            },
-            |(closed, _)| closed,
-        );
+        let closed = progress.settled.unwrap_or(Closed {
+            reason: CloseReason::Unresponsive,
+            release: StopResult::Unconfirmed,
+        });
         self.close_in(progress, closed)
     }
-}
-
-/// How much longer a waiter puts up with a connection that has not ended, at
-/// `now` on the scale of [`stop_stamp`]. `stopped` is the stop latch, zero if
-/// no stop was raised; `settled` is when the worker's result became final.
-/// `None` if there is nothing yet to lose patience with.
-fn patience(now: u64, stopped: u64, settled: Option<u64>) -> Option<Duration> {
-    let since = |stamp: u64| Duration::from_nanos(now.saturating_sub(stamp));
-    let worker = (stopped != 0).then(|| GUARD.saturating_sub(since(stopped)));
-    let handle = settled.map(|at| RELEASE_GRACE.saturating_sub(since(at)));
-    worker.into_iter().chain(handle).min()
 }
 
 /// One answer from the worker to one waiting caller.
@@ -469,6 +447,48 @@ impl<T> Reply<T> {
     }
 }
 
+/// Stops a connection attempt that has not returned yet, which no
+/// [`StopHandle`] can reach. Make one, keep a clone, and pass it to
+/// [`InputPort::connect_shared_abortable`].
+///
+/// Once requested, an attempt that has not opened the port never opens it and
+/// never writes a byte: it fails with `ConnectError::Open(Interrupted)`. One
+/// that has opened it stops like any connection, releasing first. The request
+/// is sticky, and after the attempt has succeeded it stops that connection.
+/// Use a new one for every attempt.
+#[derive(Clone, Debug, Default)]
+pub struct Abort(Arc<AbortState>);
+#[derive(Debug, Default)]
+struct AbortState {
+    requested: AtomicBool,
+    attempt: Mutex<Option<Arc<Shared>>>,
+}
+impl Abort {
+    pub fn new() -> Self {
+        Self::default()
+    }
+    /// Returns at once. May be called from any thread, any number of times.
+    pub fn request(&self) {
+        // Raised before looking for the attempt, which looks for this flag
+        // after it has made itself known: neither can miss the other.
+        self.0.requested.store(true, Ordering::SeqCst);
+        if let Some(shared) = &*self.attempt() {
+            shared.request_stop();
+        }
+    }
+    pub fn is_requested(&self) -> bool {
+        self.0.requested.load(Ordering::SeqCst)
+    }
+    fn attempt(&self) -> MutexGuard<'_, Option<Arc<Shared>>> {
+        (self.0.attempt.lock()).unwrap_or_else(PoisonError::into_inner)
+    }
+    /// False if the attempt must not even begin.
+    fn admit(&self, shared: &Arc<Shared>) -> bool {
+        *self.attempt() = Some(shared.clone());
+        !self.is_requested()
+    }
+}
+
 /// Emergency stop for one connection. Bypasses the command channel, may be used
 /// from any thread at any time, and never affects a later connection.
 #[derive(Clone)]
@@ -496,8 +516,6 @@ pub struct InputPort {
 }
 impl InputPort {
     /// Returns only once the device is verified, configured and neutral.
-    /// First waits, bounded, for an earlier connection of this process to
-    /// give the handle of the same port back; so do all ways of connecting.
     pub fn connect(options: ConnectOptions) -> Result<Self, ConnectError> {
         Self::connect_with(options, SystemSerialTransport::new(), SystemClock)
     }
@@ -515,7 +533,7 @@ impl InputPort {
             None,
             transport,
             clock,
-            RELEASE_GUARD,
+            None,
         )
     }
     /// Construction cannot continue with one controller, or after reconnecting.
@@ -536,7 +554,7 @@ impl InputPort {
             Some(true),
             transport,
             clock,
-            RELEASE_GUARD,
+            None,
         )?;
         let grant = ManualGrant(port.shared.clone());
         Ok((port, grant))
@@ -553,20 +571,39 @@ impl InputPort {
         transport: impl SerialTransport,
         clock: impl Clock,
     ) -> Result<(Self, ManualGrant), ConnectError> {
+        Self::connect_shared_within(options, transport, clock, None)
+    }
+    /// Like [`InputPort::connect_shared`], but `abort` can stop the attempt
+    /// while this call is still waiting for it; see [`Abort`].
+    pub fn connect_shared_abortable(
+        options: SharedOptions,
+        abort: &Abort,
+    ) -> Result<(Self, ManualGrant), ConnectError> {
+        let transport = SystemSerialTransport::new();
+        Self::connect_shared_within(options, transport, SystemClock, Some(abort))
+    }
+    /// `transport` must interpret deadlines on `clock`.
+    pub fn connect_shared_abortable_with(
+        options: SharedOptions,
+        transport: impl SerialTransport,
+        clock: impl Clock,
+        abort: &Abort,
+    ) -> Result<(Self, ManualGrant), ConnectError> {
+        Self::connect_shared_within(options, transport, clock, Some(abort))
+    }
+    fn connect_shared_within(
+        options: SharedOptions,
+        transport: impl SerialTransport,
+        clock: impl Clock,
+        abort: Option<&Abort>,
+    ) -> Result<(Self, ManualGrant), ConnectError> {
         let SharedOptions {
             device,
             port,
             automation,
         } = options;
-        let port = Self::launch(
-            device,
-            port,
-            automation,
-            Some(false),
-            transport,
-            clock,
-            RELEASE_GUARD,
-        )?;
+        let manual = Some(false);
+        let port = Self::launch(device, port, automation, manual, transport, clock, abort)?;
         let grant = ManualGrant(port.shared.clone());
         Ok((port, grant))
     }
@@ -577,7 +614,7 @@ impl InputPort {
         manual: Option<bool>,
         transport: impl SerialTransport,
         clock: impl Clock,
-        release_guard: Duration,
+        abort: Option<&Abort>,
     ) -> Result<Self, ConnectError> {
         let route = automation.map(|(route, _)| route);
         let desk = Arc::new(match device {
@@ -598,14 +635,13 @@ impl InputPort {
                 Box::new(EasyCon::new(automation, manual).map_err(ConnectError::Policy)?)
             }
         };
-        // An earlier connection may have reported its result while the system
-        // still had not given its handle back. Opening over that handle would
-        // fail at best, so wait for it, and say so if it does not come back.
-        if !release::wait(&name, release_guard) {
-            return Err(ConnectError::Open(io::ErrorKind::ResourceBusy));
-        }
         let time = Timebase::new(clock);
         let shared = Arc::new(Shared::new(time.clone()));
+        // Stopped before it began: no thread, no port. From here on the stop
+        // reaches the worker, which looks at it before it opens the port.
+        if abort.is_some_and(|abort| !abort.admit(&shared)) {
+            return Err(ConnectError::Open(io::ErrorKind::Interrupted));
+        }
         let (commands, receiver) = mpsc::channel();
         let worker = Worker::new(
             device,
@@ -711,9 +747,7 @@ impl InputPort {
     ///
     /// Bounded by the stop guard. The port can normally be reopened at once.
     /// If the system is slow to give the handle back, the result is reported
-    /// without it; connecting to the same port again then waits for the
-    /// handle, and fails with `ConnectError::Open(ResourceBusy)` rather than
-    /// open the port if it does not come back.
+    /// without it; see [`Closed`].
     pub fn close(self) -> Closed {
         self.shared.stop()
     }
@@ -930,8 +964,9 @@ fn call<T, E: From<Error>>(
         .send(command(answer.waiter()))
         .map_err(|_| Error::Closed)?;
     answer.wait(timeout).unwrap_or_else(|timed_out| {
-        if timed_out {
-            shared.give_up();
+        // The worker may have finished without answering and only be giving
+        // the port handle back: then the connection has ended, nothing hangs.
+        if timed_out && shared.give_up().reason == CloseReason::Unresponsive {
             return Err(Error::Unresponsive.into());
         }
         Err(Error::Closed.into())
@@ -959,7 +994,6 @@ impl From<session::Error> for Error {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{release::Releasing, sim::SimLink};
     use std::sync::Arc;
     const UNRESPONSIVE: Closed = Closed {
         reason: CloseReason::Unresponsive,
@@ -972,25 +1006,16 @@ mod tests {
     fn shared() -> Arc<Shared> {
         Arc::new(Shared::new(Timebase::new(SystemClock)))
     }
+    /// The worker is past its stop sequence and only waits for the handle.
     #[test]
     fn a_settled_result_is_what_giving_up_reports() {
         let shared = shared();
         shared.settle(WRITTEN);
-        assert!(shared.wait_closed(Duration::ZERO).is_none(), "grace first");
+        assert!(shared.wait_closed(Duration::ZERO).is_none(), "not yet");
         assert_eq!(shared.give_up(), WRITTEN);
         // The worker's own report, once the handle is back, changes nothing.
         assert_eq!(shared.close(WRITTEN), WRITTEN);
         assert_eq!(shared.stop(), WRITTEN);
-    }
-    #[test]
-    fn a_settled_result_is_reported_after_the_grace_without_any_stop() {
-        let shared = shared();
-        shared.settle(WRITTEN);
-        let started = Instant::now();
-        let closed = shared.wait_closed(Duration::from_secs(60));
-        assert_eq!(closed, Some(WRITTEN));
-        assert!(started.elapsed() >= RELEASE_GRACE - Duration::from_millis(20));
-        assert!(started.elapsed() < GUARD);
     }
     #[test]
     fn settling_after_the_worker_was_given_up_does_not_rewrite_the_result() {
@@ -1010,66 +1035,36 @@ mod tests {
         shared.settle(fault);
         assert_eq!(shared.stop(), fault);
     }
+    /// A command that is not answered because the worker has finished has met
+    /// the end of the connection, not a hung worker; and one that is not
+    /// answered by a worker that has not finished still has.
     #[test]
-    fn the_grace_never_extends_the_stop_guard() {
-        let at = |time: Duration| time.as_nanos() as u64;
-        let (second, guard, grace) = (Duration::from_secs(1), GUARD, RELEASE_GRACE);
-        let stopped = at(second);
-        // Neither a stop nor a result: an ordinary wait.
-        assert_eq!(patience(at(second * 9), 0, None), None);
-        // A stop alone is the guard as it always was, slow handle or not.
-        assert_eq!(patience(stopped, stopped, None), Some(guard));
-        let late = stopped + at(guard) - 1;
-        assert_eq!(patience(late, stopped, None), Some(Duration::from_nanos(1)));
-        assert_eq!(patience(late + 1, stopped, None), Some(Duration::ZERO));
-        // A result that is final cuts the wait short of the guard.
-        let settled = stopped + at(second / 10);
-        assert_eq!(patience(settled, stopped, Some(settled)), Some(grace));
-        assert_eq!(
-            patience(settled + at(grace), stopped, Some(settled)),
-            Some(Duration::ZERO)
-        );
-        // Settled just before the guard ends: the guard still ends the wait.
-        assert_eq!(
-            patience(late, stopped, Some(late)),
-            Some(Duration::from_nanos(1))
-        );
-        // Without any stop, as after a fault, only the grace applies.
-        assert_eq!(patience(settled, 0, Some(settled)), Some(grace));
-    }
-    /// A handle that never comes back: the next connection to that port says
-    /// so in bounded time and has not touched the port.
-    #[test]
-    fn a_port_whose_handle_is_not_given_back_is_busy_and_untouched() {
-        let name = "port-test-never-released";
-        let launch = |link: &SimLink| {
-            let transport = link.transport();
-            let patience = Duration::from_millis(50);
-            let kind = DeviceKind::TwinJoy;
-            let manual = Some(false);
-            InputPort::launch(
-                kind,
-                name.into(),
-                None,
-                manual,
-                transport,
-                link.clone(),
-                patience,
-            )
+    fn a_call_that_times_out_is_unresponsive_only_if_the_worker_is() {
+        let timeout = Duration::from_millis(10);
+        let ask = |shared: &Arc<Shared>| -> Result<(), Error> {
+            let (commands, _kept) = mpsc::channel();
+            call(shared, &commands, timeout, Command::Acquire)
         };
-        let held = Releasing::begin(name);
-        let link = SimLink::realtime(Duration::from_millis(15));
-        let started = Instant::now();
-        let error = launch(&link).unwrap_err();
-        assert_eq!(error, ConnectError::Open(io::ErrorKind::ResourceBusy));
-        assert!(started.elapsed() < GUARD);
-        assert!(!link.is_open());
-        assert!(link.with_device(|device| device.trace().is_empty()));
-        drop(held);
-        let port = launch(&link).expect("the handle is back");
-        assert!(link.is_open());
-        assert_eq!(port.close().reason, CloseReason::Stopped);
-        assert!(!link.is_open());
+        let finished = shared();
+        finished.settle(WRITTEN);
+        assert_eq!(ask(&finished), Err(Error::Closed));
+        assert_eq!(finished.stop(), WRITTEN);
+        let hung = shared();
+        assert_eq!(ask(&hung), Err(Error::Unresponsive));
+        assert_eq!(hung.stop(), UNRESPONSIVE);
+    }
+    #[test]
+    fn an_abort_reaches_an_attempt_whichever_comes_first() {
+        let early = Abort::new();
+        early.request();
+        let attempt = shared();
+        assert!(!early.admit(&attempt), "must not begin");
+        let late = Abort::new();
+        let attempt = shared();
+        assert!(late.admit(&attempt));
+        assert!(!attempt.stop_requested());
+        late.request();
+        assert!(attempt.stop_requested() && late.is_requested());
     }
     #[test]
     fn stop_request_is_lock_free_and_first_timestamp_wins() {

@@ -66,6 +66,10 @@ pub(crate) trait Device: Send {
     fn next_io(&mut self, now: Duration) -> Option<Io>;
     fn is_stop_write(&self, id: u64) -> bool;
     fn cancel_unsubmitted_write(&mut self, id: u64) -> bool;
+    /// The outstanding open could only begin `by` later, because the system
+    /// was still giving back the handle it replaces. That time is not the
+    /// open's own. Only a device that opens the port more than once needs it.
+    fn open_delayed(&mut self, _id: u64, _by: Duration) {}
     fn on_open_result(&mut self, id: u64, opened: bool, now: Duration);
     fn on_write_result(&mut self, id: u64, result: WriteResult, now: Duration);
     /// Everything one read returned, possibly nothing. `from` is when it began.

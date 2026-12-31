@@ -16,7 +16,6 @@ pub mod manual;
 mod manual_session;
 pub mod policy;
 pub mod port;
-mod release;
 pub mod session;
 pub mod sim;
 pub mod status;

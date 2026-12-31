@@ -8,19 +8,30 @@ use crate::{
     manual::{ActionError, Capabilities, Desk},
     policy::{Request, Route},
     port::{CloseReason, Closed, Error, Info, Outcome, Receipt, Reply, Shared, Timebase},
-    release::Releasing,
     serial::{SERIAL_TIMEOUT, SerialTransport, WriteCommit},
     status::{LinkState, ManualStatus, Owner, Status},
 };
 use std::{
     io,
     panic::{AssertUnwindSafe, catch_unwind},
-    sync::{Arc, mpsc::Receiver},
+    sync::{
+        Arc,
+        mpsc::{self, Receiver},
+    },
+    thread,
     time::Duration,
 };
 
 /// Upper bound on how long a quiet or chatty line can delay a stop, refresh or release.
 const POLL: Duration = Duration::from_millis(2);
+
+/// How long a result that is already final waits for the port handle, so that
+/// the port can be opened again the moment the result is reported. A handle is
+/// normally back in well under a millisecond, and then nothing waits at all.
+/// The value only has to be long enough for that and short for a person: a
+/// system that takes longer (about four seconds were seen on one board, see
+/// issue 93) costs every close this much and no more.
+const RELEASE_GRACE: Duration = Duration::from_millis(250);
 
 /// After a release the device did not confirm, replies this old belong to nobody.
 const DRAIN: Duration = Duration::from_millis(250);
@@ -66,7 +77,10 @@ pub(crate) struct Worker<T> {
     port: String,
     /// Tag of the handle being read.
     link: u64,
+    /// The port has been open at some time, so something may have been sent.
     opened: bool,
+    /// The transport holds a handle that the system has yet to take back.
+    holding: bool,
     /// Why the port did not open.
     open_error: Option<io::ErrorKind>,
     transport: T,
@@ -109,6 +123,7 @@ impl<T: SerialTransport> Worker<T> {
             port: String::new(),
             link: 0,
             opened: false,
+            holding: false,
             open_error: None,
             transport,
             time,
@@ -146,27 +161,50 @@ impl<T: SerialTransport> Worker<T> {
                 self.drive()
             }));
         }
+        let reason = reason.or(self.fault.map(|fault| match self.open_error {
+            // Otherwise something may have been sent before.
+            Some(kind) if fault == Fault::Open && !self.opened => CloseReason::Open(kind),
+            _ => CloseReason::Fault(fault),
+        }));
+        // Stopped before the port was ever open: nothing was sent, which is
+        // what a port that did not open means.
+        let untouched = !self.opened && self.shared.stop_requested();
+        let untouched = untouched.then_some(CloseReason::Open(io::ErrorKind::Interrupted));
         let closed = Closed {
-            reason: reason
-                .or(self.fault.map(|fault| match self.open_error {
-                    // Otherwise something may have been sent before.
-                    Some(kind) if fault == Fault::Open && !self.opened => CloseReason::Open(kind),
-                    _ => CloseReason::Fault(fault),
-                }))
-                .unwrap_or(CloseReason::Stopped),
+            reason: reason.or(untouched).unwrap_or(CloseReason::Stopped),
             release: self.release.unwrap_or(StopResult::Unconfirmed),
         };
         // Nothing is sent any more, so the result is final here. Giving the
-        // handle back cannot change it, however long the system takes: a
-        // caller who has waited long enough is told this, not that the worker
-        // hangs. Until the handle is back the port name stays taken.
-        let releasing = Releasing::begin(&self.port);
+        // handle back cannot change it, however long the system takes.
         self.shared.settle(closed);
-        let _ = catch_unwind(AssertUnwindSafe(|| self.transport.close()));
-        drop(releasing);
-        // Published after closing, so that a caller normally can reopen the
-        // port at once.
-        self.shared.close(closed);
+        let Self {
+            mut transport,
+            shared,
+            holding,
+            ..
+        } = self;
+        let close = move || {
+            let _ = catch_unwind(AssertUnwindSafe(|| transport.close()));
+            transport
+        };
+        // The system may take seconds over a handle, or never return. Another
+        // thread asks it, so that this one can report without it. If none can
+        // be started, the transport is dropped where it is.
+        let transport = if holding {
+            let (done, back) = mpsc::sync_channel(1);
+            let closer = thread::Builder::new().name("input-port-close".into());
+            let closing = closer.spawn(move || done.send(close()));
+            closing
+                .ok()
+                .and_then(|_| back.recv_timeout(RELEASE_GRACE).ok())
+        } else {
+            Some(close())
+        };
+        // Published after closing whenever the handle came back in time, so
+        // that the caller can reopen the port at once. The transport is
+        // dropped only after that.
+        shared.close(closed);
+        drop(transport);
     }
     /// The previous side has finished, and no reply to it is in transit.
     fn start(&mut self, side: Side) -> bool {
@@ -505,15 +543,33 @@ impl<T: SerialTransport> Worker<T> {
     fn open(&mut self, open: PendingOpen) {
         self.outstanding = Some(Outstanding::Open(open.open_id));
         self.link = open.link;
+        let before = self.time.now();
         self.transport.close();
-        let deadline = self.time.epoch + open.deadline;
-        let opened = self
-            .transport
-            .open(&self.port, open.baud_rate, deadline)
-            .and_then(|()| {
-                let deadline = self.time.instant() + SERIAL_TIMEOUT;
-                self.transport.clear_input(deadline)
-            });
+        // The device budgets the opening. The time the system takes to give
+        // the previous handle back is not part of that.
+        let mut waited = Duration::ZERO;
+        if std::mem::take(&mut self.holding) {
+            waited = self.time.now().saturating_sub(before);
+            self.device.open_delayed(open.open_id, waited);
+        }
+        let deadline = self.time.epoch + open.deadline.saturating_add(waited);
+        // Nothing has been sent on this connection, so there is nothing to
+        // release: once stopped, it does not touch the port at all. Looked at
+        // last, with nothing left to do before the system is asked.
+        if !self.opened && self.shared.stop_requested() {
+            self.outstanding = None;
+            let now = self.time.now();
+            self.device.on_open_result(open.open_id, false, now);
+            return self.drain_events();
+        }
+        // Set first: if the call does not return here, a handle may exist.
+        self.holding = true;
+        let opening = self.transport.open(&self.port, open.baud_rate, deadline);
+        self.holding = opening.is_ok();
+        let opened = opening.and_then(|()| {
+            let deadline = self.time.instant() + SERIAL_TIMEOUT;
+            self.transport.clear_input(deadline)
+        });
         self.outstanding = None;
         match &opened {
             Ok(()) => self.opened = true,
