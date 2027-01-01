@@ -636,3 +636,20 @@ fn the_plan_is_refused_when_the_character_would_leave_the_measured_height() {
             .contains("转过朝向")
     );
 }
+
+/// 第四轮评审必改 1：示例场地高台边上的两格宽墙，计划要悬在低两层的草地上方、身子超出那里
+/// 看清的层数。界面问到的答复是拒绝，并说出是哪一格。
+#[test]
+fn the_plan_is_refused_when_the_character_would_hover_too_high_over_lower_ground() {
+    let (_dir, mine) = measured();
+    for tall in [4, 5] {
+        let mut placement: Value =
+            serde_json::from_str(&placed_at(-17, 56, Some(solid(2, tall, 1)))).unwrap();
+        placement["at"]["ground"] = 5.into();
+        let why = reason(mine.plan(&placement.to_string()));
+        assert!(
+            why.contains("东 -17 南 55") && why.contains("第 6 层") && why.contains("5 层"),
+            "{why}"
+        );
+    }
+}
