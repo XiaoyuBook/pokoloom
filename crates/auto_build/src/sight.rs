@@ -3,6 +3,7 @@
 //! 数字和文字的样子不随仓库发布，由程序在本机现场学习并存入本地配置，见 [`Memory`]。
 
 use crate::air::Size;
+use crate::target::Need;
 use std::collections::{BTreeMap, BTreeSet};
 use video_hub::RawFrame;
 use vision_ops::pixel::{ImageView, PixelFormat, Plane, Rect, RgbaImage};
@@ -151,6 +152,12 @@ impl Shot {
     /// 飘浮持方块时，提示行里“摆放数量”后面的数字。
     pub fn size_glyph(&self) -> Mask {
         self.mask(rect(986, 1024, 32, 32), Ink::Pure)
+    }
+
+    /// 飘浮手持方块并按住 ZL 时，提示行末尾的“更改模式：××”。写的是按下后会切到的模式，
+    /// 因此普通放置时显示“替换”，替换模式下显示别的字。松开 ZL 时整行排版不同，对不上。
+    pub fn mode_text(&self) -> Mask {
+        self.mask(rect(1040, 1022, 210, 36), Ink::Pure)
     }
 
     pub fn dialog(&self) -> Mask {
@@ -600,6 +607,9 @@ const BLANK: u8 = 10;
 const SAME_DIGIT: f32 = 1.1;
 const DIGIT_LEAD: f32 = 0.15;
 const SAME_TEXT: f32 = 0.7;
+/// 按住 ZL 时提示行里的放置模式：普通放置的样本，和替换模式的反例。
+pub const TEXT_PLACE: &str = "place_mode";
+pub const TEXT_REPLACE: &str = "replace_mode";
 const DIFFERENT_TEXT: f32 = 0.55;
 
 impl Memory {
@@ -643,6 +653,57 @@ impl Memory {
         *self = candidate;
         Ok(())
     }
+    /// 放置模式的正反两个样本：普通放置与替换模式，两者须分得开。
+    fn modes(&self) -> Result<(&Mask, &Mask), String> {
+        let get = |name: &str| {
+            self.texts
+                .get(name)
+                .filter(|m| m.width == 210 && m.ink() > 40 && m.ink() < m.bits.len() / 2)
+                .ok_or_else(|| format!("须先有效标定 {name}"))
+        };
+        let (place, replace) = (get(TEXT_PLACE)?, get(TEXT_REPLACE)?);
+        if !place.distinct(replace) {
+            return Err("普通放置与替换模式的提示样本过近，须重新标定".into());
+        }
+        Ok((place, replace))
+    }
+    /// 学习放置模式的提示样本。另一个样本已学过时，两者分不开就拒绝。
+    pub(crate) fn learn_mode(&mut self, name: &str, mask: Mask) -> Result<(), String> {
+        let mut candidate = self.clone();
+        candidate.learn_text(name, mask);
+        let both = [TEXT_PLACE, TEXT_REPLACE]
+            .iter()
+            .all(|n| candidate.texts.contains_key(*n));
+        let m = &candidate.texts[name];
+        if m.ink() <= 40 || m.ink() >= m.bits.len() / 2 {
+            return Err("提示行文字缺失或被遮挡".into());
+        }
+        if both {
+            candidate.modes()?;
+        }
+        *self = candidate;
+        Ok(())
+    }
+    /// 画面明确处于普通放置：像普通放置的样本，且不像替换模式的样本。拿不准一律为假。
+    pub(crate) fn places(&self, shot: &Shot) -> bool {
+        let seen = shot.mode_text();
+        self.modes().is_ok_and(|(place, replace)| {
+            place.likeness(&seen) >= SAME_TEXT && replace.distinct(&seen)
+        })
+    }
+    /// 只拍照、不施工的飘浮采集要用到的内容：库存数字，起飞与落地的确认。不要求准星标定。
+    pub fn validate_capture(&self) -> Result<(), String> {
+        self.abilities()?;
+        if self.version != 2 || !self.complete() {
+            return Err("须独立标定 v2 全部 0–9 数字且能彼此区分".into());
+        }
+        for name in ["human", "land_dialog"] {
+            if !self.texts.contains_key(name) {
+                return Err(format!("缺少有效标定 {name}"));
+            }
+        }
+        Ok(())
+    }
     pub(crate) fn can_float(&self, seen: &Mask) -> bool {
         self.abilities().is_ok_and(|(float, crush)| {
             seen.valid_ability() && float.likeness(seen) >= SAME_TEXT && crush.distinct(seen)
@@ -681,10 +742,17 @@ impl Memory {
                 return Err(format!("缺少有效标定 {name}"));
             }
         }
+        if fly {
+            self.modes()?;
+        }
         self.target
             .as_ref()
             .ok_or("缺少 --target-calib")?
-            .validate()
+            .validate(match (fly, demolish) {
+                (false, _) => Need::Normal,
+                (true, false) => Need::FlyBuild,
+                (true, true) => Need::FlyRemove,
+            })
     }
     /// 最像且明显领先于其他数字时才给出读数。
     fn digit(&self, glyph: &Mask) -> Option<u8> {

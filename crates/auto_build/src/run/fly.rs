@@ -485,6 +485,19 @@ impl Site {
         self.pad.hold(PadState::default(), 300)
     }
 
+    /// 只按住 ZL 并在按住期间拍一张，用来采集放置模式的提示行。须手持方块：
+    /// 这时 ZL 只是站定，不放置也不拆除；空手时 ZL 会变成取物，因此不按。
+    pub fn hold_shot(&mut self, ms: u64, name: &str) -> Result<(), String> {
+        let (_, shot) = self.eye.now()?;
+        if !shot.pouch_visible() || !shot.slot_lit(self.active_slot()) || shot.floater().is_none() {
+            return Err("手里没有方块或姿态不明，不按 ZL".into());
+        }
+        self.pad.begin(&[(press(PadButton::Zl), ms)])?;
+        let (_, shot) = self.eye.after(monotonic_ms() + ms.saturating_sub(300))?;
+        self.save(name, &shot);
+        self.pad.hold(PadState::default(), 300)
+    }
+
     pub fn shoot(&mut self, name: &str) -> Result<(), String> {
         let (_, shot) = self.eye.now()?;
         self.save(name, &shot);
@@ -618,7 +631,7 @@ impl Site {
                 if remove && self.stacks.iter().all(|&n| n >= STACK) {
                     return Err("无回收容量".into());
                 }
-                let cells = if remove {
+                let cells: Vec<Cell> = if remove {
                     was.blocks.difference(&sky.blocks)
                 } else {
                     sky.blocks.difference(&was.blocks)
@@ -632,10 +645,14 @@ impl Site {
                     + self.memory.target.as_ref().ok_or("无目标标定")?.latency_ms;
                 // 调层、采集延迟、双前帧及本次执行；临发时仍以目标同帧重新计算。
                 self.check_energy_budget(
-                    flight_points(delay + 5500 + if remove { 1250 } else { 700 }, remove),
+                    flight_points(delay + 5500 + if remove { 1250 } else { 2700 }, remove),
                     safe,
                 )?;
                 self.pad.hold(PadState::default(), 150)?;
+                // 按住 ZL 后提示行不再显示块数，趁松开时从画面再认一次。
+                if !remove && self.size()? != size {
+                    return Err("画面上一次放置的块数与账上不符".into());
+                }
                 prep.push((zl, HOLD));
                 self.pad.begin(&prep)?;
                 self.eye.after(monotonic_ms() + delay.min(700))?;
@@ -644,20 +661,29 @@ impl Site {
                     self.pad.check()?;
                     self.eye.now()?;
                 }
-                self.execute(
-                    Aim {
-                        pose: Pose::Float(was.at, was.hang),
-                        cells,
-                        remove,
-                    },
-                    PadState {
-                        buttons: zl
-                            .buttons
-                            .with(if remove { PadButton::Y } else { PadButton::A }),
-                        ..zl
-                    },
-                    safe,
-                )?;
+                let button = PadState {
+                    buttons: zl
+                        .buttons
+                        .with(if remove { PadButton::Y } else { PadButton::A }),
+                    ..zl
+                };
+                if remove {
+                    // 拆除仍用旧的像素判据，须有 float 标定。
+                    let pose = Pose::Float(was.at, was.hang);
+                    self.execute(
+                        Aim {
+                            pose,
+                            cells,
+                            remove,
+                        },
+                        button,
+                        safe,
+                    )?;
+                } else {
+                    // 账上已有的方块和场地上原有的东西都不算可疑的邻格。
+                    let solid = was.blocks.union(&was.fixed).copied().collect();
+                    said += &self.execute_stamp(was.at, was.hang, &cells, &solid, button, safe)?;
+                }
                 *beat = Beat::default();
                 Ok(said)
             }

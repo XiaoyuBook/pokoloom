@@ -1685,6 +1685,80 @@ pub(crate) fn project(body: (i32, i32), at: Cell, hang: Hang, c: Cell) -> Option
     ])
 }
 
+/// 一格立方体在画面上的样子：八个顶点的 1080p 坐标（顶点号的三位依次是 x、y、z 取大端），
+/// 以及六个面（x−、x+、y−、y+、z−、z+）是否朝向镜头。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Boxed {
+    pub v: [[f32; 2]; 8],
+    pub faces: [bool; 6],
+}
+
+/// 同 [`project`]，但给出整格立方体，并计入镜头相对格子的偏航 `yaw`（弧度，画面右端更远为正）。
+///
+/// 偏航绕角色转：角色在画面上的位置不变，格子的横轴与深度轴在镜头里转过 `yaw`。
+pub(crate) fn corners(body: (i32, i32), at: Cell, hang: Hang, c: Cell, yaw: f32) -> Option<Boxed> {
+    let [x0, z0] = LENS.lands(body, LENS.above)?;
+    let (ys, yc) = yaw.sin_cos();
+    let (sin, cos) = LENS.pitch.sin_cos();
+    let eye = LENS.above + LENS.waist + hang.height(at.y);
+    // 相对角色的格坐标 → 相对镜头的（右、上、深）与画面坐标。
+    let place = |gx: f32, h: f32, gz: f32| {
+        let (x, z, down) = (x0 + gx * yc - gz * ys, z0 + gx * ys + gz * yc, eye - h);
+        let d = sin * down + cos * z;
+        let s = 8. * LENS.focus / d;
+        (d > 0.1).then_some((
+            [x, -down, z],
+            [960. + s * x, 540. + s * (cos * down - sin * z)],
+        ))
+    };
+    let (gx, gy, gz) = ((c.x - at.x) as f32, c.y as f32, (c.z - at.z) as f32);
+    let mut v = [[0.0; 2]; 8];
+    for (i, p) in v.iter_mut().enumerate() {
+        let bit = |n: usize| (i >> n & 1) as f32;
+        *p = place(gx - 0.5 + bit(0), gy + bit(1), gz - 0.5 + bit(2))?.1;
+    }
+    let mut faces = [false; 6];
+    for (i, seen) in faces.iter_mut().enumerate() {
+        let side = if i % 2 == 0 { -1.0 } else { 1.0 };
+        let (mid, normal) = match i / 2 {
+            0 => ((0.5 * side, 0.5, 0.0), [side * yc, 0.0, side * ys]),
+            1 => ((0.0, 0.5 + 0.5 * side, 0.0), [0.0, side, 0.0]),
+            _ => ((0.0, 0.5, 0.5 * side), [-side * ys, 0.0, side * yc]),
+        };
+        let p = place(gx + mid.0, gy + mid.1, gz + mid.2)?.0;
+        *seen = normal.iter().zip(p).map(|(n, p)| n * p).sum::<f32>() < 0.0;
+    }
+    Some(Boxed { v, faces })
+}
+
+#[test]
+fn corners_agree_with_center_projection() {
+    let (at, c) = (spot(0, 1, 0), spot(0, 2, 1));
+    let body = (120, 70);
+    let center = project(body, at, Hang::Over, c).unwrap();
+    let b = corners(body, at, Hang::Over, c, 0.0).unwrap();
+    // 俯视：顶面和近侧面朝向镜头，底面和远侧面背向。
+    assert_eq!(
+        [b.faces[2], b.faces[3], b.faces[4], b.faces[5]],
+        [false, true, true, false]
+    );
+    let (lo, hi) =
+        b.v.iter()
+            .fold(([f32::MAX; 2], [f32::MIN; 2]), |(lo, hi), p| {
+                (
+                    [lo[0].min(p[0]), lo[1].min(p[1])],
+                    [hi[0].max(p[0]), hi[1].max(p[1])],
+                )
+            });
+    for i in 0..2 {
+        assert!(lo[i] < center[i] as f32 && (center[i] as f32) < hi[i]);
+    }
+    // 右端更远为正：正偏航时近侧上棱的右端在画面上更高。
+    let turned = corners(body, at, Hang::Over, c, 0.3).unwrap();
+    assert!(turned.v[0b011][1] < turned.v[0b010][1] - 20.0);
+    assert!((b.v[0b011][1] - b.v[0b010][1]).abs() < 1.0);
+}
+
 #[test]
 fn subsets_never_consume_preexisting_cells() {
     let all = BTreeSet::from([spot(0, 0, 0), spot(1, 0, 0), spot(2, 0, 0)]);

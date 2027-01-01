@@ -3,7 +3,7 @@ use crate::{
     plan::Dir,
     record::{Cells, Header, Record, Step},
     run::Site,
-    sight::{HEIGHT, Memory, WIDTH},
+    sight::{HEIGHT, Memory, TEXT_PLACE, TEXT_REPLACE, WIDTH},
 };
 use serde_json::json;
 #[path = "../tests/support/mod.rs"]
@@ -29,19 +29,32 @@ fn calibration() -> TargetCalib {
         occupied: [170; 3],
     };
     TargetCalib {
-        normal_front: v.clone(),
-        front_offsets: [[0, 0], [150, 0], [0, 150], [-150, 0]],
-        normal_under: View {
+        normal_front: Some(v.clone()),
+        front_offsets: Some([[0, 0], [150, 0], [0, 150], [-150, 0]]),
+        normal_under: Some(View {
             after_place: [0, 80],
             after_break: [0, -80],
             ..v.clone()
-        },
-        float: View {
+        }),
+        float: Some(View {
             origin: [0, 0],
             ..v
-        },
+        }),
         latency_ms: 400,
     }
+}
+/// 飘浮持方块并按住 ZL 时的提示行：不再显示一次放几块，末尾是放置模式。
+pub(crate) fn held(mut c: Canvas, replace: bool) -> Canvas {
+    c.fill(986, 1024, 32, 32, [50; 3]);
+    c.fill(1180, 1022, 80, 36, [50; 3]);
+    if replace {
+        c.fill(1060, 1044, 100, 6, [255; 3]);
+        c.fill(1200, 1028, 20, 24, [255; 3]);
+    } else {
+        c.fill(1060, 1030, 60, 6, [255; 3]);
+        c.fill(1140, 1030, 30, 20, [255; 3]);
+    }
+    c
 }
 pub(crate) fn base(count: u32, size: u32) -> Canvas {
     let mut c = Canvas::new();
@@ -66,15 +79,17 @@ pub(crate) fn scene(a: &Aim, after: bool, wrong: &str, stock: u32) -> Canvas {
         a.cells.len() as u32,
     );
     let v = match a.pose {
-        Pose::Float(..) => &cal.float,
-        Pose::Under => &cal.normal_under,
-        _ => &cal.normal_front,
-    };
+        Pose::Float(..) => cal.float.as_ref(),
+        Pose::Under => cal.normal_under.as_ref(),
+        _ => cal.normal_front.as_ref(),
+    }
+    .unwrap();
+    let offsets = cal.front_offsets.unwrap();
     let body = base(20, 1).shot().floater().unwrap();
     for (i, &cell) in a.cells.iter().enumerate() {
         let mut p = v.origin;
         if let Pose::Front(d) = a.pose {
-            p = plus(p, cal.front_offsets[d as usize]);
+            p = plus(p, offsets[d as usize]);
         }
         if let Pose::Float(at, h) = a.pose {
             p = plus(p, air::project(body, at, h, cell).unwrap());
@@ -113,8 +128,7 @@ pub(crate) fn scene(a: &Aim, after: bool, wrong: &str, stock: u32) -> Canvas {
         }
     }
     if let Some(other) = wrong.strip_prefix("also:") {
-        let [x, y] =
-            plus(v.origin, cal.front_offsets[other.parse::<usize>().unwrap()]).map(|v| v as u32);
+        let [x, y] = plus(v.origin, offsets[other.parse::<usize>().unwrap()]).map(|v| v as u32);
         c.fill(
             x - 4,
             y - 4,
@@ -153,6 +167,10 @@ pub(crate) fn memory() -> Memory {
     m.learn_text("break_hand", s.hint_text());
     for n in [1, 4, 9] {
         m.learn_text(&format!("size{n}"), base(20, n).shot().size_glyph());
+    }
+    for (name, replace) in [(TEXT_PLACE, false), (TEXT_REPLACE, true)] {
+        m.learn_mode(name, held(base(20, 1), replace).shot().mode_text())
+            .unwrap();
     }
     m
 }
@@ -357,7 +375,7 @@ fn repair_competitor_must_be_clearly_absent() {
     let mut c = scene(&a, false, "also:1", 20);
     c.fill(750, 496, 1, 1, [145; 3]); // 峰值仍强，但不再是合法中心色。
     assert!(Site::review_pixels(&m, SLOT, &c.shot(), &a, false).is_err());
-    m.target.as_mut().unwrap().front_offsets[1] = [-600, 0];
+    m.target.as_mut().unwrap().front_offsets.as_mut().unwrap()[1] = [-600, 0];
     assert!(Site::review_pixels(&m, SLOT, &frame(&a, false, ""), &a, false).is_err());
 }
 #[test]
@@ -384,4 +402,92 @@ fn repair_ability_thresholds() {
     c.fill(1630, 1018, 190, 3, [50; 3]);
     m.learn_text("float", c.shot().ability_text());
     assert!(m.validate(true, false).is_err());
+}
+
+/// 议题 #97：标定按施工模式分开。飘浮搭建只要采集延迟一项；正常形态、飘浮拆除缺了各自的
+/// 视角就不能启动；旧格式的文件原样可读。
+#[test]
+fn repair_calibration_is_checked_per_mode() {
+    let only: TargetCalib = serde_json::from_str(r#"{"latency_ms": 400}"#).unwrap();
+    only.validate(Need::Written).unwrap();
+    only.validate(Need::FlyBuild).unwrap();
+    assert!(
+        only.validate(Need::Normal)
+            .unwrap_err()
+            .contains("正常形态")
+    );
+    assert!(
+        only.validate(Need::FlyRemove)
+            .unwrap_err()
+            .contains("float")
+    );
+    // 只写了一部分：写了的要有效，缺的只挡住用得到它的命令。
+    let mut part = calibration();
+    part.float = None;
+    part.validate(Need::Normal).unwrap();
+    assert!(part.validate(Need::FlyRemove).is_err());
+    part.front_offsets = None;
+    assert!(part.validate(Need::Written).is_err());
+    // 旧格式四个视角都写，各种命令都够用。
+    let old: TargetCalib =
+        serde_json::from_str(&serde_json::to_string(&calibration()).unwrap()).unwrap();
+    for need in [Need::Written, Need::Normal, Need::FlyBuild, Need::FlyRemove] {
+        old.validate(need).unwrap();
+    }
+    // 延迟必填，未知字段照旧拒绝。
+    assert!(serde_json::from_str::<TargetCalib>("{}").is_err());
+    assert!(serde_json::from_str::<TargetCalib>(r#"{"latency_ms": 400, "extra": 1}"#).is_err());
+    assert!(
+        serde_json::from_str::<TargetCalib>(r#"{"latency_ms": 100}"#)
+            .unwrap()
+            .validate(Need::Written)
+            .is_err()
+    );
+
+    let mut m = flight_memory();
+    m.target = Some(only);
+    m.validate(true, false).unwrap();
+    assert!(m.validate(true, true).unwrap_err().contains("float"));
+    assert!(m.validate(false, false).unwrap_err().contains("正常形态"));
+    assert!(m.validate(false, true).is_err());
+}
+
+/// 议题 #97：第一份标定素材要能用仓库里的程序采到。只拍照的飘浮采集不要求准星标定、
+/// 块数字样和放置模式样本，起飞与落地的确认一项不少；施工命令不因此放宽。
+#[test]
+fn repair_capture_bootstraps_without_target_calibration() {
+    let full = flight_memory();
+    let mut v = serde_json::to_value(&full).unwrap();
+    v.as_object_mut().unwrap().remove("target");
+    for name in ["size1", "size4", "size9", "place_mode", "replace_mode"] {
+        v["texts"].as_object_mut().unwrap().remove(name);
+    }
+    let bare: Memory = serde_json::from_value(v.clone()).unwrap();
+    bare.validate_capture().unwrap();
+    for (fly, remove) in [(true, false), (true, true), (false, false), (false, true)] {
+        assert!(bare.validate(fly, remove).is_err(), "{fly} {remove}");
+    }
+    // 认不出电磁飘浮、正常形态或解除变身的确认框，采集也不能起飞。
+    for name in ["float", "crush", "human", "land_dialog"] {
+        let mut v = v.clone();
+        v["texts"].as_object_mut().unwrap().remove(name);
+        let m: Memory = serde_json::from_value(v).unwrap();
+        assert!(m.validate_capture().is_err(), "{name}");
+    }
+    let mut v = v.clone();
+    v["digits"].as_object_mut().unwrap().remove("7");
+    assert!(
+        serde_json::from_value::<Memory>(v)
+            .unwrap()
+            .validate_capture()
+            .is_err()
+    );
+    // 施工要有放置模式的正反两个样本，只学了一个不行。
+    for name in ["place_mode", "replace_mode"] {
+        let mut v = serde_json::to_value(&full).unwrap();
+        v["texts"].as_object_mut().unwrap().remove(name);
+        let m: Memory = serde_json::from_value(v).unwrap();
+        assert!(m.validate(true, false).is_err(), "{name}");
+    }
+    full.validate(true, false).unwrap();
 }

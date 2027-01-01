@@ -15,3 +15,4 @@ pub mod sight;
 pub mod cli;
 mod record;
 pub mod target;
+mod wire;

@@ -6,6 +6,7 @@ use crate::sight::{Memory, SLOTS, Shot, Thumb};
 use crate::{
     record::{Key, Record},
     target::{Aim, Pose, stable},
+    wire::{self, Fit, Span, Stamp},
 };
 use input_port::manual::{PadButton, PadState};
 use std::{
@@ -611,6 +612,138 @@ impl Site {
         self.confirmed(count)
     }
 
+    /// 飘浮放置前的一张画面：手持、放置模式、预览位置与镜头偏航都对才算数。
+    ///
+    /// 按住 ZL 时提示行不显示一次放几块（实机画面如此），因此块数在按下 ZL 之前核对，
+    /// 这里由预览的外包轮廓和放置后的库存扣减来把关。
+    pub(crate) fn review_stamp(
+        memory: &Memory,
+        active_slot: u32,
+        s: &Shot,
+        stamp: &Stamp,
+        span: &Span,
+        first: Option<&Fit>,
+    ) -> Result<Fit, String> {
+        if !s.pouch_visible() || !s.slot_lit(active_slot) {
+            return Err("手持或姿态不明".into());
+        }
+        if !memory.places(s) {
+            return Err("未确认普通放置模式（可能是替换模式，或没有按住 ZL）".into());
+        }
+        // 第二张只在第一张找到的位置附近找：预览挪走了就找不到。
+        let fit = match first {
+            Some(first) => {
+                let fit = stamp.again(s, span, first)?;
+                if !wire::agree(first, &fit) {
+                    return Err(format!("两张前帧的预览不一致：{first}；{fit}"));
+                }
+                fit
+            }
+            None => stamp.preview(s, span)?,
+        };
+        if fit.yaw.abs() as f32 > wire::YAW_LIMIT {
+            return Err(format!(
+                "镜头相对格子偏航 {}°，超出 {}° 容差，请先把镜头对正",
+                fit.yaw,
+                wire::YAW_LIMIT
+            ));
+        }
+        Ok(fit)
+    }
+    /// 飘浮放置一次：放置前两帧都看到预览落在目标格，放置后两帧都看到目标格变成方块，
+    /// 库存恰好扣减。任何一项对不上都停；放置前对不上时没有发键。
+    pub(crate) fn execute_stamp(
+        &mut self,
+        at: Cell,
+        hang: crate::air::Hang,
+        cells: &[Cell],
+        solid: &BTreeSet<Cell>,
+        button: PadState,
+        safe: bool,
+    ) -> Result<String, String> {
+        let delay = self.memory.target.as_ref().ok_or("目标未标定")?.latency_ms;
+        let wait = delay + 700;
+        let span = Span::default();
+        let slot = self.active_slot();
+        self.controlled = false;
+        let look = |site: &mut Self, first: Option<&Fit>| -> Result<(Shot, Fit), String> {
+            site.pad.check()?;
+            let (_, s) = site.eye.now()?;
+            let stamp = Stamp {
+                body: s.floater().ok_or("角色被遮挡")?,
+                at,
+                hang,
+                cells,
+                solid,
+            };
+            let fit = Self::review_stamp(&site.memory, slot, &s, &stamp, &span, first)?;
+            if site.counts(&s)? != site.stacks {
+                return Err("前态库存不符".into());
+            }
+            Ok((s, fit))
+        };
+        let (first, a) = look(self, None)?;
+        let (last, b) = look(self, Some(&a))?;
+        // 包含按键、松手等待、后帧和下次双帧采样。
+        self.energy_pair(
+            first.reliable_energy(),
+            &last,
+            flight_points(wait + 6500, false),
+            safe,
+        )?;
+        self.checked_mark(false, cells, true)?;
+        self.pad.hold(button, 80)?;
+        self.pad.hold(PadState::default(), wait)?;
+        let stamp = Stamp {
+            body: last.floater().ok_or("角色被遮挡")?,
+            at,
+            hang,
+            cells,
+            solid,
+        };
+        let before = last.thumb();
+        // 扬尘要一会儿才散，最多看十二帧，须连续两帧都确认且库存读数相同。
+        let (mut seen, mut why) = (None::<(Vec<u32>, String)>, String::new());
+        let mut frames = 0;
+        let (count, detail) = loop {
+            self.pad.check()?;
+            let (_, s) = self.eye.now()?;
+            let checked = (|| {
+                if !s.pouch_visible() || !s.slot_lit(slot) {
+                    return Err("放置后手持不明".to_string());
+                }
+                if s.thumb().shift(&before) != Some((0, 0)) {
+                    return Err("放置后背景有位移或不可辨".into());
+                }
+                let r = stamp.landed(&b, &last, &s, &span)?;
+                Ok((
+                    self.counts(&s)?,
+                    format!(
+                        "变了 {:.0}%，参照 {:.0}%，轮廓 {}/{}",
+                        r.changed * 100.0,
+                        r.quiet * 100.0,
+                        r.edges.traced,
+                        r.edges.outline
+                    ),
+                ))
+            })();
+            match checked {
+                Ok(now) if seen.as_ref().is_some_and(|v| v.0 == now.0) => break now,
+                Ok(now) => seen = Some(now),
+                Err(e) => (seen, why) = (None, e),
+            }
+            frames += 1;
+            if frames >= 12 {
+                return Err(format!("放置后未能确认：{why}"));
+            }
+        };
+        if self.stacks[self.active].checked_sub(cells.len() as u32) != Some(count[self.active]) {
+            return Err("放置未从手持格扣减".into());
+        }
+        self.confirmed(count)?;
+        Ok(format!("放置前 {b}；放置后 {detail}"))
+    }
+
     fn look_at(&mut self, look: Look) -> Result<(), String> {
         self.bottom()?;
         self.look = Some(look);
@@ -958,3 +1091,5 @@ fn regression_missed_one() {
 mod easycon;
 #[cfg(test)]
 mod repair;
+#[cfg(test)]
+mod stamp;

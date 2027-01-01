@@ -125,7 +125,8 @@ use crate::{
         fly::{TEXT_BREAK, TEXT_FLOAT, TEXT_HUMAN},
         load_memory, store_memory,
     },
-    sight::{SLOTS, Shot},
+    sight::{SLOTS, Shot, TEXT_PLACE, TEXT_REPLACE},
+    target::Need,
 };
 use loom_core::blueprint::Blueprint;
 use std::{collections::BTreeSet, process::ExitCode, sync::Arc};
@@ -138,7 +139,13 @@ const HELP: &str = "\
   pokoloom-build learn    ... --as human|size1|size4|size9
                           （human：正常形态、空手、能力为电磁飘浮；
                             sizeN：飘浮持方块，提示行显示一次放 N 块）
+  pokoloom-build learn    ... --as place_mode|replace_mode
+                          （飘浮持方块并按住 ZL 时的提示行：普通放置、替换模式各一张，
+                            两张都学过且分得开，fly-* 才能启动）
   pokoloom-build probe    --memory <文件> --image <1080p 截图> [--slot n]
+  pokoloom-build probe    ... --view float [--before <放置前截图>]
+                          （离线回放飘浮放置的判据：只给 --image 看预览是否落在正前方一格；
+                            另给 --before 时再看 --image 上该格是否出现了方块）
   pokoloom-build build    <实机参数>
   pokoloom-build demolish <实机参数> --allow-demolish [--at x,z]
   pokoloom-build cycle    <实机参数> --allow-demolish [--at x,z]
@@ -163,7 +170,9 @@ const HELP: &str = "\
 拆除/续做：--record <job.jsonl> --confirm-site-reviewed；拆除另需 --allow-demolish。
 显式 --to-step 只执行当前阶段 [from,to)，--from-step 必须匹配记录。
 开工前 learn --image <图> --slot n --count n，独立学齐 0..9；learn --target-calib <文件>；
---as land_dialog|break_hand|break_empty；probe --view normal-front|normal-under|float。
+--as land_dialog|break_hand|break_empty；probe --view normal-front|normal-under|float-legacy。
+标定文件只有 latency_ms 必填：fly-build 不需要任何准星像素；正常形态的 build/demolish/cycle
+须有 normal_front、front_offsets、normal_under，fly-demolish/fly-cycle 须有 float，缺了拒绝启动。
 飘浮默认恢复正常形态（--land 兼容）；急停时只松键归中，须人工复核。
 ";
 
@@ -309,11 +318,93 @@ fn have(args: &Args) -> Result<BTreeSet<Cell>, String> {
 }
 
 fn image(args: &Args) -> Result<Shot, String> {
-    let bytes = std::fs::read(args.need("--image")?).map_err(|e| format!("截图不可读：{e}"))?;
+    image_at(args.need("--image")?)
+}
+fn image_at(path: &str) -> Result<Shot, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("截图不可读：{e}"))?;
     vision_ops::pixel::decode_image(&bytes)
         .ok()
         .and_then(Shot::new)
         .ok_or_else(|| "截图须为完整的 1080p 画面".into())
+}
+
+/// 离线回放飘浮放置的判据：`--image` 单独给出时只看放置前；另给 `--before` 时，
+/// 先在 `--before` 上找预览，再看 `--image` 上同一位置是否出现了方块。
+///
+/// 默认按角色位置投影到正前方一格（贴地悬停）。`--target-px` 直接指定目标格中心，
+/// `--yaw-span` 放宽偏航搜索范围，两者只用于诊断，施工时没有对应的开关。
+fn probe_float(args: &Args, shot: &Shot) -> Result<(), String> {
+    use crate::wire::{Span, Stamp, YAW_LIMIT};
+    let mut span = Span::default();
+    if args.flag("--yaw-span") {
+        span.yaw = args.number("--yaw-span")?.min(40) as i32;
+    }
+    if let Some((x, y)) = args.column("--target-px")? {
+        span.anchor = Some([x as f32, y as f32]);
+    }
+    let before = args.get("--before").map(image_at).transpose()?;
+    let first = before.as_ref().unwrap_or(shot);
+    let at = Cell { x: 0, y: 0, z: 0 };
+    let cells = [Cell { z: 1, ..at }];
+    let solid = Cells::new();
+    let stamp = Stamp {
+        body: first.floater().ok_or("角色不明")?,
+        at,
+        hang: Hang::Over,
+        cells: &cells,
+        solid: &solid,
+    };
+    println!("角色 {:?}", stamp.body);
+    let begin = Instant::now();
+    let fit = stamp.preview(first, &span);
+    println!("判据耗时 {} 毫秒", begin.elapsed().as_millis());
+    match &fit {
+        Ok(f) => {
+            println!("放置前：预览在目标格（{f}）");
+            for (e, line) in f.cells[0].lines.iter().enumerate() {
+                if let Some((shaped, strength)) = line {
+                    let rim = f.cells[0].rims[e]
+                        .map(|(g, top)| {
+                            format!("，{}里侧减外侧 {g:.0?}", if top { "顶面" } else { "" })
+                        })
+                        .unwrap_or_default();
+                    println!(
+                        "  棱 {e}：{} {strength:.1}{rim}",
+                        if *shaped { "成形" } else { "未成形" }
+                    );
+                }
+            }
+            if f.yaw.abs() as f32 > YAW_LIMIT {
+                println!(
+                    "  镜头偏航 {}° 超出施工容差 {YAW_LIMIT}°：施工时会在按键前拒绝",
+                    f.yaw
+                );
+            }
+        }
+        Err(e) => println!("放置前：拒绝（{e}）"),
+    }
+    if before.is_some() {
+        match fit.and_then(|f| {
+            if shot.thumb().shift(&first.thumb()) != Some((0, 0)) {
+                return Err("前后画面背景有位移或不可辨".into());
+            }
+            stamp.landed(&f, first, shot, &span).map(|r| (f, r))
+        }) {
+            Ok((f, r)) => println!(
+                "放置后：目标格出现方块（变了 {:.0}%，参照 {:.0}%，轮廓 {}/{}，成形 {}/{}，强度和 {:.0} → {:.0}）",
+                r.changed * 100.0,
+                r.quiet * 100.0,
+                r.edges.traced,
+                r.edges.outline,
+                r.edges.shaped,
+                r.edges.usable,
+                f.total.sum,
+                r.edges.sum
+            ),
+            Err(e) => println!("放置后：拒绝（{e}）"),
+        }
+    }
+    Ok(())
 }
 
 fn run(command: &str, args: &Args) -> Result<(), String> {
@@ -387,7 +478,7 @@ fn run(command: &str, args: &Args) -> Result<(), String> {
                 let t: crate::target::TargetCalib =
                     serde_json::from_slice(&std::fs::read(f).map_err(|e| e.to_string())?)
                         .map_err(|e| e.to_string())?;
-                t.validate()?;
+                t.validate(Need::Written)?;
                 memory.target = Some(t);
                 return store_memory(&path, &memory);
             }
@@ -416,14 +507,16 @@ fn run(command: &str, args: &Args) -> Result<(), String> {
                     memory.learn_ability(TEXT_FLOAT, shot.ability_text())?;
                     memory.learn_text(TEXT_HUMAN, shot.hint_text());
                 }
+                Some(name @ (TEXT_PLACE | TEXT_REPLACE)) => {
+                    memory.learn_mode(name, shot.mode_text())?;
+                }
                 Some(name) if TEXT_BREAK.contains(&name) => {
                     memory.learn_text(name, shot.hint_text());
                 }
                 Some(name) => {
-                    let size = Size::ALL
-                        .into_iter()
-                        .find(|s| s.text() == name)
-                        .ok_or("--as 应为 human、size1、size4 或 size9")?;
+                    let size = Size::ALL.into_iter().find(|s| s.text() == name).ok_or(
+                        "--as 应为 human、size1、size4、size9、place_mode 或 replace_mode",
+                    )?;
                     memory.learn_text(size.text(), shot.size_glyph());
                 }
             }
@@ -440,16 +533,18 @@ fn run(command: &str, args: &Args) -> Result<(), String> {
             )?;
             let memory = load_memory(&PathBuf::from(args.need("--memory")?))?;
             let shot = image(args)?;
-            if let Some(v) = args.get("--view") {
-                memory
+            match args.get("--view") {
+                Some("float") => probe_float(args, &shot)?,
+                Some(v) => memory
                     .target
                     .as_ref()
                     .ok_or("无目标标定")?
-                    .probe(&shot, v)?;
+                    .probe(&shot, v)?,
+                None => {}
             }
             let slot = shot.selected_slot();
             println!(
-                "随身栏 {}，选中 {slot:?}，数量 {:?}，手持第 {:?} 格，碎岩 {:?}，飘浮 {:?}，正常形态 {:?}，一次放 {:?}，可操作 {:?}，能量 {}",
+                "随身栏 {}，选中 {slot:?}，数量 {:?}，手持第 {:?} 格，碎岩 {:?}，飘浮 {:?}，正常形态 {:?}，一次放 {:?}，普通放置模式 {}，可操作 {:?}，能量 {}",
                 shot.pouch_visible(),
                 memory.read(&shot.count_glyphs(index)),
                 shot.held_slot(0..SLOTS).map(|s| s + 1),
@@ -457,6 +552,7 @@ fn run(command: &str, args: &Args) -> Result<(), String> {
                 memory.is_text(TEXT_FLOAT, &shot.ability_text()),
                 memory.shows(TEXT_HUMAN, &shot.hint_text()),
                 memory.size(&shot),
+                memory.places(&shot),
                 memory.shows(TEXT_IDLE, &shot.hint_text()),
                 shot.energy(),
             );
@@ -498,7 +594,7 @@ fn gate(real: bool, allow: bool, remove: bool) -> Result<(), String> {
 fn parse(command: &str, raw: Vec<String>) -> Result<Args, String> {
     let short = command.strip_prefix("fly-").unwrap_or(command);
     let mut names=match short{
- "plan"=>"--blueprint --start --steps", "learn" if short==command=>"--memory --image --as --slot --count --target-calib", "probe" if short==command=>"--memory --image --slot --view",
+ "plan"=>"--blueprint --start --steps", "learn" if short==command=>"--memory --image --as --slot --count --target-calib", "probe" if short==command=>"--memory --image --slot --view --before --yaw-span --target-px",
  "build"|"demolish"|"cycle"=>"--blueprint --start --port --memory --out --stock --slot --device --from-step --to-step --video --record --confirm-site-reviewed --confirm-real-device --allow-demolish --have --avoid --at --land",
  ""|"help"|"--help"=>"",_=>return Err("未知命令".into())}.to_owned();
     if command.starts_with("fly-") {
@@ -996,6 +1092,7 @@ enum Op {
     Pitch(u64),
     Wait(u64),
     Shot,
+    Hold(u64),
     Move(crate::plan::Dir),
     Lift(i64),
 }
@@ -1012,6 +1109,12 @@ fn calibration_op(fly: bool, s: &str) -> Result<Op, String> {
         "wait" => Op::Wait(ms()?),
         "pitch" => Op::Pitch(ms()?),
         "shot" if arg.chars().all(|c| c.is_alphanumeric() || c == '-') => Op::Shot,
+        // 只按 ZL：手持方块时显示放置模式提示，不放置也不拆除。
+        "hold" if fly => Op::Hold(
+            ms().ok()
+                .filter(|&n| n >= 600)
+                .ok_or("hold 须为 600..=3000")?,
+        ),
         "rise" if fly => Op::Lift(ms()? as i64),
         "sink" if fly => Op::Lift(-(ms()? as i64)),
         "left" | "right" | "away" | "toward" if fly && arg.is_empty() => Op::Move(match op {
@@ -1071,7 +1174,8 @@ pub fn calibrate(fly: bool, args: Vec<String>) -> Result<(), String> {
     }
     let memory = load_memory(std::path::Path::new(path))?;
     if fly {
-        memory.validate(true, false)?;
+        // 只拍照、不施工：不要求准星标定，起飞、库存与落地的确认照旧。
+        memory.validate_capture()?;
     }
     devices(
         Setup {
@@ -1107,6 +1211,10 @@ pub fn calibrate(fly: bool, args: Vec<String>) -> Result<(), String> {
                         s.lift(*n)?;
                     }
                     Op::Pitch(n) => s.pitch(*n)?,
+                    Op::Hold(ms) => {
+                        s.hold_shot(*ms, &format!("sample-{i}"))?;
+                        continue;
+                    }
                     Op::Wait(ms) => {
                         let start = Instant::now();
                         while start.elapsed() < Duration::from_millis(*ms) {
@@ -1153,10 +1261,21 @@ mod tests {
                 "play:Y:300",
                 "play:Y:300+Y:300",
                 "rise:0",
+                "ZL:800",
+                "hold",
+                "hold:599",
+                "hold:3001",
+                "hold:800+A:80",
             ] {
                 assert!(calibration_op(fly, t).is_err());
             }
         }
+        // 只按 ZL 的采集只在飘浮采集里有，时长够拍到提示行。
+        assert!(matches!(
+            calibration_op(true, "hold:800"),
+            Ok(Op::Hold(800))
+        ));
+        assert!(calibration_op(false, "hold:800").is_err());
     }
     #[test]
     fn strict_options() {
