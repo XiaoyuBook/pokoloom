@@ -37,7 +37,7 @@ const VIDEO_LOST: Duration = Duration::from_millis(1000);
 /// 伊机控松键写出后，过这么久采到的画面才算数：取画面延迟标定值的上限。
 const SEEN_AFTER: u64 = 1500;
 /// 此后这么久之内须看到画面停住。
-const STILL_WITHIN: u64 = 1500;
+const STILL_WITHIN: u64 = 6000;
 /// 伊机控没有固件回报：松键只知道写出了，没有看过画面。
 const UNSEEN: &str = "未确认松键（伊机控没有固件回报，松键只是写出，未经画面确认），请人工复核";
 
@@ -367,30 +367,42 @@ impl Pad {
         })
     }
     pub(crate) fn play(&self, parts: &[(PadState, u64)]) -> Result<(), String> {
+        let from = self.port.as_ref().ok_or("控制板已关闭")?.status().get();
         self.begin(parts)?;
+        self.observe(parts, from.version)
+    }
+    /// 核对 `from` 这一版状态之后，各段都依次写到了板子上，最后归中。看的是写出的全部记录，
+    /// 不是“此刻按着什么”：40 毫秒的短脉冲在板子上只露面二十几毫秒，这边晚醒一步就错过了。
+    fn observe(&self, parts: &[(PadState, u64)], mut from: u64) -> Result<(), String> {
+        let watch = self.port.as_ref().ok_or("控制板已关闭")?.status();
         let start = Instant::now();
         let mut seen = 0;
         let mut s = self.shared.script.lock().unwrap();
         loop {
             s.check()?;
-            if let Some(&(p, _)) = parts.get(seen)
-                && self.held().is_some_and(|h| Some(h) == self.expressed(p))
-            {
-                seen += 1;
-            }
-            if s.parts.is_empty() && self.held() == Some(PadState::default()) {
-                if seen == parts.len() {
-                    // 只计脚本规定的时长，不计宿主实际等了多久。
-                    #[cfg(test)]
-                    {
-                        age(&self.aged, parts.iter().map(|p| p.1));
-                        let end = monotonic_ms();
-                        let mut log = self.played.lock().unwrap();
-                        log.extend(parts.iter().map(|&(p, ms)| (p, ms, end)));
-                    }
-                    return Ok(());
+            let trail = watch.held_since(from);
+            for &(_, held) in &trail {
+                while let Some(&(p, _)) = parts.get(seen)
+                    && Some(held) == self.expressed(p)
+                {
+                    seen += 1;
                 }
-                break;
+            }
+            let last = trail.last().copied();
+            from = last.map_or(from, |(version, _)| version);
+            if seen == parts.len()
+                && s.parts.is_empty()
+                && last.is_some_and(|(_, held)| held.is_neutral())
+            {
+                // 只计脚本规定的时长，不计宿主实际等了多久。
+                #[cfg(test)]
+                {
+                    age(&self.aged, parts.iter().map(|p| p.1));
+                    let end = monotonic_ms();
+                    let mut log = self.played.lock().unwrap();
+                    log.extend(parts.iter().map(|&(p, ms)| (p, ms, end)));
+                }
+                return Ok(());
             }
             if start.elapsed() > Duration::from_millis(parts.iter().map(|p| p.1).sum::<u64>() + 500)
             {
@@ -723,6 +735,9 @@ impl Eye {
         }
         let end = after_ms + STILL_WITHIN;
         let (mut at, mut prev) = (after_ms, None);
+        // 有宝可梦走动、下雨、旗子飘时画面一直在变；镜头连着几帧都停在同一处也算停住。拿这段
+        // 开头的那张作准：只同上一帧比的话，慢慢挪动会被当成没动。
+        let (mut anchor, mut fixed) = (None::<crate::sight::Thumb>, 0);
         loop {
             let (seen, shot) = self.after(at).map_err(|e| format!("{e}，画面未确认停住"))?;
             if seen > end {
@@ -730,6 +745,17 @@ impl Eye {
             }
             let now = shot.thumb();
             if prev.as_ref().is_some_and(|last| settled_step(last, &now)) {
+                return Ok(());
+            }
+            if anchor
+                .as_ref()
+                .is_some_and(|a| now.shift(a) == Some((0, 0)))
+            {
+                fixed += 1;
+            } else {
+                (fixed, anchor) = (0, Some(now.clone()));
+            }
+            if fixed >= 8 {
                 return Ok(());
             }
             (at, prev) = (seen, Some(now));

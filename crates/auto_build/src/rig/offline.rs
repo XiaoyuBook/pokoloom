@@ -133,11 +133,38 @@ fn open(
     // 所以前态的年龄只算手柄脚本规定的时长，采到新画面归零；300 毫秒的界线不变。
     assert!(matches!(eye.clock, Clock::Real));
     eye.elapse(Some(0));
-    eye.now().unwrap();
+    first_picture(&mut eye);
     let pair = InputPort::connect_shared_strict_with("sim".into(), link.transport(), link.clone())
         .unwrap();
     let pad = Pad::from_port(pair, &mut eye, interrupt.clone()).unwrap();
     (pad, eye)
+}
+/// 等采集出第一张画面。测试机满载时采集线程过一秒才轮得上跑，那不是断流，不能算测试失败；
+/// 出过画面之后，一秒没有新画面照旧算断流。
+fn first_picture(eye: &mut Eye) {
+    let start = Instant::now();
+    while let Err(why) = eye.now() {
+        assert!(
+            why.contains("一秒内没有新画面") && start.elapsed() < Duration::from_secs(20),
+            "{why}"
+        );
+    }
+}
+/// 第一张画面来得慢（满载时见过一秒多）不算断流。反例：只等一秒的测试台在这里就崩了，
+/// `close_and_interrupt` 的子进程还没按键就退出。
+#[test]
+fn bench_waits_for_a_slow_first_picture() {
+    let _rig = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+    let img = pixels(View::Held);
+    let mut late = Some(Duration::from_millis(1600));
+    let (pad, mut eye) = open(&link(), &Interrupt::default(), move || {
+        if let Some(late) = late.take() {
+            sleep(late);
+        }
+        Ok(frame(img.clone(), 0))
+    });
+    eye.now().unwrap();
+    pad.close().unwrap();
 }
 fn path(name: &str) -> PathBuf {
     static ID: AtomicU64 = AtomicU64::new(0);
@@ -225,6 +252,42 @@ fn low(link: &SimLink, interrupt: &Interrupt) -> Job {
     let mut j = Job::new(link, interrupt, move || Ok(frame(image.clone(), 0)));
     j.site.controlled = true;
     j
+}
+/// 短脉冲在板子上只露面二十几毫秒。核对的人晚来一步，仍要认得它写出过；没写出过的、
+/// 次序不对的仍算没看到，照旧停机。反例：只看“此刻按着什么”的实现，机器一忙就误停。
+#[test]
+fn a_short_press_is_confirmed_however_late_one_looks() {
+    let _rig = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+    let (a, b, idle) = (
+        press(PadButton::A),
+        press(PadButton::B),
+        PadState::default(),
+    );
+    let sent = [(a, 40), (idle, 40), (b, 40)];
+    for (claimed, good) in [
+        (&sent[..], true),
+        (&[(a, 40), (a, 40), (idle, 40), (b, 40), (a, 40)], false),
+        (&[(b, 40), (a, 40)], false),
+        (&[(press(PadButton::X), 40)], false),
+    ] {
+        let board = link();
+        let image = pixels(View::Unknown);
+        let (pad, eye) = open(&board, &Interrupt::default(), move || {
+            Ok(frame(image.clone(), 0))
+        });
+        let watch = pad.port.as_ref().unwrap().status();
+        let from = watch.get().version;
+        pad.begin(&sent).unwrap();
+        // 等三段都写出又松开之后，才开始核对。
+        wait(|| presses(&board).len() == 2 && pad.held() == Some(idle));
+        sleep(Duration::from_millis(50));
+        let seen = pad.observe(claimed, from);
+        assert_eq!(seen.is_ok(), good, "{claimed:?}：{seen:?}");
+        // 没看到就停机，之后什么也发不出去。
+        assert_eq!(pad.begin(&[(a, 40)]).is_ok(), good);
+        drop(pad);
+        eye.finish(Instant::now() + Duration::from_secs(1)).unwrap();
+    }
 }
 #[test]
 fn unsafe_checkpoint_landing() {
