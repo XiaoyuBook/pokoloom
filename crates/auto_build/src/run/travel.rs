@@ -393,7 +393,7 @@ impl Site {
     fn step(&mut self, trip: &Trip, log: &mut Log, dir: Dir) -> Result<(), String> {
         let mut stuck = 0;
         loop {
-            match self.nudge(log, dir) {
+            match self.edge_step(log, dir) {
                 Ok(Seen::Went) => {
                     log.at = log.at.ahead(dir, 1);
                     return Ok(());
@@ -431,7 +431,7 @@ impl Site {
     }
 
     /// 按住 ZL 推一格，等画面停稳，返回画面说走了没有。
-    fn nudge(&mut self, log: &mut Log, dir: Dir) -> Result<Seen, String> {
+    fn edge_step(&mut self, log: &mut Log, dir: Dir) -> Result<Seen, String> {
         let (begin, shot) = self.eye.now()?;
         if !shot.pouch_visible() || !shot.slot_lit(self.active_slot()) {
             return Err("手里没有方块，或有对话、菜单遮挡".into());
