@@ -156,12 +156,39 @@ impl Shot {
 
     /// 飘浮手持方块并按住 ZL 时，提示行末尾的“更改模式：××”。写的是按下后会切到的模式，
     /// 因此普通放置时显示“替换”，替换模式下显示别的字。松开 ZL 时整行排版不同，对不上。
+    ///
+    /// 按纯白取，只留笔画的芯，当样本用；拿画面去对时用 [`Self::mode_seen`]。
     pub fn mode_text(&self) -> Mask {
-        self.mask(rect(1040, 1022, 210, 36), Ink::Pure)
+        self.mask(rect(MODE.0, MODE.1, MODE.2, MODE.3), Ink::Pure)
     }
 
+    /// 同一块区域里够亮的地方：笔画连同边缘都在内，背景偏亮时也会算进来。
+    pub fn mode_seen(&self) -> Mask {
+        self.mask(rect(MODE.0, MODE.1, MODE.2, MODE.3), Ink::White)
+    }
+
+    /// 解除变身确认框底部提问的那行白字。
+    ///
+    /// 这行字印在蓝色的对话面板上，面板不透明，后面是什么场景都不影响；右侧“是/否”选框
+    /// 四周则是场景，不能拿来当样本。区域里不是白字的地方须绝大部分是面板的蓝色，
+    /// 否则当作没有面板，返回空白。实机四张不同背景的确认框上这个比例都是 94%，
+    /// 没有确认框时不到 1%。
     pub fn dialog(&self) -> Mask {
-        self.mask(rect(1240, 560, 360, 180), Ink::Dark)
+        let area = rect(ASK.0, ASK.1, ASK.2, ASK.3);
+        let mut mask = self.mask(area, Ink::White);
+        let (mut panel, mut rest) = (0, 0);
+        for (i, ink) in mask.bits.iter().enumerate() {
+            if !ink {
+                let (x, y) = (i as u32 % area.width, i as u32 / area.width);
+                let [r, g, b] = self.rgb((area.x + x) as i32, (area.y + y) as i32);
+                rest += 1;
+                panel += usize::from(b > 120 && b > r.max(g).saturating_add(40));
+            }
+        }
+        if panel * 5 < rest * 4 {
+            mask.bits.fill(false);
+        }
+        mask
     }
     pub fn yes_chosen(&self) -> bool {
         (650..700)
@@ -202,6 +229,14 @@ impl Shot {
         slots.into_iter().find(|&slot| self.slot_lit(slot))
     }
 
+    /// 能力盘上沿的能量弧，从左到右 61 个点。
+    ///
+    /// 飘浮时蓝色储备弧上有三段：剩余的（从左端的紫蓝渐变到右端的天蓝）、这次飞行已经用掉的
+    /// （浅蓝，落地后变成空槽）、空槽（灰）。门槛按实机量到的范围定（四十多张画面、两千多个点，
+    /// 交界处的过渡点不计）：剩余的红 + 绿在 304–360 之间，左端约 (157, 150, 253)，
+    /// 右端约 (125, 182, 253) 到 (150, 199, 255)；用掉的红 + 绿在 407–413 之间，
+    /// 约 (184, 225, 255)；空槽三个通道都在 218 以上。两段只凭红或只凭绿分不干净，
+    /// 取红 + 绿的中点 371。黄色一侧没有新的实测数据，门槛未动。
     fn arc(&self) -> impl Iterator<Item = ArcPoint> + '_ {
         (0..=60).map(|i| {
             let a = (-51.0 + 102.0 * i as f32 / 60.0).to_radians();
@@ -209,10 +244,13 @@ impl Shot {
                 (1722.0 + 157.0 * a.sin()) as i32,
                 (1005.0 - 157.0 * a.cos()) as i32,
             );
+            let warm = u32::from(r) + u32::from(g);
             if r > 200 && g > 140 && b < 120 {
                 ArcPoint::Yellow
-            } else if b > 200 && r < 170 && b - g.min(b) > 40 {
+            } else if b > 200 && r < 200 && warm < 371 && b > g.saturating_add(40) {
                 ArcPoint::Blue
+            } else if b > 235 && r < 212 && warm >= 371 && b > r.saturating_add(44) {
+                ArcPoint::Faded
             } else if r.min(g).min(b) > 190 && spread(c) < 25 {
                 ArcPoint::Empty
             } else {
@@ -232,22 +270,45 @@ impl Shot {
             blue: blue as f32 / 61.,
         }
     }
+    /// 弧形可信时的读数：同一种颜色从最左端画到某处，其后不再出现；杂色至多两个点。
+    ///
+    /// 蓝色弧用掉的部分是浅蓝，不算剩余，且只许紧跟在蓝色后面、空槽之前，出现在别处一律
+    /// 不采信。夹在同一段中间、颜色认不出的单个点（比如被什么盖了一下）记作杂色，不算断开；
+    /// 中间露出空槽则照旧不采信。
     pub(crate) fn reliable_energy(&self) -> Option<EnergyReading> {
         if !self.pouch_visible() {
             return None;
         }
+        let seen: Vec<ArcPoint> = self.arc().collect();
         let mut color = None;
-        let (mut points, mut other, mut ended) = (0, 0, false);
-        for (i, p) in self.arc().enumerate() {
-            if matches!(p, ArcPoint::Yellow | ArcPoint::Blue) {
-                if ended || color.is_none() && i > 1 || color.is_some_and(|c| c != p) {
-                    return None;
+        let (mut points, mut other, mut ended, mut empty) = (0, 0, false, false);
+        for (i, &p) in seen.iter().enumerate() {
+            // 两边是同一段有颜色的弧，中间这一个点认不出或串成了浅蓝。
+            let speck = i > 0
+                && i + 1 < seen.len()
+                && seen[i - 1] == seen[i + 1]
+                && matches!(seen[i - 1], ArcPoint::Yellow | ArcPoint::Blue)
+                && matches!(p, ArcPoint::Other | ArcPoint::Faded);
+            match p {
+                _ if speck => other += 1,
+                ArcPoint::Yellow | ArcPoint::Blue => {
+                    if ended || color.is_none() && i > 1 || color.is_some_and(|c| c != p) {
+                        return None;
+                    }
+                    color = Some(p);
+                    points += 1;
                 }
-                color = Some(p);
-                points += 1;
-            } else {
-                ended |= color.is_some();
-                other += usize::from(p == ArcPoint::Other);
+                ArcPoint::Faded => {
+                    if color != Some(ArcPoint::Blue) || empty {
+                        return None;
+                    }
+                    ended = true;
+                }
+                ArcPoint::Empty | ArcPoint::Other => {
+                    ended |= color.is_some();
+                    empty |= p == ArcPoint::Empty;
+                    other += usize::from(p == ArcPoint::Other);
+                }
             }
         }
         (other <= 2).then_some(EnergyReading {
@@ -589,6 +650,47 @@ impl Mask {
     pub fn ink(&self) -> usize {
         self.bits.iter().filter(|b| **b).count()
     }
+    /// 第 `from` 到 `to` 列。
+    fn columns(&self, from: u32, to: u32) -> Self {
+        let w = self.width as usize;
+        Self {
+            width: to - from,
+            bits: self
+                .bits
+                .chunks(w)
+                .flat_map(|row| row[from as usize..to as usize].iter().copied())
+                .collect(),
+        }
+    }
+    /// 自己的笔画在 `seen` 里亮着的比例，以及笔画以外的地方在 `seen` 里亮着的比例。
+    fn lit_in(&self, seen: &Self) -> (f32, f32) {
+        if self.width != seen.width || self.bits.len() != seen.bits.len() {
+            return (0.0, 1.0);
+        }
+        let (mut on, mut lit, mut off, mut glare) = (0, 0, 0, 0);
+        for (&a, &b) in self.bits.iter().zip(&seen.bits) {
+            if a {
+                on += 1;
+                lit += i32::from(b);
+            } else {
+                off += 1;
+                glare += i32::from(b);
+            }
+        }
+        (
+            lit as f32 / on.max(1) as f32,
+            glare as f32 / off.max(1) as f32,
+        )
+    }
+    /// 有至少 `least` 个点的笔画，又不到一半发白。
+    fn worded(&self, least: usize) -> bool {
+        self.ink() >= least && self.ink() < self.bits.len() / 2
+    }
+    /// 像一行提问的文字：有足够的笔画，又不是大片发白。两张空白互相比较会算作完全相同，
+    /// 因此空白不能当样本，也不能拿去比。
+    fn asks(&self) -> bool {
+        self.ink() > 400 && self.ink() < self.bits.len() / 3
+    }
 }
 
 /// 现场学到的数字与文字。只保存在本机，不进仓库。
@@ -610,6 +712,15 @@ const SAME_TEXT: f32 = 0.7;
 /// 按住 ZL 时提示行里的放置模式：普通放置的样本，和替换模式的反例。
 pub const TEXT_PLACE: &str = "place_mode";
 pub const TEXT_REPLACE: &str = "replace_mode";
+/// 解除变身的确认框。
+pub const TEXT_LAND: &str = "land_dialog";
+/// 按住 ZL 时提示行末尾“更改模式：××”所在的区域：左、上、宽、高。实机上“更改模式：”
+/// 占 x 1052–1170，后面的两个字占 x 1185–1238。
+const MODE: (u32, u32, u32, u32) = (1040, 1022, 210, 36);
+/// 区域里从第几列起是模式的两个字。
+const MODE_WORD: u32 = 132;
+/// 确认框底部提问那行字所在的区域：左、上、宽、高。实机上字占 x 434–901、y 910–949。
+const ASK: (u32, u32, u32, u32) = (420, 896, 520, 72);
 const DIFFERENT_TEXT: f32 = 0.55;
 
 impl Memory {
@@ -653,56 +764,135 @@ impl Memory {
         *self = candidate;
         Ok(())
     }
-    /// 放置模式的正反两个样本：普通放置与替换模式，两者须分得开。
-    fn modes(&self) -> Result<(&Mask, &Mask), String> {
-        let get = |name: &str| {
-            self.texts
-                .get(name)
-                .filter(|m| m.width == 210 && m.ink() > 40 && m.ink() < m.bits.len() / 2)
-                .ok_or_else(|| format!("须先有效标定 {name}"))
-        };
-        let (place, replace) = (get(TEXT_PLACE)?, get(TEXT_REPLACE)?);
-        if !place.distinct(replace) {
+    /// 放置模式的样本拆成两段：“更改模式：”和后面的两个字。样本须是 [`Shot::mode_text`] 的尺寸，
+    /// 两段各有足够的笔画。
+    fn mode_sample(&self, name: &str) -> Result<(Mask, Mask), String> {
+        self.texts
+            .get(name)
+            .filter(|m| m.width == MODE.2 && m.bits.len() == (MODE.2 * MODE.3) as usize)
+            .map(|m| (m.columns(0, MODE_WORD), m.columns(MODE_WORD, MODE.2)))
+            .filter(|(lead, word)| lead.worded(150) && word.worded(80))
+            .ok_or_else(|| format!("须先有效标定 {name}"))
+    }
+    /// 普通放置与替换模式两个样本：前一段是同样的字，后两个字须分得开。
+    /// 返回普通放置的两段和替换模式的后两个字。
+    fn modes(&self) -> Result<(Mask, Mask, Mask), String> {
+        let (lead, place) = self.mode_sample(TEXT_PLACE)?;
+        let (_, replace) = self.mode_sample(TEXT_REPLACE)?;
+        if place.lit_in(&replace).0 >= 0.5 || replace.lit_in(&place).0 >= 0.5 {
             return Err("普通放置与替换模式的提示样本过近，须重新标定".into());
         }
-        Ok((place, replace))
+        Ok((lead, place, replace))
     }
-    /// 学习放置模式的提示样本。另一个样本已学过时，两者分不开就拒绝。
-    pub(crate) fn learn_mode(&mut self, name: &str, mask: Mask) -> Result<(), String> {
+    /// 学习放置模式的提示样本：须是按住 ZL 时的那一行，字后面不能是一片白。
+    /// 另一个样本已学过时，两者分不开就拒绝。
+    pub(crate) fn learn_mode(&mut self, name: &str, shot: &Shot) -> Result<(), String> {
         let mut candidate = self.clone();
-        candidate.learn_text(name, mask);
-        let both = [TEXT_PLACE, TEXT_REPLACE]
-            .iter()
-            .all(|n| candidate.texts.contains_key(*n));
-        let m = &candidate.texts[name];
-        if m.ink() <= 40 || m.ink() >= m.bits.len() / 2 {
-            return Err("提示行文字缺失或被遮挡".into());
+        candidate.learn_text(name, shot.mode_text());
+        let (lead, word) = candidate
+            .mode_sample(name)
+            .map_err(|_| "提示行文字缺失或被遮挡；须是飘浮手持方块并按住 ZL 时的画面")?;
+        let seen = shot.mode_seen();
+        if !lead.lettering_in(&seen.columns(0, MODE_WORD))
+            || !word.lettering_in(&seen.columns(MODE_WORD, MODE.2))
+        {
+            return Err("提示行后面的背景太亮，笔画取不干净，请换一张".into());
         }
-        if both {
+        let other = if name == TEXT_PLACE {
+            TEXT_REPLACE
+        } else {
+            TEXT_PLACE
+        };
+        if candidate.texts.contains_key(other) {
+            // 两种模式按住 ZL 时前一段是同样的字、排在同样的位置；对不上说明有一张没按住 ZL。
+            let (same, _) = candidate.mode_sample(other)?;
+            if !same.lettering_in(&seen.columns(0, MODE_WORD)) {
+                return Err(
+                    "两张提示行的前一段对不上：都须是飘浮手持方块并按住 ZL 时的画面".into(),
+                );
+            }
             candidate.modes()?;
         }
         *self = candidate;
         Ok(())
     }
-    /// 画面明确处于普通放置：像普通放置的样本，且不像替换模式的样本。拿不准一律为假。
+    /// 画面明确处于普通放置。拿不准一律为假。
+    ///
+    /// 同一行字换个背景，按纯白取出来的笔画只有一半重合，两种模式又共用前五个字，整行比
+    /// 重合率分不开。改为分段看笔画有没有点亮：“更改模式：”和普通放置的两个字都须亮着
+    /// （这行字只在按住 ZL 时排在这里），替换模式那两个字的笔画不能亮到六成，字以外不能
+    /// 大片发白。实机上这三个比例是：普通放置 0.98 以上、0.98 以上、0.36 以下；
+    /// 替换模式下普通放置的两个字只亮 0.39；没按住 ZL 时前一段只亮 0.42。
     pub(crate) fn places(&self, shot: &Shot) -> bool {
-        let seen = shot.mode_text();
-        self.modes().is_ok_and(|(place, replace)| {
-            place.likeness(&seen) >= SAME_TEXT && replace.distinct(&seen)
+        let seen = shot.mode_seen();
+        let (lead, word) = (seen.columns(0, MODE_WORD), seen.columns(MODE_WORD, MODE.2));
+        self.modes().is_ok_and(|(same, place, replace)| {
+            same.lettering_in(&lead) && place.lettering_in(&word) && replace.lit_in(&word).0 < 0.6
         })
     }
-    /// 只拍照、不施工的飘浮采集要用到的内容：库存数字，起飞与落地的确认。不要求准星标定。
-    pub fn validate_capture(&self) -> Result<(), String> {
-        self.abilities()?;
-        if self.version != 2 || !self.complete() {
+    /// 学过的解除变身确认框样本。旧版样本取的是选框周围的一片画面，大半是背景，换个地方就
+    /// 不认；尺寸对不上的一律要求重学。
+    fn land_sample(&self) -> Result<&Mask, String> {
+        self.texts
+            .get(TEXT_LAND)
+            .filter(|m| m.width == ASK.2 && m.asks())
+            .ok_or_else(|| format!("须重新标定 {TEXT_LAND}：缺少样本，或是旧版含背景的样本"))
+    }
+    /// 学习解除变身确认框：须选中“是”，且底部面板上看得到提问的那行字。
+    pub fn learn_land(&mut self, shot: &Shot) -> Result<(), String> {
+        if !shot.yes_chosen() {
+            return Err("请选择是".into());
+        }
+        let mask = shot.dialog();
+        if !mask.asks() {
+            return Err("底部没有提问的面板或文字，不是确认框".into());
+        }
+        self.learn_text(TEXT_LAND, mask);
+        Ok(())
+    }
+    /// 画面上是学过的解除变身确认框，且选中的是“是”。拿不准一律为假。
+    pub(crate) fn asks_to_land(&self, shot: &Shot) -> bool {
+        let seen = shot.dialog();
+        shot.yes_chosen()
+            && seen.asks()
+            && self
+                .land_sample()
+                .is_ok_and(|sample| sample.likeness(&seen) >= SAME_TEXT)
+    }
+    /// 十个数字都学过、各自有像样的笔画、互相认得出。
+    fn digits_valid(&self) -> Result<(), String> {
+        if self.version != 2
+            || !self.complete()
+            || self
+                .digits
+                .iter()
+                .any(|(&d, m)| !(30..500).contains(&m.ink()) || self.digit(m) != Some(d))
+        {
             return Err("须独立标定 v2 全部 0–9 数字且能彼此区分".into());
         }
-        for name in ["human", "land_dialog"] {
-            if !self.texts.contains_key(name) {
-                return Err(format!("缺少有效标定 {name}"));
-            }
+        Ok(())
+    }
+    /// 学过的文字 `name` 有笔画，又不是大片发亮：空白的认不出任何东西，发亮的见什么都认。
+    fn text_valid(&self, name: &str) -> Result<(), String> {
+        if !self
+            .texts
+            .get(name)
+            .is_some_and(|m| m.ink() > 10 && m.ink() < m.bits.len() * 9 / 10)
+        {
+            return Err(format!("缺少有效标定 {name}"));
         }
         Ok(())
+    }
+    /// 只拍照、不施工的飘浮采集要用到的内容：库存数字，起飞与落地的确认。不要求准星标定，
+    /// 但用到的每一项都和施工命令查得一样严，已经写进去的准星标定也得有效。
+    pub fn validate_capture(&self) -> Result<(), String> {
+        self.abilities()?;
+        self.digits_valid()?;
+        self.text_valid("human")?;
+        self.land_sample()?;
+        self.target
+            .as_ref()
+            .map_or(Ok(()), |t| t.validate(Need::Written))
     }
     pub(crate) fn can_float(&self, seen: &Mask) -> bool {
         self.abilities().is_ok_and(|(float, crush)| {
@@ -716,15 +906,7 @@ impl Memory {
         if !fly && demolish && !self.texts.get("crush").is_some_and(Mask::valid_ability) {
             return Err("须标定碎岩能力".into());
         }
-        if self.version != 2
-            || !self.complete()
-            || self
-                .digits
-                .iter()
-                .any(|(&d, m)| !(30..500).contains(&m.ink()) || self.digit(m) != Some(d))
-        {
-            return Err("须独立标定 v2 全部 0–9 数字且能彼此区分".into());
-        }
+        self.digits_valid()?;
         let mut names = if fly {
             vec!["float", "human", "land_dialog", "size1", "size4", "size9"]
         } else {
@@ -734,15 +916,10 @@ impl Memory {
             names.push(if fly { "break_hand" } else { "crush" });
         }
         for name in names {
-            if !self
-                .texts
-                .get(name)
-                .is_some_and(|m| m.ink() > 10 && m.ink() < m.bits.len() * 9 / 10)
-            {
-                return Err(format!("缺少有效标定 {name}"));
-            }
+            self.text_valid(name)?;
         }
         if fly {
+            self.land_sample()?;
             self.modes()?;
         }
         self.target
@@ -828,6 +1005,11 @@ impl Memory {
         true
     }
 
+    /// “一次放几块”的三档字样是否都学过。
+    pub(crate) fn knows_sizes(&self) -> bool {
+        Size::ALL.iter().all(|s| self.texts.contains_key(s.text()))
+    }
+
     /// 飘浮时一次放几块。提示行没显示或分不清时返回 `None`。
     pub fn size(&self, shot: &Shot) -> Option<Size> {
         let seen = shot.size_glyph();
@@ -851,9 +1033,11 @@ impl Memory {
         Some(self.texts.get(name)?.lettering_in(hint))
     }
 
-    /// 与学过的文字比较。没有学过时返回 `None`。
+    /// 与学过的文字比较。没有学过时返回 `None`。空白不算文字：两张空白互相比较会得到
+    /// “完全相同”，样本或画面有一边是空的就不认。
     pub fn is_text(&self, name: &str, mask: &Mask) -> Option<bool> {
-        Some(self.texts.get(name)?.likeness(mask) >= SAME_TEXT)
+        let sample = self.texts.get(name)?;
+        Some(sample.ink() > 0 && mask.ink() > 0 && sample.likeness(mask) >= SAME_TEXT)
     }
 }
 
@@ -865,6 +1049,8 @@ const TH: usize = HEIGHT as usize / TS;
 enum ArcPoint {
     Yellow,
     Blue,
+    /// 蓝色弧刚用掉、正在褪去的一段。
+    Faded,
     Empty,
     Other,
 }
@@ -872,6 +1058,12 @@ enum ArcPoint {
 pub(crate) struct EnergyReading {
     blue: bool,
     points: u32,
+}
+impl std::fmt::Display for EnergyReading {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let color = if self.blue { "蓝" } else { "黄" };
+        write!(f, "{color} {}/61 点", self.points)
+    }
 }
 impl EnergyReading {
     pub(crate) fn stable(self, next: Self) -> Option<u32> {

@@ -497,18 +497,13 @@ fn run(command: &str, args: &Args) -> Result<(), String> {
                     memory.learn_ability(TEXT_CRUSH, shot.ability_text())?;
                     memory.learn_text(TEXT_IDLE, shot.hint_text());
                 }
-                Some("land_dialog") => {
-                    if !shot.yes_chosen() {
-                        return Err("请选择是".into());
-                    }
-                    memory.learn_text("land_dialog", shot.dialog());
-                }
+                Some("land_dialog") => memory.learn_land(&shot)?,
                 Some("human") => {
                     memory.learn_ability(TEXT_FLOAT, shot.ability_text())?;
                     memory.learn_text(TEXT_HUMAN, shot.hint_text());
                 }
                 Some(name @ (TEXT_PLACE | TEXT_REPLACE)) => {
-                    memory.learn_mode(name, shot.mode_text())?;
+                    memory.learn_mode(name, &shot)?;
                 }
                 Some(name) if TEXT_BREAK.contains(&name) => {
                     memory.learn_text(name, shot.hint_text());
@@ -544,7 +539,7 @@ fn run(command: &str, args: &Args) -> Result<(), String> {
             }
             let slot = shot.selected_slot();
             println!(
-                "随身栏 {}，选中 {slot:?}，数量 {:?}，手持第 {:?} 格，碎岩 {:?}，飘浮 {:?}，正常形态 {:?}，一次放 {:?}，普通放置模式 {}，可操作 {:?}，能量 {}",
+                "随身栏 {}，选中 {slot:?}，数量 {:?}，手持第 {:?} 格，碎岩 {:?}，飘浮 {:?}，正常形态 {:?}，一次放 {:?}，普通放置模式 {}，可操作 {:?}，能量 {}（施工用读数：{}），解除变身确认框 {}",
                 shot.pouch_visible(),
                 memory.read(&shot.count_glyphs(index)),
                 shot.held_slot(0..SLOTS).map(|s| s + 1),
@@ -555,6 +550,9 @@ fn run(command: &str, args: &Args) -> Result<(), String> {
                 memory.places(&shot),
                 memory.shows(TEXT_IDLE, &shot.hint_text()),
                 shot.energy(),
+                shot.reliable_energy()
+                    .map_or("不可信".into(), |e| e.to_string()),
+                memory.asks_to_land(&shot),
             );
             Ok(())
         }
