@@ -24,7 +24,10 @@ const QUOTE = {
   demolish: { steps: 121, blocks: 87, seconds: 154, energy: 52 },
 };
 /** 施工规划说这里能搭。 */
-const approve = (session: EditorSession) => session.judgeBuilding(placed(session), { state: "ok", quote: QUOTE });
+const approve = (session: EditorSession) => {
+  const asked = session.askBuilding();
+  return asked !== null && session.answerBuilding(asked.ask, { state: "ok", quote: QUOTE });
+};
 const cover = (boxes: readonly { min: Vec3; size: Vec3 }[], { x, y, z }: Vec3) =>
   boxes.some(
     ({ min, size }) =>
@@ -170,37 +173,106 @@ describe("整栋落位", () => {
     // 评审的反例：东 -10 南 44 占地都量过、空着、一样高，飘浮施工却够不到。
     session.moveBuilding(-10, 44);
     expect(placed(session)).toMatchObject({ check: { issues: [] }, verdict: { state: "unasked" } });
-    // 还没问、正在问、没有施工规划可问，都不能确认。
+    // 还没问、正在问，都不能确认。
     expect(session.confirmBuilding()).toBe(false);
     expect(session.state.notice!.text).toMatch(/施工规划还没有核对/);
-    session.judgeBuilding(placed(session), { state: "asking" });
+    const first = session.askBuilding()!;
+    expect(JSON.parse(first.placement).at).toEqual({ east: -10, south: 44, ground: 4 });
+    expect(placed(session).verdict).toEqual({ state: "asking", ask: first.ask });
     expect(session.confirmBuilding()).toBe(false);
-    session.judgeBuilding(placed(session), { state: "none" });
-    expect(session.confirmBuilding()).toBe(false);
-    expect(session.state.notice!.text).toMatch(/没有施工规划/);
+    // 正在问的时候不再发第二次。
+    expect(session.askBuilding()).toBeNull();
     // 规划不肯：说出它的原因。
-    session.judgeBuilding(placed(session), { state: "refused", reason: "没有找到飘浮可行的搭建顺序" });
+    expect(session.answerBuilding(first.ask, { state: "refused", reason: "没有找到飘浮可行的搭建顺序" })).toBe(true);
     expect(session.confirmBuilding()).toBe(false);
     expect(session.state.notice).toEqual({ tone: "error", text: "这里不能落位：没有找到飘浮可行的搭建顺序" });
     expect(placed(session).confirmed).toBe(false);
     expect(() => session.exportPlacement()).toThrow(/还没有确认/);
-    // 给规划看的草稿随时有，但它不是确认过的落位。
-    expect(JSON.parse(session.draftPlacement()!).at).toEqual({ east: -10, south: 44, ground: 4 });
+    // 同一次请求答过一次就结束了，再来的不认。
+    expect(session.answerBuilding(first.ask, { state: "ok", quote: QUOTE })).toBe(false);
+    expect(placed(session).verdict.state).toBe("refused");
 
-    // 挪到规划说行的地方才能确认；答复只对问的那个位置有效。
-    const asked = placed(session);
+    // 挪到规划说行的地方才能确认。
     session.moveBuilding(-11, 46);
-    expect(session.judgeBuilding(asked, { state: "ok", quote: QUOTE })).toBe(false);
     expect(placed(session).verdict).toEqual({ state: "unasked" });
     expect(session.confirmBuilding()).toBe(false);
     expect(approve(session)).toBe(true);
     expect(session.confirmBuilding()).toBe(true);
-    // 占地有问题的位置没有草稿，规划说行也不算。
+    // 占地有问题的位置没有草稿，也不去问。
     session.moveBuilding(-15, 46);
     expect(session.draftPlacement()).toBeNull();
-    approve(session);
+    expect(session.askBuilding()).toBeNull();
     expect(session.confirmBuilding()).toBe(false);
     expect(session.state.notice!.text).toMatch(/有东西占着|没有量过/);
+    // 没有施工规划可问的宿主：确认不了。
+    session.moveBuilding(-11, 46);
+    session.withoutPlanner();
+    expect(placed(session).verdict).toEqual({ state: "none" });
+    expect(session.confirmBuilding()).toBe(false);
+    expect(session.state.notice!.text).toMatch(/没有施工规划/);
+    // 没问到（后端出错）也确认不了，说法与规划拒绝不同。
+    session.moveBuilding(-12, 46);
+    const failed = session.askBuilding()!;
+    session.answerBuilding(failed.ask, { state: "failed", reason: "读不出岛数据" });
+    expect(session.confirmBuilding()).toBe(false);
+    expect(session.state.notice!.text).toBe("这里不能落位：没能问到施工规划（读不出岛数据）");
+  });
+
+  it("复审必改 1：答复只认发出它的那一次请求，折返回原处、重新放、换岛数据以后都不认旧的", () => {
+    const session = start();
+    session.moveBuilding(-11, 46);
+    const first = session.askBuilding()!;
+    // 挪开又挪回同一格：位置一样，却已经不是那一次请求了。
+    session.moveBuilding(-12, 46);
+    session.moveBuilding(-11, 46);
+    expect(placed(session)).toMatchObject({ east: -11, south: 46, verdict: { state: "unasked" } });
+    // 旧答复落在还没重问的时候：不认，也不妨碍重问。
+    expect(session.answerBuilding(first.ask, { state: "ok", quote: QUOTE })).toBe(false);
+    expect(placed(session).verdict).toEqual({ state: "unasked" });
+    const second = session.askBuilding()!;
+    expect(second.ask).toBeGreaterThan(first.ask);
+    // 旧答复落在重问以后、新答复之前：不认。
+    expect(session.answerBuilding(first.ask, { state: "ok", quote: QUOTE })).toBe(false);
+    expect(placed(session).verdict).toEqual({ state: "asking", ask: second.ask });
+    // 新答复是拒绝；旧的 ok 再晚到也盖不掉。
+    expect(session.answerBuilding(second.ask, { state: "refused", reason: "岛模型变了" })).toBe(true);
+    expect(session.answerBuilding(first.ask, { state: "ok", quote: QUOTE })).toBe(false);
+    expect(placed(session).verdict).toEqual({ state: "refused", reason: "岛模型变了" });
+    expect(session.confirmBuilding()).toBe(false);
+
+    // 收起再放同一张蓝图到同一格、换了岛数据再放：之前的编号都对不上。
+    session.moveBuilding(-12, 46);
+    const third = session.askBuilding()!;
+    session.cancelBuilding();
+    session.startBuilding(HOUSE, { east: -12, south: 46 });
+    expect(session.answerBuilding(third.ask, { state: "ok", quote: QUOTE })).toBe(false);
+    const fourth = session.askBuilding()!;
+    session.setLand(readIslandMap(MINE));
+    expect(session.state.building).toBeNull();
+    session.startBuilding(HOUSE, { east: -12, south: 46 });
+    expect(session.answerBuilding(fourth.ask, { state: "ok", quote: QUOTE })).toBe(false);
+    expect(session.askBuilding()!.ask).toBeGreaterThan(fourth.ask);
+    expect(session.confirmBuilding()).toBe(false);
+  });
+
+  it("复审建议 1：落位时撤销和重做不动底下的规划，并说明为什么", () => {
+    const session = EditorSession.field(sampleCatalog, land);
+    const at = land.toEditor(-9, 52);
+    session.state.plan.commit([], [{ placeableId: "blk_brick", at: vec(at.x, 4 + land.lift, at.z), rotation: 0 }]);
+    session.startBuilding(HOUSE);
+    const before = placed(session);
+    session.undo();
+    expect(session.state.plan.pieces.size).toBe(1);
+    expect(session.state.notice!.text).toMatch(/整栋落位时不能撤销或重做/);
+    session.redo();
+    expect(session.state.plan.pieces.size).toBe(1);
+    expect(placed(session)).toBe(before);
+    session.cancelBuilding();
+    session.undo();
+    expect(session.state.plan.pieces.size).toBe(0);
+    // 收起以后重做照常。落位期间没有动过撤销记录。
+    session.redo();
+    expect(session.state.plan.pieces.size).toBe(1);
   });
 
   it("必改 1：初始位置可以由施工规划给；没给时先停在占地没问题的第一处，仍要规划核对", () => {

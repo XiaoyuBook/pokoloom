@@ -17,6 +17,8 @@ export type PlacementAnswer = PlacementQuote | { readonly refused: string };
 export interface PickedBuilding {
   readonly source: string;
   readonly at?: { readonly east: number; readonly south: number } | null;
+  /** 要告诉用户的话，例如为什么没有代选位置。 */
+  readonly hint?: string | null;
 }
 
 /**
@@ -31,7 +33,10 @@ export interface PlacingHost {
   openBuilding(): Promise<PickedBuilding | null>;
   /** 让施工规划看看这张蓝图搭不搭得了。搭不了时返回原因。 */
   check?(blueprint: string): Promise<string | null>;
-  /** 让施工规划算这个落位的计划；放不下、够不到时给出原因。只做计算，不连任何设备。 */
+  /**
+   * 让施工规划算这个落位的计划；放不下、够不到时返回 `{ refused }` 给出原因。只做计算，不连任何设备。
+   * 没能问到（读不到岛数据、后端出错）时抛出，界面会与“规划说搭不了”分开写。
+   */
   quote?(placement: string): Promise<PlacementAnswer>;
   savePlacement(json: string): Promise<boolean>;
 }

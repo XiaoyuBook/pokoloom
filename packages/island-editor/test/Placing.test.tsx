@@ -222,6 +222,113 @@ describe("整栋落位的面板", () => {
     expect(button("确认落位")!.disabled).toBe(true);
   });
 
+  it("复审必改 1：折返回原处以后，第一次问的旧答复晚到，不能盖掉新的拒绝", async () => {
+    let late!: (value: PlacementAnswer) => void;
+    host.openBuilding.mockResolvedValue({ source: HOUSE, at: { east: -11, south: 46 } });
+    host.quote
+      // 第一次在东 -11 南 46 问，答复迟迟不回。
+      .mockImplementationOnce(() => new Promise((resolve) => (late = resolve)))
+      // 挪到东 -12 南 46，照常答复。
+      .mockImplementationOnce(planner)
+      // 挪回东 -11 南 46 再问：这期间岛数据变了，规划不肯了。
+      .mockImplementationOnce(async () => ({ refused: "岛模型已经变了，这里现在放不下" }));
+    await click("整栋落位");
+    await settle();
+    await move(-12, 46);
+    await move(-11, 46);
+    expect(host.quote).toHaveBeenCalledTimes(3);
+    expect(panel()!.dataset.verdict).toBe("refused");
+    // 旧答复这时才到。
+    await act(async () => late(QUOTE));
+    expect(panel()!.dataset.verdict).toBe("refused");
+    expect(alerts().join()).toMatch(/岛模型已经变了/);
+    expect(panel()!.textContent).not.toContain("这里可以放");
+    expect(button("确认落位")!.disabled).toBe(true);
+    expect(session.confirmBuilding()).toBe(false);
+    expect(() => session.exportPlacement()).toThrow(/还没有确认/);
+  });
+
+  it("复审必改 1：折返后旧答复落在还没重问的那一会儿里，也不作数，照样重问", async () => {
+    let late!: (value: PlacementAnswer) => void;
+    host.openBuilding.mockResolvedValue({ source: HOUSE, at: { east: -11, south: 46 } });
+    host.quote
+      .mockImplementationOnce(() => new Promise((resolve) => (late = resolve)))
+      .mockImplementationOnce(async () => ({ refused: "岛模型已经变了，这里现在放不下" }));
+    await click("整栋落位");
+    await settle();
+    expect(panel()!.dataset.verdict).toBe("asking");
+    // 挪开又挪回，还没停够时间、没有重问，旧答复就到了。
+    await act(async () => {
+      session.moveBuilding(-12, 46);
+      session.moveBuilding(-11, 46);
+    });
+    await act(async () => late(QUOTE));
+    expect(panel()!.dataset.verdict).toBe("unasked");
+    expect(button("确认落位")!.disabled).toBe(true);
+    expect(session.confirmBuilding()).toBe(false);
+    // 停够了照样重问，以这一次为准。
+    await settle();
+    expect(host.quote).toHaveBeenCalledTimes(2);
+    expect(panel()!.dataset.verdict).toBe("refused");
+  });
+
+  it("复审必改 1：岛数据换了以后，换之前问的答复不算到重新放的建筑上", async () => {
+    let late!: (value: PlacementAnswer) => void;
+    host.openBuilding.mockResolvedValue({ source: HOUSE, at: { east: -11, south: 46 } });
+    host.quote.mockImplementationOnce(() => new Promise((resolve) => (late = resolve)));
+    await click("整栋落位");
+    await settle();
+    // 岛数据换了一份：正在落位的收起。
+    await act(async () => session.setLand(readIslandMap(MINE)));
+    expect(panel()).toBeNull();
+    host.quote.mockImplementation(async () => ({ refused: "新的岛数据上这里放不下" }));
+    await click("整栋落位");
+    expect(session.state.building).toMatchObject({ east: -11, south: 46 });
+    await act(async () => late(QUOTE));
+    expect(panel()!.dataset.verdict).not.toBe("ok");
+    await settle();
+    expect(panel()!.dataset.verdict).toBe("refused");
+    expect(session.confirmBuilding()).toBe(false);
+  });
+
+  it("复审建议 1：落位时 Ctrl+Z 不会悄悄撤掉底下规划里的方块；选文件的按钮不能连点", async () => {
+    const { plan } = session.state;
+    const at = land.toEditor(-9, 52);
+    plan.commit([], [{ placeableId: "blk_brick", at: { x: at.x, y: 4 + land.lift, z: at.z }, rotation: 0 }]);
+    await act(async () => session.select([]));
+    expect(session.state.plan.pieces.size).toBe(1);
+    // 选文件的框还开着的时候再点，不会再开一个。
+    let pick!: (value: { source: string }) => void;
+    host.openBuilding.mockImplementationOnce(() => new Promise((resolve) => (pick = resolve)));
+    await click("整栋落位");
+    expect(button("整栋落位")!.disabled).toBe(true);
+    await click("整栋落位");
+    expect(host.openBuilding).toHaveBeenCalledTimes(1);
+    await act(async () => pick({ source: HOUSE }));
+    await settle();
+    expect(panel()).not.toBeNull();
+
+    for (const init of [{ ctrlKey: true }, { ctrlKey: true, shiftKey: true }, { metaKey: true }]) {
+      await act(async () => {
+        const view = container.querySelector<HTMLElement>(".pl-viewport")!;
+        view.dispatchEvent(new KeyboardEvent("keydown", { key: "z", bubbles: true, cancelable: true, ...init }));
+      });
+      expect(session.state.plan.pieces.size).toBe(1);
+    }
+    await act(async () => {
+      const view = container.querySelector<HTMLElement>(".pl-viewport")!;
+      view.dispatchEvent(new KeyboardEvent("keydown", { key: "y", ctrlKey: true, bubbles: true, cancelable: true }));
+    });
+    expect(session.state.plan.pieces.size).toBe(1);
+    expect(session.state.notice).toMatchObject({ tone: "error" });
+    expect(session.state.notice!.text).toMatch(/整栋落位时不能撤销/);
+    expect(session.state.building).not.toBeNull();
+    // 收起以后照常撤销。
+    await press("Escape");
+    await act(async () => session.undo());
+    expect(session.state.plan.pieces.size).toBe(0);
+  });
+
   it("施工规划不收的蓝图，落位前就拒绝", async () => {
     host.check.mockResolvedValue("第 1 层分成了不相连的几块");
     await click("整栋落位");
@@ -241,14 +348,28 @@ describe("整栋落位的面板", () => {
     expect([session.state.building, session.state.notice]).toEqual([null, null]);
   });
 
-  it("问不到施工规划时当作不能放，写出原因", async () => {
-    host.quote.mockRejectedValue(new Error("连不上"));
+  it("复审建议 3：没问到施工规划和规划说搭不了，写法不一样", async () => {
+    host.quote.mockRejectedValue(new Error("本机保存的扫描数据读不出来"));
     await click("整栋落位");
     await settle();
-    expect(alerts()).toEqual([
-      expect.stringMatching(/^这里不能落位，施工规划搭不了：连不上/),
-    ]);
+    expect(panel()!.dataset.verdict).toBe("failed");
+    expect(alerts()).toEqual(["没能问到施工规划，所以不能确认：本机保存的扫描数据读不出来"]);
+    // 换位置帮不上忙，不提。
+    expect(panel()!.textContent).not.toContain("换个位置");
     expect(button("确认落位")!.disabled).toBe(true);
+    expect(session.confirmBuilding()).toBe(false);
+    expect(session.state.notice!.text).toMatch(/没能问到施工规划/);
+    // 规划说搭不了的才提示换位置。
+    host.quote.mockImplementation(planner);
+    await move(-10, 44);
+    expect(panel()!.dataset.verdict).toBe("refused");
+    expect(panel()!.textContent).toContain("换个位置试试");
+  });
+
+  it("宿主说没有代选位置时，把它的话告诉用户", async () => {
+    host.openBuilding.mockResolvedValue({ source: HOUSE, hint: "这张蓝图较大，没有代选位置，请自己拖" });
+    await click("整栋落位");
+    expect(session.state.notice).toEqual({ tone: "info", text: "这张蓝图较大，没有代选位置，请自己拖" });
   });
 
   it("必改 1：没有施工规划可问的宿主只能拖动和看占地检查，确认不了，也导不出落位", async () => {

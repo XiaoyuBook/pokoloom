@@ -1,4 +1,4 @@
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { type EditorSession, type PhaseFigures, messageOf } from "../core";
 import type { PlacingHost } from "./host";
 import { useSession } from "./useSession";
@@ -39,24 +39,25 @@ export function Placing({
   // 换了地形以后，能不能落位要重新看。
   useSession(session, (s) => s.plan.terrain);
 
-  // 每停到一处占地没问题的地方，问一次施工规划。挪走以后，迟到的答复不作数。
+  /** 选文件的框还开着。 */
+  const [opening, setOpening] = useState(false);
+
+  // 每停到一处占地没问题的地方，问一次施工规划。每一次请求有自己的编号，会话只认当前这一次的
+  // 答复：挪走、挪走又挪回、换了岛数据以后，之前的答复都不作数。
   useEffect(() => {
     if (!placing || placing.verdict.state !== "unasked" || placing.check.issues.length > 0) return;
     const { quote } = host;
-    if (!quote) {
-      session.judgeBuilding(placing, { state: "none" });
-      return;
-    }
+    if (!quote) return session.withoutPlanner();
     const timer = setTimeout(() => {
-      const draft = session.draftPlacement();
-      if (draft === null || !session.judgeBuilding(placing, { state: "asking" })) return;
-      quote(draft).then(
+      const asked = session.askBuilding();
+      if (!asked) return;
+      quote(asked.placement).then(
         (answer) =>
-          session.judgeBuilding(
-            placing,
+          session.answerBuilding(
+            asked.ask,
             "refused" in answer ? { state: "refused", reason: answer.refused } : { state: "ok", quote: answer },
           ),
-        (cause: unknown) => session.judgeBuilding(placing, { state: "refused", reason: messageOf(cause) }),
+        (cause: unknown) => session.answerBuilding(asked.ask, { state: "failed", reason: messageOf(cause) }),
       );
     }, ASK_AFTER_MS);
     return () => clearTimeout(timer);
@@ -69,16 +70,24 @@ export function Placing({
       session.notify("error", `${label}失败：${messageOf(cause)}`);
     }
   };
-  const open = () =>
-    run("整栋落位", async () => {
-      const picked = await host.openBuilding();
-      if (picked === null) return;
-      // 先让施工规划看一眼：它搭不了的蓝图不必拖。
-      const refused = await host.check?.(picked.source);
-      if (refused) throw new Error(refused);
-      session.startBuilding(picked.source, picked.at ?? null);
-      onFocusView();
-    });
+  const open = async () => {
+    if (opening) return;
+    setOpening(true);
+    try {
+      await run("整栋落位", async () => {
+        const picked = await host.openBuilding();
+        if (picked === null) return;
+        // 先让施工规划看一眼：它搭不了的蓝图不必拖。
+        const refused = await host.check?.(picked.source);
+        if (refused) throw new Error(refused);
+        session.startBuilding(picked.source, picked.at ?? null);
+        if (picked.hint) session.notify("info", picked.hint);
+        onFocusView();
+      });
+    } finally {
+      setOpening(false);
+    }
+  };
   const save = () => run("导出落位", () => host.savePlacement(session.exportPlacement()));
 
   if (!session.land) return null;
@@ -89,6 +98,7 @@ export function Placing({
           type="button"
           className="pl-stamp pl-flat"
           title="选一张蓝图，整栋拖到岛上量过的地方。只出施工计划，不操作游戏"
+          disabled={opening}
           onClick={() => void open()}
         >
           <span className="pl-face">整栋落位</span>
@@ -136,6 +146,12 @@ export function Placing({
             <strong>这里不能落位，施工规划搭不了：</strong>
             {verdict.reason}
             <p className="pl-muted">占地本身没有问题时，多半是施工要悬停的旁边一格被挡住了，换个位置试试。</p>
+          </div>
+        )}
+        {clear && verdict.state === "failed" && (
+          <div role="alert">
+            <strong>没能问到施工规划，所以不能确认：</strong>
+            {verdict.reason}
           </div>
         )}
         {clear && verdict.state === "ok" && (

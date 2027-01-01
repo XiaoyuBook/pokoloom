@@ -54,12 +54,20 @@ export interface Notice {
 /**
  * 施工规划对一个落位的答复。“可以放”只看它：占地检查通过只是必要条件，飘浮施工在占地外悬停的
  * 地方被挡住时，只有规划判得出。
- * `unasked` 还没问（刚挪过，或占地有问题不必问）；`none` 这个宿主没有施工规划可问。
+ *
+ * - `unasked` 还没问（刚放下或刚挪过，或占地有问题不必问）。
+ * - `asking` 问了还没答。`ask` 是这一次请求的编号，只有带着同一个编号回来的答复才作数。
+ * - `none` 这个宿主没有施工规划可问。
+ * - `ok` 规划算得出计划。`refused` 规划判定搭不了。`failed` 没问到（读不到岛数据、后端出错）。
  */
 export type PlanVerdict =
-  | { readonly state: "unasked" | "asking" | "none" }
+  | { readonly state: "unasked" | "none" }
+  | { readonly state: "asking"; readonly ask: number }
+  | PlanAnswer;
+/** 一次请求的结果。 */
+export type PlanAnswer =
   | { readonly state: "ok"; readonly quote: PlacementQuote }
-  | { readonly state: "refused"; readonly reason: string };
+  | { readonly state: "refused" | "failed"; readonly reason: string };
 
 /**
  * 正在整栋落位的一张蓝图。它是计划之外的一条独立数据：不进 `plan`，不改蓝图，也不进撤销记录。
@@ -166,6 +174,8 @@ export class EditorSession {
   } | null = null;
   /** 快捷栏里各物件上次使用的先后。 */
   readonly #used: string[] = [];
+  /** 问施工规划的请求编号，整个会话里只增不减：旧请求的编号永远对不上新的。 */
+  #asks = 0;
   /** 现在这块地的岛坐标和核实过的地面，以及它属于哪份地形。 */
   #land: { readonly frame: LandFrame; readonly terrain: Plan["terrain"] } | null = null;
 
@@ -406,14 +416,31 @@ export class EditorSession {
     this.moveBuilding(at.east, at.south);
   }
   /**
-   * 记下施工规划对 `of` 这个位置的答复。建筑已经挪走时不记，返回 false。
+   * 开始问施工规划：给这一次请求发一个编号，记成“正在问”，并给出要问的落位。
+   * 只在还没问过、占地也没问题时才问；否则返回 null。
    */
-  judgeBuilding(of: Placing, verdict: PlanVerdict): boolean {
+  askBuilding(): { readonly ask: number; readonly placement: string } | null {
     const placing = this.#state.building;
-    const same = placing && placing.building === of.building && placing.east === of.east && placing.south === of.south;
-    if (!placing || !same) return false;
-    this.#set({ building: { ...placing, verdict, confirmed: placing.confirmed && verdict.state === "ok" } });
+    const placement = this.draftPlacement();
+    if (!placing || placing.verdict.state !== "unasked" || placement === null) return null;
+    const ask = ++this.#asks;
+    this.#set({ building: { ...placing, verdict: { state: "asking", ask } } });
+    return { ask, placement };
+  }
+  /**
+   * 记下编号为 `ask` 的那一次请求的答复。只有它正是当前这一次请求时才记；建筑挪过（哪怕又挪回
+   * 原处）、重新放过、岛数据换过以后，之前的请求都不再是“当前这一次”，它们的答复一律丢弃。
+   */
+  answerBuilding(ask: number, answer: PlanAnswer): boolean {
+    const placing = this.#state.building;
+    if (placing?.verdict.state !== "asking" || placing.verdict.ask !== ask) return false;
+    this.#set({ building: { ...placing, verdict: answer } });
     return true;
+  }
+  /** 这个宿主没有施工规划可问：记下来，这样的落位确认不了。 */
+  withoutPlanner(): void {
+    const placing = this.#state.building;
+    if (placing?.verdict.state === "unasked") this.#set({ building: { ...placing, verdict: { state: "none" } } });
   }
   /** 给施工规划看的落位。占地有问题时没有；它还不是确认过的落位，不能拿去导出。 */
   draftPlacement(): string | null {
@@ -435,7 +462,9 @@ export class EditorSession {
         ? (issue?.message ?? "出发格没有量过")
         : verdict.state === "refused"
           ? verdict.reason
-          : verdict.state === "none"
+          : verdict.state === "failed"
+            ? `没能问到施工规划（${verdict.reason}）`
+            : verdict.state === "none"
             ? "这里没有施工规划可问，能不能搭没有核对过；请在桌面软件里落位"
             : verdict.state !== "ok"
               ? "施工规划还没有核对完，稍等一下"
@@ -751,6 +780,7 @@ export class EditorSession {
 
   undo(): void {
     this.endStroke();
+    if (this.#refuseHistory()) return;
     const { plan, dirty } = this.#state;
     const change = plan.undo();
     if (change) return this.#changed(change);
@@ -761,6 +791,7 @@ export class EditorSession {
   }
   redo(): void {
     this.endStroke();
+    if (this.#refuseHistory()) return;
     const { plan, dirty } = this.#state;
     const change = plan.redo();
     if (change) return this.#changed(change);
@@ -768,6 +799,16 @@ export class EditorSession {
     if (!next) return;
     this.#before.push({ plan, dirty });
     this.#swap(next.plan, next.dirty);
+  }
+
+  /**
+   * 整栋落位不进撤销记录。落位时按撤销，本意多半是撤回刚才那一下挪动，真撤的话动的却是底下
+   * 规划里的方块，所以这时不撤，并说明。
+   */
+  #refuseHistory(): boolean {
+    if (!this.#state.building) return false;
+    this.#fail("整栋落位时不能撤销或重做规划里的改动：落位本身不在撤销记录里。先确认或取消落位");
+    return true;
   }
 
   /** 换成另一份计划。原计划可用撤销找回。 */
