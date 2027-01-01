@@ -237,13 +237,12 @@ pub fn main() -> ExitCode {
 }
 
 fn structure(args: &Args) -> Result<Structure, String> {
-    let start = args.column("--start")?;
-    Structure::new(blueprint_cells(args)?, start).map_err(|e| e.to_string())
+    structure_from(args, args.column("--start")?)
 }
 
-/// 飘浮不走步行的顺序，各层不必连成一片；出发格与能否搭通由飘浮规划检查。
-fn floating(args: &Args) -> Result<Structure, String> {
-    Structure::floating(blueprint_cells(args)?).map_err(|e| e.to_string())
+/// 飘浮的出发格在建筑外，由飘浮规划自己检查，因此这里可以不给起点。
+fn structure_from(args: &Args, start: Option<Column>) -> Result<Structure, String> {
+    Structure::new(blueprint_cells(args)?, start).map_err(|e| e.to_string())
 }
 
 fn blueprint_cells(args: &Args) -> Result<BTreeSet<Cell>, String> {
@@ -276,6 +275,11 @@ fn fixed(args: &Args) -> Result<BTreeSet<Cell>, String> {
         })
         .collect::<Option<_>>()
         .ok_or_else(|| "--avoid 应为 x,z;x,z".into())
+}
+
+/// 飘浮不走步行的顺序，各层不必连成一片；出发格与能否搭通由飘浮规划检查。
+fn floating(args: &Args) -> Result<Structure, String> {
+    Structure::floating(blueprint_cells(args)?).map_err(|e| e.to_string())
 }
 
 /// 出发格、禁飞的格子、周围地面的高低（没量过则没有）。
