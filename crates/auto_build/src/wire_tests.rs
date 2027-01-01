@@ -57,6 +57,8 @@ pub(crate) enum Hint {
     Place,
     /// 按住 ZL，替换模式。
     Replace,
+    /// 把方块收起来了（按过 B）：手持格不亮，画面上没有预览，提示行不显示一次放几块。
+    Stowed,
 }
 
 #[derive(Clone, Debug)]
@@ -284,8 +286,10 @@ impl Scene {
             // 手持格的高亮没了：不再拿着方块。
             c.fill(480 + 107 * SLOT - 40, 903, 81, 55, [245; 3]);
         }
-        if self.hint != Hint::Released {
-            c = held(c, self.hint == Hint::Replace);
+        match self.hint {
+            Hint::Released => {}
+            Hint::Place | Hint::Replace => c = held(c, self.hint == Hint::Replace),
+            Hint::Stowed => stowed(&mut c),
         }
         power(&mut c, 61);
         c
@@ -440,7 +444,7 @@ fn placed(before: &Scene, after: &Scene, cells: &[Cell], solid: &[Cell]) -> Resu
     let stamp = stamp(&was, cells, &solid);
     let span = Span::default();
     let fit = stamp.preview(&was, &span)?;
-    stamp.landed(&fit, &was, &now, &span)
+    stamp.landed(&fit, &was, &now, &span)?.sure()
 }
 
 /// 放下 `cells` 之后的样子：方块在原地，预览挪到上面一层，数量少了，提示行回到没按 ZL。
@@ -827,6 +831,15 @@ pub(crate) const STONE: [f32; 3] = [115.0, 118.0, 122.0];
 pub(crate) const CLAY: [f32; 3] = [205.0, 160.0, 95.0];
 pub(crate) const SAND: [f32; 3] = [218.0, 195.0, 132.0];
 
+/// 悬空的非法预览的颜色。实机夜里在草地上量到盖上去的约为 [200, 71, 80]，这里取白天的样子。
+const RED: [f32; 3] = [235.0, 70.0, 60.0];
+
+/// 这一格离地、六面都不挨着方块：实机上预览调到这样的地方就变红。
+fn afloat(c: Cell, solid: &[Cell]) -> bool {
+    let near = |b: &Cell| (b.x - c.x).abs() + (b.y - c.y).abs() + (b.z - c.z).abs() == 1;
+    c.y > 0 && !solid.iter().any(near)
+}
+
 /// 两套画法都能出一张按住或松开 ZL 的整幅画面。
 pub(crate) trait Picture: Sized {
     fn frame(&self, hint: Hint) -> Arc<Vec<u8>>;
@@ -834,21 +847,37 @@ pub(crate) trait Picture: Sized {
     fn lifted(&self, by: i32) -> Self;
 }
 
+/// 界面上方块收起来之后的样子：手持格的高亮没了，“摆放数量”后面的数字也没了。
+pub(crate) fn stowed(c: &mut crate::target::tests::Canvas) {
+    c.fill(480 + 107 * SLOT - 40, 903, 81, 55, [245; 3]);
+    c.fill(986, 1024, 32, 32, [50; 3]);
+}
+
 impl Picture for Scene {
     fn frame(&self, hint: Hint) -> Arc<Vec<u8>> {
+        // 收起方块之后画面上没有预览。
+        let preview = if hint == Hint::Stowed {
+            vec![]
+        } else {
+            self.preview.clone()
+        };
         Scene {
             hint,
+            preview,
             ..self.clone()
         }
         .bytes()
     }
     fn lifted(&self, by: i32) -> Self {
+        let preview: Vec<Cell> = self
+            .preview
+            .iter()
+            .map(|c| Cell { y: c.y + by, ..*c })
+            .collect();
+        let hung = preview.iter().all(|&c| afloat(c, &self.blocks));
         Scene {
-            preview: self
-                .preview
-                .iter()
-                .map(|c| Cell { y: c.y + by, ..*c })
-                .collect(),
+            red: self.red || hung && !preview.is_empty(),
+            preview,
             ..self.clone()
         }
     }
@@ -859,8 +888,18 @@ impl Picture for Plain {
         Plain::frame(self, hint)
     }
     fn lifted(&self, by: i32) -> Self {
+        let solid: Vec<Cell> = self
+            .voxels
+            .iter()
+            .filter(|v| matches!(v.1, Voxel::Solid(_)))
+            .map(|v| v.0)
+            .collect();
         let lift = |&(c, v): &(Cell, Voxel)| match v {
-            Voxel::Ghost(..) => (Cell { y: c.y + by, ..c }, v),
+            Voxel::Ghost(color, alpha) => {
+                let c = Cell { y: c.y + by, ..c };
+                let hung = afloat(c, &solid);
+                (c, Voxel::Ghost(if hung { RED } else { color }, alpha))
+            }
             _ => (c, v),
         };
         Plain {
@@ -920,7 +959,7 @@ fn plain_placed(before: &Plain, after: &Plain) -> Result<Landed, String> {
     let stamp = stamp(&was, &[TARGET], &solid);
     let span = Span::default();
     let fit = stamp.preview(&was, &span)?;
-    stamp.landed(&fit, &was, &now, &span)
+    stamp.landed(&fit, &was, &now, &span)?.sure()
 }
 
 /// 两套画法对同一个场面得画出同一个几何：预览都落在判据去找的地方。
@@ -1249,7 +1288,7 @@ fn repair_things_that_are_not_a_preview_are_refused() {
     }
 }
 
-const ODD: &str = "盖在上面的不是一层白到沙色的浅色半透明";
+const ODD: &str = "盖在上面的不是一层浅色的半透明";
 
 /// 顶面像不像合法预览，逐条规则各有一个只有它拦得住的读数。合法的三条是实机量到的。
 #[test]
@@ -1516,25 +1555,25 @@ fn hovering_two_layers_up_the_layers_we_stamp_are_told() {
             .follows(&fit, &here, &away, &here, &span)
             .unwrap_or_else(|e| panic!("第 {y} 层: {e}"));
         let held = scene(vec![block(t, CLAY), ghost(up, 0.34)]).shot();
-        let lifted = scene(vec![block(t, CLAY), ghost(cell(0, y + 2, 1), 0.34)]).shot();
+        let stowed = scene(vec![block(t, CLAY)]).shot();
         stamp
             .landed(&fit, &here, &held, &span)
             .unwrap_or_else(|e| panic!("第 {y} 层: {e}"));
         stamp
-            .stays(&fit, [&here, &away], [&held, &lifted], &span)
+            .stays(&fit, [&here, &away], [&held, &stowed], &span)
             .unwrap_or_else(|e| panic!("第 {y} 层: {e}"));
         // 放好之后预览要是还留在目标格（其实没放上），照样对不上。
         assert!(
             stamp
-                .stays(&fit, [&here, &away], [&here, &away], &span)
+                .stays(&fit, [&here, &away], [&here, &scene(vec![]).shot()], &span)
                 .is_err(),
             "第 {y} 层"
         );
     }
 }
 
-/// 放置前后“调高一层”的核对里，每一条各有一个只有它拦得住的场面：去掉哪一条，对应的场面
-/// 就会被放行。
+/// 放置前“调高一层”、放置后“收起方块”的核对里，每一条各有一个只有它拦得住的场面：去掉
+/// 哪一条，对应的场面就会被放行。
 #[test]
 fn every_check_around_the_nudge_stops_something_on_its_own() {
     let (span, solid) = (Span::default(), BTreeSet::new());
@@ -1566,28 +1605,34 @@ fn every_check_around_the_nudge_stops_something_on_its_own() {
         .unwrap_err();
     assert!(err.contains("它不是预览"), "{err}");
 
-    // 放置后，方块落在目标格、预览被挤到上面：各项都对得上。
-    let placed = |y: i32| scene(vec![block(TARGET, CLAY), ghost(cell(0, y, 1), 0.34)]).shot();
-    let after = |held: &Shot, lifted: &Shot| {
+    // 放置后，方块落在目标格、下一块的预览在它顶上，收起之后预览没了：各项都对得上。
+    let after = |held: Vec<(Cell, Voxel)>, stowed: Vec<(Cell, Voxel)>| {
+        let (held, stowed) = (scene(held).shot(), scene(stowed).shot());
         stamp
-            .stays(&fit, [&here, &away], [held, lifted], &span)
+            .stays(&fit, [&here, &away], [&held, &stowed], &span)
             .map(|_| ())
     };
-    after(&placed(1), &placed(2)).unwrap();
+    let laid = block(TARGET, CLAY);
+    after(vec![laid, ghost(up, 0.34)], vec![laid]).unwrap();
 
-    // 再调高一层时画面上哪里都没动：目标格没动说明不了什么。
-    let err = after(&placed(1), &placed(1)).unwrap_err();
-    assert!(err.contains("没有东西跟着动"), "{err}");
+    // 实机上的误报：收起之前就拿这张去比，后面一格罩着预览，像是多出了东西。放置后不收起
+    // 方块（或者没收起来）就过不了，所以一定要等预览没了再比。
+    // 收起的前后画面上哪里都没变：目标格没变说明不了什么。
+    let err = after(vec![laid], vec![laid]).unwrap_err();
+    assert!(err.contains("没有东西跟着没了"), "{err}");
 
-    // 目标格还空着，预览在斜后方的远处跟着动：目标格同放置前空着时一个样。
-    let far = |y: i32| scene(vec![ghost(cell(1, y, 3), 0.34)]).shot();
-    let err = after(&far(0), &far(1)).unwrap_err();
+    // 目标格里其实还是预览（没放上），收起之后它没了。
+    let err = after(vec![ghost(TARGET, 0.34)], vec![]).unwrap_err();
+    assert!(err.contains("那是预览"), "{err}");
+
+    // 目标格还空着，预览在斜后方的远处，收起之后没了：目标格同放置前空着时一个样。
+    let far = ghost(cell(1, 0, 3), 0.34);
+    let err = after(vec![far], vec![]).unwrap_err();
     assert!(err.contains("没有出现方块"), "{err}");
 
-    // 方块落在后面一格，影子投进空着的目标格（目标格确实变了，也不跟着动），预览在斜后方
-    // 的远处：只有“邻格新出现了不跟着动的东西”拦得住。
-    let behind =
-        |y: i32| scene(vec![block(cell(0, 0, 2), CLAY), ghost(cell(1, y, 3), 0.34)]).shot();
-    let err = after(&behind(0), &behind(1)).unwrap_err();
+    // 方块落在后面一格，影子投进空着的目标格（目标格确实变了，收起之后也没变回去）：只有
+    // “邻格多出了东西”拦得住。
+    let behind = block(cell(0, 0, 2), CLAY);
+    let err = after(vec![behind, far], vec![behind]).unwrap_err();
     assert!(err.contains("邻格"), "{err}");
 }

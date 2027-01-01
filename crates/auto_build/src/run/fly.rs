@@ -40,10 +40,11 @@ const CALM: u64 = 600;
 
 /// 镜头相对格子的偏航校正到这么多度以内才算对正。比按键前的容差（5°）紧，留给测量误差。
 const AIMED: f32 = 3.0;
-/// 起始偏航超过这么多度不自动校正：离分不清象限的 45° 留出 20°。
-const START: f32 = 25.0;
+/// 起始偏航超过这么多度不自动校正：离分不清象限的 45° 留出 10°。实机上开工时镜头常偏
+/// 10°–30°；头一推最多认 7° 上下的变化（见 [`FAST`]），方向反了也到不了 45°。
+const START: f32 = 35.0;
 /// 校正一次镜头最多推几次右摇杆。
-const TURNS: usize = 8;
+const TURNS: usize = 10;
 /// 试探的各档：行程几成、推多久（毫秒）。前面几档加起来看不出变化才用下一档。
 const PROBES: [(f32, u64); 4] = [(0.3, 40), (0.6, 40), (1.0, 40), (1.0, 80)];
 /// 试探各推加起来转了这么多度，才拿来算镜头的响应：量一次偏航有一度上下的误差。
@@ -51,7 +52,10 @@ const LEARNT: f32 = 4.0;
 /// 一次最短、最长推多久，毫秒。
 const PULSE: (u64, u64) = (40, 250);
 /// 校正的一推预期最多转这么多度。
-const STEP: f32 = 12.0;
+const STEP: f32 = 10.0;
+/// 右摇杆推下去的头这么多毫秒镜头几乎不转。实机：满推 40 毫秒转 1° 上下，89 毫秒转 12°。
+/// 只用来折算一推“有效”的时长，响应快慢仍由每一推量出来。
+const DEAD: f32 = 30.0;
 /// 实机上向右满推一毫秒，偏航大约变这么多度。只用来判断“转得远比预期多”。
 const SWING: f32 = 0.08;
 /// 响应比 [`SWING`] 快出这么多倍就不再推。
@@ -59,11 +63,14 @@ const FAST: f32 = 4.0;
 /// 一推之后偏航变了这么多度以上，不管怎么解释都停。
 const JUMP: f32 = 20.0;
 /// 校正一次镜头，各推折合满推的时长加起来不超过这么多毫秒。
-const SPENT: u64 = 450;
+const SPENT: u64 = 600;
 /// 量一次偏航最多看几张画面。
-const LOOKS: usize = 6;
-/// 两张画面量出的偏航相差不超过这么多度才采信。
-const AGREE: f32 = 1.5;
+const LOOKS: usize = 12;
+/// 量一次偏航要凑够几张停住不动的画面上的读数，取中位数。实机上同一幅静止画面的读数会在
+/// 两个值之间跳（量到过 +4.4°、+8.6°、+4.4°）：角色上下晃、雨丝划过都会挪动几条棱。
+const READS: usize = 5;
+/// 这几张读数里最大和最小相差超过这么多度，就不采信。
+const SPREAD: f32 = 10.0;
 /// 只供采集的转镜头推完等多久，毫秒。
 const STILL: u64 = 250;
 /// 量出的偏航与角色在画面里的位置（缩略像素）。
@@ -71,44 +78,67 @@ type Gaze = (f32, (i32, i32));
 /// 几张画面都量不出偏航时的报错开头。手里没拿方块、有对话框之类不在此列。
 const BLIND: &str = "量不出镜头偏航";
 
-/// 逐张看偏航读数，连着两张一致才采信。
+/// 逐张看偏航读数：凑够 [`READS`] 张停住不动的画面上的读数，取中位数。
 #[derive(Default)]
 pub(super) struct Steady {
-    last: Option<(f32, Thumb)>,
+    last: Option<Thumb>,
+    /// 画面停住以来量出的读数，最多留最近的 [`READS`] 个。
+    seen: Vec<f32>,
     /// 最近一次为什么不算数。
     pub(super) why: String,
 }
 
 impl Steady {
-    /// 又看了一张：`yaw` 是这张量出的偏航，`thumb` 是这张画面。与上一张相比画面停住不动
-    /// （判据同平移到位后的停稳）、读数相差不超过 [`AGREE`] 时给出两张的平均；否则这张留作
-    /// 下一次比较的前一张。量不出来的画面让前一张作废。
+    /// 又看了一张：`yaw` 是这张量出的偏航，`thumb` 是这张画面。
+    /// - 与上一张相比画面没有停住（判据同平移到位后的停稳）：镜头还在转，之前攒的读数全部
+    ///   作废，从这一张重新攒；
+    /// - 这一张量不出来：不算数，也不让别的作废（雨丝、角色晃动会让个别画面看不清）；
+    /// - 攒够 [`READS`] 个、最大最小相差不超过 [`SPREAD`]：给出中位数。相差太大时接着看，
+    ///   只留最近的几个。
     pub(super) fn see(&mut self, yaw: Result<f32, String>, thumb: Thumb) -> Option<f32> {
-        let yaw = match yaw {
-            Ok(yaw) => yaw,
+        if self
+            .last
+            .as_ref()
+            .is_some_and(|old| !settled_step(old, &thumb))
+        {
+            self.seen.clear();
+            self.why = "画面还在动".into();
+        }
+        self.last = Some(thumb);
+        match yaw {
+            Ok(yaw) => self.seen.push(yaw),
             Err(why) => {
-                (self.last, self.why) = (None, why);
+                if self.seen.is_empty() {
+                    self.why = why;
+                }
                 return None;
             }
-        };
-        if let Some((was, old)) = &self.last {
-            if !settled_step(old, &thumb) {
-                self.why = "画面还在动".into();
-            } else if (was - yaw).abs() > AGREE {
-                self.why = "各张画面读数不一致".into();
-            } else {
-                return Some((was + yaw) / 2.0);
-            }
-        } else if self.why.is_empty() {
-            self.why = "只看清了一张".into();
         }
-        self.last = Some((yaw, thumb));
-        None
+        if self.seen.len() > READS {
+            self.seen.remove(0);
+        }
+        if self.seen.len() < READS {
+            if self.why.is_empty() || !self.why.contains("还在动") {
+                self.why = format!("只看清了 {} 张", self.seen.len());
+            }
+            return None;
+        }
+        let mut sorted = self.seen.clone();
+        sorted.sort_by(f32::total_cmp);
+        if sorted[READS - 1] - sorted[0] > SPREAD {
+            self.why = format!(
+                "各张画面读数相差太大（{:+.1}° 到 {:+.1}°）",
+                sorted[0],
+                sorted[READS - 1]
+            );
+            return None;
+        }
+        Some(sorted[READS / 2])
     }
 }
 /// 校正镜头最多占用的时间，预留能量用。`lag` 是采集延迟。
 const fn aim_ms(lag: u64) -> u64 {
-    TURNS as u64 * (PULSE.1 + lag + 2500) + 3000
+    TURNS as u64 * (PULSE.1 / 2 + lag + 2000) + 3000
 }
 
 /// 一次平移中画面的变化，缩略像素。
@@ -144,11 +174,62 @@ impl Site {
         shot.pouch_visible() && self.memory.shows(TEXT_HUMAN, &shot.hint_text()) == Some(true)
     }
 
-    /// 已经在飘浮：没有对话或菜单，提示行不是正常形态的，画面里找得到角色。
+    /// 看着像在飘浮：没有对话或菜单，提示行不是正常形态的，画面里找得到角色。
+    ///
+    /// 这只是排除法：正常形态的角色打瞌睡时提示行也对不上，身子也是一团蓝。只用在落地：
+    /// 那里按下去的 B 在正常形态下无害，解除变身的确认框另有正面核对。决定“不用变身、
+    /// 直接接着用”要看 [`Self::aloft`]。
     fn afloat(&self, shot: &Shot) -> bool {
         shot.pouch_visible()
             && self.memory.shows(TEXT_HUMAN, &shot.hint_text()) == Some(false)
             && shot.floater().is_some()
+    }
+
+    /// 已经在飘浮，有正面证据：除 [`Self::afloat`] 的几条外，手里拿着方块，提示行读得出
+    /// “摆放数量”——这一行只在飘浮手持方块、没按 ZL 时才有，正常形态拿着方块时是别的字。
+    ///
+    /// 没学过三档块数字样（只做采集）时读不了这一行，退回排除法。
+    fn aloft(&self, shot: &Shot) -> bool {
+        self.afloat(shot)
+            && (!self.memory.knows_sizes()
+                || self.holding(shot).is_some() && self.memory.size(shot).is_some())
+    }
+
+    /// 起飞前把打瞌睡的角色叫醒。
+    ///
+    /// 实机：约二十秒没有操作，正常形态的角色会站着打瞌睡，再久就缩成一团睡着；这时底部
+    /// 提示行换成别的字，既不是正常形态空手的那一行，也没有飘浮的正面证据。先等一会儿
+    /// （开工前压镜头的那一下可能已经把它叫醒，提示行稍后才回来），还不行就轻推一下左
+    /// 摇杆：先朝镜头、再朝画面深处，各 120 毫秒三成行程，挪不出半格，最后仍朝画面深处。
+    /// 之后要重新认出正常形态才算数，认不出就停。手里拿着东西、或有对话菜单时不推。
+    fn rouse(&mut self) -> Result<(), String> {
+        let shot = self.eye.now()?.1;
+        if !shot.pouch_visible()
+            || self.grounded(&shot)
+            || self.aloft(&shot)
+            || shot.held_slot(0..SLOTS).is_some()
+        {
+            return Ok(());
+        }
+        let memory = self.memory.clone();
+        let awake = move |s: &Shot| {
+            s.pouch_visible() && memory.shows(TEXT_HUMAN, &s.hint_text()) == Some(true)
+        };
+        if self.until(1500, &awake)?.is_some() {
+            return Ok(());
+        }
+        self.pad.check()?;
+        let part = StickPosition::FULL * 3 / 10;
+        self.pad.play(&[
+            (left(0, -part), 120),
+            (PadState::default(), 80),
+            (left(0, part), 120),
+            (PadState::default(), 100),
+        ])?;
+        self.until(5000, &awake)?.map(drop).ok_or_else(|| {
+            "起飞前认不出正常形态空手，也没有飘浮的正面证据；轻推摇杆唤醒后仍认不出，请人工复核"
+                .into()
+        })
     }
 
     // 下次核对前另留两张新帧及计算时间。仅已确认且可垂直返回的落点能可控停机。
@@ -160,7 +241,7 @@ impl Site {
         self.pad.check()?;
         let first = self.eye.now()?.1;
         let last = self.eye.now()?.1;
-        let airborne = !launch && self.afloat(&first) && self.afloat(&last);
+        let airborne = !launch && self.aloft(&first) && self.aloft(&last);
         for s in [&first, &last] {
             if !self.memory.can_float(&s.ability_text())
                 || !airborne && (!self.grounded(s) || s.held_slot(0..SLOTS).is_some())
@@ -186,6 +267,7 @@ impl Site {
     }
     /// 变身并取出方块。已经在飘浮就直接降到底接着用。
     pub fn take_off(&mut self) -> Result<(), String> {
+        self.rouse()?;
         let (shot, airborne) = self.takeoff_pair(false)?;
         if airborne {
             // 上次可能停在别的格。
@@ -207,6 +289,8 @@ impl Site {
             self.settle()?;
             return self.check_stock();
         }
+        // 是从地面上起飞的：在开始平移之前，脚下就是刚才站的地面。
+        self.open = true;
         self.select(self.slot)?;
         // 拿着方块按住 ZL 是为了站到格子正中：偏着起飞，第一次平移会斜着走，核对不上。
         // 实机上这样起飞后身子横着仍偏出约三分之一格，要按住 ZL 平移一格才归到格心；
@@ -284,34 +368,50 @@ impl Site {
     }
 
     /// 恢复正常形态。悬停会一直消耗能量，因此结束、停机都要调用。
+    ///
+    /// 每一步都看画面：认得出是飘浮才按 B 收起方块，确认空手后再按一次 B，看到解除变身的
+    /// 确认框且选中“是”才按 A。刚停下时上一个动作可能还没收势（扬尘、提示行还没回来），
+    /// 所以先等两秒认状态。采集有延迟，各步等画面的时间都另加一次采集延迟。
     pub fn land(&mut self) -> Result<(), String> {
         self.pad.enter_landing_mode()?;
-        let s = self.eye.now()?.1;
+        let lag = self.lag();
+        let memory = self.memory.clone();
+        let human = move |s: &Shot| {
+            s.pouch_visible() && memory.shows(TEXT_HUMAN, &s.hint_text()) == Some(true)
+        };
+        let memory = self.memory.clone();
+        let floats = move |s: &Shot| {
+            s.pouch_visible()
+                && memory.shows(TEXT_HUMAN, &s.hint_text()) == Some(false)
+                && s.floater().is_some()
+        };
+        let s = self
+            .until(2000, |s| human(s) || floats(s))?
+            .ok_or("落地前界面不明")?;
         if !self.grounded(&s) {
-            if !self.afloat(&s) {
-                return Err("落地前界面不明".into());
-            }
             if let Some(held) = self.holding(&s) {
                 self.pad.hold(press(PadButton::B), 80)?;
-                self.wait_hands(held, false)?;
+                self.until(2500 + lag, |s| s.pouch_visible() && !s.slot_lit(held))?
+                    .ok_or("没有收起方块")?;
             }
-            let s = self.eye.now()?.1;
-            if !self.afloat(&s) || s.held_slot(0..SLOTS).is_some() {
-                return Err("无法确认空手飘浮".into());
-            }
+            self.until(1000 + lag, |s| floats(s) && s.held_slot(0..SLOTS).is_none())?
+                .ok_or("无法确认空手飘浮")?;
             self.pad.hold(press(PadButton::B), 80)?;
             let memory = self.memory.clone();
-            self.until(1600, |s| memory.asks_to_land(s))?
-                .ok_or("未确认解除变身弹窗与选项")?;
+            if self
+                .until(1600 + lag, |s| memory.asks_to_land(s))?
+                .is_none()
+            {
+                // 看着像飘浮的也可能是打瞌睡的正常形态：那一下 B 把它叫醒了，没有确认框。
+                return self
+                    .until(2000, |s| human(s) && s.held_slot(0..SLOTS).is_none())?
+                    .map(drop)
+                    .ok_or_else(|| "未确认解除变身弹窗与选项".into());
+            }
             self.pad.hold(press(PadButton::A), 80)?;
         }
-        let memory = self.memory.clone();
-        self.until(5000, |s| {
-            s.pouch_visible()
-                && memory.shows(TEXT_HUMAN, &s.hint_text()) == Some(true)
-                && s.held_slot(0..SLOTS).is_none()
-        })?
-        .ok_or("未恢复正常形态")?;
+        self.until(5000 + lag, |s| human(s) && s.held_slot(0..SLOTS).is_none())?
+            .ok_or("未恢复正常形态")?;
         Ok(())
     }
     /// 当前一次放几块。
@@ -517,8 +617,15 @@ impl Site {
             let still = gone && calm;
             then = now.clone();
             if at >= end && (still || at >= end + CALM) {
-                if !calm || here.is_none() {
-                    return Err("平移后未停稳或丢失角色".into());
+                if here.is_none() {
+                    return Err(
+                        "平移后看不到角色：可能被高处的东西挡住了（望远镜之类的摆件、树、建筑），\
+                         无法核对走了几格"
+                            .into(),
+                    );
+                }
+                if !calm {
+                    return Err("平移后画面没有停稳".into());
                 }
                 return Ok(Glide {
                     body: here.map(|b| [from, b]),
@@ -656,8 +763,8 @@ impl Site {
         kept.ok_or_else(|| "按住 ZL 期间没有采到画面".into())
     }
 
-    /// 从画面量镜头相对格子的偏航，度。须手持方块（看得到预览）；连着两张画面互相没有位移、
-    /// 量出来又一致才采信，最多看 [`LOOKS`] 张。量不出来就报错，调用方不得据此推杆或按键。
+    /// 从画面量镜头相对格子的偏航，度。须手持方块（看得到预览）；凑够 [`READS`] 张停住不动
+    /// 的画面上的读数取中位数，最多看 [`LOOKS`] 张。量不出来就报错，调用方不得据此推杆或按键。
     pub fn sight_yaw(&mut self, at: Cell, hang: Hang) -> Result<f32, String> {
         self.camera_yaw(at, hang)?
     }
@@ -669,19 +776,27 @@ impl Site {
     }
 
     /// 只用 `after`（进程单调时钟）之后采到的画面量偏航，同时给出角色在画面里的位置。
-    /// 相邻两张须停住不动（判据同平移到位后的停稳）且读数相差不超过 [`AGREE`]；镜头还在
-    /// 转、读数来回跳的都不采信。
+    /// 要凑够 [`READS`] 张停住不动的画面上的读数，取中位数（见 [`Steady`]）；镜头还在转时
+    /// 之前的读数作废。头四张一张都量不出来就不再看：那是真的看不到立方体。
     fn gaze(&mut self, after: u64, at: Cell, hang: Hang) -> Result<Result<Gaze, String>, String> {
         let slot = self.active_slot();
         let (mut mark, mut steady) = (after, Steady::default());
-        for _ in 0..LOOKS {
+        // 头一张找到的立方体在哪一格，后面几张先看那一格，省得每张把几格都找一遍。
+        let (mut cell, mut read) = (None, 0);
+        for look in 0..LOOKS {
+            if look >= 4 && read == 0 {
+                break;
+            }
             self.pad.check()?;
             let (seen_at, shot) = self.eye.after(mark)?;
             mark = seen_at;
             if !shot.pouch_visible() || !shot.slot_lit(slot) {
                 return Ok(Err("量镜头偏航须手持方块，且没有对话或菜单".into()));
             }
-            let seen = bearing(&shot, at, hang).map(|b| b.yaw);
+            let seen = bearing_in(&shot, at, hang, cell).map(|(b, c)| {
+                (cell, read) = (Some(c), read + 1);
+                b.yaw
+            });
             if let Some(yaw) = steady.see(seen, shot.thumb())
                 && let Some(body) = shot.floater()
             {
@@ -759,11 +874,13 @@ impl Site {
         let full = f32::from(StickPosition::FULL);
         let mut said = format!("镜头偏航 {:+.1}°", first.0);
         let mut seen = first.0;
-        // 到现在为止一共转了多少度、推了多少（折合向右满推的毫秒，向左为负）。
+        // 到现在为止一共转了多少度、推了多少（折合向右满推的有效毫秒，向左为负）。
         let (mut swung, mut pushed, mut spent) = (0.0f32, 0.0f32, 0.0f32);
-        // 向右满推一毫秒偏航变多少度；试探出来之前不知道。
+        // 向右满推一个有效毫秒偏航变多少度；试探出来之前不知道。
         let mut rate = None::<f32>;
         let mut probe = 0;
+        // 一推“有效”的时长：扣掉开头镜头几乎不转的那一截，至少算 5 毫秒。
+        let useful = |ms: u64| (ms as f32 - DEAD).max(5.0);
         for _ in 0..TURNS {
             // 试探时假定向右推偏航增大；方向反了，量出来的响应带负号，之后自然反过来。
             let (part, ms) = match rate {
@@ -771,18 +888,22 @@ impl Site {
                 Some(rate) => {
                     // 略微少推一点，免得来回越过；一推预期最多转 [`STEP`]，偏得多就分几推。
                     let need = -(0.85 * seen).clamp(-STEP, STEP) / rate;
-                    let ms = need.abs().round() as u64;
-                    if ms < PULSE.0 {
+                    let least = useful(PULSE.0);
+                    if need.abs() < least {
                         // 比最短的一推还少：推得浅一些。
-                        let part = (need.abs() / PULSE.0 as f32).max(PROBES[0].0);
+                        let part = (need.abs() / least).max(PROBES[0].0);
                         (need.signum() * part, PULSE.0)
                     } else {
+                        let ms = (DEAD + need.abs()).round() as u64;
                         (need.signum(), ms.min(PULSE.1))
                     }
                 }
             };
             let x = (part * full).round() as i16;
+            // 折合满推的毫秒：`push` 照实算，用来封顶和判断“转得远比预期多”；`worth` 扣掉
+            // 开头不转的那一截，用来算响应。
             let push = f32::from(x) / full * ms as f32;
+            let worth = f32::from(x) / full * useful(ms);
             if spent + push.abs() > SPENT as f32 {
                 return Ok(Err(format!("累计推杆已到上限仍未对正，停止校正（{said}）")));
             }
@@ -804,31 +925,39 @@ impl Site {
             if moved.abs() > JUMP || moved.abs() > FAST * SWING * push.abs() + 3.0 {
                 return stop("镜头转得远比预期多");
             }
+            // 量一次偏航有两三度的误差（同一幅静止画面的读数也会跳），各条都留出这么多。
             if let Some(rate) = rate {
-                let due = rate * push;
-                if due.abs() >= 2.0 && moved * due < 0.0 && moved.abs() > 1.5 {
+                let due = rate * worth;
+                if due.abs() >= 3.0 && moved * due < 0.0 && moved.abs() > 3.0 {
                     return stop("镜头转的方向与试探时相反");
                 }
-                if moved.abs() > 2.0 * due.abs() + 2.0 || moved.abs() < due.abs() / 2.0 - 2.0 {
+                if moved.abs() > 2.0 * due.abs() + 4.0 || moved.abs() < due.abs() / 2.0 - 4.0 {
                     return stop("镜头转的幅度与预期不符");
                 }
-                if now.abs() > seen.abs() + 2.0 {
+                if now.abs() > seen.abs() + 4.0 {
                     return stop("镜头越转越偏");
                 }
             }
             if now.abs() > START {
                 return stop("镜头偏航超出可校正的范围");
             }
-            (swung, pushed, seen) = (swung + moved, pushed + push, now);
+            (swung, pushed, seen) = (swung + moved, pushed + worth, now);
             if seen.abs() <= AIMED {
                 return Ok(Ok(said + "；"));
             }
-            if rate.is_some() || swung.abs() >= LEARNT {
-                rate = Some(swung / pushed);
-            } else {
-                probe += 1;
-                if probe == PROBES.len() {
-                    return stop("推右摇杆后镜头没有转");
+            match rate {
+                // 这一推转得够多、方向也对，量得准：响应改按它算。推得越久每毫秒转得越多，
+                // 拿早先几下短推的平均去估长推会估少。
+                Some(old) if moved.abs() >= LEARNT && moved * old * worth > 0.0 => {
+                    rate = Some(moved / worth);
+                }
+                Some(_) => {}
+                None if swung.abs() >= LEARNT => rate = Some(swung / pushed),
+                None => {
+                    probe += 1;
+                    if probe == PROBES.len() {
+                        return stop("推右摇杆后镜头没有转");
+                    }
                 }
             }
         }
@@ -853,6 +982,7 @@ impl Site {
         from: usize,
     ) -> Result<Sky, Halt> {
         self.controlled = false;
+        self.open = sky.regain().is_ok();
         let mut ready = || -> Result<(), String> {
             let rest = steps.get(from..).ok_or("步号越界")?;
             if from > 0 {
@@ -884,6 +1014,11 @@ impl Site {
             let was = sky.clone();
             sky.apply(step)
                 .map_err(|why| self.stopped(index, why.into()))?;
+            // 中途停下时可能在这一步的起点，也可能在终点：两头都空旷才算。平移停下多半是走了
+            // 几格对不上，身在何处说不准，连四周一格也要空旷。
+            self.open = was.regain().is_ok()
+                && sky.regain().is_ok()
+                && (!matches!(step, Fly::Dash(..)) || sky.landable_since(&was));
             let done = self.beat(&was, &sky, step, &mut beat);
             self.eye
                 .keep(self.log_dir.join(format!("{phase}-{index:05}.jpg")));
@@ -898,6 +1033,7 @@ impl Site {
             if let Err(why) = done {
                 return Err(self.stopped(index, why));
             }
+            self.open = sky.regain().is_ok();
         }
         self.pad.release();
         Ok(sky)

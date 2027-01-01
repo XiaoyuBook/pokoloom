@@ -602,7 +602,9 @@ fn repair_lost_track_is_not_stuck() {
                 assert!(site.eye.now().unwrap().1.floater().is_some());
                 let result = site.dash(Dir::Right, 1);
                 if lost {
-                    assert!(result.err().unwrap().contains("丢失角色"));
+                    // 说明可能是被高处的东西挡住了（实机上是望远镜）。
+                    let why = result.err().unwrap();
+                    assert!(why.contains("看不到角色") && why.contains("挡住"), "{why}");
                 } else {
                     assert_eq!(result.unwrap().shift, (0, 0));
                 }

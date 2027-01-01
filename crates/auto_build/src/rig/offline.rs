@@ -229,14 +229,17 @@ fn low(link: &SimLink, interrupt: &Interrupt) -> Job {
 #[test]
 fn unsafe_checkpoint_landing() {
     let _rig = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
-    let j = low(&link(), &Interrupt::default());
+    let board = link();
+    let j = low(&board, &Interrupt::default());
     let (result, reads) = j.finish(true, Err("低能量".into()), false);
     let err = result.unwrap_err();
     assert!(
         err.contains("低能量") && err.contains("落地前界面不明"),
         "{err}"
     );
-    assert_eq!(reads, 1, "只读落地前画面");
+    // 刚停下时画面可能还没收势，所以看上两秒；一直认不出就一个键也不按。
+    assert!(reads >= 1, "没看画面");
+    assert!(presses(&board).is_empty(), "界面不明却按了键");
 }
 #[test]
 fn unsafe_checkpoint_close() {
@@ -293,7 +296,8 @@ fn presses(board: &SimLink) -> Vec<PadButton> {
 fn held_slot_lags_active_slot() {
     let _rig = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
     use PadButton::{A, B};
-    for controlled in [false, true] {
+    // 做完了、可控停机、别的停机但确知脚下空旷：三种都落地，最后一种不记断点。
+    for (controlled, open) in [(false, false), (true, false), (false, true)] {
         let board = link();
         let observer = board.clone();
         let images = [View::Held, View::Empty, View::Dialog, View::Human].map(pixels);
@@ -308,13 +312,14 @@ fn held_slot_lags_active_slot() {
             Ok(frame(images[phase].clone(), 0))
         });
         job.site.controlled = controlled;
-        let work = if controlled {
+        job.site.open = open;
+        let work = if controlled || open {
             Err("低能量".into())
         } else {
             Ok(())
         };
         let shared = job.site.pad.shared.clone();
-        let (result, _) = job.finish(true, work.clone(), true);
+        let (result, _) = job.finish(true, work.clone(), !open);
         assert!(shared.script.lock().unwrap().landing);
         assert_eq!(result, work);
         assert_eq!(presses(&board), [B, B, A]);
@@ -375,7 +380,7 @@ fn capture_that_fails_still_lands() {
 }
 
 #[test]
-fn normal_form_and_uncontrolled_failure_do_not_press_keys() {
+fn normal_form_and_failure_over_unknown_ground_do_not_press_keys() {
     let _rig = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
     for success in [true, false] {
         let board = link();
@@ -383,6 +388,8 @@ fn normal_form_and_uncontrolled_failure_do_not_press_keys() {
         let job = Job::new(&board, &Interrupt::default(), move || {
             Ok(frame(data.clone(), 0))
         });
+        // 脚下是不是空的说不准时停机：落下去可能掉在建筑上，不落。
+        assert!(!job.site.open, "一开头不能当作空旷");
         let shared = job.site.pad.shared.clone();
         let (result, reads) = job.finish(
             true,
@@ -398,7 +405,11 @@ fn normal_form_and_uncontrolled_failure_do_not_press_keys() {
             result.unwrap();
             assert!(reads >= 4);
         } else {
-            assert!(result.unwrap_err().contains("未确认解除变身"));
+            let err = result.unwrap_err();
+            assert!(
+                err.contains("定位丢失") && err.contains("脚下有方块"),
+                "{err}"
+            );
             assert_eq!(reads, 0);
         }
         assert!(presses(&board).is_empty());

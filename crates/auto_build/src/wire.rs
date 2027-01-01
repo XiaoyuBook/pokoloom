@@ -61,8 +61,9 @@ pub(crate) const YAW_LIMIT: f32 = 5.0;
 const TURNED: i32 = 38;
 /// 量偏航时在棱线法向多少像素里找台阶实际的位置。
 const SEEK: i32 = 7;
-/// 量到的棱线位置与立方体的投影相差的均方根超过这么多像素，就不是一个立方体。
-const LOOSE: f32 = 2.5;
+/// 量到的棱线位置与立方体的投影相差的均方根超过这么多像素，就不是一个立方体。实机上
+/// 成形的草地预览（轮廓 5/5）量到过 1.0–2.7。
+const LOOSE: f32 = 4.0;
 /// 扣除整体明暗漂移后，一个点的颜色相对变化超过这么多才算变了。
 const MOVED: f32 = 0.12;
 /// 放置后目标格内至少这么大比例的点变了。
@@ -91,6 +92,14 @@ const WHITE: f32 = 0.2;
 /// [255, 241, 182] 与 [253, 225, 161]，即 0.71 与 0.64；合成的红色预览在 0.3 以下。
 /// 别的材质没有量过，认不出就停。
 const WARM: f32 = 0.55;
+/// 夜里光是蓝紫色的，同一种沙色方块盖上去就偏蓝：蓝最高，最暗的通道不低于最亮的这么多成。
+/// 实机夜里（含雨天）几十条棱量到盖上去的约为 [160, 156, 218]，即 0.71；同一段录像里红色的
+/// 非法预览把绿压低了两成，蓝只有红的一半。
+const COOL: f32 = 0.6;
+/// 调高之后的预览比目标格里的那一份红得多：绿与红之比的对数至少再低这么多。实机夜里差 0.58。
+const REDDER: f32 = 0.35;
+/// 盖上预览之后红比绿多涨了这么多成，就可能是红色的。实机夜里合法的正面绿不降、非法的绿降两成。
+const FLUSH: f32 = 0.2;
 /// 盖上去的颜色不会比纯白亮多少；算出来亮得多，说明那是不透明的浅色东西。
 const OVER: f32 = 25.0;
 /// 轮廓上任何一条棱里侧比外侧暗了这么多成，就不是半透明的预览。实机量到的侧面最多暗 24%。
@@ -180,7 +189,8 @@ impl Rim {
         [0, 1, 2].map(|c| self.inside[c] - self.outside[c])
     }
 
-    /// 里侧像不像在外侧的颜色上盖了一层浅色的半透明：接近白色，或者白到沙色之间的暖色。
+    /// 里侧像不像在外侧的颜色上盖了一层浅色的半透明：接近白色、白到沙色之间的暖色，或者
+    /// 夜光下偏蓝的浅色。
     /// 不像时说明哪里不像。
     pub(crate) fn pale(&self) -> Result<(), &'static str> {
         let gap = self.gap();
@@ -203,10 +213,11 @@ impl Rim {
             let white = hi - lo <= WHITE * hi + slack;
             let warm =
                 tint[0] + slack >= tint[1] && tint[1] + slack >= tint[2] && lo + slack >= WARM * hi;
-            hi <= 255.0 + OVER && (white || warm)
+            let cool = tint[2] >= tint[0].max(tint[1]) && lo + slack >= COOL * hi;
+            hi <= 255.0 + OVER && (white || warm || cool)
         });
         if !light {
-            return Err("盖在上面的不是一层白到沙色的浅色半透明");
+            return Err("盖在上面的不是一层浅色的半透明");
         }
         Ok(())
     }
@@ -879,7 +890,7 @@ impl Stamp<'_> {
         let fit = self.align(&patch, rough, span, true)?;
         if fit.total.usable < ENOUGH
             || fit.total.share() < SHAPED
-            || !fit.total.outlined(fit.total.outline / 5)
+            || !fit.total.outlined(fit.total.outline / 4)
         {
             return Err(format!("画面上没有成形的立方体，量不出偏航（{fit}）"));
         }
@@ -1107,11 +1118,12 @@ impl Stamp<'_> {
     fn refine(&self, patch: &Patch, rough: Pose, span: &Span, wide: bool) -> Result<Fit, String> {
         let mut fit = self.align(patch, rough, span, wide)?;
         let pose = fit.pose();
-        // 轮廓上有五条以上时容一条看不清：偏白的预览压在浅色地面上，那一段本来就淡。
+        // 轮廓上四条起就容一条看不清：偏白的预览压在浅色地面上，那一段本来就淡。实机上成形
+        // 的草地预览有只认出 3/4 的。
         // 里面的棱淡一些无妨，但总数里也得有一半成形。
         if fit.total.usable < ENOUGH
             || fit.total.share() < SHAPED
-            || !fit.total.outlined(fit.total.outline / 5)
+            || !fit.total.outlined(fit.total.outline / 4)
         {
             return Err(format!("目标格未见成形的预览（{fit}）"));
         }
@@ -1390,6 +1402,7 @@ impl Stamp<'_> {
         span: &Span,
     ) -> Result<Landed, String> {
         let pose = before.pose();
+        let mut doubt = None;
         let (old, new) = (self.patch(was, span)?, self.patch(now, span)?);
         // 各点前后颜色之比的对数；再扣掉参照区域的中位数，整体变亮变暗就不算变化。
         let ratio = |p: P2| -> Option<[f32; 3]> {
@@ -1508,13 +1521,14 @@ impl Stamp<'_> {
                     n += 1;
                 }
             }
+            // 不当场拒绝：实机上下一块的预览立刻罩在新方块的顶上，面间的棱被冲淡，同一块
+            // 放好的方块时而读得分明时而不分明。是不是预览，由收起方块前后的对比来定。
             if n == 0 {
-                return Err(format!(
+                doubt = Some(format!(
                     "目标 {c:?} 看不到两个面之间的棱，无法确认是不透明的方块"
                 ));
-            }
-            if sharp < faint + STEP {
-                return Err(format!(
+            } else if sharp < faint + STEP {
+                doubt = Some(format!(
                     "目标 {c:?} 各面之间的棱没有比预览时分明（{faint:.0} → {sharp:.0}）：无法确认是不透明的方块"
                 ));
             }
@@ -1562,8 +1576,8 @@ impl Stamp<'_> {
                 }
             }
         }
-        // 不透明的方块轮廓上每条棱都该成形，八条以上才容一条看不清。
-        if edges.usable < ENOUGH || !edges.outlined(edges.outline / 8) {
+        // 轮廓上四条起容一条看不清，与放置前认预览一样：顶上罩着下一块的预览，那条棱会变淡。
+        if edges.usable < ENOUGH || !edges.outlined(edges.outline / 4) {
             return Err(format!(
                 "目标格未成形为方块（轮廓 {}/{}，成形 {}/{}）",
                 edges.traced, edges.outline, edges.shaped, edges.usable
@@ -1573,6 +1587,7 @@ impl Stamp<'_> {
             changed: least,
             quiet,
             edges,
+            doubt,
         })
     }
 }
@@ -1634,14 +1649,16 @@ pub(crate) struct Follows {
     pub back: f32,
 }
 
-/// 按键后目标格不再跟着“调高一层”动的读数，供记录。
+/// 按键后收起方块、目标格里的东西还在的读数，供记录。
 #[derive(Debug)]
 pub(crate) struct Stays {
-    /// 调高之后，目标格正面变了的比例。
+    /// 收起之后，目标格正面变了的比例。
     pub stirred: f32,
     /// 与放置前空着时相比，目标格正面变了的比例。
     pub solid: f32,
-    /// 调高之后，画面上别处跟着动了的取样点个数。
+    /// 收起之后，目标格上面或后面（预览原先所在）没了的比例，取大的。
+    pub left: f32,
+    /// 收起之后，画面上别处跟着变了的取样点个数。
     pub live: usize,
 }
 
@@ -1793,6 +1810,10 @@ impl Stamp<'_> {
     /// 然后照 [`Rim::pale`] 的规矩看顶面：不比底下暗，亮了一些，盖上去的是白到沙色的浅色。
     /// 半透明的程度不知道，在 [`ALPHAS`] 里逐个试，有一个说得通就算。红色非法预览把绿和蓝
     /// 压下去，哪个程度都说不通。
+    ///
+    /// 实机上预览调高一层悬了空就变成红色，上面“两份预览颜色相同”的前提不成立；但这正好是
+    /// 更直接的证据：同一份预览在目标格里不红、调高之后红了，目标格就是合法的。所以先比两份
+    /// 各把底下的颜色往红里带了多少。
     pub(crate) fn tinted(
         &self,
         fit: &Fit,
@@ -1832,6 +1853,17 @@ impl Stamp<'_> {
         else {
             return Err("目标格的正面或顶面被挡住，比不出预览盖上去的颜色".into());
         };
+        // 绿与红之比的对数，盖上预览的前后差多少：越负越红。
+        let redden = |was: [f32; 3], now: [f32; 3]| {
+            ((now[1] + 8.0) / (now[0] + 8.0)).ln() - ((was[1] + 8.0) / (was[0] + 8.0)).ln()
+        };
+        if let Some([clear, raised]) = mean(&self.only(up, &[t], pose, span)?) {
+            let flush = front[0] / bare[0].max(1.0) - front[1] / bare[1].max(1.0);
+            let kept = front[1] >= (1.0 - DULLED) * bare[1] - NOISE || flush <= FLUSH;
+            if kept && redden(clear, raised) < redden(bare, front) - REDDER {
+                return Ok(());
+            }
+        }
         let steps = ((ALPHAS.1 - ALPHAS.0) / 0.025).round() as usize;
         let sane = |v: &[f32; 3]| v.iter().all(|&x| (-NOISE..=255.0 + OVER).contains(&x));
         let light = (0..=steps).any(|i| {
@@ -1857,68 +1889,50 @@ impl Stamp<'_> {
             let white = hi - lo <= WHITE * hi + slack;
             let warm =
                 tint[0] + slack >= tint[1] && tint[1] + slack >= tint[2] && lo + slack >= WARM * hi;
-            hi <= 255.0 + OVER && (white || warm)
+            let cool = tint[2] >= tint[0].max(tint[1]) && lo + slack >= COOL * hi;
+            hi <= 255.0 + OVER && (white || warm || cool)
         });
         if light {
             Ok(())
         } else {
             Err(format!(
-                "调高一层前后对比，盖在目标格上的也不是一层白到沙色的浅色半透明\
+                "调高一层前后对比，盖在目标格上的也不是一层浅色的半透明\
                  （正面 {front:.0?}、空着时 {bare:.0?}，顶面 {lid:.0?}、调高后 {veiled:.0?}）"
             ))
         }
     }
 
-    /// 按键后的因果证据：目标格里现在是一块不跟着操作动的不透明东西，预览则还在别处跟着动。
+    /// 按键后的因果证据：把手里的方块收起来，预览就没了，放下的方块还在。
     ///
+    /// 实机上放下一块之后，预览立刻挪到新方块的顶上；这时再点十字键的上，它并不动（预览
+    /// 本来就被挤高了一层），所以“调高一层看谁跟着动”在放置之后用不上。改用收起方块：
     /// `here`、`bare` 是按键前预览在目标格、调高一层之后的两张（后一张里目标格的正面是空的）；
-    /// `held`、`lifted` 是按键后重新按住 ZL、再点一下上之后的两张。要看到：
-    /// - 点这一下上，画面上确有东西跟着动（预览还在，操作起了作用）；
-    /// - 目标格的正面没有跟着动：它不再是预览；
+    /// `held` 是按键后仍拿着方块的一张，`stowed` 是随后按 B 收起方块之后的一张（手持格不亮了，
+    /// 画面上不再有预览）。要看到：
+    /// - 收起之后目标格的正面没有变：它不是预览；
     /// - 目标格的正面与放置前空着时不同；
-    /// - 后面、上面、左右各格里目标格挡不到的地方，没有新出现一块不跟着动的东西（预览正好
-    ///   挪到那一格时除外：那里前后都罩在预览下面，分不出来，由前三条把关）。
+    /// - 收起的前后，目标格上面或后面确有一片东西没了（预览原先在那里），或者画面上别处
+    ///   有东西跟着没了：收起起了作用，头一条才说明问题；
+    /// - 后面、上面、左右各格里目标格挡不到的地方，与放置前相比没有多出东西（这时画面上
+    ///   已经没有预览，多出来的只能是方块）。
     pub(crate) fn stays(
         &self,
         fit: &Fit,
         [here, bare]: [&Shot; 2],
-        [held, lifted]: [&Shot; 2],
+        [held, stowed]: [&Shot; 2],
         span: &Span,
     ) -> Result<Stays, String> {
         self.single()?;
         let (pose, t) = (fit.pose(), self.cells[0]);
         let front = self.front(t, pose, span)?;
-        let nudge = self.compare(held, lifted, pose, span)?;
-        if nudge.quiet > STAYED {
+        let gone = self.compare(held, stowed, pose, span)?;
+        if gone.quiet > STAYED {
             return Err(format!(
-                "放置后把预览调高一层，别处也在变（参照 {:.0}%），无法核对",
-                nudge.quiet * 100.0
+                "放置后收起方块的前后，别处也在变（参照 {:.0}%），无法核对",
+                gone.quiet * 100.0
             ));
         }
-        let own = self.cube(t, pose, span)?;
-        let mut live = 0;
-        let (x0, y0) = (nudge.old.x0 as f32, nudge.old.y0 as f32);
-        let mut y = y0;
-        while y < y0 + nudge.old.h as f32 {
-            let mut x = x0;
-            while x < x0 + nudge.old.w as f32 {
-                let p = [x, y];
-                if !hidden(self.body, p)
-                    && !within(&own, p)
-                    && nudge.ratio(p).is_some_and(|r| Compare::moved(&r))
-                {
-                    live += 1;
-                }
-                x += 6.0;
-            }
-            y += 6.0;
-        }
-        if live < LIVE {
-            return Err(format!(
-                "放置后把预览调高一层，画面上没有东西跟着动（{live} 个点）：无法证明目标格里的不是预览"
-            ));
-        }
-        let stirred = nudge.share(&front);
+        let stirred = gone.share(&front);
         if stirred.0 < 20 {
             return Err(format!(
                 "目标格靠近处被挡住（只有 {} 个点），无法确认方块在不在这一格",
@@ -1927,11 +1941,11 @@ impl Stamp<'_> {
         }
         if stirred.1 > STAYED {
             return Err(format!(
-                "放置后把预览调高一层，目标格里的东西还跟着动（{:.0}% 变了）：那是预览，不是放下的方块",
+                "放置后收起方块，目标格里的东西也跟着没了（{:.0}% 变了）：那是预览，不是放下的方块",
                 stirred.1 * 100.0
             ));
         }
-        let since = self.compare(bare, held, pose, span)?;
+        let since = self.compare(bare, stowed, pose, span)?;
         let now = since.share(&front);
         if now.1 < FOLLOWED {
             return Err(format!(
@@ -1939,7 +1953,40 @@ impl Stamp<'_> {
                 now.1 * 100.0
             ));
         }
-        let fresh = self.compare(here, held, pose, span)?;
+        // 预览原先在哪：实机上在新方块的顶上，也可能在后面。那里看不清时数别处变了的点。
+        let mut left = 0.0f32;
+        for n in [Cell { y: t.y + 1, ..t }, Cell { z: t.z + 1, ..t }] {
+            let seen = gone.share(&self.only(n, &[t], pose, span)?);
+            if seen.0 >= 20 {
+                left = left.max(seen.1);
+            }
+        }
+        let own = self.cube(t, pose, span)?;
+        let mut live = 0;
+        let (x0, y0) = (gone.old.x0 as f32, gone.old.y0 as f32);
+        let mut y = y0;
+        while y < y0 + gone.old.h as f32 {
+            let mut x = x0;
+            while x < x0 + gone.old.w as f32 {
+                let p = [x, y];
+                if !hidden(self.body, p)
+                    && !within(&own, p)
+                    && gone.ratio(p).is_some_and(|r| Compare::moved(&r))
+                {
+                    live += 1;
+                }
+                x += 6.0;
+            }
+            y += 6.0;
+        }
+        if left < FOLLOWED && live < LIVE {
+            return Err(format!(
+                "放置后收起方块，画面上没有东西跟着没了（目标格上面、后面只变了 {:.0}%，别处 {live} 个点）：\
+                 没有看到预览，无法证明目标格里的不是预览",
+                left * 100.0
+            ));
+        }
+        let fresh = self.compare(here, stowed, pose, span)?;
         for n in [
             Cell { z: t.z + 1, ..t },
             Cell { y: t.y + 1, ..t },
@@ -1949,18 +1996,10 @@ impl Stamp<'_> {
             if self.solid.contains(&n) || (n.x, n.z) == (self.at.x, self.at.z) {
                 continue;
             }
-            let points = self.only(n, &[t], pose, span)?;
-            let (new, still) = (fresh.share(&points), nudge.share(&points));
-            // 预览挪到了这一格时，调高之后它上面一格会跟着变；这一格里看得到的那点地方
-            // 前后都罩在预览下面，单看它分不出来，所以这种情形不算。
-            let above = Cell { y: n.y + 1, ..n };
-            let stirred = nudge.share(&self.only(above, &[n, t], pose, span)?);
-            if stirred.0 >= 20 && stirred.1 > STAYED {
-                continue;
-            }
-            if new.0 >= 20 && new.2 >= FOLLOWED && still.1 <= STAYED {
+            let new = fresh.share(&self.only(n, &[t], pose, span)?);
+            if new.0 >= 20 && new.2 >= FOLLOWED {
                 return Err(format!(
-                    "邻格 {n:?} 新出现了不跟着调高动的东西（{:.0}%）：方块可能落在了那里",
+                    "邻格 {n:?} 比放置前多出了东西（{:.0}%），收起方块后还在：方块可能落在了那里",
                     new.2 * 100.0
                 ));
             }
@@ -1968,6 +2007,7 @@ impl Stamp<'_> {
         Ok(Stays {
             stirred: stirred.1,
             solid: now.1,
+            left,
             live,
         })
     }
@@ -1981,6 +2021,19 @@ pub(crate) struct Landed {
     /// 参照区域里变了的比例。
     pub quiet: f32,
     pub edges: Reading,
+    /// 单看这一张，不敢说目标格里是不透明方块的原因。由 [`Stamp::stays`] 来定。
+    pub doubt: Option<String>,
+}
+
+#[cfg(test)]
+impl Landed {
+    /// 单看一张就要下结论时用。
+    pub(crate) fn sure(self) -> Result<Self, String> {
+        match &self.doubt {
+            Some(why) => Err(why.clone()),
+            None => Ok(self),
+        }
+    }
 }
 
 /// 两张前帧看到的预览须一致。

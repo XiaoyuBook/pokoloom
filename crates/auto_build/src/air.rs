@@ -353,16 +353,28 @@ impl Sky {
 
     /// 降到底以后，要升几层才回到账上的高度。正下方有方块时降不到地面，说不清实际高度。
     pub fn regain(&self) -> Result<i32, &'static str> {
-        if self.at.y < 0
-            || self
-                .relief
-                .as_ref()
-                .is_some_and(|r| r.get(&(self.at.x, self.at.z)) != Some(&0))
-            || !(0..=self.at.y).all(|y| self.clear(spot(self.at.x, y, self.at.z)))
-        {
+        if !self.landable(self.at.x, self.at.z) {
             return Err("落点不是已知基准地面或途中有障碍");
         }
         Ok(self.at.y)
+    }
+
+    /// 从现在的高度在这一列落下去，到基准地面为止都是空的。
+    fn landable(&self, x: i32, z: i32) -> bool {
+        self.at.y >= 0
+            && self
+                .relief
+                .as_ref()
+                .is_none_or(|r| r.get(&(x, z)) == Some(&0))
+            && (0..=self.at.y).all(|y| self.clear(spot(x, y, z)))
+    }
+
+    /// 从 `was` 平移到这里，中途停在哪儿都能落地。平移对不上时说不清走了几格、偏没偏，
+    /// 所以沿途连同四周多一格都得是空的。
+    pub fn landable_since(&self, was: &Self) -> bool {
+        let (a, b) = (was.at, self.at);
+        (a.x.min(b.x) - 1..=a.x.max(b.x) + 1)
+            .all(|x| (a.z.min(b.z) - 1..=a.z.max(b.z) + 1).all(|z| self.landable(x, z)))
     }
 
     pub fn new(blocks: BTreeSet<Cell>, fixed: impl Into<Arc<BTreeSet<Cell>>>, at: Spot) -> Self {
@@ -1233,6 +1245,28 @@ mod tests {
             .collect();
         assert_eq!(stamps.len(), 87);
         assert!(stamps.iter().all(|&s| s == Size::One), "{stamps:?}");
+    }
+
+    /// 平移核对不上时说不清走了几格：多走一格、偏一格就到了建筑上方的，不算脚下空旷。
+    #[test]
+    fn a_dash_that_may_have_strayed_over_blocks_is_not_landable() {
+        let was = Sky::new(BTreeSet::new(), BTreeSet::new(), spot(0, 2, 0));
+        for (block, ok) in [
+            (None, true),
+            // 起点、终点都空着，终点再过去一格、旁边一格、起点后面一格有方块。
+            (Some(spot(3, 0, 0)), false),
+            (Some(spot(1, 1, 1)), false),
+            (Some(spot(-1, 0, -1)), false),
+            (Some(spot(4, 0, 0)), true),
+            (Some(spot(1, 0, 2)), true),
+        ] {
+            let mut was = was.clone();
+            was.blocks.extend(block);
+            let mut sky = was.clone();
+            sky.apply(Fly::Dash(Dir::Right, 2)).unwrap();
+            assert!(was.regain().is_ok() && sky.regain().is_ok());
+            assert_eq!(sky.landable_since(&was), ok, "{block:?}");
+        }
     }
 
     /// 实机：起飞后、第一次平移之前，角色不在格心，预览相对“正前方一格”的投影横着偏出

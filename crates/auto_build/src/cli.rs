@@ -63,7 +63,10 @@ fn devices(
     result
 }
 
-// 可控的业务停机只允许尝试落地，不能豁免落地、急停和归中检查。
+// 停机都先尝试落地：悬在空中会一直掉能量。落地的每一步都看画面（认得出飘浮才收起方块、
+// 看到确认框才确认），串口或视频出了故障时第一步就过不去，不会盲按。两种情形不落地：外部
+// 急停；不能确知角色脚下是空的（按账有方块，或平移对不上而附近有方块，落下去会掉在建筑上）。
+// 落地不豁免急停和归中检查，也不改变“能不能记断点续做”的判断（仍只看是否可控停机）。
 pub(crate) fn finish_site(
     mut site: Site,
     fly: bool,
@@ -73,9 +76,11 @@ pub(crate) fn finish_site(
 ) -> Result<(), String> {
     let land = if !fly {
         Ok(())
-    } else if !interrupt.is_raised() && (work.is_ok() || site.controlled) {
+    } else if !interrupt.is_raised() && (work.is_ok() || site.controlled || site.open) {
         site.land()
             .map_err(|e| format!("{e}，未确认解除变身，请人工复核"))
+    } else if !interrupt.is_raised() {
+        Err("脚下有方块或说不准，没有自动落地；若仍悬在空中会一直掉能量：未确认解除变身，请人工复核".into())
     } else {
         Err("未确认解除变身，请人工复核".into())
     };
@@ -441,7 +446,7 @@ fn probe_float(args: &Args, shot: &Shot) -> Result<(), String> {
             stamp.landed(&f, first, shot, &span).map(|r| (f, r))
         }) {
             Ok((f, r)) => println!(
-                "放置后：目标格出现方块（变了 {:.0}%，参照 {:.0}%，轮廓 {}/{}，成形 {}/{}，强度和 {:.0} → {:.0}）",
+                "放置后：目标格出现方块（变了 {:.0}%，参照 {:.0}%，轮廓 {}/{}，成形 {}/{}，强度和 {:.0} → {:.0}{}）",
                 r.changed * 100.0,
                 r.quiet * 100.0,
                 r.edges.traced,
@@ -449,7 +454,10 @@ fn probe_float(args: &Args, shot: &Shot) -> Result<(), String> {
                 r.edges.shaped,
                 r.edges.usable,
                 f.total.sum,
-                r.edges.sum
+                r.edges.sum,
+                r.doubt.map_or(String::new(), |why| format!(
+                    "；单看这一张还拿不准：{why}，施工时再收起方块对比"
+                ))
             ),
             Err(e) => println!("放置后：拒绝（{e}）"),
         }

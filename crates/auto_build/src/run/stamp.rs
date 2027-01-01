@@ -73,8 +73,35 @@ fn lift(board: &SimLink) -> i32 {
     })
 }
 
+/// 手里的方块现在是不是收起来了：拿着时按一下 B 收起，收起后按 ZL 取出。
+fn stowed(board: &SimLink) -> bool {
+    board.with_device(|d| {
+        let (mut stowed, mut down) = (false, [false; 2]);
+        for e in d.trace() {
+            let keys = match e {
+                Observed::Pad(p) => p.keys,
+                Observed::Dual(c) if c.key == Some(input_port::sim::Key::Zl) => [32, 0],
+                Observed::Dual(_) => [0, 0],
+                _ => continue,
+            };
+            let now = [keys == [0, 1], keys[0] & 32 != 0];
+            if now[0] && !down[0] {
+                stowed = true;
+            }
+            if now[1] && !down[1] {
+                stowed = false;
+            }
+            down = now;
+        }
+        stowed
+    })
+}
+
 /// 按下 ZL+A 之前是 `before`，之后是 `after`；按住 ZL 时提示行是 `held`，松开时显示块数。
-/// 按住 ZL 点十字键的上下，两个场面里的预览都跟着升降（只画到调高一层），别的东西不动。
+/// 按键之前按住 ZL 点十字键的上下，预览跟着升降（只画到调高一层），别的东西不动。
+///
+/// 按键之后照实机的样子：预览已经被新方块挤到别处，再点十字键的上它不动；按 B 收起方块，
+/// 预览就没了，按 ZL 取出来又回到原处。
 fn world<P: Picture>(
     before: &P,
     after: &P,
@@ -101,17 +128,23 @@ fn world_seen<P: Picture>(
     held: Hint,
     base: i32,
 ) -> impl FnMut(&SimLink) -> Arc<Vec<u8>> + Send + 'static + use<P> {
-    let draw = |loose: &P, scene: &P| {
+    let draw = |loose: &P, scene: &P, lifted: &P| {
         [
             loose.frame(Hint::Released),
             scene.frame(held),
-            scene.lifted(1).frame(held),
+            lifted.frame(held),
+            loose.frame(Hint::Stowed),
         ]
     };
-    let frames = [draw(loose, before), draw(after, after)];
+    let frames = [
+        draw(loose, before, &before.lifted(1)),
+        draw(after, after, after),
+    ];
     move |board| {
         let (zl, presses) = pad(board);
-        let which = if zl {
+        let which = if stowed(board) {
+            3
+        } else if zl {
             1 + (lift(board) - base).clamp(0, 1)
         } else {
             0
@@ -326,6 +359,8 @@ struct Camera {
     start: f32,
     rate: Rate,
     lag: u64,
+    /// 每一推的头这么多毫秒镜头不转。
+    dead: u64,
     log: Played,
 }
 
@@ -335,7 +370,15 @@ impl Camera {
             start,
             rate,
             lag,
+            dead: 0,
             log: Played::default(),
+        }
+    }
+    /// 实机录像里量到的样子：满推 40 毫秒转 1° 上下、48 毫秒转 3°、89 毫秒转 12°。
+    fn real(start: f32, lag: u64) -> Self {
+        Self {
+            dead: 30,
+            ..Self::new(start, |_| 0.2, lag)
         }
     }
     /// 标着 `at` 时刻的画面上看得到的偏航；`None` 为主机里此刻真正的偏航。
@@ -348,7 +391,7 @@ impl Camera {
             n += 1;
             if at.is_none_or(|at| at >= end + self.lag) {
                 let part = f32::from(pad.right.x) / f32::from(StickPosition::FULL);
-                yaw += (self.rate)(n) * part * ms as f32;
+                yaw += (self.rate)(n) * part * ms.saturating_sub(self.dead) as f32;
             }
         }
         yaw
@@ -366,18 +409,33 @@ impl Camera {
     /// 画面来源：场面按当时看得到的偏航现画，按过 ZL+A 之后目标格变成方块。
     fn world(&self, before: &Scene) -> impl FnMut(&SimLink) -> Arc<Vec<u8>> + Send + 'static {
         let (camera, before) = (self.clone(), before.clone());
-        let mut drawn = HashMap::<(i32, bool, bool, i32), Arc<Vec<u8>>>::new();
+        let mut drawn = HashMap::<(i32, bool, bool, i32, bool), Arc<Vec<u8>>>::new();
         move |board| {
             let yaw = camera.yaw(Some(stamp_frame()));
             let (zl, presses) = pad(board);
-            let up = if zl { lift(board).clamp(0, 1) } else { 0 };
-            let key = ((yaw * 4.0).round() as i32, zl, presses > 0, up);
+            // 放下之后预览被挤到新方块顶上，再点十字键的上它不动。
+            let up = if zl && presses == 0 {
+                lift(board).clamp(0, 1)
+            } else {
+                0
+            };
+            let key = (
+                (yaw * 4.0).round() as i32,
+                zl,
+                presses > 0,
+                up,
+                stowed(board),
+            );
             drawn
                 .entry(key)
                 .or_insert_with(|| {
+                    let hint = match (key.4, zl) {
+                        (true, _) => Hint::Stowed,
+                        (false, true) => Hint::Place,
+                        (false, false) => Hint::Released,
+                    };
                     Scene {
                         yaw: key.0 as f32 / 4.0,
-                        hint: if zl { Hint::Place } else { Hint::Released },
                         ..if key.2 {
                             placed(&before)
                         } else {
@@ -385,7 +443,7 @@ impl Camera {
                         }
                     }
                     .lifted(up)
-                    .bytes()
+                    .frame(hint)
                 })
                 .clone()
         }
@@ -436,8 +494,8 @@ fn repair_camera_yaw_is_corrected_before_the_stamp() {
     let turned = |camera: &Camera, start: f32| {
         let (end, (pushes, spent)) = (camera.yaw(None), camera.pushes());
         assert!(end.abs() <= 5.0, "{start}°：停在 {end}°");
-        assert!((1..=8).contains(&pushes), "{start}°：推了 {pushes} 次");
-        assert!(spent <= 450.0, "{start}°：折合满推 {spent} 毫秒");
+        assert!((1..=10).contains(&pushes), "{start}°：推了 {pushes} 次");
+        assert!(spent <= 600.0, "{start}°：折合满推 {spent} 毫秒");
     };
     // 头一例走完整的一次放置：转正之后才放下、入账。
     let (start, rate) = cases[0];
@@ -450,11 +508,16 @@ fn repair_camera_yaw_is_corrected_before_the_stamp() {
         assert_eq!(site.stacks(), [12]);
         assert!(!site.job().unwrap().has_pending());
     });
-    // 其余各例只走放置前的那一步：把镜头转正。
-    for (start, rate) in cases.into_iter().skip(1) {
-        let camera = Camera::new(start, rate, 400);
+    // 其余各例只走放置前的那一步：把镜头转正。最后几例照实机的响应来，起始偏航也照实机
+    // 见过的大小（27°），以及允许的上限附近。
+    let rest = cases.into_iter().skip(1);
+    for camera in rest
+        .map(|(start, rate)| Camera::new(start, rate, 400))
+        .chain([10.7, 27.0, -27.0, 34.0, -33.0].map(|start| Camera::real(start, 400)))
+    {
+        let start = camera.start;
         camera.square(400, |done, board| {
-            done.unwrap_or_else(|e| panic!("{start}° {}：{e}", rate(1)));
+            done.unwrap_or_else(|e| panic!("{start}° {}：{e}", (camera.rate)(1)));
             turned(&camera, start);
             assert_eq!(pad(board), (false, 0));
         });
@@ -479,8 +542,8 @@ fn repair_camera_is_measured_only_after_the_capture_delay() {
     let camera = Camera::new(16.0, |_| 0.08, 3000);
     camera.stamp(&Scene::default(), 400, |_, done, board| {
         let why = done.err().unwrap().why;
-        assert!(why.contains("停止校正"), "{why}");
-        assert!(camera.pushes().1 <= 450.0);
+        assert!(why.contains("停止校正") || why.contains("偏航"), "{why}");
+        assert!(camera.pushes().1 <= 600.0);
         assert!(camera.yaw(None).abs() < 45.0, "{}", camera.yaw(None));
         assert_eq!(pad(board).1, 0);
     });
@@ -566,25 +629,25 @@ fn camera_that_will_not_square_stops_before_the_press() {
             1..=1,
         ),
         (
-            "起始偏航超过 25°：不推",
+            "起始偏航超过 35°：不推",
             clear.clone(),
-            at(27.0, |_| 0.08),
+            at(36.5, |_| 0.08),
             "不自动校正",
             0..=0,
         ),
         (
-            "起始偏航超过 25°（另一边）：不推",
+            "起始偏航超过 35°（另一边）：不推",
             clear.clone(),
-            at(-30.0, |_| 0.08),
+            at(-36.5, |_| 0.08),
             "不自动校正",
             0..=0,
         ),
         (
             "转得太慢：累计推杆到了上限",
             clear.clone(),
-            at(24.0, |_| 0.03),
+            at(30.0, |_| 0.03),
             "上限",
-            3..=8,
+            3..=10,
         ),
         (
             "量不出偏航",
@@ -600,7 +663,7 @@ fn camera_that_will_not_square_stops_before_the_press() {
             assert!(halt.why.contains(why), "{name}: {}", halt.why);
             let (count, spent) = camera.pushes();
             assert!(pushes.contains(&count), "{name}: 推了 {count} 次");
-            assert!(spent <= 450.0, "{name}: 折合满推 {spent} 毫秒");
+            assert!(spent <= 600.0, "{name}: 折合满推 {spent} 毫秒");
             let end = camera.yaw(None);
             assert!(end.abs() < 45.0, "{name}: 主机里转到了 {end}°");
             assert_eq!(pad(board).1, 0, "{name}");
@@ -615,10 +678,11 @@ fn camera_that_will_not_square_stops_before_the_press() {
     }
 }
 
-/// 评审建议 2：偏航要连着两张画面停住不动、读数又一致才采信；单看一张、画面还在动、
-/// 读数跳了，都不算数。
+/// 实机（run 5）：悬停时同一幅静止画面的读数在 +4.4° 与 +8.6° 之间跳，“连着两张一致”等不到，
+/// 在半空里停下。改为凑够五张停住不动的画面上的读数取中位数。画面还在动时之前的读数作废；
+/// 个别画面量不出来不算数，也不拖累别的；五张相差太大不采信。
 #[test]
-fn yaw_is_trusted_only_when_two_looks_in_a_row_agree() {
+fn repair_yaw_is_the_median_of_five_still_looks() {
     let look = |yaw: f32| {
         Scene {
             yaw,
@@ -628,27 +692,34 @@ fn yaw_is_trusted_only_when_two_looks_in_a_row_agree() {
         .thumb()
     };
     let (still, turned) = (look(0.0), look(10.0));
+    let feed = |steady: &mut Steady, yaws: &[f32]| {
+        yaws.iter()
+            .map(|&y| steady.see(Ok(y), still.clone()))
+            .collect::<Vec<_>>()
+    };
     let mut steady = Steady::default();
-    assert_eq!(steady.see(Ok(0.4), still.clone()), None, "只看了一张");
-    assert_eq!(steady.see(Ok(0.8), still.clone()), Some(0.6));
-    // 画面没动，读数却差出两度。
+    assert_eq!(
+        feed(&mut steady, &[4.4, 8.6, 4.4, 4.5, 8.5]),
+        [None, None, None, None, Some(4.5)]
+    );
+    // 中间有一张量不出来：跳过它，凑够五张照样算。
     let mut steady = Steady::default();
-    assert_eq!(steady.see(Ok(0.0), still.clone()), None);
-    assert_eq!(steady.see(Ok(2.0), still.clone()), None);
-    assert!(steady.why.contains("不一致"), "{}", steady.why);
-    // 再来一张与上一张一致的就算数：比的是相邻两张。
-    assert_eq!(steady.see(Ok(2.4), still.clone()), Some(2.2));
-    // 读数一样，画面却在动。
+    assert_eq!(feed(&mut steady, &[1.0, 1.2]), [None; 2]);
+    assert_eq!(steady.see(Err("角色被遮挡".into()), still.clone()), None);
+    assert_eq!(feed(&mut steady, &[0.8, 1.1, 9.0]), [None, None, Some(1.1)]);
+    // 画面动了：之前的都不算，从头凑。
     let mut steady = Steady::default();
-    assert_eq!(steady.see(Ok(0.0), still.clone()), None);
+    assert_eq!(feed(&mut steady, &[10.0; 4]), [None; 4]);
     assert_eq!(steady.see(Ok(0.0), turned.clone()), None);
     assert!(steady.why.contains("还在动"), "{}", steady.why);
-    // 中间有一张量不出来：前面那张作废，重新凑两张。
+    for n in 0..4 {
+        assert_eq!(steady.see(Ok(0.0), turned.clone()).is_some(), n == 3, "{n}");
+    }
+    // 五张相差太大：不采信，只留最近的接着看。
     let mut steady = Steady::default();
-    assert_eq!(steady.see(Ok(0.0), still.clone()), None);
-    assert_eq!(steady.see(Err("角色被遮挡".into()), still.clone()), None);
-    assert_eq!(steady.see(Ok(0.0), still.clone()), None);
-    assert_eq!(steady.see(Ok(0.0), still), Some(0.0));
+    assert_eq!(feed(&mut steady, &[-9.0, 2.0, 2.0, 2.0, 2.0]), [None; 5]);
+    assert!(steady.why.contains("相差太大"), "{}", steady.why);
+    assert_eq!(feed(&mut steady, &[2.2]), [Some(2.0)]);
 }
 
 /// 同上，提示行按各个场面自己的画。

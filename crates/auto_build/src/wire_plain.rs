@@ -210,13 +210,17 @@ impl Plain {
     /// 整幅 1080p 画面，RGBA；提示行按 `hint` 画。
     pub(crate) fn frame(&self, hint: Hint) -> Arc<Vec<u8>> {
         let mut ui = base(self.count, 1);
-        if hint != Hint::Released {
-            ui = held(ui, hint == Hint::Replace);
+        match hint {
+            Hint::Released => {}
+            Hint::Place | Hint::Replace => ui = held(ui, hint == Hint::Replace),
+            Hint::Stowed => super::tests::stowed(&mut ui),
         }
         power(&mut ui, 61);
         let ui = ui.shot();
         let (org, axes) = self.lens(ui.floater().expect("界面里有角色"));
-        let grid: HashMap<Cell, Voxel> = self.voxels.iter().copied().collect();
+        // 收起方块之后画面上没有预览；别的半透明物还在。
+        let shown = |v: &&(Cell, Voxel)| hint != Hint::Stowed || !matches!(v.1, Voxel::Ghost(..));
+        let grid: HashMap<Cell, Voxel> = self.voxels.iter().filter(shown).copied().collect();
         let mut out = ui.image().bytes().to_vec();
         let width = WIDTH as usize;
         std::thread::scope(|scope| {
