@@ -371,13 +371,15 @@ impl Shell {
                 return Ok(BuildingOutcome::Failed { failure });
             }
         };
-        Ok(path.map_or(BuildingOutcome::Cancelled, |path| {
-            lock(&self.island).building(&path)
-        }))
+        // 找初始位置要规划，可能算上几秒：拿一份复制品去算，不占着岛数据的锁。
+        let mine = lock(&self.island).clone();
+        Ok(path.map_or(BuildingOutcome::Cancelled, |path| mine.building(&path)))
     }
     /// 落位放好以后的施工计划。
     pub fn plan_placement(&self, placement: &str) -> PlanOutcome {
-        lock(&self.island).plan(placement)
+        // 同上：规划期间别的岛数据读写照常进行。
+        let mine = lock(&self.island).clone();
+        mine.plan(placement)
     }
     /// 先核对再选位置：存不了的内容不必让用户白选一次。
     pub fn save_placement(

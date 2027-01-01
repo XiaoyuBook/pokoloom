@@ -76,10 +76,11 @@ pub enum PlanOutcome {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum BuildingOutcome {
-    /// `at` 是施工规划给它选的初始位置；自己的岛数据里没有能出计划的地方时没有。
+    /// `at` 是施工规划给它选的初始位置，`search` 说明有没有选到、为什么没选到。
     Picked {
         blueprint: String,
         at: Option<Spot>,
+        search: Search,
     },
     /// 施工规划搭不了这张蓝图。
     Refused {
@@ -89,6 +90,18 @@ pub enum BuildingOutcome {
     Failed {
         failure: Failure,
     },
+}
+
+/// 给整栋落位找初始位置的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Search {
+    /// 找到了，规划算得出计划。
+    Found,
+    /// 自己的岛数据里没有放得下的地方（或者还没有岛数据）。
+    Nowhere,
+    /// 有占地放得下的地方，但在工作量上限以内没有找到规划得出来的，没有代选。
+    GaveUp,
 }
 
 /// 占地最西、最北一格的岛坐标。
@@ -109,7 +122,7 @@ pub enum PlacementSaved {
 
 /// 这张蓝图施工规划搭不搭得了。搭不了时给出原因。只看蓝图本身，不碰设备。
 pub fn check_building(blueprint: &str) -> Result<(), String> {
-    quote::structure(&quote::blueprint(blueprint)?, None).map(|_| ())
+    quote::building(blueprint).map(|_| ())
 }
 
 /// 读一张要整栋落位的蓝图，并先让施工规划过目。
@@ -134,6 +147,7 @@ pub fn read_building(path: &Path) -> BuildingOutcome {
         Ok(()) => BuildingOutcome::Picked {
             blueprint,
             at: None,
+            search: Search::Nowhere,
         },
         Err(reason) => BuildingOutcome::Refused { reason },
     }
@@ -162,7 +176,8 @@ pub fn save_placement(path: &Path, placement: &str) -> PlacementSaved {
     }
 }
 
-#[derive(Debug, Default)]
+/// 只记着数据放在哪里，复制一份很便宜：长时间的计算拿着复制品去做，不占着共用的那一把锁。
+#[derive(Debug, Default, Clone)]
 pub struct MyIsland {
     /// 为空时存不下来。
     folder: Option<PathBuf>,
@@ -242,18 +257,35 @@ impl MyIsland {
 
     /// 读一张要整栋落位的蓝图，并让施工规划在自己的岛数据里给它选一个能出计划的初始位置。
     /// 编辑器自己只看得出占地空不空；飘浮施工够不够得到，只有规划知道。
+    /// 找位置的工作量有上限（见 `placed::first_fit`），超过了就不代选，由用户自己拖。
     pub fn building(&self, path: &Path) -> BuildingOutcome {
         match read_building(path) {
             BuildingOutcome::Picked { blueprint, .. } => {
-                let at = self.map().ok().flatten().and_then(|map| {
-                    let island = Island::new(BaseIsland::default(), map);
-                    let at = placed::first_fit(&blueprint, &island).ok()??;
-                    Some(Spot {
-                        east: at.east,
-                        south: at.south,
-                    })
-                });
-                BuildingOutcome::Picked { blueprint, at }
+                let fit = self
+                    .map()
+                    .ok()
+                    .flatten()
+                    .map_or(Ok(placed::Fit::Nowhere), |map| {
+                        placed::first_fit(&blueprint, &Island::new(BaseIsland::default(), map))
+                    });
+                let (at, search) = match fit {
+                    Ok(placed::Fit::At(at)) => (
+                        Some(Spot {
+                            east: at.east,
+                            south: at.south,
+                        }),
+                        Search::Found,
+                    ),
+                    Ok(placed::Fit::Nowhere) => (None, Search::Nowhere),
+                    Ok(placed::Fit::GaveUp) => (None, Search::GaveUp),
+                    // 蓝图已经过了同一个入口，走不到这里；走到了也不当成能放。
+                    Err(reason) => return BuildingOutcome::Refused { reason },
+                };
+                BuildingOutcome::Picked {
+                    blueprint,
+                    at,
+                    search,
+                }
             }
             other => other,
         }
@@ -273,8 +305,8 @@ impl MyIsland {
         };
         let island = Island::new(BaseIsland::default(), map);
         let planned = placed::Placement::parse(placement)
-            .and_then(|p| placed::convert(&p, &island))
-            .and_then(|turned| Ok((placed::quote_of(&turned)?, turned)));
+            .and_then(|p| Ok((placed::convert(&p, &island)?, p)))
+            .and_then(|(turned, p)| Ok((placed::quote_of(&p, &turned)?, turned)));
         match planned {
             Ok((quote, turned)) => PlanOutcome::Planned {
                 build: quote.build.figures(),

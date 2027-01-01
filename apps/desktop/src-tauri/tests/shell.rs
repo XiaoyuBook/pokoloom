@@ -1980,3 +1980,38 @@ fn main_wires_asset_pack_byte_limit_and_recent_storage() {
         "main() 的 setup 未用 app_local_data_dir 调用 remember_in"
     );
 }
+
+/// 复审必改 3：算计划、找初始位置的时候不占着岛数据的锁，别的岛数据读写照常进行。
+#[test]
+fn planning_does_not_hold_the_island_data_lock() {
+    let rig = Rig::<SimLink>::new();
+    let shell = Arc::new(shell_with(&rig, &bars()));
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    fs::copy(
+        repo("examples/island_field_test_site.json"),
+        data.join("my-island.json"),
+    )
+    .unwrap();
+    shell.remember_in(Some(data));
+    let placed = fs::read_to_string(repo("examples/placement_house_on_test_site.json")).unwrap();
+    let worker = {
+        let shell = Arc::clone(&shell);
+        thread::spawn(move || {
+            // 连着算几份计划，每一份都要把搭和拆推演一遍。
+            (0..4).all(|_| json(shell.plan_placement(&placed))["status"] == "planned")
+        })
+    };
+    thread::sleep(Duration::from_millis(300));
+    let clock = std::time::Instant::now();
+    let read = json(shell.read_my_island());
+    let waited = clock.elapsed();
+    assert_eq!(read["status"], "loaded");
+    assert!(!worker.is_finished(), "规划应当还在算");
+    assert!(
+        waited < Duration::from_millis(250),
+        "读岛数据等了 {waited:?}"
+    );
+    assert!(worker.join().unwrap());
+}

@@ -3,8 +3,8 @@
 use auto_build::{field::Field, quote};
 use island_map::{Date, IslandMap, Pos, Reading, Surface};
 use pokoloom_desktop::island::{
-    Added, BuildingOutcome, IslandOutcome, MyIsland, PlacementSaved, PlanOutcome, check_building,
-    read_building, save_placement,
+    Added, BuildingOutcome, IslandOutcome, MyIsland, PlacementSaved, PlanOutcome, Search,
+    check_building, read_building, save_placement,
 };
 use serde_json::Value;
 use std::fs;
@@ -214,7 +214,7 @@ fn solid(w: u32, h: u32, d: u32) -> Value {
 fn a_confirmed_placement_shows_the_numbers_fly_plan_prints() {
     let (_dir, mine) = measured();
     // 手填坐标走 fly-plan 原来的路：--at 0,0 --start 0,-1。
-    let s = quote::structure(&quote::blueprint(HOUSE).unwrap(), None).unwrap();
+    let s = quote::building(HOUSE).unwrap().structure;
     let laid = Field::parse(SITE)
         .unwrap()
         .lay(s.cells(), (0, 0), (0, -1))
@@ -295,6 +295,7 @@ fn a_building_is_checked_by_the_planner_before_it_is_placed() {
         BuildingOutcome::Picked {
             blueprint: HOUSE.to_owned(),
             at: None,
+            search: Search::Nowhere,
         }
     );
     assert_eq!(check_building(HOUSE), Ok(()));
@@ -374,8 +375,12 @@ fn the_initial_spot_is_one_the_planner_can_build_on() {
     let (_dir, mine) = measured();
     let house = format!("{EXAMPLES}blueprint_house_5x5x5.json");
     let at = match mine.building(house.as_ref()) {
-        BuildingOutcome::Picked { blueprint, at } => {
-            assert_eq!(blueprint, HOUSE);
+        BuildingOutcome::Picked {
+            blueprint,
+            at,
+            search,
+        } => {
+            assert_eq!((blueprint.as_str(), search), (HOUSE, Search::Found));
             at.unwrap()
         }
         other => panic!("{other:?}"),
@@ -389,10 +394,9 @@ fn the_initial_spot_is_one_the_planner_can_build_on() {
     let old = reason(mine.plan(&placed_at(-10, 44, None)));
     assert!(old.contains("没有找到飘浮可行的搭建顺序"), "{old}");
     // 界面拿到的样子。
-    assert_eq!(
-        serde_json::to_value(mine.building(house.as_ref())).unwrap()["at"],
-        serde_json::json!({"east": -11, "south": 45})
-    );
+    let shown = serde_json::to_value(mine.building(house.as_ref())).unwrap();
+    assert_eq!(shown["at"], serde_json::json!({"east": -11, "south": 45}));
+    assert_eq!(shown["search"], "found");
     // 自己没有岛数据、哪里都放不下时不给位置，蓝图照样交回去。
     let empty = tempfile::tempdir().unwrap();
     let nothing = MyIsland::new(Some(empty.path().join("data")));
@@ -400,7 +404,8 @@ fn the_initial_spot_is_one_the_planner_can_build_on() {
         nothing.building(house.as_ref()),
         BuildingOutcome::Picked {
             blueprint: HOUSE.to_owned(),
-            at: None
+            at: None,
+            search: Search::Nowhere,
         }
     );
 }
@@ -465,4 +470,83 @@ fn a_placement_without_a_real_blueprint_is_never_written() {
         let (_dir, mine) = measured();
         assert!(reason(mine.plan(&bad)).contains("落位文件无效"));
     }
+}
+
+// ---- 复审后补的反例 ----
+
+/// 复审必改 3：比每块场地看清的都高的大蓝图，不逐格去试，马上说没有地方；
+/// 方块太多的蓝图不代选位置，明说。蓝图照样交回去，由用户自己拖。
+#[test]
+fn a_big_building_never_stalls_the_search_for_a_spot() {
+    let (dir, mine) = measured();
+    let pick = |blueprint: Value| {
+        let path = dir.path().join("big.json");
+        fs::write(&path, blueprint.to_string()).unwrap();
+        let clock = std::time::Instant::now();
+        match mine.building(&path) {
+            BuildingOutcome::Picked { at, search, .. } => (at, search, clock.elapsed()),
+            other => panic!("{other:?}"),
+        }
+    };
+    // 8×16×8 共 1024 块、16 层高；示例场地只看清 5 层。
+    let (at, search, took) = pick(solid(8, 16, 8));
+    assert_eq!((at, search), (None, Search::Nowhere));
+    assert!(took < std::time::Duration::from_secs(20), "{took:?}");
+    // 七层高的柱子同样。
+    assert_eq!(pick(solid(1, 7, 1)).1, Search::Nowhere);
+    assert_eq!(
+        serde_json::to_value(mine.building(&dir.path().join("big.json"))).unwrap()["search"],
+        "nowhere"
+    );
+}
+
+/// 复审必改 4：选文件、算计划、存落位用的是同一个蓝图入口，前端拒绝的这里也拒绝。
+#[test]
+fn every_entry_refuses_what_the_editor_refuses() {
+    let (dir, mine) = measured();
+    let table: Value = serde_json::from_str(include_str!(
+        "../../../../packages/island-editor/test/fixtures/placement-blueprints.json"
+    ))
+    .unwrap();
+    let path = dir.path().join("b.json");
+    let out = dir.path().join("placement.json");
+    let mut refused = 0;
+    for case in table["cases"].as_array().unwrap() {
+        let (name, accept) = (&case["name"], case["accept"].as_bool().unwrap());
+        let blueprint = &case["blueprint"];
+        assert_eq!(
+            check_building(&blueprint.to_string()).is_ok(),
+            accept,
+            "{name}"
+        );
+        fs::write(&path, blueprint.to_string()).unwrap();
+        assert_eq!(
+            matches!(read_building(&path), BuildingOutcome::Picked { .. }),
+            accept,
+            "{name}"
+        );
+        if accept {
+            continue;
+        }
+        refused += 1;
+        // 装着这张蓝图的落位不出计划，也不存盘。
+        let placement = placed_at(-10, 50, Some(blueprint.clone()));
+        assert!(
+            reason(mine.plan(&placement)).contains("落位文件无效"),
+            "{name}"
+        );
+        match save_placement(&out, &placement) {
+            PlacementSaved::Failed { failure } => assert_eq!(failure.code, "placement_invalid"),
+            other => panic!("{name}: {other:?}"),
+        }
+        assert!(!out.exists(), "{name}");
+    }
+    assert!(refused >= 30);
+    // 超过 32 MB 的落位不存。
+    let padded = format!("{}{PLACED}", " ".repeat(32 * 1024 * 1024));
+    assert!(matches!(
+        save_placement(&out, &padded),
+        PlacementSaved::Failed { .. }
+    ));
+    assert!(!out.exists());
 }
