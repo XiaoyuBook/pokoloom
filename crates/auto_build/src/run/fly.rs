@@ -4,6 +4,7 @@ use super::*;
 use crate::air::{Fly, Hang, Size, Sky, Tilt, climb_ms, hidden, lower_side, support, verdict};
 use crate::pouch::pick;
 use crate::sight::{Side, Vote};
+use input_port::manual::StickPosition;
 
 /// 右下角能力名为“电磁飘浮”。
 pub const TEXT_FLOAT: &str = "float";
@@ -37,6 +38,21 @@ const CLOSER: f32 = 0.75;
 /// 走完后最多再等多久画面停稳。
 const CALM: u64 = 600;
 
+/// 镜头相对格子的偏航校正到这么多度以内才算对正。比按键前的容差（5°）紧，留给测量误差。
+const AIMED: f32 = 3.0;
+/// 校正一次镜头最多推几次右摇杆。
+const TURNS: usize = 6;
+/// 第一次试探推多久，毫秒；没看出变化时加倍再试一次。
+const NUDGE: u64 = 60;
+/// 一次最短、最长推多久，毫秒。
+const PULSE: (u64, u64) = (40, 350);
+/// 推完等多久再看，毫秒。
+const STILL: u64 = 250;
+/// 两张画面量出的偏航相差不超过这么多度才采信。
+const AGREE: f32 = 1.5;
+/// 校正镜头最多占用的时间，预留能量用。
+const AIM_MS: u64 = TURNS as u64 * (PULSE.1 + STILL + 2500) + 3000;
+
 /// 一次平移中画面的变化，缩略像素。
 pub struct Glide {
     /// 角色在画面里的起止位置。
@@ -57,7 +73,7 @@ impl std::fmt::Display for Glide {
 
 /// 施工时按键的节奏，毫秒，进程单调时钟。
 #[derive(Clone, Copy, Debug, Default)]
-struct Beat {
+pub(super) struct Beat {
     /// ZL 按到什么时候，没按着时为 0。
     held: u64,
     /// 上次平移停稳时角色在画面里的位置。放置、拆除时不会变，升降后作废。
@@ -122,8 +138,12 @@ impl Site {
                 self.active = i as usize;
             }
             self.grip()?;
-            self.flight_budget(RESIZE_MS, true)?;
-            self.resize(Size::One)?;
+            // 只拍照的采集不要求块数字样，也不放方块：没学过三档字样就不去认、不去切。
+            // 施工命令启动前已要求三档齐全，照旧切回一块。
+            if self.memory.knows_sizes() {
+                self.flight_budget(RESIZE_MS, true)?;
+                self.resize(Size::One)?;
+            }
             self.flight_budget(12000, true)?;
             self.lift(-3000)?;
             self.settle()?;
@@ -221,10 +241,8 @@ impl Site {
             }
             self.pad.hold(press(PadButton::B), 80)?;
             let memory = self.memory.clone();
-            self.until(1600, |s| {
-                s.yes_chosen() && memory.is_text("land_dialog", &s.dialog()) == Some(true)
-            })?
-            .ok_or("未确认解除变身弹窗与选项")?;
+            self.until(1600, |s| memory.asks_to_land(s))?
+                .ok_or("未确认解除变身弹窗与选项")?;
             self.pad.hold(press(PadButton::A), 80)?;
         }
         let memory = self.memory.clone();
@@ -487,15 +505,157 @@ impl Site {
 
     /// 只按住 ZL 并在按住期间拍一张，用来采集放置模式的提示行。须手持方块：
     /// 这时 ZL 只是站定，不放置也不拆除；空手时 ZL 会变成取物，因此不按。
+    /// 时长要比采集延迟长出几百毫秒，否则拍到的还是按下之前的样子。
     pub fn hold_shot(&mut self, ms: u64, name: &str) -> Result<(), String> {
+        let shot = self.hold_look(ms)?;
+        self.save(name, &shot);
+        Ok(())
+    }
+
+    /// 按住 ZL `ms` 毫秒，返回按住期间拍到的最后一张画面。
+    pub(crate) fn hold_look(&mut self, ms: u64) -> Result<Shot, String> {
         let (_, shot) = self.eye.now()?;
         if !shot.pouch_visible() || !shot.slot_lit(self.active_slot()) || shot.floater().is_none() {
             return Err("手里没有方块或姿态不明，不按 ZL".into());
         }
         self.pad.begin(&[(press(PadButton::Zl), ms)])?;
-        let (_, shot) = self.eye.after(monotonic_ms() + ms.saturating_sub(300))?;
-        self.save(name, &shot);
-        self.pad.hold(PadState::default(), 300)
+        // 等画面最多等一秒，按得再久也是一张一张地读，顺带盯着串口。整段时长都按着，
+        // 不提前松开：采集有延迟，越靠后的画面越可能是按住之后的样子，留最后一张。
+        let end = monotonic_ms() + ms;
+        let mut kept = None;
+        loop {
+            self.pad.check()?;
+            let (at, shot) = self.eye.now()?;
+            if at > end {
+                break;
+            }
+            kept = Some(shot);
+        }
+        self.pad.hold(PadState::default(), 300)?;
+        kept.ok_or_else(|| "按住 ZL 期间没有采到画面".into())
+    }
+
+    /// 从画面量镜头相对格子的偏航，度。须手持方块（看得到预览）；连着两张量出来一致才采信，
+    /// 最多看五张。量不出来就报错，调用方不得据此推杆或按键。
+    pub fn sight_yaw(&mut self, at: Cell, hang: Hang) -> Result<f32, String> {
+        self.camera_yaw(at, hang)?
+    }
+
+    /// 同 [`Self::sight_yaw`]，但把两种失败分开：外层是串口或视频出了故障，内层只是这几张
+    /// 画面量不出来（什么键都没按，设备也还好）。
+    pub fn camera_yaw(&mut self, at: Cell, hang: Hang) -> Result<Result<f32, String>, String> {
+        let slot = self.active_slot();
+        let (mut last, mut why) = (None::<f32>, String::new());
+        for _ in 0..5 {
+            self.pad.check()?;
+            let (_, shot) = self.eye.now()?;
+            if !shot.pouch_visible() || !shot.slot_lit(slot) {
+                return Ok(Err("量镜头偏航须手持方块，且没有对话或菜单".into()));
+            }
+            match bearing(&shot, at, hang) {
+                Ok(seen) => {
+                    if let Some(was) = last
+                        && (was - seen.yaw).abs() <= AGREE
+                    {
+                        return Ok(Ok((was + seen.yaw) / 2.0));
+                    }
+                    last = Some(seen.yaw);
+                }
+                Err(e) => (last, why) = (None, e),
+            }
+        }
+        Ok(Err(format!(
+            "量不出镜头偏航：{}",
+            if why.is_empty() {
+                "各张画面读数不一致"
+            } else {
+                &why
+            }
+        )))
+    }
+
+    /// 把镜头转到正对格子：量偏航 → 右摇杆左右短推 → 再量，直到不超过 [`AIMED`]。
+    ///
+    /// 推多久由现场量出来的响应决定：第一次只试探着推一下，看偏航变了多少、往哪边变，之后
+    /// 按比例修正，每推一次都用画面核对。以下情形立即停下并报错，不再推杆，更不按放置键：
+    /// 量不出偏航；连推两次看不出镜头在转；连着两次越推越偏；推满 [`TURNS`] 次仍未对正。
+    /// 推过杆之后停下的，停在可以垂直落地的位置时按可控停机处理（收工时解除变身）；串口或
+    /// 视频出故障不在此列，那时不再发任何键。
+    ///
+    /// 须手持方块、没有按着 ZL。只推右摇杆的左右，不碰任何按键。
+    pub fn square_camera(&mut self, at: Cell, hang: Hang, safe: bool) -> Result<String, String> {
+        let first = self.sight_yaw(at, hang)?;
+        if first.abs() <= AIMED {
+            return Ok(format!("镜头偏航 {first:+.1}°；"));
+        }
+        self.flight_budget(AIM_MS, safe)?;
+        let turned = self.turn_camera(first, at, hang)?;
+        if turned.is_err() {
+            self.controlled = safe && !self.job.as_ref().is_some_and(Record::has_pending);
+        }
+        turned
+    }
+
+    /// 外层错误是串口或视频故障，内层是镜头没能转正。
+    fn turn_camera(
+        &mut self,
+        first: f32,
+        at: Cell,
+        hang: Hang,
+    ) -> Result<Result<String, String>, String> {
+        let mut said = format!("镜头偏航 {first:+.1}°");
+        let mut seen = first;
+        // 向右满推一毫秒偏航变多少度；第一次推之前不知道。
+        let mut rate = None::<f32>;
+        let (mut dull, mut worse) = (0, 0);
+        for _ in 0..TURNS {
+            // 试探时假定向右推偏航增大；方向反了，量出来的响应带负号，下一次自然反过来。
+            let (push, ms) = match rate {
+                None => (if seen > 0.0 { -1.0 } else { 1.0 }, NUDGE << dull),
+                Some(rate) => {
+                    // 略微少推一点，免得来回越过。
+                    let need = -0.9 * seen / rate;
+                    let ms = need.abs().round() as u64;
+                    if ms < PULSE.0 {
+                        // 比最短的一推还少：推得浅一些。
+                        let part = (need.abs() / PULSE.0 as f32).max(0.3);
+                        (need.signum() * part, PULSE.0)
+                    } else {
+                        (need.signum(), ms.min(PULSE.1))
+                    }
+                }
+            };
+            let x = (push * f32::from(StickPosition::FULL)).round() as i16;
+            self.pad.check()?;
+            self.pad.hold(right(x, 0), ms)?;
+            self.pad.hold(PadState::default(), STILL)?;
+            let now = match self.camera_yaw(at, hang)? {
+                Ok(now) => now,
+                Err(why) => return Ok(Err(format!("{why}（{said}，又推 {x}×{ms} 毫秒）"))),
+            };
+            said += &format!("，推 {x}×{ms} 毫秒后 {now:+.1}°");
+            if now.abs() <= AIMED {
+                return Ok(Ok(said + "；"));
+            }
+            let moved = now - seen;
+            if moved.abs() < 1.0 {
+                dull += 1;
+                if dull >= 2 {
+                    return Ok(Err(format!("推右摇杆后镜头没有转，停止校正（{said}）")));
+                }
+            } else {
+                dull = 0;
+                rate = Some(moved / (push * ms as f32));
+            }
+            if now.abs() > seen.abs() + 2.0 {
+                worse += 1;
+                if worse >= 2 {
+                    return Ok(Err(format!("镜头越转越偏，停止校正（{said}）")));
+                }
+            }
+            seen = now;
+        }
+        Ok(Err(format!("镜头偏航未能校正到 {AIMED}° 以内（{said}）")))
     }
 
     pub fn shoot(&mut self, name: &str) -> Result<(), String> {
@@ -567,7 +727,13 @@ impl Site {
     }
 
     /// 做一步，`was` 与 `sky` 是这一步前后的样子。
-    fn beat(&mut self, was: &Sky, sky: &Sky, step: Fly, beat: &mut Beat) -> Result<String, String> {
+    pub(super) fn beat(
+        &mut self,
+        was: &Sky,
+        sky: &Sky,
+        step: Fly,
+        beat: &mut Beat,
+    ) -> Result<String, String> {
         // 松开过 ZL，预览就回到起点层，再按键会落在别处。
         if beat.held > 0 && monotonic_ms() + 200 > beat.held {
             return Err("按住 ZL 等得太久，预览高度作废".into());
@@ -643,16 +809,21 @@ impl Site {
                 prep.extend(tapping(off));
                 let delay = prep.iter().map(|p| p.1).sum::<u64>()
                     + self.memory.target.as_ref().ok_or("无目标标定")?.latency_ms;
-                // 调层、采集延迟、双前帧及本次执行；临发时仍以目标同帧重新计算。
+                self.pad.hold(PadState::default(), 150)?;
+                if !remove {
+                    // 按住 ZL 后提示行不再显示块数，趁松开时从画面再认一次。
+                    if self.size()? != size {
+                        return Err("画面上一次放置的块数与账上不符".into());
+                    }
+                    // 镜头不会自己转正，侧移之后还会跟着转：每次放置前都量一次，偏了就转回来。
+                    said += &self.square_camera(was.at, was.hang, safe)?;
+                }
+                // 调层、采集延迟、双前帧及本次执行；临发时仍以目标同帧重新计算。转镜头要花
+                // 时间，所以放在它后面量。
                 self.check_energy_budget(
                     flight_points(delay + 5500 + if remove { 1250 } else { 2700 }, remove),
                     safe,
                 )?;
-                self.pad.hold(PadState::default(), 150)?;
-                // 按住 ZL 后提示行不再显示块数，趁松开时从画面再认一次。
-                if !remove && self.size()? != size {
-                    return Err("画面上一次放置的块数与账上不符".into());
-                }
                 prep.push((zl, HOLD));
                 self.pad.begin(&prep)?;
                 self.eye.after(monotonic_ms() + delay.min(700))?;
@@ -680,9 +851,10 @@ impl Site {
                         safe,
                     )?;
                 } else {
-                    // 账上已有的方块和场地上原有的东西都不算可疑的邻格。
-                    let solid = was.blocks.union(&was.fixed).copied().collect();
-                    said += &self.execute_stamp(was.at, was.hang, &cells, &solid, button, safe)?;
+                    // 只有账上的方块不算可疑的邻格。要避开的格子（花草、量到的障碍）不在此列：
+                    // 预览被挤到那里时照样得停，不能盖在原有的东西上。
+                    said +=
+                        &self.execute_stamp(was.at, was.hang, &cells, &was.blocks, button, safe)?;
                 }
                 *beat = Beat::default();
                 Ok(said)

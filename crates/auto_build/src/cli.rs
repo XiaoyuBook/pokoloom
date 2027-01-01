@@ -20,10 +20,18 @@ struct Setup<'a> {
     memory: Memory,
     fly: bool,
 }
+/// 调试版认一张画面要慢好几倍，前帧还没核对完就过期了，实机上只会空转着耗能量。
+fn release_only(debug: bool) -> Result<(), String> {
+    if debug {
+        return Err("这是调试版，太慢，不连接真机；请用 cargo build --release 的发布版".into());
+    }
+    Ok(())
+}
 fn devices(
     set: Setup<'_>,
     work: impl FnOnce(&mut Site) -> Result<(), String>,
 ) -> Result<(), String> {
+    release_only(cfg!(debug_assertions))?;
     let (interrupt, guard) = Interrupt::install().map_err(|e| format!("无法安装急停：{e}"))?;
     let log_dir = set.out.join(format!(
         "run-{}-{}",
@@ -142,17 +150,24 @@ const HELP: &str = "\
   pokoloom-build learn    ... --as place_mode|replace_mode
                           （飘浮持方块并按住 ZL 时的提示行：普通放置、替换模式各一张，
                             两张都学过且分得开，fly-* 才能启动）
+  pokoloom-build learn    ... --as land_dialog
+                          （解除变身确认框，选中“是”；只取底部提问的那行字，旧版样本须重学）
   pokoloom-build probe    --memory <文件> --image <1080p 截图> [--slot n]
   pokoloom-build probe    ... --view float [--before <放置前截图>]
                           （离线回放飘浮放置的判据：只给 --image 看预览是否落在正前方一格；
                             另给 --before 时再看 --image 上该格是否出现了方块）
+  pokoloom-build probe    ... --view bearing
+                          （只量镜头相对格子的偏航，并报耗时）
   pokoloom-build build    <实机参数>
   pokoloom-build demolish <实机参数> --allow-demolish [--at x,z]
   pokoloom-build cycle    <实机参数> --allow-demolish [--at x,z]
                           （正常拆除 --at 只断言搭完终点，不改变路线或续做站位）
   pokoloom-build fly-plan --blueprint <文件> [--steps] [现场参数]
   pokoloom-build fly-build | fly-demolish | fly-cycle <实机参数> [现场参数]
-                          （用电磁飘浮施工；后两个须加 --allow-demolish）
+                          （用电磁飘浮施工；后两个须加 --allow-demolish。搭建一次只放一块；
+                            每次放置前量镜头偏航，偏了只推右摇杆左右转正，转不正就停）
+
+连真机的命令须用发布版（cargo build --release）：调试版认画面太慢，打开设备前就拒绝。
 
 实机参数：--blueprint <文件> --port <串口> --memory <文件> --out <记录目录>
           （串口写 <串口> 连 TwinJoy，写 easycon:<串口> 连伊机控）
@@ -333,6 +348,19 @@ fn image_at(path: &str) -> Result<Shot, String> {
 ///
 /// 默认按角色位置投影到正前方一格（贴地悬停）。`--target-px` 直接指定目标格中心，
 /// `--yaw-span` 放宽偏航搜索范围，两者只用于诊断，施工时没有对应的开关。
+/// 离线回放镜头偏航的测量：与施工时校正镜头用的是同一个函数。
+/// 采集与回放不知道角色在哪一格；量偏航只看角色身前的几格，填哪一格都一样。
+const HERE: Cell = Cell { x: 0, y: 0, z: 0 };
+fn probe_bearing(shot: &Shot) -> Result<(), String> {
+    let begin = Instant::now();
+    let seen = crate::run::bearing(shot, HERE, Hang::Over);
+    let ms = begin.elapsed().as_millis();
+    match seen {
+        Ok(seen) => println!("镜头偏航 {seen}，耗时 {ms} 毫秒"),
+        Err(e) => println!("量不出镜头偏航：{e}，耗时 {ms} 毫秒"),
+    }
+    Ok(())
+}
 fn probe_float(args: &Args, shot: &Shot) -> Result<(), String> {
     use crate::wire::{Span, Stamp, YAW_LIMIT};
     let mut span = Span::default();
@@ -542,6 +570,7 @@ fn run(command: &str, args: &Args) -> Result<(), String> {
             let shot = image(args)?;
             match args.get("--view") {
                 Some("float") => probe_float(args, &shot)?,
+                Some("bearing") => probe_bearing(&shot)?,
                 Some(v) => memory
                     .target
                     .as_ref()
@@ -1098,13 +1127,15 @@ fn on_site(command: &str, args: &Args) -> Result<(), String> {
     })
 }
 #[derive(Debug)]
-enum Op {
+pub(crate) enum Op {
     Pitch(u64),
     Wait(u64),
     Shot,
     Hold(u64),
     Move(crate::plan::Dir),
     Lift(i64),
+    Yaw,
+    Aim,
 }
 fn calibration_op(fly: bool, s: &str) -> Result<Op, String> {
     let (op, arg) = s.split_once(':').unwrap_or((s, ""));
@@ -1125,6 +1156,10 @@ fn calibration_op(fly: bool, s: &str) -> Result<Op, String> {
                 .filter(|&n| n >= 600)
                 .ok_or("hold 须为 600..=3000")?,
         ),
+        // 只量镜头偏航，什么键都不按。
+        "yaw" if fly && arg.is_empty() => Op::Yaw,
+        // 只推右摇杆的左右把镜头转正，每推一次都回报量到的偏航。
+        "aim" if fly && arg.is_empty() => Op::Aim,
         "rise" if fly => Op::Lift(ms()? as i64),
         "sink" if fly => Op::Lift(-(ms()? as i64)),
         "left" | "right" | "away" | "toward" if fly && arg.is_empty() => Op::Move(match op {
@@ -1198,51 +1233,70 @@ pub fn calibrate(fly: bool, args: Vec<String>) -> Result<(), String> {
             memory,
             fly,
         },
-        |s| {
-            if fly {
-                s.check_stock()?;
-                s.flight_budget(4000, true)?;
-                s.pitch(500)?;
-                s.take_off()?;
-            }
-            let mut at_origin = true;
-            for (i, op) in ops.iter().enumerate() {
-                // 标定操作最长 3 秒；离开起飞点后没有 Sky 证明当前位置可降落。
-                if fly {
-                    s.flight_budget(8500, at_origin)?;
-                }
-                match op {
-                    Op::Shot => (),
-                    Op::Move(d) => {
-                        s.glide(*d)?;
-                        at_origin = false;
-                    }
-                    Op::Lift(n) => {
-                        s.lift(*n)?;
-                    }
-                    Op::Pitch(n) => s.pitch(*n)?,
-                    Op::Hold(ms) => {
-                        s.hold_shot(*ms, &format!("sample-{i}"))?;
-                        continue;
-                    }
-                    Op::Wait(ms) => {
-                        let start = Instant::now();
-                        while start.elapsed() < Duration::from_millis(*ms) {
-                            s.pad.check()?;
-                            let (t, shot) = s.eye.now()?;
-                            println!(
-                                "{t} 数量 {:?}，手持 {}",
-                                s.memory.read(&shot.count_glyphs(slot)),
-                                shot.slot_lit(slot)
-                            );
-                        }
-                    }
-                }
-                s.shoot(&format!("sample-{i}"))?;
-            }
-            Ok(())
-        },
+        |s| capture(s, fly, slot, &ops),
     )
+}
+/// `hover`、`trace` 连上设备之后做的事：飘浮采集先起飞，再依次做各项采集操作。
+///
+/// 飘浮采集不管在哪一步出了错，收尾时都要落地：角色留在空中会一直耗能量。采集不施工、
+/// 没有待确认的放置，落地的每一下按键之前又都先看画面（界面不明、确认框不对就不按），
+/// 所以出错后落地并不比正常做完后落地多冒什么险。串口已经停了就不再发任何键。
+pub(crate) fn capture(s: &mut Site, fly: bool, slot: u32, ops: &[Op]) -> Result<(), String> {
+    let done = samples(s, fly, slot, ops);
+    if fly && done.is_err() && s.pad.check().is_ok() {
+        s.controlled = true;
+    }
+    done
+}
+
+fn samples(s: &mut Site, fly: bool, slot: u32, ops: &[Op]) -> Result<(), String> {
+    if fly {
+        s.check_stock()?;
+        s.flight_budget(4000, true)?;
+        s.pitch(500)?;
+        s.take_off()?;
+    }
+    let mut at_origin = true;
+    for (i, op) in ops.iter().enumerate() {
+        // 标定操作最长 3 秒；离开起飞点后没有 Sky 证明当前位置可降落。
+        if fly {
+            s.flight_budget(8500, at_origin)?;
+        }
+        match op {
+            Op::Shot => (),
+            Op::Move(d) => {
+                s.glide(*d)?;
+                at_origin = false;
+            }
+            Op::Lift(n) => {
+                s.lift(*n)?;
+            }
+            Op::Pitch(n) => s.pitch(*n)?,
+            Op::Yaw => match s.camera_yaw(HERE, Hang::Over)? {
+                Ok(yaw) => println!("镜头偏航 {yaw:+.1}°"),
+                Err(why) => println!("{why}"),
+            },
+            Op::Aim => println!("{}", s.square_camera(HERE, Hang::Over, at_origin)?),
+            Op::Hold(ms) => {
+                s.hold_shot(*ms, &format!("sample-{i}"))?;
+                continue;
+            }
+            Op::Wait(ms) => {
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_millis(*ms) {
+                    s.pad.check()?;
+                    let (t, shot) = s.eye.now()?;
+                    println!(
+                        "{t} 数量 {:?}，手持 {}",
+                        s.memory.read(&shot.count_glyphs(slot)),
+                        shot.slot_lit(slot)
+                    );
+                }
+            }
+        }
+        s.shoot(&format!("sample-{i}"))?;
+    }
+    Ok(())
 }
 #[cfg(test)]
 mod repair;
@@ -1286,6 +1340,16 @@ mod tests {
             Ok(Op::Hold(800))
         ));
         assert!(calibration_op(false, "hold:800").is_err());
+        // 量偏航、转镜头也只在飘浮采集里有，不带参数。
+        assert!(matches!(calibration_op(true, "yaw"), Ok(Op::Yaw)));
+        assert!(matches!(calibration_op(true, "aim"), Ok(Op::Aim)));
+        for t in ["yaw", "aim"] {
+            assert!(calibration_op(false, t).is_err());
+            assert!(calibration_op(true, &format!("{t}:100")).is_err());
+        }
+        // 调试版不连真机。
+        assert!(release_only(true).unwrap_err().contains("调试版"));
+        assert!(release_only(false).is_ok());
     }
     #[test]
     fn strict_options() {

@@ -50,7 +50,12 @@ fn pixels(view: View) -> Arc<Vec<u8>> {
         }
         View::Human => paint(760, 1030, 50, 20, [255; 3]),
         View::Dialog | View::Dots => {
-            paint(1300, 585, 150, 20, [40; 3]);
+            // 底部蓝色面板上提问的那行白字。
+            paint(350, 880, 1210, 200, [62, 68, 182]);
+            for k in 0..12 {
+                paint(436 + 38 * k, 912 + 6 * (k % 5), 30, 6, [255; 3]);
+                paint(440 + 38 * k + 4 * (k % 3), 912, 5, 36, [255; 3]);
+            }
             if view == View::Dialog {
                 paint(1410, 650, 100, 50, yellow);
             } else {
@@ -85,7 +90,7 @@ fn calibration() -> Memory {
     let shot = |v| Shot::from_raw(&frame(pixels(v), 1)).unwrap();
     let mut m = Memory::default();
     m.learn_text("human", shot(View::Human).hint_text());
-    m.learn_text("land_dialog", shot(View::Dialog).dialog());
+    m.learn_land(&shot(View::Dialog)).unwrap();
     m
 }
 struct Source<F> {
@@ -305,6 +310,59 @@ fn held_slot_lags_active_slot() {
     }
 }
 
+/// 评审必改 4：飘浮采集（`hover`）中途出了错，角色还飘在空中，也得落地，否则一直耗能量。
+/// 原先只有“可控停机”才落地，采集里出的错都不算，角色就留在了空中。
+/// 落地的每一下按键之前照旧看画面；串口断了、视频没了，就什么键都不发。
+#[test]
+fn capture_that_fails_still_lands() {
+    let _rig = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+    use PadButton::{A, B};
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Fault {
+        None,
+        Unplugged,
+        NoVideo,
+    }
+    for fault in [Fault::None, Fault::Unplugged, Fault::NoVideo] {
+        let board = link();
+        let observer = board.clone();
+        let images = [View::Held, View::Empty, View::Dialog, View::Human].map(pixels);
+        let dark = Arc::new(AtomicBool::new(false));
+        let (mut stowing, off) = (0, dark.clone());
+        let mut job = Job::new(&board, &Interrupt::default(), move || {
+            if off.load(Ordering::Relaxed) {
+                return Err(VideoError::NoFrames);
+            }
+            let mut phase = presses(&observer).len();
+            if phase == 1 && stowing < 12 {
+                stowing += 1;
+                phase = 0;
+            }
+            Ok(frame(images[phase].clone(), 0))
+        });
+        // 这个场面里读不出库存，采集第一步就报错；角色是飘着、手里拿着东西的。
+        let work = crate::cli::capture(&mut job.site, true, 0, &[crate::cli::Op::Shot]);
+        let why = work.clone().unwrap_err();
+        match fault {
+            Fault::None => {}
+            Fault::Unplugged => board.inject(Injection::Unplug),
+            Fault::NoVideo => dark.store(true, Ordering::Relaxed),
+        }
+        let (result, _) = job.finish(true, work, fault == Fault::None);
+        if fault == Fault::None {
+            assert_eq!(result, Err(why), "{fault:?}");
+            assert_eq!(presses(&board), [B, B, A], "{fault:?}");
+        } else {
+            let err = result.unwrap_err();
+            assert!(
+                err.contains(&why) && err.contains("未确认解除变身"),
+                "{fault:?}: {err}"
+            );
+            assert!(presses(&board).is_empty(), "{fault:?}");
+        }
+    }
+}
+
 #[test]
 fn normal_form_and_uncontrolled_failure_do_not_press_keys() {
     let _rig = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
@@ -362,9 +420,13 @@ fn landing_does_not_guess_retry_or_checkpoint() {
         let dialog = pixels(View::Dialog);
         let dots = pixels(View::Dots);
         let mut wrong = (*dialog).clone();
-        // “是”高亮，正文不符。
-        for y in 585..605 {
-            wrong[(y * 1920 + 1300) * 4..(y * 1920 + 1450) * 4].fill(255);
+        // “是”高亮，提问的那行字不符。
+        for y in 912..948 {
+            for x in 436..900 {
+                let p = (y * 1920 + x) * 4;
+                let ink = (x / 20 + y / 9) % 2 == 0;
+                wrong[p..p + 3].copy_from_slice(if ink { &[255; 3] } else { &[62, 68, 182] });
+            }
         }
         let wrong = Arc::new(wrong);
         let mut job = Job::new(&board, &i, move || {

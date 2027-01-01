@@ -6,7 +6,7 @@ use crate::sight::{Memory, SLOTS, Shot, Thumb};
 use crate::{
     record::{Key, Record},
     target::{Aim, Pose, stable},
-    wire::{self, Fit, Span, Stamp},
+    wire::{self, Bearing, Fit, Span, Stamp},
 };
 use input_port::manual::{PadButton, PadState};
 use std::{
@@ -64,6 +64,63 @@ pub struct Site {
 pub struct Halt {
     pub index: usize,
     pub why: String,
+}
+
+/// 从一张画面量镜头相对格子的偏航：在角色正前方一格、它上面一格、再远一格和左右前方里，
+/// 找最成形的那个立方体，不管它是预览还是已放的方块。正前方被占时预览会被挤到方块顶上
+/// 或后面，几处都看不清才算量不出。
+pub(crate) fn bearing(s: &Shot, at: Cell, hang: crate::air::Hang) -> Result<Bearing, String> {
+    let body = s.floater().ok_or("角色被遮挡")?;
+    let ahead = Cell { z: at.z + 1, ..at };
+    let span = Span {
+        yaw: 40,
+        px: 72,
+        anchor: None,
+    };
+    let (mut best, mut why) = (None::<Bearing>, String::new());
+    for cell in [
+        ahead,
+        Cell {
+            y: ahead.y + 1,
+            ..ahead
+        },
+        Cell {
+            z: ahead.z + 1,
+            ..ahead
+        },
+        Cell {
+            x: ahead.x + 1,
+            ..ahead
+        },
+        Cell {
+            x: ahead.x - 1,
+            ..ahead
+        },
+    ] {
+        let stamp = Stamp {
+            body,
+            at,
+            hang,
+            cells: &[cell],
+            solid: &BTreeSet::new(),
+        };
+        match stamp.bearing(s, &span) {
+            Ok(seen) => {
+                // 点多、贴得紧的那个立方体最可信；已经够好就不再看别处。
+                let key = |b: &Bearing| b.points as f32 / (1.0 + b.rms);
+                let clear = seen.points >= 48 && seen.rms <= 2.0;
+                if best.as_ref().is_none_or(|b| key(&seen) > key(b)) {
+                    best = Some(seen);
+                }
+                if clear {
+                    break;
+                }
+            }
+            Err(e) if why.is_empty() => why = e,
+            Err(_) => {}
+        }
+    }
+    best.ok_or(why)
 }
 
 fn stick(dir: Dir, size: i16) -> (i16, i16) {
@@ -641,10 +698,10 @@ impl Site {
             }
             None => stamp.preview(s, span)?,
         };
-        if fit.yaw.abs() as f32 > wire::YAW_LIMIT {
+        let yaw = stamp.turn(s, span, &fit);
+        if yaw.abs() > wire::YAW_LIMIT {
             return Err(format!(
-                "镜头相对格子偏航 {}°，超出 {}° 容差，请先把镜头对正",
-                fit.yaw,
+                "镜头相对格子偏航 {yaw:+.1}°，超出 {}° 容差",
                 wire::YAW_LIMIT
             ));
         }
@@ -664,26 +721,12 @@ impl Site {
         let delay = self.memory.target.as_ref().ok_or("目标未标定")?.latency_ms;
         let wait = delay + 700;
         let span = Span::default();
-        let slot = self.active_slot();
         self.controlled = false;
-        let look = |site: &mut Self, first: Option<&Fit>| -> Result<(Shot, Fit), String> {
+        let mut next = |site: &mut Self| -> Result<Shot, String> {
             site.pad.check()?;
-            let (_, s) = site.eye.now()?;
-            let stamp = Stamp {
-                body: s.floater().ok_or("角色被遮挡")?,
-                at,
-                hang,
-                cells,
-                solid,
-            };
-            let fit = Self::review_stamp(&site.memory, slot, &s, &stamp, &span, first)?;
-            if site.counts(&s)? != site.stacks {
-                return Err("前态库存不符".into());
-            }
-            Ok((s, fit))
+            Ok(site.eye.now()?.1)
         };
-        let (first, a) = look(self, None)?;
-        let (last, b) = look(self, Some(&a))?;
+        let (first, last, b) = self.foresee(at, hang, cells, solid, &span, &mut next)?;
         // 包含按键、松手等待、后帧和下次双帧采样。
         self.energy_pair(
             first.reliable_energy(),
@@ -701,13 +744,62 @@ impl Site {
             cells,
             solid,
         };
+        let (count, detail) = self.witness(&stamp, &b, &last, &span, &mut next)?;
+        // 一次只放一格（多格在按键前就已拒绝），手持格恰好少一块。
+        if cells.len() != 1 || self.stacks[self.active].checked_sub(1) != Some(count[self.active]) {
+            return Err("放置未从手持格扣减".into());
+        }
+        self.confirmed(count)?;
+        Ok(format!("放置前 {b}；放置后 {detail}"))
+    }
+
+    /// 放置前连看两张画面：每一张都要看到预览落在目标格、库存与账上相同，两张看到的预览
+    /// 还得一致。任何一张对不上就不按键。`next` 取下一张画面。
+    pub(crate) fn foresee(
+        &mut self,
+        at: Cell,
+        hang: crate::air::Hang,
+        cells: &[Cell],
+        solid: &BTreeSet<Cell>,
+        span: &Span,
+        next: &mut dyn FnMut(&mut Self) -> Result<Shot, String>,
+    ) -> Result<(Shot, Shot, Fit), String> {
+        let slot = self.active_slot();
+        let mut look = |site: &mut Self, first: Option<&Fit>| -> Result<(Shot, Fit), String> {
+            let s = next(site)?;
+            let stamp = Stamp {
+                body: s.floater().ok_or("角色被遮挡")?,
+                at,
+                hang,
+                cells,
+                solid,
+            };
+            let fit = Self::review_stamp(&site.memory, slot, &s, &stamp, span, first)?;
+            if site.counts(&s)? != site.stacks {
+                return Err("前态库存不符".into());
+            }
+            Ok((s, fit))
+        };
+        let (first, a) = look(self, None)?;
+        let (last, b) = look(self, Some(&a))?;
+        Ok((first, last, b))
+    }
+
+    /// 放置后：扬尘要一会儿才散，最多看十二张画面，须连续两张都确认目标格成了方块、
+    /// 且两张的库存读数相同。中间有一张对不上就从头数。`last` 是按键前的最后一张。
+    pub(crate) fn witness(
+        &mut self,
+        stamp: &Stamp,
+        fit: &Fit,
+        last: &Shot,
+        span: &Span,
+        next: &mut dyn FnMut(&mut Self) -> Result<Shot, String>,
+    ) -> Result<(Vec<u32>, String), String> {
+        let slot = self.active_slot();
         let before = last.thumb();
-        // 扬尘要一会儿才散，最多看十二帧，须连续两帧都确认且库存读数相同。
         let (mut seen, mut why) = (None::<(Vec<u32>, String)>, String::new());
-        let mut frames = 0;
-        let (count, detail) = loop {
-            self.pad.check()?;
-            let (_, s) = self.eye.now()?;
+        for _ in 0..12 {
+            let s = next(self)?;
             let checked = (|| {
                 if !s.pouch_visible() || !s.slot_lit(slot) {
                     return Err("放置后手持不明".to_string());
@@ -715,7 +807,7 @@ impl Site {
                 if s.thumb().shift(&before) != Some((0, 0)) {
                     return Err("放置后背景有位移或不可辨".into());
                 }
-                let r = stamp.landed(&b, &last, &s, &span)?;
+                let r = stamp.landed(fit, last, &s, span)?;
                 Ok((
                     self.counts(&s)?,
                     format!(
@@ -728,20 +820,19 @@ impl Site {
                 ))
             })();
             match checked {
-                Ok(now) if seen.as_ref().is_some_and(|v| v.0 == now.0) => break now,
+                Ok(now) if seen.as_ref().is_some_and(|v| v.0 == now.0) => return Ok(now),
                 Ok(now) => seen = Some(now),
                 Err(e) => (seen, why) = (None, e),
             }
-            frames += 1;
-            if frames >= 12 {
-                return Err(format!("放置后未能确认：{why}"));
-            }
-        };
-        if self.stacks[self.active].checked_sub(cells.len() as u32) != Some(count[self.active]) {
-            return Err("放置未从手持格扣减".into());
         }
-        self.confirmed(count)?;
-        Ok(format!("放置前 {b}；放置后 {detail}"))
+        Err(format!(
+            "放置后未能确认：{}",
+            if why.is_empty() {
+                "各张画面的库存读数不一致"
+            } else {
+                &why
+            }
+        ))
     }
 
     fn look_at(&mut self, look: Look) -> Result<(), String> {
