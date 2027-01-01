@@ -436,6 +436,11 @@ impl Sky {
         if off.abs() > SPAN {
             return Err("预览够不到这一层");
         }
+        // 放置只在目标与角色同层或高一层时做：从上往下看，低处的目标被角色和界面挡住，
+        // 核对不了；放置前后还要把预览再调高一层（见 `Stamp::follows`），也得够得着。
+        if !eats && !(0..SPAN).contains(&off) {
+            return Err("放置只在目标与角色同层或高一层时做");
+        }
         self.hand.off = Some(off);
         Ok(())
     }
@@ -497,6 +502,13 @@ impl Sky {
                 }
                 if !cells.iter().any(|c| c.y == 0 || touches(&self.blocks, *c)) {
                     return Err("没有挨着地面或已有方块");
+                }
+                // 核对时预览要调高一层再调回来：上面一格得空着，预览才有地方去。
+                if cells.iter().any(|c| {
+                    let up = spot(c.x, c.y + 1, c.z);
+                    self.blocks.contains(&up) || self.fixed.contains(&up)
+                }) {
+                    return Err("上面一格有东西，没法把预览调高一层核对");
                 }
                 self.blocks.extend(cells);
             }
@@ -763,15 +775,13 @@ impl Dice {
     }
 }
 
-/// 施工时悬在第几层。每五层一段，悬在中间就上下都够得着；最后一段矮就悬低些。
-fn hover(y: i32, tall: i32) -> i32 {
-    let floor = y / 5 * 5;
-    let at = if floor + 5 <= tall {
-        floor + 2
-    } else {
-        floor.max(tall - 1 - SPAN)
-    };
-    if at == 1 { 2 } else { at }
+/// 放第 `y` 层时悬在第几层：与目标同层，或比它低一层。
+///
+/// 预览往下也够得着两层，但从上往下看时，低一层的目标几乎全被角色自己挡住，低两层的一半压在
+/// 界面下面，放置前后都核对不了；同层和高一层的目标在角色上方，看得全，调高一层核对时也还
+/// 够得着。所以每两层换一次高度，都悬在偶数层（离地一层时高度说不准，不用）。
+fn hover(y: i32) -> i32 {
+    y / 2 * 2
 }
 
 /// 一次放置：站位的横、深与放置的最低层，以及大小和方向。
@@ -844,7 +854,6 @@ fn squared(sky: &Sky, way: Vec<Fly>) -> Option<Vec<Fly>> {
 /// 每步只看眼前，未必整体最省，因此给各处的代价掺上至多 `noise`% 的随机，多试几次。
 fn arrange(
     ground: &Sky,
-    tall: i32,
     mut left: Vec<Tile>,
     limit: u32,
     noise: usize,
@@ -854,7 +863,7 @@ fn arrange(
     let start = sky.at;
     let mut steps = Vec::new();
     let mut spent = 0;
-    let stand = |t: &Tile| spot(t.0.x, hover(t.0.y, tall), t.0.z);
+    let stand = |t: &Tile| spot(t.0.x, hover(t.0.y), t.0.z);
     while !left.is_empty() {
         let mut best: Option<(u32, u32, usize)> = None;
         let goals: BTreeSet<Spot> = left.iter().map(stand).collect();
@@ -866,9 +875,17 @@ fn arrange(
                 .filter_map(|(to, way)| Some((to, squared(&sky, way)?)))
                 .collect();
         }
+        let waiting: BTreeSet<Cell> = left.iter().flat_map(|t| cover(t.0, t.1, t.2)).collect();
         for (i, tile) in left.iter().enumerate() {
             let &(at, size, tilt) = tile;
             let mine = cover(at, size, tilt);
+            // 自下而上：正下方还有没放的，等它放完。放置时上面一格得空着（见 `Sky::apply`）。
+            if mine.iter().any(|c| {
+                let below = spot(c.x, c.y - 1, c.z);
+                waiting.contains(&below) && !mine.contains(&below)
+            }) {
+                continue;
+            }
             // 会占掉别处站位的，等那一处放完再放。
             if goals.iter().any(|&g| {
                 (mine.contains(&g) || mine.contains(&spot(g.x, g.y + 1, g.z)))
@@ -926,13 +943,7 @@ fn arrange(
 }
 
 /// 随机试 `tries` 种拼法与顺序，返回最省时的一种及其代价。`seed` 不同，试的就不同。
-fn search(
-    ground: &Sky,
-    todo: &BTreeSet<Cell>,
-    tall: i32,
-    tries: usize,
-    seed: u64,
-) -> Option<(u32, Vec<Fly>)> {
+fn search(ground: &Sky, todo: &BTreeSet<Cell>, tries: usize, seed: u64) -> Option<(u32, Vec<Fly>)> {
     // 只排一次放一块的。一次放 4 块、9 块时各格的棱互相遮挡，放置判据无法逐格排除红色
     // 非法预览和已被占用的格子，在按键前一律拒绝（`wire::Stamp::single`）；等有了实机样本、
     // 判据认得准了，再把大块加回这里。
@@ -944,7 +955,7 @@ fn search(
         let limit = best.as_ref().map_or(u32::MAX, |b| b.0);
         let noise = [0, 30, 60, 100][dice.roll(4)];
         let tiles = tiles(todo, set, &mut dice);
-        if let Some(steps) = arrange(ground, tall, tiles, limit, noise, &mut dice) {
+        if let Some(steps) = arrange(ground, tiles, limit, noise, &mut dice) {
             let price = cost(ground, &steps).map(|c| c + BLIND * blind(ground, &steps));
             if let Some(price) = price.filter(|&p| p < limit) {
                 best = Some((price, steps));
@@ -981,7 +992,6 @@ pub fn build(
     let tries = (20_000 / todo.len())
         .clamp(1, 240)
         .div_ceil(SHARES as usize);
-    let tall = cells.iter().map(|c| c.y + 1).max().unwrap_or(0);
     let ground = Sky::new(have.clone(), fixed.clone(), start);
     let best = std::thread::scope(|s| {
         let workers = std::thread::available_parallelism()
@@ -998,8 +1008,7 @@ pub fn build(
                     (i as u64..SHARES)
                         .step_by(workers)
                         .filter_map(|seed| {
-                            search(ground, todo, tall, tries, seed)
-                                .map(|(cost, p)| ((cost, seed), p))
+                            search(ground, todo, tries, seed).map(|(cost, p)| ((cost, seed), p))
                         })
                         .min_by_key(|b| b.0)
                 })
@@ -1493,7 +1502,7 @@ mod tests {
         let mut sky = Sky::new(block(1, 5, 1), BTreeSet::new(), spot(0, 1, -1)).aligned();
         assert!((0..5).all(|y| sky.clone().apply(Fly::Eat(y)).is_err()));
         assert!(sky.apply(Fly::Stamp(Size::One, Tilt::Flat, 0)).is_err());
-        assert!((1..30).all(|tall| (0..tall).all(|y| hover(y, tall) != 1)));
+        assert!((0..30).all(|y| hover(y) != 1));
     }
 
     /// 实机：悬着面对只剩最底一块的一列，预览落在它上面，按 Y 没有反应。
@@ -1525,28 +1534,75 @@ mod tests {
             }
         }
         // 放置不受影响，不必重按。
-        sky.apply(Fly::Dash(Dir::Left, 1)).unwrap();
-        sky.apply(Fly::Stamp(Size::One, Tilt::Flat, 0)).unwrap();
-        assert_eq!(sky.hand.grips, 3);
+        let mut sky = Sky::new(block(1, 1, 1), BTreeSet::new(), spot(0, 0, -2));
+        sky.apply(Fly::Dash(Dir::Away, 1)).unwrap();
+        sky.apply(Fly::Stamp(Size::One, Tilt::Flat, 1)).unwrap();
+        assert_eq!(sky.hand.grips, 1);
     }
 
     /// 实机：放完第 4 层再升一层放第 5 层，按起点已抬高来算会少按一下，数量不变而停机。
     #[test]
     fn stamps_are_counted_from_the_body() {
-        let mut sky = Sky::new(block(1, 3, 1), BTreeSet::new(), spot(0, 2, -1)).aligned();
-        for (y, off) in [(3, 1), (4, 2)] {
+        let mut sky = Sky::new(block(1, 2, 1), BTreeSet::new(), spot(0, 2, -1)).aligned();
+        for (y, off) in [(2, 0), (3, 1)] {
             sky.apply(Fly::Stamp(Size::One, Tilt::Flat, y)).unwrap();
             assert_eq!(sky.hand.off, Some(off));
         }
     }
 
+    /// 放置只在目标与角色同层或高一层时做：低处的目标从上往下看被角色和界面挡住，核对不了。
+    /// 放置前后还要把预览调高一层再调回来，看它跟不跟着动：上面那一格得空着。
+    #[test]
+    fn a_stamp_is_made_where_it_can_be_checked() {
+        let stamp = |y| Fly::Stamp(Size::One, Tilt::Flat, y);
+        // 预览够得着上下各两层，放置只用同层和高一层。
+        for (y, fine) in [(0, false), (1, false), (2, true), (3, true), (4, false)] {
+            let wall: BTreeSet<Cell> = block(1, y, 1);
+            let mut sky = Sky::new(wall, BTreeSet::new(), spot(0, 2, -1)).aligned();
+            let done = sky.apply(stamp(y));
+            if fine {
+                done.unwrap();
+            } else {
+                assert_eq!(done, Err("放置只在目标与角色同层或高一层时做"), "{y}");
+            }
+        }
+        // 上面一格已经有方块，或是要避开的东西。
+        let roof = spot(0, 1, 0);
+        for (blocks, fixed) in [
+            (BTreeSet::from([roof]), BTreeSet::new()),
+            (BTreeSet::new(), BTreeSet::from([roof])),
+        ] {
+            let mut sky = Sky::new(blocks, fixed, spot(0, 0, -1)).aligned();
+            assert_eq!(
+                sky.apply(stamp(0)),
+                Err("上面一格有东西，没法把预览调高一层核对")
+            );
+        }
+        // 规划出来的顺序每一步都留着这份余量：一栋五层的房子照样排得出来。
+        let steps = build(&BTreeSet::new(), &house(), &BTreeSet::new(), (2, -2)).unwrap();
+        let mut sky = Sky::new(BTreeSet::new(), BTreeSet::new(), spot(2, 0, -2));
+        for step in steps {
+            if let Fly::Stamp(_, _, y) = step {
+                assert!(
+                    (0..2).contains(&(y - sky.at.y)),
+                    "{step:?} 从第 {}",
+                    sky.at.y
+                );
+                assert!(!sky.blocks.contains(&spot(sky.at.x, y + 1, sky.at.z + 1)));
+            }
+            sky.apply(step).unwrap();
+        }
+        assert_eq!(sky.blocks, house());
+    }
+
     #[test]
     fn changing_the_size_starts_the_height_over() {
-        let mut sky = Sky::new(BTreeSet::new(), BTreeSet::new(), spot(0, 2, 0)).aligned();
-        sky.apply(Fly::Stamp(Size::One, Tilt::Flat, 0)).unwrap();
-        assert_eq!((sky.hand.off, sky.hand.grips), (Some(-2), 1));
-        sky.apply(Fly::Stamp(Size::Nine, Tilt::Front, 1)).unwrap();
-        assert_eq!((sky.hand.off, sky.hand.grips), (Some(-1), 2));
+        let mut sky = Sky::new(block(3, 3, 1), BTreeSet::new(), spot(1, 2, -1)).aligned();
+        sky.apply(Fly::Stamp(Size::One, Tilt::Flat, 3)).unwrap();
+        assert_eq!((sky.hand.off, sky.hand.grips), (Some(1), 1));
+        sky.apply(Fly::Dash(Dir::Toward, 1)).unwrap();
+        sky.apply(Fly::Stamp(Size::Nine, Tilt::Front, 2)).unwrap();
+        assert_eq!((sky.hand.off, sky.hand.grips), (Some(0), 2));
     }
 
     #[test]
