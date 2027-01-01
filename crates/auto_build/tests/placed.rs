@@ -1040,3 +1040,52 @@ fn a_placement_whose_blueprint_cannot_be_built_is_not_a_placement() {
         assert!(why.contains("太远"), "{why}");
     }
 }
+
+/// 自查：量场地时没看清的格，后来补了地面读数，也不能当成上面看清了去落位或当出发格。
+#[test]
+fn a_cell_the_site_never_saw_cannot_be_built_on_even_after_its_ground_is_read() {
+    // 台阶小场地的 (6, -1)，即东 14 南 9，量场地时没看清。
+    let mut map = IslandMap::from_json(STEP_MINE).unwrap();
+    let p = Pos::new(14, 9);
+    let ground = Reading {
+        height: 4,
+        surface: Surface::Grass,
+        occupied: false,
+    };
+    assert!(map.correct(p, ground, Date::new(2027, 1, 1).unwrap()));
+    let island = Island::new(BaseIsland::default(), map);
+    assert!(island.verified(p).is_some());
+    // 一块砖放在这一格上，或者以它为出发格。
+    for (south, what) in [(9, "建筑"), (10, "出发格")] {
+        let why = planned(&placement(&solid(1, 1, 1), 14, south, 4), &island).unwrap_err();
+        assert!(why.contains("没有量过"), "{what}: {why}");
+    }
+    // 旁边量过的格照常。
+    assert!(planned(&placement(&solid(1, 1, 1), 15, 9, 4), &island).is_ok());
+}
+
+/// 找初始位置在示例场地上要多久。平时不跑：
+/// `cargo test -p auto_build --test placed -- --ignored --nocapture first_fit_timings`
+#[test]
+#[ignore = "只为量耗时"]
+fn first_fit_timings_on_the_example_site() {
+    let island = mine();
+    for (name, blueprint) in [
+        ("示例房子 5×5×5（87 块）", house()),
+        ("实心 6×5×6（180 块）", solid(6, 5, 6)),
+        ("实心 9×5×9（405 块）", solid(9, 5, 9)),
+        ("8×16×8（1024 块，比净空高）", solid(8, 16, 8)),
+        ("16×64×16（16384 块，预算上限）", solid(16, 64, 16)),
+    ] {
+        let text = blueprint.to_string();
+        let clock = std::time::Instant::now();
+        let read = quote::building(&text).is_ok();
+        let once = clock.elapsed();
+        let clock = std::time::Instant::now();
+        let fit = placed::first_fit(&text, &island);
+        println!(
+            "{name}：读蓝图 {once:.2?}（{read}），找位置 {:.2?}，结果 {fit:?}",
+            clock.elapsed()
+        );
+    }
+}

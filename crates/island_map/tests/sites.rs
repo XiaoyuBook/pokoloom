@@ -246,3 +246,49 @@ fn ground_that_changed_since_the_measurement_voids_the_clearance() {
         })
     );
 }
+
+/// 自查：量场地的时候没看清的格，后来别处补了地面读数，它上面看清几层仍然没有量过。
+/// 导出的场地文件里它还是未知，不跟着场地的 `clear_layers` 算成净空。
+#[test]
+fn a_cell_unseen_when_the_site_was_measured_stays_unknown_in_the_field() {
+    // 4×3 的小块，场地 (3, 0)（东 7 南 20）当时没看清。
+    let mut field: Value = serde_json::from_str(&field('4', 5)).unwrap();
+    for key in ["height", "surface"] {
+        field[key][2] = if key == "height" { "444?" } else { "ggg?" }.into();
+    }
+    let mut map = import_field(&field.to_string(), day(27), true).unwrap();
+    let p = Pos::new(7, 20);
+    assert!(map.get(p).reading().is_none());
+    assert!(map.clearance_measured(Pos::new(8, 20)) && !map.clearance_measured(p));
+    // 后来扫到了这一格的地面。
+    let seen = Reading {
+        height: 4,
+        surface: Surface::Grass,
+        occupied: false,
+    };
+    assert!(map.correct(p, seen, day(29)));
+    assert!(!map.clearance_measured(p));
+    let exported: Value = serde_json::from_str(&export_field(&map, 0).unwrap()).unwrap();
+    assert_eq!(exported["height"][2], "444?");
+    assert_eq!(exported["surface"][2], "ggg?");
+    // 场地以外的格，谁也没量过它上面。
+    assert!(!map.clearance_measured(Pos::new(11, 20)));
+    // 重测时看清了，就算量过了。
+    map.merge(&measured('4', 5, 30));
+    assert!(map.clearance_measured(p));
+    assert_eq!(
+        serde_json::from_str::<Value>(&export_field(&map, 0).unwrap()).unwrap()["height"][2],
+        "4444"
+    );
+    // 旧记录没记当时的地面，分不出来，照原样导出。
+    let mut old: Value = serde_json::from_str(
+        &import_field(&field.to_string(), day(27), true)
+            .unwrap()
+            .to_json(),
+    )
+    .unwrap();
+    old["sites"][0].as_object_mut().unwrap().remove("ground");
+    let mut old = IslandMap::from_json(&old.to_string()).unwrap();
+    assert!(old.correct(p, seen, day(29)));
+    assert!(old.clearance_measured(p));
+}

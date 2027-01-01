@@ -49,6 +49,18 @@ pub struct Site {
     pub ground: Option<Vec<String>>,
 }
 
+/// 盖着同一格的几条记录里说了算的：都写了日期就只听最新的，否则分不出新旧，全都算上。
+/// 第二项是它们是不是都写了日期。
+fn governing<'a>(over: impl Iterator<Item = &'a Site>) -> (Vec<&'a Site>, bool) {
+    let mut over: Vec<&Site> = over.collect();
+    let dated = over.iter().all(|t| t.measured.is_some());
+    if dated {
+        let newest = over.iter().map(|t| t.measured).max().flatten();
+        over.retain(|t| t.measured == newest);
+    }
+    (over, dated)
+}
+
 /// 一块场地现在还作数的净空。
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct Clearance {
@@ -461,12 +473,7 @@ impl IslandMap {
             for east in west..=east {
                 // 范围在读入时已限界。
                 let p = Pos::new(east as i32, south as i32);
-                let mut over: Vec<&Site> = near.iter().copied().filter(|t| t.covers(p)).collect();
-                let dated = over.iter().all(|t| t.measured.is_some());
-                if dated {
-                    let newest = over.iter().map(|t| t.measured).max().flatten();
-                    over.retain(|t| t.measured == newest);
-                }
+                let (over, dated) = governing(near.iter().copied().filter(|t| t.covers(p)));
                 let least = over.iter().map(|t| t.clear_layers).min().unwrap_or(0);
                 if over.iter().any(|t| t.clear_layers != least) {
                     doubt.get_or_insert_with(|| {
@@ -502,6 +509,15 @@ impl IslandMap {
             }
         }
         Ok(Clearance { layers, doubt })
+    }
+
+    /// 这一格上面看清几层有没有量过：说了算的场地记录里，至少有一条在量的时候看清了这一格。
+    /// 量场地时没看清的格，后来即使别处补了它的地面读数，上面仍然没有量过。
+    /// 没记下当时地面的旧记录分不出来，算量过。场地以外的格都没量过。
+    pub fn clearance_measured(&self, p: Pos) -> bool {
+        let (over, _) = governing(self.sites.iter().filter(|t| t.covers(p)));
+        over.iter()
+            .any(|t| t.ground.is_none() || t.ground_at(p).is_some())
     }
 
     /// 所有不是 `Unseen` 的格，按块、再按行列的固定顺序。

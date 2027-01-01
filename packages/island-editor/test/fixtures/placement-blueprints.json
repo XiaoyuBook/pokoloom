@@ -1979,6 +1979,532 @@
     "entities": [],
     "zones": []
    }
+  },
+  {
+   "name": "填充没写涂装",
+   "accept": true,
+   "blueprint": {
+    "schema_version": "1.0.0",
+    "catalog_ref": {
+     "catalog_id": "pokopia-original-sample",
+     "catalog_version": "1.0.0-sample"
+    },
+    "bounds": {
+     "min": {
+      "width_x": 0,
+      "height_y": 0,
+      "depth_z": 0
+     },
+     "size": {
+      "width_x": 1,
+      "height_y": 1,
+      "depth_z": 1
+     }
+    },
+    "fills": [
+     {
+      "placeable_id": "blk_brick",
+      "bounds": {
+       "min": {
+        "width_x": 0,
+        "height_y": 0,
+        "depth_z": 0
+       },
+       "size": {
+        "width_x": 1,
+        "height_y": 1,
+        "depth_z": 1
+       }
+      },
+      "rotation_deg": 0
+     }
+    ],
+    "entities": [],
+    "zones": []
+   }
+  },
+  {
+   "name": "填充没写朝向",
+   "accept": true,
+   "blueprint": {
+    "schema_version": "1.0.0",
+    "catalog_ref": {
+     "catalog_id": "pokopia-original-sample",
+     "catalog_version": "1.0.0-sample"
+    },
+    "bounds": {
+     "min": {
+      "width_x": 0,
+      "height_y": 0,
+      "depth_z": 0
+     },
+     "size": {
+      "width_x": 1,
+      "height_y": 1,
+      "depth_z": 1
+     }
+    },
+    "fills": [
+     {
+      "placeable_id": "blk_brick",
+      "bounds": {
+       "min": {
+        "width_x": 0,
+        "height_y": 0,
+        "depth_z": 0
+       },
+       "size": {
+        "width_x": 1,
+        "height_y": 1,
+        "depth_z": 1
+       }
+      },
+      "paint": []
+     }
+    ],
+    "entities": [],
+    "zones": []
+   }
+  },
+  {
+   "name": "没写区域一项",
+   "accept": false,
+   "blueprint": {
+    "schema_version": "1.0.0",
+    "catalog_ref": {
+     "catalog_id": "pokopia-original-sample",
+     "catalog_version": "1.0.0-sample"
+    },
+    "bounds": {
+     "min": {
+      "width_x": 0,
+      "height_y": 0,
+      "depth_z": 0
+     },
+     "size": {
+      "width_x": 1,
+      "height_y": 1,
+      "depth_z": 1
+     }
+    },
+    "fills": [
+     {
+      "placeable_id": "blk_brick",
+      "bounds": {
+       "min": {
+        "width_x": 0,
+        "height_y": 0,
+        "depth_z": 0
+       },
+       "size": {
+        "width_x": 1,
+        "height_y": 1,
+        "depth_z": 1
+       }
+      },
+      "rotation_deg": 0,
+      "paint": []
+     }
+    ],
+    "entities": []
+   }
+  },
+  {
+   "name": "没写实体一项",
+   "accept": false,
+   "blueprint": {
+    "schema_version": "1.0.0",
+    "catalog_ref": {
+     "catalog_id": "pokopia-original-sample",
+     "catalog_version": "1.0.0-sample"
+    },
+    "bounds": {
+     "min": {
+      "width_x": 0,
+      "height_y": 0,
+      "depth_z": 0
+     },
+     "size": {
+      "width_x": 1,
+      "height_y": 1,
+      "depth_z": 1
+     }
+    },
+    "fills": [
+     {
+      "placeable_id": "blk_brick",
+      "bounds": {
+       "min": {
+        "width_x": 0,
+        "height_y": 0,
+        "depth_z": 0
+       },
+       "size": {
+        "width_x": 1,
+        "height_y": 1,
+        "depth_z": 1
+       }
+      },
+      "rotation_deg": 0,
+      "paint": []
+     }
+    ],
+    "zones": []
+   }
+  },
+  {
+   "name": "多了不认识的字段",
+   "accept": false,
+   "blueprint": {
+    "schema_version": "1.0.0",
+    "catalog_ref": {
+     "catalog_id": "pokopia-original-sample",
+     "catalog_version": "1.0.0-sample"
+    },
+    "bounds": {
+     "min": {
+      "width_x": 0,
+      "height_y": 0,
+      "depth_z": 0
+     },
+     "size": {
+      "width_x": 1,
+      "height_y": 1,
+      "depth_z": 1
+     }
+    },
+    "fills": [
+     {
+      "placeable_id": "blk_brick",
+      "bounds": {
+       "min": {
+        "width_x": 0,
+        "height_y": 0,
+        "depth_z": 0
+       },
+       "size": {
+        "width_x": 1,
+        "height_y": 1,
+        "depth_z": 1
+       }
+      },
+      "rotation_deg": 0,
+      "paint": []
+     }
+    ],
+    "entities": [],
+    "zones": [],
+    "note": "x"
+   }
+  },
+  {
+   "name": "填充里多了不认识的字段",
+   "accept": false,
+   "blueprint": {
+    "schema_version": "1.0.0",
+    "catalog_ref": {
+     "catalog_id": "pokopia-original-sample",
+     "catalog_version": "1.0.0-sample"
+    },
+    "bounds": {
+     "min": {
+      "width_x": 0,
+      "height_y": 0,
+      "depth_z": 0
+     },
+     "size": {
+      "width_x": 1,
+      "height_y": 1,
+      "depth_z": 1
+     }
+    },
+    "fills": [
+     {
+      "placeable_id": "blk_brick",
+      "bounds": {
+       "min": {
+        "width_x": 0,
+        "height_y": 0,
+        "depth_z": 0
+       },
+       "size": {
+        "width_x": 1,
+        "height_y": 1,
+        "depth_z": 1
+       }
+      },
+      "rotation_deg": 0,
+      "paint": [],
+      "note": "x"
+     }
+    ],
+    "entities": [],
+    "zones": []
+   }
+  },
+  {
+   "name": "朝向不是四个方向之一",
+   "accept": false,
+   "blueprint": {
+    "schema_version": "1.0.0",
+    "catalog_ref": {
+     "catalog_id": "pokopia-original-sample",
+     "catalog_version": "1.0.0-sample"
+    },
+    "bounds": {
+     "min": {
+      "width_x": 0,
+      "height_y": 0,
+      "depth_z": 0
+     },
+     "size": {
+      "width_x": 1,
+      "height_y": 1,
+      "depth_z": 1
+     }
+    },
+    "fills": [
+     {
+      "placeable_id": "blk_brick",
+      "bounds": {
+       "min": {
+        "width_x": 0,
+        "height_y": 0,
+        "depth_z": 0
+       },
+       "size": {
+        "width_x": 1,
+        "height_y": 1,
+        "depth_z": 1
+       }
+      },
+      "rotation_deg": 45,
+      "paint": []
+     }
+    ],
+    "entities": [],
+    "zones": []
+   }
+  },
+  {
+   "name": "填充转了 90 度",
+   "accept": true,
+   "blueprint": {
+    "schema_version": "1.0.0",
+    "catalog_ref": {
+     "catalog_id": "pokopia-original-sample",
+     "catalog_version": "1.0.0-sample"
+    },
+    "bounds": {
+     "min": {
+      "width_x": 0,
+      "height_y": 0,
+      "depth_z": 0
+     },
+     "size": {
+      "width_x": 1,
+      "height_y": 1,
+      "depth_z": 1
+     }
+    },
+    "fills": [
+     {
+      "placeable_id": "blk_brick",
+      "bounds": {
+       "min": {
+        "width_x": 0,
+        "height_y": 0,
+        "depth_z": 0
+       },
+       "size": {
+        "width_x": 1,
+        "height_y": 1,
+        "depth_z": 1
+       }
+      },
+      "rotation_deg": 90,
+      "paint": []
+     }
+    ],
+    "entities": [],
+    "zones": []
+   }
+  },
+  {
+   "name": "坐标写成小数",
+   "accept": false,
+   "blueprint": {
+    "schema_version": "1.0.0",
+    "catalog_ref": {
+     "catalog_id": "pokopia-original-sample",
+     "catalog_version": "1.0.0-sample"
+    },
+    "bounds": {
+     "min": {
+      "width_x": 0,
+      "height_y": 0,
+      "depth_z": 0
+     },
+     "size": {
+      "width_x": 1.5,
+      "height_y": 1,
+      "depth_z": 1
+     }
+    },
+    "fills": [
+     {
+      "placeable_id": "blk_brick",
+      "bounds": {
+       "min": {
+        "width_x": 0,
+        "height_y": 0,
+        "depth_z": 0
+       },
+       "size": {
+        "width_x": 1,
+        "height_y": 1,
+        "depth_z": 1
+       }
+      },
+      "rotation_deg": 0,
+      "paint": []
+     }
+    ],
+    "entities": [],
+    "zones": []
+   }
+  },
+  {
+   "name": "坐标是负数",
+   "accept": false,
+   "blueprint": {
+    "schema_version": "1.0.0",
+    "catalog_ref": {
+     "catalog_id": "pokopia-original-sample",
+     "catalog_version": "1.0.0-sample"
+    },
+    "bounds": {
+     "min": {
+      "width_x": -1,
+      "height_y": 0,
+      "depth_z": 0
+     },
+     "size": {
+      "width_x": 1,
+      "height_y": 1,
+      "depth_z": 1
+     }
+    },
+    "fills": [
+     {
+      "placeable_id": "blk_brick",
+      "bounds": {
+       "min": {
+        "width_x": 0,
+        "height_y": 0,
+        "depth_z": 0
+       },
+       "size": {
+        "width_x": 1,
+        "height_y": 1,
+        "depth_z": 1
+       }
+      },
+      "rotation_deg": 0,
+      "paint": []
+     }
+    ],
+    "entities": [],
+    "zones": []
+   }
+  },
+  {
+   "name": "物件标识带网址",
+   "accept": false,
+   "blueprint": {
+    "schema_version": "1.0.0",
+    "catalog_ref": {
+     "catalog_id": "pokopia-original-sample",
+     "catalog_version": "1.0.0-sample"
+    },
+    "bounds": {
+     "min": {
+      "width_x": 0,
+      "height_y": 0,
+      "depth_z": 0
+     },
+     "size": {
+      "width_x": 1,
+      "height_y": 1,
+      "depth_z": 1
+     }
+    },
+    "fills": [
+     {
+      "placeable_id": "https://example.invalid/a",
+      "bounds": {
+       "min": {
+        "width_x": 0,
+        "height_y": 0,
+        "depth_z": 0
+       },
+       "size": {
+        "width_x": 1,
+        "height_y": 1,
+        "depth_z": 1
+       }
+      },
+      "rotation_deg": 0,
+      "paint": []
+     }
+    ],
+    "entities": [],
+    "zones": []
+   }
+  },
+  {
+   "name": "物件标识是媒体文件名",
+   "accept": false,
+   "blueprint": {
+    "schema_version": "1.0.0",
+    "catalog_ref": {
+     "catalog_id": "pokopia-original-sample",
+     "catalog_version": "1.0.0-sample"
+    },
+    "bounds": {
+     "min": {
+      "width_x": 0,
+      "height_y": 0,
+      "depth_z": 0
+     },
+     "size": {
+      "width_x": 1,
+      "height_y": 1,
+      "depth_z": 1
+     }
+    },
+    "fills": [
+     {
+      "placeable_id": "brick.png",
+      "bounds": {
+       "min": {
+        "width_x": 0,
+        "height_y": 0,
+        "depth_z": 0
+       },
+       "size": {
+        "width_x": 1,
+        "height_y": 1,
+        "depth_z": 1
+       }
+      },
+      "rotation_deg": 0,
+      "paint": []
+     }
+    ],
+    "entities": [],
+    "zones": []
+   }
   }
  ]
 }

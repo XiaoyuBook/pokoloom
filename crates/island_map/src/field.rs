@@ -175,8 +175,11 @@ pub fn export_field(map: &IslandMap, index: usize) -> Result<String, String> {
         let (mut h, mut s) = (String::new(), String::new());
         for col in 0..site.width {
             let x = site.origin_x + col;
-            let (a, b) = match map.get(to_island(site, x, z)) {
+            let p = to_island(site, x, z);
+            let (a, b) = match map.get(p) {
                 Cell::Unseen | Cell::Unclear { .. } => ('?', '?'),
+                // 量场地时没看清这一格：地面后来知道了，上面看清几层仍然没量过，照未知写。
+                Cell::Seen { .. } if !map.clearance_measured(p) => ('?', '?'),
                 Cell::Seen { reading, .. } => {
                     let digit = u32::try_from(reading.height)
                         .ok()
@@ -204,10 +207,20 @@ pub fn export_field(map: &IslandMap, index: usize) -> Result<String, String> {
             && x + o.width <= site.origin_x + site.width
             && z + o.depth <= site.origin_z + site.depth
     };
+    // 整个落在照未知写的格子上的东西不写：场地文件里占用物不能压在未知的格上。
+    let unknown = |o: &&Object| {
+        (0..o.width).all(|dx| {
+            (0..o.depth).all(|dz| {
+                let p = Pos::new(o.east + dx, o.south + dz);
+                map.get(p).reading().is_none() || !map.clearance_measured(p)
+            })
+        })
+    };
     let obstacles = map
         .objects
         .iter()
         .filter(in_site)
+        .filter(|o| !unknown(o))
         .map(|o| {
             serde_json::json!({
                 "name": o.name,

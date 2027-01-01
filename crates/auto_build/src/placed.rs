@@ -379,7 +379,9 @@ fn unnamed_obstacle(island: &Island, site: &Site, field: &str) -> Result<(), Str
                     .iter()
                     .any(|o| (o.x..o.x + o.width).contains(&x) && (o.z..o.z + o.depth).contains(&z))
             };
-            if island.verified(p).is_some_and(|r| r.occupied) && !named() {
+            // 照未知导出的格（量场地时没看清）规划不会碰，不必有名字。
+            let counted = island.mine.clearance_measured(p);
+            if counted && island.verified(p).is_some_and(|r| r.occupied) && !named() {
                 return Err(format!(
                     "东 {} 南 {} 有东西占着，但岛模型里没有记下它是什么，导不进场地文件；\
                      先在岛模型的 objects 里补上这件东西",
