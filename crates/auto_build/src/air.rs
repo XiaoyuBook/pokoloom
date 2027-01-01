@@ -369,9 +369,16 @@ impl Sky {
             && (0..=self.at.y).all(|y| self.clear(spot(x, y, z)))
     }
 
-    /// 从 `was` 平移到这里，中途停在哪儿都能落地。平移对不上时说不清走了几格、偏没偏，
-    /// 所以沿途连同四周多一格都得是空的。
-    pub fn landable_since(&self, was: &Self) -> bool {
+    /// 做 `step` 从 `was` 到这里，中途停下时不管停在哪儿都能落地：可能在这一步的起点，也可能
+    /// 在终点，两头都得空旷。平移停下多半是走了几格对不上，说不清走了几格、偏没偏，所以沿途
+    /// 连同四周多一格都得是空的。
+    pub fn open_during(&self, was: &Self, step: Fly) -> bool {
+        if was.regain().is_err() || self.regain().is_err() {
+            return false;
+        }
+        if !matches!(step, Fly::Dash(..)) {
+            return true;
+        }
         let (a, b) = (was.at, self.at);
         (a.x.min(b.x) - 1..=a.x.max(b.x) + 1)
             .all(|x| (a.z.min(b.z) - 1..=a.z.max(b.z) + 1).all(|z| self.landable(x, z)))
@@ -1262,11 +1269,17 @@ mod tests {
         ] {
             let mut was = was.clone();
             was.blocks.extend(block);
+            let dash = Fly::Dash(Dir::Right, 2);
             let mut sky = was.clone();
-            sky.apply(Fly::Dash(Dir::Right, 2)).unwrap();
+            sky.apply(dash).unwrap();
             assert!(was.regain().is_ok() && sky.regain().is_ok());
-            assert_eq!(sky.landable_since(&was), ok, "{block:?}");
+            assert_eq!(sky.open_during(&was, dash), ok, "{block:?}");
+            // 别的步骤不挪位置，只看脚下。
+            assert!(was.open_during(&was, Fly::Stamp(Size::One, Tilt::Flat, 0)));
         }
+        let mut over = was.clone();
+        over.blocks.insert(spot(0, 0, 0));
+        assert!(!over.open_during(&over, Fly::Stamp(Size::One, Tilt::Flat, 0)));
     }
 
     /// 实机：起飞后、第一次平移之前，角色不在格心，预览相对“正前方一格”的投影横着偏出

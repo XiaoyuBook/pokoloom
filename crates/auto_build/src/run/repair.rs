@@ -129,6 +129,81 @@ fn repair_takeoff() {
     }
 }
 
+/// 实机：约二十秒没有操作，正常形态的角色会打瞌睡，提示行换成别的字，被当成“已在飘浮”，
+/// 跳过变身就按 ZL 取方块、按着降落。修复前“瞌睡”一例一次 ZR 也不按就往下走。
+/// 现在要读得出“摆放数量”才算飘浮；瞌睡的先轻推左摇杆，认回正常形态再变身，认不回就停。
+/// 正常形态拿着方块时提示行也不是空手的那一行，同样不算飘浮，而且一个键都不按。
+#[test]
+fn repair_a_dozing_character_is_woken_not_taken_for_floating() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Case {
+        Dozing,
+        NeverWakes,
+        HoldingOnFoot,
+    }
+    // 依次是：正常形态空手、正常形态拿着方块、飘浮拿着方块、瞌睡、正常形态拿着方块（读不出块数）。
+    let frames = [0, 1, 2, 3, 4].map(|i| {
+        let mut c = landscape(0, 0);
+        power(&mut c, 61);
+        c.fill(790, 870, 20, 15, [240, 135, 20]);
+        if i == 0 || i == 3 {
+            c.fill(755, 900, 92, 60, [245; 3]);
+        }
+        c.fill(1630, 1018, 190, 38, [245; 3]);
+        c.fill(1740, 1024, 70, 20, [40; 3]);
+        if i >= 2 {
+            c.fill(730, 1022, 120, 36, [40; 3]);
+        }
+        if i >= 3 {
+            c.fill(980, 1022, 60, 36, [50; 3]);
+        }
+        bytes(c)
+    });
+    for case in [Case::Dozing, Case::NeverWakes, Case::HoldingOnFoot] {
+        let frames = frames.clone();
+        with_site(
+            move |board| {
+                let keys = actions(board);
+                let which = match case {
+                    Case::HoldingOnFoot => 4,
+                    _ if case == Case::NeverWakes || !keys.contains(&"stick") => 3,
+                    _ if keys.contains(&"ZR") => 2,
+                    _ if keys.contains(&"B") => 0,
+                    _ => usize::from(keys.contains(&"ZL")),
+                };
+                frames[which].clone()
+            },
+            |site, board, _| {
+                site.memory = flight_memory();
+                let shot = site.eye.now().unwrap().1;
+                assert!(site.afloat(&shot), "{case:?}：排除法分不出来，才有这个缺陷");
+                assert!(!site.aloft(&shot), "{case:?}：没有飘浮的正面证据");
+                let done = site.take_off();
+                let keys = actions(board);
+                match case {
+                    Case::Dozing => {
+                        done.unwrap();
+                        assert_eq!(keys[0], "stick", "{keys:?}");
+                        assert_eq!(keys.iter().filter(|&&k| k == "ZR").count(), 1, "{keys:?}");
+                        assert!(site.open, "从地面起飞后脚下是空的");
+                    }
+                    Case::NeverWakes => {
+                        let why = done.unwrap_err();
+                        assert!(why.contains("唤醒"), "{why}");
+                        assert!(keys.iter().all(|&k| k == "stick"), "{keys:?}");
+                        assert!(!site.open);
+                    }
+                    Case::HoldingOnFoot => {
+                        done.unwrap_err();
+                        assert!(keys.is_empty(), "{keys:?}");
+                        assert!(!site.open);
+                    }
+                }
+            },
+        );
+    }
+}
+
 /// 评审建议 2：只拍照的飘浮采集不要求块数字样。角色已经飘着时接着用，原先仍要去认
 /// “一次放几块”，没学过三档字样就报“块数未稳定”，采集做不了。采集不放方块，不认也无妨；
 /// 施工命令启动前就要求三档字样齐全，照旧会认、会切回一块。

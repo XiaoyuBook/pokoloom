@@ -179,7 +179,7 @@ impl Site {
     /// 这只是排除法：正常形态的角色打瞌睡时提示行也对不上，身子也是一团蓝。只用在落地：
     /// 那里按下去的 B 在正常形态下无害，解除变身的确认框另有正面核对。决定“不用变身、
     /// 直接接着用”要看 [`Self::aloft`]。
-    fn afloat(&self, shot: &Shot) -> bool {
+    pub(super) fn afloat(&self, shot: &Shot) -> bool {
         shot.pouch_visible()
             && self.memory.shows(TEXT_HUMAN, &shot.hint_text()) == Some(false)
             && shot.floater().is_some()
@@ -189,7 +189,7 @@ impl Site {
     /// “摆放数量”——这一行只在飘浮手持方块、没按 ZL 时才有，正常形态拿着方块时是别的字。
     ///
     /// 没学过三档块数字样（只做采集）时读不了这一行，退回排除法。
-    fn aloft(&self, shot: &Shot) -> bool {
+    pub(super) fn aloft(&self, shot: &Shot) -> bool {
         self.afloat(shot)
             && (!self.memory.knows_sizes()
                 || self.holding(shot).is_some() && self.memory.size(shot).is_some())
@@ -808,19 +808,19 @@ impl Site {
 
     /// 把镜头转到正对格子：量偏航 → 右摇杆左右短推 → 再量，直到不超过 [`AIMED`]。
     ///
-    /// 实机上没人动镜头时偏航只有 1° 上下，这里只是兜底，所以处处取保守的一边：
+    /// 实机上开工时镜头常偏 10°–30°，悬停中没人动镜头时只差 1° 上下：
     /// - 起始偏航超过 [`START`] 不推，直接停。
     /// - 先试探：[`PROBES`] 从三成行程 40 毫秒起，前面几推加起来转了不到 [`LEARNT`] 才加一档；
     ///   方向与快慢都由试探量出来，不写死。之后每一推预期最多转 [`STEP`]。
-    /// - 每一推之后先等够采集延迟，再要连着两张新画面停住、读数一致才量（见 [`Self::gaze`]）。
+    /// - 每一推之后先等够采集延迟，再凑够 [`READS`] 张停住不动的画面取读数的中位数（见 [`Self::gaze`]）。
     /// - 每一推量到的变化都要与预期相符：比实机响应的 [`FAST`] 倍还快、一推变了 [`JUMP`]
     ///   以上、与试探量出的方向相反、幅度差出一倍以上、越推越偏，任何一条不符立即停。
     /// - 累计推杆折合满推不超过 [`SPENT`] 毫秒，最多推 [`TURNS`] 次。
     /// - 角色在画面里的位置首尾不得变。
     ///
     /// 立方体每转 90° 看起来一样，画面分不出镜头在哪个象限；开工时镜头须在角色身后（同平移
-    /// 的前提）。上面几条保证这里自己不会把镜头带出起始象限：满推 40 毫秒以内的试探，在响应
-    /// 为实机 6 倍时也只转 20°，从 [`START`] 出发到不了 45°。
+    /// 的前提）。头一推是三成行程 40 毫秒，量到的变化超出 7° 上下就停；此后每量一次，只要偏航
+    /// 超过 [`START`] 就停，离 45° 还有 10°。
     ///
     /// 停下时不再推杆，更不按放置键。推过杆之后停下的，停在可以垂直落地的位置时按可控停机
     /// 处理（收工时解除变身）；串口或视频出故障不在此列，那时不再发任何键。
@@ -1014,11 +1014,7 @@ impl Site {
             let was = sky.clone();
             sky.apply(step)
                 .map_err(|why| self.stopped(index, why.into()))?;
-            // 中途停下时可能在这一步的起点，也可能在终点：两头都空旷才算。平移停下多半是走了
-            // 几格对不上，身在何处说不准，连四周一格也要空旷。
-            self.open = was.regain().is_ok()
-                && sky.regain().is_ok()
-                && (!matches!(step, Fly::Dash(..)) || sky.landable_since(&was));
+            self.open = sky.open_during(&was, step);
             let done = self.beat(&was, &sky, step, &mut beat);
             self.eye
                 .keep(self.log_dir.join(format!("{phase}-{index:05}.jpg")));

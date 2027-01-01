@@ -163,8 +163,10 @@ const HELP: &str = "\
   pokoloom-build fly-build | fly-demolish | fly-cycle <实机参数> [现场参数]
                           （用电磁飘浮施工；后两个须加 --allow-demolish。搭建一次只放一块；
                             每次放置前量镜头偏航，偏了只推右摇杆左右转正，转不正就停；
-                            放置前后各按住 ZL 点十字键把预览调高一层再核对：预览跟着动、
-                            放好的方块不动，对不上就停。每块为此多花约 1.3 秒加四倍采集延迟）
+                            放置前点十字键把预览调高一层、再调回来核对；放置后按 B 收起方块，
+                            预览没了而放下的方块还在才算数，再重新取出。对不上就停。每块的核对
+                            最多约 3.4 秒加三倍采集延迟，另加重新取出方块的时间。
+                            起飞前角色打瞌睡会轻推左摇杆叫醒。停机时确知脚下空旷才自动落地）
 
 连真机的命令须用发布版（cargo build --release）：调试版认画面太慢，打开设备前就拒绝。
 
@@ -515,7 +517,7 @@ fn run(command: &str, args: &Args) -> Result<(), String> {
             ] {
                 let mut sky = Sky::new(blocks, fixed.clone(), at);
                 sky.hang = hang;
-                // 只算按键和飞行本身。每次放置前后还要看画面、把预览调高一层核对，另算。
+                // 只算按键和飞行本身。每次放置前后的核对另算，上限见 `run::proof_ms`。
                 let stamps = steps
                     .iter()
                     .filter(|s| matches!(s, air::Fly::Stamp(..)))
@@ -526,7 +528,7 @@ fn run(command: &str, args: &Args) -> Result<(), String> {
                     air::seconds(&sky, &steps),
                     if stamps > 0 {
                         format!(
-                            "；另有 {stamps} 次放置的核对，每次约 1.3 秒加四倍采集延迟，再加等画面的时间"
+                            "；另有 {stamps} 次放置的核对，每次最多约 3.4 秒加三倍采集延迟，再加重新取出方块的时间"
                         )
                     } else {
                         String::new()
@@ -1173,7 +1175,7 @@ pub(crate) enum Op {
     /// 按住 ZL，把预览调高一层再调回来，各拍一张。
     Peek,
 }
-/// `turn` 一次最少、最多推多少毫秒。偏航闭环只校正 25° 以内的偏航，转偏这么多够试了。
+/// `turn` 一次最少、最多推多少毫秒。偏航闭环只校正 35° 以内的偏航，转偏这么多够试了。
 const TURN_MS: std::ops::RangeInclusive<u64> = 20..=600;
 fn calibration_op(fly: bool, s: &str) -> Result<Op, String> {
     let (op, arg) = s.split_once(':').unwrap_or((s, ""));
