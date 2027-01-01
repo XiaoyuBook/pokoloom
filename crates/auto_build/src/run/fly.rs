@@ -68,6 +68,8 @@ const AGREE: f32 = 1.5;
 const STILL: u64 = 250;
 /// 量出的偏航与角色在画面里的位置（缩略像素）。
 type Gaze = (f32, (i32, i32));
+/// 几张画面都量不出偏航时的报错开头。手里没拿方块、有对话框之类不在此列。
+const BLIND: &str = "量不出镜头偏航";
 
 /// 逐张看偏航读数，连着两张一致才采信。
 #[derive(Default)]
@@ -579,6 +581,58 @@ impl Site {
         Ok(())
     }
 
+    /// 只供采集：按住 ZL 拍一张，点一下十字键的上把预览调高一层拍一张，再点一下下调回来
+    /// 拍一张，然后松开。存成 `name-a`、`name-b`、`name-c`，并回报放置前那套“预览跟不跟着
+    /// 调高动”的读数，用来定门槛。只按 ZL 和十字键的上下：不放置、不拆除、不切换模式。
+    /// 须手持方块，空手时不按 ZL。
+    pub(crate) fn peek(&mut self, at: Cell, hang: Hang, name: &str) -> Result<String, String> {
+        let (_, shot) = self.eye.now()?;
+        if !shot.pouch_visible() || !shot.slot_lit(self.active_slot()) || shot.floater().is_none() {
+            return Err("手里没有方块或姿态不明，不按 ZL".into());
+        }
+        let lag = self.lag();
+        let taken = (|| {
+            let mut shots = vec![];
+            for (how, tag) in [(Nudge::Grip(0), 'a'), (Nudge::Up, 'b'), (Nudge::Down, 'c')] {
+                self.nudge(how, lag)?;
+                let (_, shot) = self.eye.now()?;
+                self.save(&format!("{name}-{tag}"), &shot);
+                shots.push(shot);
+            }
+            Ok::<_, String>(shots)
+        })();
+        // 出不出错都松开。
+        let dropped = self.nudge(Nudge::Drop, lag);
+        let shots = taken?;
+        dropped?;
+        let target = [Cell { z: at.z + 1, ..at }];
+        let read = || -> Result<String, String> {
+            let stamp = Stamp {
+                body: shots[0].floater().ok_or("角色被遮挡")?,
+                at,
+                hang,
+                cells: &target,
+                solid: &BTreeSet::new(),
+            };
+            let span = Span::default();
+            let fit = stamp.seek(&shots[0], &span, None)?;
+            let seen = stamp.follows(&fit, &shots[0], &shots[1], &shots[2], &span)?;
+            Ok(format!(
+                "{fit}；调高一层目标格变了 {:.0}%、上面一格变了 {:.0}%，调回后差 {:.0}%{}",
+                seen.left * 100.0,
+                seen.came * 100.0,
+                seen.back * 100.0,
+                fit.doubt
+                    .as_ref()
+                    .map_or(String::new(), |why| format!("；单看一张：{why}"))
+            ))
+        };
+        Ok(match read() {
+            Ok(said) => format!("正前方一格的预览：{said}"),
+            Err(why) => format!("正前方一格认不出跟着动的预览：{why}"),
+        })
+    }
+
     /// 按住 ZL `ms` 毫秒，返回按住期间拍到的最后一张画面。
     pub(crate) fn hold_look(&mut self, ms: u64) -> Result<Shot, String> {
         let (_, shot) = self.eye.now()?;
@@ -634,7 +688,7 @@ impl Site {
                 return Ok(Ok((yaw, body)));
             }
         }
-        Ok(Err(format!("量不出镜头偏航：{}", steady.why)))
+        Ok(Err(format!("{BLIND}：{}", steady.why)))
     }
 
     /// 把镜头转到正对格子：量偏航 → 右摇杆左右短推 → 再量，直到不超过 [`AIMED`]。
@@ -657,8 +711,20 @@ impl Site {
     /// 处理（收工时解除变身）；串口或视频出故障不在此列，那时不再发任何键。
     ///
     /// 须手持方块、没有按着 ZL。只推右摇杆的左右，不碰任何按键。
+    ///
+    /// 悬在地面以上、几张画面都量不出偏航时不推杆也不停：没按住的预览可能落在低处，被角色
+    /// 和底部界面挡住。偏航交给按住 ZL 之后的那一关——预览调到目标格（与角色同层或高一层，
+    /// 看得见）再量，超过 5° 不按放置键。悬在地面层时预览就在面前，量不出照旧停。
     pub fn square_camera(&mut self, at: Cell, hang: Hang, safe: bool) -> Result<String, String> {
-        let first = self.gaze(monotonic_ms(), at, hang)??;
+        let first = match self.gaze(monotonic_ms(), at, hang)? {
+            Ok(seen) => seen,
+            Err(why) if at.y > 0 && why.starts_with(BLIND) => {
+                return Ok(format!(
+                    "{why}；悬在高处，没按住的预览可能被挡住，不校正，偏航留给按住 ZL 之后核对；"
+                ));
+            }
+            Err(why) => return Err(why),
+        };
         if first.0.abs() <= AIMED {
             return Ok(format!("镜头偏航 {:+.1}°；", first.0));
         }
@@ -930,9 +996,13 @@ impl Site {
                     said += &self.square_camera(was.at, was.hang, safe)?;
                 }
                 // 调层、采集延迟、双前帧及本次执行；临发时仍以目标同帧重新计算。转镜头要花
-                // 时间，所以放在它后面量。
+                // 时间，所以放在它后面量。放置另算前后两次“调高一层”的核对。
+                let proof = if remove { 0 } else { proof_ms(self.lag()) };
                 self.check_energy_budget(
-                    flight_points(delay + 5500 + if remove { 1250 } else { 2700 }, remove),
+                    flight_points(
+                        delay + 5500 + proof + if remove { 1250 } else { 2700 },
+                        remove,
+                    ),
                     safe,
                 )?;
                 prep.push((zl, HOLD));

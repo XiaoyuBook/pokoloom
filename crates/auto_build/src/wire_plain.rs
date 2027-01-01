@@ -29,8 +29,10 @@ fn spin(v: V3, deg: f32) -> V3 {
 pub(crate) enum Voxel {
     /// 不透明的方块。
     Solid(V3),
-    /// 半透明：颜色与不透明度。
+    /// 半透明：颜色与不透明度。这是游戏的预览，会跟着“调高一层”动。
     Ghost(V3, f32),
+    /// 画出来和 [`Voxel::Ghost`] 一样的半透明物，但不是预览：怎么按键它都不动。
+    Mist(V3, f32),
 }
 
 #[derive(Clone, Debug)]
@@ -48,6 +50,8 @@ pub(crate) struct Plain {
     /// 方块的四个侧面在这个高度（0 到 1）以下改用另一种颜色：两截颜色的方块。
     pub band: Option<(f32, V3)>,
     pub yaw: f32,
+    /// 角色悬在离地多少层的地方（`Hang::height`）。镜头跟着角色升高。
+    pub rise: f32,
     pub count: u32,
     pub hint: Hint,
 }
@@ -63,6 +67,7 @@ impl Default for Plain {
             sun: None,
             band: None,
             yaw: 0.0,
+            rise: 0.0,
             count: 13,
             hint: Hint::Place,
         }
@@ -78,9 +83,9 @@ fn walk(from: V3, dir: V3, mut visit: impl FnMut(Cell, usize, f32) -> bool) -> f
     } else {
         f32::MAX
     };
-    // 只有低处才有方块：先直接走到四层高以下。
-    let mut t = if from[1] > 4.0 && dir[1] < 0.0 {
-        (from[1] - 4.0) / -dir[1]
+    // 只有低处才有方块：先直接走到十二层高以下。
+    let mut t = if from[1] > 12.0 && dir[1] < 0.0 {
+        (from[1] - 12.0) / -dir[1]
     } else {
         0.0
     };
@@ -138,7 +143,7 @@ impl Plain {
         );
         let through = add(through, axes[2], v);
         let back = ABOVE / -through[1];
-        (add([0.0, WAIST, 0.0], through, -back), axes)
+        (add([0.0, WAIST + self.rise, 0.0], through, -back), axes)
     }
 
     fn soil(&self, x: f32, z: f32) -> V3 {
@@ -170,7 +175,7 @@ impl Plain {
                 solid = Some((color, axis, t));
                 true
             }
-            Some(&Voxel::Ghost(color, alpha)) => {
+            Some(&Voxel::Ghost(color, alpha) | &Voxel::Mist(color, alpha)) => {
                 veils.push((color, alpha));
                 false
             }

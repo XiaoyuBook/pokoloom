@@ -828,8 +828,10 @@ pub(crate) const CLAY: [f32; 3] = [205.0, 160.0, 95.0];
 pub(crate) const SAND: [f32; 3] = [218.0, 195.0, 132.0];
 
 /// 两套画法都能出一张按住或松开 ZL 的整幅画面。
-pub(crate) trait Picture {
+pub(crate) trait Picture: Sized {
     fn frame(&self, hint: Hint) -> Arc<Vec<u8>>;
+    /// 同一个场面，预览被调高了 `by` 层。预览之外的东西（方块、色块、别的半透明物）不动。
+    fn lifted(&self, by: i32) -> Self;
 }
 
 impl Picture for Scene {
@@ -840,11 +842,31 @@ impl Picture for Scene {
         }
         .bytes()
     }
+    fn lifted(&self, by: i32) -> Self {
+        Scene {
+            preview: self
+                .preview
+                .iter()
+                .map(|c| Cell { y: c.y + by, ..*c })
+                .collect(),
+            ..self.clone()
+        }
+    }
 }
 
 impl Picture for Plain {
     fn frame(&self, hint: Hint) -> Arc<Vec<u8>> {
         Plain::frame(self, hint)
+    }
+    fn lifted(&self, by: i32) -> Self {
+        let lift = |&(c, v): &(Cell, Voxel)| match v {
+            Voxel::Ghost(..) => (Cell { y: c.y + by, ..c }, v),
+            _ => (c, v),
+        };
+        Plain {
+            voxels: self.voxels.iter().map(lift).collect(),
+            ..self.clone()
+        }
     }
 }
 
@@ -1436,4 +1458,125 @@ fn a_cube_in_the_cell_behind_is_found_on_its_own_terms() {
         let err = seen(&scene, &[TARGET], &[]).unwrap_err();
         assert!(err.contains("邻格"), "{ground:?}: {err}");
     }
+}
+
+/// 评审建议 1：悬在第 2 层松开 ZL 量偏航时，没按住的预览可能落在下面的地面或第 1 层上。
+/// 那里大半被角色和底部界面挡住，剩下的几条棱凑得出好几种摆法：量不出可以（调用方改由
+/// 按住 ZL 之后的偏航门槛把关），量错不行——不能拿一个差出好几度的读数去推镜头。
+#[test]
+fn repair_a_preview_on_a_lower_layer_never_gives_a_wrong_yaw() {
+    let at = cell(0, 2, 0);
+    for y in 0..=1 {
+        for yaw in [0.0, 3.0, -3.0, 6.0, -6.0, 9.0, -9.0, 12.0, -12.0] {
+            let under = (0..y).map(|k| block(cell(0, k, 1), CLAY));
+            let scene = Plain {
+                rise: Hang::Over.height(2),
+                voxels: under.chain([ghost(cell(0, y, 1), 0.34)]).collect(),
+                yaw,
+                ..plain([110.0, 170.0, 82.0])
+            };
+            if let Ok(seen) = crate::run::bearing(&scene.shot(), at, Hang::Over) {
+                assert!(
+                    (seen.yaw - yaw).abs() <= 2.0,
+                    "第 {y} 层、偏航 {yaw}: {seen:?}"
+                );
+            }
+        }
+    }
+}
+
+/// 悬在第 2 层时只放同层和高一层的格子（规划保证）：这两层上放置前后的各项核对都认得出来。
+#[test]
+fn hovering_two_layers_up_the_layers_we_stamp_are_told() {
+    let at = cell(0, 2, 0);
+    let span = Span::default();
+    for y in 2..=3 {
+        let t = cell(0, y, 1);
+        let up = cell(0, y + 1, 1);
+        let under: Vec<(Cell, Voxel)> = (0..y).map(|k| block(cell(0, k, 1), CLAY)).collect();
+        let solid: BTreeSet<Cell> = under.iter().map(|v| v.0).collect();
+        let scene = |more: Vec<(Cell, Voxel)>| Plain {
+            rise: Hang::Over.height(2),
+            voxels: under.iter().copied().chain(more).collect(),
+            ..plain([110.0, 170.0, 82.0])
+        };
+        let here = scene(vec![ghost(t, 0.34)]).shot();
+        let away = scene(vec![ghost(up, 0.34)]).shot();
+        let stamp = Stamp {
+            body: here.floater().unwrap(),
+            at,
+            hang: Hang::Over,
+            cells: &[t],
+            solid: &solid,
+        };
+        let fit = stamp
+            .seek(&here, &span, None)
+            .unwrap_or_else(|e| panic!("第 {y} 层: {e}"));
+        stamp
+            .follows(&fit, &here, &away, &here, &span)
+            .unwrap_or_else(|e| panic!("第 {y} 层: {e}"));
+        let held = scene(vec![block(t, CLAY), ghost(up, 0.34)]).shot();
+        let lifted = scene(vec![block(t, CLAY), ghost(cell(0, y + 2, 1), 0.34)]).shot();
+        stamp
+            .landed(&fit, &here, &held, &span)
+            .unwrap_or_else(|e| panic!("第 {y} 层: {e}"));
+        stamp
+            .stays(&fit, [&here, &away], [&held, &lifted], &span)
+            .unwrap_or_else(|e| panic!("第 {y} 层: {e}"));
+        // 放好之后预览要是还留在目标格（其实没放上），照样对不上。
+        assert!(
+            stamp
+                .stays(&fit, [&here, &away], [&here, &away], &span)
+                .is_err(),
+            "第 {y} 层"
+        );
+    }
+}
+
+/// 放置前后“调高一层”的核对里，每一条各有一个只有它拦得住的场面：去掉哪一条，对应的场面
+/// 就会被放行。
+#[test]
+fn every_check_around_the_nudge_stops_something_on_its_own() {
+    let (span, solid) = (Span::default(), BTreeSet::new());
+    let up = cell(0, 1, 1);
+    let scene = |voxels: Vec<(Cell, Voxel)>| Plain {
+        voxels,
+        sun: Some([0.0, 1.0, 1.1]),
+        ..plain([110.0, 170.0, 82.0])
+    };
+    let here = scene(vec![ghost(TARGET, 0.34)]).shot();
+    let away = scene(vec![ghost(up, 0.34)]).shot();
+    let stamp = stamp(&here, &[TARGET], &solid);
+    let fit = stamp.seek(&here, &span, None).unwrap();
+    stamp.follows(&fit, &here, &away, &here, &span).unwrap();
+
+    // 放置前：目标格里的东西没了，上面一格却没多出什么——它是消失了，不是被调高了一层。
+    let gone = scene(vec![]).shot();
+    let err = stamp.follows(&fit, &here, &gone, &here, &span).unwrap_err();
+    assert!(err.contains("上面一格没有出现预览"), "{err}");
+
+    // 放置后，方块落在目标格、预览被挤到上面：各项都对得上。
+    let placed = |y: i32| scene(vec![block(TARGET, CLAY), ghost(cell(0, y, 1), 0.34)]).shot();
+    let after = |held: &Shot, lifted: &Shot| {
+        stamp
+            .stays(&fit, [&here, &away], [held, lifted], &span)
+            .map(|_| ())
+    };
+    after(&placed(1), &placed(2)).unwrap();
+
+    // 再调高一层时画面上哪里都没动：目标格没动说明不了什么。
+    let err = after(&placed(1), &placed(1)).unwrap_err();
+    assert!(err.contains("没有东西跟着动"), "{err}");
+
+    // 目标格还空着，预览在斜后方的远处跟着动：目标格同放置前空着时一个样。
+    let far = |y: i32| scene(vec![ghost(cell(1, y, 3), 0.34)]).shot();
+    let err = after(&far(0), &far(1)).unwrap_err();
+    assert!(err.contains("没有出现方块"), "{err}");
+
+    // 方块落在后面一格，影子投进空着的目标格（目标格确实变了，也不跟着动），预览在斜后方
+    // 的远处：只有“邻格新出现了不跟着动的东西”拦得住。
+    let behind =
+        |y: i32| scene(vec![block(cell(0, 0, 2), CLAY), ghost(cell(1, y, 3), 0.34)]).shot();
+    let err = after(&behind(0), &behind(1)).unwrap_err();
+    assert!(err.contains("邻格"), "{err}");
 }

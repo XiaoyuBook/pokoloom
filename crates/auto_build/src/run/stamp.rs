@@ -12,7 +12,8 @@ use crate::{
     wire::{
         plain::{Plain, Voxel},
         tests::{
-            AT, CLAY, Ground, Hint, Picture, SAND, STONE, Scene, TARGET, block, cell, ghost, plain,
+            AT, CLAY, Ground, Hint, Picture, SAND, STONE, Scene, TARGET, beds, block, cell, ghost,
+            plain,
         },
     },
 };
@@ -49,38 +50,95 @@ fn pad(board: &SimLink) -> (bool, usize) {
     })
 }
 
+/// 这次按住 ZL 以来，预览被调高了几层（点一下十字键的上加一层、下减一层）。松开就归零。
+fn lift(board: &SimLink) -> i32 {
+    board.with_device(|d| {
+        let (mut lift, mut down) = (0, [false; 2]);
+        for e in d.trace() {
+            let keys = match e {
+                Observed::Pad(p) => p.keys[0],
+                Observed::Dual(c) if c.key == Some(input_port::sim::Key::Zl) => 32,
+                Observed::Dual(_) => 0,
+                _ => continue,
+            };
+            if keys & 32 == 0 {
+                (lift, down) = (0, [false; 2]);
+                continue;
+            }
+            let now = [keys & 8 != 0, keys & 1 != 0];
+            lift += i32::from(now[0] && !down[0]) - i32::from(now[1] && !down[1]);
+            down = now;
+        }
+        lift
+    })
+}
+
 /// 按下 ZL+A 之前是 `before`，之后是 `after`；按住 ZL 时提示行是 `held`，松开时显示块数。
-fn world(
-    before: &impl Picture,
-    after: &impl Picture,
+/// 按住 ZL 点十字键的上下，两个场面里的预览都跟着升降（只画到调高一层），别的东西不动。
+fn world<P: Picture>(
+    before: &P,
+    after: &P,
     held: Hint,
-) -> impl FnMut(&SimLink) -> Arc<Vec<u8>> + Send + 'static {
-    let frames = [
-        before.frame(Hint::Released),
-        before.frame(held),
-        after.frame(Hint::Released),
-        after.frame(held),
-    ];
+) -> impl FnMut(&SimLink) -> Arc<Vec<u8>> + Send + 'static + use<P> {
+    world_from(before, after, held, 0)
+}
+
+/// 同 [`world`]，两个场面画的是预览已经调高 `base` 层时的样子（目标比角色高 `base` 层）。
+fn world_from<P: Picture>(
+    before: &P,
+    after: &P,
+    held: Hint,
+    base: i32,
+) -> impl FnMut(&SimLink) -> Arc<Vec<u8>> + Send + 'static + use<P> {
+    world_seen(before, before, after, held, base)
+}
+
+/// 同 [`world_from`]，但按键之前松开 ZL 时看到的是 `loose`：没按住的预览可以在别处。
+fn world_seen<P: Picture>(
+    loose: &P,
+    before: &P,
+    after: &P,
+    held: Hint,
+    base: i32,
+) -> impl FnMut(&SimLink) -> Arc<Vec<u8>> + Send + 'static + use<P> {
+    let draw = |loose: &P, scene: &P| {
+        [
+            loose.frame(Hint::Released),
+            scene.frame(held),
+            scene.lifted(1).frame(held),
+        ]
+    };
+    let frames = [draw(loose, before), draw(after, after)];
     move |board| {
         let (zl, presses) = pad(board);
-        frames[usize::from(zl) + 2 * usize::from(presses > 0)].clone()
+        let which = if zl {
+            1 + (lift(board) - base).clamp(0, 1)
+        } else {
+            0
+        };
+        frames[usize::from(presses > 0)][which as usize].clone()
     }
 }
 
 fn job(site: &mut Site, path: &Path) {
+    job_for(site, path, Cells::new(), TARGET);
+}
+
+/// 同 [`job`]，场地上已有 `existing`，这一步放 `target`。
+fn job_for(site: &mut Site, path: &Path, existing: Cells, target: Cell) {
     site.job = Some(
         Record::start(
             Record::new_file(path).unwrap(),
             Header {
                 binding: Default::default(),
-                existing: Cells::new(),
+                existing,
                 stock: vec![13],
                 build: vec![Entry {
                     phase: "build".into(),
                     index: 0,
                     pose: Default::default(),
                     motion: Default::default(),
-                    cells: Cells::from([TARGET]),
+                    cells: Cells::from([target]),
                 }],
                 fly: true,
             },
@@ -92,9 +150,9 @@ fn job(site: &mut Site, path: &Path) {
 }
 
 /// 按计划放一块，返回结果和按过几次 ZL+A。
-fn stamp(
-    before: &impl Picture,
-    after: &impl Picture,
+fn stamp<P: Picture>(
+    before: &P,
+    after: &P,
     held: Hint,
     check: impl FnOnce(&mut Site, Result<Sky, String>, usize),
 ) {
@@ -102,9 +160,9 @@ fn stamp(
 }
 
 /// 同 [`stamp`]，另给场地上要避开的格子。
-fn stamp_around(
-    before: &impl Picture,
-    after: &impl Picture,
+fn stamp_around<P: Picture>(
+    before: &P,
+    after: &P,
     held: Hint,
     fixed: Cells,
     check: impl FnOnce(&mut Site, Result<Sky, String>, usize),
@@ -308,11 +366,12 @@ impl Camera {
     /// 画面来源：场面按当时看得到的偏航现画，按过 ZL+A 之后目标格变成方块。
     fn world(&self, before: &Scene) -> impl FnMut(&SimLink) -> Arc<Vec<u8>> + Send + 'static {
         let (camera, before) = (self.clone(), before.clone());
-        let mut drawn = HashMap::<(i32, bool, bool), Arc<Vec<u8>>>::new();
+        let mut drawn = HashMap::<(i32, bool, bool, i32), Arc<Vec<u8>>>::new();
         move |board| {
             let yaw = camera.yaw(Some(stamp_frame()));
             let (zl, presses) = pad(board);
-            let key = ((yaw * 4.0).round() as i32, zl, presses > 0);
+            let up = if zl { lift(board).clamp(0, 1) } else { 0 };
+            let key = ((yaw * 4.0).round() as i32, zl, presses > 0, up);
             drawn
                 .entry(key)
                 .or_insert_with(|| {
@@ -325,6 +384,7 @@ impl Camera {
                             before.clone()
                         }
                     }
+                    .lifted(up)
                     .bytes()
                 })
                 .clone()
@@ -674,6 +734,194 @@ fn repair_float_stamp_refuses_what_is_not_a_legal_preview() {
     });
 }
 
+/// 评审第二轮必改 2：长得像合法预览、单看一张画面分不出来的三样东西。修复前三例都通过了
+/// 全部外观规则、发出了 ZL+A。现在不靠“长得像不像”：把预览调高一层，它们都不会跟着动，
+/// 在按放置键之前停下。
+#[test]
+fn repair_what_does_not_follow_the_nudge_is_not_the_preview() {
+    let (mud, grass) = ([125.0, 120.0, 110.0], [110.0, 170.0, 82.0]);
+    // 远处一片浅沙地：被挤到上面一格的预览正好衬在它上面。
+    let mut sands = beds();
+    sands.push(([-30.0, 30.0, 3.8, 40.0], [243.0, 242.0, 239.0]));
+    // 平地上与目标格投影外框吻合的一块浅色石板。
+    let mut paved = beds();
+    paved.push(([-0.62, 0.62, 0.5, 3.16], [185.0, 180.0, 170.0]));
+    let cases: [(&str, Plain); 3] = [
+        (
+            "目标格已被一块没入账的浅灰石块占着，白色预览被挤到上面一格",
+            Plain {
+                ground: mud,
+                slabs: sands,
+                voxels: vec![
+                    block(TARGET, [185.0, 185.0, 180.0]),
+                    ghost(cell(0, 1, 1), 0.34),
+                ],
+                ..Plain::default()
+            },
+        ),
+        (
+            "没有方块也没有预览，平地上一块同形的浅色石板",
+            Plain {
+                ground: mud,
+                slabs: paved,
+                voxels: vec![],
+                ..Plain::default()
+            },
+        ),
+        (
+            "目标格里是一团淡青白的半透明物，没有预览",
+            Plain {
+                voxels: vec![(TARGET, Voxel::Mist([215.0, 240.0, 250.0], 0.38))],
+                ..plain(grass)
+            },
+        ),
+    ];
+    for (name, before) in cases {
+        stamp(&before, &before, Hint::Place, |site, done, presses| {
+            let err = done.unwrap_err();
+            assert_eq!(presses, 0, "{name}: {err}");
+            assert_eq!(site.stacks(), [13], "{name}");
+            let job = site.job().unwrap();
+            assert!(!job.has_pending() && job.owned().is_empty(), "{name}");
+        });
+    }
+}
+
+/// 评审第二轮必改 3：方块落到了后面一格，它下半截的颜色和影子里的草地一样，影子又正好投进
+/// 空着的目标格。修复前三道外观门禁同时失效，空的目标格被记成已放好。现在放置后重新按住
+/// ZL 把预览调高一层：还留在目标格的预览跟着动了；预览挪走了的，目标格里只是暗了一层。
+/// 两种都不入账，这次放置留在待确认。
+#[test]
+fn repair_a_shadow_over_the_empty_target_is_not_a_block() {
+    let (behind, moss) = (cell(0, 0, 2), [82.5, 127.5, 61.5]);
+    let before = Plain {
+        sun: Some([0.0, 1.0, 1.1]),
+        band: Some((0.35, moss)),
+        ..plain([110.0, 170.0, 82.0])
+    };
+    for (name, preview) in [
+        ("预览还留在目标格", TARGET),
+        ("预览挪到了后面那块的上面", cell(0, 1, 2)),
+    ] {
+        let after = Plain {
+            voxels: vec![ghost(preview, 0.34), block(behind, CLAY)],
+            count: 12,
+            ..before.clone()
+        };
+        stamp(&before, &after, Hint::Place, |site, done, presses| {
+            let err = done.expect_err(name);
+            assert_eq!(presses, 1, "{name}: {err}");
+            assert_eq!(site.stacks(), [13], "{name}");
+            let job = site.job().unwrap();
+            assert!(job.has_pending(), "{name}");
+            assert!(!job.owned().contains(&TARGET), "{name}");
+        });
+    }
+    // 同样的光照下方块真的落在目标格：照常确认、入账。
+    let right = Plain {
+        voxels: vec![block(TARGET, CLAY), ghost(cell(0, 1, 1), 0.34)],
+        count: 12,
+        ..before.clone()
+    };
+    stamp(&before, &right, Hint::Place, |site, done, presses| {
+        done.unwrap();
+        assert_eq!((presses, site.stacks()), (1, &[12][..]));
+        assert!(site.job().unwrap().owned().contains(&TARGET));
+    });
+}
+
+/// 评审建议 1（搭房子的硬需求）：侧墙和单格宽的柱子。目标格后面挨着同材质的方块，预览顶面
+/// 里侧衬的是那块方块，外侧却是旁边的草地，单看一张画面的里外比较把合法预览当成了“不是
+/// 偏白的半透明”。修复前这里在按键前停下。现在拿调高前后的同一批像素来比：合法的照放，
+/// 红色的非法预览在同样的地方仍然拒绝。
+#[test]
+fn repair_a_preview_in_front_of_a_pillar_is_still_told_from_a_red_one() {
+    let target = cell(0, 1, 1);
+    // 目标格下面垫着一块，后面是两层高的一列。
+    let pillar = [cell(0, 0, 1), cell(0, 0, 2), cell(0, 1, 2)];
+    let scene = |more: Vec<(Cell, Voxel)>| Plain {
+        voxels: pillar.iter().map(|&c| block(c, CLAY)).chain(more).collect(),
+        ..plain([110.0, 170.0, 82.0])
+    };
+    let red = Voxel::Ghost([235.0, 60.0, 50.0], 0.5);
+    for (name, preview, fine) in [
+        ("合法的白色预览", ghost(target, 0.34).1, true),
+        ("红色的非法预览", red, false),
+    ] {
+        let before = scene(vec![(target, preview)]);
+        let after = Plain {
+            count: 12,
+            ..scene(vec![block(target, CLAY), (cell(0, 2, 1), preview)])
+        };
+        with_site(
+            world_from(&before, &after, Hint::Place, 1),
+            |site, board, path| {
+                let existing = Cells::from(pillar);
+                job_for(site, path, existing.clone(), target);
+                let sky = Sky::new(existing, Cells::new(), AT).aligned();
+                let step = Fly::Stamp(sky.hand.size, sky.hand.tilt, 1);
+                let done = site.fly("build", sky, &[step], 0).map_err(|h| h.why);
+                if fine {
+                    let sky = done.unwrap_or_else(|e| panic!("{name}: {e}"));
+                    assert!(sky.blocks.contains(&target));
+                    assert_eq!((pad(board).1, site.stacks()), (1, &[12][..]));
+                    assert!(site.job().unwrap().owned().contains(&target));
+                } else {
+                    let err = done.unwrap_err();
+                    assert_eq!(pad(board).1, 0, "{name}: {err}");
+                    assert!(!site.job().unwrap().has_pending(), "{name}");
+                }
+            },
+        );
+    }
+}
+
+/// 评审建议 1：悬在第 2 层时，松开 ZL 量偏航，没按住的预览落在低处，被挡住，量不出来。
+/// 原先就此停下，两层以上一块也放不了。现在不推杆、接着做：按住 ZL 后预览调到目标格再量，
+/// 偏航超过 5° 照样在按键前停。
+#[test]
+fn repair_high_up_a_hidden_loose_preview_does_not_stop_the_build() {
+    let (at, target) = (cell(0, 2, 0), cell(0, 2, 1));
+    // 目标格下面已经垫了两层；没按住的预览落在这一列后面的地面上。
+    let wall = [cell(0, 0, 1), cell(0, 1, 1)];
+    for (name, yaw, fine) in [("镜头是正的", 0.0, true), ("镜头偏了 9°", 9.0, false)] {
+        let scene = |more: Vec<(Cell, Voxel)>| Plain {
+            rise: Hang::Over.height(2),
+            voxels: wall.iter().map(|&c| block(c, CLAY)).chain(more).collect(),
+            yaw,
+            ..plain([110.0, 170.0, 82.0])
+        };
+        let loose = scene(vec![ghost(cell(0, 0, 2), 0.34)]);
+        let before = scene(vec![ghost(target, 0.34)]);
+        let after = Plain {
+            count: 12,
+            ..scene(vec![block(target, CLAY), ghost(cell(0, 3, 1), 0.34)])
+        };
+        with_site(
+            world_seen(&loose, &before, &after, Hint::Place, 0),
+            |site, board, path| {
+                let existing = Cells::from(wall);
+                job_for(site, path, existing.clone(), target);
+                let blind = site.square_camera(at, Hang::Over, true).unwrap();
+                assert!(blind.contains("不校正"), "{name}: {blind}");
+                let sky = Sky::new(existing, Cells::new(), at).aligned();
+                let step = Fly::Stamp(sky.hand.size, sky.hand.tilt, target.y);
+                let done = site.fly("build", sky, &[step], 0).map_err(|h| h.why);
+                if fine {
+                    let sky = done.unwrap_or_else(|e| panic!("{name}: {e}"));
+                    assert!(sky.blocks.contains(&target));
+                    assert_eq!((pad(board).1, site.stacks()), (1, &[12][..]));
+                } else {
+                    let err = done.unwrap_err();
+                    assert!(err.contains("偏航"), "{name}: {err}");
+                    assert_eq!(pad(board).1, 0, "{name}: {err}");
+                    assert!(!site.job().unwrap().has_pending(), "{name}");
+                }
+            },
+        );
+    }
+}
+
 /// 评审必改 3 的第三点：要避开的格子（花草、量到的障碍）原先被当成“账上已有的方块”，
 /// 邻格检查不看它们。预览被挤到那样的格子上时，照样得在按键前停。
 #[test]
@@ -765,8 +1013,16 @@ fn second_look_before_the_press_is_checked_like_the_first() {
     with_site(still(&good), |site, _, _| {
         let (solid, span) = (Cells::new(), Span::default());
         let mut run = |second: &Scene| {
-            let mut next = feed_as_is(&[good.clone(), second.clone()]);
-            site.foresee(AT, Hang::Over, &[TARGET], &solid, &span, &mut next)
+            // 头一张、调高一层之后的一张、调回来之后的一张。
+            let mut next = feed_as_is(&[good.clone(), good.lifted(1), second.clone()]);
+            let mut nudge = |_: &mut Site, _| Ok(());
+            let place = Place {
+                at: AT,
+                hang: Hang::Over,
+                cells: &[TARGET],
+                solid: &solid,
+            };
+            site.foresee(place, &span, &mut next, &mut nudge)
                 .map(|_| ())
         };
         run(&good).unwrap();
@@ -993,5 +1249,64 @@ fn hold_keeps_zl_down_for_the_whole_time_and_shoots_meanwhile() {
             assert!(site.memory.places(&shot), "{ms}");
             assert_eq!(pad(board), (false, 0), "{ms}");
         }
+    });
+}
+
+/// 只供采集的 `peek`：只按 ZL，按住时点十字键的上、下各一下，别的键和摇杆一概不碰，最后
+/// 松开；三张画面存下来，并回报预览跟着动的读数。空手时连 ZL 也不按。
+#[test]
+fn peek_only_taps_the_dpad_while_holding_zl() {
+    let scene = Scene::default();
+    let name = format!("peek-{}", std::process::id());
+    with_site(world(&scene, &scene, Hint::Place), |site, board, _| {
+        let said = site.peek(AT, Hang::Over, &name).unwrap();
+        assert!(said.contains("调高一层目标格变了"), "{said}");
+        let (mut taps, mut down) = ([0; 2], [false; 2]);
+        board.with_device(|d| {
+            for e in d.trace() {
+                match e {
+                    Observed::Dual(c) => {
+                        let fine = matches!(c.key, None | Some(input_port::sim::Key::Zl));
+                        assert!(fine && c.stick == (0, 0), "{c:?}");
+                        down = [false; 2];
+                    }
+                    Observed::Pad(p) => {
+                        // 十字键只在按住 ZL（32）时点：上是 8，下是 1。
+                        assert_eq!((p.keys[0] & !(8 | 1), p.keys[1]), (32, 0), "{p:?}");
+                        assert_eq!(p.sticks, [(0, 0); 2], "{p:?}");
+                        let now = [p.keys[0] & 8 != 0, p.keys[0] & 1 != 0];
+                        for i in 0..2 {
+                            taps[i] += usize::from(now[i] && !down[i]);
+                        }
+                        down = now;
+                    }
+                    _ => {}
+                }
+            }
+        });
+        assert_eq!(taps, [1, 1]);
+        assert_eq!(pad(board), (false, 0));
+        for tag in ["a", "b", "c"] {
+            let file = std::env::temp_dir().join(format!("{name}-{tag}.jpg"));
+            assert!(file.exists(), "{file:?}");
+            std::fs::remove_file(file).unwrap();
+        }
+    });
+    let empty = Scene {
+        hand: false,
+        ..Scene::default()
+    };
+    with_site(world(&empty, &empty, Hint::Place), |site, board, _| {
+        let err = site.peek(AT, Hang::Over, &name).unwrap_err();
+        assert!(err.contains("不按 ZL"), "{err}");
+        board.with_device(|d| {
+            for e in d.trace() {
+                match e {
+                    Observed::Dual(c) => assert_eq!(c.key, None, "{c:?}"),
+                    Observed::Pad(p) => panic!("{p:?}"),
+                    _ => {}
+                }
+            }
+        });
     });
 }

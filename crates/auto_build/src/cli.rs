@@ -157,7 +157,9 @@ const HELP: &str = "\
   pokoloom-build fly-plan --blueprint <文件> [--steps] [现场参数]
   pokoloom-build fly-build | fly-demolish | fly-cycle <实机参数> [现场参数]
                           （用电磁飘浮施工；后两个须加 --allow-demolish。搭建一次只放一块；
-                            每次放置前量镜头偏航，偏了只推右摇杆左右转正，转不正就停）
+                            每次放置前量镜头偏航，偏了只推右摇杆左右转正，转不正就停；
+                            放置前后各按住 ZL 点十字键把预览调高一层再核对：预览跟着动、
+                            放好的方块不动，对不上就停。每块为此多花约 1.3 秒加四倍采集延迟）
 
 连真机的命令须用发布版（cargo build --release）：调试版认画面太慢，打开设备前就拒绝。
 
@@ -376,8 +378,12 @@ fn probe_float(args: &Args, shot: &Shot) -> Result<(), String> {
     };
     println!("角色 {:?}", stamp.body);
     let begin = Instant::now();
-    let fit = stamp.preview(first, &span);
+    let found = stamp.seek(first, &span, None);
     println!("判据耗时 {} 毫秒", begin.elapsed().as_millis());
+    // 单看一张拿不准的两项（顶面像不像合法预览、邻格另有轮廓），施工时不当场拒绝，而是
+    // 由调高一层前后的对比来定；离线只有一张，说明白即可。
+    let unsure = found.as_ref().ok().and_then(|f| f.clone().sure().err());
+    let fit = found.and_then(crate::wire::Fit::sure);
     let lines = |r: &crate::wire::Reading| {
         for (e, line) in r.lines.iter().enumerate() {
             if let Some((shaped, strength)) = line {
@@ -410,7 +416,12 @@ fn probe_float(args: &Args, shot: &Shot) -> Result<(), String> {
             }
         }
         Err(e) => {
-            println!("放置前：拒绝（{e}）");
+            match &unsure {
+                Some(_) => println!(
+                    "放置前：单看这一张拿不准（{e}）；施工时改看把预览调高一层前后的对比，对不上就停"
+                ),
+                None => println!("放置前：拒绝（{e}）"),
+            }
             // 被拒绝时也把最像的一处各条棱读到了什么打出来，供重新标定。
             if let Ok(f) = stamp.sketch(first, &span) {
                 println!("最像预览的一处（{f}）：");
@@ -496,10 +507,22 @@ fn run(command: &str, args: &Args) -> Result<(), String> {
             ] {
                 let mut sky = Sky::new(blocks, fixed.clone(), at);
                 sky.hang = hang;
+                // 只算按键和飞行本身。每次放置前后还要看画面、把预览调高一层核对，另算。
+                let stamps = steps
+                    .iter()
+                    .filter(|s| matches!(s, air::Fly::Stamp(..)))
+                    .count();
                 println!(
-                    "{name}：{} 步，预计 {:.0} 秒",
+                    "{name}：{} 步，动作本身预计 {:.0} 秒{}",
                     steps.len(),
-                    air::seconds(&sky, &steps)
+                    air::seconds(&sky, &steps),
+                    if stamps > 0 {
+                        format!(
+                            "；另有 {stamps} 次放置的核对，每次约 1.3 秒加四倍采集延迟，再加等画面的时间"
+                        )
+                    } else {
+                        String::new()
+                    }
                 );
                 if args.flag("--steps") {
                     for (i, step) in steps.iter().enumerate() {
@@ -1139,6 +1162,8 @@ pub(crate) enum Op {
     Aim,
     /// 把镜头故意转偏这么多毫秒：正数向右推右摇杆，负数向左。
     Turn(i64),
+    /// 按住 ZL，把预览调高一层再调回来，各拍一张。
+    Peek,
 }
 /// `turn` 一次最少、最多推多少毫秒。偏航闭环只校正 25° 以内的偏航，转偏这么多够试了。
 const TURN_MS: std::ops::RangeInclusive<u64> = 20..=600;
@@ -1172,6 +1197,8 @@ fn calibration_op(fly: bool, s: &str) -> Result<Op, String> {
                 .filter(|n| TURN_MS.contains(&n.unsigned_abs()))
                 .ok_or("turn 须为 ±20..=±600：正数向右推，负数向左推")?,
         ),
+        // 只供采集：按住 ZL，点十字键的上、下各一次，各拍一张。不放置、不拆除、不切换模式。
+        "peek" if fly && arg.is_empty() => Op::Peek,
         "rise" if fly => Op::Lift(ms()? as i64),
         "sink" if fly => Op::Lift(-(ms()? as i64)),
         "left" | "right" | "away" | "toward" if fly && arg.is_empty() => Op::Move(match op {
@@ -1296,6 +1323,10 @@ fn samples(s: &mut Site, fly: bool, slot: u32, ops: &[Op]) -> Result<(), String>
                 s.hold_shot(*ms, &format!("sample-{i}"))?;
                 continue;
             }
+            Op::Peek => {
+                println!("{}", s.peek(HERE, Hang::Over, &format!("sample-{i}"))?);
+                continue;
+            }
             Op::Wait(ms) => {
                 let start = Instant::now();
                 while start.elapsed() < Duration::from_millis(*ms) {
@@ -1355,6 +1386,9 @@ mod tests {
                 "turn:300:300",
                 "turn:300+A:80",
                 "turn:left",
+                "peek:1",
+                "peek:up",
+                "peek+A:80",
             ] {
                 assert!(calibration_op(fly, t).is_err());
             }
@@ -1372,6 +1406,9 @@ mod tests {
             assert!(calibration_op(false, t).is_err());
             assert!(calibration_op(true, &format!("{t}:100")).is_err());
         }
+        // 把预览调高一层再调回来各拍一张：只在飘浮采集里有，不带参数。
+        assert!(matches!(calibration_op(true, "peek"), Ok(Op::Peek)));
+        assert!(calibration_op(false, "peek").is_err());
         // 故意把镜头转偏：只在飘浮采集里有，带正负号的毫秒数，范围限死。
         for (t, ms) in [
             ("turn:300", 300),
