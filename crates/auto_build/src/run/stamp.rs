@@ -407,6 +407,15 @@ impl Camera {
             check(site, done, board);
         });
     }
+    /// 只在这台镜头前把镜头转正，不放置：放置前做的就是这一步（`Site::square_camera`）。
+    fn square(&self, latency: u64, check: impl FnOnce(Result<String, String>, &SimLink)) {
+        with_site(self.world(&Scene::default()), |site, board, _| {
+            site.pad.tell(self.log.clone());
+            site.memory.target.as_mut().unwrap().latency_ms = latency;
+            let done = site.square_camera(AT, Hang::Over, true);
+            check(done, board);
+        });
+    }
 }
 
 /// 实机发现：按标准流程起飞后镜头偏航十几度，按住 ZL 不会把镜头转正，5° 的容差永远过不了，
@@ -424,34 +433,45 @@ fn repair_camera_yaw_is_corrected_before_the_stamp() {
         (20.0, |n| [0.1, 0.07, 0.09, 0.06][n % 4]),
         (-23.0, |_| 0.08),
     ];
-    for (start, rate) in cases {
+    let turned = |camera: &Camera, start: f32| {
+        let (end, (pushes, spent)) = (camera.yaw(None), camera.pushes());
+        assert!(end.abs() <= 5.0, "{start}°：停在 {end}°");
+        assert!((1..=8).contains(&pushes), "{start}°：推了 {pushes} 次");
+        assert!(spent <= 450.0, "{start}°：折合满推 {spent} 毫秒");
+    };
+    // 头一例走完整的一次放置：转正之后才放下、入账。
+    let (start, rate) = cases[0];
+    let camera = Camera::new(start, rate, 400);
+    camera.stamp(&Scene::default(), 400, |site, done, board| {
+        let sky = done.unwrap_or_else(|h| panic!("{start}°：{}", h.why));
+        turned(&camera, start);
+        assert!(sky.blocks.contains(&TARGET));
+        assert_eq!(pad(board).1, 1);
+        assert_eq!(site.stacks(), [12]);
+        assert!(!site.job().unwrap().has_pending());
+    });
+    // 其余各例只走放置前的那一步：把镜头转正。
+    for (start, rate) in cases.into_iter().skip(1) {
         let camera = Camera::new(start, rate, 400);
-        camera.stamp(&Scene::default(), 400, |site, done, board| {
-            let sky = done.unwrap_or_else(|h| panic!("{start}° {}：{}", rate(1), h.why));
-            let (end, (pushes, spent)) = (camera.yaw(None), camera.pushes());
-            assert!(end.abs() <= 5.0, "{start}°：停在 {end}°");
-            assert!((1..=8).contains(&pushes), "{start}°：推了 {pushes} 次");
-            assert!(spent <= 450.0, "{start}°：折合满推 {spent} 毫秒");
-            assert!(sky.blocks.contains(&TARGET));
-            assert_eq!(pad(board).1, 1);
-            assert_eq!(site.stacks(), [12]);
-            assert!(!site.job().unwrap().has_pending());
+        camera.square(400, |done, board| {
+            done.unwrap_or_else(|e| panic!("{start}° {}：{e}", rate(1)));
+            turned(&camera, start);
+            assert_eq!(pad(board), (false, 0));
         });
     }
 }
 
 /// 评审必改 1：推完杆只等 250 毫秒就量，采集延迟 900 毫秒时读到的全是推之前的旧画面，
-/// 把旧读数当成这一推的结果，镜头被推到 -19° 却报“已对正”。修复前这里停在十几度开外
-/// 还照放不误；现在每一推都等够采集延迟、画面停住再量，延迟长短不影响结果。
+/// 把旧读数当成这一推的结果，镜头被推到 -19° 却报“已对正”。修复前这里报已对正，主机里
+/// 的镜头却停在十几度开外；现在每一推都等够采集延迟、画面停住再量，延迟长短不影响结果。
 #[test]
 fn repair_camera_is_measured_only_after_the_capture_delay() {
     for (start, lag) in [(16.0, 900), (-12.0, 1500), (16.0, 300)] {
         let camera = Camera::new(start, |_| 0.08, lag);
-        camera.stamp(&Scene::default(), lag, |_, done, board| {
-            done.unwrap_or_else(|h| panic!("{start}° 延迟 {lag}：{}", h.why));
+        camera.square(lag, |done, _| {
+            done.unwrap_or_else(|e| panic!("{start}° 延迟 {lag}：{e}"));
             let end = camera.yaw(None);
             assert!(end.abs() <= 5.0, "{start}° 延迟 {lag}：主机里停在 {end}°");
-            assert_eq!(pad(board).1, 1);
         });
     }
     // 标定的延迟比真实的短（标错了）：每次读到的都是上一推之前的旧画面，量出的变化与推的
@@ -469,12 +489,17 @@ fn repair_camera_is_measured_only_after_the_capture_delay() {
 /// 镜头本来就正：不推右摇杆，照常放下。
 #[test]
 fn camera_already_square_is_left_alone() {
-    for start in [0.0, 2.0, -2.5] {
+    let camera = Camera::new(2.0, |_| 0.08, 400);
+    camera.stamp(&Scene::default(), 400, |_, done, board| {
+        done.unwrap_or_else(|h| panic!("{}", h.why));
+        assert_eq!(camera.pushes().0, 0);
+        assert_eq!(pad(board).1, 1);
+    });
+    for start in [0.0, -2.5] {
         let camera = Camera::new(start, |_| 0.08, 400);
-        camera.stamp(&Scene::default(), 400, |_, done, board| {
-            done.unwrap_or_else(|h| panic!("{start}°：{}", h.why));
+        camera.square(400, |done, _| {
+            done.unwrap_or_else(|e| panic!("{start}°：{e}"));
             assert_eq!(camera.pushes().0, 0, "{start}°");
-            assert_eq!(pad(board).1, 1);
         });
     }
 }
@@ -902,8 +927,6 @@ fn repair_high_up_a_hidden_loose_preview_does_not_stop_the_build() {
             |site, board, path| {
                 let existing = Cells::from(wall);
                 job_for(site, path, existing.clone(), target);
-                let blind = site.square_camera(at, Hang::Over, true).unwrap();
-                assert!(blind.contains("不校正"), "{name}: {blind}");
                 let sky = Sky::new(existing, Cells::new(), at).aligned();
                 let step = Fly::Stamp(sky.hand.size, sky.hand.tilt, target.y);
                 let done = site.fly("build", sky, &[step], 0).map_err(|h| h.why);

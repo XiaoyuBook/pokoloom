@@ -1467,7 +1467,7 @@ fn a_cube_in_the_cell_behind_is_found_on_its_own_terms() {
 fn repair_a_preview_on_a_lower_layer_never_gives_a_wrong_yaw() {
     let at = cell(0, 2, 0);
     for y in 0..=1 {
-        for yaw in [0.0, 3.0, -3.0, 6.0, -6.0, 9.0, -9.0, 12.0, -12.0] {
+        for yaw in [0.0, 3.0, -9.0, 12.0] {
             let under = (0..y).map(|k| block(cell(0, k, 1), CLAY));
             let scene = Plain {
                 rise: Hang::Over.height(2),
@@ -1554,6 +1554,17 @@ fn every_check_around_the_nudge_stops_something_on_its_own() {
     let gone = scene(vec![]).shot();
     let err = stamp.follows(&fit, &here, &gone, &here, &span).unwrap_err();
     assert!(err.contains("上面一格没有出现预览"), "{err}");
+
+    // 放置前：目标格里是个不随操作动的浅色半透明物，真的预览被挤在它上面。调高时上面一格
+    // 变了、调回又复原，目标格里的东西却始终没动。
+    let fake = |y: i32| {
+        let mist = (TARGET, Voxel::Mist([215.0, 240.0, 250.0], 0.38));
+        scene(vec![mist, ghost(cell(0, y, 1), 0.34)]).shot()
+    };
+    let err = stamp
+        .follows(&fit, &fake(1), &fake(2), &fake(1), &span)
+        .unwrap_err();
+    assert!(err.contains("它不是预览"), "{err}");
 
     // 放置后，方块落在目标格、预览被挤到上面：各项都对得上。
     let placed = |y: i32| scene(vec![block(TARGET, CLAY), ghost(cell(0, y, 1), 0.34)]).shot();

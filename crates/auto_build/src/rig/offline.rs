@@ -679,10 +679,16 @@ pub(crate) fn with_site(
     let log = path("steps");
     let record = path("record");
     {
+        // 这里的画面跟着手柄状态立刻变，没有采集延迟：标定里的延迟取允许的下限，各处等它的
+        // 时间就短。延迟长短对不对由会转的镜头那几项另测（它们各自设定延迟）。
+        let mut memory = crate::target::tests::memory();
+        if let Some(target) = memory.target.as_mut() {
+            target.latency_ms = 300;
+        }
         let mut site = Site::new(
             pad,
             eye,
-            crate::target::tests::memory(),
+            memory,
             std::env::temp_dir(),
             File::create_new(&log).unwrap(),
             3,
