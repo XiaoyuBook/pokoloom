@@ -893,13 +893,10 @@ fn search(
     tries: usize,
     seed: u64,
 ) -> Option<(u32, Vec<Fly>)> {
-    // 换块数也要时间，因此也试只用一两种块数。
-    const SETS: [&[Size]; 4] = [
-        &[Size::Nine, Size::Four, Size::One],
-        &[Size::Nine, Size::One],
-        &[Size::Four, Size::One],
-        &[Size::One],
-    ];
+    // 只排一次放一块的。一次放 4 块、9 块时各格的棱互相遮挡，放置判据无法逐格排除红色
+    // 非法预览和已被占用的格子，在按键前一律拒绝（`wire::Stamp::single`）；等有了实机样本、
+    // 判据认得准了，再把大块加回这里。
+    const SETS: [&[Size]; 1] = [&[Size::One]];
     let mut dice = Dice(0x9e37_79b9_7f4a_7c15 ^ (seed << 32));
     let mut best: Option<(u32, Vec<Fly>)> = None;
     for i in 0..tries {
@@ -1172,6 +1169,21 @@ mod tests {
             sky.apply(s).unwrap_or_else(|e| panic!("{s:?}：{e}"));
         }
         sky
+    }
+
+    /// 评审必改 2：一次放 4 块、9 块时各格的棱互相遮挡，无法逐格排除红色非法预览，放置
+    /// 判据在按键前一律拒绝。规划要是还排出这样的步骤，施工到那一步必停，所以只排一次一块的。
+    #[test]
+    fn build_plans_place_one_block_at_a_time() {
+        let stamps: Vec<_> = house_up()
+            .iter()
+            .filter_map(|s| match s {
+                Fly::Stamp(size, ..) => Some(*size),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stamps.len(), 87);
+        assert!(stamps.iter().all(|&s| s == Size::One), "{stamps:?}");
     }
 
     #[test]
