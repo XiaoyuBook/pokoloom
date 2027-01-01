@@ -29,6 +29,9 @@ describe("桌面软件里的整栋落位", () => {
     await expect(desktopPlacing.quote!(placed)).resolves.toEqual({ refused: "建筑放不下：场地 (7,0) 有栅栏" });
     backend.mockResolvedValue({ status: "failed", failure: { fileName: "my-island.json", code: "my_island_invalid", detail: "第 1 行" } });
     await expect(desktopPlacing.quote!(placed)).rejects.toThrow(/第 1 行/);
+    // 认不出的答复不当成能搭。
+    backend.mockResolvedValue({ status: "将来才有的状态" });
+    await expect(desktopPlacing.quote!(placed)).rejects.toThrow(/看不懂/);
   });
 
   it("选蓝图：取消不算错；施工规划搭不了的说出原因", async () => {

@@ -9,6 +9,10 @@ import type { PersonalIsland } from "./islandMap";
 /** 施工程序收的蓝图外框上限，与 crates/auto_build/src/quote.rs 相同。 */
 export const BUILD_LIMITS = { width: 128, height: 64, depth: 128, volume: 16384 } as const;
 
+/** 蓝图文本最多多大，与 crates/auto_build/src/quote.rs 的 `MAX_TEXT_BYTES` 相同。 */
+export const MAX_TEXT_BYTES = 32 * 1024 * 1024;
+const byteLength = (text: string) => new TextEncoder().encode(text).length;
+
 /** 蓝图不能整栋落位。 */
 export class BuildingError extends Error {}
 
@@ -41,6 +45,9 @@ export interface Building {
  * （test/fixtures/placement-blueprints.json）对过，同一份蓝图收不收必须一样。
  */
 export function readBuilding(source: string): Building {
+  // 字数不超过字节数，先用字数挡一道，免得给很大的文本再编码一遍。
+  const tooLong = source.length > MAX_TEXT_BYTES || (source.length > MAX_TEXT_BYTES / 3 && byteLength(source) > MAX_TEXT_BYTES);
+  if (tooLong) throw new BuildingError("蓝图无效：超过 32 MB");
   const blueprint = parseBlueprint(source);
   const { min, size } = blueprint.bounds;
   const [width, height, depth] = [size.width_x, size.height_y, size.depth_z];
@@ -161,6 +168,11 @@ export interface Ground {
   readonly sites: readonly MeasuredSite[];
   /** 这条场地记录现在还作数的净空。不把没量过的空间当成净空。 */
   clearance(site: MeasuredSite): SiteClearance;
+  /**
+   * 这一格上面看清几层有没有量过：说了算的场地记录里，至少有一条在量的时候看清了这一格。
+   * 量场地时没看清的格，后来即使补了地面读数，上面仍然没有量过。规则同 `IslandMap::clearance_measured`。
+   */
+  measuredAbove(east: number, south: number): boolean;
 }
 
 const CHUNK = 32;
@@ -180,6 +192,14 @@ function groundThen(s: MeasuredSite, east: number, south: number): number | null
   const r = reach(s);
   const digit = s.ground?.[s.depth - 1 - (south - r.north)]?.[r.east - east];
   return digit !== undefined && digit >= "0" && digit <= "9" ? Number(digit) : null;
+}
+
+/** 盖着同一格的几条记录里说了算的：都写了日期就只听最新的，否则分不出新旧，全都算上。 */
+function governing(over: MeasuredSite[]): { over: MeasuredSite[]; dated: boolean } {
+  const dated = over.every((t) => t.measured !== null);
+  if (!dated) return { over, dated };
+  const newest = over.reduce((a, t) => (t.measured! > a ? t.measured! : a), "");
+  return { over: over.filter((t) => t.measured === newest), dated };
 }
 
 export function groundOf(mine: PersonalIsland | null): Ground {
@@ -202,13 +222,7 @@ export function groundOf(mine: PersonalIsland | null): Ground {
     const stale: SiteClearance["stale"][number][] = [];
     for (let south = here.north; south <= here.south; south++) {
       for (let east = here.west; east <= here.east; east++) {
-        let over = near.filter((t) => covers(t, east, south));
-        // 一格上有几条记录：都写了日期就听最新的；有没写日期的就分不出新旧，全都算上。
-        const dated = over.every((t) => t.measured !== null);
-        if (dated) {
-          const newest = over.reduce((a, t) => (t.measured! > a ? t.measured! : a), "");
-          over = over.filter((t) => t.measured === newest);
-        }
+        const { over, dated } = governing(near.filter((t) => covers(t, east, south)));
         const least = Math.min(...over.map((t) => t.clearLayers));
         if (doubt === null && over.some((t) => t.clearLayers !== least)) {
           const why = dated ? "是同一天量的" : "有的没写测量日期，分不出新旧";
@@ -230,6 +244,10 @@ export function groundOf(mine: PersonalIsland | null): Ground {
       let found = known.get(site);
       if (!found) known.set(site, (found = measure(site)));
       return found;
+    },
+    measuredAbove(east, south) {
+      const { over } = governing(sites.filter((t) => covers(t, east, south)));
+      return over.some((t) => t.ground === null || groundThen(t, east, south) !== null);
     },
   };
 }
@@ -292,20 +310,23 @@ export function checkPlacement(building: Building, ground: Ground, east: number,
   const found = new Map<PlacementIssueKind, { east: number; south: number }[]>();
   const add = (kind: PlacementIssueKind, cell: { east: number; south: number }) =>
     found.set(kind, [...(found.get(kind) ?? []), cell]);
-  const stands = ground.at(start.east, start.south);
+  // 地面量过、上面看清几层也量过，才算量过。
+  const seen = (cell: { east: number; south: number }) =>
+    ground.measuredAbove(cell.east, cell.south) ? ground.at(cell.east, cell.south) : null;
+  const stands = seen(start);
   const base = stands && !stands.occupied ? stands.height : null;
   if (!stands) add("unknown", start);
   else if (stands.occupied) add("occupied", start);
   // 近侧左角那一列即使没有方块也要量过、空着（施工规划以它定位），但不要求一样高，与 `Field::lay` 相同。
   if (!building.columns.some((c) => c.x === 0 && c.z === 0)) {
     const cell = toIsland(0, 0);
-    const here = ground.at(cell.east, cell.south);
+    const here = seen(cell);
     if (!here) add("unknown", cell);
     else if (here.occupied) add("occupied", cell);
   }
   for (const { x, z } of building.columns) {
     const cell = toIsland(x, z);
-    const here = ground.at(cell.east, cell.south);
+    const here = seen(cell);
     if (!here) add("unknown", cell);
     else if (here.occupied) add("occupied", cell);
     else if (base !== null && here.height !== base) add("uneven", cell);

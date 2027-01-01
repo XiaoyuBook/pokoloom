@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { type EditorSession, type PhaseFigures, messageOf } from "../core";
+import { type EditorSession, type PhaseFigures, type PlanAnswer, messageOf } from "../core";
 import type { PlacingHost } from "./host";
 import { useSession } from "./useSession";
 
@@ -19,6 +19,23 @@ function Figures({ name, steps, blocks, seconds, energy }: PhaseFigures & { name
       <td>约 {energy}%</td>
     </tr>
   );
+}
+
+/** 施工规划的答复读成会话认的样子。 */
+function understood(answer: unknown): PlanAnswer {
+  const fields = (answer ?? {}) as Record<string, unknown>;
+  if (typeof fields.refused === "string") return { state: "refused", reason: fields.refused };
+  const phase = (value: unknown): value is PhaseFigures =>
+    typeof value === "object" &&
+    value !== null &&
+    (["steps", "blocks", "seconds", "energy"] as const).every((key) => {
+      const n = (value as Record<string, unknown>)[key];
+      return typeof n === "number" && Number.isFinite(n) && n >= 0;
+    });
+  if (phase(fields.build) && phase(fields.demolish)) {
+    return { state: "ok", quote: { build: fields.build, demolish: fields.demolish } };
+  }
+  return { state: "failed", reason: "施工规划的答复看不懂" };
 }
 
 /**
@@ -52,11 +69,8 @@ export function Placing({
       const asked = session.askBuilding();
       if (!asked) return;
       quote(asked.placement).then(
-        (answer) =>
-          session.answerBuilding(
-            asked.ask,
-            "refused" in answer ? { state: "refused", reason: answer.refused } : { state: "ok", quote: answer },
-          ),
+        // 答复要么是原因、要么是看得懂的计划；别的一律当作没问到，不当成能搭。
+        (answer: unknown) => session.answerBuilding(asked.ask, understood(answer)),
         (cause: unknown) => session.answerBuilding(asked.ask, { state: "failed", reason: messageOf(cause) }),
       );
     }, ASK_AFTER_MS);

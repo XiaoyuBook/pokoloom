@@ -463,4 +463,38 @@ describe("评审后补的反例与边界", () => {
     expect(kindsAt(block(2, 1), 14, 10)).toEqual([]);
     expect(kindsAt(block(2, 1), 13, 10)).toEqual(["no_site"]);
   });
+
+  it("自查：量场地时没看清的格，后来补了地面读数，也不当成上面看清了", () => {
+    // 台阶小场地的东 14 南 9，量场地时没看清；后来岛数据里有了它的地面。
+    const json = JSON.parse(STEP);
+    const chunk = json.chunks[0];
+    const [r, i] = [9 - chunk.south, 14 - chunk.east];
+    const put = (row: string, c: string) => row.slice(0, i) + c + row.slice(i + 1);
+    chunk.state[r] = put(chunk.state[r], "m");
+    chunk.surface[r] = put(chunk.surface[r], "g");
+    chunk.occupied[r] = put(chunk.occupied[r], ".");
+    chunk.height[r][i] = 4;
+    chunk.date[r][i] = 0;
+    const later = groundOf(readPersonalIsland(JSON.stringify(json)));
+    expect(later.at(14, 9)).toEqual({ height: 4, occupied: false });
+    expect([later.measuredAbove(14, 9), later.measuredAbove(15, 9), later.measuredAbove(40, 40)]).toEqual([false, true, false]);
+    const brick = readBuilding(solid(1, 1, 1));
+    // 放在这一格上，或者以它为出发格，都算没量过。
+    expect(checkPlacement(brick, later, 14, 9).issues).toEqual([
+      { kind: "unknown", message: "1 格在自己的岛数据里没有量过", cells: [{ east: 14, south: 9 }] },
+    ]);
+    expect(checkPlacement(brick, later, 14, 10).issues).toEqual([
+      { kind: "unknown", message: "1 格在自己的岛数据里没有量过", cells: [{ east: 14, south: 9 }] },
+    ]);
+    expect(checkPlacement(brick, later, 15, 9).issues).toEqual([]);
+  });
+
+  it("自查：超过 32 MB 的蓝图编辑器也不收，与施工规划相同", () => {
+    const padded = `${" ".repeat(32 * 1024 * 1024)}${HOUSE}`;
+    expect(() => readBuilding(padded)).toThrow(/超过 32 MB/);
+    // 字数不到、字节数超了的也算。
+    const wide = solid(1, 1, 1).replace("}", `,"pad":"${"字".repeat(12 * 1024 * 1024)}"}`);
+    expect(wide.length).toBeLessThan(32 * 1024 * 1024);
+    expect(() => readBuilding(wide)).toThrow(/超过 32 MB/);
+  });
 });

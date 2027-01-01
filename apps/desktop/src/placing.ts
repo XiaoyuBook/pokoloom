@@ -32,6 +32,8 @@ export const desktopPlacing: PlacingHost = {
     const outcome = await planPlacement(placement);
     if (outcome.status === "refused") return { refused: outcome.reason };
     if (outcome.status === "failed") throw failed(outcome.failure);
+    // 只有明说算出来了才是计划；认不出的答复不当成能搭。
+    if (outcome.status !== "planned") throw new Error("施工规划的答复看不懂");
     return { build: outcome.build, demolish: outcome.demolish };
   },
   async savePlacement(placement) {

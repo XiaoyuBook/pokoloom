@@ -366,6 +366,26 @@ describe("整栋落位的面板", () => {
     expect(panel()!.textContent).toContain("换个位置试试");
   });
 
+  it("自查：规划的答复看不懂时当作没问到，不当成能搭", async () => {
+    await click("整栋落位");
+    await settle();
+    for (const odd of [
+      {},
+      { status: "failed" },
+      { build: QUOTE.build },
+      { build: QUOTE.build, demolish: { ...QUOTE.demolish, seconds: "很久" } },
+      { build: null, demolish: null },
+      null,
+    ]) {
+      await move(-12, 46);
+      host.quote.mockResolvedValueOnce(odd as never);
+      await move(-11, 46);
+      expect(panel()!.dataset.verdict, JSON.stringify(odd)).toBe("failed");
+      expect(button("确认落位")!.disabled).toBe(true);
+      expect(session.confirmBuilding()).toBe(false);
+    }
+  });
+
   it("宿主说没有代选位置时，把它的话告诉用户", async () => {
     host.openBuilding.mockResolvedValue({ source: HOUSE, hint: "这张蓝图较大，没有代选位置，请自己拖" });
     await click("整栋落位");
