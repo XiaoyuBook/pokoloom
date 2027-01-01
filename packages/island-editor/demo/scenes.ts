@@ -14,6 +14,7 @@ import {
   vec,
 } from "../src";
 import fieldFile from "../../../examples/field_test_site.json?raw";
+import placedFile from "../../../examples/island_field_test_site.json?raw";
 import scanFile from "./data/sim-island-128.json?raw";
 import { hamlet } from "./hamlet";
 import { demoLayers } from "./layers";
@@ -27,6 +28,7 @@ export const SCENES = {
   village: "有建筑",
   site: "有现场核对结果（模拟）",
   field: "施工场地（实地量出）",
+  placing: "施工场地的岛模型（可整栋落位）",
   local: "本机的默认岛＋我的数据",
   preset: "只有默认岛（模拟）",
   layers: "默认岛＋我的数据（模拟）",
@@ -44,6 +46,8 @@ export function buildScene(name: SceneName, catalog: Catalog, local: LocalData |
   if (name === "stress") return stress(catalog);
   if (name === "island") return EditorSession.island(catalog);
   if (name === "field") return EditorSession.field(catalog, readField(fieldFile));
+  // 示例场地转成的岛模型：带着量过的场地，可以选 examples/blueprint_house_5x5x5.json 试整栋落位。
+  if (name === "placing") return EditorSession.field(catalog, readIslandMap(placedFile));
   if (name === "preset" || name === "layers") {
     const { preset, mine } = demoLayers(scanFile);
     const own = name === "layers" ? readPersonalIsland(mine) : null;

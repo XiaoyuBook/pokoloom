@@ -1,4 +1,5 @@
 import { type Box, type Vec3, vec } from "./geometry";
+import { type Ground, type MeasuredSite, groundOf } from "./placement";
 import type { SiteObservation } from "./site";
 import { parseStrictJson } from "./strictJson";
 import { ASSET_KEY } from "./assetPack";
@@ -74,6 +75,8 @@ export interface IslandSurvey {
   readonly terrain: Terrain;
   /** 只列出本人扫描或改正过、并且空着的地面格。只有默认岛数据的格一律未知，不当成现场情况。 */
   readonly site: SiteObservation;
+  /** 本人核实过的地面和量过的场地，整栋落位时据此检查占地。默认岛的数据不在里面。 */
+  readonly ground: Ground;
   readonly count: SurveyCount;
   /** 编辑器里高度为 0 的那一层对应的实际高度；实际高度 = 编辑器 y − `lift`。 */
   readonly lift: number;
@@ -85,6 +88,14 @@ export interface IslandSurvey {
   readonly conflicts: readonly { readonly x: number; readonly z: number }[];
   /** 本人的岛与默认岛不同的列，即“这里改动过”。排列同上。 */
   readonly changes: readonly { readonly x: number; readonly z: number }[];
+}
+
+/** 整栋落位要用的那一部分：坐标怎么换、哪些地面是本人核实过的。 */
+export type LandFrame = Pick<IslandSurvey, "toEditor" | "toIsland" | "lift" | "ground">;
+/** 一块地带着岛坐标和核实过的地面时给出来；示意小岛、空白平台和单独的场地文件没有。 */
+export function frameOf(land: object | null): LandFrame | null {
+  const has = (key: keyof LandFrame) => land !== null && key in land;
+  return has("toEditor") && has("toIsland") && has("lift") && has("ground") ? (land as LandFrame) : null;
 }
 
 export class IslandMapError extends Error {}
@@ -124,6 +135,8 @@ interface Chunk<T> {
 export interface PersonalIsland {
   readonly name: string;
   readonly chunks: ReadonlyMap<string, Chunk<Reading & { readonly state: Mine }>>;
+  /** 导入的实测场地。 */
+  readonly sites: readonly MeasuredSite[];
 }
 /** 核对过的默认岛。只读，不代表用户岛上的现状。 */
 export interface DefaultIsland {
@@ -250,7 +263,25 @@ export function readPersonalIsland(source: string): PersonalIsland {
     const torn = c.state.join("").split("x").length - 1;
     if (torn !== marked.size) throw fail(`${where}的矛盾格缺少另一边`);
   }
-  return { name: json.name, chunks };
+  if (!Array.isArray(json.sites)) throw fail("缺少场地记录");
+  const sites = json.sites.map((raw: unknown): MeasuredSite => {
+    const s = (raw ?? {}) as Record<string, unknown>;
+    const numbers = [s.anchor_east, s.anchor_south, s.origin_x, s.origin_z, s.width, s.depth, s.clear_layers];
+    if (typeof s.name !== "string" || !numbers.every(whole)) throw fail("场地记录");
+    const [anchorEast, anchorSouth, originX, originZ, width, depth, clearLayers] = numbers as number[];
+    if (width! < 1 || depth! < 1 || clearLayers! < 0) throw fail(`场地「${s.name}」的大小或看清的层数`);
+    return {
+      name: s.name,
+      anchorEast: anchorEast!,
+      anchorSouth: anchorSouth!,
+      originX: originX!,
+      originZ: originZ!,
+      width: width!,
+      depth: depth!,
+      clearLayers: clearLayers!,
+    };
+  });
+  return { name: json.name, chunks, sites };
 }
 
 /** 读取随软件发布的默认岛。格式不对就拒绝，不补默认值。 */
@@ -614,6 +645,7 @@ export function layIsland(preset: DefaultIsland | null, mine: PersonalIsland | n
     size: vec(width, terrain.peak + HEADROOM, depth),
     terrain,
     site: { confirmed: [], empty },
+    ground: groundOf(mine),
     count: surveyCount(terrain)!,
     lift,
     toEditor: (e, s) => ({ x: e - west, z: s - north }),

@@ -37,7 +37,9 @@ type Press =
   /** 按住拖动，一路放置或擦除。 */
   | { readonly kind: "stroke"; readonly axis: Axis; readonly level: number; readonly fixed: number }
   | { readonly kind: "area"; readonly level: number }
-  | { readonly kind: "piece"; readonly from: Vec3 };
+  | { readonly kind: "piece"; readonly from: Vec3 }
+  /** 拖着整栋落位的建筑。`dx`、`dz` 是按下的那一格离占地最小角多远。 */
+  | { readonly kind: "building"; readonly level: number; readonly dx: number; readonly dz: number };
 interface Held {
   readonly id: number;
   readonly startX: number;
@@ -161,6 +163,23 @@ export class Gestures {
     if (e.button !== 0 || e.altKey) return { kind: "look", tap: null };
     if (!plot) return { kind: "look", tap: () => this.#stage.visit(x, y) };
 
+    const placing = session.state.building;
+    if (placing) {
+      // 整栋落位时左键只管那栋建筑：按在它身上拖着走，点别处就挪到那里。拖空地仍是转动镜头。
+      const { min, size } = placing.shape.footprint;
+      const onGround = () => this.#sight.onPlane(x, y, "y", min.y, min.y);
+      const cell = onGround();
+      const [dx, dz] = cell ? [cell.x - min.x, cell.z - min.z] : [-1, -1];
+      if (e.pointerType !== "touch" && dx >= 0 && dx < size.x && dz >= 0 && dz < size.z) {
+        return { kind: "building", level: min.y, dx, dz };
+      }
+      const tap = () => {
+        const at = onGround();
+        if (at) session.dragBuilding(at.x - (size.x >> 1), at.z - (size.z >> 1));
+      };
+      return { kind: "look", tap };
+    }
+
     if (tool === "place" || tool === "erase") {
       const spot = this.#sight.spot(x, y);
       if (e.pointerType === "touch" || !spot) {
@@ -243,6 +262,12 @@ export class Gestures {
       case "area": {
         const cell = this.#sight.onPlane(x, y, "y", press.level, press.level);
         if (cell) session.hover(cell);
+        return;
+      }
+      case "building": {
+        if (!dragged) return;
+        const cell = this.#sight.onPlane(x, y, "y", press.level, press.level);
+        if (cell) session.dragBuilding(cell.x - press.dx, cell.z - press.dz);
         return;
       }
       case "piece": {

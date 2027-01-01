@@ -6,7 +6,7 @@ import { type AssetPack, disposePack, loadAssetPack } from "../render/packLoader
 import { QUALITY_CHOICES, QUALITY_LABEL, type QualityChoice, type TierName, isQualityChoice } from "../render/Quality";
 import { Hand, History, Hotbar, Message } from "./Dock";
 import { Files } from "./Files";
-import { type EditorHost, browserHost } from "./host";
+import { type EditorHost, type PlacingHost, browserHost, browserPlacing } from "./host";
 import { Items } from "./Items";
 import { onKeyDown, onKeyUp } from "./keys";
 import { PlaceLabels, ProblemBubble } from "./Labels";
@@ -15,6 +15,7 @@ import { insetsOf, keepClear, useRoom } from "./layout";
 import { PackReport } from "./PackReport";
 import { Palette } from "./Palette";
 import { Place } from "./Place";
+import { Placing } from "./Placing";
 import { useSession } from "./useSession";
 
 export interface IslandEditorProps {
@@ -22,6 +23,11 @@ export interface IslandEditorProps {
   session: EditorSession;
   /** 左下角的新建、打开、保存怎么做，默认用浏览器的文件框。宿主有自己的入口时传 null，这几个按钮就不出现。 */
   host?: EditorHost | null;
+  /**
+   * 整栋落位怎么选蓝图、问施工计划、存落位。默认用浏览器的文件框（出不了施工计划）；传 null 不提供这个功能。
+   * 只有会话所在的地带着自己核实过的岛数据时才出现。
+   */
+  placing?: PlacingHost | null;
   /** 初始素材包。用户仍可在界面里另选。 */
   assetPack?: AssetPackSource | null;
   /** 印在海面上的大字，多半是规划的名字。不传时用地形的名字。 */
@@ -154,6 +160,7 @@ function ViewChoice({
 export function IslandEditor({
   session,
   host = browserHost,
+  placing = browserPlacing,
   assetPack = null,
   title,
   night = false,
@@ -185,6 +192,8 @@ export function IslandEditor({
   const itemsOpen = items ?? wide;
 
   const building = useSession(session, (s) => s.plot !== null);
+  /** 整栋落位的面板开着，画面要给它让出右边。 */
+  const placingOpen = useSession(session, (s) => s.building !== null);
   const tool = useSession(session, (s) => s.tool);
   const snap = useSession(session, (s) => s.snap);
   const catalog = useSession(session, (s) => s.plan.catalog);
@@ -225,7 +234,7 @@ export function IslandEditor({
     const watch = new ResizeObserver(measure);
     watch.observe(frame.current);
     return () => watch.disconnect();
-  }, [view, building, itemsOpen, snap, room]);
+  }, [view, building, itemsOpen, snap, room, placingOpen]);
   useEffect(() => {
     if (!view) return;
     const tools = building && frame.current!.querySelector<HTMLElement>(".pl-tools");
@@ -454,6 +463,7 @@ export function IslandEditor({
           <PackReport pack={pack} session={session} onClose={() => setReport(false)} />
         )}
         {host && <Files session={session} host={host} onPack={setSource} />}
+        {placing && <Placing session={session} host={placing} onFocusView={focusView} />}
       </div>
     </div>
   );

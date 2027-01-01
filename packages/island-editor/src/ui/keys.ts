@@ -110,6 +110,7 @@ function act(
     }
   }
   if (!inView) return false;
+  if ((key === "enter" || key === " ") && session.state.building) return session.confirmBuilding();
   if (key === "enter" || key === " ") return confirmAtCursor(session);
   if (!view) return false;
   const { right, down } = view.screenAxes();
