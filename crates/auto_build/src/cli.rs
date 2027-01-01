@@ -116,10 +116,12 @@ pub(crate) fn finish_site(
 }
 
 use crate::{
-    air::{self, Hang, Relief, Size, Sky},
+    air::{self, Relief, Size, Sky},
     field::{Field, Laid},
+    placed,
     plan::{Cell, Column, Step, Structure, World},
     pouch::enough,
+    quote,
     run::{
         STACK, TEXT_CRUSH, TEXT_IDLE,
         fly::{TEXT_BREAK, TEXT_FLOAT, TEXT_HUMAN},
@@ -127,7 +129,7 @@ use crate::{
     },
     sight::{SLOTS, Shot},
 };
-use loom_core::blueprint::Blueprint;
+use island_map::{BaseIsland, Island, IslandMap};
 use std::{collections::BTreeSet, process::ExitCode, sync::Arc};
 
 const HELP: &str = "\
@@ -144,6 +146,9 @@ const HELP: &str = "\
   pokoloom-build cycle    <实机参数> --allow-demolish [--at x,z]
                           （正常拆除 --at 只断言搭完终点，不改变路线或续做站位）
   pokoloom-build fly-plan --blueprint <文件> [--steps] [现场参数]
+  pokoloom-build place    --placement <落位文件> --island <岛模型> [--steps] [--out <目录>]
+                          （岛编辑器导出的整栋落位：换算成场地与 --at 并给出同样的计划；
+                            --out 写出 blueprint.json 与 field.json。只做计算，不连设备）
   pokoloom-build fly-build | fly-demolish | fly-cycle <实机参数> [现场参数]
                           （用电磁飘浮施工；后两个须加 --allow-demolish）
 
@@ -216,18 +221,19 @@ fn structure(args: &Args) -> Result<Structure, String> {
 fn structure_from(args: &Args, start: Option<Column>) -> Result<Structure, String> {
     let text = std::fs::read_to_string(args.need("--blueprint")?)
         .map_err(|e| format!("蓝图不可读：{e}"))?;
-    let blueprint = Blueprint::from_json_str(&text).map_err(|e| format!("蓝图无效：{e:?}"))?;
-    let d = &blueprint.bounds.size;
-    if d.width_x > 128
-        || d.height_y > 64
-        || d.depth_z > 128
-        || u64::from(d.width_x) * u64::from(d.height_y) * u64::from(d.depth_z) > 16384
-    {
-        return Err("蓝图超出施工预算".into());
+    quote::structure(&quote::blueprint(&text)?, start)
+}
+
+/// `fly-plan` 与 `place` 打印同样的几行。
+fn print_quote(q: &quote::Quote, steps: bool) {
+    for (name, phase) in [("搭建", &q.build), ("拆除", &q.demolish)] {
+        println!("{}", phase.figures().line(name));
+        if steps {
+            for (i, step) in phase.steps.iter().enumerate() {
+                println!("{i} {step:?}");
+            }
+        }
     }
-    Structure::cells_of(&blueprint)
-        .and_then(|cells| Structure::new(cells, start))
-        .map_err(|e| e.to_string())
 }
 
 /// `--avoid x,z;x,z`：场地上不能碰的东西，如花草树苗，贴地时绕开。
@@ -347,36 +353,35 @@ fn run(command: &str, args: &Args) -> Result<(), String> {
         "fly-plan" => {
             let s = structure_from(args, None)?;
             let (start, fixed, _) = ground(args, &s)?;
-            let have = have(args)?;
-            let build = air::build(&have, s.cells(), &fixed, start)?;
-            let demolish = air::demolish_targets(
-                s.cells(),
-                &s.cells().difference(&have).copied().collect(),
-                &fixed,
-                start,
-            )?;
-            let at = Cell {
-                x: start.0,
-                y: 0,
-                z: start.1,
+            print_quote(
+                &quote::fly(s.cells(), &have(args)?, &fixed, start)?,
+                args.flag("--steps"),
+            );
+            Ok(())
+        }
+        "place" => {
+            let read = |name: &str| {
+                std::fs::read_to_string(args.need(name)?).map_err(|e| format!("{name} 不可读：{e}"))
             };
-            for (name, blocks, steps, hang) in [
-                ("搭建", have, build, Hang::Over),
-                ("拆除", s.cells().clone(), demolish, Hang::Under),
-            ] {
-                let mut sky = Sky::new(blocks, fixed.clone(), at);
-                sky.hang = hang;
-                println!(
-                    "{name}：{} 步，预计 {:.0} 秒",
-                    steps.len(),
-                    air::seconds(&sky, &steps)
-                );
-                if args.flag("--steps") {
-                    for (i, step) in steps.iter().enumerate() {
-                        println!("{i} {step:?}");
-                    }
-                }
+            let placement = placed::Placement::parse(&read("--placement")?)?;
+            let island = Island::new(
+                BaseIsland::default(),
+                IslandMap::from_json(&read("--island")?)?,
+            );
+            let turned = placed::convert(&placement, &island)?;
+            let (at, start) = (turned.at, turned.start);
+            if let Some(out) = args.get("--out") {
+                let out = PathBuf::from(out);
+                std::fs::create_dir_all(&out)
+                    .and_then(|()| std::fs::write(out.join("blueprint.json"), &turned.blueprint))
+                    .and_then(|()| std::fs::write(out.join("field.json"), &turned.field))
+                    .map_err(|e| format!("--out 写不进去：{e}"))?;
             }
+            print_quote(&placed::quote_of(&turned)?, args.flag("--steps"));
+            println!(
+                "等同于 fly-plan --at {},{} --start {},{}",
+                at.0, at.1, start.0, start.1
+            );
             Ok(())
         }
         "learn" => {
@@ -498,7 +503,7 @@ fn gate(real: bool, allow: bool, remove: bool) -> Result<(), String> {
 fn parse(command: &str, raw: Vec<String>) -> Result<Args, String> {
     let short = command.strip_prefix("fly-").unwrap_or(command);
     let mut names=match short{
- "plan"=>"--blueprint --start --steps", "learn" if short==command=>"--memory --image --as --slot --count --target-calib", "probe" if short==command=>"--memory --image --slot --view",
+ "plan"=>"--blueprint --start --steps", "place" if short==command=>"--placement --island --steps --out", "learn" if short==command=>"--memory --image --as --slot --count --target-calib", "probe" if short==command=>"--memory --image --slot --view",
  "build"|"demolish"|"cycle"=>"--blueprint --start --port --memory --out --stock --slot --device --from-step --to-step --video --record --confirm-site-reviewed --confirm-real-device --allow-demolish --have --avoid --at --land",
  ""|"help"|"--help"=>"",_=>return Err("未知命令".into())}.to_owned();
     if command.starts_with("fly-") {
