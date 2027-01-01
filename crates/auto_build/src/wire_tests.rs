@@ -573,7 +573,7 @@ fn occupied_target_is_refused_before_the_press() {
 fn camera_yaw_is_measured_and_refused_beyond_tolerance() {
     let m = memory();
     for ground in [Ground::Seam, Ground::Grass, Ground::Sand, Ground::Planks] {
-        for yaw in [-10.0, -3.0, 0.0, 3.0, 10.0] {
+        for yaw in [-12.0, -3.0, 0.0, 3.0, 12.0] {
             let scene = Scene {
                 ground,
                 yaw,
@@ -1448,13 +1448,16 @@ fn every_top_rim_counts_on_its_own() {
     Stamp::legal(&r).unwrap();
 }
 
-/// 偏航容差是 5°：四度放行，六度半就拒绝。（评审第 6 条：容差放宽到 8°，原有测试只取了
+/// 偏航容差是 10°：八度半放行，十一度半就拒绝。（评审第 6 条：容差放宽几度，原有测试只取了
 /// 0°、±3°、±10°，照样全过。）
+///
+/// 原先是 5°。实机 39 次放成的，按住 ZL 后量到的偏航在 -7° 到 +3° 之间，同一幅静止的画面也会
+/// 跳两三度；偏 10° 时目标格中心在画面上只错开不到两成格，落在哪一格另由调高前后的对比把关。
 #[test]
-fn camera_yaw_tolerance_is_five_degrees() {
+fn camera_yaw_tolerance_is_ten_degrees() {
     let m = memory();
     for ground in [Ground::Seam, Ground::Grass] {
-        for yaw in [-4.0, 4.0] {
+        for yaw in [-8.5, 8.5] {
             let scene = Scene {
                 ground,
                 yaw,
@@ -1462,7 +1465,7 @@ fn camera_yaw_tolerance_is_five_degrees() {
             };
             review(&m, &scene).unwrap_or_else(|e| panic!("{ground:?} {yaw}: {e}"));
         }
-        for yaw in [-7.5, -6.5, 6.5, 7.5] {
+        for yaw in [-12.5, -11.5, 11.5, 12.5] {
             let scene = Scene {
                 ground,
                 yaw,
@@ -1487,8 +1490,9 @@ fn preview_between_two_cells_is_refused() {
                 ..Scene::default()
             };
             let err = seen(&scene, &[TARGET], &[]).unwrap_err();
+            // 偏得多的在惯常摆法附近根本凑不出轮廓，报的是看不清；两种都不放行。
             assert!(
-                err.contains("预览偏离目标格"),
+                err.contains("偏离目标格") || err.contains("棱看不清"),
                 "{ground:?} {nudge:?}: {err}"
             );
         }
@@ -1595,25 +1599,24 @@ fn hovering_two_layers_up_the_layers_we_stamp_are_told() {
             .follows(&fit, &here, &away, &here, &span)
             .unwrap_or_else(|e| panic!("第 {y} 层: {e}"));
         let held = scene(vec![block(t, CLAY), ghost(up, 0.34)]).shot();
-        let stowed = scene(vec![block(t, CLAY)]).shot();
         stamp
             .landed(&fit, &here, &held, &span)
             .unwrap_or_else(|e| panic!("第 {y} 层: {e}"));
-        stamp
-            .stays(&fit, [&here, &away], [&held, &stowed], &span)
+        let before = [&here, &away, &here];
+        let took = stamp
+            .took(&fit, before, &held, &span)
             .unwrap_or_else(|e| panic!("第 {y} 层: {e}"));
-        // 放好之后预览要是还留在目标格（其实没放上），照样对不上。
-        assert!(
-            stamp
-                .stays(&fit, [&here, &away], [&here, &scene(vec![]).shot()], &span)
-                .is_err(),
-            "第 {y} 层"
-        );
+        // 目标格衬着下面同色的方块，正面只比它暗一层：得看到预览跳到上面才算数。
+        assert!(took.hopped.is_some(), "第 {y} 层: {took:?}");
+        // 其实没放上：预览还留在目标格，或者没了。
+        for now in [&here, &scene(vec![]).shot()] {
+            assert!(stamp.took(&fit, before, now, &span).is_err(), "第 {y} 层");
+        }
     }
 }
 
-/// 放置前“调高一层”、放置后“收起方块”的核对里，每一条各有一个只有它拦得住的场面：去掉
-/// 哪一条，对应的场面就会被放行。
+/// 放置前“调高一层”、放置后“既不像预览还在、也不像空着”的核对里，每一条各有一个只有它
+/// 拦得住的场面：去掉哪一条，对应的场面就会被放行。
 #[test]
 fn every_check_around_the_nudge_stops_something_on_its_own() {
     let (span, solid) = (Span::default(), BTreeSet::new());
@@ -1645,34 +1648,283 @@ fn every_check_around_the_nudge_stops_something_on_its_own() {
         .unwrap_err();
     assert!(err.contains("它不是预览"), "{err}");
 
-    // 放置后，方块落在目标格、下一块的预览在它顶上，收起之后预览没了：各项都对得上。
-    let after = |held: Vec<(Cell, Voxel)>, stowed: Vec<(Cell, Voxel)>| {
-        let (held, stowed) = (scene(held).shot(), scene(stowed).shot());
+    // 放置后，方块落在目标格、下一块的预览在它顶上：对得上。
+    let after = |now: &Shot| {
         stamp
-            .stays(&fit, [&here, &away], [&held, &stowed], &span)
+            .took(&fit, [&here, &away, &here], now, &span)
             .map(|_| ())
     };
     let laid = block(TARGET, CLAY);
-    after(vec![laid, ghost(up, 0.34)], vec![laid]).unwrap();
+    after(&scene(vec![laid, ghost(up, 0.34)]).shot()).unwrap();
 
-    // 实机上的误报：收起之前就拿这张去比，后面一格罩着预览，像是多出了东西。放置后不收起
-    // 方块（或者没收起来）就过不了，所以一定要等预览没了再比。
-    // 收起的前后画面上哪里都没变：目标格没变说明不了什么。
-    let err = after(vec![laid], vec![laid]).unwrap_err();
-    assert!(err.contains("没有东西跟着没了"), "{err}");
+    // 没放上，预览还在目标格。
+    let err = after(&here).unwrap_err();
+    assert!(err.contains("和预览还在时一样"), "{err}");
 
-    // 目标格里其实还是预览（没放上），收起之后它没了。
-    let err = after(vec![ghost(TARGET, 0.34)], vec![]).unwrap_err();
-    assert!(err.contains("那是预览"), "{err}");
-
-    // 目标格还空着，预览在斜后方的远处，收起之后没了：目标格同放置前空着时一个样。
+    // 没放上，预览跑到斜后方的远处：目标格同空着时一个样。
     let far = ghost(cell(1, 0, 3), 0.34);
-    let err = after(vec![far], vec![]).unwrap_err();
-    assert!(err.contains("没有出现方块"), "{err}");
+    let err = after(&scene(vec![far]).shot()).unwrap_err();
+    assert!(err.contains("和空着时一样"), "{err}");
 
-    // 方块落在后面一格，影子投进空着的目标格（目标格确实变了，收起之后也没变回去）：只有
-    // “邻格多出了东西”拦得住。
+    // 方块落在后面一格，预览跟着跑了，影子投进空着的目标格：变了，但只是暗了，仍算空着。
     let behind = block(cell(0, 0, 2), CLAY);
-    let err = after(vec![behind, far], vec![behind]).unwrap_err();
-    assert!(err.contains("邻格"), "{err}");
+    let err = after(&scene(vec![behind, far]).shot()).unwrap_err();
+    assert!(err.contains("只是落了影子"), "{err}");
+
+    // 没放上，一片云影从目标格和它左边飘走：全凭明暗的差别，别处的明暗也在变，不算数。
+    let cloudy = dim(&here, [0, 0, 1060, 840], 1.2);
+    let err = after(&cloudy).unwrap_err();
+    assert!(err.contains("云影"), "{err}");
+
+    // 放置前：变了的那一片大半在右边一格，目标格只沾到一条边。
+    let right = |y: i32| ghost(cell(1, y, 1), 0.34);
+    let both = |y: i32| scene(vec![ghost(cell(0, y, 1), 0.34), right(y)]).shot();
+    let (low, high) = (both(0), both(1));
+    let straddle = beside(&low, &high, 1000);
+    let err = stamp
+        .follows(&fit, &low, &straddle, &low, &span)
+        .unwrap_err();
+    assert!(err.contains("预览不在目标格"), "{err}");
+}
+
+/// 正后方有同色方块时，放下的方块与空着时差得少，门槛放低了；但预览没了、什么也没放下的
+/// 仍然不算。那里看得见正面，不会再去看预览跳没跳，全靠“和空着时一样”这一条。
+#[test]
+fn a_preview_that_just_vanishes_before_a_wall_is_not_a_landing() {
+    let (span, back) = (Span::default(), cell(0, 0, 2));
+    let solid = BTreeSet::from([back]);
+    let scene = |more: &[(Cell, Voxel)]| {
+        Plain {
+            voxels: [block(back, SAND)]
+                .into_iter()
+                .chain(more.iter().copied())
+                .collect(),
+            ..plain([110.0, 170.0, 82.0])
+        }
+        .shot()
+    };
+    let here = scene(&[ghost(TARGET, 0.34)]);
+    let away = scene(&[ghost(cell(0, 1, 1), 0.34)]);
+    let stamp = stamp(&here, &[TARGET], &solid);
+    let fit = stamp.seek(&here, &span, None).unwrap();
+    let took = |now: &Shot| stamp.took(&fit, [&here, &away, &here], now, &span);
+    took(&scene(&[block(TARGET, SAND), ghost(cell(0, 1, 1), 0.34)])).unwrap();
+    let err = took(&scene(&[])).unwrap_err();
+    assert!(err.contains("和空着时一样"), "{err}");
+}
+
+/// 左边取 `a`、从 `x` 列起取 `b`，拼成一张。
+fn beside(a: &Shot, b: &Shot, x: usize) -> Shot {
+    let mut bytes = a.image().bytes().to_vec();
+    let row = WIDTH as usize * 4;
+    for (to, from) in bytes
+        .chunks_exact_mut(row)
+        .zip(b.image().bytes().chunks_exact(row))
+    {
+        to[x * 4..].copy_from_slice(&from[x * 4..]);
+    }
+    Shot::new(RgbaImage::new(WIDTH, HEIGHT, bytes).unwrap()).unwrap()
+}
+
+/// 把画面上一块（左、上、右、下）整体调亮或调暗，像云影飘走、飘来。
+fn dim(shot: &Shot, [x0, y0, x1, y1]: [usize; 4], k: f32) -> Shot {
+    let mut bytes = shot.image().bytes().to_vec();
+    for y in y0..y1 {
+        for px in
+            bytes[(y * WIDTH as usize + x0) * 4..(y * WIDTH as usize + x1) * 4].chunks_exact_mut(4)
+        {
+            for v in &mut px[..3] {
+                *v = (f32::from(*v) * k) as u8;
+            }
+        }
+    }
+    Shot::new(RgbaImage::new(WIDTH, HEIGHT, bytes).unwrap()).unwrap()
+}
+
+/// 悬着放同一层时，目标格的正面全躲在角色身后，露出来的只有顶面那一片：它后面一格的方块也
+/// 盖得到那里。实机上屋脊的一块已经放好、库存也少了，却因为取样点不够报“被挡住”停机。
+///
+/// 要认得出放好了的；没放下、落到后面一格而预览留在原处、预览和方块都没了的，仍然要停。
+#[test]
+fn a_target_behind_the_body_is_told_by_where_the_preview_went() {
+    let (at, t) = (cell(0, 2, 0), cell(0, 2, 1));
+    let (up, back) = (cell(0, 3, 1), cell(0, 2, 2));
+    let span = Span::default();
+    // 屋脊：正后方已有同色的方块；另一种是后面空着。
+    for ridge in [true, false] {
+        let solid: BTreeSet<Cell> = ridge
+            .then_some(back)
+            .into_iter()
+            .chain([cell(0, 1, 0)])
+            .collect();
+        let scene = |more: &[(Cell, Voxel)]| {
+            let old = solid.iter().map(|&c| block(c, SAND));
+            Plain {
+                // 照实机：贴着方块悬停时身子被顶高约三分之一层，预览在画面上低一截。
+                rise: Hang::Over.height(2) + 0.35,
+                voxels: old.chain(more.iter().copied()).collect(),
+                ..plain([110.0, 170.0, 82.0])
+            }
+            .shot()
+        };
+        let here = scene(&[ghost(t, 0.34)]);
+        let away = scene(&[ghost(up, 0.34)]);
+        let stamp = Stamp {
+            body: here.floater().unwrap(),
+            at,
+            hang: Hang::Over,
+            cells: &[t],
+            solid: &solid,
+        };
+        let fit = stamp.seek(&here, &span, None).unwrap();
+        let front = stamp.front(t, fit.pose(), &span).unwrap().len();
+        assert!(front < 20, "{front} {fit} {:?}", stamp.body);
+        stamp.follows(&fit, &here, &away, &here, &span).unwrap();
+        stamp.tinted(&fit, &here, &away, &span).unwrap();
+        // 正面看不见，红色的非法预览只能从顶面看出来，照样要拒绝。
+        let red = |c: Cell| (c, Voxel::Ghost(RED, 0.34));
+        let (here_red, away_red) = (scene(&[red(t)]), scene(&[red(up)]));
+        let refused = stamp.seek(&here_red, &span, None).and_then(|fit| {
+            stamp.follows(&fit, &here_red, &away_red, &here_red, &span)?;
+            stamp.tinted(&fit, &here_red, &away_red, &span)
+        });
+        assert!(refused.is_err(), "{ridge}: 红色预览没有被拒绝");
+        let took = |now: &Shot| {
+            stamp.landed(&fit, &here, now, &span)?;
+            stamp.took(&fit, [&here, &away, &here], now, &span)
+        };
+        let done = took(&scene(&[block(t, SAND), ghost(up, 0.34)]));
+        let done = done.unwrap_or_else(|e| panic!("{ridge}: {e}"));
+        assert!(done.hopped.is_some(), "{ridge}: {done:?}");
+
+        took(&here).unwrap_err();
+        took(&scene(&[])).unwrap_err();
+        if !ridge {
+            let err = took(&scene(&[block(back, SAND), ghost(t, 0.34)])).unwrap_err();
+            assert!(err.contains("没有跳到它上面一格"), "{err}");
+        }
+    }
+}
+
+/// 预览的棱看不清时位置取惯常的摆法，它到底在哪一格全凭调高前后变了的是哪一片。预览其实在
+/// 左、右、上、下的邻格时一律要停，正面看得见与否都一样。
+#[test]
+fn a_preview_in_a_neighbour_cell_never_follows_as_the_target() {
+    let span = Span::default();
+    for (y, up) in [(0, 0), (2, 0), (2, 1)] {
+        let (at, t) = (cell(0, y, 0), cell(0, y + up, 1));
+        for real in [
+            t,
+            cell(1, t.y, 1),
+            cell(-1, t.y, 1),
+            cell(0, t.y + 1, 1),
+            cell(0, t.y - 1, 1),
+            cell(0, t.y, 2),
+        ] {
+            // 悬着放同一层时正面全被身体挡住，差一格远近看不出来：按键后由预览跳没跳到上面把关。
+            if real.y < 0 || real.z == 2 && y > 0 && up == 0 {
+                continue;
+            }
+            let scene = |c: Cell| {
+                Plain {
+                    rise: Hang::Over.height(y),
+                    voxels: vec![ghost(c, 0.34)],
+                    ..plain([110.0, 170.0, 82.0])
+                }
+                .shot()
+            };
+            let (here, away) = (
+                scene(real),
+                scene(Cell {
+                    y: real.y + 1,
+                    ..real
+                }),
+            );
+            let solid = BTreeSet::new();
+            let stamp = Stamp {
+                body: here.floater().unwrap(),
+                at,
+                hang: Hang::Over,
+                cells: &[t],
+                solid: &solid,
+            };
+            let done = stamp
+                .seek(&here, &span, None)
+                .and_then(|fit| stamp.follows(&fit, &here, &away, &here, &span));
+            assert_eq!(
+                done.is_ok(),
+                real == t,
+                "悬在 {at:?} 放 {t:?}，预览在 {real:?}: {done:?}"
+            );
+        }
+    }
+}
+
+/// 红线：红色的非法预览在哪种站位都得拒绝，正面看不看得见、身后有没有同色方块、身子有没有被
+/// 脚下的方块顶高、地面是什么颜色，都一样。修复前，屋脊那种站位（两份预览在画面上大半重叠，
+/// 前后一比几乎没变）会被当成“没有发红”放行。
+#[test]
+fn a_red_preview_is_refused_from_every_stance() {
+    let span = Span::default();
+    for ground in [
+        [110.0, 170.0, 82.0],
+        [222.0, 200.0, 150.0],
+        [120.0, 120.0, 125.0],
+    ] {
+        for (y, up, bump) in [
+            (0, 0, 0.0),
+            (0, 1, 0.0),
+            (2, 0, 0.0),
+            (2, 0, 0.35),
+            (2, 0, 0.5),
+            (2, 1, 0.35),
+        ] {
+            for backed in [false, true] {
+                let (at, t) = (cell(0, y, 0), cell(0, y + up, 1));
+                let mut solid = BTreeSet::new();
+                if backed {
+                    solid.insert(cell(0, t.y, 2));
+                }
+                if bump > 0.0 {
+                    solid.insert(cell(0, y - 1, 0));
+                }
+                let scene = |c: Cell, color: [f32; 3]| {
+                    let old = solid.iter().map(|&c| block(c, SAND));
+                    Plain {
+                        rise: Hang::Over.height(y) + bump,
+                        voxels: old.chain([(c, Voxel::Ghost(color, 0.34))]).collect(),
+                        ..plain(ground)
+                    }
+                    .shot()
+                };
+                let raised = cell(0, t.y + 1, 1);
+                let verdict = |low: [f32; 3], high: [f32; 3]| {
+                    let (here, away) = (scene(t, low), scene(raised, high));
+                    let stamp = Stamp {
+                        body: here.floater().unwrap(),
+                        at,
+                        hang: Hang::Over,
+                        cells: &[t],
+                        solid: &solid,
+                    };
+                    let fit = stamp.seek(&here, &span, None)?;
+                    stamp.follows(&fit, &here, &away, &here, &span)?;
+                    match &fit.doubt {
+                        Some(_) => stamp.tinted(&fit, &here, &away, &span),
+                        None => Ok(()),
+                    }
+                };
+                let red = verdict(RED, RED);
+                // 合法的预览调高之后常因悬空变红，那不算它红。
+                if ground[1] > 150.0 {
+                    verdict(WHITE, RED)
+                        .unwrap_or_else(|e| panic!("{ground:?} {t:?} {bump} {backed}: {e}"));
+                }
+                assert!(
+                    red.is_err(),
+                    "{ground:?} 悬在 {at:?} 放 {t:?} 垫高 {bump} 后面有 {backed}"
+                );
+            }
+        }
+    }
 }

@@ -77,7 +77,8 @@ fn repair_low_break() {
 }
 #[test]
 fn repair_takeoff() {
-    for fault in ["same", "switch", "airborne", ""] {
+    for fault in ["same", "switch", "airborne", "perched", ""] {
+        let good = ["perched", ""].contains(&fault);
         let frames = [0, 1, 2, 3].map(|i| {
             let mut c = landscape(0, 0);
             power(&mut c, 61);
@@ -112,14 +113,19 @@ fn repair_takeoff() {
                     site.memory
                         .learn_text("float", base(13, 1).shot().ability_text());
                 }
+                // 从方块顶上起飞：照样变身，但出了事不自动落地。
+                site.perched = fault == "perched";
                 let result = site.take_off();
                 let keys = actions(board);
                 assert_eq!(
                     keys.iter().filter(|&&k| k == "ZR").count(),
-                    usize::from(fault.is_empty()),
+                    usize::from(good),
                     "{fault} {result:?} {keys:?}"
                 );
-                if fault.is_empty() || fault == "airborne" {
+                if good {
+                    assert_eq!(site.open, fault != "perched");
+                }
+                if good || fault == "airborne" {
                     result.unwrap();
                 } else {
                     assert!(result.is_err());
@@ -681,7 +687,7 @@ fn repair_lost_track_is_not_stuck() {
                     let why = result.err().unwrap();
                     assert!(why.contains("看不到角色") && why.contains("挡住"), "{why}");
                 } else {
-                    assert_eq!(result.unwrap().shift, (0, 0));
+                    assert_eq!(result.unwrap().shift, Some((0, 0)));
                 }
                 assert!(actions(board).contains(&"stick"));
             },

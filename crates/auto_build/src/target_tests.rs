@@ -738,6 +738,144 @@ fn repair_mode_row_is_read_by_its_strokes() {
     }
 }
 
+/// 实机：提示行后面是晒亮的沙面，三个通道都过了“白”的门槛，字就和背景糊成一片，普通放置
+/// 认不出来。沙面偏黄、字不带颜色，分得开。放宽的只是取字的办法：同一片沙面上替换模式、
+/// 没按住 ZL 的照样不认，背景真是白的也照样不认。
+#[test]
+fn repair_mode_row_is_read_over_sunlit_sand() {
+    let m = memory();
+    let shot = |ground: [u8; 3], word: u32, zl: bool, drop: Option<u32>| {
+        let mut c = base(20, 1);
+        c.fill(700, 1012, 620, 56, ground);
+        if let Some(x) = drop {
+            c.fill(x, 1012, 10, 56, [250; 3]);
+        }
+        mode_row(&mut c, word, zl, 244);
+        c.shot()
+    };
+    for sand in [[250, 240, 210], [255, 245, 215], [240, 230, 207]] {
+        assert!(m.places(&shot(sand, 0, true, None)), "{sand:?}");
+        assert!(!m.places(&shot(sand, 1, true, None)), "{sand:?}");
+        for word in 0..2 {
+            assert!(!m.places(&shot(sand, word, false, None)), "{sand:?}");
+        }
+        for x in (1044..1240).step_by(7) {
+            assert!(!m.places(&shot(sand, 1, true, Some(x))), "{sand:?} 雨 {x}");
+        }
+    }
+    // 两种写法的笔画都亮着：看着像普通放置，也像替换，不认。
+    let mut c = base(20, 1);
+    c.fill(700, 1012, 620, 56, [250, 240, 210]);
+    mode_row(&mut c, 0, true, 244);
+    for x in [1186, 1212] {
+        for (dx, y, w, h) in [
+            (6, 1034, 14, 2),
+            (6, 1044, 14, 2),
+            (17, 1030, 2, 20),
+            (9, 1030, 2, 8),
+        ] {
+            c.fill(x + dx, y, w, h, [252; 3]);
+        }
+    }
+    assert!(!m.places(&c.shot()), "两种写法都亮着");
+    for white in [[250, 250, 250], [250, 245, 225]] {
+        for word in 0..2 {
+            assert!(!m.places(&shot(white, word, true, None)), "{white:?}");
+        }
+    }
+}
+
+/// 实机：方块图标的底边会伸进数字窗的上沿，一碰到就报读不出数量。清掉它，剩下的笔画够写
+/// 一个数字就照常认；数字自己连到了边上、整笔都被清掉的，不能当成空白或别的数。
+#[test]
+fn repair_count_is_read_under_the_icon_edge() {
+    let m = memory();
+    let x = 480 + 107 * SLOT + 7;
+    for n in [13, 20, 68] {
+        let mut c = base(n, 1);
+        c.fill(x, 958, 20, 7, [60; 3]);
+        assert_eq!(m.read(&c.shot().count_glyphs(SLOT)), Some(n), "{n}");
+        // 十位从上到下连成一条，连着窗口的上沿：原来那一位没了。
+        let mut c = base(n, 1);
+        c.fill(x, 958, 20, 30, [60; 3]);
+        assert_eq!(m.read(&c.shot().count_glyphs(SLOT)), None, "{n}");
+    }
+}
+
+/// 有纹理的地面，往右下挪 `(dx, dy)` 像素；`extra` 是画面上另外多出来的东西。
+fn scenery(dx: i32, dy: i32, extra: &[(u32, u32, u32, u32)]) -> crate::sight::Thumb {
+    ground(dx, dy, extra, 150)
+}
+/// 同上，地面的明暗只差 `depth` 级；夜里只有一二十级。
+fn ground(dx: i32, dy: i32, extra: &[(u32, u32, u32, u32)], depth: i32) -> crate::sight::Thumb {
+    let mut c = Canvas::new();
+    if depth < 150 {
+        c.fill(0, 0, 1920, 1080, [40; 3]);
+    }
+    for i in 0..220 {
+        let (x, y) = (220 + i * i * 53 % 1400 + dx, 180 + i * 97 % 620 + dy);
+        let shade = (40 + i * 37 % depth) as u8;
+        c.fill(x as u32, y as u32, 70, 50, [shade; 3]);
+    }
+    for &(x, y, w, h) in extra {
+        c.fill(x, y, w, h, [225, 200, 120]);
+    }
+    c.shot().thumb()
+}
+
+/// 放一块之后画面上本来就多出东西，不能因此说“镜头动了”；镜头真的动了两个缩略像素以上，
+/// 或画面没有纹理、看不出动没动，不能说“没动”。
+#[test]
+fn repair_a_new_block_is_not_a_camera_move() {
+    let was = scenery(0, 0, &[]);
+    for extra in [&[(880, 380, 260, 260)][..], &[(0, 112, 520, 200)][..]] {
+        assert!(scenery(0, 0, extra).still(&was), "{extra:?}");
+        assert!(was.still(&scenery(0, 0, extra)), "{extra:?}");
+    }
+    for (dx, dy) in [(0, 0), (8, 0), (0, -8), (4, 3)] {
+        assert!(
+            scenery(dx, dy, &[(880, 380, 260, 260)]).still(&was),
+            "{dx} {dy}"
+        );
+    }
+    for (dx, dy) in [(16, 0), (0, 16), (-24, 8), (80, 0), (0, -64)] {
+        for extra in [&[][..], &[(880, 380, 260, 260)][..]] {
+            assert!(!scenery(dx, dy, extra).still(&was), "{dx} {dy} {extra:?}");
+        }
+    }
+    let blank = Canvas::new().shot().thumb();
+    assert!(!blank.still(&blank) && !blank.still(&was) && !was.still(&blank));
+}
+
+/// 实机：左上角弹出写着地名的横幅，钉在屏幕上不跟着背景走。横幅出没时背景走了多少仍要量得准。
+#[test]
+fn repair_a_banner_does_not_disturb_the_shift() {
+    let banner = (0, 112, 520, 200);
+    let was = scenery(0, 0, &[banner]);
+    for (dx, dy) in [(0, 0), (200, 0), (0, -160), (-200, 8)] {
+        for now in [scenery(dx, dy, &[]), scenery(dx, dy, &[banner])] {
+            assert_eq!(now.shift(&was), Some((dx / 8, dy / 8)), "{dx} {dy}");
+        }
+    }
+    // 夜里地面只剩淡淡的起伏，亮横幅就成了画面上最显眼的东西。
+    let was = ground(0, 0, &[banner], 40);
+    for (dx, dy) in [(0, 0), (80, 0), (0, -80), (-200, 8)] {
+        for now in [ground(dx, dy, &[], 40), ground(dx, dy, &[banner], 40)] {
+            assert_eq!(now.shift(&was), Some((dx / 8, dy / 8)), "夜里 {dx} {dy}");
+        }
+    }
+    // 地面淡得看不出起伏：横幅一直钉在那里，不能拿它当纹理，说成“没动”。修复前走了一整格
+    // 也说没动。
+    for depth in [12, 20] {
+        let was = ground(0, 0, &[banner], depth);
+        for (dx, dy) in [(0, 0), (200, 0), (-200, 8)] {
+            let now = ground(dx, dy, &[banner], depth);
+            assert!(!now.still(&was), "{depth} {dx} {dy}");
+            assert_eq!(now.shift(&was), None, "{depth} {dx} {dy}");
+        }
+    }
+}
+
 /// 评审必改 5：只拍照的飘浮采集也要起飞、读库存、落地，这几样标定得和施工命令查得一样严。
 /// 原先只看“有没有这一项”：空白的数字、全亮或全空的 human、写坏的准星标定都放行。
 /// 另外，两张空白互相比较算“完全相同”，空白样本会把没有字的画面认成学过的文字。

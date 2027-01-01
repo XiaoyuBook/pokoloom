@@ -1,7 +1,10 @@
 //! 电磁飘浮形态下的基本动作。每个动作都等画面给出结果；结束和停机时都先恢复正常形态。
 
 use super::*;
-use crate::air::{Fly, Hang, Size, Sky, Tilt, climb_ms, hidden, lower_side, support, verdict};
+use crate::air::{
+    Fly, HIGH, Hang, Size, Sky, Tilt, adrift, climb_ms, drifted, hidden, lower_side, support,
+    verdict,
+};
 use crate::pouch::pick;
 use crate::sight::{Side, Vote};
 use input_port::manual::StickPosition;
@@ -38,8 +41,8 @@ const CLOSER: f32 = 0.75;
 /// 走完后最多再等多久画面停稳。
 const CALM: u64 = 600;
 
-/// 镜头相对格子的偏航校正到这么多度以内才算对正。比按键前的容差（5°）紧，留给测量误差。
-const AIMED: f32 = 3.0;
+/// 镜头相对格子的偏航校正到这么多度以内才算对正。比按键前的容差（10°）紧，留给测量误差。
+const AIMED: f32 = 5.0;
 /// 起始偏航超过这么多度不自动校正：离分不清象限的 45° 留出 10°。实机上开工时镜头常偏
 /// 10°–30°；头一推最多认 7° 上下的变化（见 [`FAST`]），方向反了也到不了 45°。
 const START: f32 = 35.0;
@@ -60,6 +63,8 @@ const DEAD: f32 = 30.0;
 const SWING: f32 = 0.08;
 /// 响应比 [`SWING`] 快出这么多倍就不再推。
 const FAST: f32 = 4.0;
+/// 贴着方块顶面起飞后补升多久，毫秒：约半层。
+const PERCH_MS: i64 = 220;
 /// 一推之后偏航变了这么多度以上，不管怎么解释都停。
 const JUMP: f32 = 20.0;
 /// 校正一次镜头，各推折合满推的时长加起来不超过这么多毫秒。
@@ -99,7 +104,8 @@ impl Steady {
         if self
             .last
             .as_ref()
-            .is_some_and(|old| !settled_step(old, &thumb))
+            // 云影飘过时画面一直在变；整幅画面没有平移就是镜头没动。
+            .is_some_and(|old| !settled_step(old, &thumb) && thumb.shift(old) != Some((0, 0)))
         {
             self.seen.clear();
             self.why = "画面还在动".into();
@@ -148,7 +154,7 @@ pub struct Glide {
     /// 背景各小块的位移。
     pub votes: Vec<Vote>,
     /// 背景整体的大致位移，只用来看动没动。
-    pub shift: (i32, i32),
+    pub shift: Option<(i32, i32)>,
     pub change: f32,
 }
 
@@ -289,8 +295,9 @@ impl Site {
             self.settle()?;
             return self.check_stock();
         }
-        // 是从地面上起飞的：在开始平移之前，脚下就是刚才站的地面。
-        self.open = true;
+        // 是从地面上起飞的：在开始平移之前，脚下就是刚才站的地面。从方块顶上起飞的除外，
+        // 那里不自动落地。
+        self.open = !self.perched;
         self.select(self.slot)?;
         // 拿着方块按住 ZL 是为了站到格子正中：偏着起飞，第一次平移会斜着走，核对不上。
         // 实机上这样起飞后身子横着仍偏出约三分之一格，要按住 ZL 平移一格才归到格心；
@@ -308,21 +315,28 @@ impl Site {
                 && memory.shows(TEXT_HUMAN, &s.hint_text()) == Some(false)
         })?
         .ok_or("未确认变身，不重试")?;
-        self.flight_budget(GRIP_MS, true)?;
+        let safe = !self.perched;
+        self.flight_budget(GRIP_MS, safe)?;
         self.grip()?;
-        self.flight_budget(10000, true)?;
+        self.flight_budget(10000, safe)?;
         // 刚变身时悬停得偏高，不先压到底，升一层会变成升两层。
-        self.lift(-500)?;
+        // 这里只要压到底、停稳，位移多少用不上，不因为量不出位移停机。
+        self.pad.hold(press(PadButton::L), 500)?;
+        self.pad.hold(PadState::default(), 500)?;
         self.settle()?;
         self.check_stock()
     }
 
-    /// 刚变身还在下沉，会被算成走了路。等角色在画面里连续几帧不动，最多等两秒。
+    /// 刚变身还在下沉，会被算成走了路。等角色在画面里连续几帧不动，最多等三秒。
+    ///
+    /// 旗子飘到角色身前时，角色的位置读数一直跳。镜头跟着角色走，所以背景同这段开头的那张比，
+    /// 连续多帧没动也算停稳；只同上一帧比的话，慢慢挪动会被当成没动。
     fn settle(&mut self) -> Result<(), String> {
         let (mut at, shot) = self.eye.now()?;
-        let (mut then, mut calm) = (shot.floater(), 0);
-        let end = monotonic_ms() + 2000;
-        while calm < 4 && monotonic_ms() < end {
+        let (mut then, mut calm, mut fixed) = (shot.floater(), 0, 0);
+        let mut back = shot.thumb();
+        let end = monotonic_ms() + 3000;
+        while calm < 4 && fixed < 12 && monotonic_ms() < end {
             let (seen, shot) = self.eye.after(at)?;
             at = seen;
             let here = shot.floater();
@@ -331,8 +345,14 @@ impl Site {
                 .is_some_and(|(a, b)| (a.0 - b.0).abs().max((a.1 - b.1).abs()) <= 1);
             calm = if still { calm + 1 } else { 0 };
             then = here;
+            let now = shot.thumb();
+            if now.shift(&back) == Some((0, 0)) {
+                fixed += 1;
+            } else {
+                (fixed, back) = (0, now);
+            }
         }
-        if calm < 4 {
+        if calm < 4 && fixed < 12 {
             return Err("角色未停稳".into());
         }
         Ok(())
@@ -605,10 +625,12 @@ impl Site {
             let rests = here.is_some_and(|b| (b.0 - track.0).abs().max((b.1 - track.1).abs()) <= 2);
             track = here.unwrap_or(track);
             let far = |v: (i32, i32)| v.0.abs().max(v.1.abs()) >= 5;
-            let shift = now.shift(&before).ok_or("平移不可辨")?;
+            // 夜里反差低，单张偶尔量不出位移：当作还没停稳，接着看下一张；到了时限仍量不出才停。
+            let shift = now.shift(&before);
             // 刚拆完时起步会晚一点，还没动过不算停稳。
-            let gone = far(shift) || here.is_some_and(|b| far((b.0 - from.0, b.1 - from.1)));
-            let calm = rests && now.shift(&then).ok_or("停稳不可辨")? == (0, 0);
+            let gone =
+                shift.is_some_and(far) || here.is_some_and(|b| far((b.0 - from.0, b.1 - from.1)));
+            let calm = rests && now.still(&then);
             path.push(now.clone());
             if !calm {
                 start.get_or_insert(path.len() - 2);
@@ -645,13 +667,26 @@ impl Site {
         let end = monotonic_ms() + ms.unsigned_abs() + 500;
         self.pad.begin(&[(press(key), ms.unsigned_abs())])?;
         let mut sum = (0, 0);
+        let mut late = 0;
         loop {
             self.pad.check()?;
             let (seen, shot) = self.eye.after(at)?;
             at = seen;
             let now = shot.thumb();
-            let (dx, dy) = now.shift(&mark).ok_or("升降位移不明")?;
             let last = at >= end;
+            // 夜里反差低，单张偶尔量不出：还在升降就看下一张，到头了最多再看五张。
+            let Some((dx, dy)) = now.shift(&mark) else {
+                if last && now.still(&mark) {
+                    return Ok(sum);
+                }
+                if last {
+                    late += 1;
+                    if late > 5 {
+                        return Err("升降位移不明".into());
+                    }
+                }
+                continue;
+            };
             if last || dx.abs().max(dy.abs()) >= 4 {
                 sum = (sum.0 + dx, sum.1 + dy);
                 mark = now;
@@ -666,7 +701,10 @@ impl Site {
     pub fn pitch(&mut self, ms: u64) -> Result<(), String> {
         self.pad.hold(right(0, -1000), 1000)?;
         self.pad.hold(PadState::default(), 60)?;
-        self.pad.hold(right(0, 1000), ms)?;
+        // 0 就是压到底不抬，控制板不收时长为 0 的动作。
+        if ms > 0 {
+            self.pad.hold(right(0, 1000), ms)?;
+        }
         self.pad.hold(PadState::default(), 300)
     }
 
@@ -700,7 +738,7 @@ impl Site {
         let lag = self.lag();
         let taken = (|| {
             let mut shots = vec![];
-            for (how, tag) in [(Nudge::Grip(0), 'a'), (Nudge::Up, 'b'), (Nudge::Down, 'c')] {
+            for (how, tag) in [(Nudge::Grip, 'a'), (Nudge::Up, 'b'), (Nudge::Down, 'c')] {
                 self.nudge(how, lag)?;
                 let (_, shot) = self.eye.now()?;
                 self.save(&format!("{name}-{tag}"), &shot);
@@ -829,11 +867,22 @@ impl Site {
     ///
     /// 悬在地面以上、几张画面都量不出偏航时不推杆也不停：没按住的预览可能落在低处，被角色
     /// 和底部界面挡住。偏航交给按住 ZL 之后的那一关——预览调到目标格（与角色同层或高一层，
-    /// 看得见）再量，超过 5° 不按放置键。悬在地面层时预览就在面前，量不出照旧停。
+    /// 看得见）再量，超过 10° 不按放置键。悬在地面层时预览就在面前，量不出照旧停。
     pub fn square_camera(&mut self, at: Cell, hang: Hang, safe: bool) -> Result<String, String> {
+        // 镜头本来就正的，一张就够：按住 ZL 之后还有一关，偏航超过 10° 不按放置键。
+        let (_, shot) = self.eye.after(monotonic_ms())?;
+        if self.trued
+            && shot.pouch_visible()
+            && shot.slot_lit(self.active_slot())
+            && let Ok((seen, _)) = bearing_in(&shot, at, hang, None)
+            && seen.yaw.abs() <= AIMED
+        {
+            return Ok(format!("镜头偏航 {:+.1}°（一张）；", seen.yaw));
+        }
         let first = match self.gaze(monotonic_ms(), at, hang)? {
             Ok(seen) => seen,
-            Err(why) if at.y > 0 && why.starts_with(BLIND) => {
+            // 已经转正过，又没人动镜头：预览一时看不清也不必停，按住 ZL 之后还要核对偏航。
+            Err(why) if (at.y > 0 || self.trued) && why.starts_with(BLIND) => {
                 return Ok(format!(
                     "{why}；悬在高处，没按住的预览可能被挡住，不校正，偏航留给按住 ZL 之后核对；"
                 ));
@@ -841,6 +890,7 @@ impl Site {
             Err(why) => return Err(why),
         };
         if first.0.abs() <= AIMED {
+            self.trued = true;
             return Ok(format!("镜头偏航 {:+.1}°；", first.0));
         }
         if first.0.abs() > START {
@@ -855,6 +905,7 @@ impl Site {
         if turned.is_err() {
             self.controlled = safe && !self.job.as_ref().is_some_and(Record::has_pending);
         }
+        self.trued = turned.is_ok();
         turned
     }
 
@@ -914,6 +965,13 @@ impl Site {
             spent += push.abs();
             let (now, body) = match self.gaze(end + lag, at, hang)? {
                 Ok(now) => now,
+                // 推之前只差一点，这一推又很轻：不会偏出去，留给按住 ZL 之后核对。
+                Err(why)
+                    if (seen.abs() <= AIMED + 3.0 || at.y > 0 && spent <= 24.0)
+                        && why.starts_with(BLIND) =>
+                {
+                    return Ok(Ok(format!("{said}，又推 {x}×{ms} 毫秒后量不出；")));
+                }
                 Err(why) => return Ok(Err(format!("{why}（{said}，又推 {x}×{ms} 毫秒）"))),
             };
             said += &format!("，推 {x}×{ms} 毫秒后 {now:+.1}°");
@@ -993,6 +1051,11 @@ impl Site {
                     self.flight_budget(climb_ms(sky.hang, 0, up) + 3000, true)?;
                     self.climb(sky.hang, 0, up)?;
                 }
+            }
+            // 从方块顶上起飞时降到底就贴着顶面，比平移过来悬停低半层，预览在画面上跟着偏高。
+            if from == 0 && sky.perched() {
+                self.flight_budget(3000, false)?;
+                self.lift(PERCH_MS)?;
             }
             let safe = sky.regain().is_ok();
             if rest
@@ -1138,13 +1201,7 @@ impl Site {
                     safe,
                 )?;
                 prep.push((zl, HOLD));
-                self.pad.begin(&prep)?;
-                self.eye.after(monotonic_ms() + delay.min(700))?;
-                let until = monotonic_ms() + delay.saturating_sub(700);
-                while monotonic_ms() < until {
-                    self.pad.check()?;
-                    self.eye.now()?;
-                }
+                self.raise(&prep, delay)?;
                 let button = PadState {
                     buttons: zl
                         .buttons
@@ -1164,16 +1221,51 @@ impl Site {
                         safe,
                     )?;
                 } else {
-                    // 只有账上的方块不算可疑的邻格。要避开的格子（花草、量到的障碍）不在此列：
+                    // 只有账上的方块不算可疑的邻格。要避开的格子（花草、量到的障碍）另外给：
                     // 预览被挤到那里时照样得停，不能盖在原有的东西上。
-                    said +=
-                        &self.execute_stamp(was.at, was.hang, &cells, &was.blocks, button, safe)?;
+                    // 还没按下放置键时，核对不过就松开、重新举起预览再看，最多三回。
+                    let (mut tries, mut notes) = (1, String::new());
+                    let done = loop {
+                        self.pressed = false;
+                        let place = Place {
+                            at: was.at,
+                            hang: was.hang,
+                            cells: &cells,
+                            solid: &was.blocks,
+                            avoid: &was.fixed,
+                        };
+                        let done = self.execute_stamp(place, button, safe);
+                        match done {
+                            Err(why) if !self.pressed && tries < 3 => {
+                                self.pad.check()?;
+                                notes += &format!("第 {tries} 次核对没过（{why}）；");
+                                tries += 1;
+                                self.pad.hold(PadState::default(), 400)?;
+                                self.raise(&prep, delay)?;
+                            }
+                            done => break done.map_err(|why| format!("{said}{notes}{why}"))?,
+                        }
+                    };
+                    said += &notes;
+                    said += &done;
                 }
                 *beat = Beat::default();
                 Ok(said)
             }
         }
     }
+    /// 按住 ZL 把预览调到目标层，等到画面上看得见。
+    fn raise(&mut self, prep: &[(PadState, u64)], delay: u64) -> Result<(), String> {
+        self.pad.begin(prep)?;
+        self.eye.after(monotonic_ms() + delay.min(700))?;
+        let until = monotonic_ms() + delay.saturating_sub(700);
+        while monotonic_ms() < until {
+            self.pad.check()?;
+            self.eye.now()?;
+        }
+        Ok(())
+    }
+
     /// 手持方块时换到第 `to` 格，方块一直拿在手里。经过的各格也是同种方块。
     ///
     /// 实机：松开 ZL 的同时按方向键会被吞掉，因此先歇一下；每按一次都看选中了哪格，没动才再按。
@@ -1281,15 +1373,28 @@ impl Site {
                     }
                 }
             }
-            let found = verdict(n, &views).copied();
+            let mut found = verdict(n, &views).copied();
+            // 照原高度看不出走了几格，高处再试途中高度漂了约三分之一层。
+            if found.is_none() && was.at.y >= HIGH {
+                let drifts =
+                    [-0.35, 0.35].map(|rise| drifted(was, dir, [from, to], &went.votes, 1.0, rise));
+                found = adrift(n, &views, drifts);
+            }
             let seen = found.unwrap_or(views[0]);
             if found.is_some() {
                 return Ok(format!("各格数的支持 {seen:.2?}（{went}）"));
             }
             // 上一下还没收势时推杆会被忽略。确实一动没动才再推一次。
             let [a, b] = body;
+            if n == 1
+                && !was.hand.square
+                && let Some(along) = went.shift.and_then(|shift| centred(dir, body, shift))
+            {
+                return Ok(format!("归到格心，横移了 {along} 像素（{went}）"));
+            }
             let still = |v: (i32, i32)| v.0.abs().max(v.1.abs()) <= 2;
-            let stuck = still((b.0 - a.0, b.1 - a.1)) && still(went.shift) && seen[0] > 0.5;
+            let stuck =
+                still((b.0 - a.0, b.1 - a.1)) && went.shift.is_some_and(still) && seen[0] > 0.5;
             if attempt == 1 || !stuck {
                 return Err(format!(
                     "应平移 {n} 格，画面不支持：各格数 {seen:.2?}（{went}）"
@@ -1298,6 +1403,18 @@ impl Site {
         }
         unreachable!("第二次必定返回")
     }
+}
+
+/// 起飞后头一次左右平移是归到下一格的格心，走的不是整一格（实机见过 0.6 格）。角色与背景合起来
+/// 朝 `dir` 横移了半格到一格半（走一格约 26 个缩略像素）、上下没怎么动就认，返回横移多少。
+fn centred(dir: Dir, [a, b]: [(i32, i32); 2], shift: (i32, i32)) -> Option<i32> {
+    let (x, y) = (b.0 - a.0 - shift.0, b.1 - a.1 - shift.1);
+    let along = match dir {
+        Dir::Right => x,
+        Dir::Left => -x,
+        Dir::Away | Dir::Toward => return None,
+    };
+    ((13..=39).contains(&along) && y.abs() <= 12).then_some(along)
 }
 
 /// 按住 ZL，把预览调高（负数为调低）几层。
@@ -1315,6 +1432,10 @@ fn tapping(taps: i32) -> Vec<(PadState, u64)> {
         .flat_map(|_| [(key, TAP), (zl, TAP)])
         .collect()
 }
+
+#[cfg(test)]
+#[path = "fly_tests.rs"]
+mod tests;
 
 #[test]
 fn repair_energy_after_prep() {

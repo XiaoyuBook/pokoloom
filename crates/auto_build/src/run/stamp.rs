@@ -359,6 +359,9 @@ struct Camera {
     start: f32,
     rate: Rate,
     lag: u64,
+    /// 画面上总是看不到最近的这么多推：标定的延迟比真实的短，读到的全是旧画面。按推数算，
+    /// 不按过了多久算，否则机器一慢，旧画面就等成了新画面。
+    stale: usize,
     /// 每一推的头这么多毫秒镜头不转。
     dead: u64,
     log: Played,
@@ -370,6 +373,7 @@ impl Camera {
             start,
             rate,
             lag,
+            stale: 0,
             dead: 0,
             log: Played::default(),
         }
@@ -384,12 +388,12 @@ impl Camera {
     /// 标着 `at` 时刻的画面上看得到的偏航；`None` 为主机里此刻真正的偏航。
     fn yaw(&self, at: Option<u64>) -> f32 {
         let (mut yaw, mut n) = (self.start, 0);
-        for &(pad, ms, end) in self.log.lock().unwrap().iter() {
-            if pad.right.x == 0 {
-                continue;
-            }
+        let log = self.log.lock().unwrap();
+        let pushes: Vec<_> = log.iter().filter(|p| p.0.right.x != 0).collect();
+        let shown = pushes.len().saturating_sub(self.stale);
+        for &&(pad, ms, end) in &pushes {
             n += 1;
-            if at.is_none_or(|at| at >= end + self.lag) {
+            if at.is_none_or(|at| n <= shown && at >= end + self.lag) {
                 let part = f32::from(pad.right.x) / f32::from(StickPosition::FULL);
                 yaw += (self.rate)(n) * part * ms.saturating_sub(self.dead) as f32;
             }
@@ -414,7 +418,8 @@ impl Camera {
             let yaw = camera.yaw(Some(stamp_frame()));
             let (zl, presses) = pad(board);
             // 放下之后预览被挤到新方块顶上，再点十字键的上它不动。
-            let up = if zl && presses == 0 {
+            // 画面是旧的，刚点的十字键也还看不到。
+            let up = if zl && presses == 0 && camera.stale == 0 {
                 lift(board).clamp(0, 1)
             } else {
                 0
@@ -537,16 +542,31 @@ fn repair_camera_is_measured_only_after_the_capture_delay() {
             assert!(end.abs() <= 5.0, "{start}° 延迟 {lag}：主机里停在 {end}°");
         });
     }
-    // 标定的延迟比真实的短（标错了）：每次读到的都是上一推之前的旧画面，量出的变化与推的
-    // 对不上。停下，不放；累计推杆有上限，镜头也没有被带出象限。
-    let camera = Camera::new(16.0, |_| 0.08, 3000);
-    camera.stamp(&Scene::default(), 400, |_, done, board| {
-        let why = done.err().unwrap().why;
-        assert!(why.contains("停止校正") || why.contains("偏航"), "{why}");
-        assert!(camera.pushes().1 <= 600.0);
-        assert!(camera.yaw(None).abs() < 45.0, "{}", camera.yaw(None));
-        assert_eq!(pad(board).1, 0);
-    });
+    // 标定的延迟比真实的短（标错了）：每次读到的都是最近一两推之前的旧画面。永远看不到转动的，
+    // 试探完就停；看得到前几推的，可能自以为转正了——但画面既然是旧的，按住 ZL 点十字键也看不到
+    // 预览跟着动，所以不管转成什么样，都不按放置键。
+    for (start, rate, stale) in [
+        (16.0, (|_| 0.08) as Rate, usize::MAX),
+        (16.0, |_| 0.08, 1),
+        (16.0, |_| 0.16, 2),
+    ] {
+        let camera = Camera {
+            stale,
+            ..Camera::new(start, rate, 400)
+        };
+        camera.stamp(&Scene::default(), 400, |_, done, board| {
+            let why = done.err().unwrap().why;
+            let name = format!("{start}° 看不到最近 {stale} 推：{why}");
+            assert_eq!(pad(board).1, 0, "{name}");
+            assert!(camera.pushes().1 <= 600.0, "{name}");
+            if stale == usize::MAX {
+                assert!(why.contains("镜头没有转"), "{name}");
+                assert!(camera.yaw(None).abs() < 45.0, "{name}");
+            } else {
+                assert!(why.contains("它不是预览"), "{name}");
+            }
+        });
+    }
 }
 
 /// 镜头本来就正：不推右摇杆，照常放下。
@@ -974,13 +994,13 @@ fn repair_a_preview_in_front_of_a_pillar_is_still_told_from_a_red_one() {
 
 /// 评审建议 1：悬在第 2 层时，松开 ZL 量偏航，没按住的预览落在低处，被挡住，量不出来。
 /// 原先就此停下，两层以上一块也放不了。现在不推杆、接着做：按住 ZL 后预览调到目标格再量，
-/// 偏航超过 5° 照样在按键前停。
+/// 偏航超过容差照样在按键前停。
 #[test]
 fn repair_high_up_a_hidden_loose_preview_does_not_stop_the_build() {
     let (at, target) = (cell(0, 2, 0), cell(0, 2, 1));
     // 目标格下面已经垫了两层；没按住的预览落在这一列后面的地面上。
     let wall = [cell(0, 0, 1), cell(0, 1, 1)];
-    for (name, yaw, fine) in [("镜头是正的", 0.0, true), ("镜头偏了 9°", 9.0, false)] {
+    for (name, yaw, fine) in [("镜头是正的", 0.0, true), ("镜头偏了 13°", 13.0, false)] {
         let scene = |more: Vec<(Cell, Voxel)>| Plain {
             rise: Hang::Over.height(2),
             voxels: wall.iter().map(|&c| block(c, CLAY)).chain(more).collect(),
@@ -1092,6 +1112,68 @@ fn skewing_the_camera_only_pushes_the_right_stick_sideways() {
     });
 }
 
+/// 到现在为止按住过几段 ZL。
+fn holds(board: &SimLink) -> usize {
+    board.with_device(|d| {
+        let (mut n, mut held) = (0, false);
+        for e in d.trace() {
+            let now = match e {
+                Observed::Pad(p) => p.keys[0] & 32 != 0,
+                Observed::Dual(c) => c.key == Some(input_port::sim::Key::Zl),
+                _ => continue,
+            };
+            n += usize::from(now && !held);
+            held = now;
+        }
+        n
+    })
+}
+
+/// 实机：旗子、走过的宝可梦挡了一下，按键前的核对头一回没过，重新举起预览再看就好了。
+/// 还没按过放置键时最多看三回；一直不过就一次也不按。按过放置键之后，认不出放没放下也绝不
+/// 再来一回。
+#[test]
+fn repair_the_check_before_the_press_is_tried_again_but_never_the_press() {
+    let before = Scene::default();
+    let hazy = Scene {
+        preview: vec![],
+        ..before.clone()
+    };
+    let after = placed(&before);
+    // 第几段按住 ZL 起看得见预览；按键之后画面变不变；应按几次放置键、按住几段。
+    for (clear_from, lands, presses, held) in [
+        (1, true, 1, 1),
+        (2, true, 1, 2),
+        (3, true, 1, 3),
+        (4, true, 0, 3),
+        (1, false, 1, 1),
+    ] {
+        let mut good = world(&before, if lands { &after } else { &before }, Hint::Place);
+        let blank = hazy.frame(Hint::Place);
+        let next = move |board: &SimLink| {
+            let (zl, done) = pad(board);
+            if zl && done == 0 && holds(board) < clear_from {
+                return blank.clone();
+            }
+            good(board)
+        };
+        with_site(next, |site, board, path| {
+            job(site, path);
+            let sky = Sky::new(Cells::new(), Cells::new(), AT).aligned();
+            let step = Fly::Stamp(sky.hand.size, sky.hand.tilt, 0);
+            let done = site.fly("build", sky, &[step], 0).map_err(|h| h.why);
+            let name = format!(
+                "第 {clear_from} 段起看得见，放得下 {lands}：{:?}",
+                done.as_ref().err()
+            );
+            assert_eq!(pad(board).1, presses, "{name}");
+            assert_eq!(holds(board), held, "{name}");
+            assert_eq!(done.is_ok(), lands && presses == 1, "{name}");
+            assert_eq!(site.job().unwrap().has_pending(), !lands, "{name}");
+        });
+    }
+}
+
 /// 一张静止的画面，供只需要一个现成工地的用例。
 fn still(scene: &Scene) -> impl FnMut(&SimLink) -> Arc<Vec<u8>> + Send + 'static {
     let frame = scene.bytes();
@@ -1105,7 +1187,7 @@ fn still(scene: &Scene) -> impl FnMut(&SimLink) -> Arc<Vec<u8>> + Send + 'static
 fn second_look_before_the_press_is_checked_like_the_first() {
     let good = Scene::default();
     with_site(still(&good), |site, _, _| {
-        let (solid, span) = (Cells::new(), Span::default());
+        let (solid, avoid, span) = (Cells::new(), Cells::new(), Span::default());
         let mut run = |second: &Scene| {
             // 头一张、调高一层之后的一张、调回来之后的一张。
             let mut next = feed_as_is(&[good.clone(), good.lifted(1), second.clone()]);
@@ -1115,6 +1197,7 @@ fn second_look_before_the_press_is_checked_like_the_first() {
                 hang: Hang::Over,
                 cells: &[TARGET],
                 solid: &solid,
+                avoid: &avoid,
             };
             site.foresee(place, &span, &mut next, &mut nudge)
                 .map(|_| ())
@@ -1193,14 +1276,15 @@ fn second_look_before_the_press_is_checked_like_the_first() {
         size: fit.size + size,
         ..fit.clone()
     };
-    for (yaw, dx, dy, size) in [(2, 8, -8, 0.06), (-2, -8, 8, -0.06), (0, 0, 0, 0.0)] {
+    // 实机上镜头轻轻晃、同一份淡预览两次量到的位置能差十几个像素（邻格相距八十以上）。
+    for (yaw, dx, dy, size) in [(5, 16, -16, 0.09), (-5, -16, 16, -0.09), (0, 0, 0, 0.0)] {
         assert!(wire::agree(&fit, &vary(yaw, dx, dy, size)));
     }
     for (yaw, dx, dy, size) in [
-        (3, 0, 0, 0.0),
-        (0, 9, 0, 0.0),
-        (0, 0, -9, 0.0),
-        (0, 0, 0, 0.09),
+        (6, 0, 0, 0.0),
+        (0, 17, 0, 0.0),
+        (0, 0, -17, 0.0),
+        (0, 0, 0, 0.11),
     ] {
         assert!(
             !wire::agree(&fit, &vary(yaw, dx, dy, size)),
@@ -1233,10 +1317,19 @@ fn landing_needs_two_agreeing_looks_in_a_row() {
             cells: &[TARGET],
             solid: &solid,
         };
+        let away = before.lifted(1).shot();
         let fit = stamp.preview(&last, &span).unwrap();
+        let follows = stamp.follows(&fit, &last, &away, &last, &span).unwrap();
+        let seen = Seen {
+            first: before.shot(),
+            away,
+            last,
+            fit,
+            follows,
+        };
         let mut run = |frames: &[&Scene]| {
             let frames: Vec<Scene> = frames.iter().map(|&s| s.clone()).collect();
-            site.witness(&stamp, &fit, &last, &span, &mut feed_as_is(&frames))
+            site.witness(&stamp, &seen, &span, &mut feed_as_is(&frames))
         };
         assert_eq!(run(&[&after, &after]).unwrap().0, [12]);
         // 只有一张看到了方块。
@@ -1271,9 +1364,10 @@ fn landing_needs_two_agreeing_looks_in_a_row() {
         };
         let err = run(&[&empty]).unwrap_err();
         assert!(err.contains("手持不明"), "{err}");
-        // 整个场面横着挪了几个像素：角色动了，按键前的位置不再作数。
+        // 整个场面横着挪了两个缩略像素：角色动了，按键前的位置不再作数。实机上放下一块后镜头
+        // 会轻轻挪不到一个缩略像素（8 像素），那么一点算没动。
         let slid = Scene {
-            slide: 8,
+            slide: 16,
             ..after.clone()
         };
         let err = run(&[&slid]).unwrap_err();

@@ -52,6 +52,12 @@ pub struct Site {
     /// 各格当前应有的数量。
     pub(crate) stacks: Vec<u32>,
     pub(crate) gather_home: bool,
+    /// 出发时站在已有方块的顶上：刚起飞就停机时不自动落回去。
+    pub(crate) perched: bool,
+    /// 这一趟已经完整量过并转正镜头：此后镜头不会自己转，每次放置前看一张就够。
+    pub(crate) trued: bool,
+    /// 这一次放置已经按下放置键：此后出错不得重试。
+    pub(crate) pressed: bool,
     /// 手里的方块取自第几格。
     active: usize,
     /// 本次开工以来转到过的朝向。
@@ -70,8 +76,8 @@ pub(crate) enum Nudge {
     Up,
     /// 点一下十字键的下：预览调低一层。
     Down,
-    /// 按住 ZL，并把预览调高几层。只供采集（`peek`）用。
-    Grip(i32),
+    /// 只按住 ZL。只供采集（`peek`）用。
+    Grip,
     /// 松开。
     Drop,
 }
@@ -93,16 +99,17 @@ pub(crate) struct Place<'a> {
     pub hang: crate::air::Hang,
     pub cells: &'a [Cell],
     pub solid: &'a BTreeSet<Cell>,
+    /// 要避开的格子：花草、量到的障碍。
+    pub avoid: &'a BTreeSet<Cell>,
 }
 
 /// 点一下十字键，以及点完之后的间隔，毫秒。
 const TAP: u64 = 80;
 /// 核对时按住 ZL 最多多久，毫秒。主线程掉队时会自己松开。
 const HELD: u64 = 6000;
-/// 放置前后两次核对最多多花的时间，毫秒：放置前调高、调回各等一次采集延迟；放置后收起
-/// 方块（按键、等手持格熄灭、再等一次采集延迟）、重新取出，另看三张画面。
+/// 放置前后两次核对多花的时间，毫秒：放置前调高、调回各等一次采集延迟；放置后多看几张画面。
 pub(crate) const fn proof_ms(delay: u64) -> u64 {
-    2 * (2 * TAP + delay) + (80 + delay + 500) + (250 + 700) + 3 * 500
+    2 * (2 * TAP + delay) + 3 * 500
 }
 
 /// 进度：第一个尚未确认完成的步骤，以及失败原因。
@@ -231,6 +238,9 @@ impl Site {
             controlled: false,
             open: false,
             gather_home: false,
+            perched: false,
+            trued: false,
+            pressed: false,
             log_dir,
             log,
             began: Instant::now(),
@@ -794,41 +804,51 @@ impl Site {
         {
             return Err(format!("两张前帧的预览不一致：{first}；{fit}"));
         }
-        let yaw = stamp.turn(s, span, &fit);
+        let yaw = if fit.faint {
+            0.0
+        } else {
+            stamp.turn(s, span, &fit)
+        };
         Ok((fit, yaw))
     }
     /// 飘浮放置一次。外观只是辅助，主要看时间上的因果：
     /// - 放置前：预览落在目标格（两张）；把预览调高一层它就离开目标格，调回来又回到原处——
     ///   只有预览会跟着这两下按键动；
-    /// - 放置后：目标格成了方块（两张），库存恰好少一块；把手里的方块收起来，预览没了，
-    ///   目标格里的东西还在，邻格也没有多出东西；然后重新取出方块。
+    /// - 放置后：连着两张里目标格既不像预览还在、也不像空着，库存恰好少一块；目标格正面全被
+    ///   身体挡住时，还要看到预览跳到了新方块的顶上。
     ///
     /// 任何一项对不上都停；放置前对不上时没有发放置键。调高、调回只在按住 ZL 时点十字键的
-    /// 上下，收起、取出只按 B 和 ZL：都不放置、不拆除、不切换模式。
+    /// 上下：不放置、不拆除、不切换模式。
     pub(crate) fn execute_stamp(
         &mut self,
-        at: Cell,
-        hang: crate::air::Hang,
-        cells: &[Cell],
-        solid: &BTreeSet<Cell>,
+        place: Place,
         button: PadState,
         safe: bool,
     ) -> Result<String, String> {
+        let Place {
+            at,
+            hang,
+            cells,
+            solid,
+            ..
+        } = place;
         let delay = self.memory.target.as_ref().ok_or("目标未标定")?.latency_ms;
         let wait = delay + 700;
-        let span = Span::default();
+        // 镜头刚转正、之后没人动过：只在这么小的偏航里找预览，免得凑出一个歪的。
+        let span = if self.trued {
+            Span {
+                yaw: 9,
+                ..Span::default()
+            }
+        } else {
+            Span::default()
+        };
         self.controlled = false;
         let mut next = |site: &mut Self| -> Result<Shot, String> {
             site.pad.check()?;
             Ok(site.eye.now()?.1)
         };
         let mut nudge = |site: &mut Self, how: Nudge| site.nudge(how, delay);
-        let place = Place {
-            at,
-            hang,
-            cells,
-            solid,
-        };
         let seen = self.foresee(place, &span, &mut next, &mut nudge)?;
         // 核对用掉了一截保持时间。ZL 还按着才续上：松开过的话预览已经回到起点层，不能再按。
         if !self.pad.holding_zl() {
@@ -849,6 +869,7 @@ impl Site {
             flight_points(wait + 6500 + proof_ms(delay) / 2, false),
             safe,
         )?;
+        self.pressed = true;
         self.checked_mark(false, cells, true)?;
         self.pad.hold(button, 80)?;
         self.pad.hold(PadState::default(), wait)?;
@@ -859,27 +880,19 @@ impl Site {
             cells,
             solid,
         };
-        let (count, detail) = self.witness(&stamp, &seen.fit, &seen.last, &span, &mut next)?;
-        let stays = self.recheck(&stamp, &seen, delay, &span, &mut next)?;
+        let (count, detail) = self.witness(&stamp, &seen, &span, &mut next)?;
         // 一次只放一格（多格在按键前就已拒绝），手持格恰好少一块。
         if cells.len() != 1 || self.stacks[self.active].checked_sub(1) != Some(count[self.active]) {
             return Err("放置未从手持格扣减".into());
         }
         self.confirmed(count)?;
-        // 核对时收起了方块，下一步还要拿着：取不出来就停，这一块已经记成放好了。
-        self.grip()?;
         Ok(format!(
             "放置前 {}，调高一层目标格变了 {:.0}%、上面一格变了 {:.0}%，调回后差 {:.0}%；\
-             放置后 {detail}，收起方块目标格只变 {:.0}%、预览原处没了 {:.0}%（别处 {} 个点），\
-             与空着时相比变了 {:.0}%",
+             放置后 {detail}",
             seen.fit,
             seen.follows.left * 100.0,
             seen.follows.came * 100.0,
-            seen.follows.back * 100.0,
-            stays.stirred * 100.0,
-            stays.left * 100.0,
-            stays.live,
-            stays.solid * 100.0
+            seen.follows.back * 100.0
         ))
     }
 
@@ -894,15 +907,7 @@ impl Site {
         let mut parts = match how {
             Nudge::Up => vec![(tap(PadButton::Up), TAP)],
             Nudge::Down => vec![(tap(PadButton::Down), TAP)],
-            Nudge::Grip(off) => {
-                let key = if off > 0 {
-                    PadButton::Up
-                } else {
-                    PadButton::Down
-                };
-                let taps = (0..off.abs()).flat_map(|_| [(tap(key), TAP), (zl, TAP)]);
-                [(zl, 300)].into_iter().chain(taps).collect()
-            }
+            Nudge::Grip => vec![(zl, 300)],
             Nudge::Drop => return self.pad.hold(PadState::default(), 150),
         };
         let until = monotonic_ms() + parts.iter().map(|p| p.1).sum::<u64>() + TAP + delay;
@@ -934,6 +939,7 @@ impl Site {
             hang,
             cells,
             solid,
+            avoid,
         } = place;
         let read = |site: &Self, s: &Shot, first: Option<&Fit>| -> Result<(Fit, f32), String> {
             let stamp = Stamp {
@@ -1001,7 +1007,7 @@ impl Site {
             solid,
         };
         for s in [&away, &last] {
-            if s.thumb().shift(&first.thumb()) != Some((0, 0)) {
+            if !s.thumb().still(&first.thumb()) {
                 return Err("核对预览时背景有位移或不可辨".into());
             }
         }
@@ -1015,7 +1021,7 @@ impl Site {
         }
         // 邻格里单看一张像是另有轮廓的，看它跟不跟着调高动：跟着动就是预览不止一格。
         let rivals: Vec<_> = a.rivals.iter().chain(&fit.rivals).cloned().collect();
-        stamp.alone(&a, &rivals, &first, &away, span)?;
+        stamp.alone(&a, &rivals, avoid, &first, &away, span)?;
         Ok(Seen {
             first,
             away,
@@ -1025,65 +1031,24 @@ impl Site {
         })
     }
 
-    /// 放置后的因果核对：拿着方块看一张，按 B 把方块收起来、等画面跟上再看一张。
-    /// 见 [`Stamp::stays`]。收起之后手里是空的，调用方核对完要重新取出。
-    ///
-    /// 只在手持格亮着时按 B：空手时 B 是解除变身。
-    fn recheck(
-        &mut self,
-        stamp: &Stamp,
-        seen: &Seen,
-        delay: u64,
-        span: &Span,
-        next: &mut dyn FnMut(&mut Self) -> Result<Shot, String>,
-    ) -> Result<wire::Stays, String> {
-        let slot = self.active_slot();
-        let before = seen.last.thumb();
-        let still = |s: &Shot| -> Result<(), String> {
-            if !s.pouch_visible() {
-                return Err("放置后核对时有对话或菜单".into());
-            }
-            if s.thumb().shift(&before) != Some((0, 0)) {
-                return Err("放置后核对时背景有位移或不可辨".into());
-            }
-            Ok(())
-        };
-        let held = next(self)?;
-        still(&held)?;
-        if !held.slot_lit(slot) {
-            return Err("放置后核对时手里没有方块".into());
-        }
-        // 只按一次 B：采集有延迟，看着旧画面再按一次，空手时就成了解除变身。
-        self.pad.check()?;
-        self.pad.hold(press(PadButton::B), 80)?;
-        self.until(delay + 1500, |s| s.pouch_visible() && !s.slot_lit(slot))?
-            .ok_or("放置后核对时方块没有收起来")?;
-        // 手持格熄灭和预览消失不一定在同一张画面上：再等几张。
-        let until = monotonic_ms() + 200;
-        while monotonic_ms() < until {
-            self.pad.check()?;
-            self.eye.now()?;
-        }
-        let stowed = next(self)?;
-        still(&stowed)?;
-        if stowed.slot_lit(slot) {
-            return Err("放置后核对时方块没有收起来".into());
-        }
-        stamp.stays(&seen.fit, [&seen.first, &seen.away], [&held, &stowed], span)
-    }
-
-    /// 放置后：扬尘要一会儿才散，最多看十二张画面，须连续两张都确认目标格成了方块、
-    /// 且两张的库存读数相同。中间有一张对不上就从头数。`last` 是按键前的最后一张。
+    /// 放置后：扬尘要一会儿才散，最多看十二张画面，须连续两张都确认目标格成了方块
+    /// （[`Stamp::landed`]、[`Stamp::took`]）、且两张的库存读数相同。中间有一张对不上就从头数。
     pub(crate) fn witness(
         &mut self,
         stamp: &Stamp,
-        fit: &Fit,
-        last: &Shot,
+        before: &Seen,
         span: &Span,
         next: &mut dyn FnMut(&mut Self) -> Result<Shot, String>,
     ) -> Result<(Vec<u32>, String), String> {
         let slot = self.active_slot();
-        let before = last.thumb();
+        let Seen {
+            first,
+            away,
+            last,
+            fit,
+            ..
+        } = before;
+        let thumb = last.thumb();
         let (mut seen, mut why) = (None::<(Vec<u32>, String)>, String::new());
         for _ in 0..12 {
             let s = next(self)?;
@@ -1091,19 +1056,27 @@ impl Site {
                 if !s.pouch_visible() || !s.slot_lit(slot) {
                     return Err("放置后手持不明".to_string());
                 }
-                if s.thumb().shift(&before) != Some((0, 0)) {
+                if !s.thumb().still(&thumb) {
                     return Err("放置后背景有位移或不可辨".into());
                 }
                 let r = stamp.landed(fit, last, &s, span)?;
+                let took = stamp.took(fit, [first, away, last], &s, span)?;
                 Ok((
                     self.counts(&s)?,
                     format!(
-                        "变了 {:.0}%，参照 {:.0}%，轮廓 {}/{}{}",
+                        "变了 {:.0}%，参照 {:.0}%，轮廓 {}/{}{}，靠近处与预览时相比变了 {:.0}%、\
+                         与空着时相比变了 {:.0}%{}",
                         r.changed * 100.0,
                         r.quiet * 100.0,
                         r.edges.traced,
                         r.edges.outline,
-                        r.doubt.map_or(String::new(), |why| format!("（{why}）"))
+                        r.doubt.map_or(String::new(), |why| format!("（{why}）")),
+                        took.filled * 100.0,
+                        took.solid * 100.0,
+                        took.hopped.map_or(String::new(), |up| format!(
+                            "，正面被身体挡住，预览跳到了上面一格（{:.0}%）",
+                            up * 100.0
+                        ))
                     ),
                 ))
             })();

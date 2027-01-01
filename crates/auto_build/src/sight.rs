@@ -123,6 +123,7 @@ impl Shot {
                     Ink::Dark => p.iter().all(|&v| v < 135) && spread(p) < 45,
                     Ink::White => p.iter().all(|&v| v > 205),
                     Ink::Pure => p.iter().all(|&v| v > 236),
+                    Ink::Plain => p.iter().all(|&v| v > 205) && spread(p) < 32,
                 });
             }
         }
@@ -165,6 +166,11 @@ impl Shot {
     /// 同一块区域里够亮的地方：笔画连同边缘都在内，背景偏亮时也会算进来。
     pub fn mode_seen(&self) -> Mask {
         self.mask(rect(MODE.0, MODE.1, MODE.2, MODE.3), Ink::White)
+    }
+
+    /// 同 [`Self::mode_seen`]，但只留不带颜色的亮处：晒亮的沙面够亮却偏黄。
+    fn mode_plain(&self) -> Mask {
+        self.mask(rect(MODE.0, MODE.1, MODE.2, MODE.3), Ink::Plain)
     }
 
     /// 解除变身确认框底部提问的那行白字。
@@ -507,6 +513,8 @@ enum Ink {
     White,
     /// 纯白。浅色沙面最亮约 230，按普通白字取会和字连成一片。
     Pure,
+    /// 够亮又不带颜色。
+    Plain,
 }
 
 /// 二值小图。
@@ -568,7 +576,9 @@ impl Mask {
             return None;
         }
         let (clean, damaged) = self.strip_border();
-        (!damaged).then(|| clean.ink())
+        // 图标的底边会伸进窗口里。清掉它以后剩下的还够写一个数字，就交给打分去认。
+        let ink = clean.ink();
+        (!damaged || ink >= 30).then_some(ink)
     }
 
     fn strip_border(&self) -> (Self, bool) {
@@ -878,10 +888,14 @@ impl Memory {
     /// 大片发白。实机上这三个比例是：普通放置 0.98 以上、0.98 以上、0.36 以下；
     /// 替换模式下普通放置的两个字只亮 0.39；没按住 ZL 时前一段只亮 0.42。
     pub(crate) fn places(&self, shot: &Shot) -> bool {
-        let seen = shot.mode_seen();
-        let (lead, word) = (seen.columns(0, MODE_WORD), seen.columns(MODE_WORD, MODE.2));
         self.modes().is_ok_and(|(same, place, replace)| {
-            same.lettering_in(&lead) && place.lettering_in(&word) && replace.lit_in(&word).0 < 0.6
+            [shot.mode_seen(), shot.mode_plain()].iter().any(|seen| {
+                let lead = seen.columns(0, MODE_WORD);
+                let word = seen.columns(MODE_WORD, MODE.2);
+                same.lettering_in(&lead)
+                    && place.lettering_in(&word)
+                    && replace.lit_in(&word).0 < 0.6
+            })
         })
     }
     /// 学过的解除变身确认框样本。旧版样本取的是选框周围的一片画面，大半是背景，换个地方就
@@ -1288,32 +1302,64 @@ impl Thumb {
         ((x0 + 8 + fine.1, y0 + 7 + fine.2), sure)
     }
 
+    /// 左上角会弹出写着地名的横幅，钉在屏幕上，出没与镜头无关。
+    fn banner(x: i32, y: i32) -> bool {
+        x < 65 && (14..39).contains(&y)
+    }
+
+    /// 地面部分有没有纹理：一片纯色上量不出位移。横幅上的字不算，它不跟着背景走。
+    fn textured(&self) -> bool {
+        let seen = |&(i, _): &(usize, &f32)| !Self::banner((i % TW) as i32, (i / TW) as i32);
+        let p: Vec<f32> = self.0[..TW * 108]
+            .iter()
+            .enumerate()
+            .filter(seen)
+            .map(|(_, &v)| v)
+            .collect();
+        let avg = p.iter().sum::<f32>() / p.len() as f32;
+        p.iter().map(|v| (v - avg).powi(2)).sum::<f32>() >= 64. * p.len() as f32
+    }
+
+    /// 假定背景从 `earlier` 到本图平移了 `(dx, dy)`，两张平均差多少（千分之一级灰度）。单点误差
+    /// 封顶，横幅那一块不看。
+    fn cost(&self, earlier: &Self, dx: i32, dy: i32, step: usize) -> i64 {
+        let (mut sum, mut n) = (0.0f32, 0u32);
+        for y in (8..108).step_by(step) {
+            for x in (8..TW as i32 - 8).step_by(step) {
+                let (px, py) = (x - dx, y - dy);
+                if (0..TW as i32).contains(&px)
+                    && (0..108).contains(&py)
+                    && !Self::banner(x, y)
+                    && !Self::banner(px, py)
+                {
+                    let now = self.0[y as usize * TW + x as usize];
+                    let then = earlier.0[py as usize * TW + px as usize];
+                    sum += (now - then).abs().min(25.0);
+                    n += 1;
+                }
+            }
+        }
+        (sum / n.max(1) as f32 * 1000.0) as i64
+    }
+
+    /// 镜头没动。放置的前后画面里本来就会多出、少掉东西，[`Self::shift`] 常说不准；这里只问
+    /// “原地不动”是不是与最好的解一样好。实机上放下一块后镜头会轻轻挪不到一个缩略像素，
+    /// 一个像素以内都算没动。
+    pub fn still(&self, earlier: &Self) -> bool {
+        let around = |r: i32| (-r..=r).flat_map(move |y| (-r..=r).map(move |x| (x, y)));
+        let cost = |(x, y)| self.cost(earlier, x, y, 3);
+        let stay = around(1).map(cost).min().unwrap_or(i64::MAX);
+        self.textured() && earlier.textured() && around(12).all(|d| stay <= cost(d) + 150)
+    }
+
     /// 从 `earlier` 到本图，背景整体平移了多少缩略像素。镜头跟着角色走，因此走一格背景会移约 25。
     ///
     /// 逐点比较并给单点误差封顶，伙伴、烟尘等局部变化影响不了整体。
     pub fn shift(&self, earlier: &Self) -> Option<(i32, i32)> {
-        for t in [self, earlier] {
-            let p = &t.0[..TW * 108];
-            let avg = p.iter().sum::<f32>() / p.len() as f32;
-            if p.iter().map(|v| (v - avg).powi(2)).sum::<f32>() < 64. * p.len() as f32 {
-                return None;
-            }
+        if !self.textured() || !earlier.textured() {
+            return None;
         }
-        let cost = |dx: i32, dy: i32, step: usize| {
-            let (mut sum, mut n) = (0.0f32, 0u32);
-            for y in (8..108).step_by(step) {
-                for x in (8..TW as i32 - 8).step_by(step) {
-                    let (px, py) = (x - dx, y - dy);
-                    if (0..TW as i32).contains(&px) && (0..108).contains(&py) {
-                        let now = self.0[y as usize * TW + x as usize];
-                        let then = earlier.0[py as usize * TW + px as usize];
-                        sum += (now - then).abs().min(25.0);
-                        n += 1;
-                    }
-                }
-            }
-            (sum / n.max(1) as f32 * 1000.0) as i64
-        };
+        let cost = |dx: i32, dy: i32, step: usize| self.cost(earlier, dx, dy, step);
         let score = |x: i32, y: i32| (cost(x, y, 3), x.abs() + y.abs(), x.abs(), y.abs(), x, y);
         let mut scores = Vec::new();
         for y in (-34..=34).step_by(2) {
