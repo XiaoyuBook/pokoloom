@@ -56,7 +56,7 @@ function act(
   if (e.ctrlKey || e.metaKey) {
     if (key === "z") return e.shiftKey ? session.redo() : session.undo();
     if (key === "y") return session.redo();
-    if (key === "a" && session.state.plot) return session.selectVisible();
+    if (key === "a" && session.state.plot && !session.state.building) return session.selectVisible();
     return false;
   }
   if (e.altKey) return false;
@@ -82,6 +82,17 @@ function act(
   if (!plot) {
     const drive = inView && ARROWS[key];
     return drive ? view?.drive(drive, true) : false;
+  }
+  if (session.state.building) {
+    // 整栋落位时只挪那栋建筑：单块的工具、快捷栏、旋转、吸取、删除和换层都不响应，免得动到规划。
+    if (key === "h") return view?.focus();
+    if (!inView) return false;
+    // 确认不了也算用掉了这个键。
+    if (key === "enter" || key === " ") return void session.confirmBuilding();
+    if (!view) return false;
+    const { right, down } = view.screenAxes();
+    const step = { arrowright: right, arrowleft: back(right), arrowdown: down, arrowup: back(down) }[key];
+    return step ? session.nudge(step) : false;
   }
   if (Object.hasOwn(TOOLS, key)) return session.setTool(TOOLS[key as keyof typeof TOOLS]);
   if (/^[1-9]$/.test(key)) {
@@ -110,7 +121,6 @@ function act(
     }
   }
   if (!inView) return false;
-  if ((key === "enter" || key === " ") && session.state.building) return session.confirmBuilding();
   if (key === "enter" || key === " ") return confirmAtCursor(session);
   if (!view) return false;
   const { right, down } = view.screenAxes();

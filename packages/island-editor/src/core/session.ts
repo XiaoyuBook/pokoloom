@@ -24,6 +24,7 @@ import {
   type Building,
   BuildingError,
   type PlacementCheck,
+  type PlacementQuote,
   checkPlacement,
   readBuilding,
   writePlacement,
@@ -51,6 +52,16 @@ export interface Notice {
 }
 
 /**
+ * 施工规划对一个落位的答复。“可以放”只看它：占地检查通过只是必要条件，飘浮施工在占地外悬停的
+ * 地方被挡住时，只有规划判得出。
+ * `unasked` 还没问（刚挪过，或占地有问题不必问）；`none` 这个宿主没有施工规划可问。
+ */
+export type PlanVerdict =
+  | { readonly state: "unasked" | "asking" | "none" }
+  | { readonly state: "ok"; readonly quote: PlacementQuote }
+  | { readonly state: "refused"; readonly reason: string };
+
+/**
  * 正在整栋落位的一张蓝图。它是计划之外的一条独立数据：不进 `plan`，不改蓝图，也不进撤销记录。
  */
 export interface Placing {
@@ -58,8 +69,11 @@ export interface Placing {
   /** 占地最西、最北一格的岛坐标，总是整数。 */
   readonly east: number;
   readonly south: number;
+  /** 占地检查：拖动时立刻标出问题。没有问题不等于可以放。 */
   readonly check: PlacementCheck;
-  /** 占地没有问题、并且用户点了确认。挪动以后要重新确认。 */
+  /** 施工规划对这个位置的答复。挪动以后作废。 */
+  readonly verdict: PlanVerdict;
+  /** 施工规划说能搭、并且用户点了确认。挪动以后要重新确认。 */
   readonly confirmed: boolean;
   /** 画出来用的，都是编辑器坐标。 */
   readonly shape: {
@@ -334,8 +348,10 @@ export class EditorSession {
    */
   setLand(land: object | null): void {
     const frame = frameOf(land);
+    const changed = frame !== (this.#land?.frame ?? null);
     this.#land = frame && { frame, terrain: this.#state.plan.terrain };
-    if (!frame && this.#state.building) this.#set({ building: null });
+    // 换了岛数据：正在落位的那一栋是照旧数据检查、确认的，收起来重新放。
+    if (changed && this.#state.building) this.#set({ building: null });
   }
   /** 现在能不能整栋落位。 */
   get land(): LandFrame | null {
@@ -343,10 +359,11 @@ export class EditorSession {
   }
 
   /**
-   * 把一张蓝图当成整体放到岛上，先停在第一处放得下的地方，没有就停在眼前。
+   * 把一张蓝图当成整体放到岛上。`at` 是施工规划选的初始位置（最西、最北一格）；没有给时先停在
+   * 占地检查通过的第一处，再没有就停在眼前。无论停在哪里，都要等施工规划核对过才算可以放。
    * 蓝图超限或规划器不收时抛出 `BuildingError`，什么都不变。
    */
-  startBuilding(source: string): void {
+  startBuilding(source: string, fit: { readonly east: number; readonly south: number } | null = null): void {
     const frame = this.land;
     if (!frame) throw new BuildingError("整栋落位要先打开自己的岛数据：只有自己量过的地面才能施工");
     const building = readBuilding(source);
@@ -358,7 +375,8 @@ export class EditorSession {
       seen.x - min.x + ((seen.width - building.width) >> 1),
       seen.z - min.z + ((seen.depth - building.depth) >> 1),
     );
-    const at = firstFit(building, frame) ?? near;
+    const given = fit && Number.isSafeInteger(fit.east) && Number.isSafeInteger(fit.south) ? fit : null;
+    const at = given ?? firstFit(building, frame) ?? near;
     this.#set({
       building: this.#placed(building, at.east, at.south, false),
       corner: null,
@@ -387,13 +405,43 @@ export class EditorSession {
     const at = frame.toIsland(Math.floor(x) - min.x, Math.floor(z) - min.z);
     this.moveBuilding(at.east, at.south);
   }
-  /** 占地没有问题时确认落位。有问题时不确认，并说出第一条原因。 */
+  /**
+   * 记下施工规划对 `of` 这个位置的答复。建筑已经挪走时不记，返回 false。
+   */
+  judgeBuilding(of: Placing, verdict: PlanVerdict): boolean {
+    const placing = this.#state.building;
+    const same = placing && placing.building === of.building && placing.east === of.east && placing.south === of.south;
+    if (!placing || !same) return false;
+    this.#set({ building: { ...placing, verdict, confirmed: placing.confirmed && verdict.state === "ok" } });
+    return true;
+  }
+  /** 给施工规划看的落位。占地有问题时没有；它还不是确认过的落位，不能拿去导出。 */
+  draftPlacement(): string | null {
+    const placing = this.#state.building;
+    if (!placing || placing.check.issues.length > 0 || placing.check.ground === null) return null;
+    const { building, east, south, check } = placing;
+    return writePlacement(building, { east, south, ground: check.ground! });
+  }
+  /**
+   * 确认落位。占地没有问题、并且施工规划说能搭时才确认；否则不确认，并说出原因。
+   */
   confirmBuilding(): boolean {
     const placing = this.#state.building;
     if (!placing) return false;
     const [issue] = placing.check.issues;
-    if (issue || placing.check.ground === null) {
-      this.#fail(`这里不能落位：${issue?.message ?? "出发格没有量过"}`);
+    const { verdict } = placing;
+    const why =
+      issue || placing.check.ground === null
+        ? (issue?.message ?? "出发格没有量过")
+        : verdict.state === "refused"
+          ? verdict.reason
+          : verdict.state === "none"
+            ? "这里没有施工规划可问，能不能搭没有核对过；请在桌面软件里落位"
+            : verdict.state !== "ok"
+              ? "施工规划还没有核对完，稍等一下"
+              : null;
+    if (why !== null) {
+      this.#fail(`这里不能落位：${why}`);
       return false;
     }
     if (!placing.confirmed) this.#set({ building: { ...placing, confirmed: true }, notice: null });
@@ -435,6 +483,7 @@ export class EditorSession {
       east,
       south,
       check,
+      verdict: { state: "unasked" },
       confirmed,
       shape: {
         footprint: { min: vec(corner.x, level, corner.z), size: vec(building.width, building.tall, building.depth) },
@@ -955,7 +1004,10 @@ export function planOn(catalog: Catalog, { size, terrain }: Field, limits = DEFA
   return new Plan(catalog, bounds, [], terrain.origin ?? undefined, limits, terrain);
 }
 
-/** 量过的场地里第一处放得下的地方，从最北一排的最东头找起。场地太大时只找前面一部分。 */
+/**
+ * 量过的场地里占地检查通过的第一处，从最北一排的最东头找起。场地太大时只找前面一部分。
+ * 只在宿主没有让施工规划选位置时用；它通过的地方规划未必能搭。
+ */
 function firstFit(building: Building, frame: LandFrame): { east: number; south: number } | null {
   let tries = 4096;
   for (const site of frame.ground.sites) {

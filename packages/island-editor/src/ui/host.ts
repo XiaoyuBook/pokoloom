@@ -13,16 +13,25 @@ export interface EditorHost {
 /** 施工规划算出来的计划，或者它不肯算的原因。 */
 export type PlacementAnswer = PlacementQuote | { readonly refused: string };
 
+/** 选好的一张蓝图。`at` 是施工规划给它选的初始位置（占地最西、最北一格），没有选时不给。 */
+export interface PickedBuilding {
+  readonly source: string;
+  readonly at?: { readonly east: number; readonly south: number } | null;
+}
+
 /**
  * 整栋落位要宿主做的事。取消时返回 null / false。
- * 没有 `check` 和 `quote` 的宿主（例如浏览器里的演示页）只能拖动、检查占地和导出，出不了施工计划。
+ *
+ * “这里可以放”以 `quote` 的答复为准：建筑每停到一处占地没问题的地方，编辑器就拿那里的落位来问，
+ * 答复是计划才算可以放、才能确认和导出。没有 `quote` 的宿主（例如浏览器里的演示页）只能拖动
+ * 和看占地检查，确认不了，也导不出落位。
  */
 export interface PlacingHost {
   /** 选一张要整栋落位的蓝图。 */
-  openBuilding(): Promise<string | null>;
+  openBuilding(): Promise<PickedBuilding | null>;
   /** 让施工规划看看这张蓝图搭不搭得了。搭不了时返回原因。 */
   check?(blueprint: string): Promise<string | null>;
-  /** 落位确认以后算施工计划。只做计算，不连任何设备。 */
+  /** 让施工规划算这个落位的计划；放不下、够不到时给出原因。只做计算，不连任何设备。 */
   quote?(placement: string): Promise<PlacementAnswer>;
   savePlacement(json: string): Promise<boolean>;
 }
@@ -62,9 +71,12 @@ export const browserHost: EditorHost = {
   },
 };
 
-/** 浏览器里的整栋落位：用文件框选蓝图，落位存成下载的文件。没有施工规划可问。 */
+/** 浏览器里的整栋落位：用文件框选蓝图。没有施工规划可问，所以只能拖动和看占地检查，确认不了。 */
 export const browserPlacing: PlacingHost = {
-  openBuilding: () => browserHost.openBlueprint(),
+  async openBuilding() {
+    const source = await browserHost.openBlueprint();
+    return source === null ? null : { source };
+  },
   async savePlacement(json) {
     download(json, "placement.json");
     return true;

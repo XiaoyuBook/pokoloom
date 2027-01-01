@@ -1,10 +1,10 @@
-import { useEffect, useState } from "react";
-import { type EditorSession, type PhaseFigures, type Placing as Placed, messageOf } from "../core";
-import type { PlacementAnswer, PlacingHost } from "./host";
+import { useEffect } from "react";
+import { type EditorSession, type PhaseFigures, messageOf } from "../core";
+import type { PlacingHost } from "./host";
 import { useSession } from "./useSession";
 
-/** 施工规划的答复：还在算、算出来了、不肯算，或者这个宿主没有施工规划可问。 */
-type Plan = "asking" | "none" | PlacementAnswer;
+/** 建筑停下多久以后去问施工规划。拖动途中一格一格经过的位置不问。 */
+const ASK_AFTER_MS = 200;
 
 const minutes = (seconds: number) =>
   seconds < 60 ? `${seconds} 秒` : `${Math.floor(seconds / 60)} 分 ${seconds % 60} 秒`;
@@ -22,8 +22,8 @@ function Figures({ name, steps, blocks, seconds, energy }: PhaseFigures & { name
 }
 
 /**
- * 整栋落位：选一张蓝图，整栋拖到岛上，占地没有问题就确认，确认后给出施工计划并可以导出。
- * 只算不做：不发送任何设备输入。
+ * 整栋落位：选一张蓝图，整栋拖到岛上。占地检查立刻标出问题；占地没问题的地方再问施工规划，
+ * 它算得出计划才算“可以放”，这时才能确认和导出。只算不做：不发送任何设备输入。
  */
 export function Placing({
   session,
@@ -38,23 +38,29 @@ export function Placing({
   const placing = useSession(session, (s) => s.building);
   // 换了地形以后，能不能落位要重新看。
   useSession(session, (s) => s.plan.terrain);
-  const [plan, setPlan] = useState<{ readonly of: Placed; readonly answer: Plan } | null>(null);
-  const confirmed = placing?.confirmed ? placing : null;
 
-  // 确认以后问一次施工规划。挪动、取消以后，旧的答复作废。
+  // 每停到一处占地没问题的地方，问一次施工规划。挪走以后，迟到的答复不作数。
   useEffect(() => {
-    if (!confirmed) return setPlan(null);
-    if (!host.quote) return setPlan({ of: confirmed, answer: "none" });
-    let stale = false;
-    setPlan({ of: confirmed, answer: "asking" });
-    host.quote(session.exportPlacement()).then(
-      (answer) => stale || setPlan({ of: confirmed, answer }),
-      (cause: unknown) => stale || setPlan({ of: confirmed, answer: { refused: messageOf(cause) } }),
-    );
-    return () => {
-      stale = true;
-    };
-  }, [confirmed, host, session]);
+    if (!placing || placing.verdict.state !== "unasked" || placing.check.issues.length > 0) return;
+    const { quote } = host;
+    if (!quote) {
+      session.judgeBuilding(placing, { state: "none" });
+      return;
+    }
+    const timer = setTimeout(() => {
+      const draft = session.draftPlacement();
+      if (draft === null || !session.judgeBuilding(placing, { state: "asking" })) return;
+      quote(draft).then(
+        (answer) =>
+          session.judgeBuilding(
+            placing,
+            "refused" in answer ? { state: "refused", reason: answer.refused } : { state: "ok", quote: answer },
+          ),
+        (cause: unknown) => session.judgeBuilding(placing, { state: "refused", reason: messageOf(cause) }),
+      );
+    }, ASK_AFTER_MS);
+    return () => clearTimeout(timer);
+  }, [placing, host, session]);
 
   const run = async (label: string, action: () => Promise<unknown>) => {
     try {
@@ -65,12 +71,12 @@ export function Placing({
   };
   const open = () =>
     run("整栋落位", async () => {
-      const source = await host.openBuilding();
-      if (source === null) return;
+      const picked = await host.openBuilding();
+      if (picked === null) return;
       // 先让施工规划看一眼：它搭不了的蓝图不必拖。
-      const refused = await host.check?.(source);
+      const refused = await host.check?.(picked.source);
       if (refused) throw new Error(refused);
-      session.startBuilding(source);
+      session.startBuilding(picked.source, picked.at ?? null);
       onFocusView();
     });
   const save = () => run("导出落位", () => host.savePlacement(session.exportPlacement()));
@@ -91,13 +97,10 @@ export function Placing({
     );
   }
 
-  const { building, east, south, check } = placing;
-  const answer = plan?.of === placing ? plan.answer : null;
-  // 施工规划不肯算的，也算没有落成。
-  const refused = typeof answer === "object" && answer !== null && "refused" in answer ? answer.refused : null;
-  const quote = typeof answer === "object" && answer !== null && "build" in answer ? answer : null;
+  const { building, east, south, check, verdict, confirmed } = placing;
+  const clear = check.issues.length === 0;
   return (
-    <section className="pl-placing pl-letter" aria-label="整栋落位" data-edge="right">
+    <section className="pl-placing pl-letter" aria-label="整栋落位" data-edge="right" data-verdict={verdict.state}>
       <div className="pl-fold">
         <h3>整栋落位</h3>
         <p>
@@ -108,7 +111,7 @@ export function Placing({
           {check.ground !== null && `，地面高 ${check.ground}`}
         </p>
         <p className="pl-muted">拖着建筑挪动，或用方向键一格一格挪；松手停在整格上。</p>
-        {check.issues.length > 0 ? (
+        {!clear && (
           <div role="alert">
             <strong>这里不能落位，标着红色斜线的是出问题的格：</strong>
             <ul>
@@ -119,40 +122,48 @@ export function Placing({
               ))}
             </ul>
           </div>
-        ) : (
-          <p role="status">{confirmed ? "已确认落位。" : "这里可以放：占地都量过、空着、一样高。"}</p>
         )}
-        {answer === "asking" && <p role="status">正在算施工计划……</p>}
-        {answer === "none" && <p className="pl-muted">施工计划要在桌面软件里算；这里可以先导出落位。</p>}
-        {refused !== null && (
+        {clear && (verdict.state === "unasked" || verdict.state === "asking") && (
+          <p role="status">占地都量过、空着、一样高。正在问施工规划这里能不能搭……</p>
+        )}
+        {clear && verdict.state === "none" && (
+          <p role="status">
+            占地都量过、空着、一样高。能不能搭还要施工规划核对，这里没有施工规划可问，所以确认不了；请在桌面软件里落位。
+          </p>
+        )}
+        {clear && verdict.state === "refused" && (
           <div role="alert">
-            <strong>施工规划不接受这个落位：</strong>
-            {refused}
+            <strong>这里不能落位，施工规划搭不了：</strong>
+            {verdict.reason}
+            <p className="pl-muted">占地本身没有问题时，多半是施工要悬停的旁边一格被挡住了，换个位置试试。</p>
           </div>
         )}
-        {quote && (
-          <table className="pl-quote">
-            <caption>施工计划（只是估算，没有发送任何操作）</caption>
-            <thead>
-              <tr>
-                <th scope="col" />
-                <th scope="col">步骤</th>
-                <th scope="col">方块</th>
-                <th scope="col">预计用时</th>
-                <th scope="col">预计能量</th>
-              </tr>
-            </thead>
-            <tbody>
-              <Figures name="搭建" {...quote.build} />
-              <Figures name="拆除" {...quote.demolish} />
-            </tbody>
-          </table>
+        {clear && verdict.state === "ok" && (
+          <>
+            <p role="status">{confirmed ? "已确认落位。" : "这里可以放：施工规划核对过，算得出计划。"}</p>
+            <table className="pl-quote">
+              <caption>施工计划（只是估算，没有发送任何操作）</caption>
+              <thead>
+                <tr>
+                  <th scope="col" />
+                  <th scope="col">步骤</th>
+                  <th scope="col">方块</th>
+                  <th scope="col">预计用时</th>
+                  <th scope="col">预计能量</th>
+                </tr>
+              </thead>
+              <tbody>
+                <Figures name="搭建" {...verdict.quote.build} />
+                <Figures name="拆除" {...verdict.quote.demolish} />
+              </tbody>
+            </table>
+          </>
         )}
         <div className="pl-new-actions">
           <button
             type="button"
             className="pl-stamp pl-flat"
-            disabled={check.issues.length > 0 || placing.confirmed}
+            disabled={!clear || verdict.state !== "ok" || confirmed}
             onClick={() => {
               session.confirmBuilding();
               onFocusView();
@@ -163,7 +174,7 @@ export function Placing({
           <button
             type="button"
             className="pl-stamp pl-flat"
-            disabled={!placing.confirmed || refused !== null || answer === "asking"}
+            disabled={!confirmed}
             title="存成落位文件：蓝图、岛坐标和朝向"
             onClick={() => void save()}
           >

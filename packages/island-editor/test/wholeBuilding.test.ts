@@ -2,6 +2,7 @@
 import HOUSE from "../../../examples/blueprint_house_5x5x5.json?raw";
 import MINE from "../../../examples/island_field_test_site.json?raw";
 import PLACED from "../../../examples/placement_house_on_test_site.json?raw";
+import STEP from "./fixtures/placement-island-step.json?raw";
 import * as fc from "fast-check";
 import { afterEach, describe, expect, it } from "vitest";
 import { BuildingError, EditorSession, type Vec3, readIslandMap, vec } from "../src/core";
@@ -17,6 +18,13 @@ const start = () => {
   return session;
 };
 const placed = (session: EditorSession) => session.state.building!;
+/** 施工规划对示例落位的答复。 */
+const QUOTE = {
+  build: { steps: 49, blocks: 87, seconds: 60, energy: 13 },
+  demolish: { steps: 121, blocks: 87, seconds: 154, energy: 52 },
+};
+/** 施工规划说这里能搭。 */
+const approve = (session: EditorSession) => session.judgeBuilding(placed(session), { state: "ok", quote: QUOTE });
 const cover = (boxes: readonly { min: Vec3; size: Vec3 }[], { x, y, z }: Vec3) =>
   boxes.some(
     ({ min, size }) =>
@@ -145,6 +153,7 @@ describe("整栋落位", () => {
     const session = start();
     session.moveBuilding(-11, 46);
     expect(() => session.exportPlacement()).toThrow(/还没有确认/);
+    expect(approve(session)).toBe(true);
     expect(session.confirmBuilding()).toBe(true);
     expect(placed(session).confirmed).toBe(true);
     expect(session.exportPlacement()).toBe(PLACED);
@@ -152,8 +161,100 @@ describe("整栋落位", () => {
     expect(placed(session).building.source).toBe(HOUSE);
     expect(session.state.plan.pieces.size).toBe(0);
     session.nudge(vec(-1, 0, 0));
-    expect(placed(session)).toMatchObject({ east: -12, confirmed: false });
+    expect(placed(session)).toMatchObject({ east: -12, confirmed: false, verdict: { state: "unasked" } });
     expect(() => session.exportPlacement()).toThrow(/还没有确认/);
+  });
+
+  it("必改 1：占地没问题也要施工规划说能搭，才算可以放、才能确认", () => {
+    const session = start();
+    // 评审的反例：东 -10 南 44 占地都量过、空着、一样高，飘浮施工却够不到。
+    session.moveBuilding(-10, 44);
+    expect(placed(session)).toMatchObject({ check: { issues: [] }, verdict: { state: "unasked" } });
+    // 还没问、正在问、没有施工规划可问，都不能确认。
+    expect(session.confirmBuilding()).toBe(false);
+    expect(session.state.notice!.text).toMatch(/施工规划还没有核对/);
+    session.judgeBuilding(placed(session), { state: "asking" });
+    expect(session.confirmBuilding()).toBe(false);
+    session.judgeBuilding(placed(session), { state: "none" });
+    expect(session.confirmBuilding()).toBe(false);
+    expect(session.state.notice!.text).toMatch(/没有施工规划/);
+    // 规划不肯：说出它的原因。
+    session.judgeBuilding(placed(session), { state: "refused", reason: "没有找到飘浮可行的搭建顺序" });
+    expect(session.confirmBuilding()).toBe(false);
+    expect(session.state.notice).toEqual({ tone: "error", text: "这里不能落位：没有找到飘浮可行的搭建顺序" });
+    expect(placed(session).confirmed).toBe(false);
+    expect(() => session.exportPlacement()).toThrow(/还没有确认/);
+    // 给规划看的草稿随时有，但它不是确认过的落位。
+    expect(JSON.parse(session.draftPlacement()!).at).toEqual({ east: -10, south: 44, ground: 4 });
+
+    // 挪到规划说行的地方才能确认；答复只对问的那个位置有效。
+    const asked = placed(session);
+    session.moveBuilding(-11, 46);
+    expect(session.judgeBuilding(asked, { state: "ok", quote: QUOTE })).toBe(false);
+    expect(placed(session).verdict).toEqual({ state: "unasked" });
+    expect(session.confirmBuilding()).toBe(false);
+    expect(approve(session)).toBe(true);
+    expect(session.confirmBuilding()).toBe(true);
+    // 占地有问题的位置没有草稿，规划说行也不算。
+    session.moveBuilding(-15, 46);
+    expect(session.draftPlacement()).toBeNull();
+    approve(session);
+    expect(session.confirmBuilding()).toBe(false);
+    expect(session.state.notice!.text).toMatch(/有东西占着|没有量过/);
+  });
+
+  it("必改 1：初始位置可以由施工规划给；没给时先停在占地没问题的第一处，仍要规划核对", () => {
+    const session = EditorSession.field(sampleCatalog, land);
+    session.startBuilding(HOUSE, { east: -11, south: 45 });
+    expect(placed(session)).toMatchObject({ east: -11, south: 45, verdict: { state: "unasked" }, confirmed: false });
+    session.startBuilding(HOUSE);
+    expect(placed(session)).toMatchObject({ east: -10, south: 44, check: { issues: [] }, verdict: { state: "unasked" } });
+    expect(session.confirmBuilding()).toBe(false);
+  });
+
+  it("建议 4：换了岛数据，正在落位的建筑收起，不带着旧的检查和确认", () => {
+    const session = start();
+    session.moveBuilding(-11, 46);
+    approve(session);
+    session.confirmBuilding();
+    session.setLand(readIslandMap(MINE));
+    expect(session.state.building).toBeNull();
+    expect(session.land).not.toBeNull();
+    // 同一份再设一次不算换。
+    session.startBuilding(HOUSE);
+    session.setLand(session.land);
+    expect(session.state.building).not.toBeNull();
+  });
+
+  it("建议 2：东西不对称的蓝图画出来是翻过来的，施工的 x = 0 在最东边", () => {
+    const small = readIslandMap(STEP);
+    const session = EditorSession.field(sampleCatalog, small);
+    // 3 宽 2 深，第二层只在施工 (0, 0) 有一块；蓝图的外框不从零开始。
+    const lopsided = JSON.parse(solid(3, 2, 2));
+    const cube = (x: number, y: number, z: number, w: number, h: number, d: number) => ({
+      min: { width_x: x, height_y: y, depth_z: z },
+      size: { width_x: w, height_y: h, depth_z: d },
+    });
+    lopsided.bounds = cube(10, 2, 7, 3, 2, 2);
+    lopsided.fills = [
+      { ...lopsided.fills[0], bounds: cube(10, 2, 7, 3, 1, 2) },
+      { ...lopsided.fills[0], bounds: cube(10, 3, 8, 1, 1, 1) },
+    ];
+    session.startBuilding(JSON.stringify(lopsided), { east: 15, south: 9 });
+    const { shape, check } = placed(session);
+    expect(check).toEqual({ start: { east: 17, south: 8 }, ground: 4, issues: [] });
+    const level = 4 + small.lift;
+    const at = (east: number, south: number, up: number) => {
+      const { x, z } = small.toEditor(east, south);
+      return vec(x, level + up, z);
+    };
+    // 第一层铺满东 15 到 17、南 9 到 10；第二层那一块在最东、最北的东 17 南 9。
+    expect(shape.boxes).toEqual([
+      { min: at(15, 9, 0), size: vec(3, 1, 2) },
+      { min: at(17, 9, 1), size: vec(1, 1, 1) },
+    ]);
+    expect(shape.footprint).toEqual({ min: at(15, 9, 0), size: vec(3, 2, 2) });
+    expect(shape.start.min).toEqual(at(17, 8, 0));
   });
 
   it("只有带着自己核实过的岛数据的地才能整栋落位", () => {

@@ -5,7 +5,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import HOUSE from "../../../examples/blueprint_house_5x5x5.json?raw";
 import MINE from "../../../examples/island_field_test_site.json?raw";
 import PLACED from "../../../examples/placement_house_on_test_site.json?raw";
-import { EditorSession, IslandEditor, type PlacingHost, readIslandMap } from "../src";
+import { EditorSession, IslandEditor, type PlacementAnswer, type PlacingHost, readIslandMap } from "../src";
+import sweep from "./fixtures/placement-sweep.json";
 import { sampleCatalog } from "./helpers";
 
 // jsdom 没有 WebGL：面板、键盘和导出不靠三维画面也要能用。
@@ -16,6 +17,16 @@ const QUOTE = {
   build: { steps: 49, blocks: 87, seconds: 60, energy: 13 },
   demolish: { steps: 121, blocks: 87, seconds: 154, energy: 52 },
 };
+/** 施工规划对示例房子在这个位置怎么说，照 crates/auto_build 生成的那张表。 */
+const verdictAt = (east: number, south: number): string =>
+  sweep.rows[south - sweep.north]?.[east - sweep.west] ?? "s";
+/** 照那张表答复的施工规划。 */
+async function planner(placement: string): Promise<PlacementAnswer> {
+  const { at } = JSON.parse(placement) as { at: { east: number; south: number } };
+  const verdict = verdictAt(at.east, at.south);
+  if (verdict === "o") return QUOTE;
+  return { refused: verdict === "p" ? "没有找到飘浮可行的搭建顺序" : `放不下（${verdict}）` };
+}
 
 let session: EditorSession;
 let container: HTMLElement;
@@ -29,7 +40,20 @@ const button = (name: string) =>
 const click = (name: string) => act(async () => button(name)!.click());
 const panel = () => container.querySelector<HTMLElement>("section.pl-placing");
 const alerts = () => [...(panel()?.querySelectorAll("[role=alert]") ?? [])].map((a) => a.textContent);
-const move = (east: number, south: number) => act(async () => session.moveBuilding(east, south));
+const status = () => panel()?.querySelector("[role=status]")?.textContent ?? null;
+/** 建筑停下一会儿，编辑器去问施工规划，等答复回来。 */
+const settle = () => act(async () => void (await new Promise((done) => setTimeout(done, 260))));
+const move = async (east: number, south: number) => {
+  await act(async () => session.moveBuilding(east, south));
+  await settle();
+};
+const press = (key: string) =>
+  act(async () => {
+    const view = container.querySelector<HTMLElement>(".pl-viewport")!;
+    const event = new KeyboardEvent("keydown", { key, bubbles: true, cancelable: true });
+    view.dispatchEvent(event);
+    return event.defaultPrevented;
+  });
 
 beforeEach(async () => {
   vi.stubGlobal("IS_REACT_ACT_ENVIRONMENT", true);
@@ -37,9 +61,9 @@ beforeEach(async () => {
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
   session = EditorSession.field(sampleCatalog, land);
   host = {
-    openBuilding: vi.fn(async () => HOUSE),
+    openBuilding: vi.fn(async () => ({ source: HOUSE, at: sweep.first_fit })),
     check: vi.fn(async () => null),
-    quote: vi.fn(async () => QUOTE),
+    quote: vi.fn(planner),
     savePlacement: vi.fn(async () => true),
   };
   container = document.body.appendChild(document.createElement("div"));
@@ -53,20 +77,23 @@ afterEach(async () => {
 });
 
 describe("整栋落位的面板", () => {
-  it("选一张蓝图，放好并确认，就显示步骤数、方块数、预计用时和能量，再导出落位", async () => {
+  it("选一张蓝图，停在规划选的位置；规划算得出计划才说可以放，确认后导出落位", async () => {
     expect(panel()).toBeNull();
     await click("整栋落位");
     expect(host.check).toHaveBeenCalledWith(HOUSE);
     expect(panel()!.textContent).toContain("5×5×5，87 块");
+    // 初始位置是施工规划选的，不是编辑器自己挑的。
+    expect(session.state.building).toMatchObject({ east: -11, south: 45 });
+    // 还没问到之前不说可以放，也不能确认。
+    expect(status()).toMatch(/正在问施工规划/);
+    expect(button("确认落位")!.disabled).toBe(true);
+    await settle();
+    expect(status()).toBe("这里可以放：施工规划核对过，算得出计划。");
+
     await move(-11, 46);
     expect(panel()!.querySelector("[data-part=at]")!.textContent).toBe("最西最北一格：东 -11，南 46，地面高 4");
     expect(alerts()).toEqual([]);
-    // 没确认之前不问施工计划，也不能导出。
-    expect(host.quote).not.toHaveBeenCalled();
-    expect(button("导出落位")!.disabled).toBe(true);
-
-    await click("确认落位");
-    expect(host.quote).toHaveBeenCalledExactlyOnceWith(PLACED);
+    expect(host.quote).toHaveBeenLastCalledWith(PLACED);
     const rows = [...panel()!.querySelectorAll("tbody tr")].map((row) =>
       [...row.children].map((cell) => cell.textContent),
     );
@@ -77,7 +104,12 @@ describe("整栋落位的面板", () => {
     // 原始的秒数也看得到。
     expect(panel()!.querySelector("tbody td[title]")!.getAttribute("title")).toBe("60 秒");
     expect(panel()!.textContent).toContain("没有发送任何操作");
+    // 没确认之前不能导出。
+    expect(button("导出落位")!.disabled).toBe(true);
 
+    await click("确认落位");
+    expect(status()).toBe("已确认落位。");
+    expect(panel()!.querySelectorAll("tbody tr")).toHaveLength(2);
     await click("导出落位");
     expect(host.savePlacement).toHaveBeenCalledExactlyOnceWith(PLACED);
     // 规划和蓝图都没动。
@@ -85,45 +117,109 @@ describe("整栋落位的面板", () => {
     expect(session.state.dirty).toBe(false);
   });
 
-  it("占地有问题时写出原因，不能确认；挪到好地方再确认，旧的计划作废重算", async () => {
+  it("必改 1：占地没问题、飘浮施工却够不到的地方，不说可以放，不能确认也不能导出", async () => {
+    // 宿主没有给初始位置：编辑器先停在占地检查通过的第一处，正是评审的反例东 -10 南 44。
+    host.openBuilding.mockResolvedValue({ source: HOUSE });
     await click("整栋落位");
+    expect(session.state.building).toMatchObject({ east: -10, south: 44, check: { issues: [] } });
+    await settle();
+    expect(panel()!.dataset.verdict).toBe("refused");
+    expect(alerts().join()).toMatch(/这里不能落位，施工规划搭不了：没有找到飘浮可行的搭建顺序/);
+    expect(status()).toBeNull();
+    expect(panel()!.textContent).not.toContain("可以放");
+    expect(panel()!.querySelector("table")).toBeNull();
+    expect(button("确认落位")!.disabled).toBe(true);
+    expect(button("导出落位")!.disabled).toBe(true);
+    // 键盘上按回车也确认不了，但这个键算用掉了。
+    expect(await press("Enter")).toBe(true);
+    expect(session.state.building!.confirmed).toBe(false);
+    expect(host.savePlacement).not.toHaveBeenCalled();
+  });
+
+  it("必改 1：示例场地上每一处占地检查通过的位置，界面说可以放的恰好是规划能出计划的", async () => {
+    await click("整栋落位");
+    const shown: string[] = [];
+    for (let r = 0; r < sweep.rows.length; r++) {
+      for (let i = 0; i < sweep.rows[r]!.length; i++) {
+        const [east, south] = [sweep.west + i, sweep.north + r];
+        await act(async () => session.moveBuilding(east, south));
+        if (session.state.building!.check.issues.length > 0) {
+          // 占地有问题的不去问规划，当场就不能确认。
+          expect(button("确认落位")!.disabled, `东 ${east} 南 ${south}`).toBe(true);
+          expect(verdictAt(east, south), `东 ${east} 南 ${south}`).not.toMatch(/[op]/);
+          continue;
+        }
+        await settle();
+        const says = panel()!.textContent!.includes("这里可以放");
+        const confirmable = !button("确认落位")!.disabled;
+        expect([says, confirmable], `东 ${east} 南 ${south}`).toEqual(Array(2).fill(verdictAt(east, south) === "o"));
+        shown.push(`${east},${south}:${says ? "可以放" : "不能放"}`);
+      }
+    }
+    expect(shown).toEqual([
+      "-12,44:不能放",
+      "-11,44:不能放",
+      "-10,44:不能放",
+      "-12,45:可以放",
+      "-11,45:可以放",
+      "-12,46:可以放",
+      "-11,46:可以放",
+      "-14,48:不能放",
+      "-14,49:可以放",
+    ]);
+  });
+
+  it("占地有问题时写出原因，不问规划，不能确认；Esc 收起", async () => {
+    await click("整栋落位");
+    await settle();
+    host.quote.mockClear();
     await move(-15, 46);
     expect(alerts().join()).toMatch(/这里不能落位.*有东西占着/);
     expect(panel()!.querySelectorAll("[data-issue]")).toHaveLength(2);
     expect(button("确认落位")!.disabled).toBe(true);
-    // 键盘上按回车也确认不了。
-    const view = container.querySelector<HTMLElement>(".pl-viewport")!;
-    await act(async () => {
-      view.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
-    });
-    expect(session.state.building!.confirmed).toBe(false);
     expect(host.quote).not.toHaveBeenCalled();
+    await press("Enter");
+    expect(session.state.building!.confirmed).toBe(false);
 
     await move(-11, 46);
-    await act(async () => {
-      view.dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
-    });
+    await press("Enter");
     expect(session.state.building!.confirmed).toBe(true);
-    expect(panel()!.querySelectorAll("tbody tr")).toHaveLength(2);
-    // Esc 收起正在落位的建筑，入口按钮回来。
-    await act(async () => {
-      view.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true }));
-    });
+    await press("Escape");
     expect(panel()).toBeNull();
     expect(button("整栋落位")).toBeDefined();
   });
 
-  it("挪动以后原来的施工计划不再显示", async () => {
+  it("挪动以后原来的答复和确认都作废，停下来再问一次；途中经过的位置不问", async () => {
     await click("整栋落位");
     await move(-11, 46);
     await click("确认落位");
-    expect(panel()!.querySelector("table")).not.toBeNull();
-    await move(-12, 46);
+    host.quote.mockClear();
+    // 一口气挪过三格，只问停下的那一格。
+    await act(async () => {
+      session.moveBuilding(-12, 46);
+      session.moveBuilding(-12, 45);
+      session.moveBuilding(-11, 45);
+    });
+    expect(session.state.building).toMatchObject({ confirmed: false, verdict: { state: "unasked" } });
     expect(panel()!.querySelector("table")).toBeNull();
     expect(button("导出落位")!.disabled).toBe(true);
-    await click("确认落位");
-    expect(host.quote).toHaveBeenCalledTimes(2);
-    expect(host.quote.mock.calls[1]![0]).toContain('"east": -12');
+    await settle();
+    expect(host.quote).toHaveBeenCalledTimes(1);
+    expect(host.quote.mock.calls[0]![0]).toContain('"south": 45');
+    expect(status()).toMatch(/这里可以放/);
+  });
+
+  it("迟到的答复不算到别的位置上", async () => {
+    let answer!: (value: PlacementAnswer) => void;
+    host.quote.mockImplementationOnce(() => new Promise((resolve) => (answer = resolve)));
+    await click("整栋落位");
+    await settle();
+    expect(panel()!.dataset.verdict).toBe("asking");
+    // 答复还没回来就挪到了够不到的地方。
+    await move(-10, 44);
+    await act(async () => answer(QUOTE));
+    expect(panel()!.dataset.verdict).toBe("refused");
+    expect(button("确认落位")!.disabled).toBe(true);
   });
 
   it("施工规划不收的蓝图，落位前就拒绝", async () => {
@@ -133,7 +229,8 @@ describe("整栋落位的面板", () => {
     expect(session.state.notice).toEqual({ tone: "error", text: "整栋落位失败：第 1 层分成了不相连的几块" });
     // 编辑器自己看得出来的超限，不必问施工规划也拒绝。
     host.check.mockResolvedValue(null);
-    host.openBuilding.mockResolvedValue(HOUSE.replace('"width_x": 5,\n      "height_y": 5', '"width_x": 129,\n      "height_y": 5'));
+    const wide = HOUSE.replace('"width_x": 5,\n      "height_y": 5', '"width_x": 129,\n      "height_y": 5');
+    host.openBuilding.mockResolvedValue({ source: wide });
     await click("整栋落位");
     expect(session.state.building).toBeNull();
     expect(session.state.notice!.text).toMatch(/超出施工上限/);
@@ -144,30 +241,49 @@ describe("整栋落位的面板", () => {
     expect([session.state.building, session.state.notice]).toEqual([null, null]);
   });
 
-  it("施工规划不接受确认过的落位时写出它的原因，不能导出", async () => {
-    host.quote.mockResolvedValue({ refused: "场地 (3,3) 前后矛盾，先裁定再导出" });
-    await click("整栋落位");
-    await move(-11, 46);
-    await click("确认落位");
-    expect(alerts()).toEqual(["施工规划不接受这个落位：场地 (3,3) 前后矛盾，先裁定再导出"]);
-    expect(panel()!.querySelector("table")).toBeNull();
-    expect(button("导出落位")!.disabled).toBe(true);
-    // 问不到也一样。
+  it("问不到施工规划时当作不能放，写出原因", async () => {
     host.quote.mockRejectedValue(new Error("连不上"));
-    await move(-12, 46);
-    await click("确认落位");
-    expect(alerts()).toEqual(["施工规划不接受这个落位：连不上"]);
+    await click("整栋落位");
+    await settle();
+    expect(alerts()).toEqual([
+      expect.stringMatching(/^这里不能落位，施工规划搭不了：连不上/),
+    ]);
+    expect(button("确认落位")!.disabled).toBe(true);
   });
 
-  it("没有施工规划可问的宿主：照样拖动、检查和导出，并说明计划要到桌面软件里算", async () => {
+  it("必改 1：没有施工规划可问的宿主只能拖动和看占地检查，确认不了，也导不出落位", async () => {
     const { openBuilding, savePlacement } = host;
     await mount({ openBuilding, savePlacement });
     await click("整栋落位");
     await move(-11, 46);
-    await click("确认落位");
-    expect(panel()!.textContent).toContain("施工计划要在桌面软件里算");
-    await click("导出落位");
-    expect(savePlacement).toHaveBeenCalledExactlyOnceWith(PLACED);
+    expect(panel()!.dataset.verdict).toBe("none");
+    expect(status()).toMatch(/这里没有施工规划可问，所以确认不了/);
+    expect(panel()!.textContent).not.toContain("这里可以放");
+    expect(button("确认落位")!.disabled).toBe(true);
+    expect(button("导出落位")!.disabled).toBe(true);
+    await press("Enter");
+    expect(session.state.building!.confirmed).toBe(false);
+    expect(session.state.notice!.text).toMatch(/没有施工规划可问/);
+    expect(() => session.exportPlacement()).toThrow(/还没有确认/);
+    expect(savePlacement).not.toHaveBeenCalled();
+  });
+
+  it("建议 4：落位时单块的快捷键不响应，不动规划也不弹提示", async () => {
+    await click("整栋落位");
+    await settle();
+    const before = { ...session.state };
+    for (const key of ["r", "c", "x", "g", "v", "b", "2", "Delete", "PageUp", "]"]) {
+      expect(await press(key), key).toBe(false);
+    }
+    expect(session.state).toMatchObject({
+      tool: before.tool,
+      placeableId: before.placeableId,
+      rotation: before.rotation,
+      layer: before.layer,
+      notice: null,
+    });
+    expect(session.state.building).toBe(before.building);
+    expect(session.state.plan.pieces.size).toBe(0);
   });
 
   it("没有自己的岛数据，或者宿主不提供时，没有这个入口", async () => {
