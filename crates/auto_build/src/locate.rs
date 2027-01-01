@@ -168,10 +168,19 @@ pub fn overhead(
     let &(best, height) = all.first().ok_or("看不到可比对的泥路和草地")?;
     let no = |why: String| Err(format!("高处最像场地 {:?}，但{why}", best.cell));
     let rate = best.right / best.seen;
-    if best.seen < BARE || best.path < PATH {
+    // 与一路记账的格相差不到一格，两头互相印证，各放宽一样：报过的房子挡住地面时，看得见十几格
+    // 也行（搭到四层时实机剩 14 到 33 格）；成数照“人已给出”的标准。差得多就是要推翻记账，
+    // 一样也不放宽：看得见的少时，隔着几格的地方也能凑得很像。
+    let beside = apart(best.cell, near) <= 1;
+    let (least, fit) = if beside {
+        (enough(scene), AGREED)
+    } else {
+        (BARE, ROUGH)
+    };
+    if best.seen < least || best.path < PATH {
         return no(format!("能比对的地面太少：{:.0} 格", best.seen));
     }
-    if best.gap < GAP || rate < ROUGH {
+    if best.gap < GAP || rate < fit {
         return no(format!("只有 {:.0}% 对得上", rate * 100.0));
     }
     // 前后相邻的一格不算对手，其余任何一格、任何高度都要明显不如它；同 [`lead`]，偏着凑的分不算。
@@ -187,6 +196,16 @@ pub fn overhead(
         )),
         _ => Ok((best, height)),
     }
+}
+
+/// 两格前后左右一共差几格。
+pub(crate) fn apart(a: Column, b: Column) -> i32 {
+    (a.0 - b.0).abs() + (a.1 - b.1).abs()
+}
+
+/// 至少看得见多少格地面才认：场上有报过的方块时，少些也正常。
+pub(crate) fn enough(scene: &Scene) -> f32 {
+    if scene.blocks.is_empty() { BARE } else { SEEN }
 }
 
 /// 画面能不能拿来认格，能则给出角色中心。
@@ -216,8 +235,7 @@ pub fn lead(all: &[Match]) -> Option<(f32, Column)> {
 
 /// 从比对结果判断够不够格认定。
 pub fn judge(scene: &Scene, all: &[Match]) -> Result<Match, String> {
-    let seen = if scene.blocks.is_empty() { BARE } else { SEEN };
-    let best = trust(scene.field, all, (seen, RIGHT))?;
+    let best = trust(scene.field, all, (enough(scene), RIGHT))?;
     match lead(all).filter(|l| l.0 < LEAD) {
         Some((by, (x, z))) => Err(format!(
             "最像场地 {:?}，但 ({x},{z}) 也差不多，只差 {by:.1} 格",
@@ -225,6 +243,18 @@ pub fn judge(scene: &Scene, all: &[Match]) -> Result<Match, String> {
         )),
         None => Ok(best),
     }
+}
+
+/// 降到底后的核对：先照 [`judge`] 认；房子的影子盖住一片地面、只差成数不够时，认出的格与
+/// 事先算好的 `near` 相差不超过 `slack` 格，成数就照“人已给出”的标准。其余条件一样不少。
+pub fn recheck(scene: &Scene, all: &[Match], near: Column, slack: i32) -> Result<Match, String> {
+    judge(scene, all).or_else(|why| {
+        trust(scene.field, all, (enough(scene), AGREED))
+            .ok()
+            .filter(|m| apart(m.cell, near) <= slack)
+            .filter(|_| lead(all).is_none_or(|l| l.0 >= LEAD))
+            .ok_or(why)
+    })
 }
 
 /// 核对人给的格子。画面最像的就是这一格才放行，不必明显胜过别的格。
@@ -260,6 +290,80 @@ fn trust(field: &Field, all: &[Match], (seen, least): (f32, f32)) -> Result<Matc
     }
 }
 
+/// 要比对的各点，相对角色所在的格。
+fn spots() -> Vec<[f32; 3]> {
+    (NEAR..=DEEP)
+        .flat_map(|z| (-WIDE..=WIDE).map(move |x| (x, z)))
+        .flat_map(|(x, z)| {
+            DOTS.iter()
+                .flat_map(move |b| DOTS.iter().map(move |a| [x as f32 + a, 0.0, z as f32 + b]))
+        })
+        .collect()
+}
+
+/// 缩略画面里这一点没被随身栏、能力盘和角色自己挡住时，它的下标。
+fn clear(body: (i32, i32), u: f32, v: f32) -> Option<usize> {
+    let (u, v) = (u.floor() as i32, v.floor() as i32);
+    let screen = (1..239).contains(&u) && (1..106).contains(&v) && !(u > 188 && v > 98);
+    let me = (u - body.0).abs() <= 17 && (-13..=10).contains(&(v - body.1));
+    (screen && !me).then_some((v * 240 + u) as usize)
+}
+
+/// 场地上各处高低最多差几格。
+fn tallest(scene: &Scene) -> f32 {
+    let layers = scene.blocks.iter().map(|c| c.y + 1);
+    let hand = scene
+        .ghosts
+        .iter()
+        .map(|c| c.y + 1 + scene.height.round() as i32);
+    layers
+        .chain(hand)
+        .chain([scene.field.steep(), 2])
+        .max()
+        .unwrap_or(2) as f32
+}
+
+/// 站在 `cell` 时，各点该看到什么：泥路、草地，或看不见、不知道。
+fn ground(
+    scene: &Scene,
+    cell: Column,
+    spots: &[[f32; 3]],
+    eye: [f32; 3],
+    top: f32,
+) -> Vec<Option<bool>> {
+    let common = scene.field.common_height();
+    let base = scene.field.soil(cell).map_or(common, |s| s.0);
+    spots
+        .iter()
+        .map(|s| {
+            let at = (cell.0 + s[0].round() as i32, cell.1 + s[2].round() as i32);
+            let (h, path) = scene.field.soil(at)?;
+            (h == base && !scene.field.taken(at) && !hidden(scene, cell, base, *s, eye, top))
+                .then_some(path)
+        })
+        .collect()
+}
+
+/// 站稳后角色中心在缩略画面里通常在哪里。
+const SEAT: (i32, i32) = (120, 65);
+
+/// 站在 `cell` 时能比对的地面有几格、其中泥路几格。用来事先挑一处认得出的落脚格。
+pub fn outlook(scene: &Scene, cell: Column) -> (f32, f32) {
+    let Some(b) = EYE.lands(SEAT, EYE.above) else {
+        return (0.0, 0.0);
+    };
+    let up = EYE.above + EYE.waist + scene.height;
+    let spots = spots();
+    let want = ground(scene, cell, &spots, [-b[0], up, -b[1]], tallest(scene));
+    let seen = spots.iter().zip(want).filter_map(|(s, path)| {
+        let [u, v] = EYE.shows([s[0] + b[0], up, s[2] + b[1]])?;
+        clear(SEAT, u, v).and(path)
+    });
+    let (all, path) = seen.fold((0, 0), |(n, p), path| (n + 1, p + i32::from(path)));
+    let each = (DOTS.len() * DOTS.len()) as f32;
+    (all as f32 / each, path as f32 / each)
+}
+
 /// 各候选格与画面的比对结果，从最像到最不像。
 fn rank(shot: &Shot, body: (i32, i32), scene: &Scene, near: Option<(Column, i32)>) -> Vec<Match> {
     let tint = shot.tint();
@@ -267,20 +371,8 @@ fn rank(shot: &Shot, body: (i32, i32), scene: &Scene, near: Option<(Column, i32)
         return Vec::new();
     };
     let up = EYE.above + EYE.waist + scene.height;
-    let clear = |u: f32, v: f32| {
-        let (u, v) = (u.floor() as i32, v.floor() as i32);
-        let screen = (1..239).contains(&u) && (1..106).contains(&v) && !(u > 188 && v > 98);
-        let me = (u - body.0).abs() <= 17 && (-13..=10).contains(&(v - body.1));
-        (screen && !me).then(|| tint[(v * 240 + u) as usize])
-    };
     // 各种偏差下，相对角色的每一点是什么颜色。
-    let spots: Vec<[f32; 3]> = (NEAR..=DEEP)
-        .flat_map(|z| (-WIDE..=WIDE).map(move |x| (x, z)))
-        .flat_map(|(x, z)| {
-            DOTS.iter()
-                .flat_map(move |b| DOTS.iter().map(move |a| [x as f32 + a, 0.0, z as f32 + b]))
-        })
-        .collect();
+    let spots = spots();
     let leans: Vec<(f32, f32)> = (-LEAN..=LEAN)
         .flat_map(|z| (-LEAN..=LEAN).map(move |x| (x as f32 * 0.1, z as f32 * 0.1)))
         .collect();
@@ -291,42 +383,19 @@ fn rank(shot: &Shot, body: (i32, i32), scene: &Scene, near: Option<(Column, i32)
                 .iter()
                 .map(|s| {
                     let [u, v] = EYE.shows([s[0] + b[0] - dx, up, s[2] + b[1] - dz])?;
-                    clear(u, v)
+                    clear(body, u, v).map(|i| tint[i])
                 })
                 .collect()
         })
         .collect();
     let eye = [-b[0], up, -b[1]];
-    let common = scene.field.common_height();
-    let layers = scene.blocks.iter().map(|c| c.y + 1);
-    let hand = scene
-        .ghosts
-        .iter()
-        .map(|c| c.y + 1 + scene.height.round() as i32);
-    // 场地上各处高低最多差几格。
-    let top = layers
-        .chain(hand)
-        .chain([scene.field.steep(), 2])
-        .max()
-        .unwrap_or(2) as f32;
+    let top = tallest(scene);
     let mut all: Vec<Match> = scene
         .field
         .around(BEYOND)
         .filter(|c| near.is_none_or(|(n, reach)| (c.0 - n.0).abs().max((c.1 - n.1).abs()) <= reach))
         .filter_map(|cell| {
-            let base = scene.field.soil(cell).map_or(common, |s| s.0);
-            // 这个候选格该在各点看到什么：泥路、草地，或看不见、不知道。
-            let want: Vec<Option<bool>> = spots
-                .iter()
-                .map(|s| {
-                    let at = (cell.0 + s[0].round() as i32, cell.1 + s[2].round() as i32);
-                    let (h, path) = scene.field.soil(at)?;
-                    (h == base
-                        && !scene.field.taken(at)
-                        && !hidden(scene, cell, base, *s, eye, top))
-                    .then_some(path)
-                })
-                .collect();
+            let want = ground(scene, cell, &spots, eye, top);
             let fits: Vec<Match> = leans
                 .iter()
                 .zip(&looks)

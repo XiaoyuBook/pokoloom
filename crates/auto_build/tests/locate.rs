@@ -2,134 +2,15 @@
 
 use auto_build::{
     field::Field,
-    locate::{Match, Scene, confirm, judge, look},
+    locate::{Match, Scene, confirm, judge, look, outlook, overhead, recheck},
     plan::{Cell, Column},
     sight::{HEIGHT, Shot, WIDTH},
 };
-use serde_json::Value;
-use std::collections::{BTreeMap, BTreeSet};
-use vision_ops::pixel::RgbaImage;
+use std::collections::BTreeSet;
 
-const SITE: &str = include_str!("../../../examples/field_test_site.json");
-
-/// 画面的样子。镜头数字照实机标定的抄一份，不引用被测代码，免得两边一起错。
-#[derive(Clone)]
-struct View {
-    /// 角色站在哪里，可以不在整格上。
-    at: (f32, f32),
-    /// 角色中心在画面里的位置，1080p 像素。
-    body: (f32, f32),
-    pitch: f32,
-    blocks: BTreeSet<Cell>,
-    path: [u8; 3],
-    grass: [u8; 3],
-    pouch: bool,
-    /// 帽兜的颜色。
-    hood: [u8; 3],
-}
-
-impl View {
-    fn at(x: f32, z: f32) -> Self {
-        Self {
-            at: (x, z),
-            body: (960.0, 520.0),
-            pitch: 0.75,
-            blocks: BTreeSet::new(),
-            path: [240, 210, 150],
-            grass: [130, 210, 60],
-            pouch: true,
-            hood: [215, 185, 225],
-        }
-    }
-
-    fn draw(&self, soil: &dyn Fn(Column) -> Option<bool>) -> Shot {
-        let (focus, above, waist) = (1288.0, 3.935, 0.484);
-        let (sin, cos) = self.pitch.sin_cos();
-        // 画面上一点朝哪边看：右、下、深。
-        let ray = |u: f32, v: f32| {
-            let (a, b) = ((u - 960.0) / focus, (v - 540.0) / focus);
-            [a, sin + b * cos, cos - b * sin]
-        };
-        // 镜头位置由角色该出现在哪里反推。
-        let to = ray(self.body.0, self.body.1);
-        let k = above / to[1];
-        let eye = [self.at.0 - to[0] * k, above + waist, self.at.1 - to[2] * k];
-        let color = |u: f32, v: f32| -> [u8; 3] {
-            let d = ray(u, v);
-            if d[1] <= 0.01 {
-                return [120, 180, 220];
-            }
-            let far = eye[1] / d[1];
-            for i in 0..240 {
-                let t = far * i as f32 / 240.0;
-                let p = [eye[0] + d[0] * t, eye[1] - d[1] * t, eye[2] + d[2] * t];
-                let cell = Cell {
-                    x: p[0].round() as i32,
-                    y: p[1].floor() as i32,
-                    z: p[2].round() as i32,
-                };
-                if self.blocks.contains(&cell) {
-                    return [200, 190, 180];
-                }
-            }
-            let (x, z) = (eye[0] + d[0] * far, eye[2] + d[2] * far);
-            match soil((x.round() as i32, z.round() as i32)) {
-                Some(true) => self.path,
-                Some(false) => self.grass,
-                None => [140, 140, 140],
-            }
-        };
-        let mut px = vec![255u8; (WIDTH * HEIGHT * 4) as usize];
-        let mut fill = |x: u32, y: u32, n: u32, [r, g, b]: [u8; 3]| {
-            for y in y..(y + n).min(HEIGHT) {
-                for x in x..(x + n).min(WIDTH) {
-                    let i = ((y * WIDTH + x) * 4) as usize;
-                    px[i..i + 3].copy_from_slice(&[r, g, b]);
-                }
-            }
-        };
-        // 标定用的中心比整个轮廓的正中低 3.5 个缩略像素。
-        let middle = self.body.1 - 28.0;
-        for y in (0..HEIGHT).step_by(8) {
-            for x in (0..WIDTH).step_by(8) {
-                let (u, v) = (x as f32 + 4.0, y as f32 + 4.0);
-                let off = ((u - self.body.0) / 60.0).hypot((v - middle) / 60.0);
-                let pouch = self.pouch && (864..1000).contains(&y) && (400..1520).contains(&x);
-                let tone = if pouch {
-                    [245, 245, 245]
-                } else if off < 1.0 {
-                    // 上面是帽兜，下面是浅蓝的身子。
-                    if v < middle + 16.0 {
-                        self.hood
-                    } else {
-                        [110, 180, 235]
-                    }
-                } else {
-                    color(u, v)
-                };
-                fill(x, y, 8, tone);
-            }
-        }
-        Shot::new(RgbaImage::new(WIDTH, HEIGHT, px).unwrap()).unwrap()
-    }
-}
-
-/// 直接从文件读各格是不是泥路，不经过被测的换算。
-fn site() -> BTreeMap<Column, bool> {
-    let json: Value = serde_json::from_str(SITE).unwrap();
-    let rows = json["surface"].as_array().unwrap();
-    let n = |k: &str| json["origin"][k].as_i64().unwrap() as i32;
-    let (left, near) = (n("x"), n("z"));
-    let mut out = BTreeMap::new();
-    for (i, row) in rows.iter().rev().enumerate() {
-        for (j, b) in row.as_str().unwrap().bytes().enumerate() {
-            if b != b'?' {
-                out.insert((left + j as i32, near + i as i32), b == b'p');
-            }
-        }
-    }
-    out
-}
+#[path = "support/view.rs"]
+mod view;
+use view::{SITE, View, site};
 
 fn shoot(view: &View) -> Shot {
     let site = site();
@@ -408,5 +289,169 @@ fn a_given_start_must_match_the_picture() {
     for wrong in [(2, -4), (4, -4), (3, -5), (3, -3), (0, 0)] {
         let why = read(&shot, &none, Some(wrong)).unwrap_err();
         assert!(why.contains("更像 (3, -4)"), "{wrong:?} {why}");
+    }
+}
+
+/// 6×4 的房子，近侧左角在场地 (-1,-2)，只有四面墙，搭到四层。
+fn house() -> BTreeSet<Cell> {
+    let mut out = BTreeSet::new();
+    for (x, z) in (0..6).flat_map(|x| (0..4).map(move |z| (x, z))) {
+        if x == 0 || x == 5 || z == 0 || z == 3 {
+            out.extend((0..4).map(|y| Cell {
+                x: x - 1,
+                y,
+                z: z - 2,
+            }));
+        }
+    }
+    out
+}
+
+/// 影子或落叶盖住的格，颜色看反了。
+fn shaded(view: &View, spoiled: &[Column]) -> Shot {
+    let site = site();
+    view.draw(&|c| site.get(&c).map(|path| path != &spoiled.contains(&c)))
+}
+
+fn from_above(shot: &Shot, blocks: &BTreeSet<Cell>, near: Column) -> Result<Match, String> {
+    let field = Field::parse(SITE).unwrap();
+    let scene = Scene {
+        height: 4.0,
+        ..Scene::grounded(&field, blocks)
+    };
+    overhead(shot, &scene, near, 6).map(|(m, _)| m)
+}
+
+fn touchdown(
+    shot: &Shot,
+    blocks: &BTreeSet<Cell>,
+    account: Column,
+    slack: i32,
+) -> Result<Match, String> {
+    let field = Field::parse(SITE).unwrap();
+    let scene = Scene::grounded(&field, blocks);
+    recheck(&scene, &look(shot, &scene)?, account, slack)
+}
+
+fn aloft(at: Column, blocks: BTreeSet<Cell>) -> View {
+    View {
+        height: 4.0,
+        blocks,
+        ..View::at(at.0 as f32, at.1 as f32)
+    }
+}
+
+/// 贴地时把 (1,-5) 一带的成数拉到 92% 的两格，与实机被影子盖住时一样。
+const SHADE: [Column; 2] = [(0, -6), (4, -5)];
+
+/// 反例：房子搭到四层，从高处只看得见十几格地面，空场的下限把认对的也拦了。
+#[test]
+fn a_known_house_leaves_little_ground_but_enough_beside_the_account() {
+    let shot = shoot(&aloft((1, -6), house()));
+    for account in [(1, -6), (1, -7), (2, -6)] {
+        let m = from_above(&shot, &house(), account).unwrap();
+        assert_eq!(m.cell, (1, -6), "{account:?}");
+        assert!(m.seen < 40.0, "{m}");
+    }
+    // 认出的格与记账隔着两格：看得见的这么少，不足以推翻记账。
+    for account in [(3, -6), (1, -8), (2, -7)] {
+        let why = from_above(&shot, &house(), account).unwrap_err();
+        assert!(why.contains("太少"), "{account:?} {why}");
+    }
+}
+
+/// 反例：真在 (1,-4) 时，高处最像的却是 (0,2)。看得见的地面少就是会这样，不能认。
+#[test]
+fn a_far_look_alike_over_a_house_is_refused() {
+    for account in [(1, -4), (1, -5)] {
+        from_above(&shoot(&aloft((1, -4), house())), &house(), account).unwrap_err();
+    }
+}
+
+/// 没报给程序的房子不放宽：看得见的偏少正说明有东西挡着。
+#[test]
+fn an_undeclared_house_does_not_relax_anything() {
+    let none = BTreeSet::new();
+    let view = aloft((1, -5), house());
+    if let Ok(m) = from_above(&shoot(&view), &none, (1, -5)) {
+        panic!("不该认：{m}");
+    }
+    let low = shoot(&View {
+        height: 0.0,
+        ..view
+    });
+    touchdown(&low, &none, (1, -5), 1).unwrap_err();
+    // 单看各项条件：地面只有 30 格、成数九成二，空场一律不认。
+    let field = Field::parse(SITE).unwrap();
+    let few = Match {
+        cell: (3, -4),
+        score: 28.0,
+        square: 28.0,
+        seen: 30.0,
+        right: 27.6,
+        path: 10.0,
+        gap: 0.15,
+        lean: (0.0, 0.0),
+    };
+    let (none, some) = (BTreeSet::new(), house());
+    assert!(recheck(&Scene::grounded(&field, &none), &[few], (3, -4), 1).is_err());
+    assert!(recheck(&Scene::grounded(&field, &some), &[few], (3, -4), 1).is_ok());
+}
+
+/// 高处成数九成出头：与记账相差不到一格才算数。
+#[test]
+fn a_shaded_view_from_above_only_confirms_the_account() {
+    // 一条斜着的影子。
+    let spoiled: Vec<Column> = (-1..9).map(|x| (x, 1 - x)).collect();
+    let shot = shaded(&aloft((3, -4), BTreeSet::new()), &spoiled);
+    let none = BTreeSet::new();
+    let m = from_above(&shot, &none, (3, -4)).unwrap();
+    assert!((0.9..0.935).contains(&(m.right / m.seen)), "{m}");
+    assert!(m.cell.0 == 3 && (m.cell.1 + 4).abs() <= 1);
+    for account in [(5, -4), (1, -4), (3, -7)] {
+        from_above(&shot, &none, account).unwrap_err();
+    }
+}
+
+/// 反例：影子盖住一片，贴地只有 92% 对得上，站对了也被拦下。
+#[test]
+fn a_shaded_touchdown_confirms_only_the_expected_cell() {
+    let low = View {
+        height: 0.0,
+        ..aloft((1, -5), house())
+    };
+    let shot = shaded(&low, &SHADE);
+    let m = touchdown(&shot, &house(), (1, -5), 0).unwrap();
+    assert!(m.cell == (1, -5) && m.right / m.seen < 0.95, "{m}");
+    // 高处认过的，前后左右差一格也算印证；差两格不算。
+    assert_eq!(
+        touchdown(&shot, &house(), (1, -4), 1).unwrap().cell,
+        (1, -5)
+    );
+    for account in [(1, -3), (3, -5), (2, -4), (0, -6)] {
+        touchdown(&shot, &house(), account, 1).unwrap_err();
+    }
+    // 照记账降下来的，差一格也不行。
+    for account in [(1, -4), (1, -6), (0, -5), (2, -5)] {
+        touchdown(&shot, &house(), account, 0).unwrap_err();
+    }
+}
+
+/// 事先算的“看得见几格”要与画面实际比对的相符，才能拿来挑落脚格。
+#[test]
+fn the_outlook_matches_what_the_picture_shows() {
+    let field = Field::parse(SITE).unwrap();
+    for (cell, blocks) in [((3, -4), BTreeSet::new()), ((1, -5), house())] {
+        let scene = Scene::grounded(&field, &blocks);
+        let view = View {
+            height: 0.0,
+            ..aloft(cell, blocks.clone())
+        };
+        let m = judge(&scene, &look(&shoot(&view), &scene).unwrap()).unwrap();
+        let (seen, path) = outlook(&scene, cell);
+        assert!(
+            (seen - m.seen).abs() < 4.0 && (path - m.path).abs() < 3.0,
+            "{seen} {path} {m:?}"
+        );
     }
 }

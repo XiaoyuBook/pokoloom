@@ -10,7 +10,7 @@
 use super::{fly::TEXT_HUMAN, *};
 use crate::{
     field::Field,
-    locate::{Match, Scene, judge, look, overhead},
+    locate::{Match, Scene, apart, look, overhead, recheck},
     route::{Anchor, CLEAR, Heights, LAYER_MS, Plan, STEP_MS, Spot, open_below, plan},
     sight::{Side, Vote},
 };
@@ -112,6 +112,36 @@ pub fn paced(now: Pace, last: Option<i32>) -> Seen {
     }
 }
 
+/// 小块说不清时，看整幅画面挪了多少：砖路、草地花纹重复，小块常常配错，整幅却对得上。
+/// 只认得准的两种：纹丝不动、角色也没动，是没走；顺着推的方向挪够了、几乎没横移，是走了。
+pub fn whole(
+    dir: Dir,
+    now: Pace,
+    shift: Option<(i32, i32)>,
+    body: Option<[(i32, i32); 2]>,
+) -> Pace {
+    let (Seen::Unsure, Some((x, y))) = (now.seen, shift) else {
+        return now;
+    };
+    let (dx, dz) = dir.delta();
+    let (along, across) = (-x * dx + y * dz, (x * dz + y * dx).abs());
+    let rests = |[a, b]: [(i32, i32); 2]| (b.0 - a.0).abs().max((b.1 - a.1).abs()) <= STILL + 1;
+    if along >= STEP && across * 2 <= along {
+        Pace {
+            seen: Seen::Went,
+            slide: along,
+            ..now
+        }
+    } else if (x, y) == (0, 0) && body.is_some_and(rests) {
+        Pace {
+            seen: Seen::Held,
+            ..now
+        }
+    } else {
+        now
+    }
+}
+
 /// 相邻两步之间角色在缩略图里最多差这么多像素，超过就不信这次读到的轮廓。
 const JUMP: i32 = 10;
 /// 被挡住时升几层再试，一趟最多升几回。
@@ -137,6 +167,8 @@ pub struct Trip<'a> {
     pub ground: &'a Heights,
     pub field: &'a Field,
     pub anchor: Anchor,
+    /// 场地上已搭的方块，场地坐标，层数从目的地的地面算起。
+    pub blocks: &'a BTreeSet<Cell>,
 }
 
 /// 途中的账。
@@ -155,6 +187,41 @@ struct Log {
     hops: u32,
     sent: u32,
     view: u64,
+    /// 有画面认出的格与记账对不上，或几张互相矛盾。
+    against: bool,
+    /// 高处认不出，照记账降下来的。
+    ledger: bool,
+}
+
+impl Log {
+    fn new(at: Spot) -> Self {
+        Self {
+            at,
+            sure: true,
+            level: None,
+            last: None,
+            solo: None,
+            seat: None,
+            hops: 0,
+            sent: 0,
+            view: SLANT,
+            against: false,
+            ledger: false,
+        }
+    }
+}
+
+impl Trip<'_> {
+    /// 脚下连同四邻都量过、一样高，也没有东西占着。
+    fn clear_below(&self, at: Spot) -> bool {
+        open_below(self.ground, at) && !self.field.taken(self.anchor.cell(at))
+    }
+
+    /// 高处认不出时，能不能照记账降到底再认：眼前没有对话和菜单，每一步都有画面确认，
+    /// 没有一张画面唱反调，脚下量过且平整。
+    fn by_ledger(&self, log: &Log, shot: &Shot) -> bool {
+        shot.pouch_visible() && log.sure && !log.against && self.clear_below(log.at)
+    }
 }
 
 impl Site {
@@ -177,17 +244,7 @@ impl Site {
         self.take_off()?;
         // 起飞沿用施工流程，可能已允许自动落地；离开起点后要重新判断。
         self.controlled = false;
-        let mut log = Log {
-            at: trip.plan.from,
-            sure: true,
-            level: None,
-            last: None,
-            solo: None,
-            seat: None,
-            hops: 0,
-            sent: 0,
-            view: SLANT,
-        };
+        let mut log = Log::new(trip.plan.from);
         let went = self.go(trip, &mut log);
         self.pad.release();
         let Err(why) = went else {
@@ -212,7 +269,7 @@ impl Site {
     fn come_down(&mut self, trip: &Trip, log: &Log) -> Result<bool, String> {
         self.pad.check()?;
         let (_, shot) = self.eye.now()?;
-        if !log.sure || !shot.pouch_visible() || !self.clear_below(trip, log.at) {
+        if !log.sure || !shot.pouch_visible() || !trip.clear_below(log.at) {
             return Ok(false);
         }
         if let Some(level) = log.level {
@@ -220,10 +277,6 @@ impl Site {
         }
         self.controlled = true;
         Ok(true)
-    }
-
-    fn clear_below(&self, trip: &Trip, at: Spot) -> bool {
-        open_below(trip.ground, at) && !trip.field.taken(trip.anchor.cell(at))
     }
 
     fn go(&mut self, trip: &Trip, log: &mut Log) -> Result<(), String> {
@@ -235,17 +288,26 @@ impl Site {
         for fix in 0.. {
             self.face_forward(trip, log)?;
             let level = log.level.ok_or("高度不明")?;
-            let found = match self.place(trip, log, (level - to) as f32) {
-                Ok(found) => found,
-                // 镜头没跟稳时认不出，退一格再进一格重看一回。
-                Err(why) if log.sure => {
-                    println!("{why}；退一格进一格再看一次");
-                    log.last = None;
-                    self.face_forward(trip, log)?;
-                    self.place(trip, log, (level - to) as f32)?
-                }
-                Err(why) => return Err(why),
-            };
+            let height = (level - to) as f32;
+            let mut found = self.place(trip, log, height);
+            // 镜头没跟稳时认不出，退一格再进一格重看一回。
+            if let Err(why) = &found
+                && log.sure
+            {
+                println!("{why}；退一格进一格再看一次");
+                log.last = None;
+                self.face_forward(trip, log)?;
+                found = self.place(trip, log, height);
+            }
+            // 搭高的房子挡住大半地面，从高处常常分不清；贴地那一次核对说了算。
+            if let Err(why) = &found
+                && trip.by_ledger(log, &self.eye.now()?.1)
+            {
+                println!("{why}；照航线记账降到底再认");
+                log.ledger = true;
+                found = Ok(log.at);
+            }
+            let found = found?;
             // 高处前后可能差一格，降到底再认准。
             if found.east == trip.plan.to.east && (found.south - trip.plan.to.south).abs() <= 1 {
                 break;
@@ -253,8 +315,12 @@ impl Site {
             if fix == FIXES {
                 return Err(format!("补了 {FIXES} 回仍没到目的地上空"));
             }
-            let legs = plan(trip.ground, found, trip.plan.to)?.legs;
-            self.follow(trip, log, &legs)?;
+            let more = plan(trip.ground, found, trip.plan.to)?;
+            if more.level > level {
+                self.climb_by(more.level - level)?;
+                log.level = Some(more.level);
+            }
+            self.follow(trip, log, &more.legs)?;
         }
         let level = log.level.ok_or("高度不明")?;
         self.view(log, SLANT)?;
@@ -274,7 +340,11 @@ impl Site {
             }
             let way = trip
                 .field
-                .walk(trip.anchor.cell(found), trip.anchor.cell(trip.plan.to))
+                .walk(
+                    trip.anchor.cell(found),
+                    trip.anchor.cell(trip.plan.to),
+                    trip.blocks,
+                )
                 .ok_or_else(|| format!("认出在 {found}，贴地过不去目的地"))?;
             for dir in way {
                 self.step(trip, log, dir)?;
@@ -412,11 +482,13 @@ impl Site {
         };
         let pair = from.zip(body).filter(|p| same(p.0)).map(|(a, b)| [a, b]);
         log.seat = body;
+        let shift = now.shift(&before);
         let raw = pace(dir, pair, &votes);
+        let sum = whole(dir, raw, shift, pair);
         let last = log.last.filter(|l| l.0 == dir).map(|l| l.1);
-        let seen = paced(raw, last);
+        let seen = paced(sum, last);
         if seen == Seen::Went {
-            log.last = Some((dir, raw.slide));
+            log.last = Some((dir, sum.slide));
         }
         log.solo = if raw.solo && seen == Seen::Went {
             Some(0)
@@ -427,7 +499,7 @@ impl Site {
             .keep(self.log_dir.join(format!("go-{:03}.jpg", log.sent)));
         self.note(serde_json::json!({
             "phase": "go", "index": log.sent, "dir": dir, "seen": format!("{seen:?}"),
-            "raw": format!("{:?}", raw.seen), "slide": raw.slide, "drift": raw.drift,
+            "raw": format!("{:?}", raw.seen), "whole": shift, "slide": raw.slide, "drift": raw.drift,
             "body": pair, "from": [log.at.east, log.at.south], "level": log.level,
             "votes": votes.iter().map(|v| (v.from, v.to, v.sure)).collect::<Vec<_>>(),
             "at_ms": self.began.elapsed().as_millis() as u64,
@@ -456,14 +528,14 @@ impl Site {
         self.pad.hold(PadState::default(), CALM_MS)
     }
 
-    /// 看画面认出在哪一格并改账。认不出时账不变；认出的与记账差得太多就两头都不信。
+    /// 看画面认出在哪一格并改账。认不出时位置不变；认出的与记账差得太多就两头都不信。
+    /// 照记账降下来的，贴地认出的须正是那一格：不是就说明账错了，不再往下走。
     fn place(&mut self, trip: &Trip, log: &mut Log, height: f32) -> Result<Spot, String> {
-        let blocks = BTreeSet::new();
         let scene = Scene {
             height,
-            ..Scene::grounded(trip.field, &blocks)
+            ..Scene::grounded(trip.field, trip.blocks)
         };
-        let found = self.sight(&scene, trip.anchor.cell(log.at))?;
+        let found = self.sight(&scene, trip.anchor.cell(log.at), log)?;
         let spot = trip.anchor.spot(found.cell);
         let off = (spot.east - log.at.east).abs() + (spot.south - log.at.south).abs();
         println!("认出 {found}（{spot}），与记账差 {off} 格");
@@ -471,14 +543,21 @@ impl Site {
             log.sure = false;
             return Err(format!("画面认出 {spot}，与记账差 {off} 格，差得太多"));
         }
-        log.at = spot;
+        let was = std::mem::replace(&mut log.at, spot);
+        log.against = false;
         log.sure = true;
+        // 高处认出来了，就不再是照记账。
+        log.ledger &= height <= 0.0;
+        if log.ledger && off > 0 {
+            return Err(format!("照记账降在 {was}，贴地却认出 {spot}，记账错了"));
+        }
         Ok(spot)
     }
 
     /// 连看三张，至少两张认出同一格，而且没有一张认成别的，才算认出。高处容许前后差一格。
-    fn sight(&mut self, scene: &Scene, near: Column) -> Result<Match, String> {
+    fn sight(&mut self, scene: &Scene, near: Column, log: &mut Log) -> Result<Match, String> {
         let high = scene.height > 0.0;
+        let slack = i32::from(!log.ledger);
         let mut found: Option<Match> = None;
         let (mut hits, mut why) = (0, String::new());
         let (mut at, _) = self.eye.now()?;
@@ -489,7 +568,7 @@ impl Site {
             let result = if high {
                 overhead(&shot, scene, near, DRIFT).map(|(m, _)| m)
             } else {
-                look(&shot, scene).and_then(|all| judge(scene, &all))
+                look(&shot, scene).and_then(|all| recheck(scene, &all, near, slack))
             };
             self.note(serde_json::json!({
                 "phase": "locate", "index": n, "height": scene.height, "ok": result.is_ok(),
@@ -501,9 +580,11 @@ impl Site {
                         f.cell.0 != m.cell.0 || (f.cell.1 - m.cell.1).abs() > i32::from(high)
                     }) =>
                 {
+                    log.against = true;
                     return Err("几张画面认出的格子不一样".into());
                 }
                 Ok(m) => {
+                    log.against |= apart(m.cell, near) > 1;
                     found = Some(m);
                     hits += 1;
                 }
@@ -517,8 +598,15 @@ impl Site {
 
     /// 镜头水平转半圈：出门时镜头朝北，场地在南边。
     pub fn about_face(&mut self) -> Result<(), String> {
-        self.pad.hold(right(1000, 0), 2000)?;
-        self.pad.hold(PadState::default(), 400)
+        // 推着的时候一直看画面：画面断了立即停，也不让取画面的一侧闲着超过一秒。
+        let mut at = monotonic_ms();
+        let end = at + 2400;
+        self.pad.begin(&[(right(1000, 0), 2000)])?;
+        while at < end {
+            self.pad.check()?;
+            at = self.eye.after(at)?.0;
+        }
+        Ok(())
     }
 }
 
@@ -596,4 +684,216 @@ mod tests {
         assert_eq!(paced(now, Some(11)), Seen::Unsure);
         assert_eq!(paced(now, Some(8)), Seen::Went);
     }
+
+    /// 实机两次：小块判不清，整幅位移却很清楚。一次停在半路，其实已经走到。
+    #[test]
+    fn the_whole_view_settles_what_the_patches_cannot() {
+        let vague = Pace {
+            seen: Seen::Unsure,
+            slide: 2,
+            solo: false,
+            drift: 14,
+        };
+        let at = |shift, body| whole(Dir::Away, vague, shift, body).seen;
+        let went = whole(Dir::Away, vague, Some((-1, 10)), SEAT);
+        assert_eq!((went.seen, went.slide), (Seen::Went, 10));
+        assert_eq!(paced(went, Some(11)), Seen::Went);
+        assert_eq!(at(Some((0, 0)), SEAT), Seen::Held);
+        // 顶着栅栏蹭动几个像素，仍要与上一步比。
+        let rub = whole(Dir::Away, vague, Some((0, 3)), SEAT);
+        assert_eq!(paced(rub, Some(14)), Seen::Held);
+        // 量不出、反着移、横着移、只移一点、画面没动而角色动了或看不见：都还是说不清。
+        for shift in [
+            None,
+            Some((0, -10)),
+            Some((10, 0)),
+            Some((9, 10)),
+            Some((0, 2)),
+        ] {
+            assert_eq!(at(shift, SEAT), Seen::Unsure, "{shift:?}");
+        }
+        assert_eq!(at(Some((0, 0)), None), Seen::Unsure);
+        let moved = Some([(120, 66), (120, 75)]);
+        assert_eq!(at(Some((0, 0)), moved), Seen::Unsure);
+        // 小块已经判清的不改。
+        let held = Pace {
+            seen: Seen::Held,
+            ..vague
+        };
+        assert_eq!(whole(Dir::Away, held, Some((0, 10)), SEAT).seen, Seen::Held);
+    }
 }
+
+/// 用程序画的场地走正式采集与认格，不发任何按键。
+#[cfg(test)]
+mod landing {
+    use super::{
+        view::{SITE, View, site},
+        *,
+    };
+    use crate::rig::offline::{actions, with_site};
+    use std::sync::Arc;
+
+    fn house() -> BTreeSet<Cell> {
+        (-1..5)
+            .flat_map(|x| (-2..2).map(move |z| (x, z)))
+            .filter(|&(x, z)| x == -1 || x == 4 || z == -2 || z == 1)
+            .flat_map(|(x, z)| (0..4).map(move |y| Cell { x, y, z }))
+            .collect()
+    }
+
+    /// 角色其实在 `truth`，影子盖住 `shade` 各格；账上在 `account`。返回结果与看完后的账。
+    fn touch(
+        truth: Column,
+        shade: &[Column],
+        account: Column,
+        ledger: bool,
+    ) -> (Result<Column, String>, Log) {
+        let soil = site();
+        let blocks = house();
+        let view = View {
+            blocks: blocks.clone(),
+            ..View::at(truth.0 as f32, truth.1 as f32)
+        };
+        let shot = view.draw(&|c| soil.get(&c).map(|path| path != &shade.contains(&c)));
+        let pixels = Arc::new(shot.image().bytes().to_vec());
+        let field = Field::parse(SITE).unwrap();
+        let anchor = field.anchor().unwrap();
+        let ground: Heights = field.heights().map(|(c, h)| (anchor.spot(c), h)).collect();
+        let to = anchor.spot((1, -5));
+        let trip = Trip {
+            plan: plan(&ground, to, to).unwrap(),
+            ground: &ground,
+            field: &field,
+            anchor,
+            blocks: &blocks,
+        };
+        let mut log = Log {
+            ledger,
+            ..Log::new(anchor.spot(account))
+        };
+        let mut out = None;
+        with_site(
+            move |_| pixels.clone(),
+            |site, board, _| {
+                out = Some(site.place(&trip, &mut log, 0.0).map(|s| anchor.cell(s)));
+                assert!(actions(board).is_empty());
+            },
+        );
+        (out.unwrap(), log)
+    }
+
+    const SHADE: [Column; 2] = [(0, -6), (4, -5)];
+
+    /// 实机：高处两次认不出，照记账降到底，影子里只有九成出头对得上，其实站对了。
+    #[test]
+    fn a_true_account_lands_even_in_the_shade() {
+        assert_eq!(touch((1, -5), &SHADE, (1, -5), true).0, Ok((1, -5)));
+    }
+
+    /// 照记账降下来而账错了：差一格、几格，看得清、看不清，都不许算到了。
+    #[test]
+    fn a_wrong_account_is_always_caught_on_the_ground() {
+        // 看得清：认出真在哪一格，账改过来，但不算到了。
+        for truth in [(1, -6), (2, -5)] {
+            let (out, log) = touch(truth, &[], (1, -5), true);
+            let why = out.unwrap_err();
+            assert!(why.contains("记账错了"), "{truth:?} {why}");
+            assert_eq!(log.at, Spot::new(-7 - truth.0, 46 + truth.1));
+        }
+        // 影子里只有九成出头：差一格也不拿去凑。
+        for account in [(1, -4), (2, -5)] {
+            let why = touch((1, -5), &SHADE, account, true).0.unwrap_err();
+            assert!(why.contains("认不出"), "{account:?} {why}");
+        }
+    }
+
+    /// 高处认出过的，贴地差一格就改账补走，不必停。
+    #[test]
+    fn a_neighbour_is_corrected_after_it_was_seen_from_above() {
+        let (out, log) = touch((1, -6), &[], (1, -5), false);
+        assert_eq!((out, log.sure), (Ok((1, -6)), true));
+    }
+
+    #[test]
+    fn the_account_is_followed_down_only_when_nothing_speaks_against_it() {
+        let field = Field::parse(SITE).unwrap();
+        let anchor = field.anchor().unwrap();
+        let mut ground: Heights = field.heights().map(|(c, h)| (anchor.spot(c), h)).collect();
+        let blocks = house();
+        for c in &blocks {
+            ground.insert(anchor.spot((c.x, c.z)), 8);
+        }
+        let to = anchor.spot((1, -5));
+        let trip = Trip {
+            plan: plan(&ground, to, to).unwrap(),
+            ground: &ground,
+            field: &field,
+            anchor,
+            blocks: &blocks,
+        };
+        let good = || Log::new(to);
+        let view = |pouch| {
+            View {
+                pouch,
+                ..View::at(1.0, -5.0)
+            }
+            .draw(&|_| None)
+        };
+        let (shot, menu) = (view(true), view(false));
+        assert!(!trip.by_ledger(&good(), &menu), "弹出了对话或菜单");
+        assert!(trip.by_ledger(&good(), &shot));
+        assert!(
+            !trip.by_ledger(
+                &Log {
+                    sure: false,
+                    ..good()
+                },
+                &shot
+            ),
+            "有一步没看清"
+        );
+        assert!(
+            !trip.by_ledger(
+                &Log {
+                    against: true,
+                    ..good()
+                },
+                &shot
+            ),
+            "有画面认出别处"
+        );
+        for (bad, why) in [
+            ((1, -3), "紧挨着房子"),
+            ((2, -3), "有草苗"),
+            ((-4, -8), "没量过"),
+            ((1, -2), "房顶"),
+        ] {
+            assert!(!trip.by_ledger(&Log::new(anchor.spot(bad)), &shot), "{why}");
+        }
+    }
+
+    #[test]
+    fn about_face_watches_all_the_way_round() {
+        let noise: Arc<Vec<u8>> = Arc::new(
+            (0..1920u64 * 1080 * 4)
+                .map(|i| (i * 7919 % 251) as u8)
+                .collect(),
+        );
+        with_site(
+            move |_| noise.clone(),
+            |site, _, _| {
+                let begin = monotonic_ms();
+                site.about_face().unwrap();
+                assert!(monotonic_ms() - begin >= 2400);
+                assert!(site.pad.check().is_ok());
+            },
+        );
+    }
+}
+
+#[cfg(test)]
+use crate::sight::{HEIGHT, WIDTH};
+#[cfg(test)]
+#[path = "../../tests/support/view.rs"]
+mod view;

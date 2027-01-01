@@ -2,12 +2,13 @@
 //!
 //! 用法：
 //!   go_replay steps <记录目录>...                  逐步判断走没走，与当时记下的比较
-//!   go_replay place <场地文件> <高度> <画面.jpg@x,z>...  在场地上空约几层认格，0 为贴地
-//! 记账位置按真值右移一格、往近处移两格给出，看能不能改正回来
+//!   go_replay place <场地文件> <高度> [--built <方块.json>] [--off dx,dz] <画面.jpg@x,z>...
+//!                                                 在场地上空约几层认格，0 为贴地
+//! 记账位置是真值加上 `--off`，不写时右移一格、往近处移两格，看能不能改正回来
 use auto_build::{
     field::Field,
-    locate::{Scene, judge, look, overhead},
-    plan::Dir,
+    locate::{Scene, look, overhead, recheck},
+    plan::{Cell, Dir},
     run::travel::{Seen, pace, paced},
     sight::{Shot, Vote},
 };
@@ -76,13 +77,28 @@ fn steps(dirs: &[String]) {
 fn place(args: &[String]) {
     let field = Field::parse(&std::fs::read_to_string(&args[0]).expect("场地文件")).unwrap();
     let height: f32 = args[1].parse().expect("高度");
-    let blocks = BTreeSet::new();
+    let mut rest = &args[2..];
+    let (mut blocks, mut off) = (BTreeSet::<Cell>::new(), (1, -2));
+    while let [name, value, more @ ..] = rest {
+        match name.as_str() {
+            "--built" => {
+                let text = std::fs::read_to_string(value).expect("方块清单");
+                blocks = serde_json::from_str(&text).expect("方块清单");
+            }
+            "--off" => {
+                let (x, z) = value.split_once(',').expect("dx,dz");
+                off = (x.parse().unwrap(), z.parse().unwrap());
+            }
+            _ => break,
+        }
+        rest = more;
+    }
     let scene = Scene {
         height,
         ..Scene::grounded(&field, &blocks)
     };
     let out = Mutex::new(Vec::new());
-    let next = Mutex::new(args[2..].iter());
+    let next = Mutex::new(rest.iter());
     std::thread::scope(|s| {
         for _ in 0..8 {
             s.spawn(|| {
@@ -97,8 +113,8 @@ fn place(args: &[String]) {
                         })
                         .and_then(|i| Shot::new(i).ok_or_else(|| "不是 1080p".into()))
                         .and_then(|shot| {
+                            let near = (want.0 + off.0, want.1 + off.1);
                             if height > 0.0 {
-                                let near = (want.0 + 1, want.1 - 2);
                                 let (m, h) = overhead(&shot, &scene, near, 6)
                                     .map_err(|e| format!("{e} {:?}", shot.light()))?;
                                 let off = (m.cell.0 - want.0, m.cell.1 - want.1);
@@ -112,7 +128,7 @@ fn place(args: &[String]) {
                                 return Ok(auto_build::locate::Match { cell, ..m });
                             }
                             let all = look(&shot, &scene)?;
-                            judge(&scene, &all).map_err(|e| {
+                            recheck(&scene, &all, near, 0).map_err(|e| {
                                 let m = all.first().map(|m| (m.cell, m.lean, m.gap));
                                 format!("{e} {m:?} {:?}", shot.light())
                             })

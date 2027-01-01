@@ -163,7 +163,12 @@ const HELP: &str = "\
 
   pokoloom-build go --to x,z --field <文件> --island <岛模型> [--dry-run | 实机参数]
                           （从宝可梦中心门前飞到场地 (x,z)；--dry-run 只规划不发键。
-                            [--from 东,南] 起点，默认家门口；[--facing north|south]）
+                            [--from 东,南] 起点，默认家门口；[--facing north|south]；
+                            [--built 文件] 场地上已搭的方块，场地坐标）
+  pokoloom-build go-build --blueprint <文件> --at x,z --field <文件> --island <岛模型>
+                          [--have 文件] [--dry-run | 实机参数]
+                          （飞到建筑正面，接着 fly-build；落脚格由建筑位置算出。
+                            --have 是蓝图里已搭的，--built 是蓝图以外、一层高的）
 
 拆除/续做：--record <job.jsonl> --confirm-site-reviewed；拆除另需 --allow-demolish。
 显式 --to-step 只执行当前阶段 [from,to)，--from-step 必须匹配记录。
@@ -219,6 +224,10 @@ fn structure(args: &Args) -> Result<Structure, String> {
 
 /// 飘浮的出发格在建筑外，由飘浮规划自己检查，因此这里可以不给起点。
 fn structure_from(args: &Args, start: Option<Column>) -> Result<Structure, String> {
+    Structure::new(blueprint_cells(args)?, start).map_err(|e| e.to_string())
+}
+
+fn blueprint_cells(args: &Args) -> Result<BTreeSet<Cell>, String> {
     let text = std::fs::read_to_string(args.need("--blueprint")?)
         .map_err(|e| format!("蓝图不可读：{e}"))?;
     let blueprint = Blueprint::from_json_str(&text).map_err(|e| format!("蓝图无效：{e:?}"))?;
@@ -230,9 +239,7 @@ fn structure_from(args: &Args, start: Option<Column>) -> Result<Structure, Strin
     {
         return Err("蓝图超出施工预算".into());
     }
-    Structure::cells_of(&blueprint)
-        .and_then(|cells| Structure::new(cells, start))
-        .map_err(|e| e.to_string())
+    Structure::cells_of(&blueprint).map_err(|e| e.to_string())
 }
 
 /// `--avoid x,z;x,z`：场地上不能碰的东西，如花草树苗，贴地时绕开。
@@ -301,14 +308,18 @@ fn ground(args: &Args, s: &Structure) -> Result<Ground, String> {
 
 /// `--have`：现场已有的方块，形如 `[{"x":0,"y":0,"z":0}]`，只补其余的。
 fn have(args: &Args) -> Result<BTreeSet<Cell>, String> {
-    let Some(path) = args.get("--have") else {
+    cells_from(args, "--have")
+}
+
+fn cells_from(args: &Args, name: &str) -> Result<BTreeSet<Cell>, String> {
+    let Some(path) = args.get(name) else {
         return Ok(BTreeSet::new());
     };
-    let text = std::fs::read_to_string(path).map_err(|e| format!("--have 不可读：{e}"))?;
-    let v: Vec<Cell> = serde_json::from_str(&text).map_err(|e| format!("--have 格式不对：{e}"))?;
+    let text = std::fs::read_to_string(path).map_err(|e| format!("{name} 不可读：{e}"))?;
+    let v: Vec<Cell> = serde_json::from_str(&text).map_err(|e| format!("{name} 格式不对：{e}"))?;
     let cells: Cells = v.iter().copied().collect();
     if cells.len() != v.len() || cells.is_empty() {
-        return Err("--have 不得为空或重复".into());
+        return Err(format!("{name} 不得为空或重复"));
     }
     Ok(cells)
 }
@@ -322,8 +333,8 @@ fn image(args: &Args) -> Result<Shot, String> {
 }
 
 fn run(command: &str, args: &Args) -> Result<(), String> {
-    if args.flag("--field") && !command.starts_with("fly-") && command != "go" {
-        return Err("--field 只用于 go 和 fly-* 命令".into());
+    if args.flag("--field") && !command.starts_with("fly-") && !command.starts_with("go") {
+        return Err("--field 只用于 go、go-build 和 fly-* 命令".into());
     }
     match command {
         "plan" => {
@@ -468,6 +479,7 @@ fn run(command: &str, args: &Args) -> Result<(), String> {
             Ok(())
         }
         "go" => go::go(args),
+        "go-build" => go::go_build(args),
         "build" | "demolish" | "cycle" => on_site(command, args),
         "fly-build" | "fly-demolish" | "fly-cycle" => on_site(command, args),
         _ => {
@@ -506,7 +518,7 @@ fn parse(command: &str, raw: Vec<String>) -> Result<Args, String> {
     let mut names=match short{
  "plan"=>"--blueprint --start --steps", "learn" if short==command=>"--memory --image --as --slot --count --target-calib", "probe" if short==command=>"--memory --image --slot --view",
  "build"|"demolish"|"cycle"=>"--blueprint --start --port --memory --out --stock --slot --device --from-step --to-step --video --record --confirm-site-reviewed --confirm-real-device --allow-demolish --have --avoid --at --land",
- "go" if short==command=>go::OPTIONS, ""|"help"|"--help"=>"",_=>return Err("未知命令".into())}.to_owned();
+ "go" if short==command=>go::OPTIONS, "go-build" if short==command=>go::BUILD_OPTIONS, ""|"help"|"--help"=>"",_=>return Err("未知命令".into())}.to_owned();
     if command.starts_with("fly-") {
         names.push_str(" --field --avoid --have --at");
     }

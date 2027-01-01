@@ -39,6 +39,8 @@ struct Obstacle {
     z: i32,
     width: i32,
     depth: i32,
+    /// 从所在地面算起最多占几层。看准了才写，没写就当整列都不能飞。
+    layers: Option<i32>,
 }
 
 /// 场地上的一列。
@@ -64,6 +66,8 @@ pub struct Field {
     columns: Vec<Ground>,
     /// 与 `columns` 对应，地面多高、是不是泥路，被占着的也有。没看清的没有。
     soils: Vec<Option<(i32, bool)>>,
+    /// 写明了高度的障碍顶上第一层空的高度，与地面高度同一基准。
+    tops: BTreeMap<Column, i32>,
 }
 
 /// 原点坐标的上限，免得换算时溢出。
@@ -131,6 +135,7 @@ impl Field {
             clear: raw.clear_layers,
             columns,
             soils,
+            tops: BTreeMap::new(),
         };
         for o in raw.obstacles {
             let fits = |start: i32, len: i32, low: i32, all: i32| {
@@ -143,12 +148,25 @@ impl Field {
             {
                 return Err(bad(format!("{} 超出场地", o.name)));
             }
+            if o.layers.is_some_and(|n| !(1..=64).contains(&n)) {
+                return Err(bad(format!("{} 的层数须为 1 到 64", o.name)));
+            }
             for x in o.x..o.x + o.width {
                 for z in o.z..o.z + o.depth {
                     let i = field.index((x, z)).expect("已核对过范围");
                     if field.columns[i] == Ground::Unknown {
                         return Err(bad(format!("{} 占到了未知的格子", o.name)));
                     }
+                    let top = o.layers.zip(field.soils[i]).map(|(n, (h, _))| h + n);
+                    // 几样东西占同一格时按最高的算；有一样没写高度，就当高度不明。
+                    let old = match field.columns[i] {
+                        Ground::Free(_) => top,
+                        _ => field.tops.get(&(x, z)).copied(),
+                    };
+                    match top.zip(old) {
+                        Some((a, b)) => field.tops.insert((x, z), a.max(b)),
+                        None => field.tops.remove(&(x, z)),
+                    };
                     field.columns[i] = Ground::Taken(o.name.clone());
                 }
             }
@@ -212,15 +230,19 @@ impl Field {
             .filter_map(|c| self.soil(c).map(|(h, _)| (c, h)))
     }
 
-    /// 贴地从 `from` 走到 `to`，只经过看清是空着、与起点一样高的格。过不去时没有。
-    pub fn walk(&self, from: Column, to: Column) -> Option<Vec<Dir>> {
+    /// 贴地从 `from` 走到 `to`，只经过看清是空着、与起点一样高、没搭着 `built` 的格。过不去时没有。
+    pub fn walk(&self, from: Column, to: Column, built: &BTreeSet<Cell>) -> Option<Vec<Dir>> {
         let base = self.free("", from).ok()?;
+        let clear = |c: Column| built.iter().all(|b| (b.x, b.z) != c);
         let mut back: BTreeMap<Column, Option<Dir>> = BTreeMap::from([(from, None)]);
         let mut queue = VecDeque::from([from]);
         while let Some(at) = queue.pop_front() {
             for dir in Dir::ALL {
                 let next = dir.from(at);
-                if self.free("", next).ok() == Some(base) && !back.contains_key(&next) {
+                if self.free("", next).ok() == Some(base)
+                    && clear(next)
+                    && !back.contains_key(&next)
+                {
                     back.insert(next, Some(dir));
                     queue.push_back(next);
                 }
@@ -280,10 +302,14 @@ impl Field {
         for x in lo.0 - MARGIN..=hi.0 + MARGIN {
             for z in lo.1 - MARGIN..=hi.1 + MARGIN {
                 // 高出来的地面只挡住它那几层；低下去的地方降到底会掉下去，只能从上面飞过。
-                let top = match self.at((at.0 + x, at.1 + z)) {
+                let there = (at.0 + x, at.1 + z);
+                let top = match self.at(there) {
                     Ground::Free(h) if *h == base => 0,
                     Ground::Free(h) => (h - base).max(1),
-                    _ => tall + ABOVE,
+                    _ => match self.tops.get(&there) {
+                        Some(top) => (top - base).max(1),
+                        None => tall + ABOVE,
+                    },
                 };
                 fixed.extend((0..top).map(|y| Cell { x, y, z }));
             }
