@@ -525,6 +525,51 @@ fn repair_capture_bootstraps_without_target_calibration() {
     full.validate(true, false).unwrap();
 }
 
+/// 复审必改 4：标定里写坏的样本要在开设备之前拒绝，不能等起飞以后才认不出来。
+/// 三档块数的样本互相分不开时 `size` 恒为 `None`，起飞后切块数必停；确认框、正常形态的样本
+/// 尺寸不对时运行中一概认不出，落地按 B 之后不会按 A，也确认不了恢复人形。
+#[test]
+fn repair_broken_samples_are_refused_before_takeoff() {
+    let good = flight_memory();
+    good.validate(true, false).unwrap();
+    good.validate_capture().unwrap();
+    let with = |change: &dyn Fn(&mut serde_json::Value)| -> Memory {
+        let mut v = serde_json::to_value(&good).unwrap();
+        change(&mut v["texts"]);
+        serde_json::from_value(v).unwrap()
+    };
+    // 同一份样本填进三档块数，或者其中两档相同。
+    for same in [["size4", "size9"].as_slice(), &["size4"], &["size9"]] {
+        let m = with(&|t| {
+            for name in same {
+                t[*name] = t["size1"].clone();
+            }
+        });
+        let err = m.validate(true, false).unwrap_err();
+        assert!(err.contains("size"), "{same:?}: {err}");
+        // 只拍照的采集不认块数，不受影响。
+        m.validate_capture().unwrap();
+    }
+    // 宽度对、总点数不对（高度坏了），或宽高都不对：笔画数量仍在合法范围内。
+    let broken = |width: usize, len: usize, ink: usize| {
+        let bits: Vec<bool> = (0..len).map(|i| i < ink).collect();
+        serde_json::json!({ "width": width, "bits": bits })
+    };
+    for (name, mask) in [
+        ("land_dialog", broken(520, 5200, 500)),
+        ("human", broken(100, 3600, 200)),
+        ("human", broken(450, 450 * 35, 200)),
+        ("float", broken(190, 190 * 30, 200)),
+        ("size1", broken(32, 32 * 31, 100)),
+    ] {
+        let m = with(&|t| t[name] = mask.clone());
+        assert!(m.validate(true, false).is_err(), "{name}");
+        if name != "size1" {
+            assert!(m.validate_capture().is_err(), "{name}");
+        }
+    }
+}
+
 /// 解除变身的确认框，颜色与位置按实机画面：底部蓝色面板上一行白字提问，右侧选框里“是”“否”
 /// 两行。`ask` 决定提问那行字的样子，`yes` 为选中“是”。四周是什么由调用方先画好。
 pub(crate) fn dialog(c: &mut Canvas, ask: u32, yes: bool) {

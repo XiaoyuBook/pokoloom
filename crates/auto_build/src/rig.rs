@@ -569,10 +569,23 @@ pub struct Eye {
     writer: Option<JoinHandle<()>>,
 }
 
+/// 这次构建没开优化，或开着调试断言：认一张画面要慢好几倍。
+pub(crate) const SLOW_BUILD: bool = cfg!(debug_assertions) || cfg!(slow_build);
+
+/// 慢的构建不连真机：前帧还没核对完就过期了，实机上只会空转着耗能量。
+pub(crate) fn release_only(slow: bool) -> Result<(), String> {
+    if slow {
+        return Err("这是调试版，太慢，不连接真机；请用 cargo build --release 的发布版".into());
+    }
+    Ok(())
+}
+
 impl Eye {
     /// 打开指定设备；省略时使用第一个 DirectShow 设备。固定每秒 10 帧，更高帧率在亮画面下会缺字节。
+    /// 慢的构建在碰设备之前拒绝。
     #[cfg(windows)]
     pub fn open(device: Option<&str>) -> Result<Self, String> {
+        release_only(SLOW_BUILD)?;
         let e = |e: video_hub::VideoError| format!("视频打开失败：{e}");
         let id = match device {
             Some(id) => id.to_string(),
@@ -634,6 +647,7 @@ impl Eye {
 
     #[cfg(not(windows))]
     pub fn open(_device: Option<&str>) -> Result<Self, String> {
+        release_only(SLOW_BUILD)?;
         Err("实机采集目前只支持 Windows".into())
     }
 
@@ -861,6 +875,19 @@ fn port_names_a_board() {
         assert!(board(bad).is_err(), "{bad}");
     }
 }
+/// 复审必改 4、建议 2：慢的构建不连真机。公开的 `Eye::open` 自己也把关，在碰设备之前拒绝；
+/// 测试本身就是调试版。设备名是编的，门禁要是被拿掉，这里也碰不到真的采集卡。
+#[test]
+fn a_slow_build_never_opens_the_capture_device() {
+    assert!(release_only(true).unwrap_err().contains("调试版"));
+    assert!(release_only(false).is_ok());
+    assert_eq!(SLOW_BUILD, cfg!(debug_assertions) || cfg!(slow_build));
+    if SLOW_BUILD {
+        let refused = Eye::open(Some("不存在的采集设备")).err().unwrap();
+        assert!(refused.contains("调试版"), "{refused}");
+    }
+}
+
 #[test]
 fn both_errors() {
     let e = combine(Err("业务".into()), Err("未确认松键".into())).unwrap_err();

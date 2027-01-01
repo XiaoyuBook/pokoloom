@@ -516,7 +516,23 @@ pub struct Mask {
     bits: Vec<bool>,
 }
 
+/// 各样本取自画面上多大的一块：宽、高。尺寸不符的样本和画面对不上。
+fn shape(name: &str) -> (u32, u32) {
+    match name {
+        "float" | "crush" => (190, 38),
+        TEXT_PLACE | TEXT_REPLACE => (MODE.2, MODE.3),
+        TEXT_LAND => (ASK.2, ASK.3),
+        _ if Size::ALL.iter().any(|s| s.text() == name) => (32, 32),
+        _ => (450, 36),
+    }
+}
+
 impl Mask {
+    /// 宽高正好是 `(w, h)`。
+    fn fits(&self, (w, h): (u32, u32)) -> bool {
+        self.width == w && self.bits.len() == (w * h) as usize
+    }
+
     /// 白字 `self` 是否出现在 `seen` 里。背景偏亮时逐点重合率会下降，
     /// 因此分开看：字的位置要亮，其余位置不能也大片发亮。
     pub fn lettering_in(&self, seen: &Self) -> bool {
@@ -873,7 +889,7 @@ impl Memory {
     fn land_sample(&self) -> Result<&Mask, String> {
         self.texts
             .get(TEXT_LAND)
-            .filter(|m| m.width == ASK.2 && m.asks())
+            .filter(|m| m.fits((ASK.2, ASK.3)) && m.asks())
             .ok_or_else(|| format!("须重新标定 {TEXT_LAND}：缺少样本，或是旧版含背景的样本"))
     }
     /// 学习解除变身确认框：须选中“是”，且底部面板上看得到提问的那行字。
@@ -910,14 +926,25 @@ impl Memory {
         }
         Ok(())
     }
-    /// 学过的文字 `name` 有笔画，又不是大片发亮：空白的认不出任何东西，发亮的见什么都认。
+    /// 学过的文字 `name` 尺寸对、有笔画，又不是大片发亮：尺寸不对的运行中一概对不上，
+    /// 空白的认不出任何东西，发亮的见什么都认。
     fn text_valid(&self, name: &str) -> Result<(), String> {
         if !self
             .texts
             .get(name)
-            .is_some_and(|m| m.ink() > 10 && m.ink() < m.bits.len() * 9 / 10)
+            .is_some_and(|m| m.fits(shape(name)) && m.ink() > 10 && m.ink() < m.bits.len() * 9 / 10)
         {
             return Err(format!("缺少有效标定 {name}"));
+        }
+        Ok(())
+    }
+    /// 三档块数的样本各自认得出自己。互相分不开时 [`Self::size`] 恒为 `None`，起飞后才会停。
+    fn sizes_valid(&self) -> Result<(), String> {
+        for size in Size::ALL {
+            let sample = self.texts.get(size.text());
+            if sample.and_then(|m| self.size_of(m)) != Some(size) {
+                return Err("size1、size4、size9 的样本认不出自己或互相分不开，须重新标定".into());
+            }
         }
         Ok(())
     }
@@ -957,6 +984,7 @@ impl Memory {
             self.text_valid(name)?;
         }
         if fly {
+            self.sizes_valid()?;
             self.land_sample()?;
             self.modes()?;
         }
@@ -1050,10 +1078,13 @@ impl Memory {
 
     /// 飘浮时一次放几块。提示行没显示或分不清时返回 `None`。
     pub fn size(&self, shot: &Shot) -> Option<Size> {
-        let seen = shot.size_glyph();
+        self.size_of(&shot.size_glyph())
+    }
+
+    fn size_of(&self, seen: &Mask) -> Option<Size> {
         let mut scores = Size::ALL
             .iter()
-            .filter_map(|&s| Some((self.texts.get(s.text())?.digit_score(&seen), s)))
+            .filter_map(|&s| Some((self.texts.get(s.text())?.digit_score(seen), s)))
             .collect::<Vec<_>>();
         scores.sort_by(|a, b| b.0.total_cmp(&a.0));
         let (top, size) = *scores.first()?;

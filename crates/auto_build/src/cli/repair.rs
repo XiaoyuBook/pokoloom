@@ -537,6 +537,59 @@ fn repair_conflicting_calibration_never_starts() {
     std::fs::remove_file(path).unwrap();
 }
 
+/// 复审必改 4：调试版的门禁原先排在创建 `--out` 和 `job.jsonl` 之后，拒绝连真机时已经留下
+/// 一个 0 字节的作业文件，换发布版再用同一个目录就起不来。标定全对的施工命令和采集命令，
+/// 调试版都在写下任何文件之前拒绝。（测试本身是调试版。）
+#[test]
+fn a_slow_build_refuses_before_it_writes_anything() {
+    use crate::target::tests::flight_memory;
+    if !crate::rig::SLOW_BUILD {
+        return;
+    }
+    let path = std::env::temp_dir().join(format!("poko-slow-{}.json", std::process::id()));
+    let out = path.with_extension("output");
+    let (file, dir) = (path.to_str().unwrap(), out.to_str().unwrap());
+    let memory = flight_memory();
+    memory.validate(true, true).unwrap();
+    std::fs::write(&path, serde_json::to_vec(&memory).unwrap()).unwrap();
+    for cmd in ["fly-build", "fly-cycle"] {
+        let mut a = vec![
+            "--confirm-real-device",
+            "--blueprint",
+            HOUSE,
+            "--slot",
+            "4",
+            "--stock",
+            "99",
+            "--out",
+            dir,
+            "--port",
+            "invalid",
+            "--memory",
+            file,
+        ];
+        if cmd != "fly-build" {
+            a.push("--allow-demolish");
+        }
+        let e = on_site(cmd, &Args(a.into_iter().map(String::from).collect())).unwrap_err();
+        assert!(e.contains("调试版"), "{cmd}: {e}");
+        assert!(!out.exists(), "{cmd}");
+    }
+    let hover = [
+        "invalid",
+        file,
+        dir,
+        "4",
+        "99",
+        "shot",
+        "--confirm-real-device",
+    ];
+    let e = calibrate(true, hover.map(String::from).to_vec()).unwrap_err();
+    assert!(e.contains("调试版"), "{e}");
+    assert!(!out.exists());
+    std::fs::remove_file(path).unwrap();
+}
+
 /// 标定入口的串口是第一个参数；控制板前缀写错同样在读标定和开设备之前拒绝。
 #[test]
 fn calibration_rejects_an_unknown_board_first() {

@@ -20,18 +20,10 @@ struct Setup<'a> {
     memory: Memory,
     fly: bool,
 }
-/// 调试版认一张画面要慢好几倍，前帧还没核对完就过期了，实机上只会空转着耗能量。
-fn release_only(debug: bool) -> Result<(), String> {
-    if debug {
-        return Err("这是调试版，太慢，不连接真机；请用 cargo build --release 的发布版".into());
-    }
-    Ok(())
-}
 fn devices(
     set: Setup<'_>,
     work: impl FnOnce(&mut Site) -> Result<(), String>,
 ) -> Result<(), String> {
-    release_only(cfg!(debug_assertions))?;
     let (interrupt, guard) = Interrupt::install().map_err(|e| format!("无法安装急停：{e}"))?;
     let log_dir = set.out.join(format!(
         "run-{}-{}",
@@ -1032,6 +1024,8 @@ fn on_site(command: &str, args: &Args) -> Result<(), String> {
         }
     }
     memory.validate(fly, remove)?;
+    // 调试版在写下任何文件之前拒绝：留下一个空的作业文件，换发布版再用同一个目录就起不来。
+    crate::rig::release_only(crate::rig::SLOW_BUILD)?;
     std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
     let fresh = if record.is_none() {
         Some(Record::new_file(&out.join("job.jsonl"))?)
@@ -1240,6 +1234,7 @@ pub fn calibrate(fly: bool, args: Vec<String>) -> Result<(), String> {
         // 只拍照、不施工：不要求准星标定，起飞、库存与落地的确认照旧。
         memory.validate_capture()?;
     }
+    crate::rig::release_only(crate::rig::SLOW_BUILD)?;
     devices(
         Setup {
             port,
@@ -1386,9 +1381,6 @@ mod tests {
             assert!(matches!(calibration_op(true, t), Ok(Op::Turn(n)) if n == ms));
             assert!(calibration_op(false, t).is_err());
         }
-        // 调试版不连真机。
-        assert!(release_only(true).unwrap_err().contains("调试版"));
-        assert!(release_only(false).is_ok());
     }
     #[test]
     fn strict_options() {
