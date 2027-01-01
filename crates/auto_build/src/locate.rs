@@ -118,6 +118,9 @@ const SQUARE: f32 = 0.31;
 const ASIDE: f32 = 0.21;
 /// 至少比其余各格多对上几格。
 const LEAD: f32 = 3.0;
+/// 高处最像的一格紧挨着记账时，离记账超过这么多格的对手，比它差 [`SLIM`] 格就够。
+const FAR: i32 = 3;
+const SLIM: f32 = 0.5;
 
 /// 认出角色站在哪一格，认不准就说明原因。
 pub fn locate(shot: &Shot, scene: &Scene) -> Result<Match, String> {
@@ -184,17 +187,27 @@ pub fn overhead(
         return no(format!("只有 {:.0}% 对得上", rate * 100.0));
     }
     // 前后相邻的一格不算对手，其余任何一格、任何高度都要明显不如它；同 [`lead`]，偏着凑的分不算。
+    // 离记账好几格的地方要连错几步才到得了，最像的又紧挨着记账时，只要求比它略强：实机出门时被
+    // 挤偏一格，八格外的地方只差 0.7 格，一律不认就没机会在空中补走。离记账近的对手照旧。
+    let margin = |c: Column| {
+        if beside && apart(c, near) > FAR {
+            SLIM
+        } else {
+            LEAD
+        }
+    };
     let rival = all
         .iter()
         .filter(|(m, _)| m.cell.0 != best.cell.0 || (m.cell.1 - best.cell.1).abs() > 1)
+        .filter(|(m, _)| best.score - m.square < margin(m.cell))
         .max_by(|a, b| a.0.square.total_cmp(&b.0.square));
     match rival {
-        Some((m, _)) if best.score - m.square < LEAD => no(format!(
+        Some((m, _)) => no(format!(
             "{:?} 也差不多，只差 {:.1} 格",
             m.cell,
             best.score - m.square
         )),
-        _ => Ok((best, height)),
+        None => Ok((best, height)),
     }
 }
 
@@ -208,10 +221,29 @@ pub(crate) fn enough(scene: &Scene) -> f32 {
     if scene.blocks.is_empty() { BARE } else { SEEN }
 }
 
+/// 看不到随身栏时说明原因：画面整个变暗，还是被对话、菜单挡住。
+///
+/// 久置后主机把画面调暗到三成，最白处只剩 107；没变暗时，随身栏、文字、对话框总有一片近乎纯白，
+/// 夜里也一样。没有信号时也是一片黑。
+pub(crate) fn blocked(shot: &Shot) -> Option<&'static str> {
+    if shot.pouch_visible() {
+        return None;
+    }
+    let pixels = shot.image().bytes().chunks_exact(4).step_by(7);
+    let (all, bright) = pixels.fold((0, 0), |(n, k), p| {
+        (n + 1, k + u32::from(p[..3].iter().any(|&v| v > 160)))
+    });
+    Some(if bright * 2000 < all {
+        "画面变暗了：多半是闲置太久，主机调暗了屏幕、角色也睡着了；请先拿手柄唤醒，等画面恢复亮度再重来"
+    } else {
+        "画面里有对话、菜单，或随身栏没显示"
+    })
+}
+
 /// 画面能不能拿来认格，能则给出角色中心。
 fn ready(shot: &Shot) -> Result<(i32, i32), String> {
-    if !shot.pouch_visible() {
-        return Err("画面里有对话、菜单，或随身栏没显示".into());
+    if let Some(why) = blocked(shot) {
+        return Err(why.into());
     }
     let body = shot.floater_outline().ok_or("画面里找不到飘浮的角色")?;
     if !REST.contains(&body.1) {

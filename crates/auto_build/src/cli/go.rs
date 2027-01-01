@@ -13,7 +13,7 @@ pub(super) const OPTIONS: &str = "--to --from --facing --field --island --dry-ru
     --out --stock --slot --device --video --built --confirm-real-device";
 pub(super) const BUILD_OPTIONS: &str = "--blueprint --at --have --avoid --from --facing --field \
     --island --dry-run --port --memory --out --stock --slot --device --video --built \
-    --confirm-real-device";
+    --confirm-real-device --progress";
 
 /// 出门后站的地方，以中心门前为原点。由岛图推出，可能差一两格，到场地上空再按画面改正。
 const HOME: (i32, i32) = (-5, -8);
@@ -128,7 +128,10 @@ impl Place {
             blocks: &self.built,
         };
         devices(setup, |site| site.travel(&trip, turn))?;
-        println!("已到达场地 {to:?}（{}），已恢复正常形态", trip.plan.to);
+        say(format!(
+            "已到达场地 {to:?}（{}），已恢复正常形态",
+            trip.plan.to
+        ));
         Ok(())
     }
 }
@@ -184,7 +187,7 @@ pub(super) fn go(args: &Args) -> Result<(), String> {
     let to = args.column("--to")?.ok_or("缺少 --to x,z")?;
     place.rest(to)?;
     let route = place.route(args, to)?;
-    println!("{}", describe(&route));
+    say(describe(&route));
     if dry {
         return Ok(());
     }
@@ -265,6 +268,7 @@ fn landing(
 ///
 /// 起飞前把两段都排好、核对完：飞过去才发现料不够或排不出步骤，就白飞一趟。
 pub(super) fn go_build(args: &Args) -> Result<(), String> {
+    progress::tell(Stage::Check);
     let (dry, turn) = intent(args)?;
     let at = args.column("--at")?.ok_or("缺少 --at x,z")?;
     if at.0.unsigned_abs() > 2_000_000 || at.1.unsigned_abs() > 2_000_000 {
@@ -307,14 +311,14 @@ pub(super) fn go_build(args: &Args) -> Result<(), String> {
     }
     let place = Place::read(args, mine.union(&others).copied().collect())?;
     let found = landing(&place, args, &cells, &have, &avoid, at)?;
-    println!("落脚格：场地 {:?}", found.to);
-    println!("{}", describe(&found.route));
-    println!(
+    say(format!("落脚格：场地 {:?}", found.to));
+    say(describe(&found.route));
+    say(format!(
         "施工：{} 块，{} 步，动作本身约 {:.0} 秒",
         cells.len() - have.len(),
         found.steps.len(),
         found.seconds
-    );
+    ));
     if args.flag("--stock") || !dry {
         let stock = args
             .need("--stock")?
@@ -341,6 +345,8 @@ pub(super) fn go_build(args: &Args) -> Result<(), String> {
     setup.video = film.as_deref();
     make_dir(&setup)?;
     place.fly(found.route, setup, turn)?;
+    let total = found.steps.len();
+    progress::tell(Stage::Build { done: 0, total });
     on_site("fly-build", &build_args(args, found.to, &avoid))
 }
 

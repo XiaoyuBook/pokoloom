@@ -15,5 +15,6 @@ pub mod run;
 pub mod sight;
 
 pub mod cli;
+mod progress;
 mod record;
 pub mod target;

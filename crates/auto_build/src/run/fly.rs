@@ -3,6 +3,7 @@
 use super::*;
 use crate::air::{Fly, Hang, Size, Sky, Tilt, climb_ms, hidden, lower_side, support, verdict};
 use crate::pouch::pick;
+use crate::progress::{self, Stage};
 use crate::sight::{Side, Vote};
 
 /// 右下角能力名为“电磁飘浮”。
@@ -481,7 +482,10 @@ impl Site {
     pub fn pitch(&mut self, ms: u64) -> Result<(), String> {
         self.pad.hold(right(0, -1000), 1000)?;
         self.pad.hold(PadState::default(), 60)?;
-        self.pad.hold(right(0, 1000), ms)?;
+        // 0 就是压到底不抬，控制板不收时长为 0 的动作。
+        if ms > 0 {
+            self.pad.hold(right(0, 1000), ms)?;
+        }
         self.pad.hold(PadState::default(), 300)
     }
 
@@ -544,6 +548,12 @@ impl Site {
                 "at_ms": self.began.elapsed().as_millis() as u64,
                 "stock": self.stacks,
             });
+            if done.is_ok() && phase == "build" {
+                progress::tell(Stage::Build {
+                    done: index + 1,
+                    total: steps.len(),
+                });
+            }
             self.note(line);
             if let Err(why) = done {
                 return Err(self.stopped(index, why));
@@ -854,4 +864,63 @@ fn repair_energy_after_prep() {
             },
         );
     }
+}
+
+/// 进度只数核对完的步骤：第一步升上去写一行，第二步能量不够停下就不写。
+#[test]
+fn progress_counts_only_confirmed_steps() {
+    use crate::{
+        record::{Cells, Header, Step},
+        rig::offline::{actions, with_site},
+        target::tests::{base, bytes, power},
+    };
+    let at = Cell { x: 0, y: 0, z: 0 };
+    let sky = Sky::new(Cells::new(), Cells::new(), at);
+    let steps = [Fly::Lift(1), Fly::Lift(1)];
+    let plan = (0..2).map(|index| Step {
+        phase: "build".into(),
+        index,
+        pose: serde_json::json!([]),
+        motion: serde_json::json!("lift"),
+        cells: Cells::new(),
+    });
+    let header = Header {
+        binding: serde_json::json!({}),
+        existing: Cells::new(),
+        stock: vec![13],
+        build: plan.collect(),
+        fly: true,
+    };
+    let frames = [(61, 0), (3, 48)].map(|(n, up)| {
+        let mut c = base(13, 1);
+        // 升上去以后，背景在画面里挪了一截。
+        for j in 0..40 {
+            c.fill(
+                220 + j * 211 % 1300,
+                50 + j * 97 % 110 + up,
+                48,
+                40,
+                [60; 3],
+            );
+        }
+        power(&mut c, n);
+        bytes(c)
+    });
+    with_site(
+        move |b| frames[usize::from(actions(b).contains(&"lift"))].clone(),
+        |site, _, path| {
+            let (key, file) = (site.eye.key().unwrap(), Record::new_file(path).unwrap());
+            site.job = Some(Record::start(file, header, key, vec![0; 96]).unwrap());
+            site.eye.now().unwrap();
+            let mut why = String::new();
+            let lines = progress::heard(|| {
+                why = site.fly("build", sky, &steps, 0).unwrap_err().why;
+            });
+            assert!(why.contains("能量不足"), "{why}");
+            assert_eq!(
+                lines,
+                [serde_json::json!({"stage": "build", "done": 1, "total": 2})]
+            );
+        },
+    );
 }

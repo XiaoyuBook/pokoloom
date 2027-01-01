@@ -455,3 +455,53 @@ fn the_outlook_matches_what_the_picture_shows() {
         );
     }
 }
+
+/// 影子盖住这三格时，真在 (2,-7)，五格外的 (3,-4) 却只差 1.6 格。
+const BLUR: [Column; 3] = [(1, -3), (2, -3), (3, -3)];
+
+/// 反例：出门时被挤偏一格，实在 (2,-7)、记账 (1,-7)。远处一格分数接近，高处就不认，没机会补走。
+#[test]
+fn one_cell_off_is_recognised_although_a_far_cell_looks_alike() {
+    let shot = shaded(&aloft((2, -7), house()), &BLUR);
+    let m = from_above(&shot, &house(), (1, -7)).unwrap();
+    assert_eq!(m.cell, (2, -7));
+    // 最像的没有紧挨着记账，就不放宽。
+    from_above(&shot, &house(), (1, -6)).unwrap_err();
+}
+
+/// 放宽只对远处的对手：站在两格正中，左右两格只差两三格，仍然说不准。
+#[test]
+fn between_two_cells_beside_the_account_nothing_is_recognised() {
+    for bad in [&[][..], &[(0, -5), (0, -4)]] {
+        let view = View {
+            at: (1.55, -7.0),
+            ..aloft((1, -7), house())
+        };
+        let why = from_above(&shaded(&view, bad), &house(), (1, -7)).unwrap_err();
+        assert!(why.contains("也差不多"), "{why}");
+    }
+}
+
+/// 认出的只能是真在的那一格（前后可差一格）：真在记账那格时不会认成别的格，把认左右全靠的
+/// 几格颜色都弄反也不会；真在几格以外时，也不会被记账旁边的格顶替。
+#[test]
+fn the_account_never_turns_into_another_cell() {
+    let edge = [(2, -6), (2, -3), (3, -5), (4, -3)];
+    let mut views: Vec<(Column, Vec<Column>)> = vec![((1, -7), BLUR.to_vec())];
+    views.extend((0..=edge.len()).map(|n| ((1, -7), edge[..n].to_vec())));
+    for far in [(3, -4), (4, -4), (4, -5), (1, -3), (0, -4), (-1, -5)] {
+        views.extend([(far, vec![]), (far, BLUR.to_vec())]);
+    }
+    let mut hits = 0;
+    for (truth, bad) in views {
+        let shot = shaded(&aloft(truth, house()), &bad);
+        if let Ok(m) = from_above(&shot, &house(), (1, -7)) {
+            hits += 1;
+            assert!(
+                m.cell.0 == truth.0 && (m.cell.1 - truth.1).abs() <= 1,
+                "{truth:?} {bad:?} {m}"
+            );
+        }
+    }
+    assert!(hits >= 3, "{hits}");
+}

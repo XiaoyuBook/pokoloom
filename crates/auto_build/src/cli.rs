@@ -166,9 +166,10 @@ const HELP: &str = "\
                             [--from 东,南] 起点，默认家门口；[--facing north|south]；
                             [--built 文件] 场地上已搭的方块，场地坐标）
   pokoloom-build go-build --blueprint <文件> --at x,z --field <文件> --island <岛模型>
-                          [--have 文件] [--dry-run | 实机参数]
+                          [--have 文件] [--progress] [--dry-run | 实机参数]
                           （飞到建筑正面，接着 fly-build；落脚格由建筑位置算出。
-                            --have 是蓝图里已搭的，--built 是蓝图以外、一层高的）
+                            --have 是蓝图里已搭的，--built 是蓝图以外、一层高的；
+                            --progress 每到一个阶段往标准输出写一行 JSON，供别的程序读）
 
 拆除/续做：--record <job.jsonl> --confirm-site-reviewed；拆除另需 --allow-demolish。
 显式 --to-step 只执行当前阶段 [from,to)，--from-step 必须匹配记录。
@@ -209,9 +210,18 @@ impl Args {
 pub fn main() -> ExitCode {
     let mut args = std::env::args().skip(1);
     let command = args.next().unwrap_or_default();
-    match parse(&command, args.collect()).and_then(|args| run(&command, &args)) {
-        Ok(()) => ExitCode::SUCCESS,
+    let args: Vec<String> = args.collect();
+    // 参数写错也要让对方读到停机原因，所以在核对参数之前打开。
+    if command == "go-build" && args.iter().any(|a| a == "--progress") {
+        progress::start();
+    }
+    match parse(&command, args).and_then(|args| run(&command, &args)) {
+        Ok(()) => {
+            progress::tell(Stage::Done);
+            ExitCode::SUCCESS
+        }
         Err(e) => {
+            progress::tell(Stage::Stopped { why: &e });
             eprintln!("{e}");
             ExitCode::FAILURE
         }
@@ -491,6 +501,7 @@ fn run(command: &str, args: &Args) -> Result<(), String> {
 
 use crate::{
     air::Fly,
+    progress::{self, Stage, say},
     record::{self, Cells, Header, Record},
 };
 use serde_json::json;
@@ -536,6 +547,7 @@ fn parse(command: &str, raw: Vec<String>) -> Result<Args, String> {
                 | "--land"
                 | "--steps"
                 | "--dry-run"
+                | "--progress"
         ) && it
             .next()
             .is_none_or(|v| v.starts_with("--") || v.trim().is_empty())
@@ -975,7 +987,7 @@ fn on_site(command: &str, args: &Args) -> Result<(), String> {
                 println!("暂停：搭建已到 {to}，复核后继续");
                 return Ok(());
             }
-            println!("搭建完成");
+            say("搭建完成");
         }
         if let Some(route) = demolish {
             let begin = if doing_down { from } else { 0 };
