@@ -358,22 +358,30 @@ fn probe_float(args: &Args, shot: &Shot) -> Result<(), String> {
     let begin = Instant::now();
     let fit = stamp.preview(first, &span);
     println!("判据耗时 {} 毫秒", begin.elapsed().as_millis());
+    let lines = |r: &crate::wire::Reading| {
+        for (e, line) in r.lines.iter().enumerate() {
+            if let Some((shaped, strength)) = line {
+                let rim = r.rims[e]
+                    .map(|rim| {
+                        format!(
+                            "，{}里侧 {:.0?} 外侧 {:.0?}",
+                            if rim.top { "顶面" } else { "" },
+                            rim.inside,
+                            rim.outside
+                        )
+                    })
+                    .unwrap_or_default();
+                println!(
+                    "  棱 {e}：{} {strength:.1}{rim}",
+                    if *shaped { "成形" } else { "未成形" }
+                );
+            }
+        }
+    };
     match &fit {
         Ok(f) => {
             println!("放置前：预览在目标格（{f}）");
-            for (e, line) in f.cells[0].lines.iter().enumerate() {
-                if let Some((shaped, strength)) = line {
-                    let rim = f.cells[0].rims[e]
-                        .map(|(g, top)| {
-                            format!("，{}里侧减外侧 {g:.0?}", if top { "顶面" } else { "" })
-                        })
-                        .unwrap_or_default();
-                    println!(
-                        "  棱 {e}：{} {strength:.1}{rim}",
-                        if *shaped { "成形" } else { "未成形" }
-                    );
-                }
-            }
+            lines(&f.cells[0]);
             if f.yaw.abs() as f32 > YAW_LIMIT {
                 println!(
                     "  镜头偏航 {}° 超出施工容差 {YAW_LIMIT}°：施工时会在按键前拒绝",
@@ -384,6 +392,10 @@ fn probe_float(args: &Args, shot: &Shot) -> Result<(), String> {
         Err(e) => println!("放置前：拒绝（{e}）"),
     }
     if before.is_some() {
+        if let Ok(f) = &fit {
+            println!("放置后同一位置的各棱：");
+            lines(&stamp.look(shot, f.pose(), &span)?[0]);
+        }
         match fit.and_then(|f| {
             if shot.thumb().shift(&first.thumb()) != Some((0, 0)) {
                 return Err("前后画面背景有位移或不可辨".into());

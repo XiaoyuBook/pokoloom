@@ -12,12 +12,12 @@ use crate::{
 use std::sync::Arc;
 use vision_ops::pixel::RgbaImage;
 
-const FOCUS: f32 = 211.6;
-const PITCH: f32 = 0.645;
-const ABOVE: f32 = 4.47;
-const WAIST: f32 = 0.31;
+pub(crate) const FOCUS: f32 = 211.6;
+pub(crate) const PITCH: f32 = 0.645;
+pub(crate) const ABOVE: f32 = 4.47;
+pub(crate) const WAIST: f32 = 0.31;
 /// 界面从这一行往下，地面只画到这里。
-const FLOOR: usize = 840;
+pub(crate) const FLOOR: usize = 840;
 /// 朝向太阳的方向：每升高一格，往左 0.55 格、往近处 0.15 格。影子落在右边的邻格。
 const SUN: [f32; 3] = [-0.55, 1.0, -0.15];
 
@@ -77,6 +77,16 @@ pub(crate) struct Scene {
     pub red: bool,
     pub count: u32,
     pub hint: Hint,
+    /// 随身栏里手持的那一格是否亮着。
+    pub hand: bool,
+    /// 没按 ZL 时提示行显示一次放几块。
+    pub shows: u32,
+    /// 预览偏出格子多少（右、深，格）。
+    pub nudge: [f32; 2],
+    /// 整个场面在画面上横向挪了多少像素（角色和界面不动）。
+    pub slide: i32,
+    /// 整个场面从左到右由暗到亮地变了多少：左边缘暗这么多成的一半，右边缘亮同样多。
+    pub ramp: f32,
 }
 
 impl Default for Scene {
@@ -92,6 +102,11 @@ impl Default for Scene {
             red: false,
             count: 13,
             hint: Hint::Place,
+            hand: true,
+            shows: 1,
+            nudge: [0.0; 2],
+            slide: 0,
+            ramp: 0.0,
         }
     }
 }
@@ -264,7 +279,11 @@ impl Camera {
 
 impl Scene {
     fn ui(&self) -> crate::target::tests::Canvas {
-        let mut c = base(self.count, 1);
+        let mut c = base(self.count, self.shows);
+        if !self.hand {
+            // 手持格的高亮没了：不再拿着方块。
+            c.fill(480 + 107 * SLOT - 40, 903, 81, 55, [245; 3]);
+        }
         if self.hint != Hint::Released {
             c = held(c, self.hint == Hint::Replace);
         }
@@ -339,10 +358,15 @@ impl Scene {
                 )
             }
         };
+        let moved = [
+            cam.org[0] - self.nudge[0],
+            cam.org[1],
+            cam.org[2] - self.nudge[1],
+        ];
         let preview = self
             .preview
             .iter()
-            .filter_map(|&c| hit(cam.org, dir, c))
+            .filter_map(|&c| hit(moved, dir, c))
             .min_by(|a, b| a.0.total_cmp(&b.0))
             .filter(|h| h.0 < reach);
         if let Some((_, axis, high)) = preview {
@@ -355,7 +379,8 @@ impl Scene {
             };
             color = [0, 1, 2].map(|a| color[a] + (tint[a] * self.light - color[a]) * alpha);
         }
-        color.map(|v| v.round().clamp(0.0, 255.0) as u8)
+        let ramp = 1.0 + self.ramp * (x as f32 / WIDTH as f32 - 0.5);
+        color.map(|v| (v * ramp).round().clamp(0.0, 255.0) as u8)
     }
 
     /// 整幅 1080p 画面，RGBA。
@@ -375,6 +400,7 @@ impl Scene {
                         // 界面和角色画在地面之上，其余都是空白底色。
                         if px[..3] == [245; 3] {
                             let (x, y) = (i % width, band * 105 + i / width);
+                            let x = (x as i32 - self.slide).max(0) as usize;
                             px[..3].copy_from_slice(&self.pixel(cam, x, y));
                         }
                     }
@@ -595,7 +621,7 @@ fn replace_mode_red_preview_and_unheld_zl_are_refused() {
             ..good.clone()
         };
         let err = review(&m, &red).unwrap_err();
-        assert!(err.contains("红"), "{ground:?}: {err}");
+        assert!(err.contains("预览"), "{ground:?}: {err}");
     }
     // 没学过替换模式的反例，就不能确认是普通放置。
     let mut blind = m.clone();
@@ -725,9 +751,13 @@ fn second_layer_on_same_material() {
     }
 }
 
-/// 一次放四块、九块：只看这一组的外轮廓。整组挪了一格就得拒绝。
+/// 一次放四块、九块暂不支持：各格的棱互相遮挡，里面的格子一条棱也读不到，红色非法预览
+/// 和已被占用的格子都会被别的格子冲淡。预览画得再规整也在按键前拒绝。
+///
+/// 评审必改 2 的后半：九块里有一格是鲜红的非法预览、正中那格已经有方块，旧判据把九格的
+/// 读数合在一起算，照样放行。
 #[test]
-fn batches_are_read_by_their_outline() {
+fn repair_batches_are_refused_before_the_press() {
     use crate::air::{Size, Tilt, cover};
     for size in [Size::Four, Size::Nine] {
         let cells = cover(AT, size, Tilt::Flat);
@@ -736,21 +766,29 @@ fn batches_are_read_by_their_outline() {
             preview: cells.clone(),
             ..Scene::default()
         };
-        seen(&before, &cells, &[]).unwrap_or_else(|e| panic!("{size:?}: {e}"));
-        let moved = Scene {
-            preview: cells.iter().map(|c| Cell { x: c.x + 1, ..*c }).collect(),
-            ..before.clone()
-        };
-        assert!(seen(&moved, &cells, &[]).is_err(), "{size:?}");
-        // 画面上其实只有一块的预览。
-        let one = Scene {
-            preview: vec![TARGET],
-            ..before.clone()
-        };
-        assert!(seen(&one, &cells, &[]).is_err(), "{size:?}");
-        placed(&before, &after(&before, &cells), &cells, &[])
-            .unwrap_or_else(|e| panic!("{size:?}: {e}"));
+        let err = seen(&before, &cells, &[]).unwrap_err();
+        assert!(err.contains("暂不支持"), "{size:?}: {err}");
     }
+    let cells = cover(AT, Size::Nine, Tilt::Flat);
+    let mid = cells[cells.len() / 2];
+    let voxels = cells
+        .iter()
+        .map(|&c| match c {
+            c if c == mid => block(c, STONE),
+            c if c == cells[0] => (c, Voxel::Ghost([245.0, 30.0, 30.0], 0.65)),
+            c => ghost(c, 0.34),
+        })
+        .collect();
+    let mixed = Plain {
+        voxels,
+        ..Plain::default()
+    }
+    .shot();
+    let solid = BTreeSet::new();
+    let err = stamp(&mixed, &cells, &solid)
+        .preview(&mixed, &Span::default())
+        .unwrap_err();
+    assert!(err.contains("暂不支持"), "{err}");
 }
 
 /// 第二张前帧只在第一张找到的位置附近找，预览挪走了照样拒绝。
@@ -778,4 +816,574 @@ fn second_look_follows_the_first() {
     }
     .shot();
     assert!(stamp.again(&gone, &span, &first).is_err());
+}
+
+// ---- 以下反例用第二套画法 `Plain`：颜色、透明度、明暗都由用例直接给。 ----
+
+use super::plain::{Plain, Voxel};
+
+const WHITE: [f32; 3] = [255.0; 3];
+pub(crate) const STONE: [f32; 3] = [115.0, 118.0, 122.0];
+pub(crate) const CLAY: [f32; 3] = [205.0, 160.0, 95.0];
+pub(crate) const SAND: [f32; 3] = [218.0, 195.0, 132.0];
+
+/// 两套画法都能出一张按住或松开 ZL 的整幅画面。
+pub(crate) trait Picture {
+    fn frame(&self, hint: Hint) -> Arc<Vec<u8>>;
+}
+
+impl Picture for Scene {
+    fn frame(&self, hint: Hint) -> Arc<Vec<u8>> {
+        Scene {
+            hint,
+            ..self.clone()
+        }
+        .bytes()
+    }
+}
+
+impl Picture for Plain {
+    fn frame(&self, hint: Hint) -> Arc<Vec<u8>> {
+        Plain::frame(self, hint)
+    }
+}
+
+pub(crate) fn ghost(c: Cell, alpha: f32) -> (Cell, Voxel) {
+    (c, Voxel::Ghost(WHITE, alpha))
+}
+
+pub(crate) fn block(c: Cell, color: [f32; 3]) -> (Cell, Voxel) {
+    (c, Voxel::Solid(color))
+}
+
+/// 远处几块不同颜色的地面：整幅画面有了认得出位置的大块，背景有没有挪动才看得出来。
+/// 离目标格和两侧的参照都远。
+pub(crate) fn beds() -> Vec<([f32; 4], [f32; 3])> {
+    vec![
+        ([-6.5, -4.0, 1.5, 3.5], [186.0, 84.0, 96.0]),
+        ([4.2, 6.0, -0.5, 1.2], [70.0, 112.0, 58.0]),
+        ([-6.0, -4.5, -1.8, -0.4], [126.0, 92.0, 60.0]),
+        ([3.6, 5.2, 4.5, 6.5], [204.0, 196.0, 118.0]),
+        ([-2.0, -0.4, 5.8, 7.2], [118.0, 84.0, 66.0]),
+        ([6.6, 8.4, 2.4, 4.0], [92.0, 140.0, 84.0]),
+    ]
+}
+
+/// 一格白色半透明预览落在目标格。
+pub(crate) fn plain(ground: [f32; 3]) -> Plain {
+    Plain {
+        ground,
+        slabs: beds(),
+        voxels: vec![ghost(TARGET, 0.34)],
+        ..Plain::default()
+    }
+}
+
+fn plain_review(m: &Memory, scene: &Plain) -> Result<Fit, String> {
+    let shot = scene.shot();
+    let solid = BTreeSet::new();
+    Site::review_stamp(
+        m,
+        SLOT,
+        &shot,
+        &stamp(&shot, &[TARGET], &solid),
+        &Span::default(),
+        None,
+    )
+}
+
+fn plain_placed(before: &Plain, after: &Plain) -> Result<Landed, String> {
+    let (was, now) = (before.shot(), after.shot());
+    let solid = BTreeSet::new();
+    let stamp = stamp(&was, &[TARGET], &solid);
+    let span = Span::default();
+    let fit = stamp.preview(&was, &span)?;
+    stamp.landed(&fit, &was, &now, &span)
+}
+
+/// 两套画法对同一个场面得画出同一个几何：预览都落在判据去找的地方。
+#[test]
+fn both_painters_put_the_preview_where_the_criterion_looks() {
+    let m = memory();
+    for yaw in [0.0, 3.0, -4.0] {
+        for ground in [[110.0, 170.0, 82.0], SAND, [150.0, 140.0, 120.0]] {
+            let fit = plain_review(
+                &m,
+                &Plain {
+                    yaw,
+                    ..plain(ground)
+                },
+            )
+            .unwrap_or_else(|e| panic!("{yaw} {ground:?}: {e}"));
+            assert!(
+                (fit.yaw as f32 - yaw).abs() <= 2.0,
+                "{yaw} {ground:?}: {fit}"
+            );
+            assert!(
+                fit.shift[0].abs() <= 6 && fit.shift[1].abs() <= 6,
+                "{yaw} {ground:?}: {fit}"
+            );
+        }
+    }
+    // 预览不在目标格：照样拒绝。
+    for n in [cell(1, 0, 1), cell(-1, 0, 1), cell(0, 0, 2), cell(0, 1, 1)] {
+        let aside = Plain {
+            voxels: vec![ghost(n, 0.34)],
+            ..Plain::default()
+        };
+        assert!(plain_review(&m, &aside).is_err(), "{n:?}");
+    }
+}
+
+/// 评审必改 1：方块落到了后面一格，目标格还是空的，预览留在目标格。
+/// 旧判据只看“目标格里变了多少 + 棱成形”：穿过空的目标格看到后面的新方块，上半部分就变了，
+/// 预览自己的棱也成形，于是把没放进目标格的方块确认成了已放。
+#[test]
+fn repair_block_behind_with_the_preview_left_in_place_is_not_confirmed() {
+    let behind = cell(0, 0, 2);
+    // 纯色、分明暗、带影子（太阳在后面，影子朝镜头落在目标格上）、与地面同色的方块。
+    let sun = Some([0.0, 1.0, 1.1]);
+    for (name, ground, color, faces, sun) in [
+        (
+            "草地上的土块",
+            [110.0, 170.0, 82.0],
+            CLAY,
+            [1.0, 0.8, 0.62],
+            None,
+        ),
+        (
+            "不分明暗的纯色块",
+            [110.0, 170.0, 82.0],
+            CLAY,
+            [1.0; 3],
+            None,
+        ),
+        ("沙地上的石块", SAND, STONE, [1.0, 0.8, 0.62], None),
+        (
+            "影子落在目标格上",
+            [110.0, 170.0, 82.0],
+            CLAY,
+            [1.0, 0.8, 0.62],
+            sun,
+        ),
+        ("影子里与地面同色的方块", SAND, SAND, [1.0, 0.6, 0.5], sun),
+        (
+            "浅色地面上的白块",
+            [150.0, 140.0, 120.0],
+            [240.0; 3],
+            [1.0, 0.8, 0.62],
+            sun,
+        ),
+    ] {
+        let before = Plain {
+            faces,
+            sun,
+            ..plain(ground)
+        };
+        let wrong = Plain {
+            voxels: vec![ghost(TARGET, 0.34), block(behind, color)],
+            count: 12,
+            hint: Hint::Released,
+            ..before.clone()
+        };
+        let r = plain_placed(&before, &wrong);
+        assert!(r.is_err(), "{name}: {r:?}");
+        // 同样的方块真的落在目标格、预览挪到后面或上面：照常确认（纯色块除外，见下）。
+        for moved in [behind, cell(0, 1, 1)] {
+            let right = Plain {
+                voxels: vec![block(TARGET, color), ghost(moved, 0.34)],
+                ..wrong.clone()
+            };
+            let r = plain_placed(&before, &right);
+            if faces == [1.0; 3] || color == ground {
+                // 各面一样亮的纯色块、和地面分不出来的方块：看不出是不是不透明的，宁可停。
+                continue;
+            }
+            r.unwrap_or_else(|e| panic!("{name} {moved:?}: {e}"));
+        }
+    }
+    // 后面的方块下面三分之一是另一种颜色，那道分界落在目标格顶面与正面之间的棱附近，
+    // 看上去像是面间的棱变分明了。这时靠另外两样：
+    // - 铺地从后面一格开始、方块下截与铺地差不多深浅：那条底边放置前就在，不算新冒出来的；
+    //   但目标格里别的格子挡不到的那一块没有变。
+    // - 影子盖住了目标格：那一块也变了，但透过目标格看得到后面那格新冒出来的底边。
+    let grass = [110.0, 170.0, 82.0];
+    let paved = [150.0, 140.0, 120.0];
+    for (name, slabs, low, faces, sun, why) in [
+        (
+            "铺地从后一格开始",
+            vec![([-3.0, 3.0, 1.5, 5.0], paved)],
+            [150.0, 140.0, 70.0],
+            [1.0; 3],
+            None,
+            "靠近处没有变",
+        ),
+        (
+            "影子盖住目标格",
+            vec![],
+            [60.0, 50.0, 45.0],
+            [1.0, 0.8, 0.62],
+            sun,
+            "后面一格的底边",
+        ),
+    ] {
+        let before = Plain {
+            slabs,
+            faces,
+            sun,
+            band: Some((0.35, low)),
+            ..plain(grass)
+        };
+        let wrong = Plain {
+            voxels: vec![ghost(TARGET, 0.34), block(behind, CLAY)],
+            count: 12,
+            hint: Hint::Released,
+            ..before.clone()
+        };
+        let err = plain_placed(&before, &wrong).unwrap_err();
+        assert!(err.contains(why), "{name}: {err}");
+    }
+    // 原有画法下也一样：每种地面上，方块在后面、预览留在目标格。
+    for ground in GROUNDS {
+        let before = Scene {
+            ground,
+            ..Scene::default()
+        };
+        let wrong = Scene {
+            blocks: vec![behind],
+            count: 12,
+            hint: Hint::Released,
+            ..before.clone()
+        };
+        let r = placed(&before, &wrong, &[TARGET], &[]);
+        assert!(r.is_err(), "{ground:?}: {r:?}");
+    }
+}
+
+/// 评审必改 2：红色非法预览的判据原先写死了颜色差（红比绿、蓝多 40 或 70），天一暗、
+/// 红得淡一些就全漏过去。现在只认合法预览的样子（顶面是一层偏白的半透明），全按比例算。
+#[test]
+fn repair_red_preview_is_refused_in_any_light() {
+    let m = memory();
+    // 评审给的两张：白天沙地上淡淡的红，和夜里草地上的红。
+    let faint = Plain {
+        ground: SAND,
+        voxels: vec![(TARGET, Voxel::Ghost([225.0, 68.0, 62.0], 0.26))],
+        ..Plain::default()
+    };
+    let err = plain_review(&m, &faint).unwrap_err();
+    assert!(err.contains("预览"), "{err}");
+    let night = Scene {
+        ground: Ground::Grass,
+        red: true,
+        light: 0.26,
+        ..Scene::default()
+    };
+    assert!(review(&m, &night).is_err());
+    let grounds = [
+        [110.0, 170.0, 82.0],
+        SAND,
+        [150.0, 140.0, 120.0],
+        [90.0, 60.0, 40.0],
+        [243.0, 242.0, 239.0],
+    ];
+    for light in [1.0, 0.7, 0.45, 0.26] {
+        for ground in grounds {
+            for (tint, alpha) in [
+                ([225.0, 68.0, 62.0], 0.26),
+                ([245.0, 30.0, 30.0], 0.65),
+                ([205.0, 48.0, 44.0], 0.5),
+                ([235.0, 60.0, 50.0], 0.4),
+            ] {
+                let red = Plain {
+                    ground,
+                    light,
+                    voxels: vec![(TARGET, Voxel::Ghost(tint, alpha))],
+                    ..Plain::default()
+                };
+                let r = plain_review(&m, &red);
+                assert!(
+                    r.is_err(),
+                    "{light} {ground:?} {tint:?} {alpha}: {}",
+                    r.unwrap()
+                );
+            }
+        }
+    }
+    // 同样的地面上，偏白的合法预览照常认得出，稍暗一些也行。
+    for light in [1.0, 0.7] {
+        for ground in &grounds[..3] {
+            for tint in [WHITE, [236.0, 242.0, 255.0]] {
+                let good = Plain {
+                    ground: *ground,
+                    light,
+                    voxels: vec![(TARGET, Voxel::Ghost(tint, 0.38))],
+                    ..Plain::default()
+                };
+                plain_review(&m, &good).unwrap_or_else(|e| panic!("{light} {ground:?}: {e}"));
+            }
+        }
+    }
+}
+
+/// 评审必改 3：目标格里已经有一块没入账的方块、被挤开的预览淡得看不见；或者根本没有预览，
+/// 只是平地上有一块和立方体外框恰好同形的色块。旧判据只看棱线两侧有没有台阶，两样都放行。
+#[test]
+fn repair_things_that_are_not_a_preview_are_refused() {
+    let m = memory();
+    // 评审给的两张。
+    let taken = Plain {
+        ground: [243.0, 242.0, 239.0],
+        voxels: vec![block(TARGET, STONE), ghost(cell(0, 1, 1), 0.34)],
+        ..Plain::default()
+    };
+    let err = plain_review(&m, &taken).unwrap_err();
+    assert!(err.contains("已有方块"), "{err}");
+    let patch = Plain {
+        slabs: vec![([-0.62, 0.62, 0.5, 3.16], [185.0, 175.0, 155.0])],
+        ..Plain::default()
+    };
+    let err = plain_review(&m, &patch).unwrap_err();
+    assert!(err.contains("预览"), "{err}");
+    // 各种颜色的方块占着目标格，预览被挤到上面、后面，或者淡得看不见。
+    for (ground, color) in [
+        ([243.0, 242.0, 239.0], STONE),
+        ([110.0, 170.0, 82.0], CLAY),
+        (SAND, STONE),
+        (SAND, [60.0, 50.0, 45.0]),
+        ([110.0, 170.0, 82.0], [240.0; 3]),
+        ([150.0, 140.0, 120.0], [200.0, 60.0, 50.0]),
+    ] {
+        for faces in [[1.0, 0.8, 0.62], [1.0; 3]] {
+            for pushed in [Some(cell(0, 1, 1)), Some(cell(0, 0, 2)), None] {
+                let mut voxels = vec![block(TARGET, color)];
+                voxels.extend(pushed.map(|c| ghost(c, 0.2)));
+                let scene = Plain {
+                    ground,
+                    faces,
+                    voxels,
+                    ..Plain::default()
+                };
+                let r = plain_review(&m, &scene);
+                assert!(
+                    r.is_err(),
+                    "{ground:?} {color:?} {faces:?} {pushed:?}: {}",
+                    r.unwrap()
+                );
+            }
+        }
+    }
+    // 平地上同形的色块：深的、浅的、偏黄的。
+    for color in [
+        [185.0, 175.0, 155.0],
+        [70.0, 90.0, 60.0],
+        [230.0, 225.0, 200.0],
+        [200.0, 180.0, 90.0],
+    ] {
+        for far in [3.16, 2.6, 3.6] {
+            let patch = Plain {
+                slabs: vec![([-0.62, 0.62, 0.5, far], color)],
+                ..Plain::default()
+            };
+            let r = plain_review(&m, &patch);
+            assert!(r.is_err(), "{color:?} {far}: {}", r.unwrap());
+        }
+    }
+}
+
+/// 顶面像不像合法预览，逐条规则各有一个只有它拦得住的读数。合法的两条是实机量到的。
+#[test]
+fn top_rim_is_judged_against_the_look_of_a_legal_preview() {
+    let rim = |inside: [f32; 3], outside: [f32; 3]| Rim {
+        inside,
+        outside,
+        top: true,
+    };
+    // 实机：草地上、沙地上的合法预览顶面。
+    rim([233.0, 242.0, 159.0], [196.0, 247.0, 75.0])
+        .pale()
+        .unwrap();
+    rim([254.0, 242.0, 178.0], [253.0, 245.0, 164.0])
+        .pale()
+        .unwrap();
+    // 合成：白色 0.34、0.45，天暗到七成也一样。
+    for light in [1.0, 0.7, 0.4] {
+        for ground in [[110.0, 170.0, 82.0], SAND, [90.0, 60.0, 40.0]] {
+            for alpha in [0.34, 0.45] {
+                let inside = ground.map(|g: f32| (g + (255.0 - g) * alpha) * light);
+                rim(inside, ground.map(|g| g * light))
+                    .pale()
+                    .unwrap_or_else(|e| panic!("{light} {ground:?} {alpha}: {e}"));
+            }
+        }
+    }
+    // 淡红盖在沙地上：红没怎么变，绿和蓝被压暗了。
+    let red = rim([219.8, 162.0, 113.8], SAND);
+    assert_eq!(red.pale(), Err("有的颜色比四周暗"));
+    // 实机：已经放好的方块的顶面（草地上）。
+    assert!(
+        rim([201.0, 186.0, 143.0], [165.0, 204.0, 74.0])
+            .pale()
+            .is_err()
+    );
+    // 和四周一样：什么也没盖上去。
+    let none = rim([200.0, 199.0, 201.0], [200.0; 3]);
+    assert_eq!(none.pale(), Err("没有比四周亮"));
+    // 草地上一块偏黄的色块：亮是亮了，但盖上去的不是白色。
+    let slab = rim([185.0, 175.0, 155.0], [110.0, 170.0, 82.0]);
+    assert_eq!(slab.pale(), Err("盖在上面的不是一层偏白的半透明"));
+    // 暗红的地上盖了红：三个通道都亮了，红亮得多。
+    let dark = rim([157.0, 64.0, 51.0], [90.0, 60.0, 40.0]);
+    assert_eq!(dark.pale(), Err("盖在上面的不是一层偏白的半透明"));
+    // 草地上不透明的白块：比任何半透明都亮。
+    let solid = rim([240.0; 3], [110.0, 170.0, 82.0]);
+    assert_eq!(solid.pale(), Err("盖在上面的不是一层偏白的半透明"));
+    // 暗得像不透明的东西；实机量到的合法侧面（暗一两成）不算。
+    assert!(rim(STONE, [243.0, 242.0, 239.0]).opaque());
+    assert!(!rim([245.0, 206.0, 131.0], [255.0, 245.0, 172.0]).opaque());
+    assert!(!rim([164.0, 202.0, 75.0], [186.0, 234.0, 90.0]).opaque());
+}
+
+/// 顶面至少两条棱像合法预览，不像的最多一条；每条各自判断，不取平均。
+#[test]
+fn every_top_rim_counts_on_its_own() {
+    let good = Rim {
+        inside: [233.0, 242.0, 159.0],
+        outside: [196.0, 247.0, 75.0],
+        top: true,
+    };
+    let red = Rim {
+        inside: [219.8, 162.0, 113.8],
+        outside: SAND,
+        top: true,
+    };
+    let side = Rim {
+        inside: [164.0, 202.0, 75.0],
+        outside: [186.0, 234.0, 90.0],
+        top: false,
+    };
+    let stone = Rim {
+        inside: STONE,
+        outside: [243.0, 242.0, 239.0],
+        top: false,
+    };
+    let reading = |rims: &[Rim]| {
+        let mut r = Reading::default();
+        for (e, rim) in rims.iter().enumerate() {
+            r.lines[e] = Some((true, 20.0));
+            r.rims[e] = Some(*rim);
+        }
+        r
+    };
+    Stamp::legal(&reading(&[good, good, side])).unwrap();
+    Stamp::legal(&reading(&[good, good, good, side, side])).unwrap();
+    // 三条里有一条被别的东西搅了，还剩两条。
+    Stamp::legal(&reading(&[good, red, good])).unwrap();
+    for (name, rims, why) in [
+        ("只有一条", vec![good, side, side], "只看得清 1 条"),
+        ("一条也没有", vec![side, side], "只看得清 0 条"),
+        ("一好一坏", vec![good, red], "不像合法的预览"),
+        ("两条都不像", vec![good, red, red, good], "不像合法的预览"),
+        ("全不像", vec![red, red, red], "不像合法的预览"),
+        ("侧面暗得不透明", vec![good, good, good, stone], "已有方块"),
+    ] {
+        let err = Stamp::legal(&reading(&rims)).unwrap_err();
+        assert!(err.contains(why), "{name}: {err}");
+    }
+    // 没成形的棱不算数：读数再怪也不影响。
+    let mut r = reading(&[good, good, red, red]);
+    r.lines[2] = Some((false, 3.0));
+    r.lines[3] = None;
+    Stamp::legal(&r).unwrap();
+}
+
+/// 偏航容差是 5°：四度放行，六度半就拒绝。（评审第 6 条：容差放宽到 8°，原有测试只取了
+/// 0°、±3°、±10°，照样全过。）
+#[test]
+fn camera_yaw_tolerance_is_five_degrees() {
+    let m = memory();
+    for ground in [Ground::Seam, Ground::Grass] {
+        for yaw in [-4.0, 4.0] {
+            let scene = Scene {
+                ground,
+                yaw,
+                ..Scene::default()
+            };
+            review(&m, &scene).unwrap_or_else(|e| panic!("{ground:?} {yaw}: {e}"));
+        }
+        for yaw in [-7.5, -6.5, 6.5, 7.5] {
+            let scene = Scene {
+                ground,
+                yaw,
+                ..Scene::default()
+            };
+            let err = review(&m, &scene).unwrap_err();
+            assert!(err.contains("偏航"), "{ground:?} {yaw}: {err}");
+        }
+    }
+}
+
+/// 预览横跨在两格之间：离投影超过邻格距离的四成就拒绝。（评审第 6 条：把这个上限改成
+/// 十倍，原有测试照样全过。）
+#[test]
+fn preview_between_two_cells_is_refused() {
+    for ground in [Ground::Grass, Ground::Sand, Ground::Seam] {
+        // 一格在画面上宽两百多像素、深一百出头：横着偏四分之一格、往深处偏半格都超了。
+        for nudge in [[0.25, 0.0], [-0.25, 0.0], [0.0, 0.5], [0.0, 0.4]] {
+            let scene = Scene {
+                ground,
+                nudge,
+                ..Scene::default()
+            };
+            let err = seen(&scene, &[TARGET], &[]).unwrap_err();
+            assert!(
+                err.contains("预览偏离目标格"),
+                "{ground:?} {nudge:?}: {err}"
+            );
+        }
+        // 偏出一点点：还算在目标格。
+        for nudge in [[0.05, 0.0], [0.0, 0.15]] {
+            let scene = Scene {
+                ground,
+                nudge,
+                ..Scene::default()
+            };
+            seen(&scene, &[TARGET], &[]).unwrap_or_else(|e| panic!("{ground:?} {nudge:?}: {e}"));
+        }
+    }
+}
+
+/// 放置后整个场面都在变（一道由暗到亮的光扫过整幅画面）：目标格里变了不说明什么。
+/// （评审第 6 条：把“两格开外没有同样地变”的上限改成一百倍，原有测试照样全过。）
+#[test]
+fn whole_scene_changing_is_not_a_landing() {
+    for ground in [Ground::Grass, Ground::Sand, Ground::Seam] {
+        let before = Scene {
+            ground,
+            ..Scene::default()
+        };
+        let now = Scene {
+            ramp: 3.0,
+            ..after(&before, &[TARGET])
+        };
+        let err = placed(&before, &now, &[TARGET], &[]).unwrap_err();
+        assert!(err.contains("整个场面都在变"), "{ground:?}: {err}");
+    }
+}
+
+/// 邻格里另有一个成形的半透明立方体时，要把那一格当成预览所在的格子、按它自己的大小和
+/// 位置整格去找；只读“不与目标格共用的棱”在这里凑不齐轮廓。（评审第 6 条：去掉这一种找法，
+/// 原有测试照样全过。）
+#[test]
+fn a_cube_in_the_cell_behind_is_found_on_its_own_terms() {
+    for ground in [Ground::Planks, Ground::Tiles] {
+        let scene = Scene {
+            ground,
+            yaw: -3.0,
+            preview: vec![TARGET, cell(0, 0, 2)],
+            ..Scene::default()
+        };
+        let err = seen(&scene, &[TARGET], &[]).unwrap_err();
+        assert!(err.contains("邻格"), "{ground:?}: {err}");
+    }
 }

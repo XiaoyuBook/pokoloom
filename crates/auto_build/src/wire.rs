@@ -5,12 +5,16 @@
 //! 变暗、阴影缓慢移动都不改变它；空地上没有成组、成立方体形状的台阶。
 //!
 //! - 放置前：目标格的可见棱多数有台阶，位置与投影相差不到半格，镜头偏航在容差内，
-//!   账上为空的邻格没有同样成形的棱（预览落在邻格，或目标格已被占、预览被挤到邻格）。
-//! - 放置后：目标格内的画面大面积变了，两格开外没有同样地变，同一组棱几乎全部成形。
-//!   变的是不是目标格，由“目标格变了且成形 + 库存恰好扣减”共同确定。邻格不逐点比较颜色：
-//!   新方块的影子落到那里不算数，只有左右邻格也变了、且自己成形为方块才停。
+//!   账上为空的邻格没有同样成形的棱（预览落在邻格，或目标格已被占、预览被挤到邻格）；
+//!   顶面看上去是一层偏白的半透明（红色非法预览、已有的深色或有颜色的东西都不是）。
+//! - 放置后：目标格内的画面大面积变了，两格开外没有同样地变，同一组棱几乎全部成形；
+//!   目标格里别的格子挡不到的那一块也变了，透过它看不到后面一格的底边，两个面之间的棱
+//!   比预览时更分明——这三样合起来说明目标格里是不透明的方块，而不是还留在原处的预览。
+//!   左右的邻格不逐点比较颜色：新方块的影子落到那里不算数，只有它也变了、且自己成形为
+//!   方块才停。
 //!
-//! 门槛均为由一组真实画面离线量出的初值，待实机复核。
+//! 一次只核对一格：四块、九块的预览里各格的棱互相遮挡，无法逐格排除非法预览，一律拒绝。
+//! 门槛均为由一组真实画面离线量出的初值，待实机复核；拿不准的一律按拒绝处理。
 
 use crate::{
     air::{self, Boxed, Hang},
@@ -52,19 +56,32 @@ const OUTLINE: usize = 4;
 const NEAR: f32 = 0.4;
 /// 施工时镜头相对格子的偏航容差，度。平移核对与“预览在正前方一格”都按对正推算。
 pub(crate) const YAW_LIMIT: f32 = 5.0;
+/// 量偏航时最多认到多少度：再大就接近 45°，分不清格子朝哪边。
+const TURNED: i32 = 38;
+/// 量偏航时在棱线法向多少像素里找台阶实际的位置。
+const SEEK: i32 = 7;
+/// 量到的棱线位置与立方体的投影相差的均方根超过这么多像素，就不是一个立方体。
+const LOOSE: f32 = 2.5;
 /// 扣除整体明暗漂移后，一个点的颜色相对变化超过这么多才算变了。
 const MOVED: f32 = 0.12;
 /// 放置后目标格内至少这么大比例的点变了。
 const CHANGED: f32 = 0.3;
 /// 两格开外的参照区域里变了的比例不得超过目标格的这么多成，否则是整个场面在变。
 const QUIET: f32 = 0.5;
-/// 目标区域里明显偏红的像素超过这个比例，按红色非法预览拒绝。
-const RED: f32 = 0.25;
-/// 顶面轮廓里侧比外侧多出来的红，超过绿、蓝这么多，也按红色预览拒绝。普通预览偏白，
-/// 把暗的通道提得更多，红不会单独冒出来。
-const REDDER: f32 = 40.0;
-/// 预览把绿或蓝压暗超过这么多、同时红没有跟着暗，也按红色预览拒绝。
-const DIMMED: f32 = 15.0;
+/// 合法预览的顶面是一层偏白的半透明，只会把地面提亮：任何一个通道比四周暗了这么多成
+/// 就不是（红色非法预览会把绿和蓝压下去，深色的方块三个通道都暗）。全按比例算，
+/// 天黑、阴影里整体变暗不影响。实机量到的合法顶面最多暗 2%。
+const DULLED: f32 = 0.06;
+/// 半透明的程度在这个范围里试：盖上去的颜色须接近白色。实机量到的顶面约为 0.4 到 0.5。
+const ALPHAS: (f32, f32) = (0.15, 0.6);
+/// 盖上去的颜色三个通道最多相差这么多成，才算接近白色。
+const WHITE: f32 = 0.2;
+/// 盖上去的颜色不会比纯白亮多少；算出来亮得多，说明那是不透明的浅色东西。
+const OVER: f32 = 25.0;
+/// 轮廓上任何一条棱里侧比外侧暗了这么多成，就不是半透明的预览。实机量到的侧面最多暗 24%。
+const OPAQUE: f32 = 0.45;
+/// 量颜色时容许的读数误差，0–255。
+const NOISE: f32 = 3.0;
 
 /// 十二条棱：两个顶点号与所沿的轴。
 const EDGES: [(usize, usize, usize); 12] = [
@@ -128,9 +145,57 @@ pub(crate) struct Reading {
     pub capped: f32,
     /// 按棱号：可用的棱是否成形、强度多少；不可用的为空。
     pub lines: [Option<(bool, f32)>; 12],
-    /// 按棱号：轮廓上的棱（只有一侧的面朝向镜头）里侧减外侧的颜色差，取各采样点的中位数；
+    /// 按棱号：轮廓上的棱（只有一侧的面朝向镜头）里侧、外侧的颜色，各取采样点的中位数；
     /// 以及朝镜头的那一面是不是顶面。只在要细看时才算。
-    pub rims: [Option<([f32; 3], bool)>; 12],
+    pub rims: [Option<Rim>; 12],
+}
+
+/// 轮廓上一条棱两侧的颜色。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Rim {
+    pub inside: [f32; 3],
+    pub outside: [f32; 3],
+    /// 里侧是不是顶面。
+    pub top: bool,
+}
+
+impl Rim {
+    /// 里侧减外侧。
+    pub(crate) fn gap(&self) -> [f32; 3] {
+        [0, 1, 2].map(|c| self.inside[c] - self.outside[c])
+    }
+
+    /// 里侧像不像在外侧的颜色上盖了一层偏白的半透明。不像时说明哪里不像。
+    pub(crate) fn pale(&self) -> Result<(), &'static str> {
+        let gap = self.gap();
+        if (0..3).any(|c| gap[c] < -(DULLED * self.outside[c] + NOISE)) {
+            return Err("有的颜色比四周暗");
+        }
+        if gap.iter().all(|&g| g < NOISE + 1.0) {
+            return Err("没有比四周亮");
+        }
+        // 半透明到什么程度不知道，逐个试：总得有一个程度，使盖上去的颜色接近白色。
+        let steps = ((ALPHAS.1 - ALPHAS.0) / 0.025).round() as usize;
+        let white = (0..=steps).any(|i| {
+            let alpha = ALPHAS.0 + 0.025 * i as f32;
+            let tint = [0, 1, 2].map(|c| self.outside[c] + gap[c] / alpha);
+            let (lo, hi) = (
+                tint.iter().copied().fold(f32::MAX, f32::min),
+                tint.iter().copied().fold(f32::MIN, f32::max),
+            );
+            hi <= 255.0 + OVER && hi - lo <= WHITE * hi + NOISE / alpha
+        });
+        if !white {
+            return Err("盖在上面的不是一层偏白的半透明");
+        }
+        Ok(())
+    }
+
+    /// 里侧比外侧暗得太多，不可能是半透明的。
+    fn opaque(&self) -> bool {
+        let gap = self.gap();
+        (0..3).any(|c| gap[c] < -(OPAQUE * self.outside[c] + NOISE))
+    }
 }
 
 impl Reading {
@@ -191,6 +256,35 @@ impl std::fmt::Display for Fit {
             self.total.shaped,
             self.total.usable,
             self.total.sum
+        )
+    }
+}
+
+/// 量到的镜头偏航。
+#[derive(Clone, Debug)]
+pub(crate) struct Bearing {
+    /// 镜头相对格子的偏航，度，可以不是整数。
+    pub yaw: f32,
+    /// 量到的棱线位置与投影相差的均方根，像素。
+    pub rms: f32,
+    /// 用了多少个点。
+    pub points: usize,
+    /// 先找到的整数度摆法。
+    pub fit: Fit,
+}
+
+impl std::fmt::Display for Bearing {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "{:+.1}°（{} 个点，差 {:.1} 像素；轮廓 {}/{}，成形 {}/{}）",
+            self.yaw,
+            self.points,
+            self.rms,
+            self.fit.total.traced,
+            self.fit.total.outline,
+            self.fit.total.shaped,
+            self.fit.total.usable
         )
     }
 }
@@ -352,7 +446,7 @@ fn read(
             let along = [p[0] + dx / 2.0, p[1] + dy / 2.0];
             (mid[0] - along[0]) * normal[0] + (mid[1] - along[1]) * normal[1] > 0.0
         });
-        let mut gaps = [[0.0f32; SAMPLES]; 3];
+        let mut sides = [[[0.0f32; SAMPLES]; 3]; 2];
         let mut steps = [0.0f32; SAMPLES];
         let mut n = 0;
         for step in (0..samples.min(SAMPLES)).filter_map(|i| {
@@ -373,15 +467,17 @@ fn read(
                 .max_by(|a, b| a.1.total_cmp(&b.1))?;
             // 台阶须横跨这条棱：沿棱方向的变化远小于跨棱方向，走向不同的边不算数。
             let along = (at(0.0, reach)?[c] - at(0.0, -reach)?[c]).abs();
-            let gap = match inward {
-                Some(true) => [0, 1, 2].map(|c| i[c] - o[c]),
-                _ => [0, 1, 2].map(|c| o[c] - i[c]),
+            let pair = match inward {
+                Some(true) => [i, o],
+                _ => [o, i],
             };
-            Some((if along <= SKEW * across { across } else { 0.0 }, gap))
+            Some((if along <= SKEW * across { across } else { 0.0 }, pair))
         }) {
             steps[n] = step.0;
-            for (gap, now) in gaps.iter_mut().zip(step.1) {
-                gap[n] = now;
+            for (side, now) in sides.iter_mut().zip(step.1) {
+                for (all, v) in side.iter_mut().zip(now) {
+                    all[n] = v;
+                }
             }
             n += 1;
         }
@@ -405,11 +501,17 @@ fn read(
         r.capped += strength.min(CAP);
         r.lines[e] = Some((shaped, strength));
         if inward.is_some() {
-            let gap = gaps.map(|mut g| {
-                g[..n].sort_by(f32::total_cmp);
-                g[n / 2]
+            let [inside, outside] = sides.map(|side| {
+                side.map(|mut all| {
+                    all[..n].sort_by(f32::total_cmp);
+                    all[n / 2]
+                })
             });
-            r.rims[e] = Some((gap, front == 1 && a >> 1 & 1 == 1));
+            r.rims[e] = Some(Rim {
+                inside,
+                outside,
+                top: front == 1 && a >> 1 & 1 == 1,
+            });
         }
     }
     r
@@ -421,6 +523,24 @@ fn center(b: &Boxed) -> P2 {
         b.v.iter().map(|p| p[0]).sum::<f32>() / n,
         b.v.iter().map(|p| p[1]).sum::<f32>() / n,
     ]
+}
+
+/// 点 `p` 在不在立方体 `b` 的投影之内。
+fn within(b: &Boxed, p: P2) -> bool {
+    (0..6).any(|f| {
+        let (n, high) = (f / 2, f % 2);
+        let (u, w) = ((n + 1) % 3, (n + 2) % 3);
+        let at = |bu: usize, bw: usize| b.v[high << n | bu << u | bw << w];
+        let quad = [at(0, 0), at(1, 0), at(1, 1), at(0, 1)];
+        // 凸四边形：点在四条边的同一侧。
+        let mut sides = [false; 2];
+        for i in 0..4 {
+            let (a, c) = (quad[i], quad[(i + 1) % 4]);
+            let cross = (c[0] - a[0]) * (p[1] - a[1]) - (c[1] - a[1]) * (p[0] - a[0]);
+            sides[usize::from(cross > 0.0)] = true;
+        }
+        sides != [true, true]
+    })
 }
 
 fn neighbors(c: Cell) -> [Cell; 6] {
@@ -435,14 +555,19 @@ fn neighbors(c: Cell) -> [Cell; 6] {
 }
 
 impl Stamp<'_> {
-    fn nominal(&self, c: Cell, yaw: i32) -> Result<Boxed, String> {
-        air::corners(self.body, self.at, self.hang, c, (yaw as f32).to_radians())
+    fn nominal(&self, c: Cell, yaw: f32) -> Result<Boxed, String> {
+        air::corners(self.body, self.at, self.hang, c, yaw.to_radians())
             .ok_or_else(|| "层高投影失败".into())
     }
 
     /// 格 `c` 在摆法 `pose` 下的立方体。大小绕第一个目标格的中心缩放，各格保持相邻。
     fn cube(&self, c: Cell, pose: Pose, span: &Span) -> Result<Boxed, String> {
-        let mut b = self.nominal(c, pose.yaw)?;
+        self.turned(c, pose.yaw as f32, pose, span)
+    }
+
+    /// 同 [`Self::cube`]，偏航另给，可以不是整数度。
+    fn turned(&self, c: Cell, yaw: f32, pose: Pose, span: &Span) -> Result<Boxed, String> {
+        let mut b = self.nominal(c, yaw)?;
         // 几乎侧对镜头的面只露出一条细缝，它的棱和正面的棱挤在一起，不另算一份证据。
         for f in 0..6 {
             let (n, high) = (f / 2, f % 2);
@@ -452,7 +577,7 @@ impl Stamp<'_> {
             let area = ((q[0] - p[0]) * (r[1] - p[1]) - (q[1] - p[1]) * (r[0] - p[0])).abs();
             b.faces[f] &= area * pose.size * pose.size >= SLIVER;
         }
-        let pivot = center(&self.nominal(self.cells[0], pose.yaw)?);
+        let pivot = center(&self.nominal(self.cells[0], yaw)?);
         // 离线诊断时把第一个目标格的中心钉在指定位置。
         let to = span.anchor.unwrap_or(pivot);
         for p in &mut b.v {
@@ -625,11 +750,20 @@ impl Stamp<'_> {
         Ok(least)
     }
 
-    /// 放置前：在投影附近找预览，并排除红色预览和落在邻格的预览。
-    pub(crate) fn preview(&self, s: &Shot, span: &Span) -> Result<Fit, String> {
-        if self.cells.is_empty() {
-            return Err("没有目标".into());
+    /// 一次只核对一格。
+    fn single(&self) -> Result<(), String> {
+        match self.cells.len() {
+            0 => Err("没有目标".into()),
+            1 => Ok(()),
+            n => Err(format!(
+                "一次放 {n} 块暂不支持：各格的棱互相遮挡，无法逐格排除红色非法预览和已被占用的格子"
+            )),
         }
+    }
+
+    /// 放置前：在投影附近找预览，并排除非法预览、已有的东西和落在邻格的预览。
+    pub(crate) fn preview(&self, s: &Shot, span: &Span) -> Result<Fit, String> {
+        self.single()?;
         let patch = self.patch(s, span)?;
         // 先粗找：偏航每 2°、位置每 8 像素、每条棱 6 个点；再在最好的一处细找。
         let coarse = Grid {
@@ -645,25 +779,225 @@ impl Stamp<'_> {
         let (rough, _) = self
             .sweep(&patch, span, self.cells, &coarse)?
             .ok_or("未见预览")?;
-        self.refine(s, &patch, rough, span, true)
+        self.refine(&patch, rough, span, true)
     }
 
     /// 放置前的第二张画面：只在上一张找到的摆法附近找，其余检查与 [`Self::preview`] 相同。
     /// 预览挪走了就找不到，照样拒绝。
     pub(crate) fn again(&self, s: &Shot, span: &Span, first: &Fit) -> Result<Fit, String> {
+        self.single()?;
         let patch = self.patch(s, span)?;
-        self.refine(s, &patch, first.pose(), span, false)
+        self.refine(&patch, first.pose(), span, false)
     }
 
-    /// 从 `rough` 出发对准并下结论。`wide` 时在粗找的误差范围里找，否则只在紧邻处找。
-    fn refine(
-        &self,
-        s: &Shot,
-        patch: &Patch,
-        rough: Pose,
-        span: &Span,
-        wide: bool,
-    ) -> Result<Fit, String> {
+    /// 只量镜头相对格子的偏航，不管立方体落在哪一格。
+    ///
+    /// 预览被挤到别处、或面前是已放的方块时，棱线的方向照样跟着格子走。在 ±`span.yaw` 度、
+    /// `span.px` 像素里找成形最好的一个立方体，成形得不够就不给读数。格子每 90° 重复一次，
+    /// 量出来接近 ±45° 时分不清是哪一边，也不给读数。
+    pub(crate) fn bearing(&self, s: &Shot, span: &Span) -> Result<Bearing, String> {
+        if self.cells.is_empty() {
+            return Err("没有目标".into());
+        }
+        let patch = self.patch(s, span)?;
+        let coarse = Grid {
+            yaws: (-span.yaw..=span.yaw).step_by(3).collect(),
+            sizes: SIZES.to_vec(),
+            from: [0, 0],
+            reach: span.px,
+            step: 8,
+            samples: SAMPLES / 2,
+            sharp: None,
+            whole: true,
+        };
+        let (rough, _) = self
+            .sweep(&patch, span, self.cells, &coarse)?
+            .ok_or("画面上没有成形的棱线")?;
+        let fit = self.align(&patch, rough, span, true)?;
+        if fit.total.usable < ENOUGH
+            || fit.total.share() < SHAPED
+            || !fit.total.outlined(fit.total.outline / 5)
+        {
+            return Err(format!("画面上没有成形的立方体，量不出偏航（{fit}）"));
+        }
+        if fit.yaw.abs() > TURNED {
+            return Err(format!(
+                "偏航 {}° 已接近 45°，分不清格子朝哪边，请人工把镜头对正",
+                fit.yaw
+            ));
+        }
+        self.trace(&patch, fit, span)
+    }
+
+    /// 放置前已经找到预览 `fit` 之后，把镜头偏航量细。棱线不够清楚时退回找到的整数度。
+    pub(crate) fn turn(&self, s: &Shot, span: &Span, fit: &Fit) -> f32 {
+        self.patch(s, span)
+            .and_then(|patch| self.trace(&patch, fit.clone(), span))
+            .map_or(fit.yaw as f32, |seen| seen.yaw)
+    }
+
+    /// 把偏航量到不足一度：整数度的摆法只看棱线两侧有没有台阶，偏一两度读数几乎不变。
+    ///
+    /// 先沿每条成形的棱找台阶实际在哪里（法向 ±[`SEEK`] 像素里跨棱变化最大的一处），再在
+    /// 找到的偏航 ±3° 里每 0.25° 试一次：让这些位置到投影棱线的距离最小的就是偏航。
+    /// 整体的平移和大小每次都另行解出，不让它们顶替偏航。
+    fn trace(&self, patch: &Patch, fit: Fit, span: &Span) -> Result<Bearing, String> {
+        let cell = self.cells[0];
+        let pose = fit.pose();
+        let cube = self.cube(cell, pose, span)?;
+        // 各个量到的点：第几条棱、沿棱的位置、画面坐标。
+        let mut seen: Vec<(usize, f32, P2)> = vec![];
+        let mut lines = 0;
+        for (e, &(a, b, axis)) in EDGES.iter().enumerate() {
+            if !matches!(fit.cells[0].lines[e], Some((true, _))) {
+                continue;
+            }
+            let (p, q) = (cube.v[a], cube.v[b]);
+            let (dx, dy) = (q[0] - p[0], q[1] - p[1]);
+            let len = dx.hypot(dy);
+            let normal = [-dy / len, dx / len];
+            let before = seen.len();
+            for i in 0..SAMPLES {
+                let t = TRIM + (1.0 - 2.0 * TRIM) * i as f32 / (SAMPLES - 1) as f32;
+                let at = [p[0] + dx * t, p[1] + dy * t];
+                if hidden(self.body, at) {
+                    continue;
+                }
+                let step = |k: i32| -> Option<f32> {
+                    let side = |d: f32| {
+                        patch.mean([
+                            at[0] + normal[0] * (k as f32 + d),
+                            at[1] + normal[1] * (k as f32 + d),
+                        ])
+                    };
+                    let (i, o) = (side(3.0)?, side(-3.0)?);
+                    (0..3).map(|c| (i[c] - o[c]).abs()).reduce(f32::max)
+                };
+                let Some((k, top)) = (-SEEK..=SEEK)
+                    .filter_map(|k| Some((k, step(k)?)))
+                    .max_by(|a, b| a.1.total_cmp(&b.1))
+                else {
+                    continue;
+                };
+                // 最大的一处落在搜索范围的边上，说明台阶不在这附近。
+                if top < STEP || k.abs() == SEEK {
+                    continue;
+                }
+                let (lo, hi) = (step(k - 1).unwrap_or(top), step(k + 1).unwrap_or(top));
+                let bend = lo + hi - 2.0 * top;
+                let fine = if bend < -0.01 {
+                    ((lo - hi) / (2.0 * bend)).clamp(-0.5, 0.5)
+                } else {
+                    0.0
+                };
+                let k = k as f32 + fine;
+                seen.push((e, t, [at[0] + normal[0] * k, at[1] + normal[1] * k]));
+            }
+            // 竖直的棱不随偏航转，不算数。
+            lines += usize::from(axis != 1 && seen.len() >= before + 4);
+        }
+        if lines < 2 || seen.len() < 12 {
+            return Err(format!(
+                "棱线不够清楚，量不准偏航（{} 个点，{lines} 条横棱；{fit}）",
+                seen.len()
+            ));
+        }
+        // 偏航为 `yaw` 时这些点离投影棱线还差多少：解出平移和大小之后的均方根，像素。
+        let miss = |yaw: f32| -> Result<f32, String> {
+            let cube = self.turned(cell, yaw, pose, span)?;
+            let mid = center(&cube);
+            // 每个点一行：法向两个分量、法向上离中心多远（大小变一点，棱线沿它挪）、残差。
+            let rows: Vec<[f32; 4]> = seen
+                .iter()
+                .map(|&(e, t, m)| {
+                    let (a, b, _) = EDGES[e];
+                    let (p, q) = (cube.v[a], cube.v[b]);
+                    let (dx, dy) = (q[0] - p[0], q[1] - p[1]);
+                    let len = dx.hypot(dy).max(1.0);
+                    let n = [-dy / len, dx / len];
+                    let on = [p[0] + dx * t, p[1] + dy * t];
+                    [
+                        n[0],
+                        n[1],
+                        n[0] * (on[0] - mid[0]) + n[1] * (on[1] - mid[1]),
+                        n[0] * (m[0] - on[0]) + n[1] * (m[1] - on[1]),
+                    ]
+                })
+                .collect();
+            let mut m = [[0.0f64; 4]; 3];
+            for r in &rows {
+                for i in 0..3 {
+                    for j in 0..4 {
+                        m[i][j] += f64::from(r[i]) * f64::from(r[j]);
+                    }
+                }
+            }
+            // 三元一次方程组，消元求解；解不出来就不修正。
+            let mut x = [0.0f64; 3];
+            let solved = (|| {
+                for i in 0..3 {
+                    let pivot = (i..3).max_by(|&a, &b| m[a][i].abs().total_cmp(&m[b][i].abs()))?;
+                    m.swap(i, pivot);
+                    if m[i][i].abs() < 1e-6 {
+                        return None;
+                    }
+                    let top = m[i];
+                    for row in m.iter_mut().skip(i + 1) {
+                        let f = row[i] / top[i];
+                        for (v, t) in row.iter_mut().zip(top).skip(i) {
+                            *v -= f * t;
+                        }
+                    }
+                }
+                for i in (0..3).rev() {
+                    let rest: f64 = (i + 1..3).map(|c| m[i][c] * x[c]).sum();
+                    x[i] = (m[i][3] - rest) / m[i][i];
+                }
+                Some(())
+            })();
+            if solved.is_none() {
+                x = [0.0; 3];
+            }
+            let sum: f64 = rows
+                .iter()
+                .map(|r| {
+                    let fit: f64 = (0..3).map(|i| f64::from(r[i]) * x[i]).sum();
+                    (f64::from(r[3]) - fit).powi(2)
+                })
+                .sum();
+            Ok((sum / rows.len() as f64).sqrt() as f32)
+        };
+        let mut tried = vec![];
+        for i in -12..=12 {
+            let yaw = fit.yaw as f32 + i as f32 * 0.25;
+            tried.push((yaw, miss(yaw)?));
+        }
+        let best = (0..tried.len())
+            .min_by(|&a, &b| tried[a].1.total_cmp(&tried[b].1))
+            .expect("有二十五个");
+        let (mut yaw, rms) = tried[best];
+        if best > 0 && best + 1 < tried.len() {
+            let (lo, hi) = (tried[best - 1].1, tried[best + 1].1);
+            let bend = lo + hi - 2.0 * rms;
+            if bend > 1e-4 {
+                yaw += 0.25 * ((lo - hi) / (2.0 * bend)).clamp(-0.5, 0.5);
+            }
+        }
+        if rms > LOOSE {
+            return Err(format!(
+                "棱线与立方体对不上（差 {rms:.1} 像素），量不准偏航（{fit}）"
+            ));
+        }
+        Ok(Bearing {
+            yaw,
+            rms,
+            points: seen.len(),
+            fit,
+        })
+    }
+
+    /// 从 `rough` 出发对准。`wide` 时在粗找的误差范围里找，否则只在紧邻处找。
+    fn align(&self, patch: &Patch, rough: Pose, span: &Span, wide: bool) -> Result<Fit, String> {
         // 粗找只看有没有台阶，偏航和位置能互相顶替，可能差出好几度、十几个像素。
         // 改用贴近棱线的采样点，把这个范围逐一试过，再逐像素对准。
         let (turn, reach) = if wide { (5, 16) } else { (2, 6) };
@@ -694,14 +1028,20 @@ impl Stamp<'_> {
             .sweep(patch, span, self.cells, &fine)?
             .ok_or("未见预览")?;
         let (cells, total) = self.readings(patch, pose, span, SAMPLES)?;
-        let fit = Fit {
+        Ok(Fit {
             yaw: pose.yaw,
             shift: pose.shift,
             size: pose.size,
             cells,
             total,
             pitch: self.pitch(pose, span)?,
-        };
+        })
+    }
+
+    /// 从 `rough` 出发对准并下结论。`wide` 时在粗找的误差范围里找，否则只在紧邻处找。
+    fn refine(&self, patch: &Patch, rough: Pose, span: &Span, wide: bool) -> Result<Fit, String> {
+        let fit = self.align(patch, rough, span, wide)?;
+        let pose = fit.pose();
         // 轮廓上有五条以上时容一条看不清：偏白的预览压在浅色地面上，那一段本来就淡。
         // 里面的棱淡一些无妨，但总数里也得有一半成形。
         if fit.total.usable < ENOUGH
@@ -713,25 +1053,7 @@ impl Stamp<'_> {
         if (pose.shift[0] as f32).hypot(pose.shift[1] as f32) > NEAR * fit.pitch {
             return Err(format!("预览偏离目标格（{fit}）"));
         }
-        self.red(s, pose, span)?;
-        let tops: Vec<[f32; 3]> = fit
-            .cells
-            .iter()
-            .flat_map(|r| r.lines.iter().zip(&r.rims))
-            .filter_map(|(line, rim)| match (line, rim) {
-                (Some((true, _)), Some((gap, true))) => Some(*gap),
-                _ => None,
-            })
-            .collect();
-        if !tops.is_empty() {
-            let [r, g, b] =
-                [0, 1, 2].map(|c| tops.iter().map(|t| t[c]).sum::<f32>() / tops.len() as f32);
-            if r - g.max(b) > REDDER || (g.min(b) < -DIMMED && r - g.min(b) > REDDER) {
-                return Err(format!(
-                    "预览顶面比四周偏红（{r:.0}、{g:.0}、{b:.0}），按红色非法预览拒绝"
-                ));
-            }
-        }
+        Self::legal(&fit.cells[0])?;
         // 账上为空的邻格不该是一个完整成形的立方体：那是预览落在了邻格，或目标格已被占用、
         // 预览被挤开。与目标格共用的棱也一起读：预览真在目标格时，邻格只有共用的那几条成形。
         let mut around = BTreeSet::new();
@@ -763,31 +1085,48 @@ impl Stamp<'_> {
         Ok(fit)
     }
 
-    /// 目标区域明显偏红的比例过高时拒绝。
-    fn red(&self, s: &Shot, pose: Pose, span: &Span) -> Result<(), String> {
-        let (mut red, mut n) = (0, 0);
-        for &c in self.cells {
-            let b = self.cube(c, pose, span)?;
-            let mid = center(&b);
-            // 从中心向各顶点内缩取点，落在立方体投影之内。
-            for v in b.v {
-                for t in [0.25, 0.5, 0.75] {
-                    let x = (mid[0] + (v[0] - mid[0]) * t) as i32;
-                    let y = (mid[1] + (v[1] - mid[1]) * t) as i32;
-                    if !(0..WIDTH as i32).contains(&x)
-                        || !(0..HEIGHT as i32).contains(&y)
-                        || hidden(self.body, [x as f32, y as f32])
-                    {
-                        continue;
+    /// 目标格里的立方体看上去是不是合法的预览。只认得出合法预览的样子：顶面是一层偏白的
+    /// 半透明，各面都没有比四周暗得像不透明的东西。红色非法预览、已经放在那里的方块、
+    /// 地上恰好同形的色块都不是这个样子；认不出来的一律拒绝。
+    ///
+    /// 每条棱各自判断，不取平均：一条明显不对的棱不会被别的棱冲淡。
+    fn legal(r: &Reading) -> Result<(), String> {
+        let (mut pale, mut odd) = (0, None);
+        for (e, rim) in r.rims.iter().enumerate() {
+            let (Some((true, _)), Some(rim)) = (r.lines[e], rim) else {
+                continue;
+            };
+            let said = || format!("棱 {e} 里侧 {:.0?}、外侧 {:.0?}", rim.inside, rim.outside);
+            if rim.opaque() {
+                return Err(format!(
+                    "目标格里的东西比四周暗得多（{}），不是半透明的预览：可能已有方块",
+                    said()
+                ));
+            }
+            if rim.top {
+                match rim.pale() {
+                    Ok(()) => pale += 1,
+                    Err(why) => {
+                        if let Some(first) = odd.replace((why, said())) {
+                            return Err(format!(
+                                "预览顶面不像合法的预览（{}：{}；{}），按红色非法预览或已有方块拒绝",
+                                first.0,
+                                first.1,
+                                said()
+                            ));
+                        }
                     }
-                    let [r, g, b] = s.rgb(x, y).map(i32::from);
-                    n += 1;
-                    red += i32::from(r >= g + 70 && r >= b + 70);
                 }
             }
         }
-        if n == 0 || red as f32 > RED * n as f32 {
-            return Err("预览区域偏红或看不清，按红色非法预览拒绝".into());
+        // 顶面通常有三条棱在轮廓上。至少两条看得清且像合法预览；只容一条被别的东西搅了。
+        if pale < 2 {
+            return Err(match odd {
+                Some((why, said)) => {
+                    format!("预览顶面不像合法的预览（{why}：{said}），按红色非法预览或已有方块拒绝")
+                }
+                None => format!("预览顶面只看得清 {pale} 条棱，无法排除红色非法预览"),
+            });
         }
         Ok(())
     }
@@ -851,6 +1190,31 @@ impl Stamp<'_> {
             .unwrap_or_default())
     }
 
+    /// 格 `c` 在摆法 `pose` 下各条棱的读数，只有账上方块共用的棱不读。
+    fn inner(
+        &self,
+        patch: &Patch,
+        c: Cell,
+        pose: Pose,
+        span: &Span,
+    ) -> Result<[Option<(bool, f32)>; 12], String> {
+        let how = Probe {
+            patch,
+            body: self.body,
+            samples: SAMPLES,
+            reach: REACH,
+            detail: false,
+        };
+        let skip = |n: Cell| self.solid.contains(&n) || (n != c && self.cells.contains(&n));
+        Ok(read(how, &self.cube(c, pose, span)?, [0, 0], c, &skip).lines)
+    }
+
+    /// 只供离线诊断：另一张画面上，同一摆法下各目标格的读数。
+    pub(crate) fn look(&self, s: &Shot, pose: Pose, span: &Span) -> Result<Vec<Reading>, String> {
+        let patch = self.patch(s, span)?;
+        Ok(self.readings(&patch, pose, span, SAMPLES)?.0)
+    }
+
     /// 格 `c` 投影之内的取样点：从中心向各顶点内缩，避开棱线本身。
     fn inside(&self, c: Cell, pose: Pose, span: &Span) -> Result<Vec<P2>, String> {
         let b = self.cube(c, pose, span)?;
@@ -871,10 +1235,63 @@ impl Stamp<'_> {
         Ok(points)
     }
 
-    /// 放置后：目标格内的画面大面积变了，两格开外没有同样地变；放置前看到预览的那组棱仍然成形。
+    /// 格 `c` 的投影里，后面、上面和左右各格的立方体都挡不到的那一块（正面靠下的部分）里的
+    /// 取样点。方块落到了别的格子而预览还留在 `c` 时，这一块不会变。
+    fn front(&self, c: Cell, pose: Pose, span: &Span) -> Result<Vec<P2>, String> {
+        let own = self.cube(c, pose, span)?;
+        let mut others = vec![];
+        for n in [
+            Cell { z: c.z + 1, ..c },
+            Cell { y: c.y + 1, ..c },
+            Cell { x: c.x - 1, ..c },
+            Cell { x: c.x + 1, ..c },
+        ] {
+            if !self.cells.contains(&n) {
+                others.push(self.cube(n, pose, span)?);
+            }
+        }
+        let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+        for p in own.v {
+            lo = [lo[0].min(p[0]), lo[1].min(p[1])];
+            hi = [hi[0].max(p[0]), hi[1].max(p[1])];
+        }
+        // 离自己的轮廓和别的立方体都留出几个像素：模型与实际有出入。
+        let around = |p: P2| {
+            [[0.0, 0.0], [6.0, 0.0], [-6.0, 0.0], [0.0, 6.0], [0.0, -6.0]]
+                .map(|d: P2| [p[0] + d[0], p[1] + d[1]])
+        };
+        let mut points = vec![];
+        let mut y = lo[1];
+        while y <= hi[1] {
+            let mut x = lo[0];
+            while x <= hi[0] {
+                let p = [x, y];
+                if !hidden(self.body, p)
+                    && around(p).iter().all(|&q| within(&own, q))
+                    && !others
+                        .iter()
+                        .any(|b| around(p).iter().any(|&q| within(b, q)))
+                {
+                    points.push(p);
+                }
+                x += 5.0;
+            }
+            y += 5.0;
+        }
+        Ok(points)
+    }
+
+    /// 放置后：目标格内的画面大面积变了，两格开外没有同样地变；放置前看到预览的那组棱仍然
+    /// 成形；并且目标格里是不透明的方块，不是还留在原处的预览。
     ///
-    /// 紧邻的格子不作参照：新方块的影子和挪走的预览都会落在那里。变的是不是目标格，
-    /// 由这里的“目标格变了且成形”与调用方的“库存恰好扣减”共同确定。
+    /// 方块落到后面一格、预览留在目标格时，目标格的上半部分照样会变（视线穿过空的目标格
+    /// 看到了后面的新方块），棱也照样成形（预览的棱）。所以另看三样：
+    /// - 目标格投影里别的格子挡不到的那一块也得变；
+    /// - 后面一格贴地的那条底边正好横在目标格的正面上，不该新冒出来——看得到它，说明
+    ///   目标格是透明的；
+    /// - 两个面之间的棱要比预览时分明：预览各面颜色相近，方块的顶面和侧面明暗不同。
+    ///
+    /// 紧邻的格子不作参照：新方块的影子和挪走的预览都会落在那里。
     pub(crate) fn landed(
         &self,
         before: &Fit,
@@ -945,12 +1362,75 @@ impl Stamp<'_> {
             sharp: None,
             whole: false,
         };
-        let edges = self
+        let (settled, edges) = self
             .sweep(&new, span, self.cells, &close)?
-            .map(|(_, r)| r)
             .ok_or("无读数")?;
-        // 左右的邻格不该同时变成一个完整的方块：那是方块落到了旁边。上面和后面不查，
-        // 放下之后预览本来就挪到那里。
+        for (i, &c) in self.cells.iter().enumerate() {
+            let near: Vec<_> = self
+                .front(c, pose, span)?
+                .into_iter()
+                .filter_map(ratio)
+                .collect();
+            if near.len() < 20 {
+                return Err(format!(
+                    "目标 {c:?} 靠近处被挡住（只有 {} 个点），无法确认方块在不在这一格",
+                    near.len()
+                ));
+            }
+            let share = near.iter().filter(|r| moved(r)).count() as f32 / near.len() as f32;
+            if share < CHANGED {
+                return Err(format!(
+                    "目标 {c:?} 靠近处没有变（只有 {:.0}% 变了）：方块可能落在了后面或上面，预览还留在这一格",
+                    share * 100.0
+                ));
+            }
+            // 后面一格贴地的底边：放置前就在那里的（地砖缝、账上的方块）不算。
+            let behind = Cell { z: c.z + 1, ..c };
+            if !self.cells.contains(&behind) {
+                let base = |patch: &Patch, pose: Pose| -> Result<Option<(bool, f32)>, String> {
+                    let how = Probe {
+                        patch,
+                        body: self.body,
+                        samples: SAMPLES,
+                        reach: REACH,
+                        detail: false,
+                    };
+                    let cube = self.cube(behind, pose, span)?;
+                    Ok(read(how, &cube, [0, 0], behind, &|_| false).lines[0])
+                };
+                if let Some((true, now)) = base(&new, settled)? {
+                    let was = base(&old, pose)?.map_or(0.0, |l| l.1);
+                    if now >= was + STEP {
+                        return Err(format!(
+                            "透过目标 {c:?} 看得到后面一格的底边（{was:.0} → {now:.0}）：目标格不是不透明的方块，方块可能落在了后面"
+                        ));
+                    }
+                }
+            }
+            // 两个面之间的棱：放置前（预览）与放置后（方块）都读得到的那几条。
+            let (mut faint, mut sharp, mut n) = (0.0, 0.0, 0);
+            let lines = self.inner(&new, c, settled, span)?;
+            for (e, now) in lines.iter().enumerate() {
+                let inner = before.cells[i].rims[e].is_none();
+                if let (true, Some(was), Some(now)) = (inner, before.cells[i].lines[e], now) {
+                    faint += was.1;
+                    sharp += now.1;
+                    n += 1;
+                }
+            }
+            if n == 0 {
+                return Err(format!(
+                    "目标 {c:?} 看不到两个面之间的棱，无法确认是不透明的方块"
+                ));
+            }
+            if sharp < faint + STEP {
+                return Err(format!(
+                    "目标 {c:?} 各面之间的棱没有比预览时分明（{faint:.0} → {sharp:.0}）：无法确认是不透明的方块"
+                ));
+            }
+        }
+        // 左右的邻格不该同时变成一个完整的方块：那是方块落到了旁边。上面和后面的格子
+        // 放下之后预览本来就挪到那里，不这样查，由上面三样把关。
         for &c in self.cells {
             for dx in [-1, 1] {
                 let n = Cell { x: c.x + dx, ..c };
@@ -1025,6 +1505,9 @@ pub(crate) fn agree(a: &Fit, b: &Fit) -> bool {
         && (a.shift[1] - b.shift[1]).abs() <= 8
 }
 
+#[cfg(test)]
+#[path = "wire_plain.rs"]
+pub(crate) mod plain;
 #[cfg(test)]
 #[path = "wire_tests.rs"]
 pub(crate) mod tests;
