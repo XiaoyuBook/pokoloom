@@ -221,7 +221,7 @@ fn structure(args: &Args) -> Result<Structure, String> {
 fn structure_from(args: &Args, start: Option<Column>) -> Result<Structure, String> {
     let text = std::fs::read_to_string(args.need("--blueprint")?)
         .map_err(|e| format!("蓝图不可读：{e}"))?;
-    quote::structure(&quote::blueprint(&text)?, start)
+    quote::building_from(&text, start).map(|b| b.structure)
 }
 
 /// `fly-plan` 与 `place` 打印同样的几行。
@@ -371,7 +371,7 @@ fn run(command: &str, args: &Args) -> Result<(), String> {
             let turned = placed::convert(&placement, &island)?;
             let (at, start) = (turned.at, turned.start);
             // 规划也通过了才写：被拒的落位不留下任何文件。
-            let quote = placed::quote_of(&turned)?;
+            let quote = placed::quote_of(&placement, &turned)?;
             if let Some(out) = args.get("--out") {
                 let out = PathBuf::from(out);
                 std::fs::create_dir_all(&out)

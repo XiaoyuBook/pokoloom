@@ -334,8 +334,22 @@ impl Blueprint {
             Err(report.into_errors())
         }
     }
+    /// The checks that need no catalog: header, boxes, anchor, containment, empty IDs,
+    /// uids, overlaps and zones. Callers that only have the blueprint (for example a
+    /// planner that takes a blueprint file alone) must not accept less than this.
+    pub fn validate_structure(&self) -> Result<(), Vec<BlueprintError>> {
+        let report = self.diagnose_with(None);
+        if report.errors.is_empty() {
+            Ok(())
+        } else {
+            Err(report.into_errors())
+        }
+    }
     /// Preserve every kind of reason even for documents that cannot be used for construction.
     pub fn diagnose(&self, catalog: &Catalog) -> Diagnostics {
+        self.diagnose_with(Some(catalog))
+    }
+    fn diagnose_with(&self, catalog: Option<&Catalog>) -> Diagnostics {
         let mut errors = Errors::default();
         if self.schema_version != "1.0.0"
             || !crate::catalog::valid_id(&self.catalog_ref.catalog_id)
@@ -351,8 +365,10 @@ impl Blueprint {
         if !serde_json::to_value(self).is_ok_and(|value| !json::redline(&value)) {
             errors.push(BlueprintError::redline());
         }
-        let matched = self.catalog_ref.catalog_id == catalog.catalog_id
-            && self.catalog_ref.catalog_version == catalog.catalog_version;
+        let matched = catalog.is_some_and(|catalog| {
+            self.catalog_ref.catalog_id == catalog.catalog_id
+                && self.catalog_ref.catalog_version == catalog.catalog_version
+        });
         if let Err(e) = validate_box(&self.bounds, "bounds") {
             errors.push(e);
         }
@@ -375,7 +391,7 @@ impl Blueprint {
                 errors.push(e);
             }
             let p = lookup(
-                matched.then_some(catalog),
+                catalog.filter(|_| matched),
                 &f.placeable_id,
                 &path,
                 &mut errors,
@@ -429,7 +445,7 @@ impl Blueprint {
                 }
             }
             let p = lookup(
-                matched.then_some(catalog),
+                catalog.filter(|_| matched),
                 &e.placeable_id,
                 &path,
                 &mut errors,

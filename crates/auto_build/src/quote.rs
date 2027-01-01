@@ -16,20 +16,47 @@ pub const MAX_VOLUME: u64 = 16384;
 pub const FLOAT_DRAIN: f32 = 0.21;
 pub const EAT_DRAIN: f32 = 0.23;
 
-/// 读一张蓝图，只看它是不是 Blueprint JSON 1.0.0：重复的键、网址与媒体文件名由 `loom_core` 拒绝，
-/// 别的版本不认。能不能施工另由 [`blueprint`] 判断。
-pub fn read(text: &str) -> Result<Blueprint, String> {
-    let blueprint = Blueprint::from_json_str(text).map_err(|e| format!("蓝图无效：{e:?}"))?;
-    if blueprint.schema_version != "1.0.0" {
-        return Err("蓝图无效：只支持 1.0.0 版本的蓝图".into());
-    }
-    Ok(blueprint)
+/// 蓝图或落位文件最多多大，与桌面软件读文件的上限相同。
+pub const MAX_TEXT_BYTES: usize = 32 * 1024 * 1024;
+
+/// 一张施工规划收得下的蓝图：结构合法、在施工预算以内、形状搭得出来。
+pub struct Building {
+    pub blueprint: Blueprint,
+    pub structure: Structure,
 }
 
-/// 读蓝图，超过施工预算的拒绝。填充必须都在外框以内：预算和落位的占地都按外框算，
-/// 伸出去的填充会绕过这两样。
-pub fn blueprint(text: &str) -> Result<Blueprint, String> {
-    let blueprint = read(text)?;
+/// 读蓝图的唯一入口。`fly-plan`、整栋落位和桌面软件都只从这里拿蓝图，收不收只有这一个说法：
+///
+/// 1. 不超过 [`MAX_TEXT_BYTES`]；JSON 的重复键、网址与媒体文件名由 `loom_core` 拒绝。
+/// 2. `loom_core` 自己的结构校验（[`Blueprint::validate_structure`]）：版本与素材目录引用、
+///    外框与各块填充的大小和坐标上溢、定位点与填充都在外框以内、物件标识不为空、填充不重叠。
+///    预算和落位的占地都按外框算，伸出去的填充会绕过这两样。
+/// 3. 施工预算：外框每边不超过 [`MAX_SIDE`]，总共不超过 [`MAX_VOLUME`] 格。
+/// 4. 规划器收得下的内容和形状（[`Structure::cells_of`]、[`Structure::new`]）。
+pub fn building(text: &str) -> Result<Building, String> {
+    building_from(text, None)
+}
+
+/// 同 [`building`]。`start` 是正常形态施工的起点；飘浮的出发格在建筑外，由飘浮规划自己检查，不用给。
+pub fn building_from(text: &str, start: Option<Column>) -> Result<Building, String> {
+    if text.len() > MAX_TEXT_BYTES {
+        return Err("蓝图无效：超过 32 MB".into());
+    }
+    let blueprint = Blueprint::from_json_str(text).map_err(|e| format!("蓝图无效：{e:?}"))?;
+    if let Err(errors) = blueprint.validate_structure() {
+        let first = &errors[0];
+        let why = match first.code {
+            "invalid_header" => "只支持 1.0.0 版本的蓝图，素材目录的标识和版本要写对",
+            "bounds_invalid" => "外框或填充的大小不能是零",
+            "bounds_overflow" => "坐标过大",
+            "anchor_out_of_bounds" => "定位点在外框以外",
+            "out_of_bounds" => "填充超出蓝图外框",
+            "placeable_missing" => "物件标识是空的",
+            "geometry_conflict" => "有重叠的方块",
+            _ => first.code,
+        };
+        return Err(format!("蓝图无效：{why}（{}）", first.path));
+    }
     let d = &blueprint.bounds.size;
     let [w, h, z] = MAX_SIDE;
     if d.width_x > w
@@ -39,28 +66,31 @@ pub fn blueprint(text: &str) -> Result<Blueprint, String> {
     {
         return Err("蓝图超出施工预算".into());
     }
-    let low = &blueprint.bounds.min;
-    let inside = |at: u32, len: u32, low: u32, all: u32| {
-        at >= low && u64::from(at) + u64::from(len) <= u64::from(low) + u64::from(all)
-    };
-    for fill in &blueprint.fills {
-        let (at, size) = (&fill.bounds.min, &fill.bounds.size);
-        if !inside(at.width_x, size.width_x, low.width_x, d.width_x)
-            || !inside(at.height_y, size.height_y, low.height_y, d.height_y)
-            || !inside(at.depth_z, size.depth_z, low.depth_z, d.depth_z)
-        {
-            return Err("蓝图暂不支持自动施工：填充超出蓝图外框".into());
-        }
-    }
-    Ok(blueprint)
+    let structure = Structure::cells_of(&blueprint)
+        .and_then(|cells| Structure::new(cells, start))
+        .map_err(|e| e.to_string())?;
+    Ok(Building {
+        blueprint,
+        structure,
+    })
 }
 
-/// 蓝图里要搭的方块。含有规划器不接受的内容或形状时拒绝。
-/// 飘浮的出发格在建筑外，由飘浮规划自己检查，因此可以不给起点。
-pub fn structure(blueprint: &Blueprint, start: Option<Column>) -> Result<Structure, String> {
-    Structure::cells_of(blueprint)
-        .and_then(|cells| Structure::new(cells, start))
-        .map_err(|e| e.to_string())
+impl Building {
+    /// 外框的宽、高、深。
+    pub fn size(&self) -> [i32; 3] {
+        let d = &self.blueprint.bounds.size;
+        // 已限在施工预算以内。
+        [d.width_x as i32, d.height_y as i32, d.depth_z as i32]
+    }
+    /// 最高的方块在第几层（从 1 数起）。
+    pub fn tall(&self) -> i32 {
+        self.structure
+            .cells()
+            .iter()
+            .map(|c| c.y + 1)
+            .max()
+            .unwrap_or(0)
+    }
 }
 
 /// 搭或拆一遍。

@@ -1,7 +1,7 @@
 //! 整栋落位：换算出来的场地与位置必须和手填的算出同一份计划；放不下的都要拒绝并说出原因。
 use auto_build::{
     field::Field,
-    placed::{self, Converted, Placement},
+    placed::{self, At, Converted, Fit, Placement},
     plan::Structure,
     quote::{self, Quote},
 };
@@ -55,7 +55,7 @@ fn refused(blueprint: &Value, east: i32, south: i32) -> String {
 }
 /// 手填坐标，走 `fly-plan` 原来的路。
 fn by_hand(at: (i32, i32), start: (i32, i32)) -> Quote {
-    let s = quote::structure(&quote::blueprint(HOUSE).unwrap(), None).unwrap();
+    let s = quote::building(HOUSE).unwrap().structure;
     let laid = Field::parse(SITE)
         .unwrap()
         .lay(s.cells(), at, start)
@@ -81,10 +81,7 @@ fn an_exported_placement_plans_exactly_like_hand_typed_coordinates() {
         serde_json::from_str::<Value>(SITE).unwrap()
     );
     let (got, want) = (planned(PLACED, &mine()).unwrap(), by_hand((0, 0), (0, -1)));
-    let blocks = quote::structure(&quote::blueprint(HOUSE).unwrap(), None)
-        .unwrap()
-        .cells()
-        .len();
+    let blocks = quote::building(HOUSE).unwrap().structure.cells().len();
     assert!(got.build.steps.len() > 20 && got.build.blocks == blocks && blocks > 50);
     assert!(got.build.seconds > 10.0 && got.demolish.energy > got.build.energy);
     // 每一步、用时、能量都相同。
@@ -203,6 +200,7 @@ fn only_ground_verified_in_my_own_data_counts() {
     for p in cells {
         bare.forget(p);
     }
+    bare.objects.clear();
     // 默认岛在这一带全是高 4 的草地，照它看是放得下的。
     let row = |c: &str| vec![c.repeat(32); 32];
     let preset = json!({
@@ -276,11 +274,14 @@ fn blueprints_the_planner_cannot_build_are_refused() {
     let mut mixed = solid(2, 1, 1);
     let mut second = mixed["fills"][0].clone();
     second["placeable_id"] = "blk_stone".into();
+    second["bounds"]["min"]["width_x"] = 1.into();
+    second["bounds"]["size"]["width_x"] = 1.into();
+    mixed["fills"][0]["bounds"]["size"]["width_x"] = 1.into();
     mixed["fills"].as_array_mut().unwrap().push(second);
     assert!(refuse(&mixed).contains("多种材料"));
     // 保留区。
     let mut zoned = solid(1, 1, 1);
-    zoned["zones"] = json!([{"kind": "keep", "bounds": zoned["bounds"]}]);
+    zoned["zones"] = json!([{"kind": "place", "bounds": zoned["bounds"]}]);
     assert!(refuse(&zoned).contains("区域"));
     // 悬空的一层：第二层有方块，第一层没有。
     let mut floating = solid(1, 2, 1);
@@ -341,7 +342,7 @@ fn the_planner_agrees_with_the_editor_on_every_shared_case() {
 #[test]
 fn the_house_has_the_cells_fly_plan_builds() {
     let cells = Structure::cells_of(&Blueprint::from_json_str(HOUSE).unwrap()).unwrap();
-    let s = quote::structure(&quote::blueprint(HOUSE).unwrap(), None).unwrap();
+    let s = quote::building(HOUSE).unwrap().structure;
     assert_eq!(s.cells(), &cells);
 }
 
@@ -398,15 +399,23 @@ fn bricks(min: [u32; 3], size: [u32; 3], fills: &[([u32; 3], [u32; 3])]) -> Valu
         .collect();
     blueprint
 }
-/// 同一块场地记了几条，各自看清的层数不同。
-fn with_clear_layers(layers: &[i32]) -> Island {
+/// 同一块场地记了几条：各自看清的层数，和哪一天量的（旧文件没有日期，也没有记地面）。
+fn recorded(records: &[(i32, Option<u8>)]) -> Island {
     let mut json: Value = serde_json::from_str(MINE).unwrap();
     let site = json["sites"][0].clone();
-    json["sites"] = layers
+    json["sites"] = records
         .iter()
-        .map(|&n| {
+        .map(|&(layers, day)| {
             let mut site = site.clone();
-            site["clear_layers"] = n.into();
+            site["clear_layers"] = layers.into();
+            match day {
+                Some(day) => site["measured"] = format!("2026-12-{day:02}").into(),
+                None => {
+                    let fields = site.as_object_mut().unwrap();
+                    fields.remove("measured");
+                    fields.remove("ground");
+                }
+            }
             site
         })
         .collect();
@@ -416,20 +425,109 @@ fn with_clear_layers(layers: &[i32]) -> Island {
     )
 }
 
-/// 必改 2：同一块地先后量过两次，记录重叠。后一次看清了 5 层，五层高的房子就该放得下。
+/// 复审必改 2：重测过的场地听最新的一条，不管层数是多了还是少了。
 #[test]
-fn overlapping_site_records_use_one_that_clears_the_building() {
+fn a_remeasured_site_is_judged_by_its_newest_record() {
     let by_hand = by_hand((0, 0), (0, -1));
-    for layers in [&[3, 5][..], &[5, 3], &[3, 4, 5, 2]] {
+    // 补测把看清的层数从 3 提到了 5：五层高的房子放得下，不被旧记录卡住。
+    for records in [
+        [(3, Some(27)), (5, Some(28))],
+        [(5, Some(28)), (3, Some(27))],
+    ] {
         assert_eq!(
-            planned(PLACED, &with_clear_layers(layers)).as_ref(),
+            planned(PLACED, &recorded(&records)).as_ref(),
             Ok(&by_hand),
-            "{layers:?}"
+            "{records:?}"
         );
     }
-    // 哪一条都不够高时照样拒绝，说的是看得最高的那一条。
-    let low = planned(PLACED, &with_clear_layers(&[3, 4, 2])).unwrap_err();
-    assert!(low.contains("只看清了地面以上 4 层"), "{low}");
+    // 后来加了顶棚，重测只剩 3 层：旧的 5 层不能再用。
+    for records in [
+        [(5, Some(27)), (3, Some(28))],
+        [(3, Some(28)), (5, Some(27))],
+    ] {
+        let why = planned(PLACED, &recorded(&records)).unwrap_err();
+        assert!(why.contains("只看清了地面以上 3 层"), "{records:?} {why}");
+        assert!(!why.contains("分不出新旧"), "{why}");
+    }
+}
+
+/// 复审必改 2 的原例：27 日地面低两层、看清 5 层；垫高以后 28 日重测，只剩 2 层。
+/// 两次实测里都没有“现在的地面以上 5 层是空的”，合并以后不能拼出来。
+#[test]
+fn clearance_measured_over_lower_ground_is_not_grafted_onto_raised_ground() {
+    let mut lower: Value = serde_json::from_str(SITE).unwrap();
+    for row in lower["height"].as_array_mut().unwrap() {
+        let down: String = row
+            .as_str()
+            .unwrap()
+            .chars()
+            .map(|c| if c == '?' { c } else { char::from(c as u8 - 2) })
+            .collect();
+        *row = down.into();
+    }
+    assert_eq!(lower["height"][5], "??222222222222????");
+    assert_eq!(lower["clear_layers"], 5);
+    let lower = lower.to_string();
+    let again = SITE.replace("\"clear_layers\": 5", "\"clear_layers\": 2");
+    let day = |n| Date::new(2026, 12, n).unwrap();
+    let first = island_map::import_field(&lower, day(27), true).unwrap();
+    let second = island_map::import_field(&again, day(28), true).unwrap();
+    let alone = planned(PLACED, &Island::new(BaseIsland::default(), second.clone())).unwrap_err();
+    assert!(alone.contains("只看清了地面以上 2 层"), "{alone}");
+    for (mut into, from) in [(first.clone(), &second), (second.clone(), &first)] {
+        into.merge(from);
+        let merged = planned(PLACED, &Island::new(BaseIsland::default(), into)).unwrap_err();
+        assert_eq!(merged, alone);
+    }
+    // 只量过第一次、后来地面被改高了却没有重测：净空不再作数，说明要重测。
+    let mut raised = first;
+    let taller = Reading {
+        height: 4,
+        surface: Surface::Grass,
+        occupied: false,
+    };
+    let cells: Vec<Pos> = raised.cells().map(|(p, _)| p).collect();
+    for p in cells {
+        let mut reading = raised.get(p).reading().unwrap();
+        reading.height += 2;
+        assert!(raised.correct(p, Reading { ..reading }, day(29)));
+    }
+    assert_eq!(
+        raised.get(Pos::new(-9, 48)).reading().unwrap().height,
+        taller.height
+    );
+    let stale = planned(PLACED, &Island::new(BaseIsland::default(), raised)).unwrap_err();
+    assert!(
+        stale.contains("在量净空之后变了") && stale.contains("重新量"),
+        "{stale}"
+    );
+}
+
+/// 复审必改 2：旧数据没有日期，两条记录说法不一就分不出新旧，按最少的算，并提示重测。
+#[test]
+fn undated_records_that_disagree_are_planned_with_the_least() {
+    for records in [
+        [(3, None), (5, None)],
+        [(5, None), (3, None)],
+        [(5, None), (3, Some(28))],
+    ] {
+        let why = planned(PLACED, &recorded(&records)).unwrap_err();
+        assert!(why.contains("只看清了地面以上 3 层"), "{records:?} {why}");
+        assert!(
+            why.contains("分不出新旧") && why.contains("重新量"),
+            "{why}"
+        );
+    }
+    // 说法一样、或者只有一条旧记录，照常用。
+    let by_hand = by_hand((0, 0), (0, -1));
+    assert_eq!(
+        planned(PLACED, &recorded(&[(5, None), (5, None)])).as_ref(),
+        Ok(&by_hand)
+    );
+    assert_eq!(
+        planned(PLACED, &recorded(&[(5, None)])).as_ref(),
+        Ok(&by_hand)
+    );
 }
 
 /// 必改 3：填充伸出外框、蓝图版本不对的，规划这边也要拒绝，不能靠小外框绕过施工预算。
@@ -453,8 +551,8 @@ fn fills_outside_the_bounds_and_other_versions_are_refused() {
     );
     // 读蓝图的入口本身就拒绝，桌面软件选文件时用的是它。
     let text = bricks([0, 0, 0], [1, 1, 1], &[([0, 0, 0], [1, 65, 1])]).to_string();
-    assert!(quote::blueprint(&text).is_err());
-    assert!(quote::blueprint(&other.to_string()).is_err());
+    assert!(quote::building(&text).is_err());
+    assert!(quote::building(&other.to_string()).is_err());
 }
 
 /// 必改 3：与岛编辑器共用的一张表，同一份蓝图两边收不收必须一样。
@@ -465,7 +563,7 @@ fn the_planner_and_the_editor_accept_the_same_blueprints() {
     assert!(cases.len() >= 25);
     for case in cases {
         let text = case["blueprint"].to_string();
-        let got = quote::blueprint(&text).and_then(|b| quote::structure(&b, None).map(|_| ()));
+        let got = quote::building(&text).map(|_| ());
         assert_eq!(
             got.is_ok(),
             case["accept"].as_bool().unwrap(),
@@ -585,7 +683,7 @@ fn a_lopsided_blueprint_off_the_site_origin_plans_like_hand_typed_coordinates() 
         [3, 2, 2],
         &[([10, 2, 7], [3, 1, 2]), ([10, 3, 8], [1, 1, 1])],
     );
-    let s = quote::structure(&quote::blueprint(&lopsided.to_string()).unwrap(), None).unwrap();
+    let s = quote::building(&lopsided.to_string()).unwrap().structure;
     let top: Vec<_> = s.cells().iter().filter(|c| c.y == 1).collect();
     assert_eq!((top.len(), top[0].x, top[0].z), (1, 0, 0));
     // 最西一格东 15、最北一格南 9：近侧左角在东 17，也就是场地 (3, -1)。
@@ -613,11 +711,9 @@ fn a_lopsided_blueprint_off_the_site_origin_plans_like_hand_typed_coordinates() 
 fn the_site_edges_are_exact() {
     let block = |w, d| bricks([0, 0, 0], [w, 1, d], &[([0, 0, 0], [w, 1, d])]);
     let at = |b: &Value, east, south| {
-        placed::convert(
-            &Placement::parse(&placement(b, east, south, 4)).unwrap(),
-            &step(),
-        )
-        .map(|t| (t.at, t.start))
+        Placement::parse(&placement(b, east, south, 4))
+            .and_then(|placement| placed::convert(&placement, &step()))
+            .map(|t| (t.at, t.start))
     };
     let outside = |b: &Value, east, south| {
         let why = at(b, east, south).unwrap_err();
@@ -671,13 +767,18 @@ fn an_unnamed_obstacle_right_beside_a_named_one_is_still_caught() {
 /// 界面说“可以放”的只能是这里的 `o`。
 const SWEEP: &str =
     include_str!("../../../packages/island-editor/test/fixtures/placement-sweep.json");
+/// 台阶小场地上另外两张：不对称、近侧左角那一列是空的蓝图，和比看清的层数高的柱子。
+const SWEEP_STEP: &str =
+    include_str!("../../../packages/island-editor/test/fixtures/placement-sweep-step.json");
+const LEGEND: &str = "rows 第一行最北，每行自西向东；o 能出计划，s 不在量过的场地里，u 有没量过的格，t 有东西占着，h 地面不一样高，c 超出看清的层数，p 占地没问题但飘浮施工够不到或排不出顺序。";
 
-/// 必改 1：把每一个整格落点都交给规划，结论记成一张表，与仓库里的那份逐字相同。
-/// 规划器改了以后用 `POKOLOOM_BLESS=1 cargo test -p auto_build --test placed sweep` 重新生成。
-#[test]
-fn the_sweep_of_every_whole_cell_placement_is_what_the_editor_tests_against() {
-    let island = mine();
-    let (west, north, wide, deep) = (-24, 40, 26, 20);
+/// 把一张蓝图放在一片范围里的每一个整格位置，交给规划，记下结论。
+fn sweep(
+    island: &Island,
+    blueprint: &Value,
+    [west, north, wide, deep]: [i32; 4],
+) -> (Vec<String>, std::collections::BTreeMap<char, usize>) {
+    let width = blueprint["bounds"]["size"]["width_x"].as_i64().unwrap() as i32;
     let mut rows = Vec::new();
     let mut tally = std::collections::BTreeMap::new();
     for south in north..north + deep {
@@ -685,9 +786,9 @@ fn the_sweep_of_every_whole_cell_placement_is_what_the_editor_tests_against() {
         for east in west..west + wide {
             // 地面高照出发格现在量到的写，量不到时随便写：那样本来就放不下。
             let ground = island
-                .verified(Pos::new(east + 4, south - 1))
+                .verified(Pos::new(east + width - 1, south - 1))
                 .map_or(0, |r| i32::from(r.height));
-            let kind = match planned(&placement(&house(), east, south, ground), &island) {
+            let kind = match planned(&placement(blueprint, east, south, ground), island) {
                 Ok(_) => 'o',
                 Err(e) if e.contains("不在量过的场地里") => 's',
                 Err(e) if e.contains("没有量过") => 'u',
@@ -703,24 +804,44 @@ fn the_sweep_of_every_whole_cell_placement_is_what_the_editor_tests_against() {
         }
         rows.push(row);
     }
-    let fit = placed::first_fit(HOUSE, &island).unwrap().unwrap();
+    (rows, tally)
+}
+/// 与仓库里的那份逐字相同；设了 `POKOLOOM_BLESS` 时改为重新生成。
+fn same_as_checked_in(table: &Value, name: &str, checked_in: &str) {
+    let text = serde_json::to_string_pretty(table).unwrap() + "\n";
+    if std::env::var_os("POKOLOOM_BLESS").is_some() {
+        let path = format!(
+            "{}/../../packages/island-editor/test/fixtures/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        std::fs::write(path, &text).unwrap();
+    } else {
+        assert_eq!(text, checked_in.replace("\r\n", "\n"), "{name}");
+    }
+}
+fn fit(blueprint: &str, island: &Island) -> At {
+    match placed::first_fit(blueprint, island) {
+        Ok(Fit::At(at)) => at,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// 必改 1：把每一个整格落点都交给规划，结论记成一张表，与仓库里的那份逐字相同。
+/// 规划器改了以后用 `POKOLOOM_BLESS=1 cargo test -p auto_build --test placed sweep` 重新生成。
+#[test]
+fn the_sweep_of_every_whole_cell_placement_is_what_the_editor_tests_against() {
+    let island = mine();
+    let (west, north, wide, deep) = (-24, 40, 26, 20);
+    let (rows, tally) = sweep(&island, &house(), [west, north, wide, deep]);
+    let fit = fit(HOUSE, &island);
     let table = json!({
-        "note": "examples/blueprint_house_5x5x5.json 放在 examples/island_field_test_site.json 上每一个整格位置时施工规划的结论，由 crates/auto_build/tests/placed.rs 生成并核对。rows 第一行最北，每行自西向东；o 能出计划，s 不在量过的场地里，u 有没量过的格，t 有东西占着，h 地面不一样高，c 超出看清的层数，p 占地没问题但飘浮施工够不到或排不出顺序。first_fit 是规划给整栋落位选的初始位置。",
+        "note": format!("examples/blueprint_house_5x5x5.json 放在 examples/island_field_test_site.json 上每一个整格位置时施工规划的结论，由 crates/auto_build/tests/placed.rs 生成并核对。{LEGEND}first_fit 是规划给整栋落位选的初始位置。"),
         "west": west,
         "north": north,
         "rows": rows,
         "first_fit": {"east": fit.east, "south": fit.south, "ground": fit.ground},
     });
-    let text = serde_json::to_string_pretty(&table).unwrap() + "\n";
-    if std::env::var_os("POKOLOOM_BLESS").is_some() {
-        let path = concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../packages/island-editor/test/fixtures/placement-sweep.json"
-        );
-        std::fs::write(path, &text).unwrap();
-    } else {
-        assert_eq!(text, SWEEP.replace("\r\n", "\n"));
-    }
+    same_as_checked_in(&table, "placement-sweep.json", SWEEP);
     // 评审给出的反例：默认初始落位原来停在东 -10 南 44，占地没问题，规划却够不到。
     let at = |east: i32, south: i32| {
         rows[(south - north) as usize].as_bytes()[(east - west) as usize] as char
@@ -746,20 +867,176 @@ fn the_sweep_of_every_whole_cell_placement_is_what_the_editor_tests_against() {
     assert_eq!(fit.ground, 4);
 }
 
-/// 没有放得下的地方、蓝图搭不了时，初始位置怎么答。
+/// 复审建议 2：示例房左右对称、每一列都有方块，那张表里也没有“地面不一样高”和“超出看清的
+/// 层数”。台阶小场地上再记两张：东西不对称、近侧左角那一列是空的两层建筑，和五层高的柱子。
 #[test]
-fn first_fit_says_so_when_nothing_fits() {
-    // 七层高的柱子哪里都超出看清的层数。
+fn the_step_site_sweeps_cover_uneven_ground_clearance_and_a_lopsided_blueprint() {
+    let island = step();
+    let area = [11, 5, 15, 12];
+    // 外框 3×2×2：第一层只有西边两列（施工 x 为 1、2），第二层只有最西一列近侧的一块。
+    let lopsided = bricks(
+        [0, 0, 0],
+        [3, 2, 2],
+        &[([1, 0, 0], [2, 1, 2]), ([2, 1, 1], [1, 1, 1])],
+    );
+    let tower = solid(1, 5, 1);
+    let mut tables = serde_json::Map::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for (name, blueprint) in [("lopsided", &lopsided), ("tower", &tower)] {
+        let (rows, tally) = sweep(&island, blueprint, area);
+        seen.extend(tally.into_keys());
+        tables.insert(name.into(), json!({"blueprint": blueprint, "rows": rows}));
+    }
+    let table = json!({
+        "note": format!("两张蓝图放在 fixtures/placement-island-step.json 上每一个整格位置时施工规划的结论，由 crates/auto_build/tests/placed.rs 生成并核对。{LEGEND}"),
+        "west": area[0],
+        "north": area[1],
+        "sweeps": tables,
+    });
+    same_as_checked_in(&table, "placement-sweep-step.json", SWEEP_STEP);
+    // 每一种结论都出现过。
+    assert_eq!(seen.into_iter().collect::<String>(), "chopstu");
+}
+
+/// 复审必改 3：搭不了的蓝图在入口就报错，不管岛上有没有场地；不是悄悄说“没有地方”。
+#[test]
+fn first_fit_reports_a_blueprint_it_cannot_build() {
+    let nothing = Island::new(BaseIsland::default(), IslandMap::new("空"));
+    let mut mixed = solid(2, 1, 1);
+    let mut second = mixed["fills"][0].clone();
+    second["placeable_id"] = "blk_stone".into();
+    second["bounds"]["min"]["width_x"] = 1.into();
+    mixed["fills"][0]["bounds"]["size"]["width_x"] = 1.into();
+    second["bounds"]["size"]["width_x"] = 1.into();
+    mixed["fills"].as_array_mut().unwrap().push(second);
+    let apart = bricks(
+        [0, 0, 0],
+        [3, 1, 1],
+        &[([0, 0, 0], [1, 1, 1]), ([2, 0, 0], [1, 1, 1])],
+    );
+    let empty = bricks([0, 0, 0], [1, 1, 1], &[]);
+    for (blueprint, why) in [
+        (mixed, "多种材料"),
+        (apart, "不相连"),
+        (empty, "没有要施工的方块"),
+        (solid(129, 1, 1), "超出施工预算"),
+    ] {
+        for island in [&nothing, &mine()] {
+            let got = placed::first_fit(&blueprint.to_string(), island).unwrap_err();
+            assert!(got.contains(why), "{got}");
+        }
+    }
+    // 没有放得下的地方才是“没有”。
+    assert_eq!(placed::first_fit(HOUSE, &nothing), Ok(Fit::Nowhere));
+    // 七层高的柱子比每一块场地看清的都高，不必逐格去试。
     assert_eq!(
         placed::first_fit(&solid(1, 7, 1).to_string(), &mine()),
-        Ok(None)
+        Ok(Fit::Nowhere)
     );
-    assert!(placed::first_fit(&solid(129, 1, 1).to_string(), &mine()).is_err());
-    let nothing = Island::new(BaseIsland::default(), IslandMap::new("空"));
-    assert_eq!(placed::first_fit(HOUSE, &nothing), Ok(None));
     // 小场地上一块砖：最北一排最东头，出发格要在场地里，所以从第二排起。
-    let at = placed::first_fit(&solid(1, 1, 1).to_string(), &step())
-        .unwrap()
-        .unwrap();
+    let at = fit(&solid(1, 1, 1).to_string(), &step());
     assert_eq!((at.east, at.south, at.ground), (22, 8, 4));
+}
+
+/// 复审必改 3：蓝图只展开一次。比场地净空高的大蓝图，找位置花的时间应当与读一遍蓝图相当，
+/// 而不是每个出发格都重读一遍（示例场地有 187 格）。
+#[test]
+fn first_fit_does_not_redo_the_blueprint_for_every_cell() {
+    // 8×16×8，共 1024 块，16 层高，示例场地只看清 5 层。
+    let text = solid(8, 16, 8).to_string();
+    let clock = std::time::Instant::now();
+    assert!(quote::building(&text).is_ok());
+    let once = clock.elapsed();
+    let clock = std::time::Instant::now();
+    assert_eq!(placed::first_fit(&text, &mine()), Ok(Fit::Nowhere));
+    let all = clock.elapsed();
+    assert!(
+        all < once * 6 + std::time::Duration::from_millis(500),
+        "读一遍蓝图 {once:?}，找位置 {all:?}"
+    );
+}
+
+/// 复审必改 3：工作量有上限。方块数超过上限的蓝图即使有占地放得下的地方，也不去试规划，
+/// 明说没有代选；规划试了规定的次数都不成，也明说。
+#[test]
+fn first_fit_gives_up_within_a_bounded_amount_of_work() {
+    // 60×60 的平地，看清 5 层。
+    let row = |c: &str| vec![c.repeat(60); 60];
+    let flat = json!({
+        "format": "pokoloom-field", "format_version": "0.1", "name": "平地",
+        "anchor": {"name": "示例锚点", "east": 100, "south": 100},
+        "origin": {"x": 0, "z": 0}, "clear_layers": 5,
+        "height": row("4"), "surface": row("g"), "obstacles": []
+    });
+    let map = island_map::import_field(&flat.to_string(), Date::new(2026, 12, 31).unwrap(), true);
+    let island = Island::new(BaseIsland::default(), map.unwrap());
+    // 40×3×40 共 4800 块，超过一次代选最多规划的方块数。
+    let big = solid(40, 3, 40).to_string();
+    assert!(quote::building(&big).unwrap().structure.cells().len() > placed::FIT_BLOCKS);
+    let clock = std::time::Instant::now();
+    assert_eq!(placed::first_fit(&big, &island), Ok(Fit::GaveUp));
+    assert!(
+        clock.elapsed() < std::time::Duration::from_secs(30),
+        "{:?}",
+        clock.elapsed()
+    );
+    // 小一点的就代选，给的地方算得出计划。
+    let small = solid(3, 2, 3);
+    let at = fit(&small.to_string(), &island);
+    assert!(planned(&placement(&small, at.east, at.south, at.ground), &island).is_ok());
+}
+
+/// 复审必改 4：落位里的蓝图走的是读蓝图的唯一入口，搭不了的蓝图装不成落位；太大的、离谱的也不收。
+#[test]
+fn a_placement_whose_blueprint_cannot_be_built_is_not_a_placement() {
+    let with = |blueprint: &Value| placement(blueprint, -11, 46, 4);
+    let mut zero = solid(1, 1, 1);
+    zero["bounds"]["size"] = point(0, 0, 0);
+    let huge = bricks(
+        [0, 0, 0],
+        [1, 1, 1],
+        &[([0, 0, 0], [999_999, 999_999, 999_999])],
+    );
+    let mut nameless = solid(1, 1, 1);
+    nameless["fills"][0]["placeable_id"] = "".into();
+    let mut capital = solid(1, 1, 1);
+    capital["catalog_ref"]["catalog_id"] = "Bad_ID".into();
+    let twice = bricks(
+        [0, 0, 0],
+        [1, 1, 1],
+        &[([0, 0, 0], [1, 1, 1]), ([0, 0, 0], [1, 1, 1])],
+    );
+    let furniture: Value = serde_json::from_str(include_str!(
+        "../../../examples/blueprint_rotating_furniture.json"
+    ))
+    .unwrap();
+    for (what, blueprint) in [
+        ("外框是零", zero),
+        ("填充伸出外框", huge),
+        ("物件标识是空的", nameless),
+        ("目录标识带大写", capital),
+        ("填充重叠", twice),
+        ("超出预算", solid(129, 1, 1)),
+        ("带家具", furniture),
+        (
+            "不相连",
+            bricks(
+                [0, 0, 0],
+                [3, 1, 1],
+                &[([0, 0, 0], [1, 1, 1]), ([2, 0, 0], [1, 1, 1])],
+            ),
+        ),
+    ] {
+        let why = Placement::parse(&with(&blueprint)).unwrap_err();
+        assert!(why.contains("落位文件无效：里面的"), "{what}: {why}");
+    }
+    // 超过 32 MB 的不读。
+    let padded = format!("{}{}", " ".repeat(quote::MAX_TEXT_BYTES), PLACED);
+    assert!(Placement::parse(&padded).unwrap_err().contains("32 MB"));
+    assert!(quote::building(&format!("{}{HOUSE}", " ".repeat(quote::MAX_TEXT_BYTES))).is_err());
+    // 坐标离谱的不收。
+    for (east, south, ground) in [(1_000_001, 0, 4), (0, -1_000_001, 4), (0, 0, i32::MAX)] {
+        let why = Placement::parse(&placement(&house(), east, south, ground)).unwrap_err();
+        assert!(why.contains("太远"), "{why}");
+    }
 }
