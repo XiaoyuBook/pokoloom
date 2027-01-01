@@ -125,23 +125,25 @@ pub fn check_building(blueprint: &str) -> Result<(), String> {
     quote::building(blueprint).map(|_| ())
 }
 
-/// 读一张要整栋落位的蓝图，并先让施工规划过目。
-pub fn read_building(path: &Path) -> BuildingOutcome {
-    let failure = |code: &str, detail: String| BuildingOutcome::Failed {
+/// 读出蓝图文件的内容。读不了时给出要交回界面的结果。
+fn building_text(path: &Path) -> Result<String, BuildingOutcome> {
+    let bytes = read(path, MAX_FILE_BYTES).map_err(|(code, detail)| BuildingOutcome::Failed {
         failure: Failure {
             file_name: file_name(path),
             code: code.to_owned(),
             detail,
         },
-    };
-    let bytes = match read(path, MAX_FILE_BYTES) {
-        Ok(bytes) => bytes,
-        Err((code, detail)) => return failure(code, detail),
-    };
-    let Ok(blueprint) = String::from_utf8(bytes) else {
-        return BuildingOutcome::Refused {
-            reason: "蓝图无效：不是 UTF-8 文本".into(),
-        };
+    })?;
+    String::from_utf8(bytes).map_err(|_| BuildingOutcome::Refused {
+        reason: "蓝图无效：不是 UTF-8 文本".into(),
+    })
+}
+
+/// 读一张要整栋落位的蓝图，并先让施工规划过目。
+pub fn read_building(path: &Path) -> BuildingOutcome {
+    let blueprint = match building_text(path) {
+        Ok(blueprint) => blueprint,
+        Err(outcome) => return outcome,
     };
     match check_building(&blueprint) {
         Ok(()) => BuildingOutcome::Picked {
@@ -259,35 +261,32 @@ impl MyIsland {
     /// 编辑器自己只看得出占地空不空；飘浮施工够不够得到，只有规划知道。
     /// 找位置的工作量有上限（见 `placed::first_fit`），超过了就不代选，由用户自己拖。
     pub fn building(&self, path: &Path) -> BuildingOutcome {
-        match read_building(path) {
-            BuildingOutcome::Picked { blueprint, .. } => {
-                let fit = self
-                    .map()
-                    .ok()
-                    .flatten()
-                    .map_or(Ok(placed::Fit::Nowhere), |map| {
-                        placed::first_fit(&blueprint, &Island::new(BaseIsland::default(), map))
-                    });
-                let (at, search) = match fit {
-                    Ok(placed::Fit::At(at)) => (
-                        Some(Spot {
-                            east: at.east,
-                            south: at.south,
-                        }),
-                        Search::Found,
-                    ),
-                    Ok(placed::Fit::Nowhere) => (None, Search::Nowhere),
-                    Ok(placed::Fit::GaveUp) => (None, Search::GaveUp),
-                    // 蓝图已经过了同一个入口，走不到这里；走到了也不当成能放。
-                    Err(reason) => return BuildingOutcome::Refused { reason },
-                };
-                BuildingOutcome::Picked {
-                    blueprint,
-                    at,
-                    search,
-                }
-            }
-            other => other,
+        // 还没有自己的岛数据时只核对蓝图。
+        let Some(map) = self.map().ok().flatten() else {
+            return read_building(path);
+        };
+        let blueprint = match building_text(path) {
+            Ok(blueprint) => blueprint,
+            Err(outcome) => return outcome,
+        };
+        // 大蓝图读一遍就要好几秒：找位置时会核对蓝图，搭不了的在那里报出来，不另读一遍。
+        let (at, search) =
+            match placed::first_fit(&blueprint, &Island::new(BaseIsland::default(), map)) {
+                Ok(placed::Fit::At(at)) => (
+                    Some(Spot {
+                        east: at.east,
+                        south: at.south,
+                    }),
+                    Search::Found,
+                ),
+                Ok(placed::Fit::Nowhere) => (None, Search::Nowhere),
+                Ok(placed::Fit::GaveUp) => (None, Search::GaveUp),
+                Err(reason) => return BuildingOutcome::Refused { reason },
+            };
+        BuildingOutcome::Picked {
+            blueprint,
+            at,
+            search,
         }
     }
 

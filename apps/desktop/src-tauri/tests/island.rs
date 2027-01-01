@@ -520,11 +520,14 @@ fn every_entry_refuses_what_the_editor_refuses() {
             "{name}"
         );
         fs::write(&path, blueprint.to_string()).unwrap();
-        assert_eq!(
-            matches!(read_building(&path), BuildingOutcome::Picked { .. }),
-            accept,
-            "{name}"
-        );
+        // 有没有自己的岛数据，选文件时都是同一个说法。
+        for picked in [read_building(&path), mine.building(&path)] {
+            assert_eq!(
+                matches!(picked, BuildingOutcome::Picked { .. }),
+                accept,
+                "{name}: {picked:?}"
+            );
+        }
         if accept {
             continue;
         }
