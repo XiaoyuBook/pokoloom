@@ -4,7 +4,7 @@ use super::*;
 use crate::{
     air::{Fly, Hang, Sky},
     record::{Cells, Header, Record, Step as Entry},
-    rig::offline::with_site,
+    rig::offline::{actions, with_site},
     wire::{
         plain::{Plain, Voxel},
         tests::{
@@ -106,7 +106,7 @@ fn stamp_around(
 ) {
     with_site(world(before, after, held), |site, board, path| {
         job(site, path);
-        let sky = Sky::new(Cells::new(), fixed, AT);
+        let sky = Sky::new(Cells::new(), fixed, AT).aligned();
         let step = Fly::Stamp(sky.hand.size, sky.hand.tilt, 0);
         let done = site.fly("build", sky, &[step], 0).map_err(|h| h.why);
         check(site, done, pad(board).1);
@@ -389,7 +389,7 @@ fn repair_camera_yaw_is_corrected_before_the_stamp() {
         let (next, yaw) = turning(&before, start, rate);
         with_site(next, |site, board, path| {
             job(site, path);
-            let sky = Sky::new(Cells::new(), Cells::new(), AT);
+            let sky = Sky::new(Cells::new(), Cells::new(), AT).aligned();
             let step = Fly::Stamp(sky.hand.size, sky.hand.tilt, 0);
             let sky = site
                 .fly("build", sky, &[step], 0)
@@ -413,7 +413,7 @@ fn camera_already_square_is_left_alone() {
         let (next, yaw) = turning(&before, start, |_| 0.08);
         with_site(next, |site, board, path| {
             job(site, path);
-            let sky = Sky::new(Cells::new(), Cells::new(), AT);
+            let sky = Sky::new(Cells::new(), Cells::new(), AT).aligned();
             let step = Fly::Stamp(sky.hand.size, sky.hand.tilt, 0);
             site.fly("build", sky, &[step], 0)
                 .unwrap_or_else(|h| panic!("{start}°：{}", h.why));
@@ -464,7 +464,7 @@ fn camera_that_will_not_square_stops_before_the_press() {
         let (next, _) = turning(&before, start, rate);
         with_site(next, |site, board, path| {
             job(site, path);
-            let sky = Sky::new(Cells::new(), Cells::new(), AT);
+            let sky = Sky::new(Cells::new(), Cells::new(), AT).aligned();
             let step = Fly::Stamp(sky.hand.size, sky.hand.tilt, 0);
             let halt = site.fly("build", sky, &[step], 0).unwrap_err();
             assert!(halt.why.contains(why), "{name}: {}", halt.why);
@@ -613,6 +613,56 @@ fn repair_preview_over_a_cell_to_avoid_stops_before_the_press() {
             assert!(!site.job().unwrap().has_pending());
         },
     );
+}
+
+/// 实机：起飞后没平移过时身子不在格心，预览与投影横着差出三分之一格。落地续做又是一次起飞：
+/// 头一步就是放置的切点在发任何按键之前拒绝；刚起飞就放置也一样。
+#[test]
+fn stamping_before_squaring_up_sends_no_key() {
+    let before = Scene::default();
+    for from in [0, 1] {
+        with_site(world(&before, &before, Hint::Place), |site, board, path| {
+            job(site, path);
+            let mut sky = Sky::new(Cells::new(), Cells::new(), AT);
+            let steps = [0, 1].map(|y| Fly::Stamp(sky.hand.size, sky.hand.tilt, y));
+            if from == 1 {
+                sky = sky.aligned();
+                sky.apply(steps[0]).unwrap();
+            }
+            let halt = site.fly("build", sky, &steps, from).unwrap_err();
+            assert_eq!((halt.index, &*halt.why), (from, "起飞后还没有对齐整格"));
+            assert!(actions(board).is_empty(), "{:?}", actions(board));
+            assert!(!site.job().unwrap().has_pending());
+        });
+    }
+}
+
+/// `hover` 的 `turn`：只把右摇杆往左右满推，上下不动，左摇杆和所有按键都不碰，推完归中。
+#[test]
+fn skewing_the_camera_only_pushes_the_right_stick_sideways() {
+    with_site(still(&Scene::default()), |site, board, _| {
+        site.skew(300).unwrap();
+        site.skew(-40).unwrap();
+        let pushes: Vec<i16> = board.with_device(|d| {
+            let mut seen = vec![];
+            for e in d.trace() {
+                match e {
+                    Observed::Pad(p) => {
+                        assert_eq!((p.keys, p.sticks[0], p.sticks[1].1), ([0, 0], (0, 0), 0));
+                        if seen.last() != Some(&p.sticks[1].0) {
+                            seen.push(p.sticks[1].0);
+                        }
+                    }
+                    Observed::Dual(c) => assert!(c.key.is_none() && c.stick == (0, 0), "{c:?}"),
+                    _ => {}
+                }
+            }
+            seen
+        });
+        let pushed: Vec<i16> = pushes.into_iter().filter(|&x| x != 0).collect();
+        // 先向右、再向左，两次都推满（模拟板按自己的满量程 1500 记）。
+        assert_eq!(pushed, [1500, -1500]);
+    });
 }
 
 /// 一张静止的画面，供只需要一个现成工地的用例。
@@ -807,7 +857,7 @@ fn block_count_on_screen_is_checked_before_zl() {
     };
     with_site(world(&four, &four, Hint::Place), |site, board, path| {
         job(site, path);
-        let was = Sky::new(Cells::new(), Cells::new(), AT);
+        let was = Sky::new(Cells::new(), Cells::new(), AT).aligned();
         let step = Fly::Stamp(was.hand.size, was.hand.tilt, 0);
         let mut sky = was.clone();
         sky.apply(step).unwrap();

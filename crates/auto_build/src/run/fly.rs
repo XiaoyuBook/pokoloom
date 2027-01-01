@@ -150,7 +150,9 @@ impl Site {
             return self.check_stock();
         }
         self.select(self.slot)?;
-        // 拿着方块按住 ZL 会站到格子正中。偏着起飞，第一次平移会斜着走，核对不上。
+        // 拿着方块按住 ZL 是为了站到格子正中：偏着起飞，第一次平移会斜着走，核对不上。
+        // 实机上这样起飞后身子横着仍偏出约三分之一格，要按住 ZL 平移一格才归到格心；
+        // 因此不靠这一步对齐，没平移过就不许放置（`air::Hand::square`），规划会先排一次平移。
         self.take_out()?;
         self.pad.hold(press(PadButton::Zl), 450)?;
         self.stow()?;
@@ -501,6 +503,15 @@ impl Site {
         self.pad.hold(PadState::default(), 60)?;
         self.pad.hold(right(0, 1000), ms)?;
         self.pad.hold(PadState::default(), 300)
+    }
+
+    /// 只供采集：把镜头故意转偏，好在实机上验证偏航闭环的推杆分支。只把右摇杆往左右满推
+    /// `ms` 毫秒（正数向右、负数向左），上下不动，别的键都不碰，推完归中等镜头停稳。
+    pub(crate) fn skew(&mut self, ms: i64) -> Result<(), String> {
+        let x = StickPosition::FULL * ms.signum() as i16;
+        self.pad.check()?;
+        self.pad.hold(right(x, 0), ms.unsigned_abs())?;
+        self.pad.hold(PadState::default(), STILL)
     }
 
     /// 只按住 ZL 并在按住期间拍一张，用来采集放置模式的提示行。须手持方块：

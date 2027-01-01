@@ -339,6 +339,8 @@ impl Sky {
         self.hand.grips = 0;
     }
 
+    /// 落地续做又是一次起飞，整格对齐作废：剩下的步骤要是在头一次平移之前就放置或高空拆除，
+    /// 就不能从这里续做。每一步都记在账上，续做时不另加账外的平移。
     pub(crate) fn check_resume(&self, rest: &[Fly]) -> Result<(), &'static str> {
         self.regain()?;
         let mut next = self.clone();
@@ -384,6 +386,13 @@ impl Sky {
     }
 
     /// 改成拆除时的悬停高度。
+    /// 测试里跳过起飞后的那次平移，当作身子已经对齐整格。
+    #[cfg(test)]
+    pub(crate) fn aligned(mut self) -> Self {
+        self.hand.square = true;
+        self
+    }
+
     pub fn protect(mut self, targets: &BTreeSet<Cell>) -> Self {
         self.protected = Arc::new(self.blocks.difference(targets).copied().collect());
         self
@@ -473,6 +482,10 @@ impl Sky {
                 }
             }
             Fly::Stamp(size, tilt, y) => {
+                // 实机：起飞后没平移过时身子不在格心，预览落在哪一格和画面上的投影对不上。
+                if !self.hand.square {
+                    return Err("起飞后还没有对齐整格");
+                }
                 self.change(size, tilt);
                 self.aim(y, false)?;
                 let cells = cover(spot(self.at.x, y, self.at.z), size, tilt);
@@ -805,6 +818,27 @@ fn tiles(cells: &BTreeSet<Cell>, sizes: &[Size], dice: &mut Dice) -> Vec<Tile> {
     out
 }
 
+/// 起飞后要按住 ZL 平移过，身子才对齐整格。`way` 这段路上没有平移时，到了地方先挪开一格再回来。
+///
+/// 实机上侧移一格之后预览与投影重合，因此先试左右，两边都挤不开才前后挪。
+fn squared(sky: &Sky, way: Vec<Fly>) -> Option<Vec<Fly>> {
+    if sky.hand.square || way.iter().any(|s| matches!(s, Fly::Dash(..))) {
+        return Some(way);
+    }
+    [
+        (Dir::Left, Dir::Right),
+        (Dir::Right, Dir::Left),
+        (Dir::Toward, Dir::Away),
+        (Dir::Away, Dir::Toward),
+    ]
+    .into_iter()
+    .map(|(out, back)| [&way[..], &[Fly::Dash(out, 1), Fly::Dash(back, 1)]].concat())
+    .find(|round| {
+        let mut there = sky.clone();
+        round.iter().all(|&step| there.apply(step).is_ok())
+    })
+}
+
 /// 把一种拼法排成可行的顺序：会挡住别处站位的后放，其余挑最省时的。
 ///
 /// 每步只看眼前，未必整体最省，因此给各处的代价掺上至多 `noise`% 的随机，多试几次。
@@ -826,6 +860,12 @@ fn arrange(
         let goals: BTreeSet<Spot> = left.iter().map(stand).collect();
         let goals: Vec<Spot> = goals.into_iter().collect();
         let mut ways = routes(&sky, &goals);
+        if !sky.hand.square {
+            ways = ways
+                .into_iter()
+                .filter_map(|(to, way)| Some((to, squared(&sky, way)?)))
+                .collect();
+        }
         for (i, tile) in left.iter().enumerate() {
             let &(at, size, tilt) = tile;
             let mine = cover(at, size, tilt);
@@ -1186,6 +1226,76 @@ mod tests {
         assert!(stamps.iter().all(|&s| s == Size::One), "{stamps:?}");
     }
 
+    /// 实机：起飞后、第一次平移之前，角色不在格心，预览相对“正前方一格”的投影横着偏出
+    /// 56～71 像素，放置判据必然拒绝；按住 ZL 平移一格之后偏移归零。模型不许没对齐就放，
+    /// 规划在头一次放置之前必须排一次整格平移：出发格就在目标格跟前时，挪开一格再回来。
+    #[test]
+    fn the_body_is_squared_up_before_the_first_stamp() {
+        let at = spot(0, 0, -1);
+        let mut sky = Sky::new(BTreeSet::new(), BTreeSet::new(), at);
+        let stamp = Fly::Stamp(Size::One, Tilt::Flat, 0);
+        assert_eq!(sky.clone().apply(stamp), Err("起飞后还没有对齐整格"));
+        // 升降不算对齐，落地重新起飞后又要重新对齐。
+        sky.apply(Fly::Lift(2)).unwrap();
+        sky.apply(Fly::Lift(-2)).unwrap();
+        assert!(sky.clone().apply(stamp).is_err());
+        sky.apply(Fly::Dash(Dir::Left, 1)).unwrap();
+        sky.apply(Fly::Dash(Dir::Right, 1)).unwrap();
+        sky.clone().apply(stamp).unwrap();
+        sky.relaunch();
+        assert!(sky.apply(stamp).is_err());
+
+        // 出发格正对着唯一的目标格、或正对着一整列：不挪就能放，规划也得先挪一格。
+        let walled = BTreeSet::from([spot(-1, 0, -1), spot(1, 0, -1)]);
+        for (cells, fixed) in [
+            (BTreeSet::from([spot(0, 0, 0)]), BTreeSet::new()),
+            ((0..3).map(|y| spot(0, y, 0)).collect(), BTreeSet::new()),
+            // 左右都被挡住时退一格再回来。
+            (BTreeSet::from([spot(0, 0, 0)]), walled),
+        ] {
+            let steps = build(&BTreeSet::new(), &cells, &fixed, (0, -1)).unwrap();
+            let first = steps.iter().position(|s| matches!(s, Fly::Stamp(..)));
+            let moved = steps.iter().position(|s| matches!(s, Fly::Dash(..)));
+            assert!(moved < first, "头一次放置之前没有平移：{steps:?}");
+            let sky = replay(Sky::new(BTreeSet::new(), fixed, at), &steps);
+            assert_eq!((&sky.blocks, sky.at), (&cells, at));
+        }
+    }
+
+    /// 落地续做又是一次起飞：切点之后头一步就是放置的，开设备之前拒绝；先有平移的可以续做。
+    #[test]
+    fn resuming_at_a_stamp_is_refused() {
+        let at = spot(0, 0, -1);
+        let stamps = [0, 1].map(|y| Fly::Stamp(Size::One, Tilt::Flat, y));
+        let mut sky = Sky::new(BTreeSet::new(), BTreeSet::new(), at).aligned();
+        sky.apply(stamps[0]).unwrap();
+        assert_eq!(sky.check_resume(&stamps[1..]), Err("起飞后还没有对齐整格"));
+        assert_eq!(
+            sky.check_resume(&[Fly::Lift(2), Fly::Lift(-2), stamps[1]]),
+            Err("起飞后还没有对齐整格")
+        );
+        let round = [Fly::Dash(Dir::Left, 1), Fly::Dash(Dir::Right, 1)];
+        sky.check_resume(&[round[0], round[1], stamps[1]]).unwrap();
+        // 规划出来的搭建：每个切点要么被拒绝，要么从新起飞的状态走得完，且放置之前都平移过。
+        let cells: BTreeSet<Cell> = (0..3).map(|y| spot(0, y, 0)).collect();
+        let steps = build(&BTreeSet::new(), &cells, &BTreeSet::new(), (0, -1)).unwrap();
+        let mut sky = Sky::new(BTreeSet::new(), BTreeSet::new(), at);
+        let mut cuts = 0;
+        for (i, &step) in steps.iter().enumerate() {
+            let rest = &steps[i..];
+            let first = rest
+                .iter()
+                .find(|s| matches!(s, Fly::Dash(..) | Fly::Stamp(..)));
+            if sky.regain().is_ok() {
+                let stamps_first = matches!(first, Some(Fly::Stamp(..)));
+                assert_eq!(sky.check_resume(rest).is_err(), stamps_first, "第 {i} 步");
+                cuts += usize::from(!stamps_first);
+            }
+            sky.apply(step).unwrap();
+        }
+        assert!(cuts > 0);
+    }
+
     #[test]
     fn house_builds_and_comes_down_block_by_block() {
         let cells = house();
@@ -1350,7 +1460,8 @@ mod tests {
             BTreeSet::from([spot(1, 0, 2)]),
             BTreeSet::new(),
             spot(0, 0, 0),
-        );
+        )
+        .aligned();
         // 4 块平铺占 x0..1、z1..2，会压住 (1,0,2)；1 块不会。
         assert!(sky.apply(Fly::Stamp(Size::Four, Tilt::Flat, 0)).is_err());
         assert_eq!(sky.blocks.len(), 1);
@@ -1359,8 +1470,11 @@ mod tests {
 
     #[test]
     fn a_stamp_needs_support() {
-        let mut sky = Sky::new(BTreeSet::new(), BTreeSet::new(), spot(0, 2, 0));
-        assert!(sky.apply(Fly::Stamp(Size::Nine, Tilt::Flat, 2)).is_err());
+        let mut sky = Sky::new(BTreeSet::new(), BTreeSet::new(), spot(0, 2, 0)).aligned();
+        assert_eq!(
+            sky.apply(Fly::Stamp(Size::Nine, Tilt::Flat, 2)),
+            Err("没有挨着地面或已有方块")
+        );
     }
 
     #[test]
@@ -1376,7 +1490,7 @@ mod tests {
     /// 实机：离地一层时高度说不准，曾因此挖穿了地面。
     #[test]
     fn one_layer_up_is_never_used() {
-        let mut sky = Sky::new(block(1, 5, 1), BTreeSet::new(), spot(0, 1, -1));
+        let mut sky = Sky::new(block(1, 5, 1), BTreeSet::new(), spot(0, 1, -1)).aligned();
         assert!((0..5).all(|y| sky.clone().apply(Fly::Eat(y)).is_err()));
         assert!(sky.apply(Fly::Stamp(Size::One, Tilt::Flat, 0)).is_err());
         assert!((1..30).all(|tall| (0..tall).all(|y| hover(y, tall) != 1)));
@@ -1419,7 +1533,7 @@ mod tests {
     /// 实机：放完第 4 层再升一层放第 5 层，按起点已抬高来算会少按一下，数量不变而停机。
     #[test]
     fn stamps_are_counted_from_the_body() {
-        let mut sky = Sky::new(block(1, 3, 1), BTreeSet::new(), spot(0, 2, -1));
+        let mut sky = Sky::new(block(1, 3, 1), BTreeSet::new(), spot(0, 2, -1)).aligned();
         for (y, off) in [(3, 1), (4, 2)] {
             sky.apply(Fly::Stamp(Size::One, Tilt::Flat, y)).unwrap();
             assert_eq!(sky.hand.off, Some(off));
@@ -1428,7 +1542,7 @@ mod tests {
 
     #[test]
     fn changing_the_size_starts_the_height_over() {
-        let mut sky = Sky::new(BTreeSet::new(), BTreeSet::new(), spot(0, 2, 0));
+        let mut sky = Sky::new(BTreeSet::new(), BTreeSet::new(), spot(0, 2, 0)).aligned();
         sky.apply(Fly::Stamp(Size::One, Tilt::Flat, 0)).unwrap();
         assert_eq!((sky.hand.off, sky.hand.grips), (Some(-2), 1));
         sky.apply(Fly::Stamp(Size::Nine, Tilt::Front, 1)).unwrap();

@@ -1143,7 +1143,11 @@ pub(crate) enum Op {
     Lift(i64),
     Yaw,
     Aim,
+    /// 把镜头故意转偏这么多毫秒：正数向右推右摇杆，负数向左。
+    Turn(i64),
 }
+/// `turn` 一次最少、最多推多少毫秒。偏航闭环一次最多推 350 毫秒、连推 6 次，转偏这么多够试了。
+const TURN_MS: std::ops::RangeInclusive<u64> = 20..=600;
 fn calibration_op(fly: bool, s: &str) -> Result<Op, String> {
     let (op, arg) = s.split_once(':').unwrap_or((s, ""));
     let ms = || {
@@ -1167,6 +1171,13 @@ fn calibration_op(fly: bool, s: &str) -> Result<Op, String> {
         "yaw" if fly && arg.is_empty() => Op::Yaw,
         // 只推右摇杆的左右把镜头转正，每推一次都回报量到的偏航。
         "aim" if fly && arg.is_empty() => Op::Aim,
+        // 只供采集：把镜头故意转偏，好验证 `aim` 的推杆分支。只推右摇杆的左右，时长限死。
+        "turn" if fly => Op::Turn(
+            arg.parse::<i64>()
+                .ok()
+                .filter(|n| TURN_MS.contains(&n.unsigned_abs()))
+                .ok_or("turn 须为 ±20..=±600：正数向右推，负数向左推")?,
+        ),
         "rise" if fly => Op::Lift(ms()? as i64),
         "sink" if fly => Op::Lift(-(ms()? as i64)),
         "left" | "right" | "away" | "toward" if fly && arg.is_empty() => Op::Move(match op {
@@ -1284,6 +1295,7 @@ fn samples(s: &mut Site, fly: bool, slot: u32, ops: &[Op]) -> Result<(), String>
                 Err(why) => println!("{why}"),
             },
             Op::Aim => println!("{}", s.square_camera(HERE, Hang::Over, at_origin)?),
+            Op::Turn(ms) => s.skew(*ms)?,
             Op::Hold(ms) => {
                 s.hold_shot(*ms, &format!("sample-{i}"))?;
                 continue;
@@ -1337,6 +1349,16 @@ mod tests {
                 "hold:599",
                 "hold:3001",
                 "hold:800+A:80",
+                "turn",
+                "turn:0",
+                "turn:19",
+                "turn:-19",
+                "turn:601",
+                "turn:-601",
+                "turn:1.5",
+                "turn:300:300",
+                "turn:300+A:80",
+                "turn:left",
             ] {
                 assert!(calibration_op(fly, t).is_err());
             }
@@ -1353,6 +1375,16 @@ mod tests {
         for t in ["yaw", "aim"] {
             assert!(calibration_op(false, t).is_err());
             assert!(calibration_op(true, &format!("{t}:100")).is_err());
+        }
+        // 故意把镜头转偏：只在飘浮采集里有，带正负号的毫秒数，范围限死。
+        for (t, ms) in [
+            ("turn:300", 300),
+            ("turn:-300", -300),
+            ("turn:20", 20),
+            ("turn:-600", -600),
+        ] {
+            assert!(matches!(calibration_op(true, t), Ok(Op::Turn(n)) if n == ms));
+            assert!(calibration_op(false, t).is_err());
         }
         // 调试版不连真机。
         assert!(release_only(true).unwrap_err().contains("调试版"));
