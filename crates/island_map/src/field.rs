@@ -89,6 +89,9 @@ pub fn import_field(text: &str, date: Date, manual: bool) -> Result<IslandMap, S
         width: width as i32,
         depth: depth as i32,
         clear_layers: raw.clear_layers,
+        measured: Some(date),
+        // 看清的层数是相对这些地面高度说的，一并记下。
+        ground: Some(raw.height.clone()),
     };
     let inside = |x: i32, z: i32, w: i32, d: i32| {
         w >= 1
@@ -227,7 +230,8 @@ pub fn export_field(map: &IslandMap, index: usize) -> Result<String, String> {
         "name": site.name,
         "anchor": anchor,
         "origin": { "x": site.origin_x, "z": site.origin_z },
-        "clear_layers": site.clear_layers,
+        // 只写现在还作数的净空：重测过的听新的，说法不一的按最少的，地面变了的报错。
+        "clear_layers": map.clearance(index)?.layers,
         "height": height,
         "surface": surface,
         "obstacles": obstacles,

@@ -154,6 +154,16 @@ impl IslandMap {
             if s.width < 1 || s.depth < 1 || s.clear_layers < 0 {
                 return Err(bad(format!("场地 {} 的大小", s.name)));
             }
+            let shaped = |rows: &Vec<String>| {
+                rows.len() == s.depth as usize
+                    && rows.iter().all(|row| {
+                        row.len() == s.width as usize
+                            && row.bytes().all(|c| c.is_ascii_digit() || c == b'?')
+                    })
+            };
+            if s.ground.as_ref().is_some_and(|rows| !shaped(rows)) {
+                return Err(bad(format!("场地 {} 的 ground 与大小对不上", s.name)));
+            }
             if [
                 s.anchor_east,
                 s.anchor_south,

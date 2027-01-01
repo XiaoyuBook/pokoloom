@@ -182,7 +182,7 @@
     }
   ],
   "sites": [
-    {"name":"台阶小场地","anchor_name":"示例锚点","anchor_east":20,"anchor_south":10,"origin_x":-2,"origin_z":-3,"width":9,"depth":8,"clear_layers":4}
+    {"name":"台阶小场地","anchor_name":"示例锚点","anchor_east":20,"anchor_south":10,"origin_x":-2,"origin_z":-3,"width":9,"depth":8,"clear_layers":4,"measured":"2026-12-31","ground":["444444444","444444444","444444444","444454444","444444444","44444444?","444444444","444444444"]}
   ],
   "objects": [
     {"name":"木桩","east":15,"south":12,"width":1,"depth":1}
