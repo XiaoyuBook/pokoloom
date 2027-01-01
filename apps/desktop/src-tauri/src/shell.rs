@@ -372,7 +372,7 @@ impl Shell {
             }
         };
         Ok(path.map_or(BuildingOutcome::Cancelled, |path| {
-            island::read_building(&path)
+            lock(&self.island).building(&path)
         }))
     }
     /// 落位放好以后的施工计划。

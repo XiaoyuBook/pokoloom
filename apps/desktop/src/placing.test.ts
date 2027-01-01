@@ -32,9 +32,12 @@ describe("桌面软件里的整栋落位", () => {
   });
 
   it("选蓝图：取消不算错；施工规划搭不了的说出原因", async () => {
-    backend.mockResolvedValue({ status: "picked", blueprint: "{}" });
-    await expect(desktopPlacing.openBuilding()).resolves.toBe("{}");
-    expect(backend).toHaveBeenCalledExactlyOnceWith("open_building");
+    // 初始位置是后端的施工规划选的，原样交给编辑器。
+    backend.mockResolvedValue({ status: "picked", blueprint: "{}", at: { east: -11, south: 45 } });
+    await expect(desktopPlacing.openBuilding()).resolves.toEqual({ source: "{}", at: { east: -11, south: 45 } });
+    backend.mockResolvedValue({ status: "picked", blueprint: "{}", at: null });
+    await expect(desktopPlacing.openBuilding()).resolves.toEqual({ source: "{}", at: null });
+    expect(backend).toHaveBeenLastCalledWith("open_building");
     backend.mockResolvedValue({ status: "cancelled" });
     await expect(desktopPlacing.openBuilding()).resolves.toBeNull();
     backend.mockResolvedValue({ status: "refused", reason: "蓝图超出施工预算" });

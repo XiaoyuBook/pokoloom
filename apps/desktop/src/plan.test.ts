@@ -50,7 +50,12 @@ describe("在现在用的岛上开始规划", () => {
     expect(bare.confirmBuilding()).toBe(false);
 
     const own = startEditing({ catalog, blueprint: null }, layIsland(preset, readPersonalIsland(mine))).session!;
-    own.startBuilding(house);
+    own.startBuilding(house, { east: -11, south: 46 });
+    expect(own.state.building!.check.issues).toEqual([]);
+    // 占地没问题还不够，要施工规划说能搭才能确认。
+    expect(own.confirmBuilding()).toBe(false);
+    const quote = { steps: 1, blocks: 1, seconds: 1, energy: 1 };
+    own.judgeBuilding(own.state.building!, { state: "ok", quote: { build: quote, demolish: quote } });
     expect(own.confirmBuilding()).toBe(true);
   });
 });

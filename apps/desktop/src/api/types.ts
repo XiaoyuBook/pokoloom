@@ -159,9 +159,12 @@ export type PlanOutcome =
   | { status: "refused"; reason: string }
   | { status: "failed"; failure: Failure };
 
-/** 选一张要整栋落位的蓝图。`refused` 是施工规划搭不了它。 */
+/**
+ * 选一张要整栋落位的蓝图。`refused` 是施工规划搭不了它。
+ * `at` 是施工规划给它选的初始位置（占地最西、最北一格）；自己的岛数据里没有能出计划的地方时为 null。
+ */
 export type BuildingOutcome =
-  | { status: "picked"; blueprint: string }
+  | { status: "picked"; blueprint: string; at: { east: number; south: number } | null }
   | { status: "refused"; reason: string }
   | { status: "cancelled" }
   | { status: "failed"; failure: Failure };

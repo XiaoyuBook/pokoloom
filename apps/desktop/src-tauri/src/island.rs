@@ -76,8 +76,10 @@ pub enum PlanOutcome {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum BuildingOutcome {
+    /// `at` 是施工规划给它选的初始位置；自己的岛数据里没有能出计划的地方时没有。
     Picked {
         blueprint: String,
+        at: Option<Spot>,
     },
     /// 施工规划搭不了这张蓝图。
     Refused {
@@ -87,6 +89,13 @@ pub enum BuildingOutcome {
     Failed {
         failure: Failure,
     },
+}
+
+/// 占地最西、最北一格的岛坐标。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Spot {
+    pub east: i32,
+    pub south: i32,
 }
 
 /// 把落位存成文件。
@@ -122,7 +131,10 @@ pub fn read_building(path: &Path) -> BuildingOutcome {
         };
     };
     match check_building(&blueprint) {
-        Ok(()) => BuildingOutcome::Picked { blueprint },
+        Ok(()) => BuildingOutcome::Picked {
+            blueprint,
+            at: None,
+        },
         Err(reason) => BuildingOutcome::Refused { reason },
     }
 }
@@ -225,6 +237,25 @@ impl MyIsland {
                 added: None,
             },
             Err(failure) => IslandOutcome::Failed { failure },
+        }
+    }
+
+    /// 读一张要整栋落位的蓝图，并让施工规划在自己的岛数据里给它选一个能出计划的初始位置。
+    /// 编辑器自己只看得出占地空不空；飘浮施工够不够得到，只有规划知道。
+    pub fn building(&self, path: &Path) -> BuildingOutcome {
+        match read_building(path) {
+            BuildingOutcome::Picked { blueprint, .. } => {
+                let at = self.map().ok().flatten().and_then(|map| {
+                    let island = Island::new(BaseIsland::default(), map);
+                    let at = placed::first_fit(&blueprint, &island).ok()??;
+                    Some(Spot {
+                        east: at.east,
+                        south: at.south,
+                    })
+                });
+                BuildingOutcome::Picked { blueprint, at }
+            }
+            other => other,
         }
     }
 

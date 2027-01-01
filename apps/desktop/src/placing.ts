@@ -9,7 +9,8 @@ function failed({ code, detail }: Failure): Error {
 }
 
 /**
- * 整栋落位在桌面软件里怎么做：蓝图由后端读取并交给施工规划过目，落位确认后由后端换算并估算施工计划。
+ * 整栋落位在桌面软件里怎么做：蓝图由后端读取并交给施工规划过目、选好初始位置；建筑每停到一处，
+ * 由后端换算并估算施工计划，算得出来才算可以放。
  * 后端只读文件、只做计算，不发送任何设备输入。
  */
 export const desktopPlacing: PlacingHost = {
@@ -18,7 +19,8 @@ export const desktopPlacing: PlacingHost = {
     if (outcome.status === "cancelled") return null;
     if (outcome.status === "refused") throw new Error(outcome.reason);
     if (outcome.status === "failed") throw failed(outcome.failure);
-    return outcome.blueprint;
+    // 初始位置由施工规划选，它给的地方一定算得出计划。
+    return { source: outcome.blueprint, at: outcome.at };
   },
   async quote(placement) {
     const outcome = await planPlacement(placement);

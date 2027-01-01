@@ -293,7 +293,8 @@ fn a_building_is_checked_by_the_planner_before_it_is_placed() {
     assert_eq!(
         read_building(house.as_ref()),
         BuildingOutcome::Picked {
-            blueprint: HOUSE.to_owned()
+            blueprint: HOUSE.to_owned(),
+            at: None,
         }
     );
     assert_eq!(check_building(HOUSE), Ok(()));
@@ -363,4 +364,105 @@ fn the_desktop_only_uses_the_pure_planning_entry_points() {
     }
     let used: Vec<&str> = used.iter().map(String::as_str).collect();
     assert_eq!(used, ["placed", "quote"]);
+}
+
+// ---- 评审后补的反例 ----
+
+/// 必改 1：选好蓝图时，初始位置由施工规划给：它给的地方一定能出计划。
+#[test]
+fn the_initial_spot_is_one_the_planner_can_build_on() {
+    let (_dir, mine) = measured();
+    let house = format!("{EXAMPLES}blueprint_house_5x5x5.json");
+    let at = match mine.building(house.as_ref()) {
+        BuildingOutcome::Picked { blueprint, at } => {
+            assert_eq!(blueprint, HOUSE);
+            at.unwrap()
+        }
+        other => panic!("{other:?}"),
+    };
+    assert_eq!((at.east, at.south), (-11, 45));
+    assert!(matches!(
+        mine.plan(&placed_at(at.east, at.south, None)),
+        PlanOutcome::Planned { .. }
+    ));
+    // 编辑器原来自己挑的东 -10 南 44：占地都量过、空着、一样高，规划却够不到。
+    let old = reason(mine.plan(&placed_at(-10, 44, None)));
+    assert!(old.contains("没有找到飘浮可行的搭建顺序"), "{old}");
+    // 界面拿到的样子。
+    assert_eq!(
+        serde_json::to_value(mine.building(house.as_ref())).unwrap()["at"],
+        serde_json::json!({"east": -11, "south": 45})
+    );
+    // 自己没有岛数据、哪里都放不下时不给位置，蓝图照样交回去。
+    let empty = tempfile::tempdir().unwrap();
+    let nothing = MyIsland::new(Some(empty.path().join("data")));
+    assert_eq!(
+        nothing.building(house.as_ref()),
+        BuildingOutcome::Picked {
+            blueprint: HOUSE.to_owned(),
+            at: None
+        }
+    );
+}
+
+/// 必改 3：填充伸出外框、别的版本的蓝图，选文件时就拒绝，不能靠小外框绕过预算。
+#[test]
+fn a_building_cannot_hide_blocks_outside_its_bounds() {
+    let dir = tempfile::tempdir().unwrap();
+    let refused = |blueprint: Value| {
+        let path = dir.path().join("b.json");
+        fs::write(&path, blueprint.to_string()).unwrap();
+        assert!(check_building(&blueprint.to_string()).is_err());
+        match read_building(&path) {
+            BuildingOutcome::Refused { reason } => reason,
+            other => panic!("{other:?}"),
+        }
+    };
+    let mut tall = solid(1, 1, 1);
+    tall["fills"][0]["bounds"]["size"]["height_y"] = 65.into();
+    assert!(refused(tall).contains("填充超出蓝图外框"));
+    let mut huge = solid(1, 1, 1);
+    huge["fills"][0]["bounds"]["size"] =
+        serde_json::json!({"width_x": 4096, "height_y": 4096, "depth_z": 4096});
+    assert!(refused(huge).contains("填充超出蓝图外框"));
+    let mut other = solid(1, 1, 1);
+    other["schema_version"] = "9.9.9".into();
+    assert!(refused(other).contains("只支持 1.0.0"));
+}
+
+/// 必改 5：落位里不是真蓝图的、带网址或媒体文件名的、有重复键的，都不存盘。
+#[test]
+fn a_placement_without_a_real_blueprint_is_never_written() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("placement.json");
+    let with = |blueprint: Value| {
+        let mut json: Value = serde_json::from_str(PLACED).unwrap();
+        json["blueprint"] = blueprint;
+        json.to_string()
+    };
+    let mut linked: Value = serde_json::from_str(HOUSE).unwrap();
+    linked["catalog_ref"]["catalog_version"] = "https://example.invalid/a.png".into();
+    let twice = PLACED.replacen(
+        "\"schema_version\": \"1.0.0\",",
+        "\"schema_version\": \"1.0.0\", \"schema_version\": \"1.0.0\",",
+        1,
+    );
+    assert_ne!(twice, PLACED);
+    for bad in [
+        with(Value::Null),
+        with(123.into()),
+        with(serde_json::json!({})),
+        with("https://example.invalid/a.png".into()),
+        with(linked),
+        twice,
+    ] {
+        match save_placement(&path, &bad) {
+            PlacementSaved::Failed { failure } => assert_eq!(failure.code, "placement_invalid"),
+            other => panic!("{bad}: {other:?}"),
+        }
+        assert!(!path.exists(), "{bad}");
+        // 这样的落位也不拿去算计划。
+        let (_dir, mine) = measured();
+        assert!(reason(mine.plan(&bad)).contains("落位文件无效"));
+    }
 }
