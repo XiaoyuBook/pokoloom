@@ -214,6 +214,14 @@ fn load(path: &Path, invalid: &str) -> Result<IslandMap, Failure> {
 fn check_reach(scan: &IslandMap) -> Result<(), String> {
     let near = |v: i32| (-FAR..FAR).contains(&v);
     let level = |r: &Reading| (-HIGH..=HIGH).contains(&r.height);
+    // 场地记录的大小在读文件时已经查过；并进来之前再查一遍，过大的记录会让逐格的检查卡住。
+    if let Some(site) = scan.sites.iter().find(|site| !site.fits()) {
+        return Err(format!(
+            "场地记录「{}」的大小不对（宽、深最多 {} 格）",
+            site.name,
+            island_map::MAX_SITE_SIDE
+        ));
+    }
     for (p, cell) in scan.cells() {
         let at = format!("东 {} 南 {}", p.east, p.south);
         if !near(p.east) || !near(p.south) {

@@ -553,3 +553,86 @@ fn every_entry_refuses_what_the_editor_refuses() {
     ));
     assert!(!out.exists());
 }
+
+// ---- 第三轮评审后补的 ----
+
+/// 必改 3：场地记录过大的扫描结果不并进来；本机原有的数据不变。
+#[test]
+fn a_scan_with_an_oversized_site_record_is_refused() {
+    let (dir, mine) = measured();
+    let before = loaded(mine.read()).0;
+    let mut big: Value = serde_json::from_str(
+        &fs::read_to_string(format!("{EXAMPLES}island_field_test_site.json")).unwrap(),
+    )
+    .unwrap();
+    let site = big["sites"][0].as_object_mut().unwrap();
+    site.remove("measured");
+    site.remove("ground");
+    site.insert("width".into(), 100_000.into());
+    site.insert("depth".into(), 100_000.into());
+    let path = dir.path().join("big.json");
+    fs::write(&path, big.to_string()).unwrap();
+    assert_eq!(code(mine.add(&path)), "island_invalid");
+    assert_eq!(loaded(mine.read()).0, before);
+    // 原来的数据照常出计划。
+    assert!(matches!(mine.plan(PLACED), PlanOutcome::Planned { .. }));
+}
+
+/// 不变量 1：旧格式的场地记录不能证明净空。算计划、找位置都明说，并进重新导入的场地后恢复。
+#[test]
+fn a_legacy_site_record_asks_for_a_reimport() {
+    let dir = tempfile::tempdir().unwrap();
+    let mine = MyIsland::new(Some(dir.path().join("data")));
+    let mut old: Value = serde_json::from_str(
+        &fs::read_to_string(format!("{EXAMPLES}island_field_test_site.json")).unwrap(),
+    )
+    .unwrap();
+    let site = old["sites"][0].as_object_mut().unwrap();
+    site.remove("measured");
+    site.remove("ground");
+    let path = dir.path().join("old.json");
+    fs::write(&path, old.to_string()).unwrap();
+    assert!(loaded(mine.add(&path)).0.is_some());
+    let why = reason(mine.plan(PLACED));
+    assert!(why.contains("旧格式") && why.contains("重新导入"), "{why}");
+    let house = format!("{EXAMPLES}blueprint_house_5x5x5.json");
+    assert!(matches!(
+        mine.building(house.as_ref()),
+        BuildingOutcome::Picked {
+            at: None,
+            search: Search::Nowhere,
+            ..
+        }
+    ));
+    // 并进新格式的同一块场地，旧记录被换掉。
+    let again = format!("{EXAMPLES}island_field_test_site.json");
+    assert!(loaded(mine.add(again.as_ref())).0.is_some());
+    assert!(matches!(mine.plan(PLACED), PlanOutcome::Planned { .. }));
+}
+
+/// 净空要够角色用、转过朝向的填充放不出来：界面问到的答复就是拒绝。
+#[test]
+fn the_plan_is_refused_when_the_character_would_leave_the_measured_height() {
+    let dir = tempfile::tempdir().unwrap();
+    let mine = MyIsland::new(Some(dir.path().join("data")));
+    let mut low: Value = serde_json::from_str(
+        &fs::read_to_string(format!("{EXAMPLES}island_field_test_site.json")).unwrap(),
+    )
+    .unwrap();
+    low["sites"][0]["clear_layers"] = 1.into();
+    let path = dir.path().join("low.json");
+    fs::write(&path, low.to_string()).unwrap();
+    assert!(loaded(mine.add(&path)).0.is_some());
+    let why = reason(mine.plan(&placed_at(-10, 50, Some(solid(1, 1, 1)))));
+    assert!(
+        why.contains("身子") && why.contains("只看清了地面以上 1 层"),
+        "{why}"
+    );
+    let mut turned = solid(1, 1, 1);
+    turned["fills"][0]["rotation_deg"] = 90.into();
+    assert!(
+        check_building(&turned.to_string())
+            .unwrap_err()
+            .contains("转过朝向")
+    );
+}
