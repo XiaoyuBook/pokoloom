@@ -1,7 +1,11 @@
 //! 用户自己的岛数据：能并入、能清空，读不出来时不覆盖、不当作没有。
 
+use auto_build::{field::Field, quote};
 use island_map::{Date, IslandMap, Pos, Reading, Surface};
-use pokoloom_desktop::island::{Added, IslandOutcome, MyIsland};
+use pokoloom_desktop::island::{
+    Added, BuildingOutcome, IslandOutcome, MyIsland, PlacementSaved, PlanOutcome, check_building,
+    read_building, save_placement,
+};
 use serde_json::Value;
 use std::fs;
 use std::path::PathBuf;
@@ -163,4 +167,200 @@ fn outcomes_keep_their_shape() {
         json(&IslandOutcome::Cancelled),
         serde_json::json!({ "status": "cancelled" })
     );
+}
+
+// ---- 整栋落位：放好就出计划 ----
+
+const EXAMPLES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../../examples/");
+const HOUSE: &str = include_str!("../../../../examples/blueprint_house_5x5x5.json");
+const SITE: &str = include_str!("../../../../examples/field_test_site.json");
+const PLACED: &str = include_str!("../../../../examples/placement_house_on_test_site.json");
+
+/// 本机存着示例场地转成的岛模型。
+fn measured() -> (tempfile::TempDir, MyIsland) {
+    let dir = tempfile::tempdir().unwrap();
+    let mine = MyIsland::new(Some(dir.path().join("data")));
+    let scan = format!("{EXAMPLES}island_field_test_site.json");
+    assert!(loaded(mine.add(scan.as_ref())).0.is_some());
+    (dir, mine)
+}
+fn reason(outcome: PlanOutcome) -> String {
+    match outcome {
+        PlanOutcome::Refused { reason } => reason,
+        other => panic!("{other:?}"),
+    }
+}
+/// 落位文件换一个位置或一张蓝图。
+fn placed_at(east: i32, south: i32, blueprint: Option<Value>) -> String {
+    let mut json: Value = serde_json::from_str(PLACED).unwrap();
+    json["at"]["east"] = east.into();
+    json["at"]["south"] = south.into();
+    if let Some(blueprint) = blueprint {
+        json["blueprint"] = blueprint;
+    }
+    json.to_string()
+}
+fn solid(w: u32, h: u32, d: u32) -> Value {
+    let mut json: Value = serde_json::from_str(HOUSE).unwrap();
+    let size = serde_json::json!({"width_x": w, "height_y": h, "depth_z": d});
+    json["bounds"]["size"] = size.clone();
+    let mut fill = json["fills"][0].clone();
+    fill["bounds"] = json["bounds"].clone();
+    json["fills"] = serde_json::json!([fill]);
+    json
+}
+
+#[test]
+fn a_confirmed_placement_shows_the_numbers_fly_plan_prints() {
+    let (_dir, mine) = measured();
+    // 手填坐标走 fly-plan 原来的路：--at 0,0 --start 0,-1。
+    let s = quote::structure(&quote::blueprint(HOUSE).unwrap(), None).unwrap();
+    let laid = Field::parse(SITE)
+        .unwrap()
+        .lay(s.cells(), (0, 0), (0, -1))
+        .unwrap();
+    let by_hand = quote::fly(s.cells(), &Default::default(), &laid.fixed, laid.start).unwrap();
+    let (build, demolish) = (by_hand.build.figures(), by_hand.demolish.figures());
+
+    let outcome = mine.plan(PLACED);
+    assert_eq!(
+        outcome,
+        PlanOutcome::Planned {
+            build,
+            demolish,
+            at: [0, 0],
+            start: [0, -1],
+        }
+    );
+    // 界面拿到的就是 fly-plan 那两行里的数。
+    assert_eq!(
+        build.line("搭建"),
+        "搭建：49 步，方块 87，预计 60 秒，能量约 13%"
+    );
+    assert_eq!(
+        demolish.line("拆除"),
+        "拆除：121 步，方块 87，预计 154 秒，能量约 52%"
+    );
+    assert_eq!(
+        serde_json::to_value(&outcome).unwrap(),
+        serde_json::json!({
+            "status": "planned",
+            "build": {"steps": 49, "blocks": 87, "seconds": 60, "energy": 13},
+            "demolish": {"steps": 121, "blocks": 87, "seconds": 154, "energy": 52},
+            "at": [0, 0],
+            "start": [0, -1],
+        })
+    );
+}
+
+#[test]
+fn placements_that_cannot_be_built_are_refused_with_the_reason() {
+    let (_dir, mine) = measured();
+    let refused = |text: String| reason(mine.plan(&text));
+    // 没量过的格、障碍、不同高的地面、超出看清的层数。
+    assert!(refused(placed_at(-17, 54, Some(solid(2, 1, 1)))).contains("没有量过"));
+    assert!(refused(placed_at(-15, 46, None)).contains("有栅栏"));
+    assert!(refused(placed_at(-16, 55, Some(solid(1, 1, 1)))).contains("地面高 5"));
+    assert!(refused(placed_at(-10, 50, Some(solid(1, 6, 1)))).contains("只看清了地面以上 5 层"));
+    assert!(refused(placed_at(40, 40, Some(solid(1, 1, 1)))).contains("不在量过的场地里"));
+    // 蓝图超限。
+    assert!(refused(placed_at(-10, 50, Some(solid(129, 1, 1)))).contains("超出施工预算"));
+    // 落位与岛模型对不上、岛模型换了版本、不是落位文件。
+    let mut stale: Value = serde_json::from_str(PLACED).unwrap();
+    stale["at"]["ground"] = 3.into();
+    assert!(refused(stale.to_string()).contains("对不上"));
+    let mut old: Value = serde_json::from_str(PLACED).unwrap();
+    old["island"]["format_version"] = "0.2".into();
+    assert!(refused(old.to_string()).contains("请重新落位"));
+    assert!(refused(HOUSE.to_owned()).contains("落位文件无效"));
+
+    // 自己一格都没量过：默认岛的数据不在这里，什么都不能放。
+    let empty = tempfile::tempdir().unwrap();
+    let nothing = MyIsland::new(Some(empty.path().join("data")));
+    assert!(reason(nothing.plan(PLACED)).contains("自己的岛数据"));
+    // 本机那份读不出来时说读不出来，不当成没有。
+    fs::create_dir_all(empty.path().join("data")).unwrap();
+    fs::write(empty.path().join("data/my-island.json"), "{").unwrap();
+    match nothing.plan(PLACED) {
+        PlanOutcome::Failed { failure } => assert_eq!(failure.code, "my_island_invalid"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn a_building_is_checked_by_the_planner_before_it_is_placed() {
+    let house = format!("{EXAMPLES}blueprint_house_5x5x5.json");
+    assert_eq!(
+        read_building(house.as_ref()),
+        BuildingOutcome::Picked {
+            blueprint: HOUSE.to_owned()
+        }
+    );
+    assert_eq!(check_building(HOUSE), Ok(()));
+    let dir = tempfile::tempdir().unwrap();
+    let refused = |name: &str, blueprint: Value| {
+        let path = dir.path().join(name);
+        fs::write(&path, blueprint.to_string()).unwrap();
+        match read_building(&path) {
+            BuildingOutcome::Refused { reason } => reason,
+            other => panic!("{other:?}"),
+        }
+    };
+    assert!(refused("wide.json", solid(129, 1, 1)).contains("超出施工预算"));
+    assert!(refused("big.json", solid(32, 32, 17)).contains("超出施工预算"));
+    // 带家具的示例蓝图、一层里不相连的两块：编辑器自己看不出后一种，要靠这里。
+    let furniture: Value = serde_json::from_str(
+        &fs::read_to_string(format!("{EXAMPLES}blueprint_rotating_furniture.json")).unwrap(),
+    )
+    .unwrap();
+    assert!(refused("furniture.json", furniture).contains("暂不支持自动施工"));
+    let mut apart = solid(3, 1, 1);
+    let mut far = apart["fills"][0].clone();
+    apart["fills"][0]["bounds"]["size"]["width_x"] = 1.into();
+    far["bounds"]["min"]["width_x"] = 2.into();
+    far["bounds"]["size"]["width_x"] = 1.into();
+    apart["fills"].as_array_mut().unwrap().push(far);
+    assert!(refused("apart.json", apart).contains("不相连"));
+    fs::write(dir.path().join("bad.json"), [0xff, 0xfe]).unwrap();
+    assert!(matches!(
+        read_building(&dir.path().join("bad.json")),
+        BuildingOutcome::Refused { .. }
+    ));
+    match read_building(&dir.path().join("missing.json")) {
+        BuildingOutcome::Failed { failure } => assert_eq!(failure.code, "file_not_found"),
+        other => panic!("{other:?}"),
+    }
+}
+
+#[test]
+fn only_a_real_placement_is_written_out() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("placement.json");
+    assert_eq!(save_placement(&path, PLACED), PlacementSaved::Saved);
+    assert_eq!(fs::read_to_string(&path).unwrap(), PLACED);
+    let other = dir.path().join("other.json");
+    match save_placement(&other, HOUSE) {
+        PlacementSaved::Failed { failure } => assert_eq!(failure.code, "placement_invalid"),
+        other => panic!("{other:?}"),
+    }
+    assert!(!other.exists());
+}
+
+/// 桌面软件只从 `auto_build` 里拿纯计算的两个入口，不碰它连设备的那些模块。
+#[test]
+fn the_desktop_only_uses_the_pure_planning_entry_points() {
+    let src = concat!(env!("CARGO_MANIFEST_DIR"), "/src");
+    let mut used = std::collections::BTreeSet::new();
+    for file in fs::read_dir(src).unwrap() {
+        let text = fs::read_to_string(file.unwrap().path()).unwrap();
+        for rest in text.split("auto_build::").skip(1) {
+            let rest = rest.trim_start_matches('{');
+            let end = rest
+                .find(|c: char| !c.is_ascii_alphanumeric() && c != '_' && c != ',' && c != ' ')
+                .unwrap();
+            used.extend(rest[..end].split(',').map(|m| m.trim().to_owned()));
+        }
+    }
+    let used: Vec<&str> = used.iter().map(String::as_str).collect();
+    assert_eq!(used, ["placed", "quote"]);
 }

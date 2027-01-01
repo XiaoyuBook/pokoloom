@@ -143,6 +143,31 @@ export type IslandOutcome =
   | { status: "cancelled" }
   | { status: "failed"; failure: Failure };
 
+/** 搭或拆一遍：步数、方块数、预计秒数和预计耗去的能量（百分点）。与 `pokoloom-build fly-plan` 打印的相同。 */
+export interface PhaseFigures {
+  steps: number;
+  blocks: number;
+  seconds: number;
+  energy: number;
+}
+
+/** 整栋落位的施工计划。只是估算，后端不为它连接任何设备。 */
+export type PlanOutcome =
+  /** `at`、`start` 是换算出来的 `--at` 与 `--start`，场地坐标。 */
+  | { status: "planned"; build: PhaseFigures; demolish: PhaseFigures; at: [number, number]; start: [number, number] }
+  /** 放不下、蓝图搭不了，或落位与现在的岛模型对不上。 */
+  | { status: "refused"; reason: string }
+  | { status: "failed"; failure: Failure };
+
+/** 选一张要整栋落位的蓝图。`refused` 是施工规划搭不了它。 */
+export type BuildingOutcome =
+  | { status: "picked"; blueprint: string }
+  | { status: "refused"; reason: string }
+  | { status: "cancelled" }
+  | { status: "failed"; failure: Failure };
+
+export type PlacementSaved = { status: "saved" } | { status: "cancelled" } | { status: "failed"; failure: Failure };
+
 /** 恢复上次内容的结果。目录和蓝图要用 `getSnapshot` 取，素材包给出读取用的编号。 */
 export interface Restored {
   /** 后端现在有没有打开的素材目录。 */

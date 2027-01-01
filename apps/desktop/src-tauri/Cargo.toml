@@ -33,6 +33,9 @@ custom-protocol = ["tauri/custom-protocol"]
 tauri-build = "2"
 
 [dependencies]
+# 只要施工规划的纯计算（把落位换算成场地、估算计划）。关掉 `device` 以后，
+# 这个 crate 里连串口、读画面的代码根本不编进来。
+auto_build = { path = "../../../crates/auto_build", default-features = false }
 input_port = { path = "../../../crates/input_port" }
 island_map = { path = "../../../crates/island_map" }
 loom_core = { path = "../../../crates/loom_core" }

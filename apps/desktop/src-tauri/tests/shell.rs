@@ -182,7 +182,21 @@ fn every_dialog_waits_for_a_confirmed_release<B: Board>() {
     type Show<B> = fn(&Shell, &FakeDialogs<B>) -> Result<Value, String>;
     let text = fs::read_to_string(repo(BLUEPRINT)).unwrap();
     let folder = tempfile::tempdir().unwrap();
-    let cases: [(Show<B>, PathBuf, &str); 5] = [
+    let cases: [(Show<B>, PathBuf, &str); 7] = [
+        (
+            |shell, d| shell.open_building(d).map(json),
+            repo("examples/blueprint_house_5x5x5.json"),
+            "picked",
+        ),
+        (
+            |shell, d| {
+                let placed =
+                    fs::read_to_string(repo("examples/placement_house_on_test_site.json")).unwrap();
+                shell.save_placement(d, &placed).map(json)
+            },
+            folder.path().join("placement.json"),
+            "saved",
+        ),
         (
             |shell, d| shell.add_island_scan(d).map(json),
             repo("crates/island_map/tests/data/base.json"),
@@ -255,6 +269,10 @@ fn every_dialog_waits_for_a_confirmed_release<B: Board>() {
         fs::read_to_string(folder.path().join("saved.json")).unwrap(),
         text
     );
+    assert_eq!(
+        fs::read_to_string(folder.path().join("placement.json")).unwrap(),
+        fs::read_to_string(repo("examples/placement_house_on_test_site.json")).unwrap()
+    );
 }
 fn json(outcome: impl serde::Serialize) -> Value {
     serde_json::to_value(outcome).unwrap()
@@ -288,6 +306,16 @@ fn automation_occupation_blocks_all_system_dialogs() {
     let pack = shell.open_asset_pack(&dialogs);
     assert_eq!(pack, Err("device_occupied".into()));
     assert!(!dialogs.shown.load(Ordering::SeqCst));
+
+    let building = json(shell.open_building(&dialogs).unwrap());
+    assert_eq!(building["failure"]["code"], "device_occupied");
+    assert!(!dialogs.shown.load(Ordering::SeqCst));
+
+    let placed = fs::read_to_string(repo("examples/placement_house_on_test_site.json")).unwrap();
+    let saved = json(shell.save_placement(&dialogs, &placed).unwrap());
+    assert_eq!(saved["failure"]["code"], "device_occupied");
+    assert!(!dialogs.shown.load(Ordering::SeqCst));
+    assert!(!folder.path().join("saved.json").exists());
 }
 
 /// 换了素材包之后，旧编号读不到新文件夹。

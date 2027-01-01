@@ -103,6 +103,7 @@ pub const CAPTURE_ISSUE_CODES: &[&str] = &[
 pub const ISLAND_ISSUE_CODES: &[&str] = &[
     crate::island::ISLAND_INVALID,
     crate::island::MY_ISLAND_INVALID,
+    crate::island::PLACEMENT_INVALID,
 ];
 
 pub const ISSUE_CODES: &[&str] = IssueCode::strings();

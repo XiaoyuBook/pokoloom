@@ -3,7 +3,8 @@
 
 use crate::error_codes::DesktopIssueCode;
 use crate::workspace::{Failure, MAX_FILE_BYTES, file_name, read, replace_file};
-use island_map::{Cell, IslandMap, Reading};
+use auto_build::{placed, quote};
+use island_map::{BaseIsland, Cell, Island, IslandMap, Reading};
 use serde::Serialize;
 use std::fs;
 use std::io;
@@ -22,6 +23,9 @@ const HIGH: i16 = 100;
 pub const ISLAND_INVALID: &str = "island_invalid";
 /// 本机存着的那一份读不出来。
 pub const MY_ISLAND_INVALID: &str = "my_island_invalid";
+
+/// 要存的落位不是落位文件。
+pub const PLACEMENT_INVALID: &str = "placement_invalid";
 
 /// 并进一份扫描结果之后的变化，单位为格。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -46,6 +50,104 @@ pub enum IslandOutcome {
     Failed {
         failure: Failure,
     },
+}
+
+/// 整栋落位的施工计划。与 `pokoloom-build fly-plan` 打印的是同一处算出来的数。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum PlanOutcome {
+    Planned {
+        build: quote::Figures,
+        demolish: quote::Figures,
+        /// 换算出来的 `--at` 与 `--start`，场地坐标。
+        at: [i32; 2],
+        start: [i32; 2],
+    },
+    /// 放不下、蓝图搭不了，或落位与现在的岛模型对不上。
+    Refused {
+        reason: String,
+    },
+    Failed {
+        failure: Failure,
+    },
+}
+
+/// 选一张要整栋落位的蓝图。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum BuildingOutcome {
+    Picked {
+        blueprint: String,
+    },
+    /// 施工规划搭不了这张蓝图。
+    Refused {
+        reason: String,
+    },
+    Cancelled,
+    Failed {
+        failure: Failure,
+    },
+}
+
+/// 把落位存成文件。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum PlacementSaved {
+    Saved,
+    Cancelled,
+    Failed { failure: Failure },
+}
+
+/// 这张蓝图施工规划搭不搭得了。搭不了时给出原因。只看蓝图本身，不碰设备。
+pub fn check_building(blueprint: &str) -> Result<(), String> {
+    quote::structure(&quote::blueprint(blueprint)?, None).map(|_| ())
+}
+
+/// 读一张要整栋落位的蓝图，并先让施工规划过目。
+pub fn read_building(path: &Path) -> BuildingOutcome {
+    let failure = |code: &str, detail: String| BuildingOutcome::Failed {
+        failure: Failure {
+            file_name: file_name(path),
+            code: code.to_owned(),
+            detail,
+        },
+    };
+    let bytes = match read(path, MAX_FILE_BYTES) {
+        Ok(bytes) => bytes,
+        Err((code, detail)) => return failure(code, detail),
+    };
+    let Ok(blueprint) = String::from_utf8(bytes) else {
+        return BuildingOutcome::Refused {
+            reason: "蓝图无效：不是 UTF-8 文本".into(),
+        };
+    };
+    match check_building(&blueprint) {
+        Ok(()) => BuildingOutcome::Picked { blueprint },
+        Err(reason) => BuildingOutcome::Refused { reason },
+    }
+}
+
+/// 落位文件写到选好的位置。写之前先核对格式，坏的不落盘。
+pub fn save_placement(path: &Path, placement: &str) -> PlacementSaved {
+    let failure = |code: &str, detail: String| PlacementSaved::Failed {
+        failure: Failure {
+            file_name: file_name(path),
+            code: code.to_owned(),
+            detail,
+        },
+    };
+    if let Err(detail) = placed::Placement::parse(placement) {
+        return failure(PLACEMENT_INVALID, detail);
+    }
+    match replace_file(path, placement.as_bytes()) {
+        Ok(()) => PlacementSaved::Saved,
+        Err(e) => PlacementSaved::Failed {
+            failure: Failure {
+                file_name: file_name(path),
+                ..write_failure(&e)
+            },
+        },
+    }
 }
 
 #[derive(Debug, Default)]
@@ -123,6 +225,33 @@ impl MyIsland {
                 added: None,
             },
             Err(failure) => IslandOutcome::Failed { failure },
+        }
+    }
+
+    /// 落位放好就出计划：换算成场地与位置，交给 `fly-plan` 用的同一套规划。
+    /// 只读本机存着的用户数据并做计算。默认岛不在这里：只有用户自己核实过的格才算数。
+    pub fn plan(&self, placement: &str) -> PlanOutcome {
+        let map = match self.map() {
+            Ok(Some(map)) => map,
+            Ok(None) => {
+                return PlanOutcome::Refused {
+                    reason: "还没有自己的岛数据：只有自己量过的地面才能施工".into(),
+                };
+            }
+            Err(failure) => return PlanOutcome::Failed { failure },
+        };
+        let island = Island::new(BaseIsland::default(), map);
+        let planned = placed::Placement::parse(placement)
+            .and_then(|p| placed::convert(&p, &island))
+            .and_then(|turned| Ok((placed::quote_of(&turned)?, turned)));
+        match planned {
+            Ok((quote, turned)) => PlanOutcome::Planned {
+                build: quote.build.figures(),
+                demolish: quote.demolish.figures(),
+                at: [turned.at.0, turned.at.1],
+                start: [turned.start.0, turned.start.1],
+            },
+            Err(reason) => PlanOutcome::Refused { reason },
         }
     }
 

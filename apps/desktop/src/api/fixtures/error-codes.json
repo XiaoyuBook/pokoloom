@@ -99,7 +99,8 @@
     "capture_open_timeout",
     "capture_internal",
     "island_invalid",
-    "my_island_invalid"
+    "my_island_invalid",
+    "placement_invalid"
   ],
   "limits": [
     "empty_blueprint",
