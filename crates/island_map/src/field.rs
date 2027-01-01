@@ -216,22 +216,27 @@ pub fn export_field(map: &IslandMap, index: usize) -> Result<String, String> {
     };
     let mut obstacles = Vec::new();
     for o in &map.objects {
-        // 场地的 x 向西增大：东西方向最小的 x 是物件最东一格。
-        let (x, z) = (
-            site.anchor_east - o.east - (o.width - 1),
-            o.south - site.anchor_south,
-        );
-        let cells: Vec<(i32, i32)> = (0..o.width.max(0))
-            .flat_map(|dx| (0..o.depth.max(0)).map(move |dz| (x + dx, z + dz)))
-            .collect();
-        let on: Vec<(i32, i32)> = cells
-            .iter()
-            .copied()
+        // 场地的 x 向西增大：东西方向最小的 x 是物件最东一格。物件记录的宽深可以很大，
+        // 先裁到场地里再逐格看，不按它自己的大小遍历。
+        let x = i64::from(site.anchor_east) - i64::from(o.east) - i64::from(o.width - 1);
+        let z = i64::from(o.south) - i64::from(site.anchor_south);
+        let clip = |from: i64, len: i32, low: i32, all: i32| {
+            let lo = from.max(i64::from(low));
+            let hi = (from + i64::from(len.max(0))).min(i64::from(low) + i64::from(all));
+            (lo as i32, (hi - lo).max(0) as i32)
+        };
+        let (x0, wide) = clip(x, o.width, site.origin_x, site.width);
+        let (z0, deep) = clip(z, o.depth, site.origin_z, site.depth);
+        let on: Vec<(i32, i32)> = (x0..x0 + wide)
+            .flat_map(|x| (z0..z0 + deep).map(move |z| (x, z)))
             .filter(|&(x, z)| known(x, z))
             .collect();
         let entry = |x: i32, z: i32, width: i32, depth: i32| serde_json::json!({ "name": o.name, "x": x, "z": z, "width": width, "depth": depth });
-        if on.len() == cells.len() {
-            obstacles.push(entry(x, z, o.width, o.depth));
+        // 整个都在场地里、都在看清的格上，才照原样写一条。
+        let whole = (wide, deep) == (o.width, o.depth)
+            && on.len() as i64 == i64::from(wide) * i64::from(deep);
+        if whole && !on.is_empty() {
+            obstacles.push(entry(x0, z0, o.width, o.depth));
         } else {
             obstacles.extend(on.into_iter().map(|(x, z)| entry(x, z, 1, 1)));
         }

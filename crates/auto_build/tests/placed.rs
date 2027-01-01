@@ -1120,10 +1120,13 @@ fn clearance_must_cover_the_character_not_just_the_building() {
     let map = island_map::import_field(&low, Date::new(2026, 12, 31).unwrap(), true).unwrap();
     let island = Island::new(BaseIsland::default(), map);
     let why = planned(&placement(&solid(1, 1, 1), 18, 10, 4), &island).unwrap_err();
-    assert!(
-        why.contains("身子") && why.contains("只看清了地面以上 1 层"),
-        "{why}"
+    // 不必等规划：场地检查这一步就按“建筑高度和角色身子占的两层里较大的”拒绝。
+    assert_eq!(
+        why,
+        "建筑高 1 层，施工时角色的身子要占地面以上 2 层，场地只看清了地面以上 1 层"
     );
+    let brick = Placement::parse(&placement(&solid(1, 1, 1), 18, 10, 4)).unwrap();
+    assert!(placed::convert(&brick, &island).is_err());
     assert_eq!(
         placed::first_fit(&solid(1, 1, 1).to_string(), &island),
         Ok(Fit::Nowhere)
@@ -1137,6 +1140,16 @@ fn clearance_must_cover_the_character_not_just_the_building() {
     // 计划里角色到过的最高处都在看清的范围里：示例房子 5 层高，角色最高到第 4 层。
     let house = planned(PLACED, &mine()).unwrap();
     assert_eq!((house.build.reach, house.demolish.reach), (4, 4));
+    // 规划出来以后还要按它到过的最高处再核一遍：假如这块场地只看清 3 层，这份计划不能用。
+    let placement = Placement::parse(PLACED).unwrap();
+    let mut turned = placed::convert(&placement, &mine()).unwrap();
+    assert!(placed::quote_of(&placement, &turned).is_ok());
+    turned.clear = 3;
+    let why = placed::quote_of(&placement, &turned).unwrap_err();
+    assert!(
+        why.contains("最高到地面以上第 4 层") && why.contains("只看清了地面以上 3 层"),
+        "{why}"
+    );
 }
 
 /// 不变量 1：旧格式的场地记录不能证明净空，拒绝时明说是旧格式、怎么办。

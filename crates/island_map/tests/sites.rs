@@ -723,3 +723,35 @@ fn the_shared_table_of_clearance_scenarios_is_current() {
     assert!(all.contains('?') && all.contains('!') && all.chars().any(|c| c.is_ascii_digit()));
     assert!(all.chars().any(|c| c.is_ascii_lowercase()));
 }
+
+/// 自查：物件记录的宽深可以写到一百万。导出场地文件时只看它落在场地里的部分，不按它自己的
+/// 大小去遍历；伸出场地的物件只写场地里看清的那几格。
+#[test]
+fn a_huge_object_record_is_clipped_to_the_site_before_anything_is_walked() {
+    let mut map = measured("甲", 0, 0, &A, 5, 27);
+    // 一面“墙”从东 2 南 1 起，宽深各一百万：场地里它占东 2、3 两列的南 1、2 两排。
+    map.objects.push(island_map::Object {
+        name: "长墙".into(),
+        east: 2,
+        south: 1,
+        width: 1_000_000,
+        depth: 1_000_000,
+    });
+    let clock = std::time::Instant::now();
+    let field = exported(&map, "甲");
+    assert!(
+        clock.elapsed() < std::time::Duration::from_secs(2),
+        "{:?}",
+        clock.elapsed()
+    );
+    // 场地 x 向西：东 3 是场地 x = 0，东 2 是 x = 1。东 3 南 2 没看清，不写。
+    assert_eq!(
+        field["obstacles"],
+        json!([
+            {"name": "长墙", "x": 0, "z": 1, "width": 1, "depth": 1},
+            {"name": "长墙", "x": 1, "z": 1, "width": 1, "depth": 1},
+            {"name": "长墙", "x": 1, "z": 2, "width": 1, "depth": 1},
+        ])
+    );
+    assert!(import_field(&field.to_string(), day(30), true).is_ok());
+}
