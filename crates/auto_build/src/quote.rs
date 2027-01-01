@@ -16,9 +16,20 @@ pub const MAX_VOLUME: u64 = 16384;
 pub const FLOAT_DRAIN: f32 = 0.21;
 pub const EAT_DRAIN: f32 = 0.23;
 
-/// 读蓝图，超过施工预算的拒绝。
-pub fn blueprint(text: &str) -> Result<Blueprint, String> {
+/// 读一张蓝图，只看它是不是 Blueprint JSON 1.0.0：重复的键、网址与媒体文件名由 `loom_core` 拒绝，
+/// 别的版本不认。能不能施工另由 [`blueprint`] 判断。
+pub fn read(text: &str) -> Result<Blueprint, String> {
     let blueprint = Blueprint::from_json_str(text).map_err(|e| format!("蓝图无效：{e:?}"))?;
+    if blueprint.schema_version != "1.0.0" {
+        return Err("蓝图无效：只支持 1.0.0 版本的蓝图".into());
+    }
+    Ok(blueprint)
+}
+
+/// 读蓝图，超过施工预算的拒绝。填充必须都在外框以内：预算和落位的占地都按外框算，
+/// 伸出去的填充会绕过这两样。
+pub fn blueprint(text: &str) -> Result<Blueprint, String> {
+    let blueprint = read(text)?;
     let d = &blueprint.bounds.size;
     let [w, h, z] = MAX_SIDE;
     if d.width_x > w
@@ -27,6 +38,19 @@ pub fn blueprint(text: &str) -> Result<Blueprint, String> {
         || u64::from(d.width_x) * u64::from(d.height_y) * u64::from(d.depth_z) > MAX_VOLUME
     {
         return Err("蓝图超出施工预算".into());
+    }
+    let low = &blueprint.bounds.min;
+    let inside = |at: u32, len: u32, low: u32, all: u32| {
+        at >= low && u64::from(at) + u64::from(len) <= u64::from(low) + u64::from(all)
+    };
+    for fill in &blueprint.fills {
+        let (at, size) = (&fill.bounds.min, &fill.bounds.size);
+        if !inside(at.width_x, size.width_x, low.width_x, d.width_x)
+            || !inside(at.height_y, size.height_y, low.height_y, d.height_y)
+            || !inside(at.depth_z, size.depth_z, low.depth_z, d.depth_z)
+        {
+            return Err("蓝图暂不支持自动施工：填充超出蓝图外框".into());
+        }
     }
     Ok(blueprint)
 }

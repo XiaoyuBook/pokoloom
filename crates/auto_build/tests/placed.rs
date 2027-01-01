@@ -366,3 +366,400 @@ fn an_occupied_cell_nobody_named_is_never_planned_through() {
         "{why}"
     );
 }
+
+// ---- 评审后补的反例与边界 ----
+
+/// 原创的小场地：9×8，锚点东 20 南 10，场地 x 从 -2 到 6、z 从 -3 到 4，看清 4 层；
+/// 场地 (2, 1) 高一层，(6, -1) 没量过，(5, 2) 有木桩。
+const STEP_FIELD: &str =
+    include_str!("../../../packages/island-editor/test/fixtures/placement-field-step.json");
+const STEP_MINE: &str =
+    include_str!("../../../packages/island-editor/test/fixtures/placement-island-step.json");
+const BLUEPRINTS: &str =
+    include_str!("../../../packages/island-editor/test/fixtures/placement-blueprints.json");
+
+fn step() -> Island {
+    Island::new(
+        BaseIsland::default(),
+        IslandMap::from_json(STEP_MINE).unwrap(),
+    )
+}
+fn point(x: u32, y: u32, z: u32) -> Value {
+    json!({"width_x": x, "height_y": y, "depth_z": z})
+}
+/// 外框与各块填充都自己给的砖块蓝图。
+fn bricks(min: [u32; 3], size: [u32; 3], fills: &[([u32; 3], [u32; 3])]) -> Value {
+    let cube = |[a, b, c]: [u32; 3], [w, h, d]: [u32; 3]| json!({"min": point(a, b, c), "size": point(w, h, d)});
+    let mut blueprint = solid(1, 1, 1);
+    blueprint["bounds"] = cube(min, size);
+    blueprint["fills"] = fills
+        .iter()
+        .map(|&(at, size)| json!({"placeable_id": "blk_brick", "bounds": cube(at, size), "rotation_deg": 0, "paint": []}))
+        .collect();
+    blueprint
+}
+/// 同一块场地记了几条，各自看清的层数不同。
+fn with_clear_layers(layers: &[i32]) -> Island {
+    let mut json: Value = serde_json::from_str(MINE).unwrap();
+    let site = json["sites"][0].clone();
+    json["sites"] = layers
+        .iter()
+        .map(|&n| {
+            let mut site = site.clone();
+            site["clear_layers"] = n.into();
+            site
+        })
+        .collect();
+    Island::new(
+        BaseIsland::default(),
+        IslandMap::from_json(&json.to_string()).unwrap(),
+    )
+}
+
+/// 必改 2：同一块地先后量过两次，记录重叠。后一次看清了 5 层，五层高的房子就该放得下。
+#[test]
+fn overlapping_site_records_use_one_that_clears_the_building() {
+    let by_hand = by_hand((0, 0), (0, -1));
+    for layers in [&[3, 5][..], &[5, 3], &[3, 4, 5, 2]] {
+        assert_eq!(
+            planned(PLACED, &with_clear_layers(layers)).as_ref(),
+            Ok(&by_hand),
+            "{layers:?}"
+        );
+    }
+    // 哪一条都不够高时照样拒绝，说的是看得最高的那一条。
+    let low = planned(PLACED, &with_clear_layers(&[3, 4, 2])).unwrap_err();
+    assert!(low.contains("只看清了地面以上 4 层"), "{low}");
+}
+
+/// 必改 3：填充伸出外框、蓝图版本不对的，规划这边也要拒绝，不能靠小外框绕过施工预算。
+#[test]
+fn fills_outside_the_bounds_and_other_versions_are_refused() {
+    let refuse = |b: &Value| planned(&placement(b, -10, 50, 4), &mine()).unwrap_err();
+    // 外框 1×1×1，填充 65 层高。
+    let tall = refuse(&bricks([0, 0, 0], [1, 1, 1], &[([0, 0, 0], [1, 65, 1])]));
+    assert!(tall.contains("填充超出蓝图外框"), "{tall}");
+    // 外框 1×1×1，填充往西多出两格：占地会越过落位记的最西一格。
+    let wide = refuse(&bricks([0, 0, 0], [1, 1, 1], &[([0, 0, 0], [3, 1, 1])]));
+    assert!(wide.contains("填充超出蓝图外框"), "{wide}");
+    let low = refuse(&bricks([1, 0, 0], [2, 1, 1], &[([0, 0, 0], [2, 1, 1])]));
+    assert!(low.contains("填充超出蓝图外框"), "{low}");
+    let mut other = solid(1, 1, 1);
+    other["schema_version"] = "9.9.9".into();
+    assert!(
+        refuse(&other).contains("只支持 1.0.0"),
+        "{}",
+        refuse(&other)
+    );
+    // 读蓝图的入口本身就拒绝，桌面软件选文件时用的是它。
+    let text = bricks([0, 0, 0], [1, 1, 1], &[([0, 0, 0], [1, 65, 1])]).to_string();
+    assert!(quote::blueprint(&text).is_err());
+    assert!(quote::blueprint(&other.to_string()).is_err());
+}
+
+/// 必改 3：与岛编辑器共用的一张表，同一份蓝图两边收不收必须一样。
+#[test]
+fn the_planner_and_the_editor_accept_the_same_blueprints() {
+    let table: Value = serde_json::from_str(BLUEPRINTS).unwrap();
+    let cases = table["cases"].as_array().unwrap();
+    assert!(cases.len() >= 25);
+    for case in cases {
+        let text = case["blueprint"].to_string();
+        let got = quote::blueprint(&text).and_then(|b| quote::structure(&b, None).map(|_| ()));
+        assert_eq!(
+            got.is_ok(),
+            case["accept"].as_bool().unwrap(),
+            "{} {got:?}",
+            case["name"]
+        );
+    }
+}
+
+/// 必改 4：近侧左角那一列没有方块时，只要求它量过、空着，不要求与出发格一样高。
+#[test]
+fn an_empty_near_left_corner_may_stand_at_another_height() {
+    // 外框 2×1×2，只有西边一列有砖。近侧左角落在高一层的场地 (2, 1) 上，砖在 (3, 1)、(3, 2)。
+    let strip = bricks([0, 0, 0], [2, 1, 2], &[([1, 0, 0], [1, 1, 2])]);
+    let text = placement(&strip, 17, 11, 4);
+    let turned = placed::convert(&Placement::parse(&text).unwrap(), &step()).unwrap();
+    assert_eq!((turned.at, turned.start), ((2, 1), (2, 0)));
+    let q = planned(&text, &step()).unwrap();
+    assert_eq!(q.build.blocks, 2);
+    // 那一角没量过或被占着就不行：一列两格深、只有远处一格有砖，近侧左角分别落在
+    // 没量过的场地 (6, -1) 和木桩所在的 (5, 2)。
+    let far = bricks([0, 0, 0], [1, 1, 2], &[([0, 0, 0], [1, 1, 1])]);
+    let unknown = planned(&placement(&far, 14, 9, 4), &step()).unwrap_err();
+    assert!(unknown.contains("没有量过"), "{unknown}");
+    let taken = planned(&placement(&far, 15, 12, 4), &step()).unwrap_err();
+    assert!(taken.contains("有木桩"), "{taken}");
+    // 有砖的一列不一样高，仍然拒绝：整栋往东一格，砖压到 (2, 1)。
+    let uneven = planned(&placement(&strip, 18, 11, 4), &step()).unwrap_err();
+    assert!(uneven.contains("地面高 5"), "{uneven}");
+}
+
+/// 必改 5：落位里装的必须是一张真的蓝图，不是的不认，更不能存盘。
+#[test]
+fn a_placement_must_carry_a_real_blueprint() {
+    let with = |blueprint: Value| placement(&blueprint, -11, 46, 4);
+    for (what, blueprint) in [
+        ("空", Value::Null),
+        ("数字", json!(123)),
+        ("空对象", json!({})),
+        ("一个网址", json!("https://example.invalid/a.png")),
+        ("数组", json!([house()])),
+    ] {
+        let why = Placement::parse(&with(blueprint)).unwrap_err();
+        assert!(why.contains("蓝图"), "{what}: {why}");
+    }
+    // 蓝图里带网址或媒体文件名。
+    let mut linked = house();
+    linked["catalog_ref"]["catalog_version"] = "https://example.invalid/pack".into();
+    assert!(Placement::parse(&with(linked)).is_err());
+    let mut media = house();
+    media["fills"][0]["placeable_id"] = "brick.png".into();
+    assert!(Placement::parse(&with(media)).is_err());
+    let mut other = house();
+    other["schema_version"] = "2.0.0".into();
+    assert!(
+        Placement::parse(&with(other))
+            .unwrap_err()
+            .contains("只支持 1.0.0")
+    );
+    // 重复的键：蓝图里面的、落位自己的。
+    let twice = PLACED.replacen(
+        "\"schema_version\": \"1.0.0\",",
+        "\"schema_version\": \"1.0.0\", \"schema_version\": \"1.0.0\",",
+        1,
+    );
+    assert_ne!(twice, PLACED);
+    assert!(Placement::parse(&twice).is_err());
+    let twice = PLACED.replacen(
+        "\"facing\": \"south\",",
+        "\"facing\": \"south\", \"facing\": \"south\",",
+        1,
+    );
+    assert_ne!(twice, PLACED);
+    assert!(Placement::parse(&twice).is_err());
+    assert!(Placement::parse(PLACED).is_ok());
+}
+
+/// 必改 6：落位被拒时 `--out` 什么都不写。
+#[test]
+fn place_writes_nothing_when_the_placement_is_refused() {
+    let dir = std::env::temp_dir().join(format!("pokoloom-refused-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let out = dir.join("out");
+    // 压到栅栏；默认初始落位那样只有规划够不到的。
+    for (name, east, south, why) in [("fence", -15, 46, "有栅栏"), ("reach", -10, 44, "")] {
+        let file = dir.join(format!("{name}.json"));
+        std::fs::write(&file, placement(&house(), east, south, 4)).unwrap();
+        let o = Command::new(env!("CARGO_BIN_EXE_pokoloom-build"))
+            .args(["place", "--placement", file.to_str().unwrap(), "--island"])
+            .arg(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../examples/island_field_test_site.json"
+            ))
+            .args(["--out", out.to_str().unwrap()])
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&o.stderr).into_owned();
+        assert_eq!(o.status.code(), Some(1), "{err}");
+        assert!(err.contains(why), "{err}");
+        assert!(o.stdout.is_empty());
+        assert!(
+            !out.exists(),
+            "{name}：被拒了还写出了 {:?}",
+            std::fs::read_dir(&out).map(|d| d.count())
+        );
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// 建议 1：宽深不等、东西不对称、外框不从零开始的蓝图，放在不是场地原点的地方，
+/// 换算出来的位置和计划仍与手填坐标相同。
+#[test]
+fn a_lopsided_blueprint_off_the_site_origin_plans_like_hand_typed_coordinates() {
+    // 3 宽 2 深，第二层只在最左（施工 x = 0）近侧有一块。
+    let lopsided = bricks(
+        [10, 2, 7],
+        [3, 2, 2],
+        &[([10, 2, 7], [3, 1, 2]), ([10, 3, 8], [1, 1, 1])],
+    );
+    let s = quote::structure(&quote::blueprint(&lopsided.to_string()).unwrap(), None).unwrap();
+    let top: Vec<_> = s.cells().iter().filter(|c| c.y == 1).collect();
+    assert_eq!((top.len(), top[0].x, top[0].z), (1, 0, 0));
+    // 最西一格东 15、最北一格南 9：近侧左角在东 17，也就是场地 (3, -1)。
+    let text = placement(&lopsided, 15, 9, 4);
+    let turned = placed::convert(&Placement::parse(&text).unwrap(), &step()).unwrap();
+    assert_eq!((turned.at, turned.start), ((3, -1), (3, -2)));
+    assert_eq!(
+        serde_json::from_str::<Value>(&turned.field).unwrap(),
+        serde_json::from_str::<Value>(STEP_FIELD).unwrap()
+    );
+    let laid = Field::parse(STEP_FIELD)
+        .unwrap()
+        .lay(s.cells(), (3, -1), (3, -2))
+        .unwrap();
+    let want = quote::fly(s.cells(), &Default::default(), &laid.fixed, laid.start).unwrap();
+    assert_eq!(planned(&text, &step()).unwrap(), want);
+    // 往东一格，场地坐标 x 少一。
+    let east = placement(&lopsided, 16, 9, 4);
+    let moved = placed::convert(&Placement::parse(&east).unwrap(), &step()).unwrap();
+    assert_eq!((moved.at, moved.start), ((2, -1), (2, -2)));
+}
+
+/// 建议 1：场地四边各差一格的位置。场地 x 从 -2 到 6，z 从 -3 到 4。
+#[test]
+fn the_site_edges_are_exact() {
+    let block = |w, d| bricks([0, 0, 0], [w, 1, d], &[([0, 0, 0], [w, 1, d])]);
+    let at = |b: &Value, east, south| {
+        placed::convert(
+            &Placement::parse(&placement(b, east, south, 4)).unwrap(),
+            &step(),
+        )
+        .map(|t| (t.at, t.start))
+    };
+    let outside = |b: &Value, east, south| {
+        let why = at(b, east, south).unwrap_err();
+        assert!(why.contains("不在量过的场地里"), "{east},{south}: {why}");
+    };
+    // 北边：出发格正好在最北一排可以，再往北一格，占地还在场地里、出发格出去了。
+    assert_eq!(at(&block(1, 1), 18, 8), Ok(((2, -2), (2, -3))));
+    outside(&block(1, 1), 18, 7);
+    // 南边：两排深的，南边一排正好在最南一排可以，再往南一格就出去了。
+    assert_eq!(at(&block(1, 2), 18, 13), Ok(((2, 3), (2, 2))));
+    outside(&block(1, 2), 18, 14);
+    // 东边（场地 x = -2）和西边（x = 6，两格宽时最西一格在 x = 6）。
+    assert_eq!(at(&block(1, 1), 22, 12), Ok(((-2, 2), (-2, 1))));
+    outside(&block(1, 1), 23, 12);
+    assert_eq!(at(&block(2, 1), 14, 10), Ok(((5, 0), (5, -1))));
+    outside(&block(2, 1), 13, 10);
+    // 离谱的坐标另有说法，不去算。
+    for (east, south) in [(1_000_001, 0), (0, -1_000_001), (i32::MAX, i32::MIN)] {
+        let why = at(&block(1, 1), east, south).unwrap_err();
+        assert!(why.contains("太远"), "{why}");
+    }
+}
+
+/// 建议 1：紧挨着有名字的障碍、自己却没记名的被占格，照样拦住。
+#[test]
+fn an_unnamed_obstacle_right_beside_a_named_one_is_still_caught() {
+    let text = placement(&solid(1, 1, 1), 18, 10, 4);
+    assert!(planned(&text, &step()).is_ok());
+    // 木桩在场地 (5, 2)，即东 15 南 12。它西边、南边紧挨着的一格。
+    for (east, south) in [(14, 12), (15, 13)] {
+        let mut map = IslandMap::from_json(STEP_MINE).unwrap();
+        let taken = Reading {
+            height: 4,
+            surface: Surface::Grass,
+            occupied: true,
+        };
+        assert!(map.record_work(
+            Pos::new(east, south),
+            taken,
+            Date::new(2026, 12, 31).unwrap()
+        ));
+        let why = planned(&text, &Island::new(BaseIsland::default(), map)).unwrap_err();
+        assert!(
+            why.contains(&format!("东 {east} 南 {south}")) && why.contains("占着"),
+            "{why}"
+        );
+    }
+}
+
+/// 示例房子放在示例场地里里外外每一个整格位置，施工规划各自怎么说。岛编辑器的测试读同一份：
+/// 界面说“可以放”的只能是这里的 `o`。
+const SWEEP: &str =
+    include_str!("../../../packages/island-editor/test/fixtures/placement-sweep.json");
+
+/// 必改 1：把每一个整格落点都交给规划，结论记成一张表，与仓库里的那份逐字相同。
+/// 规划器改了以后用 `POKOLOOM_BLESS=1 cargo test -p auto_build --test placed sweep` 重新生成。
+#[test]
+fn the_sweep_of_every_whole_cell_placement_is_what_the_editor_tests_against() {
+    let island = mine();
+    let (west, north, wide, deep) = (-24, 40, 26, 20);
+    let mut rows = Vec::new();
+    let mut tally = std::collections::BTreeMap::new();
+    for south in north..north + deep {
+        let mut row = String::new();
+        for east in west..west + wide {
+            // 地面高照出发格现在量到的写，量不到时随便写：那样本来就放不下。
+            let ground = island
+                .verified(Pos::new(east + 4, south - 1))
+                .map_or(0, |r| i32::from(r.height));
+            let kind = match planned(&placement(&house(), east, south, ground), &island) {
+                Ok(_) => 'o',
+                Err(e) if e.contains("不在量过的场地里") => 's',
+                Err(e) if e.contains("没有量过") => 'u',
+                Err(e) if e.contains("只看清了") => 'c',
+                Err(e) if e.contains("地面高") => 'h',
+                Err(e) if e.contains("：场地 (") && e.contains(" 有") => 't',
+                // 占地本身没问题，飘浮施工在占地外悬停的地方被挡住了。
+                Err(e) if e.contains("够不到") || e.contains("可行") => 'p',
+                Err(e) => panic!("东 {east} 南 {south}：{e}"),
+            };
+            *tally.entry(kind).or_insert(0) += 1;
+            row.push(kind);
+        }
+        rows.push(row);
+    }
+    let fit = placed::first_fit(HOUSE, &island).unwrap().unwrap();
+    let table = json!({
+        "note": "examples/blueprint_house_5x5x5.json 放在 examples/island_field_test_site.json 上每一个整格位置时施工规划的结论，由 crates/auto_build/tests/placed.rs 生成并核对。rows 第一行最北，每行自西向东；o 能出计划，s 不在量过的场地里，u 有没量过的格，t 有东西占着，h 地面不一样高，c 超出看清的层数，p 占地没问题但飘浮施工够不到或排不出顺序。first_fit 是规划给整栋落位选的初始位置。",
+        "west": west,
+        "north": north,
+        "rows": rows,
+        "first_fit": {"east": fit.east, "south": fit.south, "ground": fit.ground},
+    });
+    let text = serde_json::to_string_pretty(&table).unwrap() + "\n";
+    if std::env::var_os("POKOLOOM_BLESS").is_some() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../packages/island-editor/test/fixtures/placement-sweep.json"
+        );
+        std::fs::write(path, &text).unwrap();
+    } else {
+        assert_eq!(text, SWEEP.replace("\r\n", "\n"));
+    }
+    // 评审给出的反例：默认初始落位原来停在东 -10 南 44，占地没问题，规划却够不到。
+    let at = |east: i32, south: i32| {
+        rows[(south - north) as usize].as_bytes()[(east - west) as usize] as char
+    };
+    assert_eq!(
+        [at(-10, 44), at(-12, 44), at(-11, 44), at(-14, 48)],
+        ['p'; 4]
+    );
+    assert_eq!([at(-11, 46), at(-12, 46)], ['o'; 2]);
+    assert!(tally[&'o'] >= 3 && tally[&'p'] >= 4, "{tally:?}");
+    // 初始位置是从最北一排最东头数起第一处能出计划的。
+    assert_eq!(at(fit.east, fit.south), 'o');
+    let mut first = None;
+    'scan: for south in north..north + deep {
+        for east in (west..west + wide).rev() {
+            if at(east, south) == 'o' {
+                first = Some((east, south));
+                break 'scan;
+            }
+        }
+    }
+    assert_eq!(first, Some((fit.east, fit.south)));
+    assert_eq!(fit.ground, 4);
+}
+
+/// 没有放得下的地方、蓝图搭不了时，初始位置怎么答。
+#[test]
+fn first_fit_says_so_when_nothing_fits() {
+    // 七层高的柱子哪里都超出看清的层数。
+    assert_eq!(
+        placed::first_fit(&solid(1, 7, 1).to_string(), &mine()),
+        Ok(None)
+    );
+    assert!(placed::first_fit(&solid(129, 1, 1).to_string(), &mine()).is_err());
+    let nothing = Island::new(BaseIsland::default(), IslandMap::new("空"));
+    assert_eq!(placed::first_fit(HOUSE, &nothing), Ok(None));
+    // 小场地上一块砖：最北一排最东头，出发格要在场地里，所以从第二排起。
+    let at = placed::first_fit(&solid(1, 1, 1).to_string(), &step())
+        .unwrap()
+        .unwrap();
+    assert_eq!((at.east, at.south, at.ground), (22, 8, 4));
+}

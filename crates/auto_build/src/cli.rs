@@ -370,6 +370,8 @@ fn run(command: &str, args: &Args) -> Result<(), String> {
             );
             let turned = placed::convert(&placement, &island)?;
             let (at, start) = (turned.at, turned.start);
+            // 规划也通过了才写：被拒的落位不留下任何文件。
+            let quote = placed::quote_of(&turned)?;
             if let Some(out) = args.get("--out") {
                 let out = PathBuf::from(out);
                 std::fs::create_dir_all(&out)
@@ -377,7 +379,7 @@ fn run(command: &str, args: &Args) -> Result<(), String> {
                     .and_then(|()| std::fs::write(out.join("field.json"), &turned.field))
                     .map_err(|e| format!("--out 写不进去：{e}"))?;
             }
-            print_quote(&placed::quote_of(&turned)?, args.flag("--steps"));
+            print_quote(&quote, args.flag("--steps"));
             println!(
                 "等同于 fly-plan --at {},{} --start {},{}",
                 at.0, at.1, start.0, start.1
