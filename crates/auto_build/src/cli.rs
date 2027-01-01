@@ -417,7 +417,14 @@ fn probe_float(args: &Args, shot: &Shot) -> Result<(), String> {
                 );
             }
         }
-        Err(e) => println!("放置前：拒绝（{e}）"),
+        Err(e) => {
+            println!("放置前：拒绝（{e}）");
+            // 被拒绝时也把最像的一处各条棱读到了什么打出来，供重新标定。
+            if let Ok(f) = stamp.sketch(first, &span) {
+                println!("最像预览的一处（{f}）：");
+                lines(&f.cells[0]);
+            }
+        }
     }
     if before.is_some() {
         if let Ok(f) = &fit {

@@ -6,7 +6,8 @@
 //!
 //! - 放置前：目标格的可见棱多数有台阶，位置与投影相差不到半格，镜头偏航在容差内，
 //!   账上为空的邻格没有同样成形的棱（预览落在邻格，或目标格已被占、预览被挤到邻格）；
-//!   顶面看上去是一层偏白的半透明（红色非法预览、已有的深色或有颜色的东西都不是）。
+//!   顶面看上去是一层浅色的半透明：接近白色，或白到沙色之间的暖色（红色非法预览、已有的
+//!   深色或别的颜色的东西都不是；没量过的材质认不出，停下）。
 //! - 放置后：目标格内的画面大面积变了，两格开外没有同样地变，同一组棱几乎全部成形；
 //!   目标格里别的格子挡不到的那一块也变了，透过它看不到后面一格的底边，两个面之间的棱
 //!   比预览时更分明——这三样合起来说明目标格里是不透明的方块，而不是还留在原处的预览。
@@ -68,14 +69,20 @@ const MOVED: f32 = 0.12;
 const CHANGED: f32 = 0.3;
 /// 两格开外的参照区域里变了的比例不得超过目标格的这么多成，否则是整个场面在变。
 const QUIET: f32 = 0.5;
-/// 合法预览的顶面是一层偏白的半透明，只会把地面提亮：任何一个通道比四周暗了这么多成
-/// 就不是（红色非法预览会把绿和蓝压下去，深色的方块三个通道都暗）。全按比例算，
-/// 天黑、阴影里整体变暗不影响。实机量到的合法顶面最多暗 2%。
+/// 合法预览的顶面是一层浅色的半透明（手持方块的材质色），只会把地面提亮：任何一个通道比
+/// 四周暗了这么多成就不是（红色非法预览会把绿和蓝压下去，深色的方块三个通道都暗）。全按
+/// 比例算，天黑、阴影里整体变暗不影响。实机量到的合法顶面最多暗 3.4%（沙色压在沙色泥路上）。
 const DULLED: f32 = 0.06;
-/// 半透明的程度在这个范围里试：盖上去的颜色须接近白色。实机量到的顶面约为 0.4 到 0.5。
+/// 半透明的程度在这个范围里试：总得有一个程度，使盖上去的颜色是认得的浅色。实机两批量到
+/// 的顶面约六成半不透明；不往上放宽，同样颜色的不透明方块要到 0.68 以上才凑得出来。
 const ALPHAS: (f32, f32) = (0.15, 0.6);
 /// 盖上去的颜色三个通道最多相差这么多成，才算接近白色。
 const WHITE: f32 = 0.2;
+/// 不接近白色时，须是从白到沙色之间的暖色浅色：红不低于绿、绿不低于蓝，最暗的通道不低于
+/// 最亮的这么多成。实机两批（同一种沙色方块，偏蓝和偏黄的光）量到盖上去的颜色约为
+/// [255, 241, 182] 与 [253, 225, 161]，即 0.71 与 0.64；合成的红色预览在 0.3 以下。
+/// 别的材质没有量过，认不出就停。
+const WARM: f32 = 0.55;
 /// 盖上去的颜色不会比纯白亮多少；算出来亮得多，说明那是不透明的浅色东西。
 const OVER: f32 = 25.0;
 /// 轮廓上任何一条棱里侧比外侧暗了这么多成，就不是半透明的预览。实机量到的侧面最多暗 24%。
@@ -165,7 +172,8 @@ impl Rim {
         [0, 1, 2].map(|c| self.inside[c] - self.outside[c])
     }
 
-    /// 里侧像不像在外侧的颜色上盖了一层偏白的半透明。不像时说明哪里不像。
+    /// 里侧像不像在外侧的颜色上盖了一层浅色的半透明：接近白色，或者白到沙色之间的暖色。
+    /// 不像时说明哪里不像。
     pub(crate) fn pale(&self) -> Result<(), &'static str> {
         let gap = self.gap();
         if (0..3).any(|c| gap[c] < -(DULLED * self.outside[c] + NOISE)) {
@@ -174,19 +182,23 @@ impl Rim {
         if gap.iter().all(|&g| g < NOISE + 1.0) {
             return Err("没有比四周亮");
         }
-        // 半透明到什么程度不知道，逐个试：总得有一个程度，使盖上去的颜色接近白色。
+        // 半透明到什么程度不知道，逐个试：总得有一个程度，使盖上去的颜色是认得的浅色。
         let steps = ((ALPHAS.1 - ALPHAS.0) / 0.025).round() as usize;
-        let white = (0..=steps).any(|i| {
+        let light = (0..=steps).any(|i| {
             let alpha = ALPHAS.0 + 0.025 * i as f32;
             let tint = [0, 1, 2].map(|c| self.outside[c] + gap[c] / alpha);
             let (lo, hi) = (
                 tint.iter().copied().fold(f32::MAX, f32::min),
                 tint.iter().copied().fold(f32::MIN, f32::max),
             );
-            hi <= 255.0 + OVER && hi - lo <= WHITE * hi + NOISE / alpha
+            let slack = NOISE / alpha;
+            let white = hi - lo <= WHITE * hi + slack;
+            let warm =
+                tint[0] + slack >= tint[1] && tint[1] + slack >= tint[2] && lo + slack >= WARM * hi;
+            hi <= 255.0 + OVER && (white || warm)
         });
-        if !white {
-            return Err("盖在上面的不是一层偏白的半透明");
+        if !light {
+            return Err("盖在上面的不是一层白到沙色的浅色半透明");
         }
         Ok(())
     }
@@ -761,8 +773,8 @@ impl Stamp<'_> {
         }
     }
 
-    /// 放置前：在投影附近找预览，并排除非法预览、已有的东西和落在邻格的预览。
-    pub(crate) fn preview(&self, s: &Shot, span: &Span) -> Result<Fit, String> {
+    /// 在投影附近粗找最像预览的一处。
+    fn rough(&self, s: &Shot, span: &Span) -> Result<(Patch, Pose), String> {
         self.single()?;
         let patch = self.patch(s, span)?;
         // 先粗找：偏航每 2°、位置每 8 像素、每条棱 6 个点；再在最好的一处细找。
@@ -779,7 +791,19 @@ impl Stamp<'_> {
         let (rough, _) = self
             .sweep(&patch, span, self.cells, &coarse)?
             .ok_or("未见预览")?;
+        Ok((patch, rough))
+    }
+
+    /// 放置前：在投影附近找预览，并排除非法预览、已有的东西和落在邻格的预览。
+    pub(crate) fn preview(&self, s: &Shot, span: &Span) -> Result<Fit, String> {
+        let (patch, rough) = self.rough(s, span)?;
         self.refine(&patch, rough, span, true)
+    }
+
+    /// 只供离线诊断：[`Self::preview`] 找到的最像的一处，不下结论。被拒绝时看各条棱读到了什么。
+    pub(crate) fn sketch(&self, s: &Shot, span: &Span) -> Result<Fit, String> {
+        let (patch, rough) = self.rough(s, span)?;
+        self.align(&patch, rough, span, true)
     }
 
     /// 放置前的第二张画面：只在上一张找到的摆法附近找，其余检查与 [`Self::preview`] 相同。
@@ -1085,7 +1109,7 @@ impl Stamp<'_> {
         Ok(fit)
     }
 
-    /// 目标格里的立方体看上去是不是合法的预览。只认得出合法预览的样子：顶面是一层偏白的
+    /// 目标格里的立方体看上去是不是合法的预览。只认得出合法预览的样子：顶面是一层浅色的
     /// 半透明，各面都没有比四周暗得像不透明的东西。红色非法预览、已经放在那里的方块、
     /// 地上恰好同形的色块都不是这个样子；认不出来的一律拒绝。
     ///

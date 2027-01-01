@@ -1126,6 +1126,42 @@ fn repair_red_preview_is_refused_in_any_light() {
     }
 }
 
+/// 实机：预览是手持方块材质的半透明，不是一层白。同一种沙色方块，上午偏蓝的光下盖上去的
+/// 颜色约 [255, 241, 182]，下午偏黄的光下约 [253, 225, 161]，都是六成半不透明；后一种在草地
+/// 上被旧判据按“不是偏白”拒绝，一块也放不下去。用独立画法按量到的数画出来，须认得出；
+/// 同样颜色的不透明方块占着目标格、同样颜色的红色预览，照旧拒绝。
+#[test]
+fn a_sand_tinted_preview_on_grass_is_legal() {
+    let m = memory();
+    let grounds = [
+        [195.0, 231.0, 58.0],
+        [196.0, 247.0, 75.0],
+        [110.0, 170.0, 82.0],
+    ];
+    let sands = [[253.0, 225.0, 161.0], [255.0, 241.0, 182.0]];
+    for ground in grounds {
+        for sand in sands {
+            let scene = |voxel| Plain {
+                ground,
+                voxels: vec![(TARGET, voxel)],
+                ..Plain::default()
+            };
+            plain_review(&m, &scene(Voxel::Ghost(sand, 0.66)))
+                .unwrap_or_else(|e| panic!("{ground:?} {sand:?}: {e}"));
+            for faces in [[1.0, 0.8, 0.62], [1.0; 3]] {
+                let taken = Plain {
+                    faces,
+                    ..scene(Voxel::Solid(sand))
+                };
+                let r = plain_review(&m, &taken);
+                assert!(r.is_err(), "{ground:?} {sand:?} {faces:?}: {}", r.unwrap());
+            }
+            let red = scene(Voxel::Ghost([235.0, 60.0, 50.0], 0.66));
+            assert!(plain_review(&m, &red).is_err(), "{ground:?}");
+        }
+    }
+}
+
 /// 评审必改 3：目标格里已经有一块没入账的方块、被挤开的预览淡得看不见；或者根本没有预览，
 /// 只是平地上有一块和立方体外框恰好同形的色块。旧判据只看棱线两侧有没有台阶，两样都放行。
 #[test]
@@ -1191,7 +1227,9 @@ fn repair_things_that_are_not_a_preview_are_refused() {
     }
 }
 
-/// 顶面像不像合法预览，逐条规则各有一个只有它拦得住的读数。合法的两条是实机量到的。
+const ODD: &str = "盖在上面的不是一层白到沙色的浅色半透明";
+
+/// 顶面像不像合法预览，逐条规则各有一个只有它拦得住的读数。合法的三条是实机量到的。
 #[test]
 fn top_rim_is_judged_against_the_look_of_a_legal_preview() {
     let rim = |inside: [f32; 3], outside: [f32; 3]| Rim {
@@ -1204,6 +1242,11 @@ fn top_rim_is_judged_against_the_look_of_a_legal_preview() {
         .pale()
         .unwrap();
     rim([254.0, 242.0, 178.0], [253.0, 245.0, 164.0])
+        .pale()
+        .unwrap();
+    // 实机（下午偏黄的光，同一种沙色方块）：草地上的预览顶面。盖上去的是方块材质的颜色，
+    // 约 [253, 225, 161]、六成半不透明，不是白色；旧判据按“不是偏白”一律拒绝。
+    rim([234.0, 229.0, 125.0], [195.0, 231.0, 58.0])
         .pale()
         .unwrap();
     // 合成：白色 0.34、0.45，天暗到七成也一样。
@@ -1231,13 +1274,20 @@ fn top_rim_is_judged_against_the_look_of_a_legal_preview() {
     assert_eq!(none.pale(), Err("没有比四周亮"));
     // 草地上一块偏黄的色块：亮是亮了，但盖上去的不是白色。
     let slab = rim([185.0, 175.0, 155.0], [110.0, 170.0, 82.0]);
-    assert_eq!(slab.pale(), Err("盖在上面的不是一层偏白的半透明"));
+    assert_eq!(slab.pale(), Err(ODD));
     // 暗红的地上盖了红：三个通道都亮了，红亮得多。
     let dark = rim([157.0, 64.0, 51.0], [90.0, 60.0, 40.0]);
-    assert_eq!(dark.pale(), Err("盖在上面的不是一层偏白的半透明"));
+    assert_eq!(dark.pale(), Err(ODD));
+    // 草地上不透明的沙色方块（实机量到的材质色）：比六成不透明的预览亮得多。
+    let sand = rim([253.0, 225.0, 161.0], [195.0, 231.0, 58.0]);
+    assert_eq!(sand.pale(), Err(ODD));
+    // 偏黄、偏橙的色块：颜色是暖的，但不够浅。
+    for inside in [[200.0, 180.0, 90.0], [205.0, 160.0, 95.0]] {
+        assert_eq!(rim(inside, [110.0, 170.0, 82.0]).pale(), Err(ODD));
+    }
     // 草地上不透明的白块：比任何半透明都亮。
     let solid = rim([240.0; 3], [110.0, 170.0, 82.0]);
-    assert_eq!(solid.pale(), Err("盖在上面的不是一层偏白的半透明"));
+    assert_eq!(solid.pale(), Err(ODD));
     // 暗得像不透明的东西；实机量到的合法侧面（暗一两成）不算。
     assert!(rim(STONE, [243.0, 242.0, 239.0]).opaque());
     assert!(!rim([245.0, 206.0, 131.0], [255.0, 245.0, 172.0]).opaque());
