@@ -71,7 +71,9 @@ fn an_exported_placement_plans_exactly_like_hand_typed_coordinates() {
         field,
         at,
         start,
+        clear,
     } = placed::convert(&placement, &mine()).unwrap();
+    assert_eq!(clear, 5);
     assert_eq!((at, start), ((0, 0), (0, -1)));
     // 蓝图一个字都没动，场地与手工量的那份逐项相同。
     assert_eq!(serde_json::from_str::<Value>(&blueprint).unwrap(), house());
@@ -399,7 +401,8 @@ fn bricks(min: [u32; 3], size: [u32; 3], fills: &[([u32; 3], [u32; 3])]) -> Valu
         .collect();
     blueprint
 }
-/// 同一块场地记了几条：各自看清的层数，和哪一天量的（旧文件没有日期，也没有记地面）。
+/// 同一块场地记了几条：各自看清的层数，和哪一天量的。没写日期的仍记着量的时候的地面，
+/// 只是和别的记录比不了新旧。
 fn recorded(records: &[(i32, Option<u8>)]) -> Island {
     let mut json: Value = serde_json::from_str(MINE).unwrap();
     let site = json["sites"][0].clone();
@@ -411,9 +414,7 @@ fn recorded(records: &[(i32, Option<u8>)]) -> Island {
             match day {
                 Some(day) => site["measured"] = format!("2026-12-{day:02}").into(),
                 None => {
-                    let fields = site.as_object_mut().unwrap();
-                    fields.remove("measured");
-                    fields.remove("ground");
+                    site.as_object_mut().unwrap().remove("measured");
                 }
             }
             site
@@ -503,7 +504,7 @@ fn clearance_measured_over_lower_ground_is_not_grafted_onto_raised_ground() {
     );
 }
 
-/// 复审必改 2：旧数据没有日期，两条记录说法不一就分不出新旧，按最少的算，并提示重测。
+/// 复审必改 2：没写日期的记录和谁都比不了新旧，说法不一就按最少的算，并提示重测。
 #[test]
 fn undated_records_that_disagree_are_planned_with_the_least() {
     for records in [
@@ -791,6 +792,8 @@ fn sweep(
             let kind = match planned(&placement(blueprint, east, south, ground), island) {
                 Ok(_) => 'o',
                 Err(e) if e.contains("不在量过的场地里") => 's',
+                Err(e) if e.contains("旧格式") => 'l',
+                Err(e) if e.contains("量净空之后变了") => 'r',
                 Err(e) if e.contains("没有量过") => 'u',
                 Err(e) if e.contains("只看清了") => 'c',
                 Err(e) if e.contains("地面高") => 'h',
@@ -1088,4 +1091,175 @@ fn first_fit_timings_on_the_example_site() {
             clock.elapsed()
         );
     }
+}
+
+// ---- 第三轮评审后补的 ----
+
+/// 必改 4：转过朝向的填充，施工规划放不出来（它只会按固定朝向放），落位前就拒绝。
+#[test]
+fn rotated_fills_are_refused_not_silently_built_unrotated() {
+    for degrees in [90, 180, 270] {
+        let mut turned = solid(2, 1, 1);
+        turned["fills"][0]["placeable_id"] = "blk_paint_tile".into();
+        turned["fills"][0]["rotation_deg"] = degrees.into();
+        let why = quote::building(&turned.to_string())
+            .map(|_| ())
+            .unwrap_err();
+        assert!(why.contains("转过朝向"), "{degrees}: {why}");
+        assert!(Placement::parse(&placement(&turned, 18, 10, 4)).is_err());
+    }
+    assert!(quote::building(&solid(2, 1, 1).to_string()).is_ok());
+}
+
+/// 净空要按施工时实际用到的高度算：角色悬在第 y 层时身子占第 y 层和上一层。
+/// 一层高的建筑，角色站在地面上就要两层；场地只看清一层时不能放。
+#[test]
+fn clearance_must_cover_the_character_not_just_the_building() {
+    let low = STEP_FIELD.replace("\"clear_layers\": 4", "\"clear_layers\": 1");
+    assert_ne!(low, STEP_FIELD);
+    let map = island_map::import_field(&low, Date::new(2026, 12, 31).unwrap(), true).unwrap();
+    let island = Island::new(BaseIsland::default(), map);
+    let why = planned(&placement(&solid(1, 1, 1), 18, 10, 4), &island).unwrap_err();
+    assert!(
+        why.contains("身子") && why.contains("只看清了地面以上 1 层"),
+        "{why}"
+    );
+    assert_eq!(
+        placed::first_fit(&solid(1, 1, 1).to_string(), &island),
+        Ok(Fit::Nowhere)
+    );
+    // 看清两层就够了。
+    let two = STEP_FIELD.replace("\"clear_layers\": 4", "\"clear_layers\": 2");
+    let map = island_map::import_field(&two, Date::new(2026, 12, 31).unwrap(), true).unwrap();
+    let island = Island::new(BaseIsland::default(), map);
+    let q = planned(&placement(&solid(1, 1, 1), 18, 10, 4), &island).unwrap();
+    assert_eq!((q.build.reach, q.demolish.reach), (2, 2));
+    // 计划里角色到过的最高处都在看清的范围里：示例房子 5 层高，角色最高到第 4 层。
+    let house = planned(PLACED, &mine()).unwrap();
+    assert_eq!((house.build.reach, house.demolish.reach), (4, 4));
+}
+
+/// 不变量 1：旧格式的场地记录不能证明净空，拒绝时明说是旧格式、怎么办。
+#[test]
+fn a_legacy_site_record_is_refused_with_the_way_to_migrate() {
+    let mut json: Value = serde_json::from_str(MINE).unwrap();
+    let site = json["sites"][0].as_object_mut().unwrap();
+    site.remove("measured");
+    site.remove("ground");
+    let old = Island::new(
+        BaseIsland::default(),
+        IslandMap::from_json(&json.to_string()).unwrap(),
+    );
+    let why = planned(PLACED, &old).unwrap_err();
+    assert!(why.contains("旧格式") && why.contains("重新导入"), "{why}");
+    assert_eq!(placed::first_fit(HOUSE, &old), Ok(Fit::Nowhere));
+    // 重新导入同一块场地并进来以后照常。
+    let mut again = old.mine.clone();
+    again.merge(&island_map::import_field(SITE, Date::new(2026, 12, 28).unwrap(), true).unwrap());
+    let again = Island::new(BaseIsland::default(), again);
+    assert_eq!(
+        planned(PLACED, &again).as_ref(),
+        Ok(&by_hand((0, 0), (0, -1)))
+    );
+}
+
+/// 评审触发条件 1-1 与 2-1、2-2、2-3 落到落位上的样子。
+#[test]
+fn site_records_decide_cell_by_cell_who_may_speak() {
+    let day = |n| Date::new(2026, 12, n).unwrap();
+    let import = |text: &str, on| island_map::import_field(text, day(on), true).unwrap();
+    let tower = solid(1, 4, 1);
+    // 1-1：旧格式的岛模型上重新导入台阶小场地，再扫到了东 14 南 9 的地面。
+    let mut json: Value = serde_json::from_str(STEP_MINE).unwrap();
+    let site = json["sites"][0].as_object_mut().unwrap();
+    site.remove("measured");
+    site.remove("ground");
+    let mut map = IslandMap::from_json(&json.to_string()).unwrap();
+    map.merge(&import(STEP_FIELD, 28));
+    let ground = Reading {
+        height: 4,
+        surface: Surface::Grass,
+        occupied: false,
+    };
+    assert!(map.correct(Pos::new(14, 9), ground, day(29)));
+    let island = Island::new(BaseIsland::default(), map);
+    let why = planned(&placement(&tower, 14, 9, 4), &island).unwrap_err();
+    assert!(why.contains("没有量过"), "{why}");
+
+    // 北边紧挨着的一块场地：它最南两排（南 46、47）当时没看清，与示例场地重叠。
+    let north = json!({
+        "format": "pokoloom-field", "format_version": "0.1", "name": "北边",
+        "anchor": {"name": "示例锚点", "east": -7, "south": 44},
+        "origin": {"x": 0, "z": 0}, "clear_layers": 5,
+        "height": ["?????", "?????", "44444", "44444"],
+        "surface": ["?????", "?????", "ggggg", "ggggg"],
+        "obstacles": []
+    })
+    .to_string();
+    // 2-1：并进来以后，示例房子照样放得下，计划不变。
+    let mut map = IslandMap::from_json(MINE).unwrap();
+    map.merge(&import(&north, 28));
+    assert_eq!(map.sites.len(), 2);
+    let island = Island::new(BaseIsland::default(), map);
+    assert_eq!(
+        planned(PLACED, &island).as_ref(),
+        Ok(&by_hand((0, 0), (0, -1)))
+    );
+
+    // 2-2：占地里东 -9 南 47 的地面在量净空之后被垫高过；北边那块没看清这一格，不能替它说话。
+    let mut map = IslandMap::from_json(MINE).unwrap();
+    assert!(map.correct(
+        Pos::new(-9, 47),
+        Reading {
+            height: 5,
+            ..ground
+        },
+        day(28)
+    ));
+    let before = planned(PLACED, &Island::new(BaseIsland::default(), map.clone())).unwrap_err();
+    assert!(before.contains("量净空之后变了"), "{before}");
+    map.merge(&import(&north, 29));
+    let after = planned(PLACED, &Island::new(BaseIsland::default(), map)).unwrap_err();
+    assert_eq!(after, before);
+
+    // 2-3：28 日局部重测，占地上方搭了棚子只剩 2 层；29 日并进北边那块，仍然只有 2 层。
+    let roofed = json!({
+        "format": "pokoloom-field", "format_version": "0.1", "name": "棚下",
+        "anchor": {"name": "示例锚点", "east": -7, "south": 46},
+        "origin": {"x": 0, "z": 0}, "clear_layers": 2,
+        "height": ["44444", "44444"], "surface": ["ggggg", "ggggg"], "obstacles": []
+    })
+    .to_string();
+    let mut map = IslandMap::from_json(MINE).unwrap();
+    map.merge(&import(&roofed, 28));
+    let before = planned(PLACED, &Island::new(BaseIsland::default(), map.clone())).unwrap_err();
+    assert!(before.contains("只看清了地面以上 2 层"), "{before}");
+    map.merge(&import(&north, 29));
+    let after = planned(PLACED, &Island::new(BaseIsland::default(), map)).unwrap_err();
+    assert!(after.contains("只看清了地面以上 2 层"), "{after}");
+}
+
+/// 必改 3：岛模型里的场地记录再怎么写，落位和找位置都不会去遍历过大的范围。
+#[test]
+fn an_oversized_site_record_never_reaches_the_planner() {
+    let sized = |side: i64| {
+        let mut json: Value = serde_json::from_str(MINE).unwrap();
+        let site = json["sites"][0].as_object_mut().unwrap();
+        site.remove("measured");
+        site.remove("ground");
+        site.insert("width".into(), side.into());
+        site.insert("depth".into(), side.into());
+        IslandMap::from_json(&json.to_string())
+    };
+    assert!(sized(100_000).unwrap_err().contains("最多 4096 格"));
+    // 大小在界内的旧格式记录：不导出、不遍历，立刻答没有地方。
+    let island = Island::new(BaseIsland::default(), sized(4096).unwrap());
+    let clock = std::time::Instant::now();
+    assert_eq!(placed::first_fit(HOUSE, &island), Ok(Fit::Nowhere));
+    assert!(planned(PLACED, &island).unwrap_err().contains("旧格式"));
+    assert!(
+        clock.elapsed() < std::time::Duration::from_secs(5),
+        "{:?}",
+        clock.elapsed()
+    );
 }

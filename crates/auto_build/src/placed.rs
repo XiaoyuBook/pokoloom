@@ -6,7 +6,7 @@ use crate::{
     plan::Column,
     quote::{self, Building, Quote},
 };
-use island_map::{Island, Pos, Site};
+use island_map::{Above, Island, Pos, Site};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use std::fmt;
@@ -70,6 +70,8 @@ pub struct Converted {
     pub at: Column,
     /// `--start`：出发格，建筑近侧左角再往近处一格。
     pub start: Column,
+    /// 这块场地现在还作数的净空，就是场地文件里的 `clear_layers`。
+    pub clear: i32,
 }
 
 impl Placement {
@@ -171,7 +173,22 @@ fn corner(site: &Site, [wide, _, deep]: [i32; 3], east: i32, south: i32) -> Opti
         .then_some((at.0 as i32, at.1 as i32))
 }
 
+/// 旧格式的记录为什么不能用，怎么办。
+fn legacy_reason(site: &Site) -> String {
+    format!(
+        "场地记录「{}」是旧格式，没有记下量净空时看清了哪些格，不能用来证明上面是空的；\
+         请重新导入这块场地的场地文件（pokoloom-island import-field）再并进来",
+        site.name
+    )
+}
+
 impl Ground<'_> {
+    fn doubt(&self) -> String {
+        self.doubt
+            .as_ref()
+            .map_or(String::new(), |d| format!("。{d}"))
+    }
+
     /// 建筑的近侧左角放在这块场地的 `at`：出发格量过、落位记的地面高与现在相符、
     /// 不高出作数的净空，并通过现有的场地检查。
     fn lay(
@@ -199,15 +216,47 @@ impl Ground<'_> {
                 there.east, there.south, stands.height
             ));
         }
+        // 出发格和建筑要用的各列：净空得是现在还作数的。地面变过的单独说清楚；
+        // 没有记录亲眼看过的，场地检查会说没有量过，若只有旧格式的记录盖着它，说明怎么办。
+        let near_left = (0, 0);
+        let columns = building.structure.cells().iter().map(|c| (c.x, c.z));
+        for (x, z) in [(0, -1), near_left].into_iter().chain(columns) {
+            let p = Pos::new(
+                self.site.anchor_east - (at.0 + x),
+                self.site.anchor_south + at.1 + z,
+            );
+            match island.mine.above(p) {
+                Above::Clear { .. } => {}
+                Above::Stale { then, now } => {
+                    return Err(format!(
+                        "东 {} 南 {} 的地面在量净空之后变了（量的时候高 {then}，现在高 {now}），\
+                         上面看清了几层不再作数，请重新量这块场地",
+                        p.east, p.south
+                    ));
+                }
+                Above::Unmeasured => {
+                    if let Some(old) = island
+                        .mine
+                        .legacy_over(p)
+                        .filter(|_| island.verified(p).is_some())
+                    {
+                        return Err(legacy_reason(old));
+                    }
+                }
+            }
+        }
+        // 净空要够施工时实际用到的高度：建筑本身，和站在地面上的角色。
         let tall = building.tall();
-        if tall > self.clear {
-            let doubt = self
-                .doubt
-                .as_ref()
-                .map_or(String::new(), |d| format!("。{d}"));
+        if tall.max(quote::BODY_LAYERS) > self.clear {
+            let needs = if tall >= quote::BODY_LAYERS {
+                String::new()
+            } else {
+                format!("施工时角色的身子要占地面以上 {} 层，", quote::BODY_LAYERS)
+            };
             return Err(format!(
-                "建筑高 {tall} 层，场地只看清了地面以上 {} 层{doubt}",
-                self.clear
+                "建筑高 {tall} 层，{needs}场地只看清了地面以上 {} 层{}",
+                self.clear,
+                self.doubt()
             ));
         }
         self.field
@@ -239,6 +288,11 @@ pub fn convert(placement: &Placement, island: &Island) -> Result<Converted, Stri
         let Some(at) = corner(site, building.size(), east, south) else {
             continue;
         };
+        // 旧格式的记录不能证明净空：不导出、不遍历，只记下来好把话说清楚。
+        if site.is_legacy() {
+            refused = refused.or_else(|| Some(legacy_reason(site)));
+            continue;
+        }
         match ground(island, index) {
             Ok(ground) => found.push((ground, at)),
             Err(why) => refused = refused.or(Some(why)),
@@ -254,6 +308,7 @@ pub fn convert(placement: &Placement, island: &Island) -> Result<Converted, Stri
                     field: ground.text,
                     at,
                     start: (at.0, at.1 - 1),
+                    clear: ground.clear,
                 });
             }
             Err(why) => first = first.or(Some(why)),
@@ -304,9 +359,11 @@ pub fn first_fit(blueprint: &str, island: &Island) -> Result<Fit, String> {
     let size = placement.building.size();
     let tall = placement.building.tall();
     let blocks = placement.building.structure.cells().len();
+    // 旧格式的记录不准备；净空不够高的场地也不必逐格去试。
     let grounds: Vec<Ground> = (0..island.mine.sites.len())
+        .filter(|&index| !island.mine.sites[index].is_legacy())
         .filter_map(|index| ground(island, index).ok())
-        .filter(|ground| ground.clear >= tall)
+        .filter(|ground| ground.clear >= tall.max(quote::BODY_LAYERS))
         .collect();
     let allowed = (FIT_BLOCKS / blocks.max(1)).min(FIT_TRIES);
     let (mut work, mut tries) = (0u64, 0);
@@ -380,7 +437,7 @@ fn unnamed_obstacle(island: &Island, site: &Site, field: &str) -> Result<(), Str
                     .any(|o| (o.x..o.x + o.width).contains(&x) && (o.z..o.z + o.depth).contains(&z))
             };
             // 照未知导出的格（量场地时没看清）规划不会碰，不必有名字。
-            let counted = island.mine.clearance_measured(p);
+            let counted = matches!(island.mine.above(p), Above::Clear { .. });
             if counted && island.verified(p).is_some_and(|r| r.occupied) && !named() {
                 return Err(format!(
                     "东 {} 南 {} 有东西占着，但岛模型里没有记下它是什么，导不进场地文件；\
@@ -395,10 +452,21 @@ fn unnamed_obstacle(island: &Island, site: &Site, field: &str) -> Result<(), Str
 
 /// 换算好的落位交给现有的场地检查与飘浮规划。占地外悬停的地方被障碍或没量过的格挡住时，
 /// 只有这一步判得出来。
+///
+/// 规划出来以后再核一遍净空：角色悬在第 y 层时身子占第 y 层和上一层，计划里它到过的最高处
+/// 也得在看清的范围里。场地检查只比较了建筑的高度。
 pub fn quote_of(placement: &Placement, turned: &Converted) -> Result<Quote, String> {
     let cells = placement.building.structure.cells();
     let laid = Field::parse(&turned.field)?.lay(cells, turned.at, turned.start)?;
-    quote::fly(cells, &Default::default(), &laid.fixed, laid.start)
+    let quote = quote::fly(cells, &Default::default(), &laid.fixed, laid.start)?;
+    let reach = quote.build.reach.max(quote.demolish.reach);
+    if reach > turned.clear {
+        return Err(format!(
+            "施工时角色的身子最高到地面以上第 {reach} 层，场地只看清了地面以上 {} 层",
+            turned.clear
+        ));
+    }
+    Ok(quote)
 }
 
 /// 落位放好就出计划。

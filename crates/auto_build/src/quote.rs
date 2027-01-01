@@ -25,6 +25,9 @@ pub struct Building {
     pub structure: Structure,
 }
 
+/// 角色飘浮时身子占几层：所在的一层和上一层。
+pub const BODY_LAYERS: i32 = 2;
+
 /// 读蓝图的唯一入口。`fly-plan`、整栋落位和桌面软件都只从这里拿蓝图，收不收只有这一个说法：
 ///
 /// 1. 不超过 [`MAX_TEXT_BYTES`]；JSON 的重复键、网址与媒体文件名由 `loom_core` 拒绝。
@@ -32,7 +35,9 @@ pub struct Building {
 ///    外框与各块填充的大小和坐标上溢、定位点与填充都在外框以内、物件标识不为空、填充不重叠。
 ///    预算和落位的占地都按外框算，伸出去的填充会绕过这两样。
 /// 3. 施工预算：外框每边不超过 [`MAX_SIDE`]，总共不超过 [`MAX_VOLUME`] 格。
-/// 4. 规划器收得下的内容和形状（[`Structure::cells_of`]、[`Structure::new`]）。
+/// 4. 规划器收得下的内容和形状（[`Structure::cells_of`]、[`Structure::new`]）：没有实体和区域，
+///    只有一种材料，没有涂装，填充都是 0° 朝向，每层连成一片并压在下一层上。
+///    填充的四个字段（物件、范围、朝向、涂装）都在这里或第 2 步核对过，没有读进来却不管的。
 pub fn building(text: &str) -> Result<Building, String> {
     building_from(text, None)
 }
@@ -65,6 +70,14 @@ pub fn building_from(text: &str, start: Option<Column>) -> Result<Building, Stri
         || u64::from(d.width_x) * u64::from(d.height_y) * u64::from(d.depth_z) > MAX_VOLUME
     {
         return Err("蓝图超出施工预算".into());
+    }
+    // 施工只会按固定的朝向放方块，转过朝向的放不出来；照 0° 放就是搭错了。
+    if blueprint
+        .fills
+        .iter()
+        .any(|fill| u16::from(fill.rotation_deg) != 0)
+    {
+        return Err("蓝图暂不支持自动施工：含有转过朝向的方块".into());
     }
     let structure = Structure::cells_of(&blueprint)
         .and_then(|cells| Structure::new(cells, start))
@@ -102,6 +115,9 @@ pub struct Phase {
     pub seconds: f32,
     /// 预计耗去的能量，百分点；超过 100 就是一次做不完。
     pub energy: f32,
+    /// 这一遍里角色的身子最高到过地面以上第几层（从 1 数起）。角色悬在第 y 层时身子占
+    /// 第 y 层和上一层（见 `Sky::clear`），所以是悬停最高的那一层再加二。这么多层都得是看清的。
+    pub reach: i32,
 }
 
 /// 给人看的数，`fly-plan` 打印的和界面显示的都是它。
@@ -163,7 +179,20 @@ pub fn fly(
         let mut sky = Sky::new(blocks.clone(), fixed.clone(), at);
         sky.hang = hang;
         let seconds = air::seconds(&sky, &steps);
+        // 只有升降改变悬停的层；从地面出发。
+        let mut level = 0;
+        let highest = steps
+            .iter()
+            .map(|step| {
+                if let Fly::Lift(n) = step {
+                    level += n;
+                }
+                level
+            })
+            .max()
+            .unwrap_or(0);
         Phase {
+            reach: highest.max(0) + BODY_LAYERS,
             steps,
             blocks: todo.len(),
             seconds,

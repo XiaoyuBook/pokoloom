@@ -2288,7 +2288,7 @@
   },
   {
    "name": "填充转了 90 度",
-   "accept": true,
+   "accept": false,
    "blueprint": {
     "schema_version": "1.0.0",
     "catalog_ref": {
@@ -2486,6 +2486,182 @@
     "fills": [
      {
       "placeable_id": "brick.png",
+      "bounds": {
+       "min": {
+        "width_x": 0,
+        "height_y": 0,
+        "depth_z": 0
+       },
+       "size": {
+        "width_x": 1,
+        "height_y": 1,
+        "depth_z": 1
+       }
+      },
+      "rotation_deg": 0,
+      "paint": []
+     }
+    ],
+    "entities": [],
+    "zones": []
+   }
+  },
+  {
+   "name": "填充转了 180 度",
+   "accept": false,
+   "blueprint": {
+    "schema_version": "1.0.0",
+    "catalog_ref": {
+     "catalog_id": "pokopia-original-sample",
+     "catalog_version": "1.0.0-sample"
+    },
+    "bounds": {
+     "min": {
+      "width_x": 0,
+      "height_y": 0,
+      "depth_z": 0
+     },
+     "size": {
+      "width_x": 1,
+      "height_y": 1,
+      "depth_z": 1
+     }
+    },
+    "fills": [
+     {
+      "placeable_id": "blk_brick",
+      "bounds": {
+       "min": {
+        "width_x": 0,
+        "height_y": 0,
+        "depth_z": 0
+       },
+       "size": {
+        "width_x": 1,
+        "height_y": 1,
+        "depth_z": 1
+       }
+      },
+      "rotation_deg": 180,
+      "paint": []
+     }
+    ],
+    "entities": [],
+    "zones": []
+   }
+  },
+  {
+   "name": "填充转了 270 度",
+   "accept": false,
+   "blueprint": {
+    "schema_version": "1.0.0",
+    "catalog_ref": {
+     "catalog_id": "pokopia-original-sample",
+     "catalog_version": "1.0.0-sample"
+    },
+    "bounds": {
+     "min": {
+      "width_x": 0,
+      "height_y": 0,
+      "depth_z": 0
+     },
+     "size": {
+      "width_x": 1,
+      "height_y": 1,
+      "depth_z": 1
+     }
+    },
+    "fills": [
+     {
+      "placeable_id": "blk_brick",
+      "bounds": {
+       "min": {
+        "width_x": 0,
+        "height_y": 0,
+        "depth_z": 0
+       },
+       "size": {
+        "width_x": 1,
+        "height_y": 1,
+        "depth_z": 1
+       }
+      },
+      "rotation_deg": 270,
+      "paint": []
+     }
+    ],
+    "entities": [],
+    "zones": []
+   }
+  },
+  {
+   "name": "目录里允许四向旋转的花砖转了 90 度：施工仍放不出朝向",
+   "accept": false,
+   "blueprint": {
+    "schema_version": "1.0.0",
+    "catalog_ref": {
+     "catalog_id": "pokopia-original-sample",
+     "catalog_version": "1.0.0-sample"
+    },
+    "bounds": {
+     "min": {
+      "width_x": 0,
+      "height_y": 0,
+      "depth_z": 0
+     },
+     "size": {
+      "width_x": 1,
+      "height_y": 1,
+      "depth_z": 1
+     }
+    },
+    "fills": [
+     {
+      "placeable_id": "blk_paint_tile",
+      "bounds": {
+       "min": {
+        "width_x": 0,
+        "height_y": 0,
+        "depth_z": 0
+       },
+       "size": {
+        "width_x": 1,
+        "height_y": 1,
+        "depth_z": 1
+       }
+      },
+      "rotation_deg": 90,
+      "paint": []
+     }
+    ],
+    "entities": [],
+    "zones": []
+   }
+  },
+  {
+   "name": "没有转过的花砖",
+   "accept": true,
+   "blueprint": {
+    "schema_version": "1.0.0",
+    "catalog_ref": {
+     "catalog_id": "pokopia-original-sample",
+     "catalog_version": "1.0.0-sample"
+    },
+    "bounds": {
+     "min": {
+      "width_x": 0,
+      "height_y": 0,
+      "depth_z": 0
+     },
+     "size": {
+      "width_x": 1,
+      "height_y": 1,
+      "depth_z": 1
+     }
+    },
+    "fills": [
+     {
+      "placeable_id": "blk_paint_tile",
       "bounds": {
        "min": {
         "width_x": 0,
