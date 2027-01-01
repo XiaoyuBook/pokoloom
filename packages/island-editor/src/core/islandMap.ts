@@ -270,6 +270,16 @@ export function readPersonalIsland(source: string): PersonalIsland {
     if (typeof s.name !== "string" || !numbers.every(whole)) throw fail("场地记录");
     const [anchorEast, anchorSouth, originX, originZ, width, depth, clearLayers] = numbers as number[];
     if (width! < 1 || depth! < 1 || clearLayers! < 0) throw fail(`场地「${s.name}」的大小或看清的层数`);
+    // 新加的两项可以没有（旧文件），有就要写对。
+    const { measured = null, ground = null } = s;
+    const dated =
+      typeof measured === "string" && /^\d{4}-\d{2}-\d{2}$/.test(measured) && !Number.isNaN(Date.parse(`${measured}T00:00:00Z`));
+    if (measured !== null && !dated) throw fail(`场地「${s.name}」的测量日期`);
+    const shaped =
+      Array.isArray(ground) &&
+      ground.length === depth &&
+      ground.every((row) => typeof row === "string" && row.length === width && /^[0-9?]*$/.test(row));
+    if (ground !== null && !shaped) throw fail(`场地「${s.name}」的 ground 与大小对不上`);
     return {
       name: s.name,
       anchorEast: anchorEast!,
@@ -279,6 +289,8 @@ export function readPersonalIsland(source: string): PersonalIsland {
       width: width!,
       depth: depth!,
       clearLayers: clearLayers!,
+      measured: measured as string | null,
+      ground: ground as string[] | null,
     };
   });
   return { name: json.name, chunks, sites };

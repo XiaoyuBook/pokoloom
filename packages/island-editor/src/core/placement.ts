@@ -52,6 +52,16 @@ export function readBuilding(source: string): Building {
     );
   }
   const no = (why: string) => new BuildingError(`蓝图暂不支持自动施工：${why}`);
+  // 以下三样与 loom_core 的结构校验相同：定位点在外框里、物件标识不为空、填充不重叠。
+  const anchor = blueprint.anchor;
+  const within = (at: number, low: number, span: number) => at >= low && at < low + span;
+  if (
+    anchor &&
+    !(within(anchor.width_x, min.width_x, width) && within(anchor.height_y, min.height_y, height) && within(anchor.depth_z, min.depth_z, depth))
+  ) {
+    throw new BuildingError("蓝图无效：定位点在外框以外");
+  }
+  if (blueprint.fills.some((fill) => fill.placeable_id === "")) throw new BuildingError("蓝图无效：物件标识是空的");
   if (blueprint.entities.length > 0) throw no("含有家具等实体");
   if (blueprint.zones.length > 0) throw no("含有保留区等区域");
   const first = blueprint.fills[0];
@@ -65,7 +75,11 @@ export function readBuilding(source: string): Building {
     boxes.push(box);
     for (let y = box.min.y; y < box.min.y + box.size.y; y++) {
       for (let z = box.min.z; z < box.min.z + box.size.z; z++) {
-        for (let x = box.min.x; x < box.min.x + box.size.x; x++) cells.add((y * depth + z) * width + x);
+        for (let x = box.min.x; x < box.min.x + box.size.x; x++) {
+          const key = (y * depth + z) * width + x;
+          if (cells.has(key)) throw new BuildingError("蓝图无效：有重叠的方块");
+          cells.add(key);
+        }
       }
     }
   }
@@ -123,30 +137,104 @@ export interface MeasuredSite {
   readonly originZ: number;
   readonly width: number;
   readonly depth: number;
+  /** 地面以上看清的层数。它是相对量的那一刻的地面说的，现在还作不作数要看 `Ground.clearance`。 */
   readonly clearLayers: number;
+  /** 哪一天量的，`YYYY-MM-DD`。旧文件没有，那样的记录分不出新旧。 */
+  readonly measured: string | null;
+  /** 量的时候各格的地面高度，写法同场地文件：第一行最远，每字一格，没看清写 `?`。旧文件没有。 */
+  readonly ground: readonly string[] | null;
+}
+
+/** 一块场地现在还作数的净空。规则与 `island_map::IslandMap::clearance` 相同。 */
+export interface SiteClearance {
+  /** 这块场地上每一格现在作数的层数里最少的。 */
+  readonly layers: number;
+  /** 几条记录说法不一、又分不出该信哪条时，说明为什么按最少的算。 */
+  readonly doubt: string | null;
+  /** 量净空以后地面变了的格。有这样的格时，这块场地的净空不再作数，要重测。 */
+  readonly stale: readonly { readonly east: number; readonly south: number; readonly then: number; readonly now: number }[];
 }
 
 /** 用户自己核实过的地面。只有默认岛数据的格、没量过的格和前后矛盾的格，一律查不到。 */
 export interface Ground {
   at(east: number, south: number): { readonly height: number; readonly occupied: boolean } | null;
   readonly sites: readonly MeasuredSite[];
+  /** 这条场地记录现在还作数的净空。不把没量过的空间当成净空。 */
+  clearance(site: MeasuredSite): SiteClearance;
 }
 
 const CHUNK = 32;
 
+/** 岛上占的范围。 */
+function reach(s: MeasuredSite) {
+  const east = s.anchorEast - s.originX;
+  const north = s.anchorSouth + s.originZ;
+  return { west: east - s.width + 1, east, north, south: north + s.depth - 1 };
+}
+const covers = (s: MeasuredSite, east: number, south: number) => {
+  const r = reach(s);
+  return east >= r.west && east <= r.east && south >= r.north && south <= r.south;
+};
+/** 量的时候这一格的地面高度。没有记、或当时没看清时为 null。 */
+function groundThen(s: MeasuredSite, east: number, south: number): number | null {
+  const r = reach(s);
+  const digit = s.ground?.[s.depth - 1 - (south - r.north)]?.[r.east - east];
+  return digit !== undefined && digit >= "0" && digit <= "9" ? Number(digit) : null;
+}
+
 export function groundOf(mine: PersonalIsland | null): Ground {
+  const sites = mine?.sites ?? [];
+  const at: Ground["at"] = (east, south) => {
+    const [ce, cs] = [Math.floor(east / CHUNK) * CHUNK, Math.floor(south / CHUNK) * CHUNK];
+    const cell = mine?.chunks.get(`${ce},${cs}`)?.cells[(south - cs) * CHUNK + east - ce];
+    if (!cell || cell.state === "conflict" || cell.height === null) return null;
+    return { height: cell.height, occupied: cell.occupied };
+  };
+  const known = new Map<MeasuredSite, SiteClearance>();
+  const measure = (site: MeasuredSite): SiteClearance => {
+    const here = reach(site);
+    const near = sites.filter((t) => {
+      const r = reach(t);
+      return r.west <= here.east && r.east >= here.west && r.north <= here.south && r.south >= here.north;
+    });
+    let layers = site.clearLayers;
+    let doubt: string | null = null;
+    const stale: SiteClearance["stale"][number][] = [];
+    for (let south = here.north; south <= here.south; south++) {
+      for (let east = here.west; east <= here.east; east++) {
+        let over = near.filter((t) => covers(t, east, south));
+        // 一格上有几条记录：都写了日期就听最新的；有没写日期的就分不出新旧，全都算上。
+        const dated = over.every((t) => t.measured !== null);
+        if (dated) {
+          const newest = over.reduce((a, t) => (t.measured! > a ? t.measured! : a), "");
+          over = over.filter((t) => t.measured === newest);
+        }
+        const least = Math.min(...over.map((t) => t.clearLayers));
+        if (doubt === null && over.some((t) => t.clearLayers !== least)) {
+          const why = dated ? "是同一天量的" : "有的没写测量日期，分不出新旧";
+          doubt = `「${site.name}」这块地有几条场地记录，看清的层数说法不一（${over.map((t) => t.clearLayers).join("、")} 层），${why}，只能按最少的 ${least} 层算；请重新量一次`;
+        }
+        layers = Math.min(layers, least);
+        const now = at(east, south)?.height;
+        if (now === undefined) continue;
+        const then = over.map((t) => groundThen(t, east, south)).find((g) => g !== null && g !== now);
+        if (then !== undefined && then !== null) stale.push({ east, south, then, now });
+      }
+    }
+    return { layers, doubt, stale };
+  };
   return {
-    sites: mine?.sites ?? [],
-    at(east, south) {
-      const [ce, cs] = [Math.floor(east / CHUNK) * CHUNK, Math.floor(south / CHUNK) * CHUNK];
-      const cell = mine?.chunks.get(`${ce},${cs}`)?.cells[(south - cs) * CHUNK + east - ce];
-      if (!cell || cell.state === "conflict" || cell.height === null) return null;
-      return { height: cell.height, occupied: cell.occupied };
+    sites,
+    at,
+    clearance(site) {
+      let found = known.get(site);
+      if (!found) known.set(site, (found = measure(site)));
+      return found;
     },
   };
 }
 
-export type PlacementIssueKind = "no_site" | "unknown" | "occupied" | "uneven" | "clearance";
+export type PlacementIssueKind = "no_site" | "unknown" | "occupied" | "uneven" | "clearance" | "stale";
 export interface PlacementIssue {
   readonly kind: PlacementIssueKind;
   readonly message: string;
@@ -167,7 +255,7 @@ export interface PlacementCheck {
  *
  * 这只是必要条件，用来在拖动时立刻标出问题：占地没问题的地方，飘浮施工在占地外悬停的位置
  * 仍可能被障碍或没量过的格挡住，那只有施工规划判得出。“可以放”以施工规划的答复为准
- * （见 `EditorSession.judgeBuilding`），不以这里为准。
+ * （见 `EditorSession.answerBuilding`），不以这里为准。
  * 外框里没有方块的列（围院中间）不要求空着，规划会绕开其中的障碍。
  * 首版朝向固定为镜头朝南：施工坐标的 x 向西、z 向南，建筑近侧左角是占地最东、最北的一格。
  */
@@ -175,19 +263,32 @@ export function checkPlacement(building: Building, ground: Ground, east: number,
   const corner = east + building.width - 1;
   const start = { east: corner, south: south - 1 };
   const toIsland = (x: number, z: number) => ({ east: corner - x, south: south + z });
-  // 同一块地量过几次、记录重叠时，用看清层数最多的一条。
-  const site = ground.sites
-    .filter((s) => {
-      const [x, z] = [s.anchorEast - corner, south - s.anchorSouth];
-      const within = (a: number, b: number) =>
-        a >= s.originX && a < s.originX + s.width && b >= s.originZ && b < s.originZ + s.depth;
-      return within(x, z - 1) && within(x + building.width - 1, z + building.depth - 1);
-    })
-    .reduce<MeasuredSite | null>((best, s) => (best && best.clearLayers >= s.clearLayers ? best : s), null);
-  if (!site) {
+  // 装得下占地和出发格的场地记录里，用现在作数的净空最多的一条；净空不再作数的（地面变了）不用。
+  const holding = ground.sites.filter((s) => {
+    const [x, z] = [s.anchorEast - corner, south - s.anchorSouth];
+    const within = (a: number, b: number) =>
+      a >= s.originX && a < s.originX + s.width && b >= s.originZ && b < s.originZ + s.depth;
+    return within(x, z - 1) && within(x + building.width - 1, z + building.depth - 1);
+  });
+  if (holding.length === 0) {
     const message = "这块地（连同北边的出发格）不在量过的场地里，地面以上看清了几层不知道";
     return { start, ground: null, issues: [{ kind: "no_site", message, cells: [] }] };
   }
+  const site = holding
+    .filter((s) => ground.clearance(s).stale.length === 0)
+    .reduce<MeasuredSite | null>(
+      (best, s) => (best && ground.clearance(best).layers >= ground.clearance(s).layers ? best : s),
+      null,
+    );
+  if (!site) {
+    const [old] = holding;
+    const { stale } = ground.clearance(old!);
+    const [first] = stale;
+    const message = `「${old!.name}」里 ${stale.length} 格的地面在量净空之后变了（东 ${first!.east} 南 ${first!.south} 量的时候高 ${first!.then}，现在高 ${first!.now}），上面看清了几层不再作数，请重新量这块场地`;
+    const cells = stale.map(({ east, south }) => ({ east, south }));
+    return { start, ground: ground.at(start.east, start.south)?.height ?? null, issues: [{ kind: "stale", message, cells }] };
+  }
+  const clear = ground.clearance(site);
   const found = new Map<PlacementIssueKind, { east: number; south: number }[]>();
   const add = (kind: PlacementIssueKind, cell: { east: number; south: number }) =>
     found.set(kind, [...(found.get(kind) ?? []), cell]);
@@ -218,8 +319,9 @@ export function checkPlacement(building: Building, ground: Ground, east: number,
   say("unknown", (cells) => `${count(cells)}在自己的岛数据里没有量过`);
   say("occupied", (cells) => `${count(cells)}有东西占着`);
   say("uneven", (cells) => `${count(cells)}的地面与出发格（高 ${base}）不一样高`);
-  if (building.tall > site.clearLayers) {
-    const message = `建筑高 ${building.tall} 层，「${site.name}」只看清了地面以上 ${site.clearLayers} 层`;
+  if (building.tall > clear.layers) {
+    const doubt = clear.doubt === null ? "" : `。${clear.doubt}`;
+    const message = `建筑高 ${building.tall} 层，「${site.name}」只看清了地面以上 ${clear.layers} 层${doubt}`;
     issues.push({ kind: "clearance", message, cells: [] });
   }
   return { start, ground: stands?.height ?? null, issues };
