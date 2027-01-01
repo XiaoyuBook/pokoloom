@@ -770,6 +770,96 @@
       "above": [
         "???????",
         "???????",
+        "???????",
+        "?4433??",
+        "?4433??",
+        "?4433??",
+        "???????"
+      ],
+      "clear": [
+        {
+          "doubt": false,
+          "layers": 4
+        },
+        {
+          "doubt": false,
+          "layers": 3
+        },
+        {
+          "doubt": false,
+          "layers": 3
+        }
+      ],
+      "name": "整块量过以后分两半重测：逐格听新的，整块的记录留着",
+      "north": -3,
+      "now": [
+        ".......",
+        ".......",
+        ".......",
+        ".4444..",
+        ".4444..",
+        ".4444..",
+        "......."
+      ],
+      "sites": [
+        {
+          "anchor_east": 1,
+          "anchor_name": "示例锚点",
+          "anchor_south": 0,
+          "clear_layers": 4,
+          "depth": 3,
+          "ground": [
+            "44",
+            "44",
+            "44"
+          ],
+          "measured": "2026-12-28",
+          "name": "西半重测",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 2
+        },
+        {
+          "anchor_east": 3,
+          "anchor_name": "示例锚点",
+          "anchor_south": 0,
+          "clear_layers": 5,
+          "depth": 3,
+          "ground": [
+            "4444",
+            "4444",
+            "4444"
+          ],
+          "measured": "2026-12-27",
+          "name": "整块场地",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 4
+        },
+        {
+          "anchor_east": 3,
+          "anchor_name": "示例锚点",
+          "anchor_south": 0,
+          "clear_layers": 3,
+          "depth": 3,
+          "ground": [
+            "44",
+            "44",
+            "44"
+          ],
+          "measured": "2026-12-29",
+          "name": "东半重测",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 2
+        }
+      ],
+      "west": -1
+    },
+    {
+      "above": [
+        "???????",
+        "???????",
         "?2?!???",
         "???????",
         "??!????",

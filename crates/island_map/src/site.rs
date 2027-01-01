@@ -8,7 +8,7 @@
 //! 2. **一格的净空是对它有发言权的记录里最新那条的说法。** 日期相同、或有没写日期的比不了时，
 //!    取最少的。那条记录量净空时这一格的地面与现在不同，这一格就不作数。
 //! 3. **合并与顺序无关、幂等。**
-//! 4. **合并不丢有发言权的信息。** 能丢的只有每一格都被更新的记录盖过的旧说法。
+//! 4. **合并不丢有发言权的信息。** 能丢的只有被另一条记录单独盖过的记录，见 [`outdone`]。
 //! 5. **大小有界。** 宽、深都不超过 [`MAX_SITE_SIDE`]。
 use crate::{
     cell::Date,
@@ -119,6 +119,35 @@ fn governing<'a>(sites: impl Iterator<Item = &'a Site>, p: Pos) -> Vec<(&'a Site
         .collect()
 }
 
+/// `a` 是不是被 `b` 单独盖过了，可以丢。
+///
+/// `b` 得是新格式、至少看清了一格、范围包得住 `a` 的范围。此外：
+/// - `a` 是旧格式（对哪一格都没有发言权）：这就够了。
+/// - `a` 是新格式：两条都写了日期、`b` 的更新，并且 `a` 看清的每一格 `b` 都看清了。
+///
+/// 几条记录合起来才盖得住 `a` 的不算：那样丢了 `a`，就没有一条记录包得住它原来的范围了。
+/// 没写日期的新格式记录比不了新旧，不会被盖过。
+///
+/// 可传递：`a` 被 `b` 盖过、`b` 被 `c` 盖过时，`c` 的范围包着 `b` 的也就包着 `a` 的，`c` 看清了
+/// `b` 看清的全部（至少一格，也包括 `a` 看清的全部），日期比 `b` 新也就比 `a` 新，所以 `a` 被 `c` 盖过。
+fn outdone(a: &Site, b: &Site) -> bool {
+    let ([aw, ae, an, as_], [bw, be, bn, bs]) = (a.reach(), b.reach());
+    let sees_any = |s: &Site| {
+        s.ground
+            .iter()
+            .flatten()
+            .any(|row| row.bytes().any(|c| c.is_ascii_digit()))
+    };
+    if !(bw <= aw && ae <= be && bn <= an && as_ <= bs) || !sees_any(b) {
+        return false;
+    }
+    if a.is_legacy() {
+        return true;
+    }
+    matches!((a.measured, b.measured), (Some(old), Some(new)) if new > old)
+        && a.cells().all(|p| a.saw(p).is_none() || b.saw(p).is_some())
+}
+
 /// 旧格式的记录为什么不能用，怎么办。
 pub(crate) fn legacy_reason(site: &Site) -> String {
     format!(
@@ -227,9 +256,12 @@ impl IslandMap {
 
     /// 把 `more` 并进场地记录，再整理成与先后顺序无关的样子。返回因大小不对没有收下的条数。
     ///
-    /// 整理只丢三样，都不改变任何一格的结论（不变量 3、4）：
-    /// 一模一样的重复记录；同一范围已经有新格式记录的旧格式记录；每一个它有发言权的格都被
-    /// 日期更新的记录盖过的记录。没写日期的记录比不了新旧，不会被盖过。
+    /// 整理只丢两样：一模一样的重复记录，和被另一条记录**单独**盖过的记录（[`outdone`]）。
+    /// 留下的正好是“谁也盖不过”的那些。“盖过”不成环（新格式之间日期严格更新，旧格式盖不过谁），
+    /// 并且可传递，所以先整理哪几条、后并哪几条，留下的都是全部记录里谁也盖不过的那些：
+    /// 合并满足交换律、结合律，并且幂等（不变量 3）。被丢的记录，它看清的每一格都有一条留下来的、
+    /// 更新的记录看清了，所以哪一格的结论都不变（不变量 4）；盖过它的那条范围包着它，所以
+    /// “这块地整个在一条量过的记录里”也不会因为整理变成不在。
     pub(crate) fn settle_sites(&mut self, more: &[Site]) -> usize {
         let before = self.sites.len() + more.len();
         let mut all: Vec<Site> = Vec::with_capacity(before);
@@ -241,21 +273,7 @@ impl IslandMap {
         let refused = more.iter().filter(|s| !s.fits()).count();
         let kept: Vec<bool> = all
             .iter()
-            .map(|a| {
-                if a.is_legacy() {
-                    return !all.iter().any(|b| !b.is_legacy() && b.reach() == a.reach());
-                }
-                let Some(date) = a.measured else {
-                    return true;
-                };
-                // 还有哪一格，没有更新的记录看过。
-                a.cells().any(|p| {
-                    a.saw(p).is_some()
-                        && !all
-                            .iter()
-                            .any(|b| b.measured.is_some_and(|d| d > date) && b.saw(p).is_some())
-                })
-            })
+            .map(|a| !all.iter().any(|b| outdone(a, b)))
             .collect();
         let mut keep = kept.into_iter();
         all.retain(|_| keep.next().unwrap_or(true));

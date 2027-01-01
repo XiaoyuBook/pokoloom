@@ -324,41 +324,101 @@ fn a_record_is_kept_while_any_cell_it_saw_has_no_newer_word() {
         (map.above(Pos::new(0, 1)), map.above(Pos::new(3, 1))),
         (clear(3), clear(5))
     );
-    // 另一半也重测了：甲每一格都被盖过，可以丢。
+    // 另一半也重测了：甲每一格都有了更新的说法，逐格都听新的；但没有哪一条新记录单独包得住
+    // 甲的范围，甲留着（见下一项）。
     map.merge(&measured("另半边", 2, 0, &["44"; 3], 4, 29));
-    assert_eq!(
-        map.sites
-            .iter()
-            .map(|s| s.name.as_str())
-            .collect::<Vec<_>>(),
-        ["半边", "另半边"]
-    );
+    assert_eq!(names(&map), ["甲", "半边", "另半边"]);
     assert_eq!(
         (map.above(Pos::new(0, 1)), map.above(Pos::new(3, 1))),
         (clear(3), clear(4))
     );
+    // 一条更新的记录范围包得住甲、甲看清的格它都看清了：甲和两个半边都可以丢。
+    map.merge(&measured("整块重测", -1, 0, &["44444"; 3], 2, 30));
+    assert_eq!(names(&map), ["整块重测"]);
 }
 
-/// 窗口：东 0 到 5、南 0 到 4。
-const WEST_TO_EAST: i32 = 6;
-const NORTH_TO_SOUTH: i32 = 5;
+fn names(map: &IslandMap) -> Vec<&str> {
+    map.sites.iter().map(|s| s.name.as_str()).collect()
+}
+
+/// 第四轮评审必改 2 的反例 a：整块场地导入以后，分东西两半重测。逐格都听新的，但“这栋建筑
+/// 整个落在一块量过的场地里”和“把整块场地导出来”靠的是单独一条包得住它的记录，不能丢。
+#[test]
+fn remeasuring_in_halves_keeps_the_record_that_frames_the_whole_site() {
+    let mut map = measured("整块场地", 0, 0, &["4444"; 3], 5, 27);
+    map.merge(&measured("西半重测", 0, 0, &["44"; 3], 5, 28));
+    map.merge(&measured("东半重测", 2, 0, &["44"; 3], 5, 29));
+    assert_eq!(names(&map), ["西半重测", "整块场地", "东半重测"]);
+    let (index, whole) = site(&map, "整块场地");
+    for p in whole.cells() {
+        assert_eq!(map.above(p), clear(5));
+    }
+    assert_eq!(map.clearance(index).unwrap().layers, 5);
+    assert_eq!(exported(&map, "整块场地")["height"], json!(["4444", "4444", "4444"]));
+    // 半边重测量出来的更低：整块导出时照逐格最新的说法，取最少的。
+    map.merge(&measured("东半又测", 2, 0, &["44"; 3], 2, 30));
+    assert_eq!(map.clearance(site(&map, "整块场地").0).unwrap().layers, 2);
+}
+
+/// 第四轮评审必改 2 的反例 b：旧格式的 2×2、同范围重新导入的、再扩测的 3×2，三份岛模型
+/// 不论怎么结合，整理出来的记录都一样。
+#[test]
+fn three_models_merge_the_same_however_they_are_grouped() {
+    let mut old = legacy(&measured("甲", 0, 0, &["44", "44"], 5, 20));
+    old.name = "旧".into();
+    let again = measured("甲", 0, 0, &["44", "4?"], 5, 27);
+    let wider = measured("扩测", 0, 0, &["444", "4?4"], 5, 28);
+    let merged = |first: &IslandMap, rest: [&IslandMap; 2]| {
+        let mut map = first.clone();
+        for more in rest {
+            map.merge(more);
+        }
+        map.sites
+    };
+    let mut later = again.clone();
+    later.merge(&wider);
+    let want = merged(&old, [&again, &wider]);
+    assert_eq!(merged(&again, [&wider, &old]), want);
+    assert_eq!(merged(&old, [&later, &later]), want);
+    assert_eq!(merged(&wider, [&old, &again]), want);
+    // 扩测的记录包得住另外两条，它们看清的格它都看清了：只留它。
+    assert_eq!(want.len(), 1);
+    assert_eq!(want[0].name, "扩测");
+}
+
+// ---- 性质测试：对照一份不经过被测代码的说法 ----
+
+/// 窗口：东 0 到 3、南 0 到 2。记录的范围从这几块里挑（西、北、宽、深）：整块、两个半边、
+/// 套在里面的、只差一列的、单格的，好让同范围、包含、分块覆盖经常碰上。
+const WINDOW: [i32; 2] = [4, 3];
+const RANGES: [[i32; 4]; 10] = [
+    [0, 0, 4, 3],
+    [0, 0, 2, 3],
+    [2, 0, 2, 3],
+    [0, 0, 2, 2],
+    [0, 0, 3, 2],
+    [1, 1, 2, 2],
+    [1, 0, 3, 3],
+    [0, 0, 1, 1],
+    [3, 2, 1, 1],
+    [0, 0, 4, 3],
+];
 
 fn any_site() -> impl Strategy<Value = Site> {
     (
-        0..WEST_TO_EAST,
-        0..NORTH_TO_SOUTH,
-        1..=4i32,
-        1..=3i32,
+        prop::sample::select(RANGES.to_vec()),
         0..=6i32,
-        prop::option::weighted(0.8, 1..=4u8),
-        prop::option::weighted(
-            0.8,
-            prop::collection::vec(prop::sample::select(vec!['?', '?', '3', '4', '5']), 12),
-        ),
-        prop::sample::select(vec!["甲", "乙", "丙"]),
+        prop::option::weighted(0.85, 1..=3u8),
+        // 旧格式（没有地面）、全看清、看清一部分，三种都常见。
+        prop_oneof![
+            2 => Just(None),
+            3 => Just(Some(vec!['4'; 12])),
+            4 => prop::collection::vec(prop::sample::select(vec!['?', '4', '4', '5']), 12).prop_map(Some),
+        ],
+        prop::sample::select(vec!["甲", "乙"]),
     )
         .prop_map(
-            |(west, north, width, depth, clear_layers, date, seen, name)| Site {
+            |([west, north, width, depth], clear_layers, date, seen, name)| Site {
                 name: name.into(),
                 anchor_name: "示例锚点".into(),
                 anchor_east: west + width - 1,
@@ -382,64 +442,155 @@ fn any_site() -> impl Strategy<Value = Site> {
             },
         )
 }
-/// 每一格的结论，连同各条记录的净空。
-fn conclusions(map: &IslandMap) -> Vec<Above> {
-    (-1..=NORTH_TO_SOUTH)
-        .flat_map(|south| (-1..=WEST_TO_EAST + 3).map(move |east| Pos::new(east, south)))
-        .map(|p| map.above(p))
-        .collect()
+
+fn window() -> impl Iterator<Item = Pos> {
+    (-1..=WINDOW[1]).flat_map(|south| (-1..=WINDOW[0]).map(move |east| Pos::new(east, south)))
+}
+
+/// 对照用：直接从记录的字段算它量的时候这一格的地面，不经过 `Site::saw`。
+fn seen_by(site: &Site, p: Pos) -> Option<i16> {
+    let rows = site.ground.as_ref()?;
+    // 场地 (x, z)：east = anchor_east − x，south = anchor_south + z；第一行最远，每行从 x 小的写起。
+    let (x, z) = (site.anchor_east - p.east, p.south - site.anchor_south);
+    if !(0..site.width).contains(&x) || !(0..site.depth).contains(&z) {
+        return None;
+    }
+    let c = rows[(site.depth - 1 - z) as usize].as_bytes()[x as usize];
+    c.is_ascii_digit().then(|| i16::from(c - b'0'))
+}
+
+/// 对照用：照 `docs/island-schema.md` 的不变量 1、2，从没整理过的全部记录直接算一格的结论。
+fn above_by_the_book(all: &[Site], now: Option<i16>, p: Pos) -> Above {
+    let Some(now) = now else {
+        return Above::Unmeasured;
+    };
+    let voiced: Vec<(&Site, i16)> = all
+        .iter()
+        .filter_map(|s| Some((s, seen_by(s, p)?)))
+        .collect();
+    let newest = voiced.iter().filter_map(|(s, _)| s.measured).max();
+    let say: Vec<&(&Site, i16)> = voiced
+        .iter()
+        .filter(|(s, _)| s.measured.is_none() || s.measured == newest)
+        .collect();
+    let Some(layers) = say.iter().map(|(s, _)| s.clear_layers).min() else {
+        return Above::Unmeasured;
+    };
+    if let Some(then) = say.iter().map(|(_, then)| *then).filter(|t| *t != now).min() {
+        return Above::Stale { then, now };
+    }
+    Above::Clear {
+        layers,
+        doubt: say.iter().any(|(s, _)| s.clear_layers != layers),
+    }
+}
+
+/// 对照用：照文档的淘汰规则，从全部记录里直接挑出该留下的。
+fn kept_by_the_book(all: &[Site]) -> Vec<Site> {
+    let inside = |a: &Site, b: &Site| {
+        let edges = |s: &Site| {
+            [
+                s.anchor_east - s.width + 1,
+                s.anchor_east,
+                s.anchor_south,
+                s.anchor_south + s.depth - 1,
+            ]
+        };
+        let ([aw, ae, an, as_], [bw, be, bn, bs]) = (edges(a), edges(b));
+        bw <= aw && ae <= be && bn <= an && as_ <= bs
+    };
+    let sees_any = |b: &Site| window().any(|p| seen_by(b, p).is_some());
+    let beaten = |a: &Site, b: &Site| {
+        if b.ground.is_none() || !inside(a, b) || !sees_any(b) {
+            return false;
+        }
+        if a.ground.is_none() {
+            return true;
+        }
+        matches!((a.measured, b.measured), (Some(old), Some(new)) if new > old)
+            && window().all(|p| seen_by(a, p).is_none() || seen_by(b, p).is_some())
+    };
+    let mut kept: Vec<Site> = Vec::new();
+    for a in all {
+        if !all.iter().any(|b| beaten(a, b)) && !kept.contains(a) {
+            kept.push(a.clone());
+        }
+    }
+    kept.sort_by_key(|s| serde_json::to_string(s).unwrap());
+    kept
+}
+
+fn sorted(sites: &[Site]) -> Vec<Site> {
+    let mut sites = sites.to_vec();
+    sites.sort_by_key(|s| serde_json::to_string(s).unwrap());
+    sites
 }
 
 proptest! {
     #![proptest_config(ProptestConfig::with_cases(300))]
 
-    /// 随便几条记录分在几份岛模型里，按任何先后、重复着并，逐格的结论都一样，
-    /// 也和“把所有记录原样放在一起、什么都不丢”时一样。
+    /// 记录分在三份岛模型里，各有各的地面读数。三份按六种先后、两种结合各并一次（不靠重复
+    /// 并入），整理出来的记录一模一样，正好是文档的淘汰规则该留下的那些；每一格的结论都等于
+    /// “全部记录原样放在一起、什么都不丢”时照不变量 1、2 算出来的。再并自己、再并任何一份都不变。
     #[test]
     fn merging_is_order_independent_idempotent_and_loses_no_say(
-        sites in prop::collection::vec((any_site(), 0..3usize), 1..7),
-        ground in prop::collection::vec(prop::option::weighted(0.85, 3..=5i16), (WEST_TO_EAST * NORTH_TO_SOUTH) as usize),
-        order in Just(vec![0usize, 1, 2, 0, 1, 2, 2, 1, 0]).prop_shuffle(),
+        sites in prop::collection::vec((any_site(), 0..3usize), 1..8),
+        grounds in prop::collection::vec(
+            prop::collection::vec(prop::option::weighted(0.6, 4..=5i16), (WINDOW[0] * WINDOW[1]) as usize),
+            3,
+        ),
     ) {
+        let cell = |i: usize| Pos::new(i as i32 % WINDOW[0], i as i32 / WINDOW[0]);
         let mut parts = vec![IslandMap::new("一"), IslandMap::new("二"), IslandMap::new("三")];
-        let mut together = IslandMap::new("全部");
-        for map in parts.iter_mut().chain([&mut together]) {
+        // 各份的地面读数是不同的日子人工改正的：并起来听最新的那份，与先后无关。
+        for (n, (map, ground)) in parts.iter_mut().zip(&grounds).enumerate() {
             for (i, height) in ground.iter().enumerate() {
                 if let Some(height) = height {
-                    let p = Pos::new(i as i32 % WEST_TO_EAST, i as i32 / WEST_TO_EAST);
-                    map.correct(p, flat(*height), day(1));
+                    map.correct(cell(i), flat(*height), day(10 + n as u8));
                 }
             }
         }
+        let now = |p: Pos| {
+            let i = (0..12).find(|&i| cell(i) == p)?;
+            grounds.iter().rev().find_map(|ground| ground[i])
+        };
         for (site, part) in &sites {
             parts[*part].sites.push(site.clone());
-            // 对照：所有记录原样放在一起，不经过合并的整理。
-            together.sites.push(site.clone());
         }
-        let want = conclusions(&together);
+        let all: Vec<Site> = sites.iter().map(|(site, _)| site.clone()).collect();
+        let want_sites = kept_by_the_book(&all);
+        let want: Vec<Above> = window().map(|p| above_by_the_book(&all, now(p), p)).collect();
 
-        let mut forward = IslandMap::new("正");
-        for part in &parts {
-            forward.merge(part);
-        }
-        prop_assert_eq!(&conclusions(&forward), &want);
-
-        let mut shuffled = IslandMap::new("乱");
-        for &i in &order {
-            shuffled.merge(&parts[i]);
-        }
-        prop_assert_eq!(&conclusions(&shuffled), &want);
-        // 整理后的记录本身也与顺序无关。
-        prop_assert_eq!(&shuffled.sites, &forward.sites);
-
-        // 幂等：再并自己、再并任何一份，都不变。
-        let mut again = forward.clone();
-        again.merge(&forward.clone());
-        again.merge(&parts[order[0]]);
-        prop_assert_eq!(&again.sites, &forward.sites);
-        // 合并留下的每一条都是原来有的，没有凭空造出来的说法。
-        for kept in &forward.sites {
-            prop_assert!(sites.iter().any(|(site, _)| site == kept));
+        let mut first: Option<Vec<Site>> = None;
+        for order in [[0, 1, 2], [0, 2, 1], [1, 0, 2], [1, 2, 0], [2, 0, 1], [2, 1, 0]] {
+            let [x, y, z] = order.map(|i| &parts[i]);
+            // (x ⊕ y) ⊕ z
+            let mut left = IslandMap::new("左");
+            left.merge(x);
+            left.merge(y);
+            left.merge(z);
+            // x ⊕ (y ⊕ z)
+            let mut tail = y.clone();
+            tail.merge(z);
+            let mut right = x.clone();
+            right.merge(&tail);
+            for map in [&left, &right] {
+                for p in window() {
+                    prop_assert_eq!(map.get(p).reading().map(|r| r.height), now(p));
+                }
+                prop_assert_eq!(&sorted(&map.sites), &want_sites, "{:?}", order);
+                let got: Vec<Above> = window().map(|p| map.above(p)).collect();
+                prop_assert_eq!(&got, &want, "{:?}", order);
+                // 连记录的先后也一样。
+                let first = first.get_or_insert_with(|| map.sites.clone());
+                prop_assert_eq!(&map.sites, &*first, "{:?}", order);
+                // 幂等：再并自己、再并任何一份，都不变。
+                let mut again = map.clone();
+                again.merge(&map.clone());
+                again.merge(x);
+                again.merge(z);
+                prop_assert_eq!(&again.sites, &map.sites);
+            }
         }
     }
 }
@@ -653,6 +804,10 @@ fn the_shared_table_of_clearance_scenarios_is_current() {
     let mut map = measured("甲", 0, 0, &["4444"; 3], 5, 27);
     map.merge(&measured("半边", 0, 0, &["44??", "44??", "44??"], 3, 28));
     add("新记录只看清了一半：另一半仍听旧的", &map);
+    let mut map = measured("整块场地", 0, 0, &["4444"; 3], 5, 27);
+    map.merge(&measured("西半重测", 0, 0, &["44"; 3], 4, 28));
+    map.merge(&measured("东半重测", 2, 0, &["44"; 3], 3, 29));
+    add("整块量过以后分两半重测：逐格听新的，整块的记录留着", &map);
 
     // 固定种子的随机场景。
     let mut seed = 0x2545_f491_4f6c_dd1du64;
