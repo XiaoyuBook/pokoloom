@@ -12,6 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 input_port = { path = "../input_port" }
+island_map = { path = "../island_map" }
 jpeg-encoder = "0.7.1"
 loom_core = { path = "../loom_core" }
 serde.workspace = true

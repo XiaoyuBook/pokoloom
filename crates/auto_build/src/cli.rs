@@ -1,4 +1,5 @@
 //! 唯一设备入口。
+mod go;
 use crate::{
     rig::{Eye, Pad, combine},
     run::Site,
@@ -160,6 +161,10 @@ const HELP: &str = "\
           [--avoid \"x,z;x,z\"]（有草丛或家具、不能低飞的格）
           [--have <文件>]（现场已有的方块，[{\"x\":0,\"y\":0,\"z\":0}, …]）
 
+  pokoloom-build go --to x,z --field <文件> --island <岛模型> [--dry-run | 实机参数]
+                          （从宝可梦中心门前飞到场地 (x,z)；--dry-run 只规划不发键。
+                            [--from 东,南] 起点，默认家门口；[--facing north|south]）
+
 拆除/续做：--record <job.jsonl> --confirm-site-reviewed；拆除另需 --allow-demolish。
 显式 --to-step 只执行当前阶段 [from,to)，--from-step 必须匹配记录。
 开工前 learn --image <图> --slot n --count n，独立学齐 0..9；learn --target-calib <文件>；
@@ -317,8 +322,8 @@ fn image(args: &Args) -> Result<Shot, String> {
 }
 
 fn run(command: &str, args: &Args) -> Result<(), String> {
-    if args.flag("--field") && !command.starts_with("fly-") {
-        return Err("--field 只用于 fly-* 命令".into());
+    if args.flag("--field") && !command.starts_with("fly-") && command != "go" {
+        return Err("--field 只用于 go 和 fly-* 命令".into());
     }
     match command {
         "plan" => {
@@ -462,6 +467,7 @@ fn run(command: &str, args: &Args) -> Result<(), String> {
             );
             Ok(())
         }
+        "go" => go::go(args),
         "build" | "demolish" | "cycle" => on_site(command, args),
         "fly-build" | "fly-demolish" | "fly-cycle" => on_site(command, args),
         _ => {
@@ -500,7 +506,7 @@ fn parse(command: &str, raw: Vec<String>) -> Result<Args, String> {
     let mut names=match short{
  "plan"=>"--blueprint --start --steps", "learn" if short==command=>"--memory --image --as --slot --count --target-calib", "probe" if short==command=>"--memory --image --slot --view",
  "build"|"demolish"|"cycle"=>"--blueprint --start --port --memory --out --stock --slot --device --from-step --to-step --video --record --confirm-site-reviewed --confirm-real-device --allow-demolish --have --avoid --at --land",
- ""|"help"|"--help"=>"",_=>return Err("未知命令".into())}.to_owned();
+ "go" if short==command=>go::OPTIONS, ""|"help"|"--help"=>"",_=>return Err("未知命令".into())}.to_owned();
     if command.starts_with("fly-") {
         names.push_str(" --field --avoid --have --at");
     }
@@ -517,6 +523,7 @@ fn parse(command: &str, raw: Vec<String>) -> Result<Args, String> {
                 | "--allow-demolish"
                 | "--land"
                 | "--steps"
+                | "--dry-run"
         ) && it
             .next()
             .is_none_or(|v| v.starts_with("--") || v.trim().is_empty())

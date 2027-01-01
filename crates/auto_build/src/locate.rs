@@ -1,0 +1,420 @@
+//! 从一张画面认出角色站在场地哪一格。纯计算，不碰设备。
+//!
+//! 泥路和草地的分界都在整格上。对每个候选格，按标定过的镜头算出各格地面出现在画面哪里，
+//! 看那里的颜色与场地文件记的是否一致，被方块或占用物挡住的不看。最像的一格须对得上绝大部分，
+//! 还要明显胜过其余各格，否则不认：宁可不认，不能认错。
+
+use crate::{
+    air::Lens,
+    field::Field,
+    plan::{Cell, Column},
+    sight::Shot,
+};
+use std::collections::BTreeSet;
+
+/// 拍下画面时已知的情形。
+pub struct Scene<'a> {
+    pub field: &'a Field,
+    /// 场地上已搭的方块，有就须如实给出，场地坐标，层数从候选格的地面算起。
+    pub blocks: &'a BTreeSet<Cell>,
+    /// 角色离地多少层，贴地为 0。
+    pub height: f32,
+    /// 手上预览占的各格，相对角色所在的格和层。
+    pub ghosts: &'a [Cell],
+}
+
+impl<'a> Scene<'a> {
+    /// 开工前的样子：降到底，手持一块，预览在正前方。
+    pub fn grounded(field: &'a Field, blocks: &'a BTreeSet<Cell>) -> Self {
+        Self {
+            field,
+            blocks,
+            height: 0.0,
+            ghosts: &[Cell { x: 0, y: 0, z: 1 }],
+        }
+    }
+}
+
+/// 一个候选格与画面对得怎么样。以“格”计：一格地面全对得 1，全错扣 [`WRONG`]。
+#[derive(Clone, Copy, Debug)]
+pub struct Match {
+    pub cell: Column,
+    pub score: f32,
+    /// 只算偏差不超过 [`SQUARE`] 时的最高分。
+    pub square: f32,
+    /// 看得见、可以比对的地面有多少格，其中多少格对得上。
+    pub seen: f32,
+    pub right: f32,
+    /// 其中泥路有多少格。
+    pub path: f32,
+    /// 泥路与草地的颜色差多少。
+    pub gap: f32,
+    /// 画面与整格对齐相差多少格。
+    pub lean: (f32, f32),
+}
+
+/// 看地面用的镜头。焦距取高空量场地时求出的 1290 像素，其余由白天、傍晚各一段施工记录和
+/// 几张贴地画面拟合。[`crate::air`] 里那套照平移的远近标定，拿来看单张画面会随高度偏开。
+const EYE: Lens = Lens {
+    focus: 161.0,
+    pitch: 0.75,
+    above: 3.935,
+    waist: 0.484,
+};
+
+impl std::fmt::Display for Match {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let (x, z) = self.cell;
+        let rate = 100.0 * self.right / self.seen;
+        write!(
+            f,
+            "场地 ({x},{z})，比对 {:.0} 格地面，{rate:.0}% 对得上",
+            self.seen
+        )
+    }
+}
+
+impl Match {
+    fn squared(&self) -> bool {
+        self.lean.0.abs().max(self.lean.1.abs()) <= SQUARE
+    }
+}
+
+/// 镜头跟稳后，角色中心在缩略画面里的高低范围。悬停开工时在 61 到 68；连续后退之后会低到 88，
+/// 那时镜头与角色的相对位置变了，前后会差出大半格，有过一次认错。
+const REST: std::ops::RangeInclusive<i32> = 55..=78;
+
+/// 错一格抵得上对几格。
+const WRONG: f32 = 3.0;
+/// 比对左右、远近各多少格以内的地面。
+const WIDE: i32 = 9;
+const NEAR: i32 = -4;
+const DEEP: i32 = 11;
+/// 每格沿横、纵各取几点，离格子中心多远。
+const DOTS: [f32; 5] = [-0.43, -0.22, 0.0, 0.22, 0.43];
+/// 角色中心会看偏，因此画面与整格的偏差容许到这么多，单位十分之一格。
+const LEAN: i32 = 4;
+/// 场地以外几格以内也当作候选，免得站在外面时被当成场地边上的一格。
+const BEYOND: i32 = 3;
+/// 占用物没量过高度，按这么高算遮挡。
+const TALL: f32 = 1.5;
+
+/// 认定的条件。用调参的记录定下，验收用另一批，见 `docs/hardware-measurements.md`。
+///
+/// 至少看得见多少格地面，其中泥路至少几格。
+const SEEN: f32 = 12.0;
+const PATH: f32 = 1.0;
+/// 以为场上没有方块时，至少看得见多少格。看得见的偏少，多半有没报给程序的方块挡着，会认错：
+/// 实录里有 5 次，都在 38 格以下；空场开工时有 50 格上下。
+const BARE: f32 = 40.0;
+/// 泥路与草地至少差多少；对得上的至少占几成。
+const GAP: f32 = 0.08;
+const RIGHT: f32 = 0.95;
+/// 人已给出是哪一格时，至少占几成。
+const AGREED: f32 = 0.9;
+/// 画面与整格最多偏多少，单位格。
+const SQUARE: f32 = 0.31;
+/// 横向不受俯角影响，看得更准，偏半格的要挡住。
+const ASIDE: f32 = 0.21;
+/// 至少比其余各格多对上几格。
+const LEAD: f32 = 3.0;
+
+/// 认出角色站在哪一格，认不准就说明原因。
+pub fn locate(shot: &Shot, scene: &Scene) -> Result<Match, String> {
+    judge(scene, &look(shot, scene)?)
+}
+
+/// 先确认画面能用，再把各候选格与它比对，从最像到最不像。
+pub fn look(shot: &Shot, scene: &Scene) -> Result<Vec<Match>, String> {
+    let body = ready(shot)?;
+    Ok(rank(shot, body, scene, None))
+}
+
+/// 在高处时，离地约 `scene.height` 层上下各试这么多个半层：升降按时长走，实机同样按 1940 毫秒，
+/// 有的停在 4 层、有的停在 4.5 层，照一个高度算前后会差出一格。
+const LEVELS: i32 = 3;
+/// 高处粗认时，至少占几成。认错的几张都在 93% 以下。
+const ROUGH: f32 = 0.935;
+
+/// 在高处粗认格子：高度也当作未知，只在记账的 `near` 前后左右 `reach` 格以内找，给出对得最好的
+/// 一格和当时的高度。换个高度，前后相邻的一格也能凑得差不多，因此**前后可能差一格**，
+/// 降到底后须再用 [`look`] 与 [`judge`] 认准。
+pub fn overhead(
+    shot: &Shot,
+    scene: &Scene,
+    near: Column,
+    reach: i32,
+) -> Result<(Match, f32), String> {
+    let body = ready(shot)?;
+    // 悬停一直耗能，各高度同时算。
+    let mut all: Vec<(Match, f32)> = std::thread::scope(|s| {
+        let work: Vec<_> = (-LEVELS..=LEVELS)
+            .map(|n| {
+                let scene = Scene {
+                    height: scene.height + n as f32 * 0.5,
+                    ..*scene
+                };
+                s.spawn(move || {
+                    let found = rank(shot, body, &scene, Some((near, reach)));
+                    found.into_iter().map(move |m| (m, scene.height))
+                })
+            })
+            .collect();
+        work.into_iter()
+            .flat_map(|w| w.join().expect("比对不会崩溃"))
+            .collect()
+    });
+    all.sort_by(|a, b| b.0.score.total_cmp(&a.0.score));
+    let &(best, height) = all.first().ok_or("看不到可比对的泥路和草地")?;
+    let no = |why: String| Err(format!("高处最像场地 {:?}，但{why}", best.cell));
+    let rate = best.right / best.seen;
+    if best.seen < BARE || best.path < PATH {
+        return no(format!("能比对的地面太少：{:.0} 格", best.seen));
+    }
+    if best.gap < GAP || rate < ROUGH {
+        return no(format!("只有 {:.0}% 对得上", rate * 100.0));
+    }
+    // 前后相邻的一格不算对手，其余任何一格、任何高度都要明显不如它；同 [`lead`]，偏着凑的分不算。
+    let rival = all
+        .iter()
+        .filter(|(m, _)| m.cell.0 != best.cell.0 || (m.cell.1 - best.cell.1).abs() > 1)
+        .max_by(|a, b| a.0.square.total_cmp(&b.0.square));
+    match rival {
+        Some((m, _)) if best.score - m.square < LEAD => no(format!(
+            "{:?} 也差不多，只差 {:.1} 格",
+            m.cell,
+            best.score - m.square
+        )),
+        _ => Ok((best, height)),
+    }
+}
+
+/// 画面能不能拿来认格，能则给出角色中心。
+fn ready(shot: &Shot) -> Result<(i32, i32), String> {
+    if !shot.pouch_visible() {
+        return Err("画面里有对话、菜单，或随身栏没显示".into());
+    }
+    let body = shot.floater_outline().ok_or("画面里找不到飘浮的角色")?;
+    if !REST.contains(&body.1) {
+        return Err(
+            "角色偏离画面中部：可能刚连续后退过，往前走一格再试；也可能镜头姿态不对".into(),
+        );
+    }
+    Ok(body)
+}
+
+/// 最像的一格比其余各格多对上几格，以及其余里最像的是哪一格。
+///
+/// 对齐整格后偏差不会大，因此别的格靠大偏差凑出来的分不算。
+pub fn lead(all: &[Match]) -> Option<(f32, Column)> {
+    let next = all
+        .get(1..)?
+        .iter()
+        .max_by(|a, b| a.square.total_cmp(&b.square))?;
+    Some((all[0].score - next.square, next.cell))
+}
+
+/// 从比对结果判断够不够格认定。
+pub fn judge(scene: &Scene, all: &[Match]) -> Result<Match, String> {
+    let seen = if scene.blocks.is_empty() { BARE } else { SEEN };
+    let best = trust(scene.field, all, (seen, RIGHT))?;
+    match lead(all).filter(|l| l.0 < LEAD) {
+        Some((by, (x, z))) => Err(format!(
+            "最像场地 {:?}，但 ({x},{z}) 也差不多，只差 {by:.1} 格",
+            best.cell
+        )),
+        None => Ok(best),
+    }
+}
+
+/// 核对人给的格子。画面最像的就是这一格才放行，不必明显胜过别的格。
+pub fn confirm(field: &Field, all: &[Match], given: Column) -> Result<Match, String> {
+    let best = trust(field, all, (SEEN, AGREED))?;
+    if best.cell == given {
+        return Ok(best);
+    }
+    Err(format!("给的是场地 {given:?}，画面却更像 {:?}", best.cell))
+}
+
+/// 最像的一格，须看得见足够的地面、颜色对得上、对齐整格，还站得了人。
+fn trust(field: &Field, all: &[Match], (seen, least): (f32, f32)) -> Result<Match, String> {
+    let best = *all.first().ok_or("看不到可比对的泥路和草地")?;
+    let rate = best.right / best.seen;
+    let no = |why: String| Err(format!("最像场地 {:?}，但{why}", best.cell));
+    if best.seen < seen || best.path < PATH {
+        no(format!(
+            "能比对的地面太少：{:.0} 格，其中泥路 {:.1} 格",
+            best.seen, best.path
+        ))
+    } else if best.gap < GAP || rate < least {
+        no(format!(
+            "只有 {:.0}% 对得上，可能镜头姿态不对、有东西挡着，或不在场地上",
+            rate * 100.0
+        ))
+    } else if !best.squared() || best.lean.0.abs() > ASIDE {
+        no("角色没有对齐整格，手持方块按住 ZL 推一格再试".into())
+    } else if !field.open(best.cell) {
+        no("那里被占着或没有量过，不能从那里开工".into())
+    } else {
+        Ok(best)
+    }
+}
+
+/// 各候选格与画面的比对结果，从最像到最不像。
+fn rank(shot: &Shot, body: (i32, i32), scene: &Scene, near: Option<(Column, i32)>) -> Vec<Match> {
+    let tint = shot.tint();
+    let Some(b) = EYE.lands(body, EYE.above) else {
+        return Vec::new();
+    };
+    let up = EYE.above + EYE.waist + scene.height;
+    let clear = |u: f32, v: f32| {
+        let (u, v) = (u.floor() as i32, v.floor() as i32);
+        let screen = (1..239).contains(&u) && (1..106).contains(&v) && !(u > 188 && v > 98);
+        let me = (u - body.0).abs() <= 17 && (-13..=10).contains(&(v - body.1));
+        (screen && !me).then(|| tint[(v * 240 + u) as usize])
+    };
+    // 各种偏差下，相对角色的每一点是什么颜色。
+    let spots: Vec<[f32; 3]> = (NEAR..=DEEP)
+        .flat_map(|z| (-WIDE..=WIDE).map(move |x| (x, z)))
+        .flat_map(|(x, z)| {
+            DOTS.iter()
+                .flat_map(move |b| DOTS.iter().map(move |a| [x as f32 + a, 0.0, z as f32 + b]))
+        })
+        .collect();
+    let leans: Vec<(f32, f32)> = (-LEAN..=LEAN)
+        .flat_map(|z| (-LEAN..=LEAN).map(move |x| (x as f32 * 0.1, z as f32 * 0.1)))
+        .collect();
+    let looks: Vec<Vec<Option<f32>>> = leans
+        .iter()
+        .map(|&(dx, dz)| {
+            spots
+                .iter()
+                .map(|s| {
+                    let [u, v] = EYE.shows([s[0] + b[0] - dx, up, s[2] + b[1] - dz])?;
+                    clear(u, v)
+                })
+                .collect()
+        })
+        .collect();
+    let eye = [-b[0], up, -b[1]];
+    let common = scene.field.common_height();
+    let layers = scene.blocks.iter().map(|c| c.y + 1);
+    let hand = scene
+        .ghosts
+        .iter()
+        .map(|c| c.y + 1 + scene.height.round() as i32);
+    // 场地上各处高低最多差几格。
+    let top = layers
+        .chain(hand)
+        .chain([scene.field.steep(), 2])
+        .max()
+        .unwrap_or(2) as f32;
+    let mut all: Vec<Match> = scene
+        .field
+        .around(BEYOND)
+        .filter(|c| near.is_none_or(|(n, reach)| (c.0 - n.0).abs().max((c.1 - n.1).abs()) <= reach))
+        .filter_map(|cell| {
+            let base = scene.field.soil(cell).map_or(common, |s| s.0);
+            // 这个候选格该在各点看到什么：泥路、草地，或看不见、不知道。
+            let want: Vec<Option<bool>> = spots
+                .iter()
+                .map(|s| {
+                    let at = (cell.0 + s[0].round() as i32, cell.1 + s[2].round() as i32);
+                    let (h, path) = scene.field.soil(at)?;
+                    (h == base
+                        && !scene.field.taken(at)
+                        && !hidden(scene, cell, base, *s, eye, top))
+                    .then_some(path)
+                })
+                .collect();
+            let fits: Vec<Match> = leans
+                .iter()
+                .zip(&looks)
+                .filter_map(|(&lean, look)| compare(cell, lean, &want, look))
+                .collect();
+            let square = fits
+                .iter()
+                .filter(|m| m.squared())
+                .fold(f32::MIN, |a, m| a.max(m.score));
+            let best = fits
+                .into_iter()
+                .max_by(|a, b| a.score.total_cmp(&b.score))?;
+            Some(Match { square, ..best })
+        })
+        .collect();
+    all.sort_by(|a, b| b.score.total_cmp(&a.score));
+    all
+}
+
+fn compare(
+    cell: Column,
+    lean: (f32, f32),
+    want: &[Option<bool>],
+    look: &[Option<f32>],
+) -> Option<Match> {
+    let mut sides = [Vec::new(), Vec::new()];
+    for (want, look) in want.iter().zip(look) {
+        if let (Some(path), Some(color)) = (want, look) {
+            sides[usize::from(*path)].push(*color);
+        }
+    }
+    let mut mid = |i: usize| {
+        let v = &mut sides[i];
+        let n = v.len() / 2;
+        (!v.is_empty()).then(|| *v.select_nth_unstable_by(n, f32::total_cmp).1)
+    };
+    let (grass, path) = (mid(0)?, mid(1)?);
+    let (gap, cut) = (path - grass, (path + grass) / 2.0);
+    let (mut score, mut right) = (0.0, 0.0);
+    for (side, sign) in sides.iter().zip([-1.0, 1.0]) {
+        for color in side {
+            let fit = ((color - cut) * sign / (gap.max(0.02) / 2.0)).clamp(-1.0, 1.0);
+            score += if fit < 0.0 { WRONG * fit } else { fit };
+            right += f32::from(u8::from(fit > 0.0));
+        }
+    }
+    let each = (DOTS.len() * DOTS.len()) as f32;
+    Some(Match {
+        cell,
+        score: score / each,
+        square: 0.0,
+        seen: (sides[0].len() + sides[1].len()) as f32 / each,
+        right: right / each,
+        path: sides[1].len() as f32 / each,
+        gap,
+        lean,
+    })
+}
+
+/// 从镜头看地面上一点，中途有没有东西挡着。各处坐标相对候选格；高过 `top` 就不会再有东西。
+fn hidden(scene: &Scene, cell: Column, base: i32, spot: [f32; 3], eye: [f32; 3], top: f32) -> bool {
+    const STEPS: i32 = 60;
+    let lift = scene.height.round() as i32;
+    (1..STEPS)
+        .map(|i| {
+            let t = i as f32 / STEPS as f32;
+            [0, 1, 2].map(|k| spot[k] + (eye[k] - spot[k]) * t)
+        })
+        .take_while(|p| p[1] < top)
+        .any(|[x, y, z]| {
+            let (x, z, layer) = (x.round() as i32, z.round() as i32, y.floor() as i32);
+            let at = (cell.0 + x, cell.1 + z);
+            let block = Cell {
+                y: layer,
+                z: at.1,
+                x: at.0,
+            };
+            let ghost = Cell {
+                y: layer - lift,
+                z,
+                x,
+            };
+            scene.blocks.contains(&block)
+                || scene.ghosts.contains(&ghost)
+                || (y < TALL && scene.field.taken(at))
+                || scene
+                    .field
+                    .soil(at)
+                    .is_some_and(|(h, _)| y < (h - base) as f32)
+        })
+}

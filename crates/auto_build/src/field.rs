@@ -3,10 +3,11 @@
 //! 文件格式与岛屿编辑器共用，见 `packages/island-editor/README.md`。
 use crate::{
     air::Relief,
-    plan::{Cell, Column},
+    plan::{Cell, Column, Dir},
+    route::Anchor,
 };
 use serde::Deserialize;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -15,8 +16,7 @@ struct Raw {
     format_version: String,
     #[serde(rename = "name")]
     _name: String,
-    #[serde(rename = "anchor")]
-    _anchor: serde_json::Value,
+    anchor: serde_json::Value,
     origin: Origin,
     clear_layers: i32,
     height: Vec<String>,
@@ -54,12 +54,16 @@ enum Ground {
 
 /// 场地坐标与施工坐标同向：x 向右，z 朝远处，只差一个平移。
 pub struct Field {
+    /// 场地在岛上的位置，没写就不能规划到这里的航线。
+    anchor: Option<Anchor>,
     origin: Column,
     width: i32,
     depth: i32,
     clear: i32,
     /// 从近到远，每行从左到右。
     columns: Vec<Ground>,
+    /// 与 `columns` 对应，地面多高、是不是泥路，被占着的也有。没看清的没有。
+    soils: Vec<Option<(i32, bool)>>,
 }
 
 /// 原点坐标的上限，免得换算时溢出。
@@ -96,26 +100,37 @@ impl Field {
             return Err(bad("大小或 clear_layers".into()));
         }
         let mut columns = Vec::with_capacity(width * depth);
+        let mut soils = Vec::with_capacity(width * depth);
         // 文件里第一行最远。
         for (h, s) in raw.height.iter().zip(&raw.surface).rev() {
             if h.len() != width || s.len() != width {
                 return Err(bad("各行长度不一致".into()));
             }
             for (h, s) in h.bytes().zip(s.bytes()) {
-                columns.push(match (h, s) {
-                    (b'?', b'?') => Ground::Unknown,
-                    (b'0'..=b'9', b'g' | b'p') => Ground::Free(i32::from(h - b'0')),
+                let soil = match (h, s) {
+                    (b'?', b'?') => None,
+                    (b'0'..=b'9', b'g' | b'p') => Some((i32::from(h - b'0'), s == b'p')),
                     _ => return Err(bad("俯视图有不认识或互相矛盾的字".into())),
-                });
+                };
+                columns.push(soil.map_or(Ground::Unknown, |(h, _)| Ground::Free(h)));
+                soils.push(soil);
             }
         }
         let size = |n: usize| i32::try_from(n).map_err(|_| bad("太大".into()));
+        let axis = |k: &str| {
+            let v = i32::try_from(raw.anchor.get(k)?.as_i64()?).ok()?;
+            near(v).then_some(v)
+        };
         let mut field = Self {
+            anchor: axis("east")
+                .zip(axis("south"))
+                .map(|(east, south)| Anchor { east, south }),
             origin: (raw.origin.x, raw.origin.z),
             width: size(width)?,
             depth: size(depth)?,
             clear: raw.clear_layers,
             columns,
+            soils,
         };
         for o in raw.obstacles {
             let fits = |start: i32, len: i32, low: i32, all: i32| {
@@ -150,6 +165,75 @@ impl Field {
     /// 场地以外一律未知。
     fn at(&self, c: Column) -> &Ground {
         self.index(c).map_or(&Ground::Unknown, |i| &self.columns[i])
+    }
+
+    /// 场地连同四周各 `more` 格以内的每一格。
+    pub(crate) fn around(&self, more: i32) -> impl Iterator<Item = Column> + '_ {
+        (-more..self.depth + more).flat_map(move |z| {
+            (-more..self.width + more).map(move |x| (self.origin.0 + x, self.origin.1 + z))
+        })
+    }
+
+    /// 这一列地面多高、是不是泥路，不管有没有被占着。没看清时没有。
+    pub(crate) fn soil(&self, c: Column) -> Option<(i32, bool)> {
+        self.soils[self.index(c)?]
+    }
+
+    /// 看清的地面里最多的高度。
+    pub(crate) fn common_height(&self) -> i32 {
+        let count = |h: i32| self.soils.iter().flatten().filter(|s| s.0 == h).count();
+        (0..=9).max_by_key(|&h| count(h)).unwrap_or(0)
+    }
+
+    /// 看清的地面最高处与最低处差多少。
+    pub(crate) fn steep(&self) -> i32 {
+        let heights = || self.soils.iter().flatten().map(|s| s.0);
+        heights().max().unwrap_or(0) - heights().min().unwrap_or(0)
+    }
+
+    /// 看清是空着的，站得了人。
+    pub(crate) fn open(&self, c: Column) -> bool {
+        matches!(self.at(c), Ground::Free(_))
+    }
+
+    /// 有东西占着。
+    pub(crate) fn taken(&self, c: Column) -> bool {
+        matches!(self.at(c), Ground::Taken(_))
+    }
+
+    /// 场地在岛上的位置。
+    pub fn anchor(&self) -> Option<Anchor> {
+        self.anchor
+    }
+
+    /// 量过的地面，含被占着的格。
+    pub fn heights(&self) -> impl Iterator<Item = (Column, i32)> + '_ {
+        self.around(0)
+            .filter_map(|c| self.soil(c).map(|(h, _)| (c, h)))
+    }
+
+    /// 贴地从 `from` 走到 `to`，只经过看清是空着、与起点一样高的格。过不去时没有。
+    pub fn walk(&self, from: Column, to: Column) -> Option<Vec<Dir>> {
+        let base = self.free("", from).ok()?;
+        let mut back: BTreeMap<Column, Option<Dir>> = BTreeMap::from([(from, None)]);
+        let mut queue = VecDeque::from([from]);
+        while let Some(at) = queue.pop_front() {
+            for dir in Dir::ALL {
+                let next = dir.from(at);
+                if self.free("", next).ok() == Some(base) && !back.contains_key(&next) {
+                    back.insert(next, Some(dir));
+                    queue.push_back(next);
+                }
+            }
+        }
+        let (mut at, mut way) = (to, Vec::new());
+        while let Some(dir) = *back.get(&at)? {
+            way.push(dir);
+            let (dx, dz) = dir.delta();
+            at = (at.0 - dx, at.1 - dz);
+        }
+        way.reverse();
+        Some(way)
     }
 
     /// 这一列能用时给出地面高度，否则说明原因。

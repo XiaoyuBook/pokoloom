@@ -204,3 +204,35 @@ fn water_beyond_the_field_does_not_hide_a_real_move() {
         assert!(air::verdict(wrong, &views(&known)).is_none(), "{wrong}");
     }
 }
+
+/// 飞回场地常落在 z=-5，从那里出发也要能搭拆。
+#[test]
+fn the_house_can_be_built_from_where_the_flight_lands() {
+    let field = Field::parse(SITE).unwrap();
+    for start in [(0, -5), (1, -5), (2, -5), (3, -5)] {
+        let laid = field.lay(&house(), (0, 0), start).unwrap();
+        // 走法与整栋相同，只算一小块，免得测试太慢。
+        air::build(&BTreeSet::new(), &row(3), &laid.fixed, laid.start).unwrap();
+        air::demolish(&row(3), &laid.fixed, laid.start).unwrap();
+    }
+    // 草叶占着的近侧格仍不能站。
+    assert!(refused(&house(), (0, 0), (5, -6)).contains("草"));
+}
+
+#[test]
+fn the_walk_keeps_to_known_empty_level_ground() {
+    let field = Field::parse(SITE).unwrap();
+    // 草苗在 (2,-3)，从它北边到南边要绕开。
+    let way = field.walk((2, -4), (2, -2)).unwrap();
+    let mut at = (2, -4);
+    for dir in &way {
+        let (x, z) = dir.delta();
+        at = (at.0 + x, at.1 + z);
+        assert_ne!(at, (2, -3));
+    }
+    assert_eq!((at, way.len()), ((2, -2), 4));
+    assert_eq!(field.walk((3, -4), (3, -4)), Some(vec![]));
+    for blocked in [(2, -3), (40, 40)] {
+        assert_eq!(field.walk((3, -4), blocked), None);
+    }
+}

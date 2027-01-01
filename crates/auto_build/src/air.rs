@@ -78,15 +78,15 @@ impl Tilt {
 }
 
 /// 飘浮时镜头的几何，长度以格计。由三十来次格数已知的平移标定，俯仰角须先调到固定位置。
-struct Lens {
+pub(crate) struct Lens {
     /// 焦距，缩略像素。
-    focus: f32,
+    pub(crate) focus: f32,
     /// 俯角，弧度。
-    pitch: f32,
+    pub(crate) pitch: f32,
     /// 比角色中心高多少。
-    above: f32,
+    pub(crate) above: f32,
     /// 角色中心比所在层的底面高多少。
-    waist: f32,
+    pub(crate) waist: f32,
 }
 
 const LENS: Lens = Lens {
@@ -139,9 +139,21 @@ impl Lens {
     }
 
     /// 画面上一点在低于镜头 `down` 的水平面上落在哪里：相对镜头的横与深。
-    fn lands(&self, at: (i32, i32), down: f32) -> Option<[f32; 2]> {
+    pub(crate) fn lands(&self, at: (i32, i32), down: f32) -> Option<[f32; 2]> {
         let [x, fall, z] = self.aims(at);
         (fall > 0.05).then(|| [x * down / fall, z * down / fall])
+    }
+
+    /// 相对镜头向右、向下、向深处各这么远的一点，出现在画面哪里，缩略像素。
+    pub(crate) fn shows(&self, [x, down, z]: [f32; 3]) -> Option<[f32; 2]> {
+        let (sin, cos) = self.pitch.sin_cos();
+        let far = down * sin + z * cos;
+        (far > 0.1).then(|| {
+            [
+                120.0 + self.focus * x / far,
+                67.5 + self.focus * (down * cos - z * sin) / far,
+            ]
+        })
     }
 }
 
