@@ -5,7 +5,7 @@ import PLACED from "../../../examples/placement_house_on_test_site.json?raw";
 import STEP from "./fixtures/placement-island-step.json?raw";
 import * as fc from "fast-check";
 import { afterEach, describe, expect, it } from "vitest";
-import { BuildingError, EditorSession, type Vec3, readIslandMap, vec } from "../src/core";
+import { BuildingError, EditorSession, FIT_CELLS, FIT_TRIES, type Vec3, readIslandMap, vec } from "../src/core";
 import { closeAll, drawn, open } from "./openIsland";
 import { sampleCatalog } from "./helpers";
 
@@ -47,7 +47,85 @@ const solid = (w: number, h: number, d: number) => {
   });
 };
 
+/**
+ * 一块 `side`×`side` 的新格式场地（东 0 起、南 0 起，看清 5 层），地面由 `height` 给；
+ * 数着占地检查一共查了多少格的地面，超过 `limit` 就抛出，不等它跑完。
+ */
+const counted = (side: number, height: (east: number, south: number) => number, limit: number) => {
+  const site = {
+    name: "大场地",
+    anchorEast: side - 1,
+    anchorSouth: 0,
+    originX: 0,
+    originZ: 0,
+    width: side,
+    depth: side,
+    clearLayers: 5,
+    measured: "2026-12-27",
+    ground: null as readonly string[] | null,
+  };
+  const inside = (east: number, south: number) => east >= 0 && east < side && south >= 0 && south < side;
+  const work = { looked: 0 };
+  const ground = {
+    sites: [site],
+    at(east: number, south: number) {
+      if (++work.looked > limit) throw new Error(`占地检查查了超过 ${limit} 格`);
+      return inside(east, south) ? { height: height(east, south), occupied: false } : null;
+    },
+    above: (east: number, south: number) =>
+      inside(east, south) ? { state: "clear" as const, layers: 5, doubt: false } : { state: "unmeasured" as const },
+    clearance: () => ({ state: "clear" as const, layers: 5, doubt: null }),
+    legacyOver: () => null,
+  };
+  return { land: { ...land, ground }, work };
+};
+const checkerboard = (east: number, south: number) => 4 + ((east + south) & 1);
+
 describe("整栋落位", () => {
+  it("第四轮评审必改 3：宿主答复了没有代选位置，编辑器不再自己满场地找", () => {
+    const slab = solid(128, 1, 128);
+    // 一次占地检查最多看 128×128 列，外加出发格和近侧左角。
+    const once = 128 * 128 + 2;
+    const { land: big, work } = counted(200, checkerboard, 2 * once);
+    const session = EditorSession.field(sampleCatalog, big);
+    session.startBuilding(slab, null);
+    // 只给停下的那一处做了一次占地检查。
+    expect(work.looked).toBeLessThanOrEqual(once);
+    expect(placed(session).verdict).toEqual({ state: "unasked" });
+  });
+
+  it("第四轮评审必改 3：宿主没有代选这回事时编辑器自己找，找的工作量有上限", () => {
+    const slab = solid(128, 1, 128);
+    const once = 128 * 128 + 2;
+    // 场地中间立着一格高出来的地：每一处占地都压着它，而且要看过几千列才碰到。
+    // 不设上限的话要看三千多万格；上限以内找不到就停在眼前。
+    const post = (east: number, south: number) => (east === 100 && south === 100 ? 5 : 4);
+    const { land: big, work } = counted(200, post, FIT_CELLS + 2 * once);
+    const session = EditorSession.field(sampleCatalog, big);
+    session.startBuilding(slab);
+    expect(work.looked).toBeGreaterThan(FIT_CELLS);
+    expect(work.looked).toBeLessThanOrEqual(FIT_CELLS + 2 * once);
+    // 没找到：停在眼前，那里的占地检查照常给出问题。
+    expect(placed(session).check.issues).not.toEqual([]);
+    // 高低交错：每一处看两三格就知道不行，试满次数也只看了几万格。
+    const rough = counted(200, checkerboard, FIT_CELLS);
+    EditorSession.field(sampleCatalog, rough.land).startBuilding(slab);
+    // 这块场地上占地装得下的位置有 73×72 = 5256 处，只试前 FIT_TRIES 处。
+    // 每一处看三格（出发格两次、头一列就不一样高），最后停在眼前再看一格。
+    expect(rough.work.looked).toBe(FIT_TRIES * 3 + 1);
+    // 平地：第一处就放得下，从最北一排的最东头找起。
+    const flat = counted(200, () => 4, FIT_CELLS + 2 * once);
+    const easy = EditorSession.field(sampleCatalog, flat.land);
+    easy.startBuilding(slab);
+    expect(placed(easy)).toMatchObject({ east: 199 - 127, south: 1, check: { issues: [] } });
+    // 比看清的层数还高的建筑：一格地面都不必看就知道哪里都放不下。
+    const tall = counted(200, () => 4, FIT_CELLS + 2 * once);
+    const never = EditorSession.field(sampleCatalog, tall.land);
+    never.startBuilding(solid(1, 6, 1));
+    expect(tall.work.looked).toBeLessThanOrEqual(8);
+    expect(placed(never).check.issues).not.toEqual([]);
+  });
+
   it("导入的蓝图是计划之外的一个整体：计划、蓝图和撤销记录都不变", () => {
     const session = EditorSession.field(sampleCatalog, land);
     const before = session.exportBlueprint();

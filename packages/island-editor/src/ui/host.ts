@@ -13,7 +13,11 @@ export interface EditorHost {
 /** 施工规划算出来的计划，或者它不肯算的原因。 */
 export type PlacementAnswer = PlacementQuote | { readonly refused: string };
 
-/** 选好的一张蓝图。`at` 是施工规划给它选的初始位置（占地最西、最北一格），没有选时不给。 */
+/**
+ * 选好的一张蓝图。`at` 是施工规划给它选的初始位置（占地最西、最北一格）。
+ * 宿主让施工规划找过、但没有找到或放弃了，给 `null`：编辑器不再自己找，建筑停在眼前。
+ * 宿主没有代选位置这回事（例如浏览器里的演示页）就不给这一项：编辑器自己在工作量上限以内找。
+ */
 export interface PickedBuilding {
   readonly source: string;
   readonly at?: { readonly east: number; readonly south: number } | null;

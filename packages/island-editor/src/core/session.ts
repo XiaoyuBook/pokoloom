@@ -26,6 +26,7 @@ import {
   type PlacementCheck,
   type PlacementQuote,
   checkPlacement,
+  findPlacement,
   readBuilding,
   writePlacement,
 } from "./placement";
@@ -369,11 +370,16 @@ export class EditorSession {
   }
 
   /**
-   * 把一张蓝图当成整体放到岛上。`at` 是施工规划选的初始位置（最西、最北一格）；没有给时先停在
-   * 占地检查通过的第一处，再没有就停在眼前。无论停在哪里，都要等施工规划核对过才算可以放。
+   * 把一张蓝图当成整体放到岛上。`fit` 是施工规划选的初始位置（最西、最北一格）。
+   * - 给了位置：停在那里。
+   * - `null`：宿主让施工规划找过了，没有找到或者放弃了。编辑器不再自己找，停在眼前，由用户拖。
+   * - 不给（`undefined`）：宿主没有代选位置这回事，编辑器自己在工作量上限以内找占地检查通过的
+   *   第一处（`findPlacement`），找不到就停在眼前。
+   *
+   * 无论停在哪里，都要等施工规划核对过才算可以放。
    * 蓝图超限或规划器不收时抛出 `BuildingError`，什么都不变。
    */
-  startBuilding(source: string, fit: { readonly east: number; readonly south: number } | null = null): void {
+  startBuilding(source: string, fit?: { readonly east: number; readonly south: number } | null): void {
     const frame = this.land;
     if (!frame) throw new BuildingError("整栋落位要先打开自己的岛数据：只有自己量过的地面才能施工");
     const building = readBuilding(source);
@@ -386,7 +392,7 @@ export class EditorSession {
       seen.z - min.z + ((seen.depth - building.depth) >> 1),
     );
     const given = fit && Number.isSafeInteger(fit.east) && Number.isSafeInteger(fit.south) ? fit : null;
-    const at = given ?? firstFit(building, frame) ?? near;
+    const at = given ?? (fit === undefined ? findPlacement(building, frame.ground) : null) ?? near;
     this.#set({
       building: this.#placed(building, at.east, at.south, false),
       corner: null,
@@ -1043,24 +1049,6 @@ export class EditorSession {
 export function planOn(catalog: Catalog, { size, terrain }: Field, limits = DEFAULT_LIMITS): Plan {
   const bounds = { min: vec(0, 0, 0), size };
   return new Plan(catalog, bounds, [], terrain.origin ?? undefined, limits, terrain);
-}
-
-/**
- * 量过的场地里占地检查通过的第一处，从最北一排的最东头找起。场地太大时只找前面一部分。
- * 只在宿主没有让施工规划选位置时用；它通过的地方规划未必能搭。
- */
-function firstFit(building: Building, frame: LandFrame): { east: number; south: number } | null {
-  let tries = 4096;
-  for (const site of frame.ground.sites) {
-    for (let z = site.originZ; z < site.originZ + site.depth; z++) {
-      for (let x = site.originX; x < site.originX + site.width; x++) {
-        if (tries-- <= 0) return null;
-        const [east, south] = [site.anchorEast - x - (building.width - 1), site.anchorSouth + z];
-        if (checkPlacement(building, frame.ground, east, south).issues.length === 0) return { east, south };
-      }
-    }
-  }
-  return null;
 }
 
 /** 整个规划范围。放置、光标都以它为界，不再限在镜头附近那一块里。 */

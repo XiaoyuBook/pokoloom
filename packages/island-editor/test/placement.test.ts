@@ -52,6 +52,41 @@ function solid(w: number, h: number, d: number, edit: (json: any) => void = () =
 const kinds = (source: string, east: number, south: number): PlacementIssueKind[] =>
   checkPlacement(readBuilding(source), ground, east, south).issues.map((i) => i.kind);
 
+describe("与施工规划说法一致的细节", () => {
+  it("第四轮评审建议 2：地面量过、只有旧格式的记录盖着净空的格，只说是旧格式，不再算成没有量过", () => {
+    // 示例场地的记录里把东 -10 南 44 改成当时没看清，再加一条同范围的旧格式记录。
+    const json = JSON.parse(example("island_field_test_site.json"));
+    const site = json.sites[0];
+    const [east, south] = [-10, 44];
+    const row = site.depth - 1 - (south - (site.anchor_south + site.origin_z));
+    const column = site.anchor_east - site.origin_x - east;
+    expect(site.ground[row][column]).toBe("4");
+    site.ground[row] = `${site.ground[row].slice(0, column)}?${site.ground[row].slice(column + 1)}`;
+    const { measured: _, ground: __, ...old } = site;
+    json.sites.push({ ...old, name: "旧记录" });
+    const changed = groundOf(readPersonalIsland(JSON.stringify(json)));
+    expect(changed.at(east, south)).toEqual({ height: 4, occupied: false });
+    expect(changed.above(east, south)).toEqual({ state: "unmeasured" });
+    const { issues } = checkPlacement(readBuilding(solid(1, 1, 1)), changed, east, south);
+    expect(issues.map((i) => i.kind)).toEqual(["legacy"]);
+    expect(issues[0]).toMatchObject({ cells: [{ east, south }], message: expect.stringMatching(/「旧记录」是旧格式/) });
+    // 看清的层数写得比 Rust 一侧读得进来的还大：两边都不收。
+    const huge = structuredClone(json);
+    huge.sites[0].clear_layers = 2_147_483_648;
+    expect(() => readPersonalIsland(JSON.stringify(huge))).toThrow(/看清的层数/);
+    huge.sites[0].clear_layers = 2_147_483_647;
+    expect(() => readPersonalIsland(JSON.stringify(huge))).not.toThrow();
+    // measured、ground 写成 null 与不写一样（两边都收，Schema 也允许）。
+    const nulls = structuredClone(json);
+    Object.assign(nulls.sites[1], { measured: null, ground: null });
+    expect(readPersonalIsland(JSON.stringify(nulls)).sites[1]).toMatchObject({ measured: null, ground: null });
+    // 没有旧格式的记录盖着时，才是没有量过。
+    json.sites.pop();
+    const bare = groundOf(readPersonalIsland(JSON.stringify(json)));
+    expect(checkPlacement(readBuilding(solid(1, 1, 1)), bare, east, south).issues.map((i) => i.kind)).toEqual(["unknown"]);
+  });
+});
+
 describe("要整栋落位的蓝图", () => {
   it("示例房子：外框 5×5×5，87 块，门开在近侧", () => {
     const house = readBuilding(HOUSE);

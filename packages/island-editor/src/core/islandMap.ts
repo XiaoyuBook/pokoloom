@@ -269,7 +269,10 @@ export function readPersonalIsland(source: string): PersonalIsland {
     const numbers = [s.anchor_east, s.anchor_south, s.origin_x, s.origin_z, s.width, s.depth, s.clear_layers];
     if (typeof s.name !== "string" || !numbers.every(whole)) throw fail("场地记录");
     const [anchorEast, anchorSouth, originX, originZ, width, depth, clearLayers] = numbers as number[];
-    if (width! < 1 || depth! < 1 || clearLayers! < 0) throw fail(`场地「${s.name}」的大小或看清的层数`);
+    // 层数的上限与 Rust 一侧能读进来的（i32）相同。
+    if (width! < 1 || depth! < 1 || clearLayers! < 0 || clearLayers! > 2_147_483_647) {
+      throw fail(`场地「${s.name}」的大小或看清的层数`);
+    }
     // 宽深的上限与导入场地文件时相同；再大的记录只会让逐格的检查卡住。
     if (width! > MAX_SITE_SIDE || depth! > MAX_SITE_SIDE) {
       throw fail(`场地「${s.name}」太大（宽、深最多 ${MAX_SITE_SIDE} 格）`);

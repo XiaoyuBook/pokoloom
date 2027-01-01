@@ -97,7 +97,8 @@ export function Placing({
         // 先让施工规划看一眼：它搭不了的蓝图不必拖。
         const refused = await host.check?.(picked.source);
         if (refused) throw new Error(refused);
-        session.startBuilding(picked.source, picked.at ?? null);
+        // `at` 是 null 说明宿主找过了、没有合适的位置：照原样交给会话，它不会再自己满场地找。
+        session.startBuilding(picked.source, picked.at);
         if (picked.hint) session.notify("info", picked.hint);
         onFocusView();
       });

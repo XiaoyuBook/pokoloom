@@ -322,9 +322,57 @@ const staleReason = (name: string, count: number, at: { east: number; south: num
  * 首版朝向固定为镜头朝南：施工坐标的 x 向西、z 向南，建筑近侧左角是占地最东、最北的一格。
  */
 export function checkPlacement(building: Building, ground: Ground, east: number, south: number): PlacementCheck {
+  return inspect(building, ground, east, south, null);
+}
+
+/** 代选位置时各次占地检查加起来最多看多少格的地面。最大的蓝图有 16384 列，够完整看 16 处。 */
+export const FIT_CELLS = 262_144;
+/** 代选位置最多试多少处。 */
+export const FIT_TRIES = 4096;
+
+/**
+ * 量过的场地里占地检查通过的第一处（最西、最北一格），各场地依次从最北一排的最东头找起。
+ * 只在宿主没有让施工规划选位置时用；它通过的地方规划未必能搭。
+ *
+ * 工作量有上限（[`FIT_TRIES`]、[`FIT_CELLS`]），超过就不找了：每一处只要知道行不行，见到第一个
+ * 问题就换下一处；看清的层数不够的场地整块跳过。
+ */
+export function findPlacement(building: Building, ground: Ground): { east: number; south: number } | null {
+  const meter = { left: FIT_CELLS };
+  let tries = FIT_TRIES;
+  const needs = Math.max(building.tall, BODY_LAYERS);
+  for (const site of ground.sites) {
+    // 这块场地的净空不够：整个落在它里面的位置都不行。同时落在另一块够高的场地里的位置，轮到那一块时再看。
+    const clear = ground.clearance(site);
+    if (clear.state !== "clear" || clear.layers < needs) continue;
+    // 占地和北边的出发格都要在场地里：近侧左角只能在这个范围。
+    const last = { x: site.originX + site.width - building.width, z: site.originZ + site.depth - building.depth };
+    for (let z = site.originZ + 1; z <= last.z; z++) {
+      for (let x = site.originX; x <= last.x; x++) {
+        if (tries-- <= 0 || meter.left <= 0) return null;
+        const [east, south] = [site.anchorEast - x - (building.width - 1), site.anchorSouth + z];
+        if (inspect(building, ground, east, south, meter).issues.length === 0) return { east, south };
+      }
+    }
+  }
+  return null;
+}
+
+/**
+ * 占地检查。`meter` 不为空时只要知道行不行：见到第一个问题就返回（`issues` 不全），
+ * 每看一格地面从 `meter.left` 里扣一。
+ */
+function inspect(
+  building: Building,
+  ground: Ground,
+  east: number,
+  south: number,
+  meter: { left: number } | null,
+): PlacementCheck {
   const corner = east + building.width - 1;
   const start = { east: corner, south: south - 1 };
   const toIsland = (x: number, z: number) => ({ east: corner - x, south: south + z });
+  if (meter) meter.left--;
   const stands = ground.at(start.east, start.south);
   const whole = (kind: PlacementIssueKind, message: string, cells: PlacementIssue["cells"] = []): PlacementCheck => ({
     start,
@@ -359,13 +407,26 @@ export function checkPlacement(building: Building, ground: Ground, east: number,
     return whole("unknown", `「${first!.name}」的范围里现在没有一格可用：不是地面没有量过，就是上面看清几层没有量过`);
   }
 
+  // 净空要够施工时实际用到的高度：建筑本身，和站在地面上的角色。与哪一列无关，先看。
+  let short: PlacementIssue | null = null;
+  if (Math.max(building.tall, BODY_LAYERS) > layers) {
+    const needs = building.tall >= BODY_LAYERS ? "" : `施工时角色的身子要占地面以上 ${BODY_LAYERS} 层，`;
+    const message = `建筑高 ${building.tall} 层，${needs}「${site.name}」只看清了地面以上 ${layers} 层${doubt === null ? "" : `。${doubt}`}`;
+    short = { kind: "clearance", message, cells: [] };
+    if (meter) return { start, ground: stands?.height ?? null, issues: [short] };
+  }
+
   const found = new Map<PlacementIssueKind, { east: number; south: number }[]>();
-  const add = (kind: PlacementIssueKind, cell: { east: number; south: number }) =>
-    found.set(kind, [...(found.get(kind) ?? []), cell]);
+  const add = (kind: PlacementIssueKind, cell: { east: number; south: number }) => {
+    const cells = found.get(kind);
+    if (cells) cells.push(cell);
+    else found.set(kind, [cell]);
+  };
   let firstStale: { east: number; south: number; then: number; now: number } | null = null;
   let legacy: MeasuredSite | null = null;
   /** 地面量过、上面的净空也作数的格。用不了的记下原因。 */
   const usable = (cell: { east: number; south: number }) => {
+    if (meter) meter.left--;
     const here = ground.at(cell.east, cell.south);
     const above = ground.above(cell.east, cell.south);
     if (here && above.state === "clear") return here;
@@ -373,9 +434,13 @@ export function checkPlacement(building: Building, ground: Ground, east: number,
       firstStale ??= { ...cell, then: above.then, now: above.now };
       add("stale", cell);
     } else {
-      // 有地面读数、却只有旧格式的记录盖着：说明是旧格式。
-      if (here) legacy ??= ground.legacyOver(cell.east, cell.south);
-      add("unknown", cell);
+      // 有地面读数、却只有旧格式的记录盖着：地面是量过的，缺的是净空，说明是旧格式，
+      // 不再算进“没有量过”（与 `auto_build::placed` 的说法一致）。
+      const old = here ? ground.legacyOver(cell.east, cell.south) : null;
+      if (old) {
+        legacy ??= old;
+        add("legacy", cell);
+      } else add("unknown", cell);
     }
     return null;
   };
@@ -388,6 +453,7 @@ export function checkPlacement(building: Building, ground: Ground, east: number,
     if (usable(cell)?.occupied) add("occupied", cell);
   }
   for (const { x, z } of building.columns) {
+    if (meter && found.size > 0) break;
     const cell = toIsland(x, z);
     const here = usable(cell);
     if (!here) continue;
@@ -401,16 +467,11 @@ export function checkPlacement(building: Building, ground: Ground, east: number,
     if (cells) issues.push({ kind, message: message(cells), cells });
   };
   say("stale", (cells) => staleReason(site.name, cells.length, firstStale!));
-  if (legacy) issues.push({ kind: "legacy", message: legacyReason(legacy), cells: [] });
+  if (legacy) issues.push({ kind: "legacy", message: legacyReason(legacy), cells: found.get("legacy") ?? [] });
   say("unknown", (cells) => `${count(cells)}在自己的岛数据里没有量过`);
   say("occupied", (cells) => `${count(cells)}有东西占着`);
   say("uneven", (cells) => `${count(cells)}的地面与出发格（高 ${base}）不一样高`);
-  // 净空要够施工时实际用到的高度：建筑本身，和站在地面上的角色。
-  if (Math.max(building.tall, BODY_LAYERS) > layers) {
-    const needs = building.tall >= BODY_LAYERS ? "" : `施工时角色的身子要占地面以上 ${BODY_LAYERS} 层，`;
-    const message = `建筑高 ${building.tall} 层，${needs}「${site.name}」只看清了地面以上 ${layers} 层${doubt === null ? "" : `。${doubt}`}`;
-    issues.push({ kind: "clearance", message, cells: [] });
-  }
+  if (short) issues.push(short);
   return { start, ground: stands?.height ?? null, issues };
 }
 

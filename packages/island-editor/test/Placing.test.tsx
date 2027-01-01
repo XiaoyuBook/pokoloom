@@ -386,6 +386,27 @@ describe("整栋落位的面板", () => {
     }
   });
 
+  it("第四轮评审建议 1：选文件期间换了岛数据，照旧数据代选的位置和说明都不用", async () => {
+    let answer!: (found: { source: string; at: { east: number; south: number }; hint: string }) => void;
+    host.openBuilding.mockReturnValue(new Promise((done) => (answer = done)));
+    await click("整栋落位");
+    // 文件对话框还开着，岛数据换成了另一份。
+    await act(async () => session.setLand(readIslandMap(MINE)));
+    await act(async () => answer({ source: HOUSE, at: { east: -11, south: 45 }, hint: "照旧数据说的话" }));
+    // 不停在照旧数据选的东 -11 南 45，编辑器照现在的数据自己找；旧的说明不显示。
+    expect(session.state.building).toMatchObject({ east: -10, south: 44 });
+    expect(session.state.notice).toBeNull();
+  });
+
+  it("第四轮评审必改 3：宿主答复了没有代选位置（at 为 null），编辑器不再自己找，停在眼前", async () => {
+    host.openBuilding.mockResolvedValue({ source: HOUSE, at: null, hint: "没有代选位置，请自己拖" });
+    await click("整栋落位");
+    // 编辑器自己找的话会停在东 -10 南 44。
+    const { east, south } = session.state.building!;
+    expect([east, south]).not.toEqual([-10, 44]);
+    expect(session.state.notice).toEqual({ tone: "info", text: "没有代选位置，请自己拖" });
+  });
+
   it("宿主说没有代选位置时，把它的话告诉用户", async () => {
     host.openBuilding.mockResolvedValue({ source: HOUSE, hint: "这张蓝图较大，没有代选位置，请自己拖" });
     await click("整栋落位");
