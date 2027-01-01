@@ -4,6 +4,7 @@
 use crate::{
     cell::{Cell, Date, Reading, Surface},
     map::{IslandMap, LIMIT, Object, Pos, Site},
+    site::{Above, MAX_SITE_SIDE},
 };
 use serde::Deserialize;
 
@@ -71,8 +72,8 @@ pub fn import_field(text: &str, date: Date, manual: bool) -> Result<IslandMap, S
     let depth = raw.height.len();
     let width = raw.height.first().map_or(0, String::len);
     if width == 0
-        || width > 4096
-        || depth > 4096
+        || width > MAX_SITE_SIDE as usize
+        || depth > MAX_SITE_SIDE as usize
         || raw.surface.len() != depth
         || raw.clear_layers < 0
     {
@@ -167,70 +168,74 @@ fn to_island(site: &Site, x: i32, z: i32) -> Pos {
 
 /// 把模型里第 `index` 个场地导回场地文件。场地格式写不下的内容（矛盾格、
 /// 0–9 以外的高度、草地和泥路以外的地表）会报错，不会悄悄丢掉。
+///
+/// 场地文件里“看清的格”连带着“上面看清了 `clear_layers` 层”的意思，所以只把净空现在还作数的
+/// 格写成看清（[`IslandMap::above`]）：没有记录亲眼看过的、地面在量净空之后变了的，都照未知写，
+/// 哪怕岛模型里有它的地面读数。`clear_layers` 是写成看清的各格里最少的。
+/// 旧格式的记录不能证明净空，不导出。
 pub fn export_field(map: &IslandMap, index: usize) -> Result<String, String> {
     let site = map.sites.get(index).ok_or("没有这个场地")?;
+    let clearance = map.clearance(index)?;
+    // 这一格写成看清的话，给出高度和地表的字。
+    let shown = |x: i32, z: i32| -> Result<Option<(char, char)>, String> {
+        let p = to_island(site, x, z);
+        match map.get(p) {
+            Cell::Unseen | Cell::Unclear { .. } => Ok(None),
+            Cell::Conflict { .. } => Err(format!("场地 ({x},{z}) 前后矛盾，先裁定再导出")),
+            Cell::Seen { reading, .. } => {
+                // 写不下的读数先报错，哪怕这一格最后照未知写：不悄悄丢掉。
+                let digit = u32::try_from(reading.height)
+                    .ok()
+                    .and_then(|h| char::from_digit(h, 10));
+                let (Some(digit), Surface::Grass | Surface::Path) = (digit, reading.surface) else {
+                    return Err(format!("场地 ({x},{z}) 的读数超出场地格式能写的范围"));
+                };
+                Ok(matches!(map.above(p), Above::Clear { .. })
+                    .then(|| (digit, reading.surface.letter())))
+            }
+        }
+    };
     let (mut height, mut surface) = (Vec::new(), Vec::new());
     for row in 0..site.depth {
         let z = site.origin_z + site.depth - 1 - row;
         let (mut h, mut s) = (String::new(), String::new());
         for col in 0..site.width {
-            let x = site.origin_x + col;
-            let p = to_island(site, x, z);
-            let (a, b) = match map.get(p) {
-                Cell::Unseen | Cell::Unclear { .. } => ('?', '?'),
-                // 量场地时没看清这一格：地面后来知道了，上面看清几层仍然没量过，照未知写。
-                Cell::Seen { .. } if !map.clearance_measured(p) => ('?', '?'),
-                Cell::Seen { reading, .. } => {
-                    let digit = u32::try_from(reading.height)
-                        .ok()
-                        .and_then(|h| char::from_digit(h, 10));
-                    match (digit, reading.surface) {
-                        (Some(d), Surface::Grass | Surface::Path) => (d, reading.surface.letter()),
-                        _ => return Err(format!("场地 ({x},{z}) 的读数超出场地格式能写的范围")),
-                    }
-                }
-                Cell::Conflict { .. } => {
-                    return Err(format!("场地 ({x},{z}) 前后矛盾，先裁定再导出"));
-                }
-            };
+            let (a, b) = shown(site.origin_x + col, z)?.unwrap_or(('?', '?'));
             h.push(a);
             s.push(b);
         }
         height.push(h);
         surface.push(s);
     }
-    let in_site = |o: &&Object| {
-        let x = site.anchor_east - o.east - (o.width - 1);
-        let z = o.south - site.anchor_south;
-        x >= site.origin_x
-            && z >= site.origin_z
-            && x + o.width <= site.origin_x + site.width
-            && z + o.depth <= site.origin_z + site.depth
+    // 占用物不能压在未知的格上，也不能伸出场地。整个都在看清的格上的照原样写一条；
+    // 有一部分不在的，只把在看清的格上的那几格各写一条，读回来才不矛盾。
+    let known = |x: i32, z: i32| {
+        (site.origin_x..site.origin_x + site.width).contains(&x)
+            && (site.origin_z..site.origin_z + site.depth).contains(&z)
+            && matches!(shown(x, z), Ok(Some(_)))
     };
-    // 整个落在照未知写的格子上的东西不写：场地文件里占用物不能压在未知的格上。
-    let unknown = |o: &&Object| {
-        (0..o.width).all(|dx| {
-            (0..o.depth).all(|dz| {
-                let p = Pos::new(o.east + dx, o.south + dz);
-                map.get(p).reading().is_none() || !map.clearance_measured(p)
-            })
-        })
-    };
-    let obstacles = map
-        .objects
-        .iter()
-        .filter(in_site)
-        .filter(|o| !unknown(o))
-        .map(|o| {
-            serde_json::json!({
-                "name": o.name,
-                "x": site.anchor_east - o.east - (o.width - 1),
-                "z": o.south - site.anchor_south,
-                "width": o.width,
-                "depth": o.depth,
-            })
-        })
-        .collect::<Vec<_>>();
+    let mut obstacles = Vec::new();
+    for o in &map.objects {
+        // 场地的 x 向西增大：东西方向最小的 x 是物件最东一格。
+        let (x, z) = (
+            site.anchor_east - o.east - (o.width - 1),
+            o.south - site.anchor_south,
+        );
+        let cells: Vec<(i32, i32)> = (0..o.width.max(0))
+            .flat_map(|dx| (0..o.depth.max(0)).map(move |dz| (x + dx, z + dz)))
+            .collect();
+        let on: Vec<(i32, i32)> = cells
+            .iter()
+            .copied()
+            .filter(|&(x, z)| known(x, z))
+            .collect();
+        let entry = |x: i32, z: i32, width: i32, depth: i32| serde_json::json!({ "name": o.name, "x": x, "z": z, "width": width, "depth": depth });
+        if on.len() == cells.len() {
+            obstacles.push(entry(x, z, o.width, o.depth));
+        } else {
+            obstacles.extend(on.into_iter().map(|(x, z)| entry(x, z, 1, 1)));
+        }
+    }
     let mut anchor = serde_json::json!({
         "name": site.anchor_name, "east": site.anchor_east, "south": site.anchor_south,
     });
@@ -243,8 +248,7 @@ pub fn export_field(map: &IslandMap, index: usize) -> Result<String, String> {
         "name": site.name,
         "anchor": anchor,
         "origin": { "x": site.origin_x, "z": site.origin_z },
-        // 只写现在还作数的净空：重测过的听新的，说法不一的按最少的，地面变了的报错。
-        "clear_layers": map.clearance(index)?.layers,
+        "clear_layers": clearance.layers,
         "height": height,
         "surface": surface,
         "obstacles": obstacles,

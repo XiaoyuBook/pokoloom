@@ -1,0 +1,7 @@
+# Seeds for failure cases proptest has generated in the past. It is
+# automatically read and these particular cases re-run before any
+# novel cases are generated.
+#
+# It is recommended to check this file in to source control so that
+# everyone who runs the test benefits from these saved cases.
+cc 353f5d8fc4e0daa320edf8aea394b8b99a722fa81004fd454c2954a844b426cf # shrinks to sites = [(Site { name: "甲", anchor_name: "示例锚点", anchor_east: 6, anchor_south: 2, anchor_note: None, origin_x: 0, origin_z: 0, width: 2, depth: 2, clear_layers: 0, measured: None, ground: Some(["?3", "??"]) }, 0), (Site { name: "甲", anchor_name: "示例锚点", anchor_east: 6, anchor_south: 1, anchor_note: None, origin_x: 0, origin_z: 0, width: 4, depth: 3, clear_layers: 0, measured: None, ground: Some(["?5??", "????", "????"]) }, 0)], ground = [None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, None, Some(4), None, None, None, None, None, None], order = [0, 1, 2, 0, 1, 2, 2, 1, 0]

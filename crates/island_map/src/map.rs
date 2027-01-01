@@ -49,58 +49,6 @@ pub struct Site {
     pub ground: Option<Vec<String>>,
 }
 
-/// 盖着同一格的几条记录里说了算的：都写了日期就只听最新的，否则分不出新旧，全都算上。
-/// 第二项是它们是不是都写了日期。
-fn governing<'a>(over: impl Iterator<Item = &'a Site>) -> (Vec<&'a Site>, bool) {
-    let mut over: Vec<&Site> = over.collect();
-    let dated = over.iter().all(|t| t.measured.is_some());
-    if dated {
-        let newest = over.iter().map(|t| t.measured).max().flatten();
-        over.retain(|t| t.measured == newest);
-    }
-    (over, dated)
-}
-
-/// 一块场地现在还作数的净空。
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct Clearance {
-    /// 这块场地上每一格现在作数的层数里最少的。
-    pub layers: i32,
-    /// 几条记录说法不一、又分不出该信哪条时，这里说明为什么按最少的算。
-    pub doubt: Option<String>,
-}
-
-impl Site {
-    /// 岛上占的范围：最西、最东、最北、最南。
-    fn reach(&self) -> [i64; 4] {
-        let east = i64::from(self.anchor_east) - i64::from(self.origin_x);
-        let north = i64::from(self.anchor_south) + i64::from(self.origin_z);
-        [
-            east - i64::from(self.width) + 1,
-            east,
-            north,
-            north + i64::from(self.depth) - 1,
-        ]
-    }
-    fn covers(&self, p: Pos) -> bool {
-        let [west, east, north, south] = self.reach();
-        (west..=east).contains(&i64::from(p.east)) && (north..=south).contains(&i64::from(p.south))
-    }
-    /// 量的时候这一格的地面高度。没有记、或当时没看清时为 `None`。
-    fn ground_at(&self, p: Pos) -> Option<i16> {
-        let [_, east, north, _] = self.reach();
-        let (column, z) = (east - i64::from(p.east), i64::from(p.south) - north);
-        let row = i64::from(self.depth) - 1 - z;
-        let digit = *self
-            .ground
-            .as_ref()?
-            .get(usize::try_from(row).ok()?)?
-            .as_bytes()
-            .get(usize::try_from(column).ok()?)?;
-        digit.is_ascii_digit().then(|| i16::from(digit - b'0'))
-    }
-}
-
 /// 占着地面、叫得出名字的东西。只作备注；格子是否被占以格子数据为准。
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -150,6 +98,8 @@ pub struct MergeReport {
     pub manual_disagreed: Vec<Pos>,
     /// 采用了对方的人工改正。
     pub manual_taken: usize,
+    /// 对方的场地记录里大小不对、没有收下的条数。
+    pub sites_refused: usize,
 }
 
 /// 覆盖情况。
@@ -434,90 +384,14 @@ impl IslandMap {
                 }
             }
         }
-        for s in &other.sites {
-            // 同一块地重测过：两边都写了日期时只留新的，不把旧的净空留下来和新的地面配对。
-            let same = self.sites.iter().position(|t| t.reach() == s.reach());
-            match same.map(|i| (i, self.sites[i].measured, s.measured)) {
-                Some((i, Some(mine), Some(theirs))) if theirs > mine => self.sites[i] = s.clone(),
-                Some((_, Some(mine), Some(theirs))) if theirs < mine => {}
-                _ if self.sites.contains(s) => {}
-                _ => self.sites.push(s.clone()),
-            }
-        }
+        // 场地记录的合并与先后顺序无关，见 `site.rs`。
+        report.sites_refused = self.settle_sites(&other.sites);
         for o in &other.objects {
             if !self.objects.contains(o) {
                 self.objects.push(o.clone());
             }
         }
         report
-    }
-
-    /// 第 `index` 条场地记录现在还作数的净空：它范围里每一格作数的层数中最少的。
-    ///
-    /// 一格上有几条记录时：都写了日期就听最新的；有没写日期的、说法又不一样，就分不出新旧，
-    /// 按最少的算并说明。量的时候记下的地面高度与现在不同的格，净空不再作数，报错要求重测：
-    /// 不把没量过的空间当成净空。
-    pub fn clearance(&self, index: usize) -> Result<Clearance, String> {
-        let site = self.sites.get(index).ok_or("没有这个场地")?;
-        let [west, east, north, south] = site.reach();
-        let near: Vec<&Site> = self
-            .sites
-            .iter()
-            .filter(|t| {
-                let [w, e, n, s] = t.reach();
-                w <= east && e >= west && n <= south && s >= north
-            })
-            .collect();
-        let (mut layers, mut doubt) = (site.clear_layers, None);
-        for south in north..=south {
-            for east in west..=east {
-                // 范围在读入时已限界。
-                let p = Pos::new(east as i32, south as i32);
-                let (over, dated) = governing(near.iter().copied().filter(|t| t.covers(p)));
-                let least = over.iter().map(|t| t.clear_layers).min().unwrap_or(0);
-                if over.iter().any(|t| t.clear_layers != least) {
-                    doubt.get_or_insert_with(|| {
-                        let said: Vec<String> =
-                            over.iter().map(|t| t.clear_layers.to_string()).collect();
-                        let why = if dated {
-                            "是同一天量的"
-                        } else {
-                            "有的没写测量日期，分不出新旧"
-                        };
-                        format!(
-                            "「{}」这块地有几条场地记录，看清的层数说法不一（{} 层），{why}，\
-                             只能按最少的 {least} 层算；请重新量一次",
-                            site.name,
-                            said.join("、"),
-                        )
-                    });
-                }
-                layers = layers.min(least);
-                let Some(now) = self.get(p).reading().map(|r| r.height) else {
-                    continue;
-                };
-                if let Some(then) = over
-                    .iter()
-                    .find_map(|t| t.ground_at(p).filter(|g| *g != now))
-                {
-                    return Err(format!(
-                        "「{}」里东 {} 南 {} 的地面在量净空之后变了（量的时候高 {then}，现在高 {now}），\
-                         上面看清了几层不再作数，请重新量这块场地",
-                        site.name, p.east, p.south
-                    ));
-                }
-            }
-        }
-        Ok(Clearance { layers, doubt })
-    }
-
-    /// 这一格上面看清几层有没有量过：说了算的场地记录里，至少有一条在量的时候看清了这一格。
-    /// 量场地时没看清的格，后来即使别处补了它的地面读数，上面仍然没有量过。
-    /// 没记下当时地面的旧记录分不出来，算量过。场地以外的格都没量过。
-    pub fn clearance_measured(&self, p: Pos) -> bool {
-        let (over, _) = governing(self.sites.iter().filter(|t| t.covers(p)));
-        over.iter()
-            .any(|t| t.ground.is_none() || t.ground_at(p).is_some())
     }
 
     /// 所有不是 `Unseen` 的格，按块、再按行列的固定顺序。
