@@ -28,7 +28,7 @@ export const SCENES = {
   village: "有建筑",
   site: "有现场核对结果（模拟）",
   field: "施工场地（实地量出）",
-  placing: "施工场地的岛模型（可整栋落位）",
+  placing: "施工场地的岛模型（可试整栋拖动）",
   local: "本机的默认岛＋我的数据",
   preset: "只有默认岛（模拟）",
   layers: "默认岛＋我的数据（模拟）",
@@ -46,7 +46,8 @@ export function buildScene(name: SceneName, catalog: Catalog, local: LocalData |
   if (name === "stress") return stress(catalog);
   if (name === "island") return EditorSession.island(catalog);
   if (name === "field") return EditorSession.field(catalog, readField(fieldFile));
-  // 示例场地转成的岛模型：带着量过的场地，可以选 examples/blueprint_house_5x5x5.json 试整栋落位。
+  // 示例场地转成的岛模型：带着量过的场地，可以选 examples/blueprint_house_5x5x5.json 试整栋拖动和占地检查。
+  // 演示页没有施工规划可问，确认不了。
   if (name === "placing") return EditorSession.field(catalog, readIslandMap(placedFile));
   if (name === "preset" || name === "layers") {
     const { preset, mine } = demoLayers(scanFile);

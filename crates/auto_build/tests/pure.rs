@@ -59,3 +59,25 @@ fn the_pure_modules_touch_nothing_outside_memory() {
         }
     }
 }
+
+/// 说明文件的“组成”表要列出每一个公开模块，也不能再说桌面软件没有接入。
+#[test]
+fn the_readme_lists_every_public_module() {
+    let readme = include_str!("../README.md");
+    let modules: Vec<&str> = LIB
+        .lines()
+        .filter_map(|line| line.strip_prefix("pub mod "))
+        .map(|name| name.trim_end_matches(';'))
+        // 命令行入口不是一个可以单独引用的部件。
+        .filter(|name| *name != "cli")
+        .collect();
+    assert!(modules.len() >= 11, "{modules:?}");
+    for name in modules {
+        assert!(
+            readme.contains(&format!("| `{name}` |")),
+            "组成表里没有 {name}"
+        );
+    }
+    assert!(!readme.contains("尚未接入沙盘与桌面界面"));
+    assert!(readme.contains("桌面软件只用其中的纯计算"));
+}
