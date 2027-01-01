@@ -11,12 +11,26 @@ import {
   readPersonalIsland,
   writePlacement,
 } from "../src/core";
+import blueprints from "./fixtures/placement-blueprints.json";
 import table from "./fixtures/placement-cases.json";
+import sweep from "./fixtures/placement-sweep.json";
 
 const example = (name: string) => readFileSync(new URL(`../../../examples/${name}`, import.meta.url), "utf8");
 const HOUSE = example("blueprint_house_5x5x5.json");
 const mine = readPersonalIsland(example("island_field_test_site.json"));
 const ground = groundOf(mine);
+/** 原创的小场地，见 fixtures/placement-field-step.json：场地 (2, 1) 高一层，(6, -1) 没量过，(5, 2) 有木桩。 */
+const STEP = readFileSync(new URL("./fixtures/placement-island-step.json", import.meta.url), "utf8");
+const step = groundOf(readPersonalIsland(STEP));
+/** 外框与各块填充都自己给的砖块蓝图。 */
+function bricks(size: [number, number, number], fills: [[number, number, number], [number, number, number]][]): string {
+  return solid(...size, (json) => {
+    json.fills = fills.map(([[x, y, z], [w, h, d]]) => ({
+      ...json.fills[0],
+      bounds: { min: { width_x: x, height_y: y, depth_z: z }, size: { width_x: w, height_y: h, depth_z: d } },
+    }));
+  });
+}
 
 /** 宽、高、深的实心砖块；`edit` 再改。 */
 function solid(w: number, h: number, d: number, edit: (json: any) => void = () => {}): string {
@@ -213,5 +227,136 @@ describe("落位文件", () => {
     expect(() => readPersonalIsland(JSON.stringify(json))).toThrow(/看清的层数/);
     json.sites[0].clear_layers = "5";
     expect(() => readPersonalIsland(JSON.stringify(json))).toThrow(/场地记录/);
+  });
+});
+
+describe("评审后补的反例与边界", () => {
+  const on = (source: string, east: number, south: number) => checkPlacement(readBuilding(source), step, east, south);
+
+  it("必改 3：与施工规划共用的一张蓝图表，收不收每一条都一样", () => {
+    expect(blueprints.cases.length).toBeGreaterThanOrEqual(25);
+    for (const c of blueprints.cases) {
+      let accepted = true;
+      try {
+        readBuilding(JSON.stringify(c.blueprint));
+      } catch (cause) {
+        expect(cause, c.name).toBeInstanceOf(Error);
+        accepted = false;
+      }
+      expect(accepted, c.name).toBe(c.accept);
+    }
+  });
+
+  it("必改 3：一层分成不相连的几块、上层没有压在下层上的，说得出是哪一层", () => {
+    expect(() => readBuilding(bricks([3, 1, 1], [[[0, 0, 0], [1, 1, 1]], [[2, 0, 0], [1, 1, 1]]]))).toThrow(
+      /第 1 层分成了不相连的几块/,
+    );
+    expect(() => readBuilding(bricks([2, 2, 1], [[[0, 0, 0], [1, 1, 1]], [[1, 1, 0], [1, 1, 1]]]))).toThrow(
+      /第 2 层没有方块压在下一层上/,
+    );
+  });
+
+  it("必改 2：同一块地记了几条场地记录时，用看清层数最多的一条", () => {
+    const house = readBuilding(HOUSE);
+    const recorded = (layers: number[]) => {
+      const json = JSON.parse(example("island_field_test_site.json"));
+      json.sites = layers.map((n) => ({ ...json.sites[0], clear_layers: n }));
+      return groundOf(readPersonalIsland(JSON.stringify(json)));
+    };
+    for (const layers of [[3, 5], [5, 3], [3, 4, 5, 2]]) {
+      expect(checkPlacement(house, recorded(layers), -11, 46).issues, `${layers}`).toEqual([]);
+    }
+    expect(checkPlacement(house, recorded([3, 4, 2]), -11, 46).issues).toEqual([
+      { kind: "clearance", message: "建筑高 5 层，「施工场地」只看清了地面以上 4 层", cells: [] },
+    ]);
+  });
+
+  it("必改 4：近侧左角那一列没有方块时，只要求它量过、空着，不要求一样高", () => {
+    // 外框 2×1×2，只有西边一列有砖。近侧左角落在高一层的东 18 南 11 上。
+    const strip = bricks([2, 1, 2], [[[1, 0, 0], [1, 1, 2]]]);
+    expect(on(strip, 17, 11)).toEqual({ start: { east: 18, south: 10 }, ground: 4, issues: [] });
+    // 有砖的一列压到那一格，仍然不行。
+    expect(on(strip, 18, 11).issues).toEqual([
+      { kind: "uneven", message: "1 格的地面与出发格（高 4）不一样高", cells: [{ east: 18, south: 11 }] },
+    ]);
+    // 一列两格深、只有远处一格有砖：近侧左角落在没量过的东 14 南 9、木桩所在的东 15 南 12。
+    const far = bricks([1, 1, 2], [[[0, 0, 0], [1, 1, 1]]]);
+    expect(on(far, 14, 9).issues).toEqual([
+      { kind: "unknown", message: "1 格在自己的岛数据里没有量过", cells: [{ east: 14, south: 9 }] },
+    ]);
+    expect(on(far, 15, 12).issues).toEqual([
+      { kind: "occupied", message: "1 格有东西占着", cells: [{ east: 15, south: 12 }] },
+    ]);
+  });
+
+  it("必改 1：每一个整格落点，占地检查与施工规划的结论对得上", () => {
+    const house = readBuilding(HOUSE);
+    const kindOf = { s: "no_site", u: "unknown", t: "occupied", h: "uneven", c: "clearance" } as const;
+    const clean: string[] = [];
+    let spots = 0;
+    sweep.rows.forEach((row, r) => {
+      [...row].forEach((verdict, i) => {
+        const [east, south] = [sweep.west + i, sweep.north + r];
+        const found = checkPlacement(house, ground, east, south).issues.map((issue) => issue.kind);
+        spots++;
+        // 规划能出计划的地方，占地检查不能拦；规划因为占地拒绝的，占地检查要说出同一个原因。
+        if (verdict === "o" || verdict === "p") expect(found, `东 ${east} 南 ${south}`).toEqual([]);
+        else expect(found, `东 ${east} 南 ${south}`).toContain(kindOf[verdict as keyof typeof kindOf]);
+        if (found.length === 0) clean.push(`${east},${south}:${verdict}`);
+      });
+    });
+    expect(spots).toBe(26 * 20);
+    // 占地没问题的九处里，有四处飘浮施工够不到：这只有规划判得出，所以界面不能凭占地检查就说可以放。
+    expect(clean).toEqual([
+      "-12,44:p",
+      "-11,44:p",
+      "-10,44:p",
+      "-12,45:o",
+      "-11,45:o",
+      "-12,46:o",
+      "-11,46:o",
+      "-14,48:p",
+      "-14,49:o",
+    ]);
+  });
+
+  it("建议 2：东西是翻过来的，施工的 x = 0 在最东边", () => {
+    // 一排三格宽，只有施工 x = 0 的一格有砖：它在占地最东一格。
+    const east = bricks([3, 1, 1], [[[0, 0, 0], [1, 1, 1]]]);
+    const pair = bricks([2, 1, 1], [[[0, 0, 0], [1, 1, 1]]]);
+    expect(on(pair, 14, 12).issues).toEqual([
+      { kind: "occupied", message: "1 格有东西占着", cells: [{ east: 15, south: 12 }] },
+    ]);
+    expect(on(east, 16, 11).issues).toEqual([
+      { kind: "uneven", message: "1 格的地面与出发格（高 4）不一样高", cells: [{ east: 18, south: 11 }] },
+    ]);
+    expect(on(east, 15, 11).issues).toEqual([]);
+    // 只有施工 x = 2 的一格有砖：它在占地最西一格。
+    const west = bricks([3, 1, 1], [[[2, 0, 0], [1, 1, 1]]]);
+    expect(on(west, 18, 11).issues).toEqual([
+      { kind: "uneven", message: "1 格的地面与出发格（高 4）不一样高", cells: [{ east: 18, south: 11 }] },
+    ]);
+    expect(on(west, 17, 11).issues).toEqual([]);
+    expect(on(west, 16, 11).issues).toEqual([]);
+    // 蓝图的 z 朝近处：只有蓝图 z = 0 有砖的两格深，砖在南边一格。
+    const far = bricks([1, 1, 2], [[[0, 0, 0], [1, 1, 1]]]);
+    expect(on(far, 18, 10).issues.map((issue) => issue.cells)).toEqual([[{ east: 18, south: 11 }]]);
+    expect(on(far, 18, 9).issues).toEqual([]);
+  });
+
+  it("建议 2：场地四边各差一格的位置。场地东 14 到 22、南 7 到 14", () => {
+    const block = (w: number, d: number) => solid(w, 1, d);
+    const kindsAt = (source: string, east: number, south: number) => on(source, east, south).issues.map((i) => i.kind);
+    // 北边：出发格正好在最北一排可以，再往北一格，占地还在场地里、出发格出去了。
+    expect(on(block(1, 1), 18, 8)).toEqual({ start: { east: 18, south: 7 }, ground: 4, issues: [] });
+    expect(kindsAt(block(1, 1), 18, 7)).toEqual(["no_site"]);
+    // 南边：两排深的，南边一排正好在最南一排可以，再往南一格就出去了。
+    expect(kindsAt(block(1, 2), 18, 13)).toEqual([]);
+    expect(kindsAt(block(1, 2), 18, 14)).toEqual(["no_site"]);
+    // 东边和西边。
+    expect(kindsAt(block(1, 1), 22, 12)).toEqual([]);
+    expect(kindsAt(block(1, 1), 23, 12)).toEqual(["no_site"]);
+    expect(kindsAt(block(2, 1), 14, 10)).toEqual([]);
+    expect(kindsAt(block(2, 1), 13, 10)).toEqual(["no_site"]);
   });
 });

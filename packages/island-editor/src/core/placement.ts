@@ -37,7 +37,8 @@ export interface Building {
 
 /**
  * 读一张要整栋落位的蓝图。超过施工上限、含有规划器不收的内容或形状的，这里就拒绝。
- * 规则照 `Structure::cells_of` 和 `fly-plan` 的预算；一层里分成不相连几块的要等施工规划核对才知道。
+ * 规则照 `quote::blueprint`、`Structure::cells_of` 与 `Structure::new`，两边照同一张表
+ * （test/fixtures/placement-blueprints.json）对过，同一份蓝图收不收必须一样。
  */
 export function readBuilding(source: string): Building {
   const blueprint = parseBlueprint(source);
@@ -76,8 +77,26 @@ export function readBuilding(source: string): Building {
     columns.set(z * width + x, { x, z });
   }
   const tall = Math.max(...layers) + 1;
+  // 与 `Structure::new` 相同：每层都要有方块、连成一片（只算边挨着边），并且至少一块压在下一层上。
+  const at = (x: number, y: number, z: number) =>
+    x >= 0 && x < width && z >= 0 && z < depth && cells.has((y * depth + z) * width + x);
   for (let y = 0; y < tall; y++) {
     if (!layers.has(y)) throw new BuildingError(`第 ${y + 1} 层没有方块，上面的一层悬空了`);
+    const layer = [...columns.values()].filter((c) => at(c.x, y, c.z));
+    if (y > 0 && !layer.some((c) => at(c.x, y - 1, c.z))) {
+      throw new BuildingError(`第 ${y + 1} 层没有方块压在下一层上`);
+    }
+    const seen = new Set([layer[0]!.z * width + layer[0]!.x]);
+    const edge = [layer[0]!];
+    for (let from = edge.pop(); from; from = edge.pop()) {
+      for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]] as const) {
+        const [x, z] = [from.x + dx, from.z + dz];
+        if (!at(x, y, z) || seen.has(z * width + x)) continue;
+        seen.add(z * width + x);
+        edge.push({ x, z });
+      }
+    }
+    if (seen.size < layer.length) throw new BuildingError(`第 ${y + 1} 层分成了不相连的几块`);
   }
   return { source, width, height, depth, blocks: cells.size, tall, columns: [...columns.values()], boxes };
 }
@@ -145,18 +164,26 @@ export interface PlacementCheck {
 
 /**
  * 把建筑放在以 `(east, south)` 为最西、最北一格的地方，看占地能不能用。
+ *
+ * 这只是必要条件，用来在拖动时立刻标出问题：占地没问题的地方，飘浮施工在占地外悬停的位置
+ * 仍可能被障碍或没量过的格挡住，那只有施工规划判得出。“可以放”以施工规划的答复为准
+ * （见 `EditorSession.judgeBuilding`），不以这里为准。
+ * 外框里没有方块的列（围院中间）不要求空着，规划会绕开其中的障碍。
  * 首版朝向固定为镜头朝南：施工坐标的 x 向西、z 向南，建筑近侧左角是占地最东、最北的一格。
  */
 export function checkPlacement(building: Building, ground: Ground, east: number, south: number): PlacementCheck {
   const corner = east + building.width - 1;
   const start = { east: corner, south: south - 1 };
   const toIsland = (x: number, z: number) => ({ east: corner - x, south: south + z });
-  const site = ground.sites.find((s) => {
-    const [x, z] = [s.anchorEast - corner, south - s.anchorSouth];
-    const within = (a: number, b: number) =>
-      a >= s.originX && a < s.originX + s.width && b >= s.originZ && b < s.originZ + s.depth;
-    return within(x, z - 1) && within(x + building.width - 1, z + building.depth - 1);
-  });
+  // 同一块地量过几次、记录重叠时，用看清层数最多的一条。
+  const site = ground.sites
+    .filter((s) => {
+      const [x, z] = [s.anchorEast - corner, south - s.anchorSouth];
+      const within = (a: number, b: number) =>
+        a >= s.originX && a < s.originX + s.width && b >= s.originZ && b < s.originZ + s.depth;
+      return within(x, z - 1) && within(x + building.width - 1, z + building.depth - 1);
+    })
+    .reduce<MeasuredSite | null>((best, s) => (best && best.clearLayers >= s.clearLayers ? best : s), null);
   if (!site) {
     const message = "这块地（连同北边的出发格）不在量过的场地里，地面以上看清了几层不知道";
     return { start, ground: null, issues: [{ kind: "no_site", message, cells: [] }] };
@@ -168,11 +195,14 @@ export function checkPlacement(building: Building, ground: Ground, east: number,
   const base = stands && !stands.occupied ? stands.height : null;
   if (!stands) add("unknown", start);
   else if (stands.occupied) add("occupied", start);
-  // 近侧左角那一列即使没有方块也要能用，施工规划以它定位。
-  const columns = building.columns.some((c) => c.x === 0 && c.z === 0)
-    ? building.columns
-    : [{ x: 0, z: 0 }, ...building.columns];
-  for (const { x, z } of columns) {
+  // 近侧左角那一列即使没有方块也要量过、空着（施工规划以它定位），但不要求一样高，与 `Field::lay` 相同。
+  if (!building.columns.some((c) => c.x === 0 && c.z === 0)) {
+    const cell = toIsland(0, 0);
+    const here = ground.at(cell.east, cell.south);
+    if (!here) add("unknown", cell);
+    else if (here.occupied) add("occupied", cell);
+  }
+  for (const { x, z } of building.columns) {
     const cell = toIsland(x, z);
     const here = ground.at(cell.east, cell.south);
     if (!here) add("unknown", cell);
