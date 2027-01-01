@@ -6,7 +6,7 @@ use crate::{
     plan::Column,
     quote::{self, Quote},
 };
-use island_map::Island;
+use island_map::{Island, Pos, Site};
 use serde::Deserialize;
 use serde_json::value::RawValue;
 
@@ -132,7 +132,7 @@ pub fn convert(placement: &Placement, island: &Island) -> Result<Converted, Stri
         ));
     };
     let start = (at.0, at.1 - 1);
-    let there = island_map::Pos::new(site.anchor_east - start.0, site.anchor_south + start.1);
+    let there = Pos::new(site.anchor_east - start.0, site.anchor_south + start.1);
     let stands = island.verified(there).ok_or_else(|| {
         format!(
             "出发格（东 {} 南 {}）在自己的岛数据里没有量过",
@@ -146,12 +146,49 @@ pub fn convert(placement: &Placement, island: &Island) -> Result<Converted, Stri
             there.east, there.south, stands.height
         ));
     }
+    let field = island_map::export_field(&island.mine, index)?;
+    unnamed_obstacle(island, site, &field)?;
     Ok(Converted {
         blueprint: placement.blueprint.clone(),
-        field: island_map::export_field(&island.mine, index)?,
+        field,
         at,
         start,
     })
+}
+
+/// 场地文件里的占用物只从岛模型的 `objects` 写出来，格子读数里的“被占”它不看。
+/// 读数说被占、`objects` 里却没有盖住它的格，导出后会被当成空地飞过去，所以这样的场地不出计划。
+fn unnamed_obstacle(island: &Island, site: &Site, field: &str) -> Result<(), String> {
+    #[derive(Deserialize)]
+    struct Exported {
+        obstacles: Vec<Obstacle>,
+    }
+    #[derive(Deserialize)]
+    struct Obstacle {
+        x: i32,
+        z: i32,
+        width: i32,
+        depth: i32,
+    }
+    let Exported { obstacles } = serde_json::from_str(field).map_err(|e| e.to_string())?;
+    for z in site.origin_z..site.origin_z + site.depth {
+        for x in site.origin_x..site.origin_x + site.width {
+            let p = Pos::new(site.anchor_east - x, site.anchor_south + z);
+            let named = || {
+                obstacles
+                    .iter()
+                    .any(|o| (o.x..o.x + o.width).contains(&x) && (o.z..o.z + o.depth).contains(&z))
+            };
+            if island.verified(p).is_some_and(|r| r.occupied) && !named() {
+                return Err(format!(
+                    "东 {} 南 {} 有东西占着，但岛模型里没有记下它是什么，导不进场地文件；\
+                     先在岛模型的 objects 里补上这件东西",
+                    p.east, p.south
+                ));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// 换算好的落位交给现有的场地检查与飘浮规划。

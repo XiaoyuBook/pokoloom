@@ -79,9 +79,20 @@ pokoloom-build fly-plan --blueprint examples/blueprint_house_5x5x5.json \
 - 平移核对也用上场地高低：低处的水面、台阶按量到的高度算，没量过的背景不算数；判不出时再当平地看。
 - 只避让，不核对现场：文件记的是量的那一刻，角色站的格子也要人先确认。
 
+不想手填坐标时，在岛编辑器里把蓝图整栋拖到岛上，导出[落位文件](../../docs/placement-schema.md)，再交给 `place`。它把落位换算成上面这样的场地文件与 `--at`、`--start`，打印的几行与对应的 `fly-plan` 逐字相同：
+
+```text
+pokoloom-build place --placement examples/placement_house_on_test_site.json \
+  --island examples/island_field_test_site.json [--steps] [--out 目录]
+```
+
+`fly-plan` 与 `place` 打印每一遍的步数、方块数、预计用时和预计能量；能量按[实机基础数据](../../docs/hardware-measurements.md#能量)的估算式算，超过 100% 就是一次做不完。
+
+桌面软件也用这套规划给落位出计划。它引用本 crate 时关掉 `device` 特性，只编进 `plan`、`air`、`field`、`quote`、`placed` 这几个纯计算的模块；连串口、读画面、录像和命令行都在这个特性后面。
+
 ## 离线标定与使用
 
-先用 `plan` 或 `fly-plan --steps` 检查计划。此类命令以及 `learn`、`probe` 不开设备。截图和本地模板只存在已忽略目录，不能提交。样例路径均相对仓库根目录。
+先用 `plan` 或 `fly-plan --steps` 检查计划。此类命令以及 `place`、`learn`、`probe` 不开设备。截图和本地模板只存在已忽略目录，不能提交。样例路径均相对仓库根目录。
 
 ```powershell
 pokoloom-build plan --blueprint examples/blueprint_house_5x5x5.json

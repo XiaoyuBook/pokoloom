@@ -344,3 +344,25 @@ fn the_house_has_the_cells_fly_plan_builds() {
     let s = quote::structure(&quote::blueprint(HOUSE).unwrap(), None).unwrap();
     assert_eq!(s.cells(), &cells);
 }
+
+/// 场地文件里的占用物只能从 `objects` 写出来。读数说被占、却没记下是什么的格，导出来会变成
+/// 空地：这样的场地不能拿去规划，哪怕那一格不在占地里（飞过去的路上可能经过）。
+#[test]
+fn an_occupied_cell_nobody_named_is_never_planned_through() {
+    let mut map = IslandMap::from_json(MINE).unwrap();
+    // 场地 (6, 6)，房子以外的一格空地。
+    let p = Pos::new(-13, 52);
+    let taken = Reading {
+        height: 4,
+        surface: Surface::Grass,
+        occupied: true,
+    };
+    assert!(map.record_work(p, taken, Date::new(2026, 12, 30).unwrap()));
+    let island = Island::new(BaseIsland::default(), map);
+    assert!(island.verified(p).unwrap().occupied);
+    let why = planned(PLACED, &island).unwrap_err();
+    assert!(
+        why.contains("东 -13 南 52") && why.contains("占着"),
+        "{why}"
+    );
+}
