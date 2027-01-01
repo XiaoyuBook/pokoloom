@@ -100,6 +100,6 @@ cargo run -p island_map -- stats 合并后.json
 
 ## 尚未包含
 
-- 地面以上各层是否空着（场地文件的 `clear_layers` 只随 `sites` 保留，没有逐格记录）。
+- 地面以上各层是否空着（场地文件的 `clear_layers` 只随 `sites` 保留，没有逐格记录）。[整栋落位](placement-schema.md)因此只能落在 `sites` 记下的场地里。
 - 一格有不止一个地面（山洞、桥下）。以后怎样加而不影响旧文件，见[默认岛格式](default-island.md#以后加层)。
 - 占用物的种类与高度。
