@@ -12,6 +12,7 @@ import {
   writePlacement,
 } from "../src/core";
 import blueprints from "./fixtures/placement-blueprints.json";
+import clearance from "./fixtures/placement-clearance.json";
 import table from "./fixtures/placement-cases.json";
 import sweep from "./fixtures/placement-sweep.json";
 import stepSweep from "./fixtures/placement-sweep-step.json";
@@ -235,7 +236,7 @@ describe("落位文件", () => {
         ground: JSON.parse(example("field_test_site.json")).height,
       },
     ]);
-    expect(ground.clearance(mine.sites[0]!)).toEqual({ layers: 5, doubt: null, stale: [] });
+    expect(ground.clearance(mine.sites[0]!)).toEqual({ state: "clear", layers: 5, doubt: null });
     json.sites[0].clear_layers = -1;
     expect(() => readPersonalIsland(JSON.stringify(json))).toThrow(/看清的层数/);
     json.sites[0].clear_layers = "5";
@@ -280,13 +281,13 @@ describe("评审后补的反例与边界", () => {
     );
   });
 
-  /** 示例岛上同一块场地记了几条：各自看清的层数和哪一天量的（旧文件没有日期，也没有记地面）。 */
+  /** 示例岛上同一块场地记了几条：各自看清的层数和哪一天量的。没写日期的仍记着当时的地面，只是比不了新旧。 */
   const recorded = (records: [number, number | null][], edit: (json: any) => void = () => {}) => {
     const json = JSON.parse(example("island_field_test_site.json"));
     json.sites = records.map(([layers, day]) => {
-      const { measured: _, ground: __, ...old } = json.sites[0];
+      const { measured: _, ...undated } = json.sites[0];
       return day === null
-        ? { ...old, clear_layers: layers }
+        ? { ...undated, clear_layers: layers }
         : { ...json.sites[0], clear_layers: layers, measured: `2026-12-${day}` };
     });
     edit(json);
@@ -307,40 +308,41 @@ describe("评审后补的反例与边界", () => {
     }
   });
 
-  it("复审必改 2：旧数据没有日期、说法不一就分不出新旧，按最少的算，并提示重测", () => {
+  it("复审必改 2：没写日期的记录比不了新旧，说法不一就按最少的算，并提示重测", () => {
     const house = readBuilding(HOUSE);
     for (const records of [[[3, null], [5, null]], [[5, null], [3, null]], [[5, null], [3, 28]]] as [number, number | null][][]) {
       const [issue, ...rest] = checkPlacement(house, recorded(records), -11, 46).issues;
       expect(rest).toEqual([]);
       expect(issue).toMatchObject({ kind: "clearance", cells: [] });
-      expect(issue!.message, `${records}`).toMatch(/只看清了地面以上 3 层。.*分不出新旧.*按最少的 3 层算；请重新量一次/);
+      expect(issue!.message, `${records}`).toMatch(/只看清了地面以上 3 层。.*分不出新旧.*只能按最少的 3 层算；请重新量一次/);
     }
     // 说法一样、或者只有一条旧记录，照常用。
     expect(checkPlacement(house, recorded([[5, null], [5, null]]), -11, 46).issues).toEqual([]);
     expect(checkPlacement(house, recorded([[5, null]]), -11, 46).issues).toEqual([]);
   });
 
-  it("复审必改 2：量过净空以后地面变了，那里看清几层不再作数，要重测", () => {
+  it("复审必改 2：量过净空以后地面变了的格不再作数，压到它的落位要重测；别的格照常", () => {
     const house = readBuilding(HOUSE);
-    // 场地里离房子很远的一格（东 -13 南 52）后来被改高了一层，场地没有重测。
+    // 场地里东 -13 南 52 后来被改高了一层，场地没有重测。
     const raised = recorded([[5, 27]], (json) => {
       const chunk = json.chunks[0];
       chunk.height[52 - chunk.south][-13 - chunk.east] = 5;
     });
     expect(raised.at(-13, 52)).toEqual({ height: 5, occupied: false });
-    expect(checkPlacement(house, raised, -11, 46).issues).toEqual([
-      {
-        kind: "stale",
-        message: "「施工场地」里 1 格的地面在量净空之后变了（东 -13 南 52 量的时候高 4，现在高 5），上面看清了几层不再作数，请重新量这块场地",
-        cells: [{ east: -13, south: 52 }],
-      },
-    ]);
-    // 旧记录没有记地面，无从比较，照原样用。
-    const old = recorded([[5, null]], (json) => {
-      const chunk = json.chunks[0];
-      chunk.height[52 - chunk.south][-13 - chunk.east] = 5;
-    });
-    expect(checkPlacement(house, old, -11, 46).issues).toEqual([]);
+    expect(raised.above(-13, 52)).toEqual({ state: "stale", then: 4, now: 5 });
+    // 离它很远的房子不受影响。
+    expect(checkPlacement(house, raised, -11, 46).issues).toEqual([]);
+    // 压到它、或者拿它当出发格的，说出是哪一格、怎么办。
+    const brick = readBuilding(solid(1, 1, 1));
+    for (const south of [52, 53]) {
+      expect(checkPlacement(brick, raised, -13, south).issues, `南 ${south}`).toEqual([
+        {
+          kind: "stale",
+          message: "「施工场地」里 1 格的地面在量净空之后变了（东 -13 南 52 量的时候高 4，现在高 5），上面看清了几层不再作数，请重新量这块场地",
+          cells: [{ east: -13, south: 52 }],
+        },
+      ]);
+    }
   });
 
   it("复审必改 2：岛模型里场地记录的新字段写坏了就整份拒绝", () => {
@@ -477,7 +479,11 @@ describe("评审后补的反例与边界", () => {
     chunk.date[r][i] = 0;
     const later = groundOf(readPersonalIsland(JSON.stringify(json)));
     expect(later.at(14, 9)).toEqual({ height: 4, occupied: false });
-    expect([later.measuredAbove(14, 9), later.measuredAbove(15, 9), later.measuredAbove(40, 40)]).toEqual([false, true, false]);
+    expect([later.above(14, 9).state, later.above(15, 9).state, later.above(40, 40).state]).toEqual([
+      "unmeasured",
+      "clear",
+      "unmeasured",
+    ]);
     const brick = readBuilding(solid(1, 1, 1));
     // 放在这一格上，或者以它为出发格，都算没量过。
     expect(checkPlacement(brick, later, 14, 9).issues).toEqual([
@@ -496,5 +502,147 @@ describe("评审后补的反例与边界", () => {
     const wide = solid(1, 1, 1).replace("}", `,"pad":"${"字".repeat(12 * 1024 * 1024)}"}`);
     expect(wide.length).toBeLessThan(32 * 1024 * 1024);
     expect(() => readBuilding(wide)).toThrow(/超过 32 MB/);
+  });
+});
+
+describe("净空的不变量（第三轮评审）", () => {
+  /** 把共用表里的一个场景拼成岛模型文件：窗口里有读数的格都记成人工改正过的草地。 */
+  function islandOf(scene: (typeof clearance.scenarios)[number]): string {
+    const chunks = new Map<string, any>();
+    scene.now.forEach((row, r) => {
+      [...row].forEach((c, i) => {
+        if (c === ".") return;
+        const [east, south] = [scene.west + i, scene.north + r];
+        const [ce, cs] = [Math.floor(east / 32) * 32, Math.floor(south / 32) * 32];
+        let chunk = chunks.get(`${ce},${cs}`);
+        if (!chunk) {
+          const blank = (c: string) => Array.from({ length: 32 }, () => c.repeat(32));
+          const none = () => Array.from({ length: 32 }, () => Array.from({ length: 32 }, () => null));
+          chunk = { east: ce, south: cs, state: blank("?"), surface: blank("?"), occupied: blank("?"), height: none(), date: none(), conflicts: [] };
+          chunks.set(`${ce},${cs}`, chunk);
+        }
+        const [y, x] = [south - cs, east - ce];
+        const put = (row: string, c: string) => row.slice(0, x) + c + row.slice(x + 1);
+        chunk.state[y] = put(chunk.state[y], "m");
+        chunk.surface[y] = put(chunk.surface[y], "g");
+        chunk.occupied[y] = put(chunk.occupied[y], ".");
+        chunk.height[y][x] = Number(c);
+        chunk.date[y][x] = 0;
+      });
+    });
+    return JSON.stringify({
+      format: "pokoloom-island",
+      format_version: "0.1",
+      name: scene.name,
+      chunk_size: 32,
+      dates: ["2026-12-01"],
+      chunks: [...chunks.values()],
+      sites: scene.sites,
+      objects: [],
+    });
+  }
+
+  it("与 island_map 共用的场景表：每一格上面看清几层、每条记录作数的净空，两边一样", () => {
+    expect(clearance.scenarios.length).toBeGreaterThanOrEqual(30);
+    for (const scene of clearance.scenarios) {
+      const mine = readPersonalIsland(islandOf(scene));
+      const land = groundOf(mine);
+      const above = scene.above.map((row, r) =>
+        [...row]
+          .map((_, i) => {
+            const found = land.above(scene.west + i, scene.north + r);
+            if (found.state === "unmeasured") return "?";
+            if (found.state === "stale") return "!";
+            return found.doubt ? String.fromCharCode(97 + found.layers) : String(found.layers);
+          })
+          .join(""),
+      );
+      expect(above, scene.name).toEqual(scene.above);
+      const clear = mine.sites.map((site) => {
+        const found = land.clearance(site);
+        return found.state === "clear" ? { layers: found.layers, doubt: found.doubt !== null } : found.state;
+      });
+      expect(clear, scene.name).toEqual(scene.clear);
+    }
+  });
+
+  /** 示例岛上的场地记录换成旧格式。 */
+  const legacyGround = () => {
+    const json = JSON.parse(example("island_field_test_site.json"));
+    const { measured: _, ground: __, ...old } = json.sites[0];
+    json.sites = [old];
+    return groundOf(readPersonalIsland(JSON.stringify(json)));
+  };
+
+  it("不变量 1：旧格式的场地记录不能证明净空，拒绝时说明是旧格式、要重新导入", () => {
+    const old = legacyGround();
+    expect(old.above(-9, 48)).toEqual({ state: "unmeasured" });
+    expect(old.clearance(old.sites[0]!)).toEqual({ state: "legacy" });
+    expect(checkPlacement(readBuilding(HOUSE), old, -11, 46).issues).toEqual([
+      {
+        kind: "legacy",
+        message: "场地记录「施工场地」是旧格式，没有记下量净空时看清了哪些格，不能用来证明上面是空的；请重新导入这块场地的场地文件再并进来",
+        cells: [],
+      },
+    ]);
+  });
+
+  it("不变量 5：场地记录的宽深不超过 4096，读岛模型时就查", () => {
+    const sized = (width: number, depth: number) => () => {
+      const json = JSON.parse(example("island_field_test_site.json"));
+      const { measured: _, ground: __, ...old } = json.sites[0];
+      json.sites = [{ ...old, width, depth }];
+      return readPersonalIsland(JSON.stringify(json));
+    };
+    expect(sized(4096, 4096)().sites[0]).toMatchObject({ width: 4096, depth: 4096, ground: null });
+    for (const [width, depth] of [[4097, 1], [1, 4097], [100_000, 100_000]] as const) {
+      expect(sized(width, depth), `${width}×${depth}`).toThrow(/最多 4096 格/);
+    }
+    // 界内最大的旧格式记录：不遍历它的范围，马上有结论。
+    const started = performance.now();
+    const land = groundOf(sized(4096, 4096)());
+    expect(checkPlacement(readBuilding(HOUSE), land, -11, 46).issues.map((i) => i.kind)).toEqual(["legacy"]);
+    expect(performance.now() - started).toBeLessThan(1000);
+  });
+
+  it("建议 3：测量日期要是历法上真有的一天，与 Rust 一样", () => {
+    const dated = (measured: string) => () => {
+      const json = JSON.parse(example("island_field_test_site.json"));
+      json.sites[0].measured = measured;
+      return readPersonalIsland(JSON.stringify(json));
+    };
+    for (const bad of ["2026-02-29", "2026-02-31", "0000-01-01", "2026-13-01", "2026-04-31", "2026-00-10", "2026-1-01"]) {
+      expect(dated(bad), bad).toThrow(/测量日期/);
+    }
+    for (const good of ["2024-02-29", "2026-12-31", "0001-01-01", "2000-02-29"]) {
+      expect(dated(good)().sites[0]!.measured, good).toBe(good);
+    }
+  });
+
+  it("必改 4：转过朝向的填充落位前就拒绝", () => {
+    for (const degrees of [90, 180, 270]) {
+      const turned = solid(2, 1, 1, (json) => {
+        json.fills[0].placeable_id = "blk_paint_tile";
+        json.fills[0].rotation_deg = degrees;
+      });
+      expect(() => readBuilding(turned), `${degrees}`).toThrow(/转过朝向/);
+    }
+  });
+
+  it("净空要够角色用：一层高的建筑，角色站在地面上也要两层", () => {
+    const shallow = (layers: number) => {
+      const json = JSON.parse(STEP);
+      json.sites[0].clear_layers = layers;
+      return groundOf(readPersonalIsland(JSON.stringify(json)));
+    };
+    const brick = readBuilding(solid(1, 1, 1));
+    expect(checkPlacement(brick, shallow(1), 18, 10).issues).toEqual([
+      {
+        kind: "clearance",
+        message: "建筑高 1 层，施工时角色的身子要占地面以上 2 层，「台阶小场地」只看清了地面以上 1 层",
+        cells: [],
+      },
+    ]);
+    expect(checkPlacement(brick, shallow(2), 18, 10).issues).toEqual([]);
   });
 });

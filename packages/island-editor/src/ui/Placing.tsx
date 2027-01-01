@@ -89,8 +89,11 @@ export function Placing({
     setOpening(true);
     try {
       await run("整栋落位", async () => {
-        const picked = await host.openBuilding();
-        if (picked === null) return;
+        // 选文件和代选位置要等一会儿，期间岛数据换了的话，照旧数据选的位置和说明都不再用。
+        const land = session.land;
+        const found = await host.openBuilding();
+        if (found === null) return;
+        const picked = session.land === land ? found : { source: found.source };
         // 先让施工规划看一眼：它搭不了的蓝图不必拖。
         const refused = await host.check?.(picked.source);
         if (refused) throw new Error(refused);

@@ -1,5 +1,5 @@
 import { type Box, type Vec3, vec } from "./geometry";
-import { type Ground, type MeasuredSite, groundOf } from "./placement";
+import { type Ground, MAX_SITE_SIDE, type MeasuredSite, groundOf } from "./placement";
 import type { SiteObservation } from "./site";
 import { parseStrictJson } from "./strictJson";
 import { ASSET_KEY } from "./assetPack";
@@ -270,10 +270,16 @@ export function readPersonalIsland(source: string): PersonalIsland {
     if (typeof s.name !== "string" || !numbers.every(whole)) throw fail("场地记录");
     const [anchorEast, anchorSouth, originX, originZ, width, depth, clearLayers] = numbers as number[];
     if (width! < 1 || depth! < 1 || clearLayers! < 0) throw fail(`场地「${s.name}」的大小或看清的层数`);
+    // 宽深的上限与导入场地文件时相同；再大的记录只会让逐格的检查卡住。
+    if (width! > MAX_SITE_SIDE || depth! > MAX_SITE_SIDE) {
+      throw fail(`场地「${s.name}」太大（宽、深最多 ${MAX_SITE_SIDE} 格）`);
+    }
+    if ([anchorEast, anchorSouth, originX, originZ].some((n) => Math.abs(n!) > 1_000_000)) {
+      throw fail(`场地「${s.name}」太远`);
+    }
     // 新加的两项可以没有（旧文件），有就要写对。
     const { measured = null, ground = null } = s;
-    const dated =
-      typeof measured === "string" && /^\d{4}-\d{2}-\d{2}$/.test(measured) && !Number.isNaN(Date.parse(`${measured}T00:00:00Z`));
+    const dated = typeof measured === "string" && realDate(measured);
     if (measured !== null && !dated) throw fail(`场地「${s.name}」的测量日期`);
     const shaped =
       Array.isArray(ground) &&
@@ -294,6 +300,16 @@ export function readPersonalIsland(source: string): PersonalIsland {
     };
   });
   return { name: json.name, chunks, sites };
+}
+
+/** `YYYY-MM-DD`，并且是历法上真有的一天。规则与 `island_map::Date` 相同：年份 1 到 9999。 */
+function realDate(text: string): boolean {
+  const parts = /^(\d{4})-(\d{2})-(\d{2})$/.exec(text);
+  if (!parts) return false;
+  const [year, month, day] = parts.slice(1).map(Number) as [number, number, number];
+  const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0);
+  const days = [31, leap ? 29 : 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31][month - 1];
+  return year >= 1 && days !== undefined && day >= 1 && day <= days;
 }
 
 /** 读取随软件发布的默认岛。格式不对就拒绝，不补默认值。 */
