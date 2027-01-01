@@ -6,7 +6,7 @@ use crate::{
     plan::{Cell, Column, Structure},
 };
 use loom_core::blueprint::Blueprint;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 /// 蓝图外框每边最多多少格（宽、高、深）。
 pub const MAX_SIDE: [u32; 3] = [128, 64, 128];
@@ -118,6 +118,10 @@ pub struct Phase {
     /// 这一遍里角色的身子最高到过地面以上第几层（从 1 数起）。角色悬在第 y 层时身子占
     /// 第 y 层和上一层（见 `Sky::clear`），所以是悬停最高的那一层再加二。这么多层都得是看清的。
     pub reach: i32,
+    /// 角色悬停过的每一列（以建筑近侧左角为原点），和在那一列最高悬到第几层（出发格地面为 0）。
+    /// `reach` 是相对出发格地面说的；别的列地面更低时，身子到那一列地面以上的层数更多，
+    /// 净空要照各列自己的地面逐列核对（见 [`crate::placed::quote_of`]）。
+    pub over: BTreeMap<Column, i32>,
 }
 
 /// 给人看的数，`fly-plan` 打印的和界面显示的都是它。
@@ -179,20 +183,34 @@ pub fn fly(
         let mut sky = Sky::new(blocks.clone(), fixed.clone(), at);
         sky.hang = hang;
         let seconds = air::seconds(&sky, &steps);
-        // 只有升降改变悬停的层；从地面出发。
-        let mut level = 0;
-        let highest = steps
-            .iter()
-            .map(|step| {
-                if let Fly::Lift(n) = step {
-                    level += n;
+        // 从出发格的地面出发，照步骤一格一格走：升降改变悬停的层，平移经过的每一格都算悬停过。
+        let mut here = at;
+        let mut over = BTreeMap::from([((here.x, here.z), here.y)]);
+        for step in &steps {
+            let hops = match *step {
+                Fly::Lift(n) => {
+                    here.y += n;
+                    0
                 }
-                level
-            })
-            .max()
-            .unwrap_or(0);
+                Fly::Dash(dir, n) => {
+                    for _ in 0..n {
+                        here = air::beside(here, dir);
+                        let top = over.entry((here.x, here.z)).or_insert(here.y);
+                        *top = (*top).max(here.y);
+                    }
+                    n
+                }
+                Fly::Stamp(..) | Fly::Eat(_) => 0,
+            };
+            if hops == 0 {
+                let top = over.entry((here.x, here.z)).or_insert(here.y);
+                *top = (*top).max(here.y);
+            }
+        }
+        let highest = over.values().copied().max().unwrap_or(0);
         Phase {
             reach: highest.max(0) + BODY_LAYERS,
+            over,
             steps,
             blocks: todo.len(),
             seconds,

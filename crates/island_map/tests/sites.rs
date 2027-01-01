@@ -354,7 +354,10 @@ fn remeasuring_in_halves_keeps_the_record_that_frames_the_whole_site() {
         assert_eq!(map.above(p), clear(5));
     }
     assert_eq!(map.clearance(index).unwrap().layers, 5);
-    assert_eq!(exported(&map, "整块场地")["height"], json!(["4444", "4444", "4444"]));
+    assert_eq!(
+        exported(&map, "整块场地")["height"],
+        json!(["4444", "4444", "4444"])
+    );
     // 半边重测量出来的更低：整块导出时照逐格最新的说法，取最少的。
     map.merge(&measured("东半又测", 2, 0, &["44"; 3], 2, 30));
     assert_eq!(map.clearance(site(&map, "整块场地").0).unwrap().layers, 2);
@@ -476,7 +479,12 @@ fn above_by_the_book(all: &[Site], now: Option<i16>, p: Pos) -> Above {
     let Some(layers) = say.iter().map(|(s, _)| s.clear_layers).min() else {
         return Above::Unmeasured;
     };
-    if let Some(then) = say.iter().map(|(_, then)| *then).filter(|t| *t != now).min() {
+    if let Some(then) = say
+        .iter()
+        .map(|(_, then)| *then)
+        .filter(|t| *t != now)
+        .min()
+    {
         return Above::Stale { then, now };
     }
     Above::Clear {
@@ -541,7 +549,7 @@ proptest! {
         ),
     ) {
         let cell = |i: usize| Pos::new(i as i32 % WINDOW[0], i as i32 / WINDOW[0]);
-        let mut parts = vec![IslandMap::new("一"), IslandMap::new("二"), IslandMap::new("三")];
+        let mut parts = [IslandMap::new("一"), IslandMap::new("二"), IslandMap::new("三")];
         // 各份的地面读数是不同的日子人工改正的：并起来听最新的那份，与先后无关。
         for (n, (map, ground)) in parts.iter_mut().zip(&grounds).enumerate() {
             for (i, height) in ground.iter().enumerate() {

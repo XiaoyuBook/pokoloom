@@ -554,7 +554,7 @@ pub fn lower_side(was: &Sky, now: &Sky) -> Side {
     }
 }
 
-fn beside(at: Spot, dir: Dir) -> Spot {
+pub(crate) fn beside(at: Spot, dir: Dir) -> Spot {
     let (x, z) = dir.from((at.x, at.z));
     spot(x, at.y, z)
 }

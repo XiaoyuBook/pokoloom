@@ -89,7 +89,7 @@ pokoloom-build place --placement examples/placement_house_on_test_site.json \
   --island examples/island_field_test_site.json [--steps] [--out 目录]
 ```
 
-`place` 比 `fly-plan` 多核对一样：角色悬在第 y 层时身子占第 y 层和上一层，计划里它到过的最高处（`quote::Phase::reach`）不能超出场地看清的层数。`fly-plan` 的场地检查只比较建筑高度，所以一层高的建筑在只看清一层的场地上它会放行，`place` 会拒绝。
+`place` 比 `fly-plan` 多核对一样：角色悬在第 y 层时身子占第 y 层和上一层，计划里它悬停过的每一列（`quote::Phase::over`）都照那一列自己的地面核对，身子不能超出场地看清的层数：悬在比出发格低的地面上方时，低几层就多算几层。`fly-plan` 的场地检查只比较建筑高度，所以一层高的建筑在只看清一层的场地上、或要悬到低处上方超出净空的计划它会放行，`place` 会拒绝。
 
 `fly-plan` 与 `place` 打印每一遍的步数、方块数、预计用时和预计能量；能量按[实机基础数据](../../docs/hardware-measurements.md#能量)的估算式算，超过 100% 就是一次做不完。
 

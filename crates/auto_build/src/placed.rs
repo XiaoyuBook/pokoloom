@@ -2,6 +2,7 @@
 //!
 //! 只做计算：不读文件，不开串口，不开采集设备。格式见 `docs/placement-schema.md`。
 use crate::{
+    air::Relief,
     field::Field,
     plan::Column,
     quote::{self, Building, Quote},
@@ -453,20 +454,57 @@ fn unnamed_obstacle(island: &Island, site: &Site, field: &str) -> Result<(), Str
 /// 换算好的落位交给现有的场地检查与飘浮规划。占地外悬停的地方被障碍或没量过的格挡住时，
 /// 只有这一步判得出来。
 ///
-/// 规划出来以后再核一遍净空：角色悬在第 y 层时身子占第 y 层和上一层，计划里它到过的最高处
-/// 也得在看清的范围里。场地检查只比较了建筑的高度。
+/// 规划出来以后逐列核一遍净空。场地检查只比较了建筑的高度；而角色悬在第 y 层时身子占第 y 层
+/// 和上一层，看清几层又是相对各格自己的地面说的：悬停的那一列地面比出发格低多少，身子到它
+/// 地面以上的层数就多多少。搭和拆两套步骤里悬停过的每一列（[`quote::Phase::over`]）都要查。
 pub fn quote_of(placement: &Placement, turned: &Converted) -> Result<Quote, String> {
     let cells = placement.building.structure.cells();
     let laid = Field::parse(&turned.field)?.lay(cells, turned.at, turned.start)?;
     let quote = quote::fly(cells, &Default::default(), &laid.fixed, laid.start)?;
-    let reach = quote.build.reach.max(quote.demolish.reach);
-    if reach > turned.clear {
-        return Err(format!(
-            "施工时角色的身子最高到地面以上第 {reach} 层，场地只看清了地面以上 {} 层",
+    // 镜头朝南：近侧左角是占地最东、最北的一格，x 向西、z 向南。
+    let corner_east = placement.at.east + placement.building.size()[0] - 1;
+    let spot = |(x, z): Column| format!("东 {} 南 {}", corner_east - x, placement.at.south + z);
+    match cramped(&quote, &laid.relief, turned.clear) {
+        None => Ok(quote),
+        Some(Cramped::Unmeasured(column)) => Err(format!(
+            "施工时角色要悬在{} 上方，那里没有量过",
+            spot(column)
+        )),
+        Some(Cramped::Low { column, needs }) => Err(format!(
+            "施工时角色要悬在{} 上方，身子最高到那里地面以上第 {needs} 层，\
+             场地只看清了地面以上 {} 层",
+            spot(column),
             turned.clear
-        ));
+        )),
     }
-    Ok(quote)
+}
+
+/// 计划里哪一列的净空不够。列以建筑近侧左角为原点。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Cramped {
+    /// 要悬在这一列上方，但它不是看清了的空地。
+    Unmeasured(Column),
+    /// 身子要到这一列地面以上第 `needs` 层，超过了看清的层数。
+    Low { column: Column, needs: i32 },
+}
+
+/// 搭和拆两套步骤里悬停过的每一列，照那一列自己的地面核对净空：`relief` 是各列地面比出发格
+/// 高多少，角色悬在出发格地面以上第 y 层时，身子到这一列地面以上第 `y + BODY_LAYERS − relief` 层，
+/// 不能超过 `clear`。有几列不够时报超得最多的那一列。
+pub fn cramped(quote: &Quote, relief: &Relief, clear: i32) -> Option<Cramped> {
+    let mut worst = None;
+    for phase in [&quote.build, &quote.demolish] {
+        for (&column, &level) in &phase.over {
+            let Some(rise) = relief.get(&column) else {
+                return Some(Cramped::Unmeasured(column));
+            };
+            let needs = level + quote::BODY_LAYERS - rise;
+            if needs > clear && worst.is_none_or(|(most, _)| needs > most) {
+                worst = Some((needs, column));
+            }
+        }
+    }
+    worst.map(|(needs, column)| Cramped::Low { column, needs })
 }
 
 /// 落位放好就出计划。

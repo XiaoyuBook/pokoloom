@@ -1147,7 +1147,7 @@ fn clearance_must_cover_the_character_not_just_the_building() {
     turned.clear = 3;
     let why = placed::quote_of(&placement, &turned).unwrap_err();
     assert!(
-        why.contains("最高到地面以上第 4 层") && why.contains("只看清了地面以上 3 层"),
+        why.contains("最高到那里地面以上第 4 层") && why.contains("只看清了地面以上 3 层"),
         "{why}"
     );
 }
@@ -1274,5 +1274,186 @@ fn an_oversized_site_record_never_reaches_the_planner() {
         clock.elapsed() < std::time::Duration::from_secs(5),
         "{:?}",
         clock.elapsed()
+    );
+}
+
+/// 第四轮评审必改 1：看清几层是相对各格自己的地面说的。仓库自带的示例场地看清 5 层；
+/// 高台（地面高 5）北沿外的东 -17 南 55 地面高 3，只核实到它上面第 5 层。两格宽、一格深的墙
+/// 放在高台边上，计划会悬在那一格上方、出发格地面以上第 2 层，身子到那一格地面以上第 6 层。
+#[test]
+fn hovering_over_lower_ground_is_checked_against_that_ground() {
+    let island = mine();
+    let low = Pos::new(-17, 55);
+    assert_eq!(island.verified(low).map(|r| r.height), Some(3));
+    assert_eq!(
+        island.verified(Pos::new(-16, 55)).map(|r| r.height),
+        Some(5)
+    );
+    for tall in [4, 5] {
+        let text = placement(&solid(2, tall, 1), -17, 56, 5);
+        let placement = Placement::parse(&text).unwrap();
+        // 换算这一步看不出来：占地与出发格都在高台上，建筑不高于 5 层。
+        let turned = placed::convert(&placement, &island).unwrap();
+        assert_eq!(turned.clear, 5);
+        let why = placed::plan(&placement, &island).unwrap_err();
+        assert_eq!(
+            why,
+            "施工时角色要悬在东 -17 南 55 上方，身子最高到那里地面以上第 6 层，\
+             场地只看清了地面以上 5 层",
+            "高 {tall} 层"
+        );
+        // 代选位置以规划为准：给得出一处四周够高的平地，不会是这一处。
+        let fit = placed::first_fit(&solid(2, tall, 1).to_string(), &island).unwrap();
+        assert!(matches!(fit, Fit::At(at) if at != placement.at), "{fit:?}");
+    }
+    // 搭和拆两套步骤都要查：各自悬停过的每一列、最高到第几层都记在计划里，平移途中经过的也算。
+    // 对照：在一片空地上只照升降和平移一格一格走一遍。
+    let house = planned(PLACED, &island).unwrap();
+    for phase in [&house.build, &house.demolish] {
+        use auto_build::air::{Fly, Sky};
+        use auto_build::plan::Cell;
+        let mut sky = Sky::new(
+            Default::default(),
+            std::collections::BTreeSet::new(),
+            Cell { x: 0, y: 0, z: -1 },
+        );
+        let mut walked = std::collections::BTreeMap::from([((0, -1), 0)]);
+        let mut multi = false;
+        for step in &phase.steps {
+            let hops = match *step {
+                Fly::Lift(_) => vec![*step],
+                Fly::Dash(dir, n) => {
+                    multi |= n > 1;
+                    vec![Fly::Dash(dir, 1); n as usize]
+                }
+                _ => vec![],
+            };
+            for hop in hops {
+                sky.apply(hop).unwrap();
+                let top = walked.entry((sky.at.x, sky.at.z)).or_insert(sky.at.y);
+                *top = (*top).max(sky.at.y);
+            }
+        }
+        assert!(multi, "示例房子的计划里应有一次平移几格的步骤");
+        assert_eq!(phase.over, walked);
+        assert_eq!(
+            phase.over.get(&(0, -1)).copied().map(|y| y >= 0),
+            Some(true)
+        );
+        assert_eq!(phase.over.values().max().map(|y| y + 2), Some(phase.reach));
+    }
+}
+
+/// 第四轮评审必改 2 的反例 a，走到规划：整块场地量过以后分两半重测，跨接缝的建筑照样出计划。
+#[test]
+fn a_building_across_the_seam_of_two_partial_remeasures_still_plans() {
+    let field = |name: &str, west: i32, wide: usize| {
+        let rows = vec!["4".repeat(wide); 3];
+        json!({
+            "format": "pokoloom-field", "format_version": "0.1", "name": name,
+            "anchor": {"name": "示例锚点", "east": west + wide as i32 - 1, "south": 0},
+            "origin": {"x": 0, "z": 0}, "clear_layers": 5,
+            "height": rows, "surface": vec!["g".repeat(wide); 3], "obstacles": []
+        })
+        .to_string()
+    };
+    let on = |name: &str, west, wide, day| {
+        island_map::import_field(
+            &field(name, west, wide),
+            Date::new(2026, 12, day).unwrap(),
+            true,
+        )
+        .unwrap()
+    };
+    let mut map = on("整块场地", 0, 4, 27);
+    let wall = placement(&solid(4, 2, 2), 0, 1, 4);
+    let before = planned(&wall, &Island::new(BaseIsland::default(), map.clone())).unwrap();
+    map.merge(&on("西半重测", 0, 2, 28));
+    map.merge(&on("东半重测", 2, 2, 29));
+    let after = planned(&wall, &Island::new(BaseIsland::default(), map)).unwrap();
+    assert_eq!(after, before);
+}
+
+/// 逐列核对的算式，搭、拆各查各的：`(悬停的层 + 身子两层) − 这一列地面比出发格高多少` 不超过看清的层数。
+#[test]
+fn every_hovered_column_of_both_phases_is_checked_against_its_own_ground() {
+    use auto_build::placed::{Cramped, cramped};
+    use auto_build::quote::Phase;
+    let phase = |over: &[((i32, i32), i32)]| Phase {
+        steps: Vec::new(),
+        blocks: 0,
+        seconds: 0.0,
+        energy: 0.0,
+        reach: 0,
+        over: over.iter().copied().collect(),
+    };
+    // 出发格 (0,-1)；(1,-1) 低两层，(2,-1) 高一层，(3,-1) 没量过。
+    let relief = [((0, -1), 0), ((1, -1), -2), ((2, -1), 1)].into();
+    let quote = |build: &[((i32, i32), i32)], demolish: &[((i32, i32), i32)]| Quote {
+        build: phase(build),
+        demolish: phase(demolish),
+    };
+    let low = Some(Cramped::Low {
+        column: (1, -1),
+        needs: 6,
+    });
+    // 只在搭的时候、只在拆的时候悬到低处上方，都查得出来。
+    assert_eq!(
+        cramped(
+            &quote(&[((0, -1), 2), ((1, -1), 2)], &[((0, -1), 2)]),
+            &relief,
+            5
+        ),
+        low
+    );
+    assert_eq!(
+        cramped(
+            &quote(&[((0, -1), 2)], &[((0, -1), 2), ((1, -1), 2)]),
+            &relief,
+            5
+        ),
+        low
+    );
+    // 正好用满不算超；低一层飞过去也够。
+    assert_eq!(
+        cramped(
+            &quote(&[((0, -1), 3), ((1, -1), 1)], &[((1, -1), 1)]),
+            &relief,
+            5
+        ),
+        None
+    );
+    assert_eq!(
+        cramped(&quote(&[((0, -1), 4)], &[]), &relief, 5),
+        Some(Cramped::Low {
+            column: (0, -1),
+            needs: 6
+        })
+    );
+    // 高出来的地面上方，身子离它的地面更近：多悬一层也够。
+    assert_eq!(cramped(&quote(&[((2, -1), 4)], &[]), &relief, 5), None);
+    assert_eq!(
+        cramped(&quote(&[((2, -1), 5)], &[]), &relief, 5),
+        Some(Cramped::Low {
+            column: (2, -1),
+            needs: 6
+        })
+    );
+    // 几列不够时报超得最多的。
+    assert_eq!(
+        cramped(
+            &quote(&[((0, -1), 4), ((1, -1), 4)], &[((0, -1), 5)]),
+            &relief,
+            5
+        ),
+        Some(Cramped::Low {
+            column: (1, -1),
+            needs: 8
+        })
+    );
+    // 没量过的列上方不能悬停。
+    assert_eq!(
+        cramped(&quote(&[((0, -1), 0)], &[((3, -1), 0)]), &relief, 5),
+        Some(Cramped::Unmeasured((3, -1)))
     );
 }
