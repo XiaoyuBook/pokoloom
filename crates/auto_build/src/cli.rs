@@ -1140,7 +1140,7 @@ pub(crate) enum Op {
     /// 把镜头故意转偏这么多毫秒：正数向右推右摇杆，负数向左。
     Turn(i64),
 }
-/// `turn` 一次最少、最多推多少毫秒。偏航闭环一次最多推 350 毫秒、连推 6 次，转偏这么多够试了。
+/// `turn` 一次最少、最多推多少毫秒。偏航闭环只校正 25° 以内的偏航，转偏这么多够试了。
 const TURN_MS: std::ops::RangeInclusive<u64> = 20..=600;
 fn calibration_op(fly: bool, s: &str) -> Result<Op, String> {
     let (op, arg) = s.split_once(':').unwrap_or((s, ""));
@@ -1289,6 +1289,7 @@ fn samples(s: &mut Site, fly: bool, slot: u32, ops: &[Op]) -> Result<(), String>
                 Ok(yaw) => println!("镜头偏航 {yaw:+.1}°"),
                 Err(why) => println!("{why}"),
             },
+            // 转不正时这里报错，`capture` 一律落地收尾，与 `at_origin` 无关；它只管能量预留。
             Op::Aim => println!("{}", s.square_camera(HERE, Hang::Over, at_origin)?),
             Op::Turn(ms) => s.skew(*ms)?,
             Op::Hold(ms) => {

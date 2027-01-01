@@ -68,13 +68,24 @@ fn pixels(view: View) -> Arc<Vec<u8>> {
     }
     Arc::new(bytes)
 }
+thread_local! {
+    /// 画面来源给下一张画面定好的采集时刻，见 [`stamp`]。
+    static STAMP: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+/// 画面来源在决定画什么之前调用：取现在的时刻，并让这张画面就标这个时刻。这样“标着某时刻
+/// 之后的画面，画的一定是那时刻之后的世界”，不管画这一张花了多久、线程被搁了多久。
+pub(crate) fn stamp() -> u64 {
+    let at = monotonic_ms();
+    STAMP.set(Some(at));
+    at
+}
 fn frame(bytes: Arc<Vec<u8>>, seq: u64) -> RawFrame {
     RawFrame {
         source_id: "offline".into(),
         frame_id: seq,
         frame_seq: seq,
         video_generation: 1,
-        captured_at_ms: monotonic_ms(),
+        captured_at_ms: STAMP.take().unwrap_or_else(monotonic_ms),
         width: 1920,
         height: 1080,
         pixel_format: PixelFormat::Rgba8,

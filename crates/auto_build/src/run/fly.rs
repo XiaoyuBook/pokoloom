@@ -40,18 +40,74 @@ const CALM: u64 = 600;
 
 /// 镜头相对格子的偏航校正到这么多度以内才算对正。比按键前的容差（5°）紧，留给测量误差。
 const AIMED: f32 = 3.0;
+/// 起始偏航超过这么多度不自动校正：离分不清象限的 45° 留出 20°。
+const START: f32 = 25.0;
 /// 校正一次镜头最多推几次右摇杆。
-const TURNS: usize = 6;
-/// 第一次试探推多久，毫秒；没看出变化时加倍再试一次。
-const NUDGE: u64 = 60;
+const TURNS: usize = 8;
+/// 试探的各档：行程几成、推多久（毫秒）。前面几档加起来看不出变化才用下一档。
+const PROBES: [(f32, u64); 4] = [(0.3, 40), (0.6, 40), (1.0, 40), (1.0, 80)];
+/// 试探各推加起来转了这么多度，才拿来算镜头的响应：量一次偏航有一度上下的误差。
+const LEARNT: f32 = 4.0;
 /// 一次最短、最长推多久，毫秒。
-const PULSE: (u64, u64) = (40, 350);
-/// 推完等多久再看，毫秒。
-const STILL: u64 = 250;
+const PULSE: (u64, u64) = (40, 250);
+/// 校正的一推预期最多转这么多度。
+const STEP: f32 = 12.0;
+/// 实机上向右满推一毫秒，偏航大约变这么多度。只用来判断“转得远比预期多”。
+const SWING: f32 = 0.08;
+/// 响应比 [`SWING`] 快出这么多倍就不再推。
+const FAST: f32 = 4.0;
+/// 一推之后偏航变了这么多度以上，不管怎么解释都停。
+const JUMP: f32 = 20.0;
+/// 校正一次镜头，各推折合满推的时长加起来不超过这么多毫秒。
+const SPENT: u64 = 450;
+/// 量一次偏航最多看几张画面。
+const LOOKS: usize = 6;
 /// 两张画面量出的偏航相差不超过这么多度才采信。
 const AGREE: f32 = 1.5;
-/// 校正镜头最多占用的时间，预留能量用。
-const AIM_MS: u64 = TURNS as u64 * (PULSE.1 + STILL + 2500) + 3000;
+/// 只供采集的转镜头推完等多久，毫秒。
+const STILL: u64 = 250;
+/// 量出的偏航与角色在画面里的位置（缩略像素）。
+type Gaze = (f32, (i32, i32));
+
+/// 逐张看偏航读数，连着两张一致才采信。
+#[derive(Default)]
+pub(super) struct Steady {
+    last: Option<(f32, Thumb)>,
+    /// 最近一次为什么不算数。
+    pub(super) why: String,
+}
+
+impl Steady {
+    /// 又看了一张：`yaw` 是这张量出的偏航，`thumb` 是这张画面。与上一张相比画面停住不动
+    /// （判据同平移到位后的停稳）、读数相差不超过 [`AGREE`] 时给出两张的平均；否则这张留作
+    /// 下一次比较的前一张。量不出来的画面让前一张作废。
+    pub(super) fn see(&mut self, yaw: Result<f32, String>, thumb: Thumb) -> Option<f32> {
+        let yaw = match yaw {
+            Ok(yaw) => yaw,
+            Err(why) => {
+                (self.last, self.why) = (None, why);
+                return None;
+            }
+        };
+        if let Some((was, old)) = &self.last {
+            if !settled_step(old, &thumb) {
+                self.why = "画面还在动".into();
+            } else if (was - yaw).abs() > AGREE {
+                self.why = "各张画面读数不一致".into();
+            } else {
+                return Some((was + yaw) / 2.0);
+            }
+        } else if self.why.is_empty() {
+            self.why = "只看清了一张".into();
+        }
+        self.last = Some((yaw, thumb));
+        None
+    }
+}
+/// 校正镜头最多占用的时间，预留能量用。`lag` 是采集延迟。
+const fn aim_ms(lag: u64) -> u64 {
+    TURNS as u64 * (PULSE.1 + lag + 2500) + 3000
+}
 
 /// 一次平移中画面的变化，缩略像素。
 pub struct Glide {
@@ -546,8 +602,8 @@ impl Site {
         kept.ok_or_else(|| "按住 ZL 期间没有采到画面".into())
     }
 
-    /// 从画面量镜头相对格子的偏航，度。须手持方块（看得到预览）；连着两张量出来一致才采信，
-    /// 最多看五张。量不出来就报错，调用方不得据此推杆或按键。
+    /// 从画面量镜头相对格子的偏航，度。须手持方块（看得到预览）；连着两张画面互相没有位移、
+    /// 量出来又一致才采信，最多看 [`LOOKS`] 张。量不出来就报错，调用方不得据此推杆或按键。
     pub fn sight_yaw(&mut self, at: Cell, hang: Hang) -> Result<f32, String> {
         self.camera_yaw(at, hang)?
     }
@@ -555,116 +611,160 @@ impl Site {
     /// 同 [`Self::sight_yaw`]，但把两种失败分开：外层是串口或视频出了故障，内层只是这几张
     /// 画面量不出来（什么键都没按，设备也还好）。
     pub fn camera_yaw(&mut self, at: Cell, hang: Hang) -> Result<Result<f32, String>, String> {
+        Ok(self.gaze(monotonic_ms(), at, hang)?.map(|seen| seen.0))
+    }
+
+    /// 只用 `after`（进程单调时钟）之后采到的画面量偏航，同时给出角色在画面里的位置。
+    /// 相邻两张须停住不动（判据同平移到位后的停稳）且读数相差不超过 [`AGREE`]；镜头还在
+    /// 转、读数来回跳的都不采信。
+    fn gaze(&mut self, after: u64, at: Cell, hang: Hang) -> Result<Result<Gaze, String>, String> {
         let slot = self.active_slot();
-        let (mut last, mut why) = (None::<f32>, String::new());
-        for _ in 0..5 {
+        let (mut mark, mut steady) = (after, Steady::default());
+        for _ in 0..LOOKS {
             self.pad.check()?;
-            let (_, shot) = self.eye.now()?;
+            let (seen_at, shot) = self.eye.after(mark)?;
+            mark = seen_at;
             if !shot.pouch_visible() || !shot.slot_lit(slot) {
                 return Ok(Err("量镜头偏航须手持方块，且没有对话或菜单".into()));
             }
-            match bearing(&shot, at, hang) {
-                Ok(seen) => {
-                    if let Some(was) = last
-                        && (was - seen.yaw).abs() <= AGREE
-                    {
-                        return Ok(Ok((was + seen.yaw) / 2.0));
-                    }
-                    last = Some(seen.yaw);
-                }
-                Err(e) => (last, why) = (None, e),
+            let seen = bearing(&shot, at, hang).map(|b| b.yaw);
+            if let Some(yaw) = steady.see(seen, shot.thumb())
+                && let Some(body) = shot.floater()
+            {
+                return Ok(Ok((yaw, body)));
             }
         }
-        Ok(Err(format!(
-            "量不出镜头偏航：{}",
-            if why.is_empty() {
-                "各张画面读数不一致"
-            } else {
-                &why
-            }
-        )))
+        Ok(Err(format!("量不出镜头偏航：{}", steady.why)))
     }
 
     /// 把镜头转到正对格子：量偏航 → 右摇杆左右短推 → 再量，直到不超过 [`AIMED`]。
     ///
-    /// 推多久由现场量出来的响应决定：第一次只试探着推一下，看偏航变了多少、往哪边变，之后
-    /// 按比例修正，每推一次都用画面核对。以下情形立即停下并报错，不再推杆，更不按放置键：
-    /// 量不出偏航；连推两次看不出镜头在转；连着两次越推越偏；推满 [`TURNS`] 次仍未对正。
-    /// 推过杆之后停下的，停在可以垂直落地的位置时按可控停机处理（收工时解除变身）；串口或
-    /// 视频出故障不在此列，那时不再发任何键。
+    /// 实机上没人动镜头时偏航只有 1° 上下，这里只是兜底，所以处处取保守的一边：
+    /// - 起始偏航超过 [`START`] 不推，直接停。
+    /// - 先试探：[`PROBES`] 从三成行程 40 毫秒起，前面几推加起来转了不到 [`LEARNT`] 才加一档；
+    ///   方向与快慢都由试探量出来，不写死。之后每一推预期最多转 [`STEP`]。
+    /// - 每一推之后先等够采集延迟，再要连着两张新画面停住、读数一致才量（见 [`Self::gaze`]）。
+    /// - 每一推量到的变化都要与预期相符：比实机响应的 [`FAST`] 倍还快、一推变了 [`JUMP`]
+    ///   以上、与试探量出的方向相反、幅度差出一倍以上、越推越偏，任何一条不符立即停。
+    /// - 累计推杆折合满推不超过 [`SPENT`] 毫秒，最多推 [`TURNS`] 次。
+    /// - 角色在画面里的位置首尾不得变。
+    ///
+    /// 立方体每转 90° 看起来一样，画面分不出镜头在哪个象限；开工时镜头须在角色身后（同平移
+    /// 的前提）。上面几条保证这里自己不会把镜头带出起始象限：满推 40 毫秒以内的试探，在响应
+    /// 为实机 6 倍时也只转 20°，从 [`START`] 出发到不了 45°。
+    ///
+    /// 停下时不再推杆，更不按放置键。推过杆之后停下的，停在可以垂直落地的位置时按可控停机
+    /// 处理（收工时解除变身）；串口或视频出故障不在此列，那时不再发任何键。
     ///
     /// 须手持方块、没有按着 ZL。只推右摇杆的左右，不碰任何按键。
     pub fn square_camera(&mut self, at: Cell, hang: Hang, safe: bool) -> Result<String, String> {
-        let first = self.sight_yaw(at, hang)?;
-        if first.abs() <= AIMED {
-            return Ok(format!("镜头偏航 {first:+.1}°；"));
+        let first = self.gaze(monotonic_ms(), at, hang)??;
+        if first.0.abs() <= AIMED {
+            return Ok(format!("镜头偏航 {:+.1}°；", first.0));
         }
-        self.flight_budget(AIM_MS, safe)?;
-        let turned = self.turn_camera(first, at, hang)?;
+        if first.0.abs() > START {
+            return Err(format!(
+                "镜头偏航 {:+.1}°，超过 {START}° 不自动校正，请人工把镜头转到角色身后",
+                first.0
+            ));
+        }
+        let lag = self.lag();
+        self.flight_budget(aim_ms(lag), safe)?;
+        let turned = self.turn_camera(first, lag, at, hang)?;
         if turned.is_err() {
             self.controlled = safe && !self.job.as_ref().is_some_and(Record::has_pending);
         }
         turned
     }
 
+    /// 采集延迟，毫秒。没有标定（只做采集）时按允许的上限算。
+    fn lag(&self) -> u64 {
+        self.memory.target.as_ref().map_or(1500, |t| t.latency_ms)
+    }
+
     /// 外层错误是串口或视频故障，内层是镜头没能转正。
     fn turn_camera(
         &mut self,
-        first: f32,
+        first: Gaze,
+        lag: u64,
         at: Cell,
         hang: Hang,
     ) -> Result<Result<String, String>, String> {
-        let mut said = format!("镜头偏航 {first:+.1}°");
-        let mut seen = first;
-        // 向右满推一毫秒偏航变多少度；第一次推之前不知道。
+        let full = f32::from(StickPosition::FULL);
+        let mut said = format!("镜头偏航 {:+.1}°", first.0);
+        let mut seen = first.0;
+        // 到现在为止一共转了多少度、推了多少（折合向右满推的毫秒，向左为负）。
+        let (mut swung, mut pushed, mut spent) = (0.0f32, 0.0f32, 0.0f32);
+        // 向右满推一毫秒偏航变多少度；试探出来之前不知道。
         let mut rate = None::<f32>;
-        let (mut dull, mut worse) = (0, 0);
+        let mut probe = 0;
         for _ in 0..TURNS {
-            // 试探时假定向右推偏航增大；方向反了，量出来的响应带负号，下一次自然反过来。
-            let (push, ms) = match rate {
-                None => (if seen > 0.0 { -1.0 } else { 1.0 }, NUDGE << dull),
+            // 试探时假定向右推偏航增大；方向反了，量出来的响应带负号，之后自然反过来。
+            let (part, ms) = match rate {
+                None => (PROBES[probe].0 * -seen.signum(), PROBES[probe].1),
                 Some(rate) => {
-                    // 略微少推一点，免得来回越过。
-                    let need = -0.9 * seen / rate;
+                    // 略微少推一点，免得来回越过；一推预期最多转 [`STEP`]，偏得多就分几推。
+                    let need = -(0.85 * seen).clamp(-STEP, STEP) / rate;
                     let ms = need.abs().round() as u64;
                     if ms < PULSE.0 {
                         // 比最短的一推还少：推得浅一些。
-                        let part = (need.abs() / PULSE.0 as f32).max(0.3);
+                        let part = (need.abs() / PULSE.0 as f32).max(PROBES[0].0);
                         (need.signum() * part, PULSE.0)
                     } else {
                         (need.signum(), ms.min(PULSE.1))
                     }
                 }
             };
-            let x = (push * f32::from(StickPosition::FULL)).round() as i16;
+            let x = (part * full).round() as i16;
+            let push = f32::from(x) / full * ms as f32;
+            if spent + push.abs() > SPENT as f32 {
+                return Ok(Err(format!("累计推杆已到上限仍未对正，停止校正（{said}）")));
+            }
             self.pad.check()?;
             self.pad.hold(right(x, 0), ms)?;
-            self.pad.hold(PadState::default(), STILL)?;
-            let now = match self.camera_yaw(at, hang)? {
+            let end = monotonic_ms();
+            self.pad.hold(PadState::default(), lag)?;
+            spent += push.abs();
+            let (now, body) = match self.gaze(end + lag, at, hang)? {
                 Ok(now) => now,
                 Err(why) => return Ok(Err(format!("{why}（{said}，又推 {x}×{ms} 毫秒）"))),
             };
             said += &format!("，推 {x}×{ms} 毫秒后 {now:+.1}°");
-            if now.abs() <= AIMED {
+            let moved = now - seen;
+            let stop = |why: &str| Ok(Err(format!("{why}，停止校正（{said}）")));
+            if (body.0 - first.1.0).abs().max((body.1 - first.1.1).abs()) > 3 {
+                return stop("转镜头时角色在画面里的位置变了");
+            }
+            if moved.abs() > JUMP || moved.abs() > FAST * SWING * push.abs() + 3.0 {
+                return stop("镜头转得远比预期多");
+            }
+            if let Some(rate) = rate {
+                let due = rate * push;
+                if due.abs() >= 2.0 && moved * due < 0.0 && moved.abs() > 1.5 {
+                    return stop("镜头转的方向与试探时相反");
+                }
+                if moved.abs() > 2.0 * due.abs() + 2.0 || moved.abs() < due.abs() / 2.0 - 2.0 {
+                    return stop("镜头转的幅度与预期不符");
+                }
+                if now.abs() > seen.abs() + 2.0 {
+                    return stop("镜头越转越偏");
+                }
+            }
+            if now.abs() > START {
+                return stop("镜头偏航超出可校正的范围");
+            }
+            (swung, pushed, seen) = (swung + moved, pushed + push, now);
+            if seen.abs() <= AIMED {
                 return Ok(Ok(said + "；"));
             }
-            let moved = now - seen;
-            if moved.abs() < 1.0 {
-                dull += 1;
-                if dull >= 2 {
-                    return Ok(Err(format!("推右摇杆后镜头没有转，停止校正（{said}）")));
-                }
+            if rate.is_some() || swung.abs() >= LEARNT {
+                rate = Some(swung / pushed);
             } else {
-                dull = 0;
-                rate = Some(moved / (push * ms as f32));
-            }
-            if now.abs() > seen.abs() + 2.0 {
-                worse += 1;
-                if worse >= 2 {
-                    return Ok(Err(format!("镜头越转越偏，停止校正（{said}）")));
+                probe += 1;
+                if probe == PROBES.len() {
+                    return stop("推右摇杆后镜头没有转");
                 }
             }
-            seen = now;
         }
         Ok(Err(format!("镜头偏航未能校正到 {AIMED}° 以内（{said}）")))
     }

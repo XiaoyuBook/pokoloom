@@ -4,7 +4,11 @@ use super::*;
 use crate::{
     air::{Fly, Hang, Sky},
     record::{Cells, Header, Record, Step as Entry},
-    rig::offline::{actions, with_site},
+    rig::{
+        Played,
+        offline::{actions, stamp as stamp_frame, with_site},
+    },
+    run::fly::Steady,
     wire::{
         plain::{Plain, Voxel},
         tests::{
@@ -12,12 +16,13 @@ use crate::{
         },
     },
 };
+use input_port::manual::StickPosition;
 use input_port::sim::{Observed, SimLink};
 use std::{
     collections::HashMap,
     path::Path,
     sync::{
-        Arc, Mutex,
+        Arc,
         atomic::{AtomicBool, Ordering},
     },
     time::{Duration, Instant},
@@ -252,151 +257,121 @@ fn float_stamp_is_not_confirmed_when_the_world_disagrees() {
     }
 }
 
-/// 模拟板上右摇杆现在往右推了几成，往左为负。
-fn right_x(board: &SimLink) -> f32 {
-    board.with_device(|d| {
-        d.trace()
-            .iter()
-            .rev()
-            .find_map(|e| match e {
-                Observed::Pad(p) => Some((f32::from(p.sticks[1].0) / 1000.0).clamp(-1.0, 1.0)),
-                Observed::Dual(_) => Some(0.0),
-                _ => None,
-            })
-            .unwrap_or(0.0)
-    })
+/// 第几次推杆（从 1 数起）时，向右满推一毫秒镜头转几度。
+type Rate = fn(usize) -> f32;
+
+/// 会转的镜头。右摇杆往右满推时偏航每毫秒变 `rate` 度（实机约 0.08），推得浅按比例慢；
+/// 推完杆 `lag` 毫秒之后采到的画面才是转过之后的样子。转了多少全按手柄脚本规定的行程与
+/// 时长算，画面按它标的采集时刻来画，所以结果与机器快慢、线程怎么调度都无关。
+#[derive(Clone)]
+struct Camera {
+    start: f32,
+    rate: Rate,
+    lag: u64,
+    log: Played,
 }
 
-/// 收尾时让累计偏航的线程停下。
-struct Watch(Arc<AtomicBool>);
-impl Drop for Watch {
-    fn drop(&mut self) {
-        self.0.store(true, Ordering::Relaxed);
+impl Camera {
+    fn new(start: f32, rate: Rate, lag: u64) -> Self {
+        Self {
+            start,
+            rate,
+            lag,
+            log: Played::default(),
+        }
+    }
+    /// 标着 `at` 时刻的画面上看得到的偏航；`None` 为主机里此刻真正的偏航。
+    fn yaw(&self, at: Option<u64>) -> f32 {
+        let (mut yaw, mut n) = (self.start, 0);
+        for &(pad, ms, end) in self.log.lock().unwrap().iter() {
+            if pad.right.x == 0 {
+                continue;
+            }
+            n += 1;
+            if at.is_none_or(|at| at >= end + self.lag) {
+                let part = f32::from(pad.right.x) / f32::from(StickPosition::FULL);
+                yaw += (self.rate)(n) * part * ms as f32;
+            }
+        }
+        yaw
+    }
+    /// 右摇杆往左右各推过几次，以及折合满推一共多少毫秒。
+    fn pushes(&self) -> (usize, f32) {
+        let log = self.log.lock().unwrap();
+        let pushes = log.iter().filter(|p| p.0.right.x != 0);
+        let spent = pushes
+            .clone()
+            .map(|p| f32::from(p.0.right.x.abs()) / f32::from(StickPosition::FULL) * p.1 as f32)
+            .sum();
+        (pushes.count(), spent)
+    }
+    /// 画面来源：场面按当时看得到的偏航现画，按过 ZL+A 之后目标格变成方块。
+    fn world(&self, before: &Scene) -> impl FnMut(&SimLink) -> Arc<Vec<u8>> + Send + 'static {
+        let (camera, before) = (self.clone(), before.clone());
+        let mut drawn = HashMap::<(i32, bool, bool), Arc<Vec<u8>>>::new();
+        move |board| {
+            let yaw = camera.yaw(Some(stamp_frame()));
+            let (zl, presses) = pad(board);
+            let key = ((yaw * 4.0).round() as i32, zl, presses > 0);
+            drawn
+                .entry(key)
+                .or_insert_with(|| {
+                    Scene {
+                        yaw: key.0 as f32 / 4.0,
+                        hint: if zl { Hint::Place } else { Hint::Released },
+                        ..if key.2 {
+                            placed(&before)
+                        } else {
+                            before.clone()
+                        }
+                    }
+                    .bytes()
+                })
+                .clone()
+        }
+    }
+    /// 在这台镜头前放一块，采集延迟标成 `latency`。
+    fn stamp(
+        &self,
+        before: &Scene,
+        latency: u64,
+        check: impl FnOnce(&mut Site, Result<Sky, Halt>, &SimLink),
+    ) {
+        with_site(self.world(before), |site, board, path| {
+            site.pad.tell(self.log.clone());
+            site.memory.target.as_mut().unwrap().latency_ms = latency;
+            job(site, path);
+            let sky = Sky::new(Cells::new(), Cells::new(), AT).aligned();
+            let step = Fly::Stamp(sky.hand.size, sky.hand.tilt, 0);
+            let done = site.fly("build", sky, &[step], 0);
+            check(site, done, board);
+        });
     }
 }
 
-/// 会转的镜头：右摇杆往右满推时，偏航每毫秒变 `rate` 度（实机约 0.08），推得浅就慢；
-/// 画面按当时的偏航现画。另起一个线程每两毫秒看一次模拟板，把推杆的时长累计成偏航。
-/// 按过 ZL+A 之后目标格变成方块。返回画面来源和当前偏航。
-fn turning(
-    before: &Scene,
-    start: f32,
-    rate: impl Fn(usize) -> f32 + Send + 'static,
-) -> (
-    impl FnMut(&SimLink) -> Arc<Vec<u8>> + Send + 'static,
-    Arc<Mutex<f32>>,
-) {
-    let yaw = Arc::new(Mutex::new(start));
-    let (shared, before) = (yaw.clone(), before.clone());
-    let mut rate = Some(rate);
-    let mut watch = None::<Watch>;
-    let mut drawn = HashMap::<(i32, bool, bool), Arc<Vec<u8>>>::new();
-    let mut last = None::<Arc<Vec<u8>>>;
-    let next = move |board: &SimLink| {
-        if watch.is_none() {
-            let stop = Arc::new(AtomicBool::new(false));
-            watch = Some(Watch(stop.clone()));
-            let (board, yaw, rate) = (board.clone(), yaw.clone(), rate.take().unwrap());
-            std::thread::spawn(move || {
-                // 第几次推杆：松开又推下算新的一次。
-                let (mut then, mut pushes, mut pushing) = (Instant::now(), 0, false);
-                while !stop.load(Ordering::Relaxed) {
-                    std::thread::sleep(Duration::from_millis(2));
-                    let (x, now) = (right_x(&board), Instant::now());
-                    if x != 0.0 {
-                        pushes += usize::from(!pushing);
-                        let ms = now.duration_since(then).as_secs_f32() * 1000.0;
-                        *yaw.lock().unwrap() += rate(pushes) * x * ms;
-                    }
-                    (pushing, then) = (x != 0.0, now);
-                }
-            });
-        }
-        // 镜头还在转的时候不画新画面。
-        if right_x(board) != 0.0
-            && let Some(frame) = &last
-        {
-            return frame.clone();
-        }
-        let (zl, presses) = pad(board);
-        let key = ((*yaw.lock().unwrap() * 4.0).round() as i32, zl, presses > 0);
-        let frame = drawn
-            .entry(key)
-            .or_insert_with(|| {
-                Scene {
-                    yaw: key.0 as f32 / 4.0,
-                    hint: if zl { Hint::Place } else { Hint::Released },
-                    ..if key.2 {
-                        placed(&before)
-                    } else {
-                        before.clone()
-                    }
-                }
-                .bytes()
-            })
-            .clone();
-        last = Some(frame.clone());
-        frame
-    };
-    (next, shared)
-}
-
-/// 右摇杆往左右各推过几次（松开又推下算一次）。
-fn turns(board: &SimLink) -> usize {
-    board.with_device(|d| {
-        let (mut n, mut pushing) = (0, false);
-        for e in d.trace() {
-            let now = match e {
-                Observed::Pad(p) => p.sticks[1].0 != 0,
-                Observed::Dual(_) => false,
-                _ => continue,
-            };
-            n += usize::from(now && !pushing);
-            pushing = now;
-        }
-        n
-    })
-}
-
-/// 第几次推杆时，向右满推一毫秒镜头转几度。
-type Rate = fn(usize) -> f32;
-/// 转不正的一例：名字、场面、起始偏航、镜头的响应、该报什么、推了几次杆。
-type Stuck = (
-    &'static str,
-    Scene,
-    f32,
-    Rate,
-    &'static str,
-    std::ops::RangeInclusive<usize>,
-);
-
 /// 实机发现：按标准流程起飞后镜头偏航十几度，按住 ZL 不会把镜头转正，5° 的容差永远过不了，
 /// 一块也放不下去。程序须自己把镜头转正：量偏航、推右摇杆、再量，对正之后才放。
-/// 镜头转得快慢、往哪边转都不写死，由第一次试探量出来。
+/// 镜头转得快慢、往哪边转都不写死，由试探量出来。
 #[test]
 fn repair_camera_yaw_is_corrected_before_the_stamp() {
     // 起始偏航、右推每毫秒转几度：实机的样子、慢一半、快一倍、方向相反、每次快慢不一。
-    let cases: [(f32, Rate); 6] = [
+    let cases: [(f32, Rate); 7] = [
         (16.0, |_| 0.08),
         (-14.0, |_| 0.08),
         (16.0, |_| 0.04),
         (12.0, |_| 0.16),
         (16.0, |_| -0.08),
         (20.0, |n| [0.1, 0.07, 0.09, 0.06][n % 4]),
+        (-23.0, |_| 0.08),
     ];
     for (start, rate) in cases {
-        let before = Scene::default();
-        let (next, yaw) = turning(&before, start, rate);
-        with_site(next, |site, board, path| {
-            job(site, path);
-            let sky = Sky::new(Cells::new(), Cells::new(), AT).aligned();
-            let step = Fly::Stamp(sky.hand.size, sky.hand.tilt, 0);
-            let sky = site
-                .fly("build", sky, &[step], 0)
-                .unwrap_or_else(|h| panic!("{start}° {}：{}", rate(1), h.why));
-            let (end, pushes) = (*yaw.lock().unwrap(), turns(board));
+        let camera = Camera::new(start, rate, 400);
+        camera.stamp(&Scene::default(), 400, |site, done, board| {
+            let sky = done.unwrap_or_else(|h| panic!("{start}° {}：{}", rate(1), h.why));
+            let (end, (pushes, spent)) = (camera.yaw(None), camera.pushes());
             assert!(end.abs() <= 5.0, "{start}°：停在 {end}°");
-            assert!((1..=6).contains(&pushes), "{start}°：推了 {pushes} 次");
+            assert!((1..=8).contains(&pushes), "{start}°：推了 {pushes} 次");
+            assert!(spent <= 450.0, "{start}°：折合满推 {spent} 毫秒");
             assert!(sky.blocks.contains(&TARGET));
             assert_eq!(pad(board).1, 1);
             assert_eq!(site.stacks(), [12]);
@@ -405,26 +380,56 @@ fn repair_camera_yaw_is_corrected_before_the_stamp() {
     }
 }
 
+/// 评审必改 1：推完杆只等 250 毫秒就量，采集延迟 900 毫秒时读到的全是推之前的旧画面，
+/// 把旧读数当成这一推的结果，镜头被推到 -19° 却报“已对正”。修复前这里停在十几度开外
+/// 还照放不误；现在每一推都等够采集延迟、画面停住再量，延迟长短不影响结果。
+#[test]
+fn repair_camera_is_measured_only_after_the_capture_delay() {
+    for (start, lag) in [(16.0, 900), (-12.0, 1500), (16.0, 300)] {
+        let camera = Camera::new(start, |_| 0.08, lag);
+        camera.stamp(&Scene::default(), lag, |_, done, board| {
+            done.unwrap_or_else(|h| panic!("{start}° 延迟 {lag}：{}", h.why));
+            let end = camera.yaw(None);
+            assert!(end.abs() <= 5.0, "{start}° 延迟 {lag}：主机里停在 {end}°");
+            assert_eq!(pad(board).1, 1);
+        });
+    }
+    // 标定的延迟比真实的短（标错了）：每次读到的都是上一推之前的旧画面，量出的变化与推的
+    // 对不上。停下，不放；累计推杆有上限，镜头也没有被带出象限。
+    let camera = Camera::new(16.0, |_| 0.08, 3000);
+    camera.stamp(&Scene::default(), 400, |_, done, board| {
+        let why = done.err().unwrap().why;
+        assert!(why.contains("停止校正"), "{why}");
+        assert!(camera.pushes().1 <= 450.0);
+        assert!(camera.yaw(None).abs() < 45.0, "{}", camera.yaw(None));
+        assert_eq!(pad(board).1, 0);
+    });
+}
+
 /// 镜头本来就正：不推右摇杆，照常放下。
 #[test]
 fn camera_already_square_is_left_alone() {
     for start in [0.0, 2.0, -2.5] {
-        let before = Scene::default();
-        let (next, yaw) = turning(&before, start, |_| 0.08);
-        with_site(next, |site, board, path| {
-            job(site, path);
-            let sky = Sky::new(Cells::new(), Cells::new(), AT).aligned();
-            let step = Fly::Stamp(sky.hand.size, sky.hand.tilt, 0);
-            site.fly("build", sky, &[step], 0)
-                .unwrap_or_else(|h| panic!("{start}°：{}", h.why));
-            assert_eq!(turns(board), 0, "{start}°");
-            assert_eq!(*yaw.lock().unwrap(), start);
+        let camera = Camera::new(start, |_| 0.08, 400);
+        camera.stamp(&Scene::default(), 400, |_, done, board| {
+            done.unwrap_or_else(|h| panic!("{start}°：{}", h.why));
+            assert_eq!(camera.pushes().0, 0, "{start}°");
             assert_eq!(pad(board).1, 1);
         });
     }
 }
 
+/// 转不正的一例：名字、场面、镜头、该报什么、推了几次杆。
+type Stuck = (
+    &'static str,
+    Scene,
+    Camera,
+    &'static str,
+    std::ops::RangeInclusive<usize>,
+);
+
 /// 转不正就停：不按放置键，账本里没有待确认的放置；停在能垂直落地的地方，按可控停机收工。
+/// 不管镜头怎么响应，主机里真正的偏航始终到不了分不清象限的 45°。
 #[test]
 fn camera_that_will_not_square_stops_before_the_press() {
     let clear = Scene::default();
@@ -433,52 +438,132 @@ fn camera_that_will_not_square_stops_before_the_press() {
         preview: vec![],
         ..clear.clone()
     };
-    let cases: [Stuck; 4] = [
+    // 评审必改 1：左边有一块已放的方块，镜头甩过 45° 之后它正好落在“正前方”的位置上。
+    let beside = Scene {
+        blocks: vec![cell(-1, 0, 0)],
+        ..clear.clone()
+    };
+    let at = |start: f32, rate: Rate| Camera::new(start, rate, 400);
+    let cases: [Stuck; 9] = [
         (
-            "摇杆没有反应",
+            "摇杆没有反应：四档试探都看不出变化",
             clear.clone(),
-            16.0,
-            |_| 0.0,
+            at(16.0, |_| 0.0),
             "没有转",
-            2..=2,
+            4..=4,
         ),
         (
-            "越推越偏：每次都朝偏的一边转",
+            "试探量出方向之后，镜头却朝另一边转",
             clear.clone(),
-            10.0,
-            |n| if n % 2 == 1 { -0.1 } else { 0.1 },
-            "校正",
-            2..=6,
+            at(16.0, |n| if n <= 3 { 0.08 } else { -0.08 }),
+            "相反",
+            4..=4,
         ),
         (
-            "转得太猛，试探的一推就转过了四十度，分不清格子朝哪边",
+            "试探之后响应忽然小了十倍",
             clear.clone(),
-            16.0,
-            |_| 0.9,
-            "量不出镜头偏航",
+            at(20.0, |n| if n <= 3 { 0.08 } else { 0.008 }),
+            "幅度与预期不符",
+            4..=4,
+        ),
+        (
+            "转得太猛：修复前试探的一推就甩过四十度，现在三成行程的一推转了十度就停",
+            clear.clone(),
+            at(16.0, |_| 0.9),
+            "远比预期多",
             1..=1,
         ),
-        ("量不出偏航", bare, 16.0, |_| 0.08, "量不出镜头偏航", 0..=0),
+        (
+            "评审反例：起始 25°、每毫秒 1.35°，修复前一路推到 -198°",
+            beside.clone(),
+            at(25.0, |_| 1.35),
+            "远比预期多",
+            1..=1,
+        ),
+        (
+            "起始偏航超过 25°：不推",
+            clear.clone(),
+            at(27.0, |_| 0.08),
+            "不自动校正",
+            0..=0,
+        ),
+        (
+            "起始偏航超过 25°（另一边）：不推",
+            clear.clone(),
+            at(-30.0, |_| 0.08),
+            "不自动校正",
+            0..=0,
+        ),
+        (
+            "转得太慢：累计推杆到了上限",
+            clear.clone(),
+            at(24.0, |_| 0.03),
+            "上限",
+            3..=8,
+        ),
+        (
+            "量不出偏航",
+            bare,
+            at(16.0, |_| 0.08),
+            "量不出镜头偏航",
+            0..=0,
+        ),
     ];
-    for (name, before, start, rate, why, pushes) in cases {
-        let (next, _) = turning(&before, start, rate);
-        with_site(next, |site, board, path| {
-            job(site, path);
-            let sky = Sky::new(Cells::new(), Cells::new(), AT).aligned();
-            let step = Fly::Stamp(sky.hand.size, sky.hand.tilt, 0);
-            let halt = site.fly("build", sky, &[step], 0).unwrap_err();
+    for (name, before, camera, why, pushes) in cases {
+        camera.stamp(&before, 400, |site, done, board| {
+            let halt = done.err().unwrap_or_else(|| panic!("{name}：放下去了"));
             assert!(halt.why.contains(why), "{name}: {}", halt.why);
-            assert!(pushes.contains(&turns(board)), "{name}: {}", turns(board));
+            let (count, spent) = camera.pushes();
+            assert!(pushes.contains(&count), "{name}: 推了 {count} 次");
+            assert!(spent <= 450.0, "{name}: 折合满推 {spent} 毫秒");
+            let end = camera.yaw(None);
+            assert!(end.abs() < 45.0, "{name}: 主机里转到了 {end}°");
             assert_eq!(pad(board).1, 0, "{name}");
             assert_eq!(site.stacks(), [13], "{name}");
             let job = site.job().unwrap();
             assert!(!job.has_pending() && job.owned().is_empty(), "{name}");
             // 推过杆之后停下的，都按可控停机处理，收工时解除变身。
-            if turns(board) > 0 {
+            if count > 0 {
                 assert!(site.controlled, "{name}");
             }
         });
     }
+}
+
+/// 评审建议 2：偏航要连着两张画面停住不动、读数又一致才采信；单看一张、画面还在动、
+/// 读数跳了，都不算数。
+#[test]
+fn yaw_is_trusted_only_when_two_looks_in_a_row_agree() {
+    let look = |yaw: f32| {
+        Scene {
+            yaw,
+            ..Scene::default()
+        }
+        .shot()
+        .thumb()
+    };
+    let (still, turned) = (look(0.0), look(10.0));
+    let mut steady = Steady::default();
+    assert_eq!(steady.see(Ok(0.4), still.clone()), None, "只看了一张");
+    assert_eq!(steady.see(Ok(0.8), still.clone()), Some(0.6));
+    // 画面没动，读数却差出两度。
+    let mut steady = Steady::default();
+    assert_eq!(steady.see(Ok(0.0), still.clone()), None);
+    assert_eq!(steady.see(Ok(2.0), still.clone()), None);
+    assert!(steady.why.contains("不一致"), "{}", steady.why);
+    // 再来一张与上一张一致的就算数：比的是相邻两张。
+    assert_eq!(steady.see(Ok(2.4), still.clone()), Some(2.2));
+    // 读数一样，画面却在动。
+    let mut steady = Steady::default();
+    assert_eq!(steady.see(Ok(0.0), still.clone()), None);
+    assert_eq!(steady.see(Ok(0.0), turned.clone()), None);
+    assert!(steady.why.contains("还在动"), "{}", steady.why);
+    // 中间有一张量不出来：前面那张作废，重新凑两张。
+    let mut steady = Steady::default();
+    assert_eq!(steady.see(Ok(0.0), still.clone()), None);
+    assert_eq!(steady.see(Err("角色被遮挡".into()), still.clone()), None);
+    assert_eq!(steady.see(Ok(0.0), still.clone()), None);
+    assert_eq!(steady.see(Ok(0.0), still), Some(0.0));
 }
 
 /// 同上，提示行按各个场面自己的画。

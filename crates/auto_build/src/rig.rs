@@ -159,7 +159,15 @@ pub struct Pad {
     /// 与 `Eye` 共用的前态年龄，见 `Clock::Script`。
     #[cfg(test)]
     aged: Arc<AtomicU64>,
+    /// 走完的每一段脚本：输出、规定的时长、走完的时刻。测试里的假世界据此推算镜头转了多少，
+    /// 不去量宿主实际睡了多久。
+    #[cfg(test)]
+    played: Played,
 }
+
+/// 见 `Pad::played`。
+#[cfg(test)]
+pub(crate) type Played = Arc<Mutex<Vec<(PadState, u64, u64)>>>;
 
 impl Pad {
     pub(crate) fn open(port: &str, eye: &mut Eye, interrupt: Interrupt) -> Result<Self, String> {
@@ -200,6 +208,8 @@ impl Pad {
             neutral_at: None,
             #[cfg(test)]
             aged: eye.aged.clone(),
+            #[cfg(test)]
+            played: Played::default(),
         };
         let lease = pad
             .port
@@ -335,6 +345,11 @@ impl Pad {
     pub(crate) fn release(&self) {
         let _ = self.begin(&[]);
     }
+    /// 走完的脚本另记进 `log`，见 `Pad::played`。
+    #[cfg(test)]
+    pub(crate) fn tell(&mut self, log: Played) {
+        self.played = log;
+    }
     pub(crate) fn hold(&self, pad: PadState, ms: u64) -> Result<(), String> {
         self.play(&[(pad, ms)])
     }
@@ -367,7 +382,12 @@ impl Pad {
                 if seen == parts.len() {
                     // 只计脚本规定的时长，不计宿主实际等了多久。
                     #[cfg(test)]
-                    age(&self.aged, parts.iter().map(|p| p.1));
+                    {
+                        age(&self.aged, parts.iter().map(|p| p.1));
+                        let end = monotonic_ms();
+                        let mut log = self.played.lock().unwrap();
+                        log.extend(parts.iter().map(|&(p, ms)| (p, ms, end)));
+                    }
                     return Ok(());
                 }
                 break;
