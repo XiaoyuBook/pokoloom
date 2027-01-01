@@ -343,20 +343,30 @@ impl Shot {
         let wide = (limit + 16).pow(2);
         let most = near
             .iter()
-            .filter(|b| far(b.0) <= wide)
-            .map(|b| b.1)
+            .filter(|b| far(b.at) <= wide)
+            .map(|b| b.size)
             .max()?;
-        near.into_iter()
-            .filter(|b| far(b.0) <= limit * limit && b.1 * 3 > most)
-            .map(|b| b.0)
-            .min_by_key(|&c| far(c))
+        let first = near
+            .iter()
+            .filter(|b| far(b.at) <= limit * limit && b.size * 3 > most)
+            .min_by_key(|b| far(b.at))?;
+        // 实机：帽子上的圈会把角色分成帽子和身子两团，哪团离得近随镜头变，位置就差出七八格缩略像素。
+        // 挨着、中心又相距不到一个身子的几团是同一个角色，取最大的一团；面前一格的预览离得远，不算。
+        let same = |b: &&Blob| {
+            let (dx, dy) = (b.at.0 - first.at.0, b.at.1 - first.at.1);
+            b.touches(first) && dx * dx + dy * dy <= BODY * BODY
+        };
+        near.iter()
+            .filter(same)
+            .max_by_key(|b| (b.size, -far(b.at)))
+            .map(|b| b.at)
     }
 
     /// 画面中部大小像角色身体的浅蓝色块的中心和面积。
     ///
     /// 角色身体下半部是浅蓝色，上半部的帽兜是浅紫色，低头时会盖住大半个身体，
     /// 因此两种颜色合起来算；草地、泥路和方块都没有这两种颜色。
-    fn blues(&self, light: Light) -> Vec<((i32, i32), i32)> {
+    fn blues(&self, light: Light) -> Vec<Blob> {
         let color = |x: i32, y: i32| self.rgb(x * 8 + 4, y * 8 + 4).map(i32::from);
         let hood = |x: i32, y: i32| {
             let [r, g, b] = color(x, y);
@@ -402,7 +412,16 @@ impl Shot {
             if (5..=if whole { 450 } else { 260 }).contains(&blob.len()) {
                 let n = blob.len() as i32;
                 let (x, y) = blob.iter().fold((0, 0), |s, c| (s.0 + c.0, s.1 + c.1));
-                found.push(((x / n, y / n), n));
+                let span = |of: fn(&(i32, i32)) -> i32| {
+                    let all = blob.iter().map(of);
+                    (all.clone().min().unwrap_or(0), all.max().unwrap_or(0))
+                };
+                found.push(Blob {
+                    at: (x / n, y / n),
+                    size: n,
+                    across: span(|c| c.0),
+                    down: span(|c| c.1),
+                });
             }
         }
         found
@@ -447,6 +466,25 @@ impl Shot {
             *v = sum as f32 / (3 * TS * TS) as f32;
         }
         Thumb(px)
+    }
+}
+
+/// 同一个角色分成的几团，中心最多相距这么多缩略像素。实机量到帽子与身子两团相距 6.2～7.7。
+const BODY: i32 = 10;
+
+/// 一团像角色的颜色：中心、面积和横竖各占的范围，缩略像素。
+struct Blob {
+    at: (i32, i32),
+    size: i32,
+    across: (i32, i32),
+    down: (i32, i32),
+}
+
+impl Blob {
+    /// 两团之间至多隔一行或一列。
+    fn touches(&self, other: &Blob) -> bool {
+        let near = |a: (i32, i32), b: (i32, i32)| a.0 <= b.1 + 2 && b.0 <= a.1 + 2;
+        near(self.across, other.across) && near(self.down, other.down)
     }
 }
 
