@@ -118,6 +118,10 @@ const ISSUES: Record<string, Message> = {
     title: "本机保存的扫描数据读不出来",
     fix: "文件没有改动。可以清空扫描数据（会改名留底）后重新导入。",
   },
+  placement_invalid: {
+    title: "这不是能用的落位",
+    fix: "落位要在岛上放好并确认之后再导出。",
+  },
   // 文件格式
   invalid_json: { title: "不是有效的 JSON 文件", fix: CHECK_FILE },
   invalid_unicode: { title: "文件里有损坏的文字编码", fix: CHECK_FILE },

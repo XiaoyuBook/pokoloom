@@ -123,8 +123,10 @@ pub(crate) fn finish_site(
 use crate::{
     air::{self, Hang, Relief, Size, Sky},
     field::{Field, Laid},
+    placed,
     plan::{Cell, Column, Step, Structure, World},
     pouch::enough,
+    quote,
     run::{
         STACK, TEXT_CRUSH, TEXT_IDLE,
         fly::{TEXT_BREAK, TEXT_FLOAT, TEXT_HUMAN},
@@ -133,7 +135,7 @@ use crate::{
     sight::{SLOTS, Shot, TEXT_PLACE, TEXT_REPLACE},
     target::Need,
 };
-use loom_core::blueprint::Blueprint;
+use island_map::{BaseIsland, Island, IslandMap};
 use std::{collections::BTreeSet, process::ExitCode, sync::Arc};
 
 const HELP: &str = "\
@@ -162,6 +164,9 @@ const HELP: &str = "\
   pokoloom-build cycle    <实机参数> --allow-demolish [--at x,z]
                           （正常拆除 --at 只断言搭完终点，不改变路线或续做站位）
   pokoloom-build fly-plan --blueprint <文件> [--steps] [现场参数]
+  pokoloom-build place    --placement <落位文件> --island <岛模型> [--steps] [--out <目录>]
+                          （岛编辑器导出的整栋落位：换算成场地与 --at 并给出同样的计划；
+                            --out 写出 blueprint.json 与 field.json。只做计算，不连设备）
   pokoloom-build fly-build | fly-demolish | fly-cycle <实机参数> [现场参数]
                           （用电磁飘浮施工；后两个须加 --allow-demolish。搭建一次只放一块；
                             每次放置前量镜头偏航，偏了只推右摇杆左右转正，转不正就停；
@@ -248,16 +253,60 @@ fn structure_from(args: &Args, start: Option<Column>) -> Result<Structure, Strin
 fn blueprint_cells(args: &Args) -> Result<BTreeSet<Cell>, String> {
     let text = std::fs::read_to_string(args.need("--blueprint")?)
         .map_err(|e| format!("蓝图不可读：{e}"))?;
-    let blueprint = Blueprint::from_json_str(&text).map_err(|e| format!("蓝图无效：{e:?}"))?;
-    let d = &blueprint.bounds.size;
-    if d.width_x > 128
-        || d.height_y > 64
-        || d.depth_z > 128
-        || u64::from(d.width_x) * u64::from(d.height_y) * u64::from(d.depth_z) > 16384
-    {
-        return Err("蓝图超出施工预算".into());
+    quote::building(&text).map(|b| b.structure.cells().clone())
+}
+
+/// `fly-plan` 与 `place` 打印同样的几行。用时只算按键和飞行本身，每次放置前后的核对另算，
+/// 上限见 `run::proof_ms`。拆除排不出时只说明原因：续搭时出发格可以在方块顶上，拆除不行。
+fn print_quote(
+    phases: [(&str, &Sky, Result<&quote::Phase, String>); 2],
+    steps: bool,
+) -> Result<(), String> {
+    for (name, ground, phase) in phases {
+        let phase = match phase {
+            Ok(phase) => phase,
+            Err(why) => {
+                println!("{name}：{why}");
+                continue;
+            }
+        };
+        println!("{}", phase.figures().line(name));
+        let stamps = phase
+            .steps
+            .iter()
+            .filter(|s| matches!(s, air::Fly::Stamp(..)))
+            .count();
+        if stamps > 0 {
+            println!("其中 {stamps} 次放置另须核对，每次约 1.8 秒加两倍采集延迟，没有算进用时");
+        }
+        println!("其中 {} 步停在被方块挡住的地方", phase.blind);
+        if steps {
+            let mut now = ground.clone();
+            for (i, step) in phase.steps.iter().enumerate() {
+                now.apply(*step)?;
+                let dark = if air::hidden(&now.blocks, now.at) {
+                    " 被挡"
+                } else {
+                    ""
+                };
+                println!("{i} {step:?} @{},{},{}{dark}", now.at.x, now.at.y, now.at.z);
+            }
+        }
     }
-    Structure::cells_of(&blueprint).map_err(|e| e.to_string())
+    Ok(())
+}
+
+/// 搭、拆各自从什么现场开始推演。
+fn grounds(cells: &Cells, have: &Cells, fixed: &Cells, start: Column) -> [Sky; 2] {
+    let at = Cell {
+        x: start.0,
+        y: 0,
+        z: start.1,
+    };
+    [
+        Sky::new(have.clone(), fixed.clone(), air::perch(have, start)),
+        Sky::new(cells.clone(), fixed.clone(), at).under(),
+    ]
 }
 
 /// `--avoid x,z;x,z`：场地上不能碰的东西，如花草树苗，贴地时绕开。
@@ -529,60 +578,51 @@ fn run(command: &str, args: &Args) -> Result<(), String> {
             let s = floating(args)?;
             let (start, fixed, _) = ground(args, &s)?;
             let have = have(args)?;
-            let build = air::build(&have, s.cells(), &fixed, start)?;
-            let demolish = air::demolish_targets(
-                s.cells(),
-                &s.cells().difference(&have).copied().collect(),
-                &fixed,
-                start,
+            let build = quote::build(s.cells(), &have, &fixed, start)?;
+            let demolish = quote::demolish(s.cells(), &have, &fixed, start);
+            let [up, down] = grounds(s.cells(), &have, &fixed, start);
+            print_quote(
+                [
+                    ("搭建", &up, Ok(&build)),
+                    ("拆除", &down, demolish.as_ref().map_err(Clone::clone)),
+                ],
+                args.flag("--steps"),
             )
-            .unwrap_or_else(|e| {
-                // 续搭时出发格可以在方块顶上，拆除不行；搭建照样给出。
-                println!("拆除：{e}");
-                Vec::new()
-            });
-            let at = air::perch(&have, start);
-            for (name, blocks, steps, hang, at) in [
-                ("搭建", have, build, Hang::Over, at),
-                (
-                    "拆除",
-                    s.cells().clone(),
-                    demolish,
-                    Hang::Under,
-                    Cell { y: 0, ..at },
-                ),
-            ] {
-                let mut sky = Sky::new(blocks, fixed.clone(), at);
-                sky.hang = hang;
-                // 只算按键和飞行本身。每次放置前后的核对另算，上限见 `run::proof_ms`。
-                let stamps = steps
-                    .iter()
-                    .filter(|s| matches!(s, air::Fly::Stamp(..)))
-                    .count();
-                println!(
-                    "{name}：{} 步，动作本身预计 {:.0} 秒{}",
-                    steps.len(),
-                    air::seconds(&sky, &steps),
-                    if stamps > 0 {
-                        format!("；另有 {stamps} 次放置的核对，每次约 1.8 秒加两倍采集延迟")
-                    } else {
-                        String::new()
-                    }
-                );
-                println!("其中 {} 步停在被方块挡住的地方", air::blind(&sky, &steps));
-                if args.flag("--steps") {
-                    let mut now = sky.clone();
-                    for (i, step) in steps.iter().enumerate() {
-                        now.apply(*step)?;
-                        let dark = if air::hidden(&now.blocks, now.at) {
-                            " 被挡"
-                        } else {
-                            ""
-                        };
-                        println!("{i} {step:?} @{},{},{}{dark}", now.at.x, now.at.y, now.at.z);
-                    }
-                }
+        }
+        "place" => {
+            let read = |name: &str| {
+                std::fs::read_to_string(args.need(name)?).map_err(|e| format!("{name} 不可读：{e}"))
+            };
+            let placement = placed::Placement::parse(&read("--placement")?)?;
+            let island = Island::new(
+                BaseIsland::default(),
+                IslandMap::from_json(&read("--island")?)?,
+            );
+            let turned = placed::convert(&placement, &island)?;
+            let (at, start) = (turned.at, turned.start);
+            // 规划也通过了才写：被拒的落位不留下任何文件。
+            let quote = placed::quote_of(&placement, &turned)?;
+            if let Some(out) = args.get("--out") {
+                let out = PathBuf::from(out);
+                std::fs::create_dir_all(&out)
+                    .and_then(|()| std::fs::write(out.join("blueprint.json"), &turned.blueprint))
+                    .and_then(|()| std::fs::write(out.join("field.json"), &turned.field))
+                    .map_err(|e| format!("--out 写不进去：{e}"))?;
             }
+            let cells = placement.building().structure.cells();
+            let laid = Field::parse(&turned.field)?.lay(cells, at, start)?;
+            let [up, down] = grounds(cells, &Cells::new(), &laid.fixed, laid.start);
+            print_quote(
+                [
+                    ("搭建", &up, Ok(&quote.build)),
+                    ("拆除", &down, Ok(&quote.demolish)),
+                ],
+                args.flag("--steps"),
+            )?;
+            println!(
+                "等同于 fly-plan --at {},{} --start {},{}",
+                at.0, at.1, start.0, start.1
+            );
             Ok(())
         }
         "learn" => {
@@ -708,7 +748,7 @@ fn gate(real: bool, allow: bool, remove: bool) -> Result<(), String> {
 fn parse(command: &str, raw: Vec<String>) -> Result<Args, String> {
     let short = command.strip_prefix("fly-").unwrap_or(command);
     let mut names=match short{
- "plan"=>"--blueprint --start --steps", "learn" if short==command=>"--memory --image --as --slot --count --target-calib", "probe" if short==command=>"--memory --image --slot --view --before --yaw-span --target-px --start --level --preview-up --have",
+ "plan"=>"--blueprint --start --steps", "place" if short==command=>"--placement --island --steps --out", "learn" if short==command=>"--memory --image --as --slot --count --target-calib", "probe" if short==command=>"--memory --image --slot --view --before --yaw-span --target-px --start --level --preview-up --have",
  "build"|"demolish"|"cycle"=>"--blueprint --start --port --memory --out --stock --slot --device --from-step --to-step --video --record --confirm-site-reviewed --confirm-real-device --allow-demolish --have --avoid --at --land",
  ""|"help"|"--help"=>"",_=>return Err("未知命令".into())}.to_owned();
     if command.starts_with("fly-") {

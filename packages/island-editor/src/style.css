@@ -1404,3 +1404,68 @@
     animation: none !important;
   }
 }
+
+/* ---- 整栋落位 ---- */
+
+/* 右侧视角按钮的左边，宿主占着的右上角下面。 */
+.pl-placing {
+  position: absolute;
+  top: var(--_keep-top);
+  right: 92px;
+  z-index: 2;
+}
+.pl-placing > .pl-stamp {
+  width: 92px;
+  height: 44px;
+}
+.pl-placing .pl-face {
+  display: grid;
+  place-content: center;
+  font-size: 12px;
+  font-weight: 700;
+}
+.pl-placing.pl-letter {
+  width: 340px;
+  max-height: calc(100% - var(--_keep-top) - 150px);
+  overflow: auto;
+}
+.pl-placing h3 {
+  font-size: 18px;
+}
+.pl-placing p,
+.pl-placing [role="alert"] {
+  margin-top: 6px;
+}
+.pl-placing [role="alert"] {
+  padding-left: 10px;
+  border-left: 4px solid var(--_danger);
+}
+.pl-placing ul {
+  margin: 4px 0 0;
+  padding-left: 18px;
+}
+.pl-placing .pl-new-actions .pl-stamp {
+  flex: 1;
+  height: 40px;
+}
+.pl-quote {
+  width: 100%;
+  margin-top: 10px;
+  border-collapse: collapse;
+  font-variant-numeric: tabular-nums;
+}
+.pl-quote caption {
+  padding-bottom: 4px;
+  color: var(--_muted);
+  text-align: left;
+}
+.pl-quote th,
+.pl-quote td {
+  padding: 3px 4px;
+  border-top: 1px solid rgb(var(--_drop) / 18%);
+  text-align: right;
+  white-space: nowrap;
+}
+.pl-quote th[scope="row"] {
+  text-align: left;
+}

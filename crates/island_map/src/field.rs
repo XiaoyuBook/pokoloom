@@ -4,6 +4,7 @@
 use crate::{
     cell::{Cell, Date, Reading, Surface},
     map::{IslandMap, LIMIT, Object, Pos, Site},
+    site::{Above, MAX_SITE_SIDE},
 };
 use serde::Deserialize;
 
@@ -71,8 +72,8 @@ pub fn import_field(text: &str, date: Date, manual: bool) -> Result<IslandMap, S
     let depth = raw.height.len();
     let width = raw.height.first().map_or(0, String::len);
     if width == 0
-        || width > 4096
-        || depth > 4096
+        || width > MAX_SITE_SIDE as usize
+        || depth > MAX_SITE_SIDE as usize
         || raw.surface.len() != depth
         || raw.clear_layers < 0
     {
@@ -89,6 +90,9 @@ pub fn import_field(text: &str, date: Date, manual: bool) -> Result<IslandMap, S
         width: width as i32,
         depth: depth as i32,
         clear_layers: raw.clear_layers,
+        measured: Some(date),
+        // 看清的层数是相对这些地面高度说的，一并记下。
+        ground: Some(raw.height.clone()),
     };
     let inside = |x: i32, z: i32, w: i32, d: i32| {
         w >= 1
@@ -164,57 +168,79 @@ fn to_island(site: &Site, x: i32, z: i32) -> Pos {
 
 /// 把模型里第 `index` 个场地导回场地文件。场地格式写不下的内容（矛盾格、
 /// 0–9 以外的高度、草地和泥路以外的地表）会报错，不会悄悄丢掉。
+///
+/// 场地文件里“看清的格”连带着“上面看清了 `clear_layers` 层”的意思，所以只把净空现在还作数的
+/// 格写成看清（[`IslandMap::above`]）：没有记录亲眼看过的、地面在量净空之后变了的，都照未知写，
+/// 哪怕岛模型里有它的地面读数。`clear_layers` 是写成看清的各格里最少的。
+/// 旧格式的记录不能证明净空，不导出。
 pub fn export_field(map: &IslandMap, index: usize) -> Result<String, String> {
     let site = map.sites.get(index).ok_or("没有这个场地")?;
+    let clearance = map.clearance(index)?;
+    // 这一格写成看清的话，给出高度和地表的字。
+    let shown = |x: i32, z: i32| -> Result<Option<(char, char)>, String> {
+        let p = to_island(site, x, z);
+        match map.get(p) {
+            Cell::Unseen | Cell::Unclear { .. } => Ok(None),
+            Cell::Conflict { .. } => Err(format!("场地 ({x},{z}) 前后矛盾，先裁定再导出")),
+            Cell::Seen { reading, .. } => {
+                // 写不下的读数先报错，哪怕这一格最后照未知写：不悄悄丢掉。
+                let digit = u32::try_from(reading.height)
+                    .ok()
+                    .and_then(|h| char::from_digit(h, 10));
+                let (Some(digit), Surface::Grass | Surface::Path) = (digit, reading.surface) else {
+                    return Err(format!("场地 ({x},{z}) 的读数超出场地格式能写的范围"));
+                };
+                Ok(matches!(map.above(p), Above::Clear { .. })
+                    .then(|| (digit, reading.surface.letter())))
+            }
+        }
+    };
     let (mut height, mut surface) = (Vec::new(), Vec::new());
     for row in 0..site.depth {
         let z = site.origin_z + site.depth - 1 - row;
         let (mut h, mut s) = (String::new(), String::new());
         for col in 0..site.width {
-            let x = site.origin_x + col;
-            let (a, b) = match map.get(to_island(site, x, z)) {
-                Cell::Unseen | Cell::Unclear { .. } => ('?', '?'),
-                Cell::Seen { reading, .. } => {
-                    let digit = u32::try_from(reading.height)
-                        .ok()
-                        .and_then(|h| char::from_digit(h, 10));
-                    match (digit, reading.surface) {
-                        (Some(d), Surface::Grass | Surface::Path) => (d, reading.surface.letter()),
-                        _ => return Err(format!("场地 ({x},{z}) 的读数超出场地格式能写的范围")),
-                    }
-                }
-                Cell::Conflict { .. } => {
-                    return Err(format!("场地 ({x},{z}) 前后矛盾，先裁定再导出"));
-                }
-            };
+            let (a, b) = shown(site.origin_x + col, z)?.unwrap_or(('?', '?'));
             h.push(a);
             s.push(b);
         }
         height.push(h);
         surface.push(s);
     }
-    let in_site = |o: &&Object| {
-        let x = site.anchor_east - o.east - (o.width - 1);
-        let z = o.south - site.anchor_south;
-        x >= site.origin_x
-            && z >= site.origin_z
-            && x + o.width <= site.origin_x + site.width
-            && z + o.depth <= site.origin_z + site.depth
+    // 占用物不能压在未知的格上，也不能伸出场地。整个都在看清的格上的照原样写一条；
+    // 有一部分不在的，只把在看清的格上的那几格各写一条，读回来才不矛盾。
+    let known = |x: i32, z: i32| {
+        (site.origin_x..site.origin_x + site.width).contains(&x)
+            && (site.origin_z..site.origin_z + site.depth).contains(&z)
+            && matches!(shown(x, z), Ok(Some(_)))
     };
-    let obstacles = map
-        .objects
-        .iter()
-        .filter(in_site)
-        .map(|o| {
-            serde_json::json!({
-                "name": o.name,
-                "x": site.anchor_east - o.east - (o.width - 1),
-                "z": o.south - site.anchor_south,
-                "width": o.width,
-                "depth": o.depth,
-            })
-        })
-        .collect::<Vec<_>>();
+    let mut obstacles = Vec::new();
+    for o in &map.objects {
+        // 场地的 x 向西增大：东西方向最小的 x 是物件最东一格。物件记录的宽深可以很大，
+        // 先裁到场地里再逐格看，不按它自己的大小遍历。
+        let x = i64::from(site.anchor_east) - i64::from(o.east) - i64::from(o.width - 1);
+        let z = i64::from(o.south) - i64::from(site.anchor_south);
+        let clip = |from: i64, len: i32, low: i32, all: i32| {
+            let lo = from.max(i64::from(low));
+            let hi = (from + i64::from(len.max(0))).min(i64::from(low) + i64::from(all));
+            (lo as i32, (hi - lo).max(0) as i32)
+        };
+        let (x0, wide) = clip(x, o.width, site.origin_x, site.width);
+        let (z0, deep) = clip(z, o.depth, site.origin_z, site.depth);
+        let on: Vec<(i32, i32)> = (x0..x0 + wide)
+            .flat_map(|x| (z0..z0 + deep).map(move |z| (x, z)))
+            .filter(|&(x, z)| known(x, z))
+            .collect();
+        let entry = |x: i32, z: i32, width: i32, depth: i32| serde_json::json!({ "name": o.name, "x": x, "z": z, "width": width, "depth": depth });
+        // 整个都在场地里、都在看清的格上，才照原样写一条。
+        let whole = (wide, deep) == (o.width, o.depth)
+            && on.len() as i64 == i64::from(wide) * i64::from(deep);
+        if whole && !on.is_empty() {
+            obstacles.push(entry(x0, z0, o.width, o.depth));
+        } else {
+            obstacles.extend(on.into_iter().map(|(x, z)| entry(x, z, 1, 1)));
+        }
+    }
     let mut anchor = serde_json::json!({
         "name": site.anchor_name, "east": site.anchor_east, "south": site.anchor_south,
     });
@@ -227,7 +253,7 @@ pub fn export_field(map: &IslandMap, index: usize) -> Result<String, String> {
         "name": site.name,
         "anchor": anchor,
         "origin": { "x": site.origin_x, "z": site.origin_z },
-        "clear_layers": site.clear_layers,
+        "clear_layers": clearance.layers,
         "height": height,
         "surface": surface,
         "obstacles": obstacles,

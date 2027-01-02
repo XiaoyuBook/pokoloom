@@ -5,7 +5,6 @@
 //! 更高的建筑每五层一段。[`Sky`] 逐步推演，会覆盖、会撞上或够不着的步骤一律报错。
 
 use crate::plan::{Cell, Column, Dir};
-use crate::sight::{Side, Vote};
 use std::{
     cmp::{Ordering, Reverse},
     collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet},
@@ -143,6 +142,22 @@ impl Lens {
         let [x, fall, z] = self.aims(at);
         (fall > 0.05).then(|| [x * down / fall, z * down / fall])
     }
+}
+
+/// 背景上一小块从哪里移到了哪里，缩略像素；`sure` 越大越有把握。由读画面的一侧量出来交给这里推算。
+#[derive(Clone, Copy, Debug)]
+pub struct Vote {
+    pub from: (i32, i32),
+    pub to: (i32, i32),
+    pub sure: f32,
+}
+
+/// 看画面哪一侧。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Side {
+    Left,
+    Both,
+    Right,
 }
 
 /// 背景里有多大比例支持角色从 `was` 朝 `dir` 走了 0、1、2、3、4 格。
@@ -364,6 +379,7 @@ const SPAN: i32 = 2;
 
 impl Sky {
     /// 真实落地才结束一次飞行。普通升降或重按 ZL 不丢失整格对齐。
+    #[cfg(feature = "device")]
     pub(crate) fn relaunch(&mut self) {
         self.hand.off = None;
         self.hand.still = false;
@@ -373,6 +389,7 @@ impl Sky {
 
     /// 落地续做又是一次起飞，整格对齐作废：剩下的步骤要是在头一次平移之前就放置或高空拆除，
     /// 就不能从这里续做。每一步都记在账上，续做时不另加账外的平移。
+    #[cfg(feature = "device")]
     pub(crate) fn check_resume(&self, rest: &[Fly]) -> Result<(), &'static str> {
         self.regain()?;
         let mut next = self.clone();
@@ -620,7 +637,7 @@ pub fn lower_side(was: &Sky, now: &Sky) -> Side {
     }
 }
 
-fn beside(at: Spot, dir: Dir) -> Spot {
+pub(crate) fn beside(at: Spot, dir: Dir) -> Spot {
     let (x, z) = dir.from((at.x, at.z));
     spot(x, at.y, z)
 }
@@ -2103,6 +2120,7 @@ fn protected_cells_survive() {
     }
 }
 /// 由实测角色位置反投影，返回目标格中心的 1080p 坐标。
+#[cfg(feature = "device")]
 pub(crate) fn project(body: (i32, i32), at: Cell, hang: Hang, c: Cell) -> Option<[i32; 2]> {
     let [x, z] = LENS.lands(body, LENS.above)?;
     let x = x + (c.x - at.x) as f32;

@@ -69,7 +69,10 @@ export function Files({
               onCancel={() => setAsking(false)}
               onCreate={(plan) => {
                 session.replace(plan);
-                if (host.land && plan.terrain === host.land.terrain) session.setSite(host.land.site);
+                if (host.land && plan.terrain === host.land.terrain) {
+                  session.setSite(host.land.site);
+                  session.setLand(host.land);
+                }
                 setAsking(false);
               }}
             >
