@@ -58,6 +58,13 @@ const CLOSE: [f32; 6] = [0.85, 0.88, 0.91, 0.94, 0.97, 1.0];
 const AROUND: i32 = 24;
 /// 脚下有方块时预览低多少像素。
 const RAISED: i32 = 38;
+/// 蹭着方块被顶高时预览最多低这么多像素，约半层。实机量到过 76～88。
+const SUNK: i32 = 96;
+/// 照惯常的位置看，调高之后上面一格变了这么多，才当作预览低了一截。
+const PARTLY: std::ops::Range<f32> = 0.2..0.5;
+/// 调高前后变了的那一片，与目标格的重合不到后面低一层那格的这么多，就是预览在那一格。实机画面上
+/// 放好了的那些至少有 0.97，说错到那一格又没被别处拦下的多在 0.86 以下。
+const ASKEW: f32 = 0.92;
 /// 预览至少要有这么大比例的可用棱成形。
 const SHAPED: f32 = 0.5;
 /// 至少要有这么多条可用棱才下结论。
@@ -1485,6 +1492,19 @@ impl Stamp<'_> {
         self.solid.contains(&Cell { z: c.z + 1, ..c })
     }
 
+    /// 目标格 `c` 空着时，`points` 里背后没有账上的方块（隔着一格以上空地的墙）衬着的那些。
+    /// 账上不记颜色，所以不管同不同色都算衬着。
+    fn open(&self, c: Cell, points: &[P2], pose: Pose, span: &Span) -> Result<Vec<P2>, String> {
+        let mut wall = vec![];
+        for &n in self.solid {
+            if n.z > c.z + 1 && n.x.abs_diff(c.x) <= 2 {
+                wall.push(self.cube(n, pose, span)?);
+            }
+        }
+        let bare = |&&p: &&P2| !wall.iter().any(|b| within(b, p));
+        Ok(points.iter().filter(bare).copied().collect())
+    }
+
     /// 格 `c` 的投影里，`not` 各格的立方体都挡不到的那一块里的取样点。
     fn only(&self, c: Cell, not: &[Cell], pose: Pose, span: &Span) -> Result<Vec<P2>, String> {
         let own = self.cube(c, pose, span)?;
@@ -1552,7 +1572,8 @@ impl Stamp<'_> {
                 return Err(format!("目标 {c:?} 被挡住，无法比较"));
             }
             least = least.min(seen.1);
-            if seen.1 < self.enough(c) {
+            // 沙色的预览换成沙块只差几成（实机 27%）：变得不够多的由 [`Self::took`] 定夺。
+            if seen.1 < SCANT {
                 return Err(format!(
                     "目标 {c:?} 没有出现方块：只有 {:.0}% 变了",
                     seen.1 * 100.0
@@ -1589,12 +1610,15 @@ impl Stamp<'_> {
                     near.0
                 ));
             }
-            if near.1 < self.enough(c) {
-                return Err(format!(
+            // 不当场拒绝：沙块放在沙路上，正面和透过预览看到的地面几乎同色（实机只变了 6%）。
+            // 是不是落在了别处，由 [`Self::took`] 看预览跳没跳上去来定。
+            let blend = (near.1 < self.enough(c)).then(|| {
+                format!(
                     "目标 {c:?} 靠近处没有变（只有 {:.0}% 变了）：方块可能落在了后面或上面，预览还留在这一格",
                     near.1 * 100.0
-                ));
-            }
+                )
+            });
+            let mut through = None;
             // 后面一格贴地的底边：放置前就在那里的（地砖缝、账上的方块）不算。
             let behind = Cell { z: c.z + 1, ..c };
             if !self.backed(c) && !self.cells.contains(&behind) {
@@ -1611,8 +1635,10 @@ impl Stamp<'_> {
                 };
                 if let Some((true, now)) = base(new, settled)? {
                     let was = base(old, pose)?.map_or(0.0, |l| l.1);
+                    // 不当场拒绝：再往后还有房子时，它的棱也会落在这条线上（实机 6 → 23）。落在
+                    // 后面的由 [`Self::took`] 拦下：那时正面不会变，预览也不会跳上去。
                     if now >= was + STEP {
-                        return Err(format!(
+                        through = Some(format!(
                             "透过目标 {c:?} 看得到后面一格的底边（{was:.0} → {now:.0}）：目标格不是不透明的方块，方块可能落在了后面"
                         ));
                     }
@@ -1640,6 +1666,7 @@ impl Stamp<'_> {
                     "目标 {c:?} 各面之间的棱没有比预览时分明（{faint:.0} → {sharp:.0}）：无法确认是不透明的方块"
                 ));
             }
+            doubt = blend.or(through).or(doubt);
         }
         // 左右的邻格不该同时变成一个完整的方块：那是方块落到了旁边。上面和后面的格子
         // 放下之后预览本来就挪到那里，不这样查，由上面三样把关。
@@ -1895,6 +1922,76 @@ impl Stamp<'_> {
         Ok((score[0], rival, n))
     }
 
+    /// 棱看不清时位置取的是惯常的摆法，而角色蹭着旁边的方块也会被顶高，预览就低一截（实机上低过
+    /// 76～88 像素，约半层）。返回要再往下挪多少像素；棱看得清的不动。
+    ///
+    /// 低了多少，照惯常的位置看上面一格就知道：调高之后的预览只够得着它的一部分。
+    /// - 变了一半以上的没低多少，不挪；
+    /// - 几乎没变的，预览是在下面一格：不挪，照样由 [`Self::follows`] 拒绝。实机画面上把目标说高
+    ///   一格时，那里最多变 15%；真低了一截的至少变 29%；
+    /// - 在这之间的，按调高前后变了的那一整片校准。合得差不多时取挪得少的。
+    ///
+    /// 贴着地面悬着时，预览在下面一格也可能变到两成以上，所以校准之前先与低一层的格子比一比。
+    pub(crate) fn sunk(
+        &self,
+        fit: &Fit,
+        here: &Shot,
+        away: &Shot,
+        span: &Span,
+    ) -> Result<i32, String> {
+        self.single()?;
+        if !fit.faint {
+            return Ok(0);
+        }
+        let (pose, t) = (fit.pose(), self.cells[0]);
+        let diff = self.compare(here, away, pose, span)?;
+        let up = Cell { y: t.y + 1, ..t };
+        let came = diff.share(&self.clear(self.only(up, &[t], pose, span)?));
+        // 下面一格和它后面那格，画面上比目标格低半层到一层，都可能像是被顶高了。各自挪到合得最好
+        // 的位置再比：哪一格明显更合就停。
+        let low = Cell { y: t.y - 1, ..t };
+        let own = self.best(&diff, pose, -SUNK, span)?.1;
+        for other in [low, Cell { z: t.z + 1, ..low }] {
+            if self.solid.contains(&other) {
+                continue;
+            }
+            let cells = &[other];
+            let rival = Stamp { cells, ..*self };
+            let rival = rival.best(&diff, pose, -SUNK, span)?.1;
+            if own < rival * ASKEW {
+                return Err(format!(
+                    "把预览调高一层，变了的地方更像是在 {other:?}（重合 {:.0}%，目标格 {:.0}%）：\
+                     预览不在目标格，低了一层",
+                    rival * 100.0,
+                    own * 100.0
+                ));
+            }
+        }
+        if came.0 < 20 || !PARTLY.contains(&came.1) {
+            return Ok(0);
+        }
+        Ok(self.best(&diff, pose, 0, span)?.0)
+    }
+
+    /// 从给的位置往下挪多少像素（`from` 起，到 [`SUNK`] 止），目标格连同上面一格与变了的那一整片
+    /// 合得最好，以及合得多好。合得差不多时取靠前的。
+    fn best(
+        &self,
+        diff: &Compare,
+        pose: Pose,
+        from: i32,
+        span: &Span,
+    ) -> Result<(i32, f32), String> {
+        let mut tried = vec![];
+        for dy in (from..=SUNK).step_by(8) {
+            let shift = [pose.shift[0], pose.shift[1] + dy];
+            tried.push((dy, self.whose(diff, Pose { shift, ..pose }, span)?.0));
+        }
+        let best = tried.iter().map(|t| t.1).fold(0.0, f32::max);
+        let near = tried.iter().find(|t| t.1 >= best - 0.02);
+        Ok(near.copied().unwrap_or((0, 0.0)))
+    }
+
     /// 按键前的因果证据：预览是画面上唯一会跟着我们的操作动的东西。
     ///
     /// `here` 是预览在目标格时的画面，`away` 是按住 ZL 点一下上、把预览调高一层之后的，
@@ -2042,6 +2139,9 @@ impl Stamp<'_> {
     /// 实机上预览调高一层悬了空就变成红色，上面“两份预览颜色相同”的前提不成立；但这正好是
     /// 更直接的证据：同一份预览在目标格里不红、调高之后红了，目标格就是合法的。所以先比两份
     /// 各把底下的颜色往红里带了多少。
+    ///
+    /// 棱看不清、或认的是身后方块的棱时，位置可能偏高一截，量的就是预览盖不到的地方，红的也显
+    /// 不出来：所以挪到与变了的那一片合得最好的位置再查一遍，两处都说得通才算。
     pub(crate) fn tinted(
         &self,
         fit: &Fit,
@@ -2050,7 +2150,29 @@ impl Stamp<'_> {
         span: &Span,
     ) -> Result<(), String> {
         self.single()?;
-        let (pose, t) = (fit.pose(), self.cells[0]);
+        let pose = fit.pose();
+        self.tinted_at(pose, here, away, span, false)?;
+        let diff = self.compare(here, away, pose, span)?;
+        let dy = self.best(&diff, pose, 0, span)?.0;
+        if dy > 0 {
+            let shift = [pose.shift[0], pose.shift[1] + dy];
+            self.tinted_at(Pose { shift, ..pose }, here, away, span, true)
+                .map_err(|e| format!("往下挪 {dy} 像素再看，{e}"))?;
+        }
+        Ok(())
+    }
+
+    /// `fitted`：位置是照变了的那一片校准过的。顶面那些像素先后确实都罩着预览，调高之后明显更红
+    /// 就足以说明原位那份不红，不必再看正面。
+    fn tinted_at(
+        &self,
+        pose: Pose,
+        here: &Shot,
+        away: &Shot,
+        span: &Span,
+        fitted: bool,
+    ) -> Result<(), String> {
+        let t = self.cells[0];
         let up = Cell { y: t.y + 1, ..t };
         let (old, new) = (self.patch(here, span)?, self.patch(away, span)?);
         let mean = |points: &[P2]| -> Option<[[f32; 3]; 2]> {
@@ -2093,6 +2215,9 @@ impl Stamp<'_> {
         let own = raised.map(|[clear, over]| redden(clear, over) - by);
         // 调高之后明显更红，原位那份就不红：两份都红的话差不多。
         let clean = by < -RUDDY * 1.5 || own.is_some_and(|own| own > -RUDDY);
+        if fitted && clean {
+            return Ok(());
+        }
         // 正面前后几乎没变，说明不了它不红：角色脚下垫着方块时身子被顶高一截，两份预览在画面上
         // 挨得近，这一批像素可能先后都罩着预览。同正面看不见一样，改看顶面。
         let front = mean(&self.only(t, &[up], pose, span)?)
@@ -2111,7 +2236,12 @@ impl Stamp<'_> {
         // 同一批像素盖上预览之后没有明显发红，就不是红色的非法预览。有点发红、顶面看着也可疑的，
         // 可能是只罩住了一半的红色，接着往下查。
         let red = redden(bare, front);
-        if red > -RUDDY && (clean || red > -RUDDY / 4.0) {
+        // 亮绿的草地盖上浅沙色，绿与红之比本来就降一点（实机 0.05），调高之后悬空变红的那份却降得
+        // 多好几倍，同一批顶面像素也明显更红（0.16）：原位那份不是红的。两份都红的话，顶面差在
+        // 零上下，正面也和调高的那份一样红；只罩住一半的红色，正面仍有它的一半红。
+        let paler =
+            by < -RUDDY && raised.is_some_and(|[clear, over]| red > redden(clear, over) / 3.0);
+        if red > -RUDDY && (clean || paler || red > -RUDDY / 4.0) {
             return Ok(());
         }
         // 调高之后的那份明明是红的，顶面先后罩着两份却差不多：原位那份也是红的。
@@ -2211,14 +2341,36 @@ impl Stamp<'_> {
         }
         let since = self.compare(last, now, pose, span)?;
         let fresh = self.compare(away, now, pose, span)?;
+        // 正面与预览还在时一样、与空着时却不同：要么没放下、预览还在，要么沙块放在沙路上，正面和
+        // 透过预览看到的地面同色。光看正面分不开，与正面被挡住一样：改看整个投影，并要求预览跳到
+        // 了上面一格。没放下的、落到后面而预览留在原处的，预览都不会跳。
+        let least = self.enough(t);
+        if !covered && since.share(&points).1 < least && fresh.share(&points).1 >= least {
+            let whole = firm(self.only(t, &[], pose, span)?);
+            if whole.len() > points.len() {
+                (points, covered) = (whole, true);
+            }
+        }
         let (_, filled, firm_filled) = since.share(&points);
-        let (_, solid, firm_solid) = fresh.share(&points);
+        // 隔着空地衬着账上的墙时，空着看到的就是墙，同色的话放下之后那些点几乎不变：只看没有墙
+        // 衬着的点；全衬着墙就同正后方有方块一样放低门槛。正面那一块，后面一格的方块盖不到，
+        // 落到后面去的不会因此放过；只是落了影子的由下面那条拦住。
+        let (mut walled, mut shown) = (false, points.clone());
+        if !covered {
+            let open = self.open(t, &points, pose, span)?;
+            walled = open.len() < 20;
+            if !walled {
+                shown = open;
+            }
+        }
+        let (_, solid, firm_solid) = fresh.share(&shown);
         // 正后方本来就有同色的方块时，空着时看到的就是它的正面，放下之后只差几条棱和明暗；
         // 露出来的只有顶面时，它和预览也差得少。方块不可能落到后面去，这两处门槛放低。
         let backed = self.backed(t);
         let under = self.solid.contains(&Cell { y: t.y - 1, ..t });
-        let want = if backed && covered { SCANT } else { CHANGED };
-        let need = if backed { SCANT } else { CHANGED };
+        // 正面被挡住时凭的是预览跳到上面一格，没放下的话它不会跳：自身只要求变了。
+        let want = if covered { SCANT } else { CHANGED };
+        let need = if backed || walled { SCANT } else { CHANGED };
         for (share, least, what) in [(filled, want, "预览还在"), (solid, need, "空着")] {
             if share < least {
                 return Err(format!(
@@ -2254,7 +2406,7 @@ impl Stamp<'_> {
                     "目标格{}，预览又没有跳到它上面一格（{} 个点里只有 {:.0}% 变了，\
                      调高时变了 {:.0}%）：方块可能没有放下，或落在了后面",
                     if covered {
-                        "的正面全被身体挡住"
+                        "的正面被身体挡住或与地面同色"
                     } else {
                         "只是暗了一层"
                     },

@@ -569,6 +569,28 @@ fn repair_camera_is_measured_only_after_the_capture_delay() {
     }
 }
 
+/// 实机：六成行程推 40 毫秒转过 11°，超过“远比预期多”的线，镜头却正好转正了，照样停了机。
+/// 读数已经正了就再量一次，还是正的便接受；一推转过 20° 以上的，读数再正也停：可能转到了别的象限。
+#[test]
+fn a_push_that_overshoots_the_guess_but_lands_square_is_taken() {
+    let camera = Camera::new(11.0, |n| if n == 2 { 0.47 } else { 0.0 }, 400);
+    camera.square(400, |done, _| {
+        let said = done.unwrap_or_else(|e| panic!("{e}"));
+        assert!(said.contains("重量"), "{said}");
+        assert_eq!(camera.pushes().0, 2, "{said}");
+        assert!(camera.yaw(None).abs() <= 5.0, "{said}");
+    });
+    // 转得同样快、没有转正的，照旧停。
+    for (start, rate) in [(24.0, (|_| 1.9) as Rate), (20.0, |_| 0.9)] {
+        let camera = Camera::new(start, rate, 400);
+        camera.square(400, |done, _| {
+            let why = done.unwrap_err();
+            assert!(why.contains("远比预期多"), "{start}°：{why}");
+            assert_eq!(camera.pushes().0, 1, "{start}°：{why}");
+        });
+    }
+}
+
 /// 镜头本来就正：不推右摇杆，照常放下。
 #[test]
 fn camera_already_square_is_left_alone() {

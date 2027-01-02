@@ -760,7 +760,8 @@ impl Site {
                 solid: &BTreeSet::new(),
             };
             let span = Span::default();
-            let fit = stamp.seek(&shots[0], &span, None)?;
+            let mut fit = stamp.seek(&shots[0], &span, None)?;
+            fit.shift[1] += stamp.sunk(&fit, &shots[0], &shots[1], &span)?;
             let seen = stamp.follows(&fit, &shots[0], &shots[1], &shots[2], &span)?;
             Ok(format!(
                 "{fit}；调高一层目标格变了 {:.0}%、上面一格变了 {:.0}%，调回后差 {:.0}%{}",
@@ -980,7 +981,20 @@ impl Site {
             if (body.0 - first.1.0).abs().max((body.1 - first.1.1).abs()) > 3 {
                 return stop("转镜头时角色在画面里的位置变了");
             }
-            if moved.abs() > JUMP || moved.abs() > FAST * SWING * push.abs() + 3.0 {
+            // 一下子转过这么多，可能已经转到别的象限，读数再正也不信。
+            if moved.abs() > JUMP {
+                return stop("镜头转得远比预期多");
+            }
+            if moved.abs() > FAST * SWING * push.abs() + 3.0 {
+                // 转得偏快、却正好转正了（实机六成行程 40 毫秒转过 11°）：不再推，再量一次，还是正的
+                // 就不必停。按住 ZL 之后仍要核对偏航。
+                if now.abs() <= AIMED
+                    && let Ok((again, still)) = self.gaze(monotonic_ms(), at, hang)?
+                    && again.abs() <= AIMED
+                    && (still.0 - body.0).abs().max((still.1 - body.1).abs()) <= 3
+                {
+                    return Ok(Ok(format!("{said}，重量 {again:+.1}°；")));
+                }
                 return stop("镜头转得远比预期多");
             }
             // 量一次偏航有两三度的误差（同一幅静止画面的读数也会跳），各条都留出这么多。

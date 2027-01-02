@@ -991,14 +991,14 @@ impl Site {
             }
             Ok((s, fit))
         };
-        let (first, a) = look(self, next, None)?;
+        let (first, mut a) = look(self, next, None)?;
         nudge(self, Nudge::Up)?;
         let away = next(self)?;
         if !away.pouch_visible() || !away.slot_lit(slot) || self.counts(&away)? != self.stacks {
             return Err("把预览调高一层后手持或库存不明".into());
         }
         nudge(self, Nudge::Down)?;
-        let (last, fit) = look(self, next, Some(&a))?;
+        let (last, mut fit) = look(self, next, Some(&a))?;
         let stamp = Stamp {
             body: first.floater().ok_or("角色被遮挡")?,
             at,
@@ -1010,6 +1010,16 @@ impl Site {
             if !s.thumb().still(&first.thumb()) {
                 return Err("核对预览时背景有位移或不可辨".into());
             }
+        }
+        // 先算好再一起挪：两张看的是同一份预览。
+        let (da, df) = (
+            stamp.sunk(&a, &first, &away, span)?,
+            stamp.sunk(&fit, &last, &away, span)?,
+        );
+        a.shift[1] += da;
+        fit.shift[1] += df;
+        if !wire::agree(&a, &fit) {
+            return Err(format!("两张前帧校准出的预览位置不一致：{a}；{fit}"));
         }
         let follows = stamp.follows(&a, &first, &away, &last, span)?;
         // 顶面单看一张不像合法预览的（前面挨着别的方块时里外衬的不是一样东西），用调高前后
@@ -1074,7 +1084,7 @@ impl Site {
                         took.filled * 100.0,
                         took.solid * 100.0,
                         took.hopped.map_or(String::new(), |up| format!(
-                            "，正面被身体挡住，预览跳到了上面一格（{:.0}%）",
+                            "，正面看不清，预览跳到了上面一格（{:.0}%）",
                             up * 100.0
                         ))
                     ),

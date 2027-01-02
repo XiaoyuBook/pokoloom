@@ -9,7 +9,7 @@ use input_port::{
     cli::Interrupt,
     manual::{Buttons, PadButton, PadState, Snapshot, StickPosition},
     manual::{ControlMode, Grip},
-    port::{CloseReason, DeviceKind, InputPort, SharedOptions, StopHandle},
+    port::{CloseReason, ConnectError, DeviceKind, InputPort, SharedOptions, StopHandle},
     session::StopResult,
     status::{LinkState, Owner},
 };
@@ -17,6 +17,7 @@ use input_port::{
 use std::num::NonZeroUsize;
 use std::{
     collections::VecDeque,
+    io::ErrorKind,
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -53,6 +54,26 @@ pub(crate) fn board(port: &str) -> Result<(DeviceKind, &str), String> {
         return Err("控制板缺少串口名".into());
     }
     Ok((kind, name))
+}
+
+/// 等同一进程归还串口句柄，最多这么久。
+const HANDBACK: Duration = Duration::from_secs(5);
+
+/// 打开控制板。同一个进程刚关掉这个串口时，句柄要过一会儿才归还（飞到场地后接着施工就是这样），
+/// 只为这一种情形等，每次重开之前先 `pause`；被别的程序占着、没有这个串口等别的错误立即返回。
+/// 被拒绝的打开没有碰到串口，重来不会多发什么。
+fn once_free<T>(
+    patience: Duration,
+    mut connect: impl FnMut() -> Result<T, ConnectError>,
+    mut pause: impl FnMut() -> Result<(), String>,
+) -> Result<T, String> {
+    let until = Instant::now() + patience;
+    loop {
+        match connect() {
+            Err(ConnectError::Open(ErrorKind::ResourceBusy)) if Instant::now() < until => pause()?,
+            opened => return opened.map_err(|e| format!("控制板连接失败：{e:?}")),
+        }
+    }
 }
 
 /// 排好时限的输出。走完后自动松开归中，因此主线程掉队也不会一直按着。
@@ -175,15 +196,21 @@ impl Pad {
             return Err("开机前中断".into());
         }
         let (device, name) = board(port)?;
-        let port_pair = match device {
+        let connect = || match device {
             DeviceKind::TwinJoy => InputPort::connect_shared_strict(name.into()),
             DeviceKind::EasyCon => InputPort::connect_shared(SharedOptions {
                 device,
                 port: name.into(),
                 automation: None,
             }),
-        }
-        .map_err(|e| format!("控制板连接失败：{e:?}"))?;
+        };
+        let port_pair = once_free(HANDBACK, connect, || {
+            if interrupt.is_raised() {
+                return Err("开机前中断".into());
+            }
+            // 等的时候照常取画面，视频断了就不必再等。
+            eye.now().map(|_| ())
+        })?;
         Self::from_port(port_pair, eye, interrupt)
     }
     fn from_port(
@@ -895,6 +922,51 @@ mod regression {
         s.parts.push_back((press(PadButton::A), RENEW));
         assert_eq!(s.now(Instant::now()).0, PadState::default());
     }
+}
+/// 实机：飞到场地后关掉串口、施工段立刻再开，句柄还没归还，开工就停。只等这一种；等待中被急停
+/// 打断、到时还不归还、别的错误，都不算打开。
+#[test]
+fn a_port_this_process_just_closed_is_waited_for_and_nothing_else_is() {
+    let busy = || Err::<i32, _>(ConnectError::Open(ErrorKind::ResourceBusy));
+    let tries = std::cell::Cell::new(0);
+    let count = || {
+        tries.set(tries.get() + 1);
+        tries.get()
+    };
+    let long = Duration::from_secs(60);
+    let opened = once_free(long, || if count() < 4 { busy() } else { Ok(7) }, || Ok(()));
+    assert_eq!((opened, tries.replace(0)), (Ok(7), 4));
+
+    for other in [ErrorKind::PermissionDenied, ErrorKind::NotFound] {
+        let pause = || panic!("不该等");
+        let opened = once_free::<i32>(
+            long,
+            || {
+                count();
+                Err(ConnectError::Open(other))
+            },
+            pause,
+        );
+        assert!(opened.unwrap_err().contains("控制板连接失败"));
+        assert_eq!(tries.replace(0), 1, "{other:?}");
+    }
+
+    let stopped = once_free::<i32>(
+        long,
+        || {
+            count();
+            busy()
+        },
+        || Err("开机前中断".into()),
+    );
+    assert_eq!((stopped, tries.replace(0)), (Err("开机前中断".into()), 1));
+
+    let pause = || {
+        sleep(Duration::from_millis(5));
+        Ok(())
+    };
+    let never = once_free::<i32>(Duration::from_millis(40), busy, pause);
+    assert!(never.unwrap_err().contains("ResourceBusy"));
 }
 #[test]
 fn landing_only() {

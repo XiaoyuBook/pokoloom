@@ -1806,12 +1806,327 @@ fn a_target_behind_the_body_is_told_by_where_the_preview_went() {
     }
 }
 
+/// 院门的横梁隔着空地衬着同色的房子墙：空着时看到的就是墙，放好之后正面只差一点明暗，预览又
+/// 回到了低处而不是跳到上面。实机上已经放好、库存也少了，却报“和空着时一样”停机。
+///
+/// 没放下、预览没了的，落到后面一格的，仍然要停。
+#[test]
+fn a_lintel_in_front_of_a_wall_of_its_own_colour_is_seen() {
+    let (at, t) = (cell(0, 1, 0), cell(0, 2, 1));
+    let (up, low, back) = (cell(0, 3, 1), cell(0, 1, 1), cell(0, 2, 2));
+    let span = Span::default();
+    let gap = cell(1, 0, 4);
+    // 墙上有一格不同：缺一格（门洞，衬着地面），或是账上另一种颜色的方块。
+    for odd in [None, Some([120.0, 90.0, 60.0])] {
+        let old: Vec<(Cell, Voxel)> = (-3..=3)
+            .flat_map(|x| (0..5).map(move |y| cell(x, y, 4)))
+            .chain((0..3).map(|y| cell(-1, y, 1)))
+            .filter_map(|c| match odd {
+                _ if c != gap => Some(block(c, SAND)),
+                odd => odd.map(|color| block(c, color)),
+            })
+            .collect();
+        let solid: BTreeSet<Cell> = old.iter().map(|v| v.0).collect();
+        let scene = |more: &[(Cell, Voxel)]| {
+            Plain {
+                rise: Hang::Over.height(1),
+                voxels: old.iter().chain(more).copied().collect(),
+                ..plain([110.0, 170.0, 82.0])
+            }
+            .shot()
+        };
+        let here = scene(&[ghost(t, 0.34)]);
+        let away = scene(&[(up, Voxel::Ghost(RED, 0.34))]);
+        let stamp = Stamp {
+            body: here.floater().unwrap(),
+            at,
+            hang: Hang::Over,
+            cells: &[t],
+            solid: &solid,
+        };
+        let fit = stamp.seek(&here, &span, None).unwrap();
+        let took = |now: &Shot| stamp.took(&fit, [&here, &away, &here], now, &span);
+        let placed = scene(&[block(t, SAND), ghost(low, 0.34)]);
+        // 连衬着墙的点一起算够不着平时的门槛：实机就停在这里（变了 23%～25%）。
+        let front = stamp.front(t, fit.pose(), &span).unwrap();
+        let diff = stamp.compare(&away, &placed, fit.pose(), &span).unwrap();
+        let all = diff.share(&front).1;
+        assert!((SCANT..CHANGED).contains(&all), "{all}");
+        took(&placed).unwrap();
+        for (what, now) in [
+            ("没放下", vec![ghost(t, 0.34)]),
+            ("预览没了", vec![]),
+            ("预览回到低处", vec![ghost(low, 0.34)]),
+            ("落到后面", vec![block(back, SAND), ghost(low, 0.34)]),
+            (
+                "落到后面、预览留着",
+                vec![block(back, SAND), ghost(t, 0.34)],
+            ),
+        ] {
+            let now = took(&scene(&now));
+            assert!(now.is_err(), "{odd:?} {what}：{now:?}");
+        }
+    }
+}
+
+/// 压顶放在门梁上：脚下空着，身子却蹭着门梁被顶高，预览比惯常低一截，棱又衬着同色的屋顶看不清。
+/// 修复前照惯常的位置去看，预览明明跳到了上面一格却说没有跳（实机上已经放好、库存也少了）。
+///
+/// 没放下、落到后面一格而预览留在原处的，仍然要停。
+#[test]
+fn a_preview_sunk_by_a_nudge_from_the_beam_is_found_by_raising_it() {
+    let (at, t) = (cell(0, 2, 0), cell(0, 2, 1));
+    let (up, back) = (cell(0, 3, 1), cell(0, 2, 2));
+    let span = Span::default();
+    let old: Vec<(Cell, Voxel)> = (-2..=2)
+        .flat_map(|x| (1..=5).map(move |z| block(cell(x, 1, z), [176.0, 150.0, 104.0])))
+        .collect();
+    let solid: BTreeSet<Cell> = old.iter().map(|v| v.0).collect();
+    for (lift, high) in [
+        (0.45, Voxel::Ghost(RED, 0.34)),
+        (0.65, Voxel::Ghost(RED, 0.34)),
+        (0.65, ghost(up, 0.34).1),
+        (0.7, ghost(up, 0.34).1),
+    ] {
+        let scene = |more: &[(Cell, Voxel)]| {
+            Plain {
+                rise: Hang::Over.height(2) + lift,
+                voxels: old.iter().chain(more).copied().collect(),
+                ..plain([110.0, 170.0, 82.0])
+            }
+            .shot()
+        };
+        let here = scene(&[ghost(t, 0.34)]);
+        let away = scene(&[(up, high)]);
+        let stamp = Stamp {
+            body: here.floater().unwrap(),
+            at,
+            hang: Hang::Over,
+            cells: &[t],
+            solid: &solid,
+        };
+        let mut fit = stamp.seek(&here, &span, None).unwrap();
+        let down = stamp.sunk(&fit, &here, &away, &span).unwrap();
+        // 只低了一点的照惯常的位置就看得清，不挪。
+        assert_eq!(down > 0, lift > 0.5, "{lift}: {down}");
+        fit.shift[1] += down;
+        stamp.follows(&fit, &here, &away, &here, &span).unwrap();
+        let took = |now: &[(Cell, Voxel)]| {
+            let now = scene(now);
+            stamp.landed(&fit, &here, &now, &span)?;
+            stamp.took(&fit, [&here, &away, &here], &now, &span)
+        };
+        took(&[block(t, SAND), ghost(up, 0.34)]).unwrap();
+        for now in [
+            vec![ghost(t, 0.34)],
+            vec![],
+            vec![block(back, SAND), ghost(t, 0.34)],
+            vec![block(back, SAND)],
+        ] {
+            let done = took(&now);
+            assert!(done.is_err(), "{lift} {now:?}: {done:?}");
+        }
+    }
+}
+
+/// 实机：沙块放在沙路上，正面和先前透过预览看到的地面几乎同色（只变了 6%），明明放好了却报
+/// “靠近处没有变”停机。光看正面，它和没放下、预览还在一模一样，所以改看预览跳没跳到上面一格。
+///
+/// 没放下的、预览没了的、落到后面一格的（预览留着、没了、跟着跳到后面那块顶上），仍然要停。
+#[test]
+fn a_block_the_colour_of_the_path_is_told_by_where_the_preview_went() {
+    let path = [225.0, 200.0, 140.0];
+    // 放好的方块正好是透过白色预览看到的路面的颜色。
+    let sand = path.map(|v| v + (255.0 - v) * 0.34);
+    let (up, back) = (cell(0, 1, 1), cell(0, 0, 2));
+    let (span, solid) = (Span::default(), BTreeSet::new());
+    let scene = |voxels: Vec<(Cell, Voxel)>| {
+        Plain {
+            voxels,
+            faces: [1.0, 1.0, 0.8],
+            ..plain(path)
+        }
+        .shot()
+    };
+    let here = scene(vec![ghost(TARGET, 0.34)]);
+    let away = scene(vec![ghost(up, 0.34)]);
+    let stamp = stamp(&here, &[TARGET], &solid);
+    let fit = stamp.seek(&here, &span, None).unwrap();
+    stamp.follows(&fit, &here, &away, &here, &span).unwrap();
+    let judge = |now: Vec<(Cell, Voxel)>| {
+        let now = scene(now);
+        let landed = stamp.landed(&fit, &here, &now, &span)?;
+        Ok::<_, String>((
+            landed,
+            stamp.took(&fit, [&here, &away, &here], &now, &span)?,
+        ))
+    };
+    let (landed, took) = judge(vec![block(TARGET, sand), ghost(up, 0.34)]).unwrap();
+    assert!(landed.doubt.unwrap().contains("靠近处没有变"));
+    assert!(took.hopped.is_some(), "{took:?}");
+    // 材质更接近的，连顶面也只有两三成像素看得出变了（实机 27%）：这里只让靠右的一半多显出来。
+    let whole = stamp.only(TARGET, &[], fit.pose(), &span).unwrap();
+    let (left, right) = whole.iter().fold((f32::MAX, 0.0f32), |(lo, hi), p| {
+        (lo.min(p[0]), hi.max(p[0]))
+    });
+    let placed = scene(vec![block(TARGET, sand), ghost(up, 0.34)]);
+    let hardly = beside(&here, &placed, (left + (right - left) * 0.44) as usize);
+    let diff = stamp.compare(&here, &hardly, fit.pose(), &span).unwrap();
+    let changed = diff.share(&whole).1;
+    assert!((SCANT..CHANGED).contains(&changed), "{changed}");
+    stamp.landed(&fit, &here, &hardly, &span).unwrap();
+    stamp
+        .took(&fit, [&here, &away, &here], &hardly, &span)
+        .unwrap();
+    // 预览没了，空格里有点小东西：只有一两成像素与空着时不同，不是方块。
+    let small = beside(
+        &scene(vec![]),
+        &scene(vec![block(TARGET, CLAY)]),
+        right as usize - 50,
+    );
+    let done = stamp.took(&fit, [&here, &away, &here], &small, &span);
+    assert!(done.is_err(), "{done:?}");
+    for (what, now) in [
+        ("没放下", vec![ghost(TARGET, 0.34)]),
+        ("预览没了", vec![]),
+        ("预览调高了、什么也没放下", vec![ghost(up, 0.34)]),
+        (
+            "落到后面、预览留着",
+            vec![block(back, sand), ghost(TARGET, 0.34)],
+        ),
+        ("落到后面、预览没了", vec![block(back, sand)]),
+        (
+            "落到后面、预览跳到它顶上",
+            vec![block(back, sand), ghost(cell(0, 1, 2), 0.34)],
+        ),
+        (
+            "落到上面、预览留着",
+            vec![block(up, sand), ghost(TARGET, 0.34)],
+        ),
+    ] {
+        let done = judge(now);
+        assert!(done.is_err(), "{what}：{done:?}");
+    }
+}
+
+/// 实机：再往后还有房子，方块放好之后它的棱正好落在“后面一格的底边”那条线上，被当成目标格是
+/// 透明的而停机。这条线只能算存疑：真落到后面一格而预览留在原处的，由按键前后的对比拦下。
+#[test]
+fn a_line_where_the_next_cell_would_start_is_only_a_doubt() {
+    let (up, back) = (cell(0, 1, 1), cell(0, 0, 2));
+    let (span, solid) = (Span::default(), BTreeSet::new());
+    let scene = |voxels: Vec<(Cell, Voxel)>| {
+        Plain {
+            voxels,
+            ..plain([110.0, 170.0, 82.0])
+        }
+        .shot()
+    };
+    let here = scene(vec![ghost(TARGET, 0.34)]);
+    let away = scene(vec![ghost(up, 0.34)]);
+    let stamp = stamp(&here, &[TARGET], &solid);
+    let fit = stamp.seek(&here, &span, None).unwrap();
+    // 后面一格贴地的那条边在画面上的高度，从那里往下暗一截。
+    let edge = stamp.cube(back, fit.pose(), &span).unwrap().v;
+    let (a, b, _) = EDGES[0];
+    let line = ((edge[a][1] + edge[b][1]) / 2.0) as usize;
+    let (x0, x1) = (edge[a][0].min(edge[b][0]), edge[a][0].max(edge[b][0]));
+    let placed = scene(vec![block(TARGET, CLAY), ghost(up, 0.34)]);
+    let marked = dim(&placed, [x0 as usize, line, x1 as usize, line + 60], 0.75);
+    let doubt = stamp.landed(&fit, &here, &marked, &span).unwrap().doubt;
+    assert!(
+        doubt.as_ref().unwrap().contains("后面一格的底边"),
+        "{doubt:?}"
+    );
+    let took = |now: &Shot| stamp.took(&fit, [&here, &away, &here], now, &span);
+    took(&marked).unwrap();
+    for now in [
+        vec![block(back, CLAY), ghost(TARGET, 0.34)],
+        vec![block(back, CLAY), ghost(cell(0, 1, 2), 0.34)],
+        vec![block(back, CLAY)],
+    ] {
+        let shot = scene(now.clone());
+        let done = stamp
+            .landed(&fit, &here, &shot, &span)
+            .and_then(|_| took(&shot));
+        assert!(done.is_err(), "{now:?}: {done:?}");
+    }
+}
+
+/// 实机：亮绿的草地盖上浅沙色，绿与红之比本来就降一点，合法的预览三回都被当成红色拒绝。
+/// 调高之后悬空变红的那份比它红好几倍，原位那份就不是红的；两份都红的、只有一半红的照样拒绝。
+/// 顶面衬着远处的亮草地，正面衬着近处发黄的草地。
+#[test]
+fn a_sand_preview_on_bright_grass_is_not_red() {
+    let bright = [188.0, 241.0, 72.0];
+    let (span, solid) = (Span::default(), BTreeSet::new());
+    let judge = |near: [f32; 3], low: ([f32; 3], f32), high: ([f32; 3], f32)| {
+        let scene = |c: Cell, (tint, alpha): ([f32; 3], f32), seam: usize| {
+            let on = |grass| {
+                Plain {
+                    voxels: vec![(c, Voxel::Ghost(tint, alpha))],
+                    ..plain(grass)
+                }
+                .shot()
+            };
+            let mut bytes = on(bright).image().bytes().to_vec();
+            let from = seam * WIDTH as usize * 4;
+            bytes[from..].copy_from_slice(&on(near).image().bytes()[from..]);
+            Shot::new(RgbaImage::new(WIDTH, HEIGHT, bytes).unwrap()).unwrap()
+        };
+        let up = cell(0, 1, 1);
+        // 两片草地在目标格正面的上沿处相接。
+        let whole = scene(TARGET, low, 0);
+        let fit = stamp(&whole, &[TARGET], &solid).seek(&whole, &span, None)?;
+        let front = stamp(&whole, &[TARGET], &solid).only(TARGET, &[up], fit.pose(), &span)?;
+        let seam = front.iter().map(|p| p[1]).fold(f32::MAX, f32::min) as usize;
+        let (here, away) = (scene(TARGET, low, seam), scene(up, high, seam));
+        let stamp = stamp(&here, &[TARGET], &solid);
+        let fit = stamp.seek(&here, &span, None)?;
+        // 淡得连跟没跟着动都看不出的，按键前另有一条拦着；这里只问颜色。
+        if low.1 > 0.15 {
+            stamp.follows(&fit, &here, &away, &here, &span)?;
+        }
+        stamp.tinted(&fit, &here, &away, &span)
+    };
+    for near in [[195.0, 215.0, 90.0], [170.0, 185.0, 80.0]] {
+        for (tint, alpha, red) in [
+            (SAND, 0.36, 0.28),
+            (SAND, 0.4, 0.31),
+            ([225.0, 190.0, 130.0], 0.34, 0.31),
+        ] {
+            judge(near, (tint, alpha), (RED, red))
+                .unwrap_or_else(|e| panic!("{near:?} {tint:?} {alpha} {red}: {e}"));
+        }
+        for (low, high) in [
+            (0.2, 0.2),
+            (0.34, 0.34),
+            (0.6, 0.6),
+            (0.13, 0.13),
+            (0.13, 0.3),
+            (0.17, 0.34),
+            (0.2, 0.34),
+        ] {
+            let done = judge(near, (RED, low), (RED, high));
+            assert!(done.is_err(), "{near:?} {low} {high}: {done:?}");
+        }
+    }
+}
+
 /// 预览的棱看不清时位置取惯常的摆法，它到底在哪一格全凭调高前后变了的是哪一片。预览其实在
 /// 左、右、上、下的邻格时一律要停，正面看得见与否都一样。
 #[test]
 fn a_preview_in_a_neighbour_cell_never_follows_as_the_target() {
     let span = Span::default();
-    for (y, up) in [(0, 0), (2, 0), (2, 1)] {
+    // 最后两种是身子蹭着旁边的方块被顶高，预览跟着低一截。
+    for (y, up, bump) in [
+        (0, 0, 0.0),
+        (0, 1, 0.0),
+        (2, 0, 0.0),
+        (2, 1, 0.0),
+        (0, 1, 0.2),
+        (2, 1, 0.2),
+    ] {
         let (at, t) = (cell(0, y, 0), cell(0, y + up, 1));
         for real in [
             t,
@@ -1820,14 +2135,25 @@ fn a_preview_in_a_neighbour_cell_never_follows_as_the_target() {
             cell(0, t.y + 1, 1),
             cell(0, t.y - 1, 1),
             cell(0, t.y, 2),
+            cell(0, t.y - 1, 2),
+            cell(0, t.y + 1, 2),
+            cell(1, t.y - 1, 1),
+            cell(-1, t.y - 1, 1),
+            cell(1, t.y, 2),
+            cell(-1, t.y, 2),
         ] {
             // 悬着放同一层时正面全被身体挡住，差一格远近看不出来：按键后由预览跳没跳到上面把关。
             if real.y < 0 || real.z == 2 && y > 0 && up == 0 {
                 continue;
             }
+            // 分不开的两种：后面低一层的那格，身子没被顶高时与目标格在画面上几乎重叠；身子被顶高
+            // 一点时，正后方那格也挪到了目标格的位置上。
+            if real == cell(0, t.y - 1, 2) && bump == 0.0 || real == cell(0, t.y, 2) && bump > 0.0 {
+                continue;
+            }
             let scene = |c: Cell| {
                 Plain {
-                    rise: Hang::Over.height(y),
+                    rise: Hang::Over.height(y) + bump,
                     voxels: vec![ghost(c, 0.34)],
                     ..plain([110.0, 170.0, 82.0])
                 }
@@ -1848,13 +2174,14 @@ fn a_preview_in_a_neighbour_cell_never_follows_as_the_target() {
                 cells: &[t],
                 solid: &solid,
             };
-            let done = stamp
-                .seek(&here, &span, None)
-                .and_then(|fit| stamp.follows(&fit, &here, &away, &here, &span));
+            let done = stamp.seek(&here, &span, None).and_then(|mut fit| {
+                fit.shift[1] += stamp.sunk(&fit, &here, &away, &span)?;
+                stamp.follows(&fit, &here, &away, &here, &span)
+            });
             assert_eq!(
                 done.is_ok(),
                 real == t,
-                "悬在 {at:?} 放 {t:?}，预览在 {real:?}: {done:?}"
+                "悬在 {at:?} 放 {t:?} 垫高 {bump}，预览在 {real:?}: {done:?}"
             );
         }
     }
@@ -1871,13 +2198,16 @@ fn a_red_preview_is_refused_from_every_stance() {
         [222.0, 200.0, 150.0],
         [120.0, 120.0, 125.0],
     ] {
-        for (y, up, bump) in [
-            (0, 0, 0.0),
-            (0, 1, 0.0),
-            (2, 0, 0.0),
-            (2, 0, 0.35),
-            (2, 0, 0.5),
-            (2, 1, 0.35),
+        // 最后两种是蹭着旁边的方块被顶高，脚下没有方块。
+        for (y, up, bump, perched) in [
+            (0, 0, 0.0, false),
+            (0, 1, 0.0, false),
+            (2, 0, 0.0, false),
+            (2, 0, 0.35, true),
+            (2, 0, 0.5, true),
+            (2, 1, 0.35, true),
+            (2, 0, 0.45, false),
+            (2, 1, 0.45, false),
         ] {
             for backed in [false, true] {
                 let (at, t) = (cell(0, y, 0), cell(0, y + up, 1));
@@ -1885,7 +2215,7 @@ fn a_red_preview_is_refused_from_every_stance() {
                 if backed {
                     solid.insert(cell(0, t.y, 2));
                 }
-                if bump > 0.0 {
+                if perched {
                     solid.insert(cell(0, y - 1, 0));
                 }
                 let scene = |c: Cell, color: [f32; 3]| {
@@ -1907,7 +2237,8 @@ fn a_red_preview_is_refused_from_every_stance() {
                         cells: &[t],
                         solid: &solid,
                     };
-                    let fit = stamp.seek(&here, &span, None)?;
+                    let mut fit = stamp.seek(&here, &span, None)?;
+                    fit.shift[1] += stamp.sunk(&fit, &here, &away, &span)?;
                     stamp.follows(&fit, &here, &away, &here, &span)?;
                     match &fit.doubt {
                         Some(_) => stamp.tinted(&fit, &here, &away, &span),
