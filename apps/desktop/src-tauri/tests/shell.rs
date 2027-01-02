@@ -1991,11 +1991,11 @@ fn planning_does_not_hold_the_island_data_lock() {
     let dir = tempfile::tempdir().unwrap();
     let data = dir.path().join("data");
     fs::create_dir_all(&data).unwrap();
-    fs::copy(
-        repo("examples/island_field_test_site.json"),
-        data.join("my-island.json"),
-    )
-    .unwrap();
+    // 示例场地只看清 5 层，飘浮施工要 6 层才算得出计划。
+    let site = fs::read_to_string(repo("examples/island_field_test_site.json")).unwrap();
+    let tall = site.replace("\"clear_layers\":5", "\"clear_layers\":6");
+    assert_ne!(tall, site);
+    fs::write(data.join("my-island.json"), tall).unwrap();
     shell.remember_in(Some(data));
     let placed = fs::read_to_string(repo("examples/placement_house_on_test_site.json")).unwrap();
     let worker = {
