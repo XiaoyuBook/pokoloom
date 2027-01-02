@@ -176,13 +176,24 @@ const HOUSE: &str = include_str!("../../../../examples/blueprint_house_5x5x5.jso
 const SITE: &str = include_str!("../../../../examples/field_test_site.json");
 const PLACED: &str = include_str!("../../../../examples/placement_house_on_test_site.json");
 
-/// 本机存着示例场地转成的岛模型。
-fn measured() -> (tempfile::TempDir, MyIsland) {
+/// 示例场地，改成看清 `layers` 层。实测的 5 层差一层，飘浮施工算不出示例房子的计划。
+fn scan(layers: u32) -> Value {
+    let text = fs::read_to_string(format!("{EXAMPLES}island_field_test_site.json")).unwrap();
+    let mut json: Value = serde_json::from_str(&text).unwrap();
+    json["sites"][0]["clear_layers"] = layers.into();
+    json
+}
+fn measured_to(layers: u32) -> (tempfile::TempDir, MyIsland) {
     let dir = tempfile::tempdir().unwrap();
     let mine = MyIsland::new(Some(dir.path().join("data")));
-    let scan = format!("{EXAMPLES}island_field_test_site.json");
-    assert!(loaded(mine.add(scan.as_ref())).0.is_some());
+    let path = dir.path().join("scan.json");
+    fs::write(&path, scan(layers).to_string()).unwrap();
+    assert!(loaded(mine.add(&path)).0.is_some());
     (dir, mine)
+}
+/// 本机存着示例场地转成的岛模型，看清 6 层。
+fn measured() -> (tempfile::TempDir, MyIsland) {
+    measured_to(6)
 }
 fn reason(outcome: PlanOutcome) -> String {
     match outcome {
@@ -215,7 +226,7 @@ fn a_confirmed_placement_shows_the_numbers_fly_plan_prints() {
     let (_dir, mine) = measured();
     // 手填坐标走 fly-plan 原来的路：--at 0,0 --start 0,-1。
     let s = quote::building(HOUSE).unwrap().structure;
-    let laid = Field::parse(SITE)
+    let laid = Field::parse(&SITE.replace("\"clear_layers\": 5", "\"clear_layers\": 6"))
         .unwrap()
         .lay(s.cells(), (0, 0), (0, -1))
         .unwrap();
@@ -235,7 +246,7 @@ fn a_confirmed_placement_shows_the_numbers_fly_plan_prints() {
     // 界面拿到的就是 fly-plan 那两行里的数。
     assert_eq!(
         build.line("搭建"),
-        "搭建：49 步，方块 87，预计 60 秒，能量约 13%"
+        "搭建：174 步，方块 87，预计 134 秒，能量约 28%"
     );
     assert_eq!(
         demolish.line("拆除"),
@@ -245,7 +256,7 @@ fn a_confirmed_placement_shows_the_numbers_fly_plan_prints() {
         serde_json::to_value(&outcome).unwrap(),
         serde_json::json!({
             "status": "planned",
-            "build": {"steps": 49, "blocks": 87, "seconds": 60, "energy": 13},
+            "build": {"steps": 174, "blocks": 87, "seconds": 134, "energy": 28},
             "demolish": {"steps": 121, "blocks": 87, "seconds": 154, "energy": 52},
             "at": [0, 0],
             "start": [0, -1],
@@ -261,7 +272,7 @@ fn placements_that_cannot_be_built_are_refused_with_the_reason() {
     assert!(refused(placed_at(-17, 54, Some(solid(2, 1, 1)))).contains("没有量过"));
     assert!(refused(placed_at(-15, 46, None)).contains("有栅栏"));
     assert!(refused(placed_at(-16, 55, Some(solid(1, 1, 1)))).contains("地面高 5"));
-    assert!(refused(placed_at(-10, 50, Some(solid(1, 6, 1)))).contains("只看清了地面以上 5 层"));
+    assert!(refused(placed_at(-10, 50, Some(solid(1, 7, 1)))).contains("只看清了地面以上 6 层"));
     assert!(refused(placed_at(40, 40, Some(solid(1, 1, 1)))).contains("不在量过的场地里"));
     // 蓝图超限。
     assert!(refused(placed_at(-10, 50, Some(solid(129, 1, 1)))).contains("超出施工预算"));
@@ -310,7 +321,7 @@ fn a_building_is_checked_by_the_planner_before_it_is_placed() {
     };
     assert!(refused("wide.json", solid(129, 1, 1)).contains("超出施工预算"));
     assert!(refused("big.json", solid(32, 32, 17)).contains("超出施工预算"));
-    // 带家具的示例蓝图、一层里不相连的两块：编辑器自己看不出后一种，要靠这里。
+    // 带家具的示例蓝图搭不了；一层分成几块的，飘浮施工搭得了。
     let furniture: Value = serde_json::from_str(
         &fs::read_to_string(format!("{EXAMPLES}blueprint_rotating_furniture.json")).unwrap(),
     )
@@ -322,7 +333,12 @@ fn a_building_is_checked_by_the_planner_before_it_is_placed() {
     far["bounds"]["min"]["width_x"] = 2.into();
     far["bounds"]["size"]["width_x"] = 1.into();
     apart["fills"].as_array_mut().unwrap().push(far);
-    assert!(refused("apart.json", apart).contains("不相连"));
+    let path = dir.path().join("apart.json");
+    fs::write(&path, apart.to_string()).unwrap();
+    assert!(matches!(
+        read_building(&path),
+        BuildingOutcome::Picked { .. }
+    ));
     fs::write(dir.path().join("bad.json"), [0xff, 0xfe]).unwrap();
     assert!(matches!(
         read_building(&dir.path().join("bad.json")),
@@ -488,7 +504,7 @@ fn a_big_building_never_stalls_the_search_for_a_spot() {
             other => panic!("{other:?}"),
         }
     };
-    // 8×16×8 共 1024 块、16 层高；示例场地只看清 5 层。
+    // 8×16×8 共 1024 块、16 层高；场地只看清 6 层。
     let (at, search, took) = pick(solid(8, 16, 8));
     assert_eq!((at, search), (None, Search::Nowhere));
     assert!(took < std::time::Duration::from_secs(20), "{took:?}");
@@ -561,10 +577,7 @@ fn every_entry_refuses_what_the_editor_refuses() {
 fn a_scan_with_an_oversized_site_record_is_refused() {
     let (dir, mine) = measured();
     let before = loaded(mine.read()).0;
-    let mut big: Value = serde_json::from_str(
-        &fs::read_to_string(format!("{EXAMPLES}island_field_test_site.json")).unwrap(),
-    )
-    .unwrap();
+    let mut big = scan(6);
     let site = big["sites"][0].as_object_mut().unwrap();
     site.remove("measured");
     site.remove("ground");
@@ -583,10 +596,7 @@ fn a_scan_with_an_oversized_site_record_is_refused() {
 fn a_legacy_site_record_asks_for_a_reimport() {
     let dir = tempfile::tempdir().unwrap();
     let mine = MyIsland::new(Some(dir.path().join("data")));
-    let mut old: Value = serde_json::from_str(
-        &fs::read_to_string(format!("{EXAMPLES}island_field_test_site.json")).unwrap(),
-    )
-    .unwrap();
+    let mut old = scan(6);
     let site = old["sites"][0].as_object_mut().unwrap();
     site.remove("measured");
     site.remove("ground");
@@ -605,24 +615,15 @@ fn a_legacy_site_record_asks_for_a_reimport() {
         }
     ));
     // 并进新格式的同一块场地，旧记录被换掉。
-    let again = format!("{EXAMPLES}island_field_test_site.json");
-    assert!(loaded(mine.add(again.as_ref())).0.is_some());
+    fs::write(&path, scan(6).to_string()).unwrap();
+    assert!(loaded(mine.add(&path)).0.is_some());
     assert!(matches!(mine.plan(PLACED), PlanOutcome::Planned { .. }));
 }
 
 /// 净空要够角色用、转过朝向的填充放不出来：界面问到的答复就是拒绝。
 #[test]
 fn the_plan_is_refused_when_the_character_would_leave_the_measured_height() {
-    let dir = tempfile::tempdir().unwrap();
-    let mine = MyIsland::new(Some(dir.path().join("data")));
-    let mut low: Value = serde_json::from_str(
-        &fs::read_to_string(format!("{EXAMPLES}island_field_test_site.json")).unwrap(),
-    )
-    .unwrap();
-    low["sites"][0]["clear_layers"] = 1.into();
-    let path = dir.path().join("low.json");
-    fs::write(&path, low.to_string()).unwrap();
-    assert!(loaded(mine.add(&path)).0.is_some());
+    let (_dir, mine) = measured_to(1);
     let why = reason(mine.plan(&placed_at(-10, 50, Some(solid(1, 1, 1)))));
     assert!(
         why.contains("身子") && why.contains("只看清了地面以上 1 层"),
@@ -637,19 +638,17 @@ fn the_plan_is_refused_when_the_character_would_leave_the_measured_height() {
     );
 }
 
-/// 第四轮评审必改 1：示例场地高台边上的两格宽墙，计划要悬在低两层的草地上方、身子超出那里
-/// 看清的层数。界面问到的答复是拒绝，并说出是哪一格。
+/// 第四轮评审必改 1：看清 4 层时，高台边上的四格高柱子，计划要悬在低两层的草地上方、身子超出
+/// 那里看清的层数。界面问到的答复是拒绝，并说出是哪一格。
 #[test]
 fn the_plan_is_refused_when_the_character_would_hover_too_high_over_lower_ground() {
-    let (_dir, mine) = measured();
-    for tall in [4, 5] {
-        let mut placement: Value =
-            serde_json::from_str(&placed_at(-17, 56, Some(solid(2, tall, 1)))).unwrap();
-        placement["at"]["ground"] = 5.into();
-        let why = reason(mine.plan(&placement.to_string()));
-        assert!(
-            why.contains("东 -17 南 55") && why.contains("第 6 层") && why.contains("5 层"),
-            "{why}"
-        );
-    }
+    let (_dir, mine) = measured_to(4);
+    let mut placement: Value =
+        serde_json::from_str(&placed_at(-17, 57, Some(solid(1, 4, 1)))).unwrap();
+    placement["at"]["ground"] = 5.into();
+    let why = reason(mine.plan(&placement.to_string()));
+    assert!(
+        why.contains("东 -17 南 55") && why.contains("第 6 层") && why.contains("4 层"),
+        "{why}"
+    );
 }

@@ -949,7 +949,7 @@
   },
   {
    "name": "一层里分成不相连的两块",
-   "accept": false,
+   "accept": true,
    "blueprint": {
     "schema_version": "1.0.0",
     "catalog_ref": {
@@ -1009,8 +1009,8 @@
    }
   },
   {
-   "name": "只有对角相接不算相连",
-   "accept": false,
+   "name": "一层里两块只有对角相接",
+   "accept": true,
    "blueprint": {
     "schema_version": "1.0.0",
     "catalog_ref": {
@@ -1071,7 +1071,7 @@
   },
   {
    "name": "第二层分成两块，各自压在第一层上",
-   "accept": false,
+   "accept": true,
    "blueprint": {
     "schema_version": "1.0.0",
     "catalog_ref": {
@@ -1149,7 +1149,7 @@
   },
   {
    "name": "第二层没有一块压在第一层上",
-   "accept": false,
+   "accept": true,
    "blueprint": {
     "schema_version": "1.0.0",
     "catalog_ref": {

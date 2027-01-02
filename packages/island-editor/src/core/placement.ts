@@ -41,7 +41,7 @@ export interface Building {
 
 /**
  * 读一张要整栋落位的蓝图。超过施工上限、含有规划器不收的内容或形状的，这里就拒绝。
- * 规则照 `quote::blueprint`、`Structure::cells_of` 与 `Structure::new`，两边照同一张表
+ * 规则照 `quote::blueprint`、`Structure::cells_of` 与 `Structure::floating`，两边照同一张表
  * （test/fixtures/placement-blueprints.json）对过，同一份蓝图收不收必须一样。
  */
 export function readBuilding(source: string): Building {
@@ -100,26 +100,9 @@ export function readBuilding(source: string): Building {
     columns.set(z * width + x, { x, z });
   }
   const tall = Math.max(...layers) + 1;
-  // 与 `Structure::new` 相同：每层都要有方块、连成一片（只算边挨着边），并且至少一块压在下一层上。
-  const at = (x: number, y: number, z: number) =>
-    x >= 0 && x < width && z >= 0 && z < depth && cells.has((y * depth + z) * width + x);
+  // 与 `Structure::floating` 相同：飘浮施工一块一块放，各层可以分成几块，只要每层都有方块。
   for (let y = 0; y < tall; y++) {
     if (!layers.has(y)) throw new BuildingError(`第 ${y + 1} 层没有方块，上面的一层悬空了`);
-    const layer = [...columns.values()].filter((c) => at(c.x, y, c.z));
-    if (y > 0 && !layer.some((c) => at(c.x, y - 1, c.z))) {
-      throw new BuildingError(`第 ${y + 1} 层没有方块压在下一层上`);
-    }
-    const seen = new Set([layer[0]!.z * width + layer[0]!.x]);
-    const edge = [layer[0]!];
-    for (let from = edge.pop(); from; from = edge.pop()) {
-      for (const [dx, dz] of [[1, 0], [-1, 0], [0, 1], [0, -1]] as const) {
-        const [x, z] = [from.x + dx, from.z + dz];
-        if (!at(x, y, z) || seen.has(z * width + x)) continue;
-        seen.add(z * width + x);
-        edge.push({ x, z });
-      }
-    }
-    if (seen.size < layer.length) throw new BuildingError(`第 ${y + 1} 层分成了不相连的几块`);
   }
   return { source, width, height, depth, blocks: cells.size, tall, columns: [...columns.values()], boxes };
 }

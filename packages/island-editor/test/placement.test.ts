@@ -307,12 +307,10 @@ describe("评审后补的反例与边界", () => {
     expect(readBuilding(solid(2, 1, 1, (j) => (j.anchor = { width_x: 1, height_y: 0, depth_z: 0 }))).blocks).toBe(2);
   });
 
-  it("必改 3：一层分成不相连的几块、上层没有压在下层上的，说得出是哪一层", () => {
-    expect(() => readBuilding(bricks([3, 1, 1], [[[0, 0, 0], [1, 1, 1]], [[2, 0, 0], [1, 1, 1]]]))).toThrow(
-      /第 1 层分成了不相连的几块/,
-    );
-    expect(() => readBuilding(bricks([2, 2, 1], [[[0, 0, 0], [1, 1, 1]], [[1, 1, 0], [1, 1, 1]]]))).toThrow(
-      /第 2 层没有方块压在下一层上/,
+  it("飘浮施工一块一块放：一层分成几块也收，中间空了一层的说得出是哪一层", () => {
+    expect(readBuilding(bricks([3, 1, 1], [[[0, 0, 0], [1, 1, 1]], [[2, 0, 0], [1, 1, 1]]])).blocks).toBe(2);
+    expect(() => readBuilding(bricks([1, 3, 1], [[[0, 0, 0], [1, 1, 1]], [[0, 2, 0], [1, 1, 1]]]))).toThrow(
+      /第 2 层没有方块/,
     );
   });
 

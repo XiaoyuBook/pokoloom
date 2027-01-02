@@ -241,6 +241,25 @@ fn repair_short_flight() {
     }
 }
 
+/// 续搭可以从方块顶上起飞，但收工一定要落在空地上：停在方块顶上结束的计划不放行。
+#[test]
+fn repair_a_route_may_start_on_a_block_but_not_end_there() {
+    let have = Cells::from([Cell { x: 0, y: 0, z: 0 }]);
+    let sky = Sky::new(have.clone(), Cells::new(), air::perch(&have, (0, 0)));
+    assert!(sky.perched());
+    let down = vec![Fly::Dash(Dir::Toward, 1), Fly::Lift(-1)];
+    Route::Fly(sky.clone(), down.clone())
+        .verify(&[9], 0, 2, false)
+        .unwrap();
+    let back = vec![Fly::Dash(Dir::Toward, 1), Fly::Dash(Dir::Away, 1)];
+    Route::Fly(sky, back).verify(&[9], 0, 2, false).unwrap_err();
+    // 从空地出发的照旧。
+    let ground = Sky::new(have, Cells::new(), Cell { x: 0, y: 0, z: -1 });
+    Route::Fly(ground, vec![Fly::Lift(1), Fly::Lift(-1)])
+        .verify(&[9], 0, 2, false)
+        .unwrap();
+}
+
 #[test]
 fn repair_resume_front() {
     use input_port::sim::{Key, Observed};
@@ -285,8 +304,9 @@ fn repair_resume_front() {
                 let mut c = scene(&aim, after, if ahead { fault } else { "" }, count);
                 if let Some((x, z)) = movement {
                     let (dx, dy) = if ahead { (-200 * x, 200 * z) } else { (0, 0) };
+                    // 左上角那一块会弹出地名横幅，量位移时不看，背景纹理画在它右边。
                     for j in 0..40 {
-                        let x = 220 + j * 211 % 1300 + dx;
+                        let x = 540 + j * j * 53 % 1100 + dx;
                         let y = 50 + j * 97 % 110 + dy;
                         c.fill(x as u32, y as u32, 48, 40, [60; 3]);
                     }
@@ -534,6 +554,59 @@ fn repair_conflicting_calibration_never_starts() {
     }
     assert!(!out.exists());
     std::fs::remove_file(image).unwrap();
+    std::fs::remove_file(path).unwrap();
+}
+
+/// 复审必改 4：调试版的门禁原先排在创建 `--out` 和 `job.jsonl` 之后，拒绝连真机时已经留下
+/// 一个 0 字节的作业文件，换发布版再用同一个目录就起不来。标定全对的施工命令和采集命令，
+/// 调试版都在写下任何文件之前拒绝。（测试本身是调试版。）
+#[test]
+fn a_slow_build_refuses_before_it_writes_anything() {
+    use crate::target::tests::flight_memory;
+    if !crate::rig::SLOW_BUILD {
+        return;
+    }
+    let path = std::env::temp_dir().join(format!("poko-slow-{}.json", std::process::id()));
+    let out = path.with_extension("output");
+    let (file, dir) = (path.to_str().unwrap(), out.to_str().unwrap());
+    let memory = flight_memory();
+    memory.validate(true, true).unwrap();
+    std::fs::write(&path, serde_json::to_vec(&memory).unwrap()).unwrap();
+    for cmd in ["fly-build", "fly-cycle"] {
+        let mut a = vec![
+            "--confirm-real-device",
+            "--blueprint",
+            HOUSE,
+            "--slot",
+            "4",
+            "--stock",
+            "99",
+            "--out",
+            dir,
+            "--port",
+            "invalid",
+            "--memory",
+            file,
+        ];
+        if cmd != "fly-build" {
+            a.push("--allow-demolish");
+        }
+        let e = on_site(cmd, &Args(a.into_iter().map(String::from).collect())).unwrap_err();
+        assert!(e.contains("调试版"), "{cmd}: {e}");
+        assert!(!out.exists(), "{cmd}");
+    }
+    let hover = [
+        "invalid",
+        file,
+        dir,
+        "4",
+        "99",
+        "shot",
+        "--confirm-real-device",
+    ];
+    let e = calibrate(true, hover.map(String::from).to_vec()).unwrap_err();
+    assert!(e.contains("调试版"), "{e}");
+    assert!(!out.exists());
     std::fs::remove_file(path).unwrap();
 }
 

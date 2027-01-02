@@ -9,7 +9,7 @@ use input_port::{
     cli::Interrupt,
     manual::{Buttons, PadButton, PadState, Snapshot, StickPosition},
     manual::{ControlMode, Grip},
-    port::{CloseReason, DeviceKind, InputPort, SharedOptions, StopHandle},
+    port::{CloseReason, ConnectError, DeviceKind, InputPort, SharedOptions, StopHandle},
     session::StopResult,
     status::{LinkState, Owner},
 };
@@ -17,6 +17,7 @@ use input_port::{
 use std::num::NonZeroUsize;
 use std::{
     collections::VecDeque,
+    io::ErrorKind,
     sync::{
         Arc, Condvar, Mutex,
         atomic::{AtomicBool, AtomicU64, Ordering},
@@ -37,7 +38,7 @@ const VIDEO_LOST: Duration = Duration::from_millis(1000);
 /// 伊机控松键写出后，过这么久采到的画面才算数：取画面延迟标定值的上限。
 const SEEN_AFTER: u64 = 1500;
 /// 此后这么久之内须看到画面停住。
-const STILL_WITHIN: u64 = 1500;
+const STILL_WITHIN: u64 = 6000;
 /// 伊机控没有固件回报：松键只知道写出了，没有看过画面。
 const UNSEEN: &str = "未确认松键（伊机控没有固件回报，松键只是写出，未经画面确认），请人工复核";
 
@@ -53,6 +54,26 @@ pub(crate) fn board(port: &str) -> Result<(DeviceKind, &str), String> {
         return Err("控制板缺少串口名".into());
     }
     Ok((kind, name))
+}
+
+/// 等同一进程归还串口句柄，最多这么久。
+const HANDBACK: Duration = Duration::from_secs(5);
+
+/// 打开控制板。同一个进程刚关掉这个串口时，句柄要过一会儿才归还（飞到场地后接着施工就是这样），
+/// 只为这一种情形等，每次重开之前先 `pause`；被别的程序占着、没有这个串口等别的错误立即返回。
+/// 被拒绝的打开没有碰到串口，重来不会多发什么。
+fn once_free<T>(
+    patience: Duration,
+    mut connect: impl FnMut() -> Result<T, ConnectError>,
+    mut pause: impl FnMut() -> Result<(), String>,
+) -> Result<T, String> {
+    let until = Instant::now() + patience;
+    loop {
+        match connect() {
+            Err(ConnectError::Open(ErrorKind::ResourceBusy)) if Instant::now() < until => pause()?,
+            opened => return opened.map_err(|e| format!("控制板连接失败：{e:?}")),
+        }
+    }
 }
 
 /// 排好时限的输出。走完后自动松开归中，因此主线程掉队也不会一直按着。
@@ -159,7 +180,15 @@ pub struct Pad {
     /// 与 `Eye` 共用的前态年龄，见 `Clock::Script`。
     #[cfg(test)]
     aged: Arc<AtomicU64>,
+    /// 走完的每一段脚本：输出、规定的时长、走完的时刻。测试里的假世界据此推算镜头转了多少，
+    /// 不去量宿主实际睡了多久。
+    #[cfg(test)]
+    played: Played,
 }
+
+/// 见 `Pad::played`。
+#[cfg(test)]
+pub(crate) type Played = Arc<Mutex<Vec<(PadState, u64, u64)>>>;
 
 impl Pad {
     pub(crate) fn open(port: &str, eye: &mut Eye, interrupt: Interrupt) -> Result<Self, String> {
@@ -167,15 +196,21 @@ impl Pad {
             return Err("开机前中断".into());
         }
         let (device, name) = board(port)?;
-        let port_pair = match device {
+        let connect = || match device {
             DeviceKind::TwinJoy => InputPort::connect_shared_strict(name.into()),
             DeviceKind::EasyCon => InputPort::connect_shared(SharedOptions {
                 device,
                 port: name.into(),
                 automation: None,
             }),
-        }
-        .map_err(|e| format!("控制板连接失败：{e:?}"))?;
+        };
+        let port_pair = once_free(HANDBACK, connect, || {
+            if interrupt.is_raised() {
+                return Err("开机前中断".into());
+            }
+            // 等的时候照常取画面，视频断了就不必再等。
+            eye.now().map(|_| ())
+        })?;
         Self::from_port(port_pair, eye, interrupt)
     }
     fn from_port(
@@ -200,6 +235,8 @@ impl Pad {
             neutral_at: None,
             #[cfg(test)]
             aged: eye.aged.clone(),
+            #[cfg(test)]
+            played: Played::default(),
         };
         let lease = pad
             .port
@@ -335,6 +372,11 @@ impl Pad {
     pub(crate) fn release(&self) {
         let _ = self.begin(&[]);
     }
+    /// 走完的脚本另记进 `log`，见 `Pad::played`。
+    #[cfg(test)]
+    pub(crate) fn tell(&mut self, log: Played) {
+        self.played = log;
+    }
     pub(crate) fn hold(&self, pad: PadState, ms: u64) -> Result<(), String> {
         self.play(&[(pad, ms)])
     }
@@ -352,25 +394,42 @@ impl Pad {
         })
     }
     pub(crate) fn play(&self, parts: &[(PadState, u64)]) -> Result<(), String> {
+        let from = self.port.as_ref().ok_or("控制板已关闭")?.status().get();
         self.begin(parts)?;
+        self.observe(parts, from.version)
+    }
+    /// 核对 `from` 这一版状态之后，各段都依次写到了板子上，最后归中。看的是写出的全部记录，
+    /// 不是“此刻按着什么”：40 毫秒的短脉冲在板子上只露面二十几毫秒，这边晚醒一步就错过了。
+    fn observe(&self, parts: &[(PadState, u64)], mut from: u64) -> Result<(), String> {
+        let watch = self.port.as_ref().ok_or("控制板已关闭")?.status();
         let start = Instant::now();
         let mut seen = 0;
         let mut s = self.shared.script.lock().unwrap();
         loop {
             s.check()?;
-            if let Some(&(p, _)) = parts.get(seen)
-                && self.held().is_some_and(|h| Some(h) == self.expressed(p))
-            {
-                seen += 1;
-            }
-            if s.parts.is_empty() && self.held() == Some(PadState::default()) {
-                if seen == parts.len() {
-                    // 只计脚本规定的时长，不计宿主实际等了多久。
-                    #[cfg(test)]
-                    age(&self.aged, parts.iter().map(|p| p.1));
-                    return Ok(());
+            let trail = watch.held_since(from);
+            for &(_, held) in &trail {
+                while let Some(&(p, _)) = parts.get(seen)
+                    && Some(held) == self.expressed(p)
+                {
+                    seen += 1;
                 }
-                break;
+            }
+            let last = trail.last().copied();
+            from = last.map_or(from, |(version, _)| version);
+            if seen == parts.len()
+                && s.parts.is_empty()
+                && last.is_some_and(|(_, held)| held.is_neutral())
+            {
+                // 只计脚本规定的时长，不计宿主实际等了多久。
+                #[cfg(test)]
+                {
+                    age(&self.aged, parts.iter().map(|p| p.1));
+                    let end = monotonic_ms();
+                    let mut log = self.played.lock().unwrap();
+                    log.extend(parts.iter().map(|&(p, ms)| (p, ms, end)));
+                }
+                return Ok(());
             }
             if start.elapsed() > Duration::from_millis(parts.iter().map(|p| p.1).sum::<u64>() + 500)
             {
@@ -569,10 +628,23 @@ pub struct Eye {
     writer: Option<JoinHandle<()>>,
 }
 
+/// 这次构建没开优化，或开着调试断言：认一张画面要慢好几倍。
+pub(crate) const SLOW_BUILD: bool = cfg!(debug_assertions) || cfg!(slow_build);
+
+/// 慢的构建不连真机：前帧还没核对完就过期了，实机上只会空转着耗能量。
+pub(crate) fn release_only(slow: bool) -> Result<(), String> {
+    if slow {
+        return Err("这是调试版，太慢，不连接真机；请用 cargo build --release 的发布版".into());
+    }
+    Ok(())
+}
+
 impl Eye {
     /// 打开指定设备；省略时使用第一个 DirectShow 设备。固定每秒 10 帧，更高帧率在亮画面下会缺字节。
+    /// 慢的构建在碰设备之前拒绝。
     #[cfg(windows)]
     pub fn open(device: Option<&str>) -> Result<Self, String> {
+        release_only(SLOW_BUILD)?;
         let e = |e: video_hub::VideoError| format!("视频打开失败：{e}");
         let id = match device {
             Some(id) => id.to_string(),
@@ -634,6 +706,7 @@ impl Eye {
 
     #[cfg(not(windows))]
     pub fn open(_device: Option<&str>) -> Result<Self, String> {
+        release_only(SLOW_BUILD)?;
         Err("实机采集目前只支持 Windows".into())
     }
 
@@ -689,6 +762,9 @@ impl Eye {
         }
         let end = after_ms + STILL_WITHIN;
         let (mut at, mut prev) = (after_ms, None);
+        // 有宝可梦走动、下雨、旗子飘时画面一直在变；镜头连着几帧都停在同一处也算停住。拿这段
+        // 开头的那张作准：只同上一帧比的话，慢慢挪动会被当成没动。
+        let (mut anchor, mut fixed) = (None::<crate::sight::Thumb>, 0);
         loop {
             let (seen, shot) = self.after(at).map_err(|e| format!("{e}，画面未确认停住"))?;
             if seen > end {
@@ -696,6 +772,17 @@ impl Eye {
             }
             let now = shot.thumb();
             if prev.as_ref().is_some_and(|last| settled_step(last, &now)) {
+                return Ok(());
+            }
+            if anchor
+                .as_ref()
+                .is_some_and(|a| now.shift(a) == Some((0, 0)))
+            {
+                fixed += 1;
+            } else {
+                (fixed, anchor) = (0, Some(now.clone()));
+            }
+            if fixed >= 8 {
                 return Ok(());
             }
             (at, prev) = (seen, Some(now));
@@ -836,6 +923,51 @@ mod regression {
         assert_eq!(s.now(Instant::now()).0, PadState::default());
     }
 }
+/// 实机：飞到场地后关掉串口、施工段立刻再开，句柄还没归还，开工就停。只等这一种；等待中被急停
+/// 打断、到时还不归还、别的错误，都不算打开。
+#[test]
+fn a_port_this_process_just_closed_is_waited_for_and_nothing_else_is() {
+    let busy = || Err::<i32, _>(ConnectError::Open(ErrorKind::ResourceBusy));
+    let tries = std::cell::Cell::new(0);
+    let count = || {
+        tries.set(tries.get() + 1);
+        tries.get()
+    };
+    let long = Duration::from_secs(60);
+    let opened = once_free(long, || if count() < 4 { busy() } else { Ok(7) }, || Ok(()));
+    assert_eq!((opened, tries.replace(0)), (Ok(7), 4));
+
+    for other in [ErrorKind::PermissionDenied, ErrorKind::NotFound] {
+        let pause = || panic!("不该等");
+        let opened = once_free::<i32>(
+            long,
+            || {
+                count();
+                Err(ConnectError::Open(other))
+            },
+            pause,
+        );
+        assert!(opened.unwrap_err().contains("控制板连接失败"));
+        assert_eq!(tries.replace(0), 1, "{other:?}");
+    }
+
+    let stopped = once_free::<i32>(
+        long,
+        || {
+            count();
+            busy()
+        },
+        || Err("开机前中断".into()),
+    );
+    assert_eq!((stopped, tries.replace(0)), (Err("开机前中断".into()), 1));
+
+    let pause = || {
+        sleep(Duration::from_millis(5));
+        Ok(())
+    };
+    let never = once_free::<i32>(Duration::from_millis(40), busy, pause);
+    assert!(never.unwrap_err().contains("ResourceBusy"));
+}
 #[test]
 fn landing_only() {
     for key in [
@@ -861,6 +993,19 @@ fn port_names_a_board() {
         assert!(board(bad).is_err(), "{bad}");
     }
 }
+/// 复审必改 4、建议 2：慢的构建不连真机。公开的 `Eye::open` 自己也把关，在碰设备之前拒绝；
+/// 测试本身就是调试版。设备名是编的，门禁要是被拿掉，这里也碰不到真的采集卡。
+#[test]
+fn a_slow_build_never_opens_the_capture_device() {
+    assert!(release_only(true).unwrap_err().contains("调试版"));
+    assert!(release_only(false).is_ok());
+    assert_eq!(SLOW_BUILD, cfg!(debug_assertions) || cfg!(slow_build));
+    if SLOW_BUILD {
+        let refused = Eye::open(Some("不存在的采集设备")).err().unwrap();
+        assert!(refused.contains("调试版"), "{refused}");
+    }
+}
+
 #[test]
 fn both_errors() {
     let e = combine(Err("业务".into()), Err("未确认松键".into())).unwrap_err();

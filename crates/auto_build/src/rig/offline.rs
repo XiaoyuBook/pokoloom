@@ -50,7 +50,12 @@ fn pixels(view: View) -> Arc<Vec<u8>> {
         }
         View::Human => paint(760, 1030, 50, 20, [255; 3]),
         View::Dialog | View::Dots => {
-            paint(1300, 585, 150, 20, [40; 3]);
+            // 底部蓝色面板上提问的那行白字。
+            paint(350, 880, 1210, 200, [62, 68, 182]);
+            for k in 0..12 {
+                paint(436 + 38 * k, 912 + 6 * (k % 5), 30, 6, [255; 3]);
+                paint(440 + 38 * k + 4 * (k % 3), 912, 5, 36, [255; 3]);
+            }
             if view == View::Dialog {
                 paint(1410, 650, 100, 50, yellow);
             } else {
@@ -63,13 +68,24 @@ fn pixels(view: View) -> Arc<Vec<u8>> {
     }
     Arc::new(bytes)
 }
+thread_local! {
+    /// 画面来源给下一张画面定好的采集时刻，见 [`stamp`]。
+    static STAMP: std::cell::Cell<Option<u64>> = const { std::cell::Cell::new(None) };
+}
+/// 画面来源在决定画什么之前调用：取现在的时刻，并让这张画面就标这个时刻。这样“标着某时刻
+/// 之后的画面，画的一定是那时刻之后的世界”，不管画这一张花了多久、线程被搁了多久。
+pub(crate) fn stamp() -> u64 {
+    let at = monotonic_ms();
+    STAMP.set(Some(at));
+    at
+}
 fn frame(bytes: Arc<Vec<u8>>, seq: u64) -> RawFrame {
     RawFrame {
         source_id: "offline".into(),
         frame_id: seq,
         frame_seq: seq,
         video_generation: 1,
-        captured_at_ms: monotonic_ms(),
+        captured_at_ms: STAMP.take().unwrap_or_else(monotonic_ms),
         width: 1920,
         height: 1080,
         pixel_format: PixelFormat::Rgba8,
@@ -85,7 +101,7 @@ fn calibration() -> Memory {
     let shot = |v| Shot::from_raw(&frame(pixels(v), 1)).unwrap();
     let mut m = Memory::default();
     m.learn_text("human", shot(View::Human).hint_text());
-    m.learn_text("land_dialog", shot(View::Dialog).dialog());
+    m.learn_land(&shot(View::Dialog)).unwrap();
     m
 }
 struct Source<F> {
@@ -117,11 +133,38 @@ fn open(
     // 所以前态的年龄只算手柄脚本规定的时长，采到新画面归零；300 毫秒的界线不变。
     assert!(matches!(eye.clock, Clock::Real));
     eye.elapse(Some(0));
-    eye.now().unwrap();
+    first_picture(&mut eye);
     let pair = InputPort::connect_shared_strict_with("sim".into(), link.transport(), link.clone())
         .unwrap();
     let pad = Pad::from_port(pair, &mut eye, interrupt.clone()).unwrap();
     (pad, eye)
+}
+/// 等采集出第一张画面。测试机满载时采集线程过一秒才轮得上跑，那不是断流，不能算测试失败；
+/// 出过画面之后，一秒没有新画面照旧算断流。
+fn first_picture(eye: &mut Eye) {
+    let start = Instant::now();
+    while let Err(why) = eye.now() {
+        assert!(
+            why.contains("一秒内没有新画面") && start.elapsed() < Duration::from_secs(20),
+            "{why}"
+        );
+    }
+}
+/// 第一张画面来得慢（满载时见过一秒多）不算断流。反例：只等一秒的测试台在这里就崩了，
+/// `close_and_interrupt` 的子进程还没按键就退出。
+#[test]
+fn bench_waits_for_a_slow_first_picture() {
+    let _rig = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+    let img = pixels(View::Held);
+    let mut late = Some(Duration::from_millis(1600));
+    let (pad, mut eye) = open(&link(), &Interrupt::default(), move || {
+        if let Some(late) = late.take() {
+            sleep(late);
+        }
+        Ok(frame(img.clone(), 0))
+    });
+    eye.now().unwrap();
+    pad.close().unwrap();
 }
 fn path(name: &str) -> PathBuf {
     static ID: AtomicU64 = AtomicU64::new(0);
@@ -210,17 +253,56 @@ fn low(link: &SimLink, interrupt: &Interrupt) -> Job {
     j.site.controlled = true;
     j
 }
+/// 短脉冲在板子上只露面二十几毫秒。核对的人晚来一步，仍要认得它写出过；没写出过的、
+/// 次序不对的仍算没看到，照旧停机。反例：只看“此刻按着什么”的实现，机器一忙就误停。
+#[test]
+fn a_short_press_is_confirmed_however_late_one_looks() {
+    let _rig = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+    let (a, b, idle) = (
+        press(PadButton::A),
+        press(PadButton::B),
+        PadState::default(),
+    );
+    let sent = [(a, 40), (idle, 40), (b, 40)];
+    for (claimed, good) in [
+        (&sent[..], true),
+        (&[(a, 40), (a, 40), (idle, 40), (b, 40), (a, 40)], false),
+        (&[(b, 40), (a, 40)], false),
+        (&[(press(PadButton::X), 40)], false),
+    ] {
+        let board = link();
+        let image = pixels(View::Unknown);
+        let (pad, eye) = open(&board, &Interrupt::default(), move || {
+            Ok(frame(image.clone(), 0))
+        });
+        let watch = pad.port.as_ref().unwrap().status();
+        let from = watch.get().version;
+        pad.begin(&sent).unwrap();
+        // 等三段都写出又松开之后，才开始核对。
+        wait(|| presses(&board).len() == 2 && pad.held() == Some(idle));
+        sleep(Duration::from_millis(50));
+        let seen = pad.observe(claimed, from);
+        assert_eq!(seen.is_ok(), good, "{claimed:?}：{seen:?}");
+        // 没看到就停机，之后什么也发不出去。
+        assert_eq!(pad.begin(&[(a, 40)]).is_ok(), good);
+        drop(pad);
+        eye.finish(Instant::now() + Duration::from_secs(1)).unwrap();
+    }
+}
 #[test]
 fn unsafe_checkpoint_landing() {
     let _rig = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
-    let j = low(&link(), &Interrupt::default());
+    let board = link();
+    let j = low(&board, &Interrupt::default());
     let (result, reads) = j.finish(true, Err("低能量".into()), false);
     let err = result.unwrap_err();
     assert!(
         err.contains("低能量") && err.contains("落地前界面不明"),
         "{err}"
     );
-    assert_eq!(reads, 1, "只读落地前画面");
+    // 刚停下时画面可能还没收势，所以看上两秒；一直认不出就一个键也不按。
+    assert!(reads >= 1, "没看画面");
+    assert!(presses(&board).is_empty(), "界面不明却按了键");
 }
 #[test]
 fn unsafe_checkpoint_close() {
@@ -277,7 +359,8 @@ fn presses(board: &SimLink) -> Vec<PadButton> {
 fn held_slot_lags_active_slot() {
     let _rig = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
     use PadButton::{A, B};
-    for controlled in [false, true] {
+    // 做完了、可控停机、别的停机但确知脚下空旷：三种都落地，最后一种不记断点。
+    for (controlled, open) in [(false, false), (true, false), (false, true)] {
         let board = link();
         let observer = board.clone();
         let images = [View::Held, View::Empty, View::Dialog, View::Human].map(pixels);
@@ -292,21 +375,75 @@ fn held_slot_lags_active_slot() {
             Ok(frame(images[phase].clone(), 0))
         });
         job.site.controlled = controlled;
-        let work = if controlled {
+        job.site.open = open;
+        let work = if controlled || open {
             Err("低能量".into())
         } else {
             Ok(())
         };
         let shared = job.site.pad.shared.clone();
-        let (result, _) = job.finish(true, work.clone(), true);
+        let (result, _) = job.finish(true, work.clone(), !open);
         assert!(shared.script.lock().unwrap().landing);
         assert_eq!(result, work);
         assert_eq!(presses(&board), [B, B, A]);
     }
 }
 
+/// 评审必改 4：飘浮采集（`hover`）中途出了错，角色还飘在空中，也得落地，否则一直耗能量。
+/// 原先只有“可控停机”才落地，采集里出的错都不算，角色就留在了空中。
+/// 落地的每一下按键之前照旧看画面；串口断了、视频没了，就什么键都不发。
 #[test]
-fn normal_form_and_uncontrolled_failure_do_not_press_keys() {
+fn capture_that_fails_still_lands() {
+    let _rig = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+    use PadButton::{A, B};
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Fault {
+        None,
+        Unplugged,
+        NoVideo,
+    }
+    for fault in [Fault::None, Fault::Unplugged, Fault::NoVideo] {
+        let board = link();
+        let observer = board.clone();
+        let images = [View::Held, View::Empty, View::Dialog, View::Human].map(pixels);
+        let dark = Arc::new(AtomicBool::new(false));
+        let (mut stowing, off) = (0, dark.clone());
+        let mut job = Job::new(&board, &Interrupt::default(), move || {
+            if off.load(Ordering::Relaxed) {
+                return Err(VideoError::NoFrames);
+            }
+            let mut phase = presses(&observer).len();
+            if phase == 1 && stowing < 12 {
+                stowing += 1;
+                phase = 0;
+            }
+            Ok(frame(images[phase].clone(), 0))
+        });
+        // 这个场面里读不出库存，采集第一步就报错；角色是飘着、手里拿着东西的。
+        let work = crate::cli::capture(&mut job.site, true, 0, &[crate::cli::Op::Shot]);
+        let why = work.clone().unwrap_err();
+        match fault {
+            Fault::None => {}
+            Fault::Unplugged => board.inject(Injection::Unplug),
+            Fault::NoVideo => dark.store(true, Ordering::Relaxed),
+        }
+        let (result, _) = job.finish(true, work, fault == Fault::None);
+        if fault == Fault::None {
+            assert_eq!(result, Err(why), "{fault:?}");
+            assert_eq!(presses(&board), [B, B, A], "{fault:?}");
+        } else {
+            let err = result.unwrap_err();
+            assert!(
+                err.contains(&why) && err.contains("未确认解除变身"),
+                "{fault:?}: {err}"
+            );
+            assert!(presses(&board).is_empty(), "{fault:?}");
+        }
+    }
+}
+
+#[test]
+fn normal_form_and_failure_over_unknown_ground_do_not_press_keys() {
     let _rig = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
     for success in [true, false] {
         let board = link();
@@ -314,6 +451,8 @@ fn normal_form_and_uncontrolled_failure_do_not_press_keys() {
         let job = Job::new(&board, &Interrupt::default(), move || {
             Ok(frame(data.clone(), 0))
         });
+        // 脚下是不是空的说不准时停机：落下去可能掉在建筑上，不落。
+        assert!(!job.site.open, "一开头不能当作空旷");
         let shared = job.site.pad.shared.clone();
         let (result, reads) = job.finish(
             true,
@@ -329,7 +468,11 @@ fn normal_form_and_uncontrolled_failure_do_not_press_keys() {
             result.unwrap();
             assert!(reads >= 4);
         } else {
-            assert!(result.unwrap_err().contains("未确认解除变身"));
+            let err = result.unwrap_err();
+            assert!(
+                err.contains("定位丢失") && err.contains("脚下有方块"),
+                "{err}"
+            );
             assert_eq!(reads, 0);
         }
         assert!(presses(&board).is_empty());
@@ -362,9 +505,13 @@ fn landing_does_not_guess_retry_or_checkpoint() {
         let dialog = pixels(View::Dialog);
         let dots = pixels(View::Dots);
         let mut wrong = (*dialog).clone();
-        // “是”高亮，正文不符。
-        for y in 585..605 {
-            wrong[(y * 1920 + 1300) * 4..(y * 1920 + 1450) * 4].fill(255);
+        // “是”高亮，提问的那行字不符。
+        for y in 912..948 {
+            for x in 436..900 {
+                let p = (y * 1920 + x) * 4;
+                let ink = (x / 20 + y / 9) % 2 == 0;
+                wrong[p..p + 3].copy_from_slice(if ink { &[255; 3] } else { &[62, 68, 182] });
+            }
         }
         let wrong = Arc::new(wrong);
         let mut job = Job::new(&board, &i, move || {
@@ -606,10 +753,16 @@ pub(crate) fn with_site(
     let log = path("steps");
     let record = path("record");
     {
+        // 这里的画面跟着手柄状态立刻变，没有采集延迟：标定里的延迟取允许的下限，各处等它的
+        // 时间就短。延迟长短对不对由会转的镜头那几项另测（它们各自设定延迟）。
+        let mut memory = crate::target::tests::memory();
+        if let Some(target) = memory.target.as_mut() {
+            target.latency_ms = 300;
+        }
         let mut site = Site::new(
             pad,
             eye,
-            crate::target::tests::memory(),
+            memory,
             std::env::temp_dir(),
             File::create_new(&log).unwrap(),
             3,

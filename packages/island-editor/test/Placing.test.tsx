@@ -12,9 +12,9 @@ import { sampleCatalog } from "./helpers";
 // jsdom 没有 WebGL：面板、键盘和导出不靠三维画面也要能用。
 
 const land = readIslandMap(MINE);
-/** `pokoloom-build fly-plan` 对示例落位打印的数（搭建 49 步、方块 87、60 秒、13%；拆除 121 步、154 秒、52%）。 */
+/** `pokoloom-build fly-plan` 对示例落位打印的数（搭建 174 步、方块 87、134 秒、28%；拆除 121 步、154 秒、52%）。 */
 const QUOTE = {
-  build: { steps: 49, blocks: 87, seconds: 60, energy: 13 },
+  build: { steps: 174, blocks: 87, seconds: 134, energy: 28 },
   demolish: { steps: 121, blocks: 87, seconds: 154, energy: 52 },
 };
 /** 施工规划对示例房子在这个位置怎么说，照 crates/auto_build 生成的那张表。 */
@@ -98,11 +98,11 @@ describe("整栋落位的面板", () => {
       [...row.children].map((cell) => cell.textContent),
     );
     expect(rows).toEqual([
-      ["搭建", "49 步", "87 块", "1 分 0 秒", "约 13%"],
+      ["搭建", "174 步", "87 块", "2 分 14 秒", "约 28%"],
       ["拆除", "121 步", "87 块", "2 分 34 秒", "约 52%"],
     ]);
     // 原始的秒数也看得到。
-    expect(panel()!.querySelector("tbody td[title]")!.getAttribute("title")).toBe("60 秒");
+    expect(panel()!.querySelector("tbody td[title]")!.getAttribute("title")).toBe("134 秒");
     expect(panel()!.textContent).toContain("没有发送任何操作");
     // 没确认之前不能导出。
     expect(button("导出落位")!.disabled).toBe(true);

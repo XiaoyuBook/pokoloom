@@ -77,7 +77,8 @@ fn repair_low_break() {
 }
 #[test]
 fn repair_takeoff() {
-    for fault in ["same", "switch", "airborne", ""] {
+    for fault in ["same", "switch", "airborne", "perched", ""] {
+        let good = ["perched", ""].contains(&fault);
         let frames = [0, 1, 2, 3].map(|i| {
             let mut c = landscape(0, 0);
             power(&mut c, 61);
@@ -112,14 +113,19 @@ fn repair_takeoff() {
                     site.memory
                         .learn_text("float", base(13, 1).shot().ability_text());
                 }
+                // 从方块顶上起飞：照样变身，但出了事不自动落地。
+                site.perched = fault == "perched";
                 let result = site.take_off();
                 let keys = actions(board);
                 assert_eq!(
                     keys.iter().filter(|&&k| k == "ZR").count(),
-                    usize::from(fault.is_empty()),
+                    usize::from(good),
                     "{fault} {result:?} {keys:?}"
                 );
-                if fault.is_empty() || fault == "airborne" {
+                if good {
+                    assert_eq!(site.open, fault != "perched");
+                }
+                if good || fault == "airborne" {
                     result.unwrap();
                 } else {
                     assert!(result.is_err());
@@ -127,6 +133,108 @@ fn repair_takeoff() {
             },
         );
     }
+}
+
+/// 实机：约二十秒没有操作，正常形态的角色会打瞌睡，提示行换成别的字，被当成“已在飘浮”，
+/// 跳过变身就按 ZL 取方块、按着降落。修复前“瞌睡”一例一次 ZR 也不按就往下走。
+/// 现在要读得出“摆放数量”才算飘浮；瞌睡的先轻推左摇杆，认回正常形态再变身，认不回就停。
+/// 正常形态拿着方块时提示行也不是空手的那一行，同样不算飘浮，而且一个键都不按。
+#[test]
+fn repair_a_dozing_character_is_woken_not_taken_for_floating() {
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Case {
+        Dozing,
+        NeverWakes,
+        HoldingOnFoot,
+    }
+    // 依次是：正常形态空手、正常形态拿着方块、飘浮拿着方块、瞌睡、正常形态拿着方块（读不出块数）。
+    let frames = [0, 1, 2, 3, 4].map(|i| {
+        let mut c = landscape(0, 0);
+        power(&mut c, 61);
+        c.fill(790, 870, 20, 15, [240, 135, 20]);
+        if i == 0 || i == 3 {
+            c.fill(755, 900, 92, 60, [245; 3]);
+        }
+        c.fill(1630, 1018, 190, 38, [245; 3]);
+        c.fill(1740, 1024, 70, 20, [40; 3]);
+        if i >= 2 {
+            c.fill(730, 1022, 120, 36, [40; 3]);
+        }
+        if i >= 3 {
+            c.fill(980, 1022, 60, 36, [50; 3]);
+        }
+        bytes(c)
+    });
+    for case in [Case::Dozing, Case::NeverWakes, Case::HoldingOnFoot] {
+        let frames = frames.clone();
+        with_site(
+            move |board| {
+                let keys = actions(board);
+                let which = match case {
+                    Case::HoldingOnFoot => 4,
+                    _ if case == Case::NeverWakes || !keys.contains(&"stick") => 3,
+                    _ if keys.contains(&"ZR") => 2,
+                    _ if keys.contains(&"B") => 0,
+                    _ => usize::from(keys.contains(&"ZL")),
+                };
+                frames[which].clone()
+            },
+            |site, board, _| {
+                site.memory = flight_memory();
+                let shot = site.eye.now().unwrap().1;
+                assert!(site.afloat(&shot), "{case:?}：排除法分不出来，才有这个缺陷");
+                assert!(!site.aloft(&shot), "{case:?}：没有飘浮的正面证据");
+                let done = site.take_off();
+                let keys = actions(board);
+                match case {
+                    Case::Dozing => {
+                        done.unwrap();
+                        assert_eq!(keys[0], "stick", "{keys:?}");
+                        assert_eq!(keys.iter().filter(|&&k| k == "ZR").count(), 1, "{keys:?}");
+                        assert!(site.open, "从地面起飞后脚下是空的");
+                    }
+                    Case::NeverWakes => {
+                        let why = done.unwrap_err();
+                        assert!(why.contains("唤醒"), "{why}");
+                        assert!(keys.iter().all(|&k| k == "stick"), "{keys:?}");
+                        assert!(!site.open);
+                    }
+                    Case::HoldingOnFoot => {
+                        done.unwrap_err();
+                        assert!(keys.is_empty(), "{keys:?}");
+                        assert!(!site.open);
+                    }
+                }
+            },
+        );
+    }
+}
+
+/// 评审建议 2：只拍照的飘浮采集不要求块数字样。角色已经飘着时接着用，原先仍要去认
+/// “一次放几块”，没学过三档字样就报“块数未稳定”，采集做不了。采集不放方块，不认也无妨；
+/// 施工命令启动前就要求三档字样齐全，照旧会认、会切回一块。
+#[test]
+fn repair_airborne_capture_needs_no_block_count_samples() {
+    let mut c = landscape(0, 0);
+    power(&mut c, 61);
+    c.fill(790, 870, 20, 15, [240, 135, 20]);
+    c.fill(1630, 1018, 190, 38, [245; 3]);
+    c.fill(1740, 1024, 70, 20, [40; 3]);
+    c.fill(730, 1022, 120, 36, [40; 3]);
+    let data = bytes(c);
+    with_site(
+        move |_| data.clone(),
+        |site, board, _| {
+            let mut v = serde_json::to_value(flight_memory()).unwrap();
+            for name in ["size1", "size4", "size9"] {
+                v["texts"].as_object_mut().unwrap().remove(name);
+            }
+            site.memory = serde_json::from_value(v).unwrap();
+            site.memory.validate_capture().unwrap();
+            site.take_off().unwrap();
+            assert!(!actions(board).contains(&"ZR"));
+        },
+    );
 }
 
 fn removal(site: &mut Site, path: &Path, targets: &[Cell], fly: bool) {
@@ -458,6 +566,102 @@ fn repair_energy_arc() {
     assert!(sample(15, yellow, Some((3..4, blue))).is_none());
 }
 
+/// 实机上蓝色储备弧的颜色贴着旧门槛（红 < 170），个别点一抖整条弧就断开；飘浮时这次飞行
+/// 已经用掉的一段是浅蓝，落地才变成空槽，飞得稍久就有几十个点，旧判据把它们全算成杂色。
+/// 颜色取自实机量到的范围：剩余的一段从左端约 (157, 150, 253) 渐变到右端约 (125, 182, 253)，
+/// 最右一个点 (150, 199, 255)，个别点红到 180；用掉的浅蓝约 (184, 225, 255)；
+/// 空槽约 (230, 229, 234)；蓝与浅蓝交界处有一个过渡点。
+#[test]
+fn repair_energy_arc_real_blue() {
+    const BLUE: [[u8; 3]; 9] = [
+        [157, 150, 253],
+        [148, 150, 247],
+        [169, 164, 254],
+        [180, 180, 250],
+        [128, 150, 246],
+        [157, 171, 236],
+        [127, 191, 252],
+        [125, 182, 253],
+        [150, 199, 255],
+    ];
+    const FADED: [[u8; 3]; 5] = [
+        [184, 225, 255],
+        [181, 223, 255],
+        [187, 226, 255],
+        [195, 227, 255],
+        [180, 220, 252],
+    ];
+    const EDGE: [u8; 3] = [166, 212, 255];
+    const EMPTY: [u8; 3] = [230, 229, 234];
+    let sample = |parts: &[(usize, &[[u8; 3]])]| {
+        let mut c = base(13, 1);
+        let mut colors = parts
+            .iter()
+            .flat_map(|&(n, colors)| colors.iter().cycle().take(n).copied());
+        for i in 0..=60 {
+            let a = (-51.0 + 102.0 * i as f32 / 60.0).to_radians();
+            c.fill(
+                (1722.0 + 157.0 * a.sin()) as u32,
+                (1005.0 - 157.0 * a.cos()) as u32,
+                1,
+                1,
+                colors.next().unwrap_or(EMPTY),
+            );
+        }
+        c.shot().reliable_energy()
+    };
+    // 剩余的一段整条都认得出：刚回满时 61 个点全是，个别点红到 180 也不断开。
+    for n in [7, 24, 48, 61] {
+        let seen = sample(&[(n, &BLUE)]).expect("实机的蓝色弧");
+        assert!(seen.stable(sample(&[(n, &BLUE)]).unwrap()) == Some(n as u32));
+    }
+    // 用掉的浅蓝不算剩余，也不让读数作废；长短不影响读数，后面有没有空槽都一样。
+    for faded in [1, 4, 14, 40] {
+        let seen = sample(&[(20, &BLUE), (1, &[EDGE]), (faded, &FADED)]).expect("用掉的一段");
+        assert!(seen.stable(sample(&[(20, &BLUE)]).unwrap()) == Some(20));
+    }
+    assert!(sample(&[(23, &BLUE), (38, &FADED)]).is_some());
+    // 浅蓝只能紧跟在蓝色后面：单独出现、隔着空槽、夹在蓝色中间一大段或跟在黄色后面都不采信。
+    let yellow: &[[u8; 3]] = &[[255, 210, 40]];
+    for bad in [
+        vec![(9, &FADED[..])],
+        vec![(61, &FADED[..])],
+        vec![(20, &BLUE[..]), (3, &[EMPTY][..]), (4, &FADED[..])],
+        vec![(10, &BLUE[..]), (4, &FADED[..]), (6, &BLUE[..])],
+        vec![(20, yellow), (4, &FADED[..])],
+    ] {
+        assert!(sample(&bad).is_none());
+    }
+    // 蓝色中间单个点认不出（被什么盖了一下）不算断开，少算这一个点；多到三个就不采信，
+    // 中间露出空槽照旧不采信。
+    let speck: &[[u8; 3]] = &[[205, 210, 240]];
+    let seen = sample(&[(9, &BLUE), (1, speck), (10, &BLUE), (6, &FADED)]).expect("单个点");
+    assert!(seen.stable(sample(&[(19, &BLUE)]).unwrap()) == Some(19));
+    assert!(sample(&[(9, &BLUE), (1, &FADED[..1]), (10, &BLUE)]).is_some());
+    assert!(
+        sample(&[
+            (4, &BLUE),
+            (1, speck),
+            (4, &BLUE),
+            (1, speck),
+            (4, &BLUE),
+            (1, speck),
+            (4, &BLUE)
+        ])
+        .is_none()
+    );
+    assert!(sample(&[(9, &BLUE), (1, &[EMPTY]), (10, &BLUE)]).is_none());
+    // 黄色和空槽照旧，与蓝色互不相认。
+    assert!(sample(&[(20, yellow)]).is_some());
+    assert!(
+        sample(&[(20, yellow)])
+            .unwrap()
+            .stable(sample(&[(20, &BLUE)]).unwrap())
+            .is_none()
+    );
+    assert!(sample(&[]).is_none());
+}
+
 #[test]
 fn repair_lost_track_is_not_stuck() {
     for lost in [true, false] {
@@ -479,9 +683,11 @@ fn repair_lost_track_is_not_stuck() {
                 assert!(site.eye.now().unwrap().1.floater().is_some());
                 let result = site.dash(Dir::Right, 1);
                 if lost {
-                    assert!(result.err().unwrap().contains("丢失角色"));
+                    // 说明可能是被高处的东西挡住了（实机上是望远镜）。
+                    let why = result.err().unwrap();
+                    assert!(why.contains("看不到角色") && why.contains("挡住"), "{why}");
                 } else {
-                    assert_eq!(result.unwrap().shift, (0, 0));
+                    assert_eq!(result.unwrap().shift, Some((0, 0)));
                 }
                 assert!(actions(board).contains(&"stick"));
             },

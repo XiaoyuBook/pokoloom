@@ -21,7 +21,7 @@ jobs:
   rust:
     name: Rust workspace
     runs-on: windows-latest
-    timeout-minutes: 30
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -46,8 +46,8 @@ jobs:
       - if: ${{ !cancelled() }}
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - if: ${{ !cancelled() }}
-        # island_scan reads whole batches of synthetic photos; it has its own job below.
-        run: cargo test --workspace --exclude island_scan --locked
+        # island_scan and auto_build take long; each has its own job below.
+        run: cargo test --workspace --exclude island_scan --exclude auto_build --locked
       # Keep the latency contract on an optimized build; debug scheduling is
       # too noisy on shared runners for this measurement to be meaningful.
       - if: ${{ !cancelled() }}
@@ -73,6 +73,40 @@ jobs:
           key: cargo-island-scan-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
           restore-keys: cargo-island-scan-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-
       - run: cargo test -p island_scan --locked
+
+  # The end-to-end placement tests pace real key presses and frame waits and run one at a
+  # time. In one piece they take almost an hour, so they are split in three: the two library
+  # parts use the same filter, once to pick and once to skip, and together run every test.
+  auto-build:
+    name: Auto build tests (${{ matrix.part }})
+    runs-on: windows-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - part: run
+            args: "--lib run::"
+          - part: rest of lib
+            args: "--lib -- --skip run::"
+          - part: integration
+            args: "--bins --test '*'"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install toolchain from rust-toolchain.toml
+        run: rustup toolchain install
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target
+          key: cargo-auto-build-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-${{ hashFiles('Cargo.lock') }}
+          restore-keys: cargo-auto-build-${{ runner.os }}-${{ hashFiles('rust-toolchain.toml') }}-
+      - run: cargo test -p auto_build --locked ${{ matrix.args }}
 
   catalog:
     name: Catalog tools (Python)

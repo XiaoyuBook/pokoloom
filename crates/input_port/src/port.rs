@@ -4,7 +4,7 @@ use crate::{
     device::{Device, Operation, TwinJoy},
     easycon::EasyCon,
     manual::{
-        ActionError, Capabilities, ControlMode, Desk, HostAction, ResumePoint, Snapshot,
+        ActionError, Capabilities, ControlMode, Desk, HostAction, PadState, ResumePoint, Snapshot,
         SubmitError,
     },
     policy::{Limits, Pointer, PolicyError, Request, Route, Stick},
@@ -14,6 +14,7 @@ use crate::{
     worker::{Command, Worker},
 };
 use std::{
+    collections::VecDeque,
     io,
     sync::{
         Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError,
@@ -241,6 +242,26 @@ struct Progress {
     /// waited long enough for that, or when a caller gives up before either.
     settled: Option<Closed>,
     status: Status,
+    /// What [`StatusWatch::held_since`] tells: each manual state written, with
+    /// the version it was published as. Empty without a manual side.
+    trail: VecDeque<(u64, PadState)>,
+}
+/// States remembered; at the shortest sensible press this is some seconds.
+const TRAIL: usize = 256;
+impl Progress {
+    fn set(&mut self, status: Status) {
+        match &status.manual {
+            None => self.trail.clear(),
+            Some(m) if self.trail.back().is_none_or(|&(_, held)| held != m.held) => {
+                if self.trail.len() == TRAIL {
+                    self.trail.pop_front();
+                }
+                self.trail.push_back((status.version, m.held));
+            }
+            Some(_) => {}
+        }
+        self.status = status;
+    }
 }
 #[derive(Debug)]
 pub(crate) struct Shared {
@@ -271,6 +292,7 @@ impl Shared {
                 handed_over: false,
                 settled: None,
                 status,
+                trail: VecDeque::new(),
             }),
             changed: Condvar::new(),
             time,
@@ -319,7 +341,7 @@ impl Shared {
             return;
         }
         status.version += 1;
-        progress.status = status;
+        progress.set(status);
         self.notify(&progress);
     }
     /// The worker has finished and only has the port handle left to give
@@ -341,13 +363,14 @@ impl Shared {
             self.abandoned.store(true, Ordering::SeqCst);
         }
         progress.phase = Phase::Closed(closed);
-        progress.status = Status {
+        let ended = Status {
             version: progress.status.version + 1,
             connection: progress.status.connection,
             link: closed.into(),
             owner: Owner::None,
             manual: None,
         };
+        progress.set(ended);
         self.notify(&progress);
         closed
     }
@@ -898,6 +921,21 @@ pub struct StatusWatch(Arc<Shared>);
 impl StatusWatch {
     pub fn get(&self) -> Status {
         self.0.progress().status.clone()
+    }
+    /// Every manual state written after `version`, oldest first and each with
+    /// its own version, led by the one already in effect then. [`Self::get`]
+    /// only has the latest, so whoever looks a moment late misses a short press
+    /// that did go out. Empty once the manual side is gone; the oldest are
+    /// dropped when nobody asks for a long time.
+    pub fn held_since(&self, version: u64) -> Vec<(u64, PadState)> {
+        let progress = self.0.progress();
+        let trail = &progress.trail;
+        let newer = trail.iter().take_while(|&&(v, _)| v <= version).count();
+        trail
+            .iter()
+            .skip(newer.saturating_sub(1))
+            .copied()
+            .collect()
     }
     /// The first status newer than `version`, or `None` after `timeout`.
     pub fn wait_newer(&self, version: u64, timeout: Duration) -> Option<Status> {

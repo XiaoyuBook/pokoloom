@@ -81,9 +81,11 @@ fn close_and_interrupt() {
         )
         .unwrap();
         // 首次启动测试进程可能遇到防病毒扫描，归中计时从实际事件开始。
-        child
-            .wait_stdout_contains("active", Duration::from_secs(30))
-            .unwrap();
+        if let Err(why) = child.wait_stdout_contains("active", Duration::from_secs(30)) {
+            // 子进程自己的报错在另一条管道里，不带上就只剩“管道关了”。
+            let (code, _, err) = child.wait_exit_and_collect(WAIT);
+            panic!("子进程没走到按键就结束了（{code:?}）：{why}\n{err}");
+        }
         let sent_at = Instant::now();
         if close {
             child.trigger_console_close();

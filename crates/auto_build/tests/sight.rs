@@ -230,6 +230,25 @@ fn a_puff_left_behind_is_not_the_body() {
     assert!((x - 120).abs() <= 2 && (y - 57).abs() <= 3, "({x}, {y})");
 }
 
+/// 实机：帽子上的圈把角色分成帽子和身子两团，侧移后帽子那团更靠近画面中央，角色位置被认高了七格缩略像素，
+/// 目标格的投影跟着高出约 60 像素。同一个角色的几团里取最大的一团。
+#[test]
+fn a_hat_split_from_the_body_is_not_the_floater() {
+    let mut c = Canvas::new();
+    let (hood, ring) = ([218, 190, 213], [250, 215, 60]);
+    c.fill(800, 512, 64, 56, hood);
+    c.fill(768, 568, 104, 8, ring);
+    c.fill(768, 576, 104, 56, hood);
+    let (x, y) = c.shot().floater().expect("认得出角色");
+    assert!((x - 102).abs() <= 1 && (y - 75).abs() <= 1, "({x}, {y})");
+    // 离得远的另一团不是同一个角色，仍取最近的。
+    let mut c = Canvas::new();
+    c.fill(900, 520, 80, 64, hood);
+    c.fill(1040, 500, 120, 90, hood);
+    let (x, y) = c.shot().floater().expect("认得出角色");
+    assert!((x - 117).abs() <= 1 && (y - 68).abs() <= 1, "({x}, {y})");
+}
+
 /// 画一个飘浮的角色：白天、傍晚、夜里各用实机量到的颜色。
 fn scene([grass, path, hood, body]: [[u8; 3]; 4]) -> Canvas {
     let mut c = Canvas::new();
