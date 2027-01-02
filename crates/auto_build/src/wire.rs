@@ -1881,16 +1881,24 @@ impl Stamp<'_> {
                 self.cube(Cell { y: c.y + 1, ..c }, pose, span)?,
             ])
         };
-        let all = [t]
-            .into_iter()
-            .chain(near)
-            .map(pair)
-            .collect::<Result<Vec<_>, _>>()?;
-        let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
-        for p in all.iter().flatten().flat_map(|b| b.v) {
-            lo = [lo[0].min(p[0]), lo[1].min(p[1])];
-            hi = [hi[0].max(p[0]), hi[1].max(p[1])];
-        }
+        let [a, b, c, d] = near.map(pair);
+        let all = [pair(t)?, a?, b?, c?, d?];
+        // 每个立方体在画面上的外框，框外的点不必细算。
+        let frame = |v: &[P2]| {
+            let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+            for p in v {
+                lo = [lo[0].min(p[0]), lo[1].min(p[1])];
+                hi = [hi[0].max(p[0]), hi[1].max(p[1])];
+            }
+            (lo, hi)
+        };
+        let frames = all.map(|pair| pair.map(|b| (frame(&b.v), b)));
+        let corners: Vec<P2> = frames
+            .iter()
+            .flatten()
+            .flat_map(|f| [f.0.0, f.0.1])
+            .collect();
+        let (lo, hi) = frame(&corners);
         let mut score = [(0, 0); 5];
         let mut y = lo[1];
         while y <= hi[1] {
@@ -1898,8 +1906,15 @@ impl Stamp<'_> {
             while x <= hi[0] {
                 let p = [x, y];
                 x += 6.0;
-                let inside = [0, 1, 2, 3, 4].map(|i| all[i].iter().any(|b| within(b, p)));
-                if hidden(self.body, p) || !inside.contains(&true) {
+                if hidden(self.body, p) {
+                    continue;
+                }
+                let inside = frames.each_ref().map(|pair| {
+                    pair.iter().any(|((lo, hi), b)| {
+                        (0..2).all(|i| lo[i] <= p[i] && p[i] <= hi[i]) && within(b, p)
+                    })
+                });
+                if !inside.contains(&true) {
                     continue;
                 }
                 let Some(r) = diff.ratio(p) else { continue };

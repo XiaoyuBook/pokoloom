@@ -2060,27 +2060,31 @@ fn a_line_where_the_next_cell_would_start_is_only_a_doubt() {
 fn a_sand_preview_on_bright_grass_is_not_red() {
     let bright = [188.0, 241.0, 72.0];
     let (span, solid) = (Span::default(), BTreeSet::new());
-    let judge = |near: [f32; 3], low: ([f32; 3], f32), high: ([f32; 3], f32)| {
-        let scene = |c: Cell, (tint, alpha): ([f32; 3], f32), seam: usize| {
-            let on = |grass| {
-                Plain {
-                    voxels: vec![(c, Voxel::Ghost(tint, alpha))],
-                    ..plain(grass)
-                }
-                .shot()
-            };
-            let mut bytes = on(bright).image().bytes().to_vec();
-            let from = seam * WIDTH as usize * 4;
-            bytes[from..].copy_from_slice(&on(near).image().bytes()[from..]);
-            Shot::new(RgbaImage::new(WIDTH, HEIGHT, bytes).unwrap()).unwrap()
+    let up = cell(0, 1, 1);
+    let scene = |near: [f32; 3], c: Cell, (tint, alpha): ([f32; 3], f32), seam: usize| {
+        let on = |grass| {
+            Plain {
+                voxels: vec![(c, Voxel::Ghost(tint, alpha))],
+                ..plain(grass)
+            }
+            .shot()
         };
-        let up = cell(0, 1, 1);
-        // 两片草地在目标格正面的上沿处相接。
-        let whole = scene(TARGET, low, 0);
-        let fit = stamp(&whole, &[TARGET], &solid).seek(&whole, &span, None)?;
-        let front = stamp(&whole, &[TARGET], &solid).only(TARGET, &[up], fit.pose(), &span)?;
-        let seam = front.iter().map(|p| p[1]).fold(f32::MAX, f32::min) as usize;
-        let (here, away) = (scene(TARGET, low, seam), scene(up, high, seam));
+        let mut bytes = on(bright).image().bytes().to_vec();
+        let from = seam * WIDTH as usize * 4;
+        bytes[from..].copy_from_slice(&on(near).image().bytes()[from..]);
+        Shot::new(RgbaImage::new(WIDTH, HEIGHT, bytes).unwrap()).unwrap()
+    };
+    // 两片草地在目标格正面的上沿处相接。
+    let whole = scene(bright, TARGET, (SAND, 0.36), 0);
+    let fit = stamp(&whole, &[TARGET], &solid)
+        .seek(&whole, &span, None)
+        .unwrap();
+    let front = stamp(&whole, &[TARGET], &solid)
+        .only(TARGET, &[up], fit.pose(), &span)
+        .unwrap();
+    let seam = front.iter().map(|p| p[1]).fold(f32::MAX, f32::min) as usize;
+    let judge = |near: [f32; 3], low: ([f32; 3], f32), high: ([f32; 3], f32)| {
+        let (here, away) = (scene(near, TARGET, low, seam), scene(near, up, high, seam));
         let stamp = stamp(&here, &[TARGET], &solid);
         let fit = stamp.seek(&here, &span, None)?;
         // 淡得连跟没跟着动都看不出的，按键前另有一条拦着；这里只问颜色。
