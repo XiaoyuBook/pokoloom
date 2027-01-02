@@ -5,7 +5,7 @@
     "south": 45
   },
   "north": 40,
-  "note": "examples/blueprint_house_5x5x5.json 放在 examples/island_field_test_site.json 上每一个整格位置时施工规划的结论，由 crates/auto_build/tests/placed.rs 生成并核对。rows 第一行最北，每行自西向东；o 能出计划，s 不在量过的场地里，u 有没量过的格，t 有东西占着，h 地面不一样高，c 超出看清的层数，p 占地没问题但飘浮施工够不到或排不出顺序。first_fit 是规划给整栋落位选的初始位置。",
+  "note": "examples/blueprint_house_5x5x5.json 放在 examples/island_field_test_site.json（看清的层数从 5 改成 6）上每一个整格位置时施工规划的结论，由 crates/auto_build/tests/placed.rs 生成并核对。rows 第一行最北，每行自西向东；o 能出计划，s 不在量过的场地里，u 有没量过的格，t 有东西占着，h 地面不一样高，c 超出看清的层数，p 占地没问题但飘浮施工够不到或排不出顺序。first_fit 是规划给整栋落位选的初始位置。",
   "rows": [
     "ssssssssssssssssssssssssss",
     "ssssssssssssssssssssssssss",
