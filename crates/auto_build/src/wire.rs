@@ -67,6 +67,11 @@ const PARTLY: std::ops::Range<f32> = 0.2..0.5;
 /// 调高前后变了的那一片，与目标格的重合不到后面低一层那格的这么多，就是预览在那一格。实机画面上
 /// 放好了的那些至少有 0.97，说错到那一格又没被别处拦下的多在 0.86 以下。
 const ASKEW: f32 = 0.92;
+/// 角色可能被旁边的方块顶高时，调高前后变了的那一片与目标格的重合，至少要比与正后面一格的多出
+/// 这么多倍。合成的这种站位里，预览真在目标格的都在 1.16 倍以上，在后面一格的不到 1.02 倍。
+const AHEAD: f32 = 1.08;
+/// 预览比量到的摆法低了这么多像素才算被顶高了，再少分不清。
+const LOWERED: i32 = 24;
 /// 预览至少要有这么大比例的可用棱成形。
 const SHAPED: f32 = 0.5;
 /// 至少要有这么多条可用棱才下结论。
@@ -111,6 +116,9 @@ const HOPPED: f32 = 0.5;
 /// 预览跳到目标格上面时，再往后一格的上面变了的，到不了上面那格的这么多成：实机上预览比模型略大，
 /// 边缘盖过去一点。预览真在后面时两处变得差不多。
 const BEYOND: f32 = 0.6;
+/// 站在方块上、可能被顶高时，不管上面那格变了多少，再往后一格变了这么多就不认：实机上放好了的最多
+/// 11%。预览本来就在后面、角色又被顶高时，照目标格去量只盖得到它的一部分，合成的至少 27%。
+const SEEPED: f32 = 0.2;
 /// 合法预览的顶面是一层浅色的半透明（手持方块的材质色），只会把地面提亮：任何一个通道比
 /// 四周暗了这么多成就不是（红色非法预览会把绿和蓝压下去，深色的方块三个通道都暗）。全按
 /// 比例算，天黑、阴影里整体变暗不影响。实机量到的合法顶面最多暗 3.4%（沙色压在沙色泥路上）。
@@ -1995,6 +2003,25 @@ impl Stamp<'_> {
         Ok(self.best(&diff, pose, 0, span)?.0)
     }
 
+    fn on_block(&self) -> bool {
+        let under = Cell {
+            y: self.at.y - 1,
+            ..self.at
+        };
+        self.solid.contains(&under)
+    }
+
+    /// 脚下没有方块、身旁有，角色可能是蹭着它被顶高的。
+    fn jostled(&self) -> bool {
+        let at = self.at;
+        let beside = [(1, 0), (-1, 0), (0, -1)].map(|(dx, dz)| Cell {
+            x: at.x + dx,
+            z: at.z + dz,
+            ..at
+        });
+        !self.on_block() && beside.iter().any(|c| self.solid.contains(c))
+    }
+
     /// 从给的位置往下挪多少像素（`from` 起，到 [`SUNK`] 止），目标格连同上面一格与变了的那一整片
     /// 合得最好，以及合得多好。合得差不多时取靠前的。
     fn best(
@@ -2335,6 +2362,10 @@ impl Stamp<'_> {
     ///   只是暗了一层、说不清是影子还是方块时也这样要求；
     /// - 方块和它的预览同色时两者只差明暗。全凭明暗时，参照区域的明暗也得没变，否则是云影。
     ///
+    /// 角色蹭着方块被顶高时，预览实际上比量到的摆法低一截，照原来的位置去量，落在后面一格的也像
+    /// 放好了。所以先拿调高前后变了的那一整片，把位置挪准；正面看不清、它又像在后面一格时不下结论。
+    /// 正后方本来就有方块的，不可能落到后面去，不查。
+    ///
     /// 按键前那两张之间就有出入的点（角色的衣角、磁铁晃过）不看。库存少一块由调用方核对，
     /// 它单独不算数。
     pub(crate) fn took(
@@ -2345,7 +2376,25 @@ impl Stamp<'_> {
         span: &Span,
     ) -> Result<Took, String> {
         self.single()?;
-        let (pose, t) = (fit.pose(), self.cells[0]);
+        let (mut pose, t) = (fit.pose(), self.cells[0]);
+        let backed = self.backed(t);
+        let mut vague = None;
+        if !backed {
+            let raised = self.compare(first, away, pose, span)?;
+            let (down, own) = self.best(&raised, pose, 0, span)?;
+            if self.jostled() {
+                let behind = &[Cell { z: t.z + 1, ..t }];
+                let rear = Stamp {
+                    cells: behind,
+                    ..*self
+                };
+                let rear = rear.best(&raised, pose, -SUNK, span)?.1;
+                vague = (own < rear * AHEAD).then_some((own, rear));
+            }
+            if down >= LOWERED {
+                pose.shift[1] += down;
+            }
+        }
         let sway = self.compare(first, last, pose, span)?;
         let firm = |points: Vec<P2>| -> Vec<P2> {
             let steady = |&p: &P2| sway.ratio(p).is_some_and(|r| !Compare::moved(&r));
@@ -2388,7 +2437,6 @@ impl Stamp<'_> {
         let (_, solid, firm_solid) = fresh.share(&shown);
         // 正后方本来就有同色的方块时，空着时看到的就是它的正面，放下之后只差几条棱和明暗；
         // 露出来的只有顶面时，它和预览也差得少。方块不可能落到后面去，这两处门槛放低。
-        let backed = self.backed(t);
         let under = self.solid.contains(&Cell { y: t.y - 1, ..t });
         // 正面被挡住时凭的是预览跳到上面一格，没放下的话它不会跳：自身只要求变了。
         let want = if covered { SCANT } else { CHANGED };
@@ -2417,6 +2465,14 @@ impl Stamp<'_> {
         }
         let mut beyond = None;
         let hopped = if covered || firm_filled < want || firm_solid < need && !backed {
+            if let Some((own, rear)) = vague {
+                return Err(format!(
+                    "目标格的正面看不清，按键前调高预览时，变了的地方又分不清是在目标格还是再往后一格\
+                     （重合 {:.0}%、{:.0}%）：方块可能落在了后面",
+                    own * 100.0,
+                    rear * 100.0
+                ));
+            }
             // 后面那格的方块也会盖到上面一格的一部分，那里空着时要扣掉。
             let (up, behind) = (Cell { y: t.y + 1, ..t }, Cell { z: t.z + 1, ..t });
             let others = [t, behind];
@@ -2444,6 +2500,7 @@ impl Stamp<'_> {
                 let over = Cell { z: up.z + 1, ..up };
                 let past = firm(self.only(over, &[up, t, behind], pose, span)?);
                 let (seen, past, _) = since.share(&past);
+                let most = if self.on_block() { SEEPED } else { 1.0 };
                 if seen < 20 {
                     // 放得高时那一片整个藏在上面一格背后。反过来只看上面一格里它盖不到的部分：
                     // 预览在后面的话，这里不会变。
@@ -2460,7 +2517,7 @@ impl Stamp<'_> {
                             raised * 100.0
                         ));
                     }
-                } else if past >= STAYED.max(hopped * BEYOND) {
+                } else if past >= STAYED.max(hopped * BEYOND).min(most) {
                     return Err(format!(
                         "目标格的正面看不清，再往后一格的上面也变了（{seen} 个点里 {:.0}%）：\
                          方块可能落在了后面",

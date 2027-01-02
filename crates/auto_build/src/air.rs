@@ -2137,6 +2137,7 @@ pub(crate) fn project(body: (i32, i32), at: Cell, hang: Hang, c: Cell) -> Option
 
 /// 一格立方体在画面上的样子：八个顶点的 1080p 坐标（顶点号的三位依次是 x、y、z 取大端），
 /// 以及六个面（x−、x+、y−、y+、z−、z+）是否朝向镜头。
+#[cfg(feature = "device")]
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Boxed {
     pub v: [[f32; 2]; 8],
@@ -2146,6 +2147,7 @@ pub(crate) struct Boxed {
 /// 同 [`project`]，但给出整格立方体，并计入镜头相对格子的偏航 `yaw`（弧度，画面右端更远为正）。
 ///
 /// 偏航绕角色转：角色在画面上的位置不变，格子的横轴与深度轴在镜头里转过 `yaw`。
+#[cfg(feature = "device")]
 pub(crate) fn corners(body: (i32, i32), at: Cell, hang: Hang, c: Cell, yaw: f32) -> Option<Boxed> {
     let [x0, z0] = LENS.lands(body, LENS.above)?;
     let (ys, yc) = yaw.sin_cos();

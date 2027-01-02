@@ -2272,3 +2272,79 @@ fn a_red_preview_is_refused_from_every_stance() {
         }
     }
 }
+
+/// 评审必改：角色蹭着方块被顶高时预览低一截，照原来的摆法去量，落到后面一格、预览跳到那块顶上的
+/// 也像放好了。不管预览按键前在不在目标格、顶高多少，落在后面的都不认；真放好了的照认。
+fn a_block_behind_is_never_taken_when_raised(lifts: &[f32]) {
+    let (at, t) = (cell(0, 2, 0), cell(0, 2, 1));
+    let back = cell(0, 2, 2);
+    let above = |c: Cell| Cell { y: c.y + 1, ..c };
+    let span = Span {
+        yaw: 9,
+        ..Span::default()
+    };
+    // 前三种站在方块上；最后一种脚下是空的，蹭着旁边那块。
+    for old in [
+        vec![cell(0, 1, 0), cell(1, 2, 1), cell(0, 1, 2)],
+        vec![
+            cell(0, 1, 0),
+            cell(0, 0, 1),
+            cell(0, 1, 1),
+            cell(0, 0, 2),
+            cell(0, 1, 2),
+        ],
+        vec![cell(0, 1, 0), cell(0, 1, 1)],
+        vec![
+            cell(1, 2, 0),
+            cell(0, 0, 1),
+            cell(0, 1, 1),
+            cell(0, 0, 2),
+            cell(0, 1, 2),
+        ],
+    ] {
+        for &lift in lifts {
+            for (first, land) in [(t, t), (t, back), (back, back)] {
+                let scene = |more: &[(Cell, Voxel)]| {
+                    let old = old.iter().map(|&c| block(c, SAND));
+                    Plain {
+                        rise: Hang::Over.height(2) + lift,
+                        voxels: old.chain(more.iter().copied()).collect(),
+                        ..plain([110.0, 170.0, 82.0])
+                    }
+                    .shot()
+                };
+                let here = scene(&[ghost(first, 0.34)]);
+                let away = scene(&[ghost(above(first), 0.34)]);
+                let now = scene(&[block(land, SAND), ghost(above(land), 0.34)]);
+                let solid: BTreeSet<Cell> = old.iter().copied().collect();
+                let stamp = Stamp {
+                    body: here.floater().unwrap(),
+                    at,
+                    hang: Hang::Over,
+                    cells: &[t],
+                    solid: &solid,
+                };
+                let took = stamp.seek(&here, &span, None).and_then(|mut fit| {
+                    fit.shift[1] += stamp.sunk(&fit, &here, &away, &span)?;
+                    stamp.took(&fit, [&here, &away, &here], &now, &span)
+                });
+                let name = format!("{old:?} 顶高 {lift}，预览在 {first:?}，落在 {land:?}");
+                if land == back {
+                    assert!(took.is_err(), "{name}：{took:?}");
+                } else if lift < 0.7 {
+                    took.unwrap_or_else(|e| panic!("{name}：{e}"));
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn a_block_behind_is_never_taken_when_nudged_a_little() {
+    a_block_behind_is_never_taken_when_raised(&[0.35, 0.45]);
+}
+
+#[test]
+fn a_block_behind_is_never_taken_when_nudged_half_a_layer() {
+    a_block_behind_is_never_taken_when_raised(&[0.65, 0.7]);
+}

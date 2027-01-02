@@ -1068,6 +1068,26 @@ fn repair_high_up_a_hidden_loose_preview_does_not_stop_the_build() {
 /// 看过去，目标格和它上面都变了，曾被记成已放。按键前预览在目标格还是已经在后面，都不许确认。
 #[test]
 fn repair_a_block_behind_the_ridge_is_never_booked_as_the_target() {
+    block_behind_the_ridge(0, &[(0.35, false), (0.65, false)]);
+}
+
+#[test]
+fn repair_a_block_behind_a_higher_ridge_is_never_booked_as_the_target() {
+    block_behind_the_ridge(1, &[(0.35, false), (0.65, true)]);
+}
+
+#[test]
+fn repair_a_block_behind_is_never_booked_when_raised_the_most() {
+    block_behind_the_ridge(1, &[(0.65, false), (0.7, false)]);
+}
+
+#[test]
+fn repair_a_block_behind_is_never_booked_when_nudged_from_the_side() {
+    block_behind_the_ridge(2, &[(0.45, false), (0.45, true)]);
+}
+
+/// `which` 选已有的方块，`lifts` 是被顶高多少、镜头之前转正过没有。
+fn block_behind_the_ridge(which: usize, lifts: &[(f32, bool)]) {
     let (at, t) = (cell(0, 2, 0), cell(0, 2, 1));
     let (back, over) = (cell(0, 2, 2), cell(0, 3, 2));
     let beside = vec![cell(0, 1, 0), cell(1, 2, 1), cell(0, 1, 2)];
@@ -1078,10 +1098,19 @@ fn repair_a_block_behind_the_ridge_is_never_booked_as_the_target() {
         cell(0, 0, 2),
         cell(0, 1, 2),
     ];
-    for old in [beside, below] {
+    // 脚下没有方块，是蹭着旁边那块被顶高的。
+    let nudged = vec![
+        cell(1, 2, 0),
+        cell(0, 0, 1),
+        cell(0, 1, 1),
+        cell(0, 0, 2),
+        cell(0, 1, 2),
+    ];
+    let old = [beside, below, nudged].into_iter().nth(which).unwrap();
+    for &(lift, trued) in lifts {
         for first in [t, back] {
             let scene = |more: Vec<(Cell, Voxel)>| Plain {
-                rise: Hang::Over.height(2) + 0.35,
+                rise: Hang::Over.height(2) + lift,
                 voxels: old.iter().map(|&c| block(c, SAND)).chain(more).collect(),
                 ..plain([110.0, 170.0, 82.0])
             };
@@ -1094,9 +1123,13 @@ fn repair_a_block_behind_the_ridge_is_never_booked_as_the_target() {
                 let existing: Cells = old.iter().copied().collect();
                 job_for(site, path, existing.clone(), t);
                 let sky = Sky::new(existing, Cells::new(), at).aligned();
+                site.trued = trued;
                 let step = Fly::Stamp(sky.hand.size, sky.hand.tilt, t.y);
                 let done = site.fly("build", sky, &[step], 0).map_err(|h| h.why);
-                let name = format!("{} 块，预览在 {first:?}", old.len());
+                let name = format!(
+                    "{} 块，顶高 {lift}，转正过 {trued}，预览在 {first:?}",
+                    old.len()
+                );
                 assert!(done.is_err(), "{name}：记成放好了");
                 let job = site.job().unwrap();
                 assert!(job.owned().is_empty(), "{name}");
