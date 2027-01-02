@@ -1086,6 +1086,22 @@ fn repair_a_block_behind_is_never_booked_when_nudged_from_the_side() {
     block_behind_the_ridge(2, &[(0.45, false), (0.45, true)]);
 }
 
+/// 评审必改：悬在门外、墙外时，把角色顶高的是前下方的墙顶、门梁，斜前的门框，脚侧的下沿。
+#[test]
+fn repair_a_block_behind_is_never_booked_when_raised_by_a_wall_top() {
+    block_behind_the_ridge(3, &[(0.45, false), (0.65, false)]);
+}
+
+#[test]
+fn repair_a_block_behind_is_never_booked_when_raised_by_a_door_frame() {
+    block_behind_the_ridge(4, &[(0.35, false), (0.45, false), (0.65, false)]);
+}
+
+#[test]
+fn repair_a_block_behind_is_never_booked_when_raised_by_a_low_ledge() {
+    block_behind_the_ridge(5, &[(0.45, false), (0.65, false)]);
+}
+
 /// `which` 选已有的方块，`lifts` 是被顶高多少、镜头之前转正过没有。
 fn block_behind_the_ridge(which: usize, lifts: &[(f32, bool)]) {
     let (at, t) = (cell(0, 2, 0), cell(0, 2, 1));
@@ -1106,7 +1122,25 @@ fn block_behind_the_ridge(which: usize, lifts: &[(f32, bool)]) {
         cell(0, 0, 2),
         cell(0, 1, 2),
     ];
-    let old = [beside, below, nudged].into_iter().nth(which).unwrap();
+    // 脚下也没有方块，蹭着的是前下方的墙顶、门框和门梁、脚侧的下沿。
+    let plate = (-2..=2)
+        .flat_map(|x| (1..=5).map(move |z| cell(x, 1, z)))
+        .collect();
+    let door = (0..=2)
+        .flat_map(|y| [cell(-1, y, 1), cell(1, y, 1)])
+        .chain([cell(0, 1, 1), cell(0, 0, 2), cell(0, 1, 2)])
+        .collect();
+    let edge = vec![
+        cell(1, 1, 0),
+        cell(0, 0, 1),
+        cell(0, 1, 1),
+        cell(0, 0, 2),
+        cell(0, 1, 2),
+    ];
+    let old = [beside, below, nudged, plate, door, edge]
+        .into_iter()
+        .nth(which)
+        .unwrap();
     for &(lift, trued) in lifts {
         for first in [t, back] {
             let scene = |more: Vec<(Cell, Voxel)>| Plain {

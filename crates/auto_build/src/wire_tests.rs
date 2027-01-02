@@ -2283,7 +2283,14 @@ fn a_block_behind_is_never_taken_when_raised(lifts: &[f32]) {
         yaw: 9,
         ..Span::default()
     };
-    // 前三种站在方块上；最后一种脚下是空的，蹭着旁边那块。
+    // 前三种站在方块上；其余脚下是空的，依次蹭着旁边那块、前下方的墙顶、门框和门梁、脚侧的下沿。
+    let plate: Vec<Cell> = (-2..=2)
+        .flat_map(|x| (1..=5).map(move |z| cell(x, 1, z)))
+        .collect();
+    let door = (0..=2)
+        .flat_map(|y| [cell(-1, y, 1), cell(1, y, 1)])
+        .chain([cell(0, 1, 1), cell(0, 0, 2), cell(0, 1, 2)])
+        .collect();
     for old in [
         vec![cell(0, 1, 0), cell(1, 2, 1), cell(0, 1, 2)],
         vec![
@@ -2296,6 +2303,15 @@ fn a_block_behind_is_never_taken_when_raised(lifts: &[f32]) {
         vec![cell(0, 1, 0), cell(0, 1, 1)],
         vec![
             cell(1, 2, 0),
+            cell(0, 0, 1),
+            cell(0, 1, 1),
+            cell(0, 0, 2),
+            cell(0, 1, 2),
+        ],
+        plate.clone(),
+        door,
+        vec![
+            cell(1, 1, 0),
             cell(0, 0, 1),
             cell(0, 1, 1),
             cell(0, 0, 2),
@@ -2331,7 +2347,8 @@ fn a_block_behind_is_never_taken_when_raised(lifts: &[f32]) {
                 let name = format!("{old:?} 顶高 {lift}，预览在 {first:?}，落在 {land:?}");
                 if land == back {
                     assert!(took.is_err(), "{name}：{took:?}");
-                } else if lift < 0.7 {
+                } else if lift < 0.7 && old != plate {
+                    // 同色的平板上放好了也看不出变化，照旧停下。
                     took.unwrap_or_else(|e| panic!("{name}：{e}"));
                 }
             }

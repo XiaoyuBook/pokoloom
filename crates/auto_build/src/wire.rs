@@ -67,9 +67,11 @@ const PARTLY: std::ops::Range<f32> = 0.2..0.5;
 /// 调高前后变了的那一片，与目标格的重合不到后面低一层那格的这么多，就是预览在那一格。实机画面上
 /// 放好了的那些至少有 0.97，说错到那一格又没被别处拦下的多在 0.86 以下。
 const ASKEW: f32 = 0.92;
-/// 角色可能被旁边的方块顶高时，调高前后变了的那一片与目标格的重合，至少要比与正后面一格的多出
-/// 这么多倍。合成的这种站位里，预览真在目标格的都在 1.16 倍以上，在后面一格的不到 1.02 倍。
-const AHEAD: f32 = 1.08;
+/// 角色可能被旁边的方块顶高时，[`Stamp::against`] 里目标格至少要比后面一格像这么多倍。合成的这种
+/// 站位里，预览真在目标格的都在 1.28 倍以上，在后面一格的不到 1.06 倍；实机上放好了的至少 1.2 倍。
+const AHEAD: f32 = 1.15;
+/// 拿账上方块的棱对高度时，只细看对得最好的这么多种摆法。
+const FITTED: usize = 60;
 /// 预览比量到的摆法低了这么多像素才算被顶高了，再少分不清。
 const LOWERED: i32 = 24;
 /// 预览至少要有这么大比例的可用棱成形。
@@ -2011,15 +2013,84 @@ impl Stamp<'_> {
         self.solid.contains(&under)
     }
 
-    /// 脚下没有方块、身旁有，角色可能是蹭着它被顶高的。
+    /// 脚下没有方块，同层或低一层的四周有：角色可能是蹭着它被顶高的。
     fn jostled(&self) -> bool {
         let at = self.at;
-        let beside = [(1, 0), (-1, 0), (0, -1)].map(|(dx, dz)| Cell {
-            x: at.x + dx,
-            z: at.z + dz,
-            ..at
-        });
-        !self.on_block() && beside.iter().any(|c| self.solid.contains(c))
+        let near = |c: &Cell| {
+            (c.x - at.x).abs() <= 1 && (c.z - at.z).abs() <= 1 && (-1..=0).contains(&(c.y - at.y))
+        };
+        !self.on_block() && self.solid.iter().any(near)
+    }
+
+    /// 调高预览前后变了的那一片，像目标格，还是像正后面一格，各有多像。
+    ///
+    /// 画面上，没被顶高时的目标格和顶高了半层的后面一格差不多重合，单看那一片分不开。但角色被顶高时
+    /// 账上的方块在画面上也一起低下去：先拿它们的棱找出画面是哪种摆法，再在那几种摆法里比。摆法不从
+    /// 预览的那次拟合里取，那次可能正是把后面一格当成了目标格。
+    fn against(
+        &self,
+        s: &Shot,
+        diff: &Compare,
+        yaw: i32,
+        span: &Span,
+    ) -> Result<(f32, f32), String> {
+        let t = self.cells[0];
+        let patch = self.patch(s, span)?;
+        let near = |c: &&Cell| {
+            (c.x - t.x).abs() <= 2
+                && (-2..=1).contains(&(c.y - t.y))
+                && (-1..=2).contains(&(c.z - t.z))
+        };
+        let near: Vec<Cell> = self.solid.iter().filter(near).copied().collect();
+        let mut tried = vec![];
+        let yaws = if yaw == 0 { vec![0] } else { vec![0, yaw] };
+        for (yaw, size) in yaws.iter().flat_map(|&yaw| CLOSE.map(|size| (yaw, size))) {
+            let shape = Pose {
+                yaw,
+                shift: [0, 0],
+                size,
+            };
+            let cubes = near
+                .iter()
+                .map(|&c| self.cube(c, shape, span))
+                .collect::<Result<Vec<_>, _>>()?;
+            for dy in (-AROUND..=SUNK + AROUND).step_by(4) {
+                for dx in [-12, -6, 0, 6, 12] {
+                    let how = Probe {
+                        patch: &patch,
+                        body: self.body,
+                        samples: SAMPLES / 2,
+                        reach: 4.0,
+                        detail: false,
+                    };
+                    let skip = |n: Cell| self.solid.contains(&n);
+                    let shift = [dx, dy];
+                    let one = |(cube, &c)| read(how, cube, shift, c, &skip).capped;
+                    let sum: f32 = cubes.iter().zip(&near).map(one).sum();
+                    tried.push((sum, Pose { shift, ..shape }));
+                }
+            }
+        }
+        tried.sort_by(|a, b| b.0.total_cmp(&a.0));
+        let top = tried.first().map_or(1.0, |t| t.0.max(1.0));
+        let cells = &[Cell { z: t.z + 1, ..t }];
+        let rear = Stamp { cells, ..*self };
+        let mut most = (0.0f32, 0.0f32);
+        for &(sum, pose) in tried.iter().take(FITTED) {
+            let weight = (sum / top).powi(2);
+            most.0 = most.0.max(self.whose(diff, pose, span)?.0 * weight);
+            // 大小是绕第一个目标格缩放的：换成后面一格之后，把它挪回同一种摆法里的位置。
+            let want = center(&self.cube(cells[0], pose, span)?);
+            let still = Pose {
+                shift: [0, 0],
+                ..pose
+            };
+            let have = center(&rear.cube(cells[0], still, span)?);
+            let shift = [0, 1].map(|i| (want[i] - have[i]).round() as i32);
+            let behind = rear.whose(diff, Pose { shift, ..pose }, span)?.0;
+            most.1 = most.1.max(behind * weight);
+        }
+        Ok(most)
     }
 
     /// 从给的位置往下挪多少像素（`from` 起，到 [`SUNK`] 止），目标格连同上面一格与变了的那一整片
@@ -2363,7 +2434,8 @@ impl Stamp<'_> {
     /// - 方块和它的预览同色时两者只差明暗。全凭明暗时，参照区域的明暗也得没变，否则是云影。
     ///
     /// 角色蹭着方块被顶高时，预览实际上比量到的摆法低一截，照原来的位置去量，落在后面一格的也像
-    /// 放好了。所以先拿调高前后变了的那一整片，把位置挪准；正面看不清、它又像在后面一格时不下结论。
+    /// 放好了。所以先拿调高前后变了的那一整片，把位置挪准；正面看不清、它又像在后面一格时不下结论
+    /// （见 [`Self::against`]）。
     /// 正后方本来就有方块的，不可能落到后面去，不查。
     ///
     /// 按键前那两张之间就有出入的点（角色的衣角、磁铁晃过）不看。库存少一块由调用方核对，
@@ -2378,19 +2450,9 @@ impl Stamp<'_> {
         self.single()?;
         let (mut pose, t) = (fit.pose(), self.cells[0]);
         let backed = self.backed(t);
-        let mut vague = None;
         if !backed {
             let raised = self.compare(first, away, pose, span)?;
-            let (down, own) = self.best(&raised, pose, 0, span)?;
-            if self.jostled() {
-                let behind = &[Cell { z: t.z + 1, ..t }];
-                let rear = Stamp {
-                    cells: behind,
-                    ..*self
-                };
-                let rear = rear.best(&raised, pose, -SUNK, span)?.1;
-                vague = (own < rear * AHEAD).then_some((own, rear));
-            }
+            let down = self.best(&raised, pose, 0, span)?.0;
             if down >= LOWERED {
                 pose.shift[1] += down;
             }
@@ -2465,22 +2527,26 @@ impl Stamp<'_> {
         }
         let mut beyond = None;
         let hopped = if covered || firm_filled < want || firm_solid < need && !backed {
-            if let Some((own, rear)) = vague {
-                return Err(format!(
-                    "目标格的正面看不清，按键前调高预览时，变了的地方又分不清是在目标格还是再往后一格\
-                     （重合 {:.0}%、{:.0}%）：方块可能落在了后面",
-                    own * 100.0,
-                    rear * 100.0
-                ));
+            let raised = self.compare(first, away, pose, span)?;
+            if !backed && self.jostled() {
+                let (own, rear) = self.against(first, &raised, fit.yaw, span)?;
+                if own < rear * AHEAD {
+                    return Err(format!(
+                        "目标格的正面看不清，按键前调高预览时，变了的地方又分不清是在目标格还是再往后一格\
+                         （{:.0}%、{:.0}%）：方块可能落在了后面",
+                        own * 100.0,
+                        rear * 100.0
+                    ));
+                }
             }
             // 后面那格的方块也会盖到上面一格的一部分，那里空着时要扣掉。
             let (up, behind) = (Cell { y: t.y + 1, ..t }, Cell { z: t.z + 1, ..t });
             let others = [t, behind];
             let others = &others[..if backed { 1 } else { 2 }];
             let above = firm(self.only(up, others, pose, span)?);
-            let raised = self.compare(first, away, pose, span)?.share(&above).1;
+            let changed = raised.share(&above).1;
             let hopped = since.share(&above).1;
-            if above.len() < 20 || hopped < SCANT.max(raised * HOPPED) {
+            if above.len() < 20 || hopped < SCANT.max(changed * HOPPED) {
                 return Err(format!(
                     "目标格{}，预览又没有跳到它上面一格（{} 个点里只有 {:.0}% 变了，\
                      调高时变了 {:.0}%）：方块可能没有放下，或落在了后面",
@@ -2491,7 +2557,7 @@ impl Stamp<'_> {
                     },
                     above.len(),
                     hopped * 100.0,
-                    raised * 100.0
+                    changed * 100.0
                 ));
             }
             // 上面一格露出来的部分，再往后一格的上面也盖得到：方块落到后面、预览跳到那一块顶上时
@@ -2506,15 +2572,15 @@ impl Stamp<'_> {
                     // 预览在后面的话，这里不会变。
                     let near = [others, &[over]].concat();
                     let near = firm(self.only(up, &near, pose, span)?);
-                    let raised = self.compare(first, away, pose, span)?.share(&near).1;
+                    let changed = raised.share(&near).1;
                     let hopped = since.share(&near).1;
-                    if near.len() < 20 || hopped < SCANT.max(raised * HOPPED) {
+                    if near.len() < 20 || hopped < SCANT.max(changed * HOPPED) {
                         return Err(format!(
                             "目标格的正面看不清，上面一格里只有预览在那里才会变的部分没有变\
                              （{} 个点里 {:.0}%，调高时 {:.0}%）：方块可能落在了后面",
                             near.len(),
                             hopped * 100.0,
-                            raised * 100.0
+                            changed * 100.0
                         ));
                     }
                 } else if past >= STAYED.max(hopped * BEYOND).min(most) {
