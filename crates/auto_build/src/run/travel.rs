@@ -252,8 +252,10 @@ impl Site {
         }
         self.pitch(SLANT)?;
         self.take_off()?;
-        // 起飞沿用施工流程，可能已允许自动落地；离开起点后要重新判断。
+        // 起飞沿用施工流程，会记下“脚下是空地，可以落”；一离开起点就不算数了，不清掉的话停在
+        // 海面、屋顶上空也会就地解除变身。落不落只看 `come_down`。
         self.controlled = false;
+        self.open = false;
         let mut log = Log::new(trip.plan.from);
         let went = self.go(trip, &mut log);
         self.pad.release();
@@ -899,6 +901,67 @@ mod landing {
         let unsure = |log| Log { sure: false, ..log };
         assert_eq!(halted(against), (false, false, 0));
         assert_eq!(halted(unsure), (false, false, 0));
+    }
+
+    /// 反例：起飞时记下的“脚下是空地”没有清掉，飞出去以后在没量过的地方停机，收尾照着它就地
+    /// 解除变身。`finish_site` 只凭 `controlled`、`open` 决定落不落，两个都不许为真
+    /// （都不为真时一个键也不按，见 `normal_form_and_failure_over_unknown_ground_do_not_press_keys`）。
+    #[test]
+    fn a_halt_over_unmeasured_ground_may_not_land() {
+        use crate::target::tests::{base, bytes, flight_memory, power};
+        // 依次是：正常形态空手、正常形态拿着方块、飘浮拿着方块。地面上的花纹从不移动。
+        let frames = [0, 1, 2].map(|i| {
+            let mut c = base(13, 1);
+            for k in 0..60 {
+                let (x, y) = (300 + k * 211 % 1300, 100 + k * 97 % 530);
+                c.fill(x, y, 60, 40, [(40 + k * 37 % 150) as u8; 3]);
+            }
+            power(&mut c, 61);
+            c.fill(790, 870, 20, 15, [240, 135, 20]);
+            if i == 0 {
+                c.fill(755, 900, 92, 60, [245; 3]);
+            }
+            c.fill(1630, 1018, 190, 38, [245; 3]);
+            c.fill(1740, 1024, 70, 20, [40; 3]);
+            if i == 2 {
+                c.fill(730, 1022, 120, 36, [40; 3]);
+            }
+            bytes(c)
+        });
+        let field = Field::parse(SITE).unwrap();
+        let anchor = field.anchor().unwrap();
+        let ground: Heights = field.heights().map(|(c, h)| (anchor.spot(c), h)).collect();
+        let none = BTreeSet::new();
+        let (from, to) = (Spot::new(-8, 35), anchor.spot((1, -5)));
+        assert!(!ground.contains_key(&from));
+        let trip = Trip {
+            plan: plan(&ground, from, to).unwrap(),
+            ground: &ground,
+            field: &field,
+            anchor,
+            blocks: &none,
+            avoid: &none,
+            open: &landable(&field, &none),
+        };
+        with_site(
+            move |board| {
+                let keys = actions(board);
+                let phase = if keys.contains(&"ZR") {
+                    2
+                } else {
+                    usize::from(keys.contains(&"ZL") && !keys.contains(&"B"))
+                };
+                frames[phase].clone()
+            },
+            |site, board, _| {
+                site.memory = flight_memory();
+                let why = site.travel(&trip, false).unwrap_err();
+                let keys = actions(board);
+                assert!(keys.contains(&"ZR"), "起飞了 {why} {keys:?}");
+                assert!(why.contains("留在原处悬停"), "{why}");
+                assert!(!site.open && !site.controlled, "{why}");
+            },
+        );
     }
 
     /// 反例：照记账降到底，贴地认不出在哪，停机收尾仍凭那笔账解除变身。

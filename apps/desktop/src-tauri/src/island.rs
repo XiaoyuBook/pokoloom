@@ -3,7 +3,8 @@
 
 use crate::error_codes::DesktopIssueCode;
 use crate::workspace::{Failure, MAX_FILE_BYTES, file_name, read, replace_file};
-use island_map::{Cell, IslandMap, Reading};
+use auto_build::{placed, quote};
+use island_map::{BaseIsland, Cell, Island, IslandMap, Reading};
 use serde::Serialize;
 use std::fs;
 use std::io;
@@ -22,6 +23,9 @@ const HIGH: i16 = 100;
 pub const ISLAND_INVALID: &str = "island_invalid";
 /// 本机存着的那一份读不出来。
 pub const MY_ISLAND_INVALID: &str = "my_island_invalid";
+
+/// 要存的落位不是落位文件。
+pub const PLACEMENT_INVALID: &str = "placement_invalid";
 
 /// 并进一份扫描结果之后的变化，单位为格。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -48,7 +52,134 @@ pub enum IslandOutcome {
     },
 }
 
-#[derive(Debug, Default)]
+/// 整栋落位的施工计划。与 `pokoloom-build fly-plan` 打印的是同一处算出来的数。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum PlanOutcome {
+    Planned {
+        build: quote::Figures,
+        demolish: quote::Figures,
+        /// 换算出来的 `--at` 与 `--start`，场地坐标。
+        at: [i32; 2],
+        start: [i32; 2],
+    },
+    /// 放不下、蓝图搭不了，或落位与现在的岛模型对不上。
+    Refused {
+        reason: String,
+    },
+    Failed {
+        failure: Failure,
+    },
+}
+
+/// 选一张要整栋落位的蓝图。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum BuildingOutcome {
+    /// `at` 是施工规划给它选的初始位置，`search` 说明有没有选到、为什么没选到。
+    Picked {
+        blueprint: String,
+        at: Option<Spot>,
+        search: Search,
+    },
+    /// 施工规划搭不了这张蓝图。
+    Refused {
+        reason: String,
+    },
+    Cancelled,
+    Failed {
+        failure: Failure,
+    },
+}
+
+/// 给整栋落位找初始位置的结果。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Search {
+    /// 找到了，规划算得出计划。
+    Found,
+    /// 自己的岛数据里没有放得下的地方（或者还没有岛数据）。
+    Nowhere,
+    /// 有占地放得下的地方，但在工作量上限以内没有找到规划得出来的，没有代选。
+    GaveUp,
+}
+
+/// 占地最西、最北一格的岛坐标。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct Spot {
+    pub east: i32,
+    pub south: i32,
+}
+
+/// 把落位存成文件。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum PlacementSaved {
+    Saved,
+    Cancelled,
+    Failed { failure: Failure },
+}
+
+/// 这张蓝图施工规划搭不搭得了。搭不了时给出原因。只看蓝图本身，不碰设备。
+pub fn check_building(blueprint: &str) -> Result<(), String> {
+    quote::building(blueprint).map(|_| ())
+}
+
+/// 读出蓝图文件的内容。读不了时给出要交回界面的结果。
+fn building_text(path: &Path) -> Result<String, BuildingOutcome> {
+    let bytes = read(path, MAX_FILE_BYTES).map_err(|(code, detail)| BuildingOutcome::Failed {
+        failure: Failure {
+            file_name: file_name(path),
+            code: code.to_owned(),
+            detail,
+        },
+    })?;
+    String::from_utf8(bytes).map_err(|_| BuildingOutcome::Refused {
+        reason: "蓝图无效：不是 UTF-8 文本".into(),
+    })
+}
+
+/// 读一张要整栋落位的蓝图，并先让施工规划过目。
+pub fn read_building(path: &Path) -> BuildingOutcome {
+    let blueprint = match building_text(path) {
+        Ok(blueprint) => blueprint,
+        Err(outcome) => return outcome,
+    };
+    match check_building(&blueprint) {
+        Ok(()) => BuildingOutcome::Picked {
+            blueprint,
+            at: None,
+            search: Search::Nowhere,
+        },
+        Err(reason) => BuildingOutcome::Refused { reason },
+    }
+}
+
+/// 落位文件写到选好的位置。写之前先核对格式，坏的不落盘。
+pub fn save_placement(path: &Path, placement: &str) -> PlacementSaved {
+    let failure = |code: &str, detail: String| PlacementSaved::Failed {
+        failure: Failure {
+            file_name: file_name(path),
+            code: code.to_owned(),
+            detail,
+        },
+    };
+    if let Err(detail) = placed::Placement::parse(placement) {
+        return failure(PLACEMENT_INVALID, detail);
+    }
+    match replace_file(path, placement.as_bytes()) {
+        Ok(()) => PlacementSaved::Saved,
+        Err(e) => PlacementSaved::Failed {
+            failure: Failure {
+                file_name: file_name(path),
+                ..write_failure(&e)
+            },
+        },
+    }
+}
+
+/// 只记着数据放在哪里，复制一份很便宜：长时间的计算拿着复制品去做，不占着共用的那一把锁。
+#[derive(Debug, Default, Clone)]
 pub struct MyIsland {
     /// 为空时存不下来。
     folder: Option<PathBuf>,
@@ -83,6 +214,14 @@ fn load(path: &Path, invalid: &str) -> Result<IslandMap, Failure> {
 fn check_reach(scan: &IslandMap) -> Result<(), String> {
     let near = |v: i32| (-FAR..FAR).contains(&v);
     let level = |r: &Reading| (-HIGH..=HIGH).contains(&r.height);
+    // 场地记录的大小在读文件时已经查过；并进来之前再查一遍，过大的记录会让逐格的检查卡住。
+    if let Some(site) = scan.sites.iter().find(|site| !site.fits()) {
+        return Err(format!(
+            "场地记录「{}」的大小不对（宽、深最多 {} 格）",
+            site.name,
+            island_map::MAX_SITE_SIDE
+        ));
+    }
     for (p, cell) in scan.cells() {
         let at = format!("东 {} 南 {}", p.east, p.south);
         if !near(p.east) || !near(p.south) {
@@ -123,6 +262,66 @@ impl MyIsland {
                 added: None,
             },
             Err(failure) => IslandOutcome::Failed { failure },
+        }
+    }
+
+    /// 读一张要整栋落位的蓝图，并让施工规划在自己的岛数据里给它选一个能出计划的初始位置。
+    /// 编辑器自己只看得出占地空不空；飘浮施工够不够得到，只有规划知道。
+    /// 找位置的工作量有上限（见 `placed::first_fit`），超过了就不代选，由用户自己拖。
+    pub fn building(&self, path: &Path) -> BuildingOutcome {
+        // 还没有自己的岛数据时只核对蓝图。
+        let Some(map) = self.map().ok().flatten() else {
+            return read_building(path);
+        };
+        let blueprint = match building_text(path) {
+            Ok(blueprint) => blueprint,
+            Err(outcome) => return outcome,
+        };
+        // 大蓝图读一遍就要好几秒：找位置时会核对蓝图，搭不了的在那里报出来，不另读一遍。
+        let (at, search) =
+            match placed::first_fit(&blueprint, &Island::new(BaseIsland::default(), map)) {
+                Ok(placed::Fit::At(at)) => (
+                    Some(Spot {
+                        east: at.east,
+                        south: at.south,
+                    }),
+                    Search::Found,
+                ),
+                Ok(placed::Fit::Nowhere) => (None, Search::Nowhere),
+                Ok(placed::Fit::GaveUp) => (None, Search::GaveUp),
+                Err(reason) => return BuildingOutcome::Refused { reason },
+            };
+        BuildingOutcome::Picked {
+            blueprint,
+            at,
+            search,
+        }
+    }
+
+    /// 落位放好就出计划：换算成场地与位置，交给 `fly-plan` 用的同一套规划。
+    /// 只读本机存着的用户数据并做计算。默认岛不在这里：只有用户自己核实过的格才算数。
+    pub fn plan(&self, placement: &str) -> PlanOutcome {
+        let map = match self.map() {
+            Ok(Some(map)) => map,
+            Ok(None) => {
+                return PlanOutcome::Refused {
+                    reason: "还没有自己的岛数据：只有自己量过的地面才能施工".into(),
+                };
+            }
+            Err(failure) => return PlanOutcome::Failed { failure },
+        };
+        let island = Island::new(BaseIsland::default(), map);
+        let planned = placed::Placement::parse(placement)
+            .and_then(|p| Ok((placed::convert(&p, &island)?, p)))
+            .and_then(|(turned, p)| Ok((placed::quote_of(&p, &turned)?, turned)));
+        match planned {
+            Ok((quote, turned)) => PlanOutcome::Planned {
+                build: quote.build.figures(),
+                demolish: quote.demolish.figures(),
+                at: [turned.at.0, turned.at.1],
+                start: [turned.start.0, turned.start.1],
+            },
+            Err(reason) => PlanOutcome::Refused { reason },
         }
     }
 

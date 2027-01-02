@@ -13,6 +13,7 @@ export * from "./iconPack";
 export * from "./iconStore";
 export * from "./island";
 export * from "./islandMap";
+export * from "./placement";
 export * from "./plan";
 export * from "./session";
 export * from "./site";

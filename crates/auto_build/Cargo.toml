@@ -9,16 +9,22 @@ publish.workspace = true
 [[bin]]
 name = "pokoloom-build"
 path = "src/main.rs"
+required-features = ["device"]
+
+[features]
+default = ["device"]
+# 连串口、读画面、录像和命令行。关掉以后只剩规划的纯计算，见 `src/lib.rs`。
+device = ["dep:input_port", "dep:jpeg-encoder", "dep:video_hub", "dep:vision_ops"]
 
 [dependencies]
-input_port = { path = "../input_port" }
+input_port = { path = "../input_port", optional = true }
 island_map = { path = "../island_map" }
-jpeg-encoder = "0.7.1"
+jpeg-encoder = { version = "0.7.1", optional = true }
 loom_core = { path = "../loom_core" }
 serde.workspace = true
-serde_json.workspace = true
-video_hub = { path = "../video_hub" }
-vision_ops = { path = "../vision_ops" }
+serde_json = { workspace = true, features = ["raw_value"] }
+video_hub = { path = "../video_hub", optional = true }
+vision_ops = { path = "../vision_ops", optional = true }
 
 [target.'cfg(windows)'.dev-dependencies]
 console_shutdown = { path = "../console_shutdown", features = ["test-conpty"] }

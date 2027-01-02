@@ -171,3 +171,20 @@ fn a_blueprint_is_not_built_as_its_mirror_image() {
     let want = boxed(4, 1, 3, |x, _, z| z == 0 || x == 0);
     assert_eq!(cells, want);
 }
+
+/// 飘浮施工不走步行顺序，一层分成几块也行（坡顶小屋的屋檐就不相连）；步行仍须拒绝。
+/// 中间空了一层的、什么都没有的，两种都不收。
+#[test]
+fn floating_takes_layers_in_pieces_but_not_gaps() {
+    let apart = boxed(3, 2, 1, |x, y, _| y == 0 || x != 1);
+    assert!(Structure::new(apart.clone(), None).is_err());
+    assert_eq!(Structure::floating(apart.clone()).unwrap().cells(), &apart);
+    assert!(matches!(
+        Structure::floating(boxed(1, 3, 1, |_, y, _| y != 1)),
+        Err(PlanError::NoSupport { layer: 1 })
+    ));
+    assert!(matches!(
+        Structure::floating(BTreeSet::new()),
+        Err(PlanError::Empty)
+    ));
+}

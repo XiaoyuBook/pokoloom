@@ -1,0 +1,156 @@
+{
+  "format": "pokoloom-placement",
+  "format_version": "0.1",
+  "island": {
+    "format": "pokoloom-island",
+    "format_version": "0.1"
+  },
+  "at": {
+    "east": -11,
+    "south": 46,
+    "ground": 4
+  },
+  "facing": "south",
+  "blueprint": {
+    "schema_version": "1.0.0",
+    "catalog_ref": {
+      "catalog_id": "pokopia-original-sample",
+      "catalog_version": "1.0.0-sample"
+    },
+    "bounds": {
+      "min": {
+        "width_x": 0,
+        "height_y": 0,
+        "depth_z": 0
+      },
+      "size": {
+        "width_x": 5,
+        "height_y": 5,
+        "depth_z": 5
+      }
+    },
+    "fills": [
+      {
+        "placeable_id": "blk_brick",
+        "bounds": {
+          "min": {
+            "width_x": 0,
+            "height_y": 0,
+            "depth_z": 4
+          },
+          "size": {
+            "width_x": 2,
+            "height_y": 2,
+            "depth_z": 1
+          }
+        },
+        "rotation_deg": 0,
+        "paint": []
+      },
+      {
+        "placeable_id": "blk_brick",
+        "bounds": {
+          "min": {
+            "width_x": 3,
+            "height_y": 0,
+            "depth_z": 4
+          },
+          "size": {
+            "width_x": 2,
+            "height_y": 2,
+            "depth_z": 1
+          }
+        },
+        "rotation_deg": 0,
+        "paint": []
+      },
+      {
+        "placeable_id": "blk_brick",
+        "bounds": {
+          "min": {
+            "width_x": 0,
+            "height_y": 2,
+            "depth_z": 4
+          },
+          "size": {
+            "width_x": 5,
+            "height_y": 2,
+            "depth_z": 1
+          }
+        },
+        "rotation_deg": 0,
+        "paint": []
+      },
+      {
+        "placeable_id": "blk_brick",
+        "bounds": {
+          "min": {
+            "width_x": 0,
+            "height_y": 0,
+            "depth_z": 0
+          },
+          "size": {
+            "width_x": 5,
+            "height_y": 4,
+            "depth_z": 1
+          }
+        },
+        "rotation_deg": 0,
+        "paint": []
+      },
+      {
+        "placeable_id": "blk_brick",
+        "bounds": {
+          "min": {
+            "width_x": 0,
+            "height_y": 0,
+            "depth_z": 1
+          },
+          "size": {
+            "width_x": 1,
+            "height_y": 4,
+            "depth_z": 3
+          }
+        },
+        "rotation_deg": 0,
+        "paint": []
+      },
+      {
+        "placeable_id": "blk_brick",
+        "bounds": {
+          "min": {
+            "width_x": 4,
+            "height_y": 0,
+            "depth_z": 1
+          },
+          "size": {
+            "width_x": 1,
+            "height_y": 4,
+            "depth_z": 3
+          }
+        },
+        "rotation_deg": 0,
+        "paint": []
+      },
+      {
+        "placeable_id": "blk_brick",
+        "bounds": {
+          "min": {
+            "width_x": 0,
+            "height_y": 4,
+            "depth_z": 0
+          },
+          "size": {
+            "width_x": 5,
+            "height_y": 1,
+            "depth_z": 5
+          }
+        },
+        "rotation_deg": 0,
+        "paint": []
+      }
+    ],
+    "entities": [],
+    "zones": []
+  }
+}

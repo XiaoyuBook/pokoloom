@@ -10,7 +10,7 @@ use pokoloom_desktop::capture::{self, Capture, SourceGroup, Wanted};
 use pokoloom_desktop::close::BUTTONS;
 use pokoloom_desktop::error_codes::{self, DesktopIssueCode};
 use pokoloom_desktop::gamepad::{DeviceKind, Mode, Release, SystemBackend, View};
-use pokoloom_desktop::island::IslandOutcome;
+use pokoloom_desktop::island::{BuildingOutcome, IslandOutcome, PlacementSaved, PlanOutcome};
 use pokoloom_desktop::pad::{self, Grab, Notice, Pad, PadView, SystemSource};
 use pokoloom_desktop::placement::{Area, covers_hand, place};
 use pokoloom_desktop::shell::{Closing, Dialogs, Restored, Shell, Warning};
@@ -162,6 +162,37 @@ async fn add_island_scan(
 async fn clear_my_island(shell: State<'_, Shared>) -> Result<IslandOutcome, String> {
     let shell = Shared::clone(&shell);
     blocking(move || shell.clear_my_island()).await
+}
+
+/// 选一张要整栋落位的蓝图，并让施工规划先看看搭不搭得了。只读文件、只做计算。
+#[tauri::command]
+async fn open_building(
+    window: WebviewWindow,
+    shell: State<'_, Shared>,
+) -> Result<BuildingOutcome, String> {
+    let shell = Shared::clone(&shell);
+    blocking(move || shell.open_building(&SystemDialogs(window))).await?
+}
+
+/// 落位放好以后的施工计划：步骤数、方块数、预计用时与能量。不连任何设备。
+#[tauri::command]
+async fn plan_placement(
+    shell: State<'_, Shared>,
+    placement: String,
+) -> Result<PlanOutcome, String> {
+    let shell = Shared::clone(&shell);
+    blocking(move || shell.plan_placement(&placement)).await
+}
+
+/// 把确认过的落位存成文件。
+#[tauri::command]
+async fn save_placement(
+    window: WebviewWindow,
+    shell: State<'_, Shared>,
+    placement: String,
+) -> Result<PlacementSaved, String> {
+    let shell = Shared::clone(&shell);
+    blocking(move || shell.save_placement(&SystemDialogs(window), &placement)).await?
 }
 
 /// 选择素材包文件夹，返回读取要用的编号；取消时返回空，失败时返回错误码。
@@ -671,6 +702,9 @@ fn main() {
             read_my_island,
             add_island_scan,
             clear_my_island,
+            open_building,
+            plan_placement,
+            save_placement,
             open_asset_pack,
             keep_asset_pack,
             close_asset_pack,

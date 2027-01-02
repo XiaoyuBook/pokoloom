@@ -1061,7 +1061,7 @@ export class IslandView {
         if (!was.selection.has(id)) this.#pieces.restyle(id, now.plan);
       }
     }
-    if (changed("preview", "cursor", "tool", "selection", "corner")) this.#overlay.update(now);
+    if (changed("preview", "cursor", "tool", "selection", "corner", "building")) this.#overlay.update(now);
     if (changed("plot", "layer", "snap", "site")) this.#plane.update(now);
     // 换了工具或放置方式，同一个位置指着的格会变。
     if (changed("tool", "snap", "view", "revision")) this.#pointerMoved = true;

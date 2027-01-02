@@ -1,6 +1,16 @@
 /** 前端调用桌面后端的唯一入口。实验性接口，见 `types.ts`。 */
 import { invoke, isTauri } from "@tauri-apps/api/core";
-import type { FileKind, IslandOutcome, OpenOutcome, Restored, SaveOutcome, Snapshot } from "./types";
+import type {
+  BuildingOutcome,
+  FileKind,
+  IslandOutcome,
+  OpenOutcome,
+  PlacementSaved,
+  PlanOutcome,
+  Restored,
+  SaveOutcome,
+  Snapshot,
+} from "./types";
 
 export type * from "./types";
 export { DEVICES, DeviceController, beginModalRest, endModalRest } from "./controller";
@@ -36,6 +46,15 @@ export const addIslandScan = (): Promise<IslandOutcome> => invoke("add_island_sc
 
 /** 清空用户自己的岛数据，回到默认岛。原来的文件在本机改名留底。 */
 export const clearMyIsland = (): Promise<IslandOutcome> => invoke("clear_my_island");
+
+/** 选一张要整栋落位的蓝图。施工规划先看过，搭不了的不给。不动当前打开的规划。 */
+export const openBuilding = (): Promise<BuildingOutcome> => invoke("open_building");
+
+/** 落位放好以后的施工计划。后端只读本机的岛数据并做计算，不连任何设备。 */
+export const planPlacement = (placement: string): Promise<PlanOutcome> => invoke("plan_placement", { placement });
+
+/** 把确认过的落位存成文件。 */
+export const savePlacement = (placement: string): Promise<PlacementSaved> => invoke("save_placement", { placement });
 
 /** 页面加载或刷新后向后端申请新的关闭保护会话编号。 */
 export const beginCloseSession = (): Promise<number> => invoke("begin_close_session");

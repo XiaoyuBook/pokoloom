@@ -5,7 +5,6 @@
 //! 更高的建筑每五层一段。[`Sky`] 逐步推演，会覆盖、会撞上或够不着的步骤一律报错。
 
 use crate::plan::{Cell, Column, Dir};
-use crate::sight::{Side, Vote};
 use std::{
     cmp::{Ordering, Reverse},
     collections::{BTreeMap, BTreeSet, BinaryHeap, HashMap, HashSet},
@@ -157,6 +156,22 @@ impl Lens {
     }
 }
 
+/// 背景上一小块从哪里移到了哪里，缩略像素；`sure` 越大越有把握。由读画面的一侧量出来交给这里推算。
+#[derive(Clone, Copy, Debug)]
+pub struct Vote {
+    pub from: (i32, i32),
+    pub to: (i32, i32),
+    pub sure: f32,
+}
+
+/// 看画面哪一侧。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Side {
+    Left,
+    Both,
+    Right,
+}
+
 /// 背景里有多大比例支持角色从 `was` 朝 `dir` 走了 0、1、2、3、4 格。
 ///
 /// 角色在画面里的位移加上镜头的位移才是走的路；镜头的位移由背景各小块反推。同一小块若在不同高度，
@@ -164,6 +179,18 @@ impl Lens {
 /// `near` 是镜头离角色的远近，平时为 1。场地没量过时一律当平地，水面比地面低，算出来只有
 /// 一半左右，因此看各格数得到的支持，不取平均。
 pub fn support(was: &Sky, dir: Dir, body: [(i32, i32); 2], votes: &[Vote], near: f32) -> [f32; 5] {
+    drifted(was, dir, body, votes, near, 0.0)
+}
+
+/// 同 [`support`]，另设平移途中高度变了 `rise` 层。掠过屋顶前后角色会上下漂。
+pub fn drifted(
+    was: &Sky,
+    dir: Dir,
+    body: [(i32, i32); 2],
+    votes: &[Vote],
+    near: f32,
+    rise: f32,
+) -> [f32; 5] {
     let (dx, dz) = dir.delta();
     let (dx, dz) = (dx as f32, dz as f32);
     let ends = body.map(|b| LENS.lands(b, LENS.above * near));
@@ -177,7 +204,7 @@ pub fn support(was: &Sky, dir: Dir, body: [(i32, i32); 2], votes: &[Vote], near:
     let went: Vec<_> = sure()
         .filter_map(|v| {
             let down = up - LENS.hits(v.from, eye, was)?;
-            let (a, b) = (LENS.lands(v.from, down)?, LENS.lands(v.to, down)?);
+            let (a, b) = (LENS.lands(v.from, down)?, LENS.lands(v.to, down + rise)?);
             let x = a[0] - b[0] + b1[0] - b0[0];
             let z = a[1] - b[1] + b1[1] - b0[1];
             Some((x * dx + z * dz, x * dz + z * dx, v.sure.min(6.0)))
@@ -240,7 +267,27 @@ pub fn verdict(n: i32, views: &[[f32; 5]]) -> Option<&[f32; 5]> {
             return None;
         }
     }
-    None
+    // 大半小块配不上时支持很少（实机在屋顶旁量到过 8%），但只要哪种看法都不支持别的格数，
+    // 就不是看错。单看一种不行：起点看偏时，别的格数也会凑出一点孤零零的支持。
+    let n = n as usize;
+    let lone = (views.iter()).all(|view| view.iter().enumerate().all(|(m, &s)| m == n || s < 0.02));
+    views
+        .iter()
+        .find(|view| lone && view.get(n).is_some_and(|&s| s >= 0.08))
+}
+
+/// [`verdict`] 照原高度（`usual`）认不出走了 `n` 格时，再看途中漂低、漂高各算一遍的结果 `drifts`。
+///
+/// 多了一个可调的高度，没走、多走也能凑出走对了的样子，只是配得上的小块少：真实的高度几乎全配得上，
+/// 凑出来的约六成。所以走了 `n` 格的支持须比所有看法里别的格数都高出三成，不能哪个先中就算哪个。
+pub fn adrift(n: i32, usual: &[[f32; 5]], drifts: [[f32; 5]; 2]) -> Option<[f32; 5]> {
+    let here = |view: &[f32; 5]| view.get(n as usize).copied().unwrap_or(0.0);
+    let best = *drifts.iter().max_by(|a, b| here(a).total_cmp(&here(b)))?;
+    let other = (usual.iter().chain(&drifts))
+        .flat_map(|view| view.iter().enumerate())
+        .filter(|&(m, _)| m as i32 != n)
+        .fold(0.0, |most: f32, (_, &s)| most.max(s));
+    (agrees(n, &best) && here(&best) > other * 1.3).then_some(best)
 }
 
 /// 悬在空中时停在整层的上方还是下方。
@@ -344,6 +391,7 @@ const SPAN: i32 = 2;
 
 impl Sky {
     /// 真实落地才结束一次飞行。普通升降或重按 ZL 不丢失整格对齐。
+    #[cfg(feature = "device")]
     pub(crate) fn relaunch(&mut self) {
         self.hand.off = None;
         self.hand.still = false;
@@ -351,6 +399,9 @@ impl Sky {
         self.hand.grips = 0;
     }
 
+    /// 落地续做又是一次起飞，整格对齐作废：剩下的步骤要是在头一次平移之前就放置或高空拆除，
+    /// 就不能从这里续做。每一步都记在账上，续做时不另加账外的平移。
+    #[cfg(feature = "device")]
     pub(crate) fn check_resume(&self, rest: &[Fly]) -> Result<(), &'static str> {
         self.regain()?;
         let mut next = self.clone();
@@ -361,18 +412,44 @@ impl Sky {
         Ok(())
     }
 
-    /// 降到底以后，要升几层才回到账上的高度。正下方有方块时降不到地面，说不清实际高度。
+    /// 降到底以后，要升几层才回到账上的高度。正下方有方块时降不到地面，说不清实际高度；
+    /// 自动落地、切段续做也都以此为准，方块顶上一律不算能落的地方。
     pub fn regain(&self) -> Result<i32, &'static str> {
-        if self.at.y < 0
-            || self
-                .relief
-                .as_ref()
-                .is_some_and(|r| r.get(&(self.at.x, self.at.z)) != Some(&0))
-            || !(0..=self.at.y).all(|y| self.clear(spot(self.at.x, y, self.at.z)))
-        {
+        if !self.landable(self.at.x, self.at.z) {
             return Err("落点不是已知基准地面或途中有障碍");
         }
         Ok(self.at.y)
+    }
+
+    /// 正贴着账上方块的顶面：停机后人工落在方块顶上、从那里接着起飞就是这样（见 [`perch`]）。
+    pub fn perched(&self) -> bool {
+        let Cell { x, y, z } = self.at;
+        y > 0 && self.blocks.contains(&spot(x, y - 1, z)) && self.clear(self.at)
+    }
+
+    /// 从现在的高度在这一列落下去，到基准地面为止都是空的。
+    fn landable(&self, x: i32, z: i32) -> bool {
+        self.at.y >= 0
+            && self
+                .relief
+                .as_ref()
+                .is_none_or(|r| r.get(&(x, z)) == Some(&0))
+            && (0..=self.at.y).all(|y| self.clear(spot(x, y, z)))
+    }
+
+    /// 做 `step` 从 `was` 到这里，中途停下时不管停在哪儿都能落地：可能在这一步的起点，也可能
+    /// 在终点，两头都得空旷。平移停下多半是走了几格对不上，说不清走了几格、偏没偏，所以沿途
+    /// 连同四周多一格都得是空的。
+    pub fn open_during(&self, was: &Self, step: Fly) -> bool {
+        if was.regain().is_err() || self.regain().is_err() {
+            return false;
+        }
+        if !matches!(step, Fly::Dash(..)) {
+            return true;
+        }
+        let (a, b) = (was.at, self.at);
+        (a.x.min(b.x) - 1..=a.x.max(b.x) + 1)
+            .all(|x| (a.z.min(b.z) - 1..=a.z.max(b.z) + 1).all(|z| self.landable(x, z)))
     }
 
     pub fn new(blocks: BTreeSet<Cell>, fixed: impl Into<Arc<BTreeSet<Cell>>>, at: Spot) -> Self {
@@ -396,6 +473,13 @@ impl Sky {
     }
 
     /// 改成拆除时的悬停高度。
+    /// 测试里跳过起飞后的那次平移，当作身子已经对齐整格。
+    #[cfg(test)]
+    pub(crate) fn aligned(mut self) -> Self {
+        self.hand.square = true;
+        self
+    }
+
     pub fn protect(mut self, targets: &BTreeSet<Cell>) -> Self {
         self.protected = Arc::new(self.blocks.difference(targets).copied().collect());
         self
@@ -438,6 +522,11 @@ impl Sky {
         let off = y - self.at.y;
         if off.abs() > SPAN {
             return Err("预览够不到这一层");
+        }
+        // 放置只在目标与角色同层或高一层时做：从上往下看，低处的目标被角色和界面挡住，
+        // 核对不了；放置前后还要把预览再调高一层（见 `Stamp::follows`），也得够得着。
+        if !eats && !(0..SPAN).contains(&off) {
+            return Err("放置只在目标与角色同层或高一层时做");
         }
         self.hand.off = Some(off);
         Ok(())
@@ -485,6 +574,10 @@ impl Sky {
                 }
             }
             Fly::Stamp(size, tilt, y) => {
+                // 实机：起飞后没平移过时身子不在格心，预览落在哪一格和画面上的投影对不上。
+                if !self.hand.square {
+                    return Err("起飞后还没有对齐整格");
+                }
                 self.change(size, tilt);
                 self.aim(y, false)?;
                 let cells = cover(spot(self.at.x, y, self.at.z), size, tilt);
@@ -496,6 +589,13 @@ impl Sky {
                 }
                 if !cells.iter().any(|c| c.y == 0 || touches(&self.blocks, *c)) {
                     return Err("没有挨着地面或已有方块");
+                }
+                // 核对时预览要调高一层再调回来：上面一格得空着，预览才有地方去。
+                if cells.iter().any(|c| {
+                    let up = spot(c.x, c.y + 1, c.z);
+                    self.blocks.contains(&up) || self.fixed.contains(&up)
+                }) {
+                    return Err("上面一格有东西，没法把预览调高一层核对");
                 }
                 self.blocks.extend(cells);
             }
@@ -549,7 +649,7 @@ pub fn lower_side(was: &Sky, now: &Sky) -> Side {
     }
 }
 
-fn beside(at: Spot, dir: Dir) -> Spot {
+pub(crate) fn beside(at: Spot, dir: Dir) -> Spot {
     let (x, z) = dir.from((at.x, at.z));
     spot(x, at.y, z)
 }
@@ -563,7 +663,7 @@ pub fn hidden(blocks: &BTreeSet<Cell>, at: Spot) -> bool {
 }
 
 /// 走完 `steps` 有多少步停在镜头看不见的地方。
-fn blind(sky: &Sky, steps: &[Fly]) -> u32 {
+pub(crate) fn blind(sky: &Sky, steps: &[Fly]) -> u32 {
     let mut sky = sky.clone();
     let mut n = 0;
     for &step in steps {
@@ -603,8 +703,8 @@ const PRESS: u32 = 200;
 const TURN: u32 = 450;
 /// 刚放完就换，要多等这么久。
 const SETTLE: u32 = 400;
-/// 每有一步停在墙后面，折合多少耗时。
-const BLIND: u32 = 1500;
+/// 每有一步停在墙后面，折合多少耗时。实机上停在那里十有八九量不出走了几格而停机，宁可绕远。
+const BLIND: u32 = 12_000;
 
 /// 换成这样放要转几次方向；只放一块时不必转。
 fn turns(sky: &Sky, size: Size, tilt: Tilt) -> u32 {
@@ -731,7 +831,8 @@ fn routes(sky: &Sky, goals: &[Spot]) -> HashMap<Spot, Vec<Fly>> {
 
 /// 合并相邻的同向移动，从第 `y` 层出发。
 ///
-/// 贴地时镜头低，走两格画面移动太多，认不出走了多远，因此不合并。
+/// 贴地时镜头低，走两格画面移动太多，认不出走了多远，因此不合并。升到四层以上、掠过屋顶时
+/// 实际高度会漂，两格的读数分不清是一格还是两格，也不合并。
 fn merge(steps: Vec<Fly>, mut y: i32) -> Vec<Fly> {
     let mut out: Vec<Fly> = Vec::new();
     for step in steps {
@@ -739,7 +840,11 @@ fn merge(steps: Vec<Fly>, mut y: i32) -> Vec<Fly> {
             y += n;
         }
         match (out.last_mut(), step) {
-            (Some(Fly::Dash(a, n)), Fly::Dash(b, 1)) if *a == b && *n < REACH && y > 0 => *n += 1,
+            (Some(Fly::Dash(a, n)), Fly::Dash(b, 1))
+                if *a == b && *n < REACH && (1..HIGH).contains(&y) =>
+            {
+                *n += 1;
+            }
             (Some(Fly::Lift(n)), Fly::Lift(m)) if n.signum() == m.signum() => *n += m,
             _ => out.push(step),
         }
@@ -747,6 +852,8 @@ fn merge(steps: Vec<Fly>, mut y: i32) -> Vec<Fly> {
     out
 }
 
+/// 到这一层就只一格一格地平移，核对平移时也容许途中高度漂了（[`drifted`]）。
+pub(crate) const HIGH: i32 = 4;
 /// 一次最多平移几格。走三格时，两格与三格从画面上分不清。
 const REACH: i32 = 2;
 
@@ -762,15 +869,13 @@ impl Dice {
     }
 }
 
-/// 施工时悬在第几层。每五层一段，悬在中间就上下都够得着；最后一段矮就悬低些。
-fn hover(y: i32, tall: i32) -> i32 {
-    let floor = y / 5 * 5;
-    let at = if floor + 5 <= tall {
-        floor + 2
-    } else {
-        floor.max(tall - 1 - SPAN)
-    };
-    if at == 1 { 2 } else { at }
+/// 放第 `y` 层时悬在第几层：与目标同层，或比它低一层。
+///
+/// 预览往下也够得着两层，但从上往下看时，低一层的目标几乎全被角色自己挡住，低两层的一半压在
+/// 界面下面，放置前后都核对不了；同层和高一层的目标在角色上方，看得全，调高一层核对时也还
+/// 够得着。所以每两层换一次高度，都悬在偶数层（离地一层时高度说不准，不用）。
+fn hover(y: i32) -> i32 {
+    y / 2 * 2
 }
 
 /// 一次放置：站位的横、深与放置的最低层，以及大小和方向。
@@ -817,12 +922,57 @@ fn tiles(cells: &BTreeSet<Cell>, sizes: &[Size], dice: &mut Dice) -> Vec<Tile> {
     out
 }
 
+/// 起飞后要按住 ZL 平移过，身子才对齐整格。`way` 这段路上没有平移时，到了地方先挪开一格再回来。
+///
+/// 实机上侧移一格之后预览与投影重合，因此先试左右，两边都挤不开才前后挪。
+fn squared(sky: &Sky, way: Vec<Fly>) -> Option<Vec<Fly>> {
+    if sky.hand.square || way.iter().any(|s| matches!(s, Fly::Dash(..))) {
+        return Some(way);
+    }
+    [
+        (Dir::Left, Dir::Right),
+        (Dir::Right, Dir::Left),
+        (Dir::Toward, Dir::Away),
+        (Dir::Away, Dir::Toward),
+    ]
+    .into_iter()
+    .map(|(out, back)| [&way[..], &[Fly::Dash(out, 1), Fly::Dash(back, 1)]].concat())
+    .find(|round| {
+        let mut there = sky.clone();
+        round.iter().all(|&step| there.apply(step).is_ok())
+    })
+}
+
+/// 收工时回出发格的地面，好自动落地；出发格上有方块（从方块顶上起飞的，或新搭上的），或被
+/// 新搭的建筑挡在后面时，改去建筑正面看得见的空地。
+fn retreat(sky: &Sky, start: Spot) -> Option<Vec<Fly>> {
+    let start = spot(start.x, 0, start.z);
+    let open = |at: Spot| sky.clear(at) && !hidden(&sky.blocks, at);
+    if open(start) {
+        return route(sky, start);
+    }
+    let near = sky.blocks.iter().map(|c| c.z).min()?;
+    let (left, right) = (
+        sky.blocks.iter().map(|c| c.x).min()?,
+        sky.blocks.iter().map(|c| c.x).max()?,
+    );
+    let goals: Vec<Spot> = (left..=right)
+        .map(|x| spot(x, 0, near - 1))
+        .filter(|&at| open(at))
+        .collect();
+    routes(sky, &goals)
+        .into_iter()
+        .filter_map(|(at, way)| Some((cost(sky, &way)?, at.x, way)))
+        .min_by_key(|w| (w.0, w.1))
+        .map(|w| w.2)
+        .or_else(|| route(sky, start))
+}
+
 /// 把一种拼法排成可行的顺序：会挡住别处站位的后放，其余挑最省时的。
 ///
 /// 每步只看眼前，未必整体最省，因此给各处的代价掺上至多 `noise`% 的随机，多试几次。
 fn arrange(
     ground: &Sky,
-    tall: i32,
     mut left: Vec<Tile>,
     limit: u32,
     noise: usize,
@@ -832,15 +982,29 @@ fn arrange(
     let start = sky.at;
     let mut steps = Vec::new();
     let mut spent = 0;
-    let stand = |t: &Tile| spot(t.0.x, hover(t.0.y, tall), t.0.z);
+    let stand = |t: &Tile| spot(t.0.x, hover(t.0.y), t.0.z);
     while !left.is_empty() {
         let mut best: Option<(u32, u32, usize)> = None;
         let goals: BTreeSet<Spot> = left.iter().map(stand).collect();
         let goals: Vec<Spot> = goals.into_iter().collect();
         let mut ways = routes(&sky, &goals);
+        if !sky.hand.square {
+            ways = ways
+                .into_iter()
+                .filter_map(|(to, way)| Some((to, squared(&sky, way)?)))
+                .collect();
+        }
+        let waiting: BTreeSet<Cell> = left.iter().flat_map(|t| cover(t.0, t.1, t.2)).collect();
         for (i, tile) in left.iter().enumerate() {
             let &(at, size, tilt) = tile;
             let mine = cover(at, size, tilt);
+            // 自下而上：正下方还有没放的，等它放完。放置时上面一格得空着（见 `Sky::apply`）。
+            if mine.iter().any(|c| {
+                let below = spot(c.x, c.y - 1, c.z);
+                waiting.contains(&below) && !mine.contains(&below)
+            }) {
+                continue;
+            }
             // 会占掉别处站位的，等那一处放完再放。
             if goals.iter().any(|&g| {
                 (mine.contains(&g) || mine.contains(&spot(g.x, g.y + 1, g.z)))
@@ -893,25 +1057,16 @@ fn arrange(
         }
     }
     // 收工时退到建筑外面的地面，免得恢复正常形态后落在屋顶上或屋里。
-    steps.extend(route(&sky, start)?);
+    steps.extend(retreat(&sky, start)?);
     Some(steps)
 }
 
 /// 随机试 `tries` 种拼法与顺序，返回最省时的一种及其代价。`seed` 不同，试的就不同。
-fn search(
-    ground: &Sky,
-    todo: &BTreeSet<Cell>,
-    tall: i32,
-    tries: usize,
-    seed: u64,
-) -> Option<(u32, Vec<Fly>)> {
-    // 换块数也要时间，因此也试只用一两种块数。
-    const SETS: [&[Size]; 4] = [
-        &[Size::Nine, Size::Four, Size::One],
-        &[Size::Nine, Size::One],
-        &[Size::Four, Size::One],
-        &[Size::One],
-    ];
+fn search(ground: &Sky, todo: &BTreeSet<Cell>, tries: usize, seed: u64) -> Option<(u32, Vec<Fly>)> {
+    // 只排一次放一块的。一次放 4 块、9 块时各格的棱互相遮挡，放置判据无法逐格排除红色
+    // 非法预览和已被占用的格子，在按键前一律拒绝（`wire::Stamp::single`）；等有了实机样本、
+    // 判据认得准了，再把大块加回这里。
+    const SETS: [&[Size]; 1] = [&[Size::One]];
     let mut dice = Dice(0x9e37_79b9_7f4a_7c15 ^ (seed << 32));
     let mut best: Option<(u32, Vec<Fly>)> = None;
     for i in 0..tries {
@@ -919,7 +1074,7 @@ fn search(
         let limit = best.as_ref().map_or(u32::MAX, |b| b.0);
         let noise = [0, 30, 60, 100][dice.roll(4)];
         let tiles = tiles(todo, set, &mut dice);
-        if let Some(steps) = arrange(ground, tall, tiles, limit, noise, &mut dice) {
+        if let Some(steps) = arrange(ground, tiles, limit, noise, &mut dice) {
             let price = cost(ground, &steps).map(|c| c + BLIND * blind(ground, &steps));
             if let Some(price) = price.filter(|&p| p < limit) {
                 best = Some((price, steps));
@@ -929,14 +1084,25 @@ fn search(
     best
 }
 
-/// 搭建计划，把现场从 `have` 补到 `cells`。`start` 为出发格，角色在地面、朝画面深处。
+/// 出发时站在哪一层：出发格上已有方块时，人就站在最高那块的顶上。停机后人工就地落下，常落在
+/// 方块顶上。
+pub fn perch(have: &BTreeSet<Cell>, (x, z): Column) -> Spot {
+    let top = have
+        .iter()
+        .filter(|c| (c.x, c.z) == (x, z))
+        .map(|c| c.y + 1);
+    spot(x, top.max().unwrap_or(0), z)
+}
+
+/// 搭建计划，把现场从 `have` 补到 `cells`。`start` 为出发格，角色站在地面或已有方块顶上、
+/// 朝画面深处。
 pub fn build(
     have: &BTreeSet<Cell>,
     cells: &BTreeSet<Cell>,
     fixed: &BTreeSet<Cell>,
     start: Column,
 ) -> Result<Vec<Fly>, String> {
-    let start = spot(start.0, 0, start.1);
+    let start = perch(have, start);
     if !have.is_subset(cells) {
         return Err("现有方块里有不属于蓝图的".into());
     }
@@ -947,16 +1113,12 @@ pub fn build(
     if cells.iter().any(|c| fixed.contains(c)) {
         return Err("建筑范围里有要避开的东西".into());
     }
-    if cells.contains(&start) {
-        return Err("出发格在建筑里面".into());
-    }
     // 小建筑多试几种拼法，大建筑只试少量，免得算太久。份数固定，结果就与机器快慢无关。
     const SHARES: u64 = 16;
     // 把固定搜索预算分摊到 16 个种子，不随线程数或构建模式倍增。
-    let tries = (20_000 / todo.len())
+    let tries = (160_000 / todo.len())
         .clamp(1, 240)
         .div_ceil(SHARES as usize);
-    let tall = cells.iter().map(|c| c.y + 1).max().unwrap_or(0);
     let ground = Sky::new(have.clone(), fixed.clone(), start);
     let best = std::thread::scope(|s| {
         let workers = std::thread::available_parallelism()
@@ -973,8 +1135,7 @@ pub fn build(
                     (i as u64..SHARES)
                         .step_by(workers)
                         .filter_map(|seed| {
-                            search(ground, todo, tall, tries, seed)
-                                .map(|(cost, p)| ((cost, seed), p))
+                            search(ground, todo, tries, seed).map(|(cost, p)| ((cost, seed), p))
                         })
                         .min_by_key(|b| b.0)
                 })
@@ -1173,6 +1334,74 @@ mod tests {
         assert_eq!(sky.regain(), Ok(2));
     }
 
+    /// 实机：停机后人工就地落下，常站在刚搭好的方块顶上。从那里接着起飞可以，自动落地不行：
+    /// 收工一定回到空地上。原先出发格上有方块一律报“出发格在建筑里面”，只能拆了重来。
+    #[test]
+    fn a_perch_is_a_place_to_start_from_but_never_to_land_on() {
+        let have: BTreeSet<Cell> = house().into_iter().filter(|c| c.y < 2).collect();
+        assert_eq!(perch(&have, (0, 0)), spot(0, 2, 0));
+        assert_eq!(perch(&have, (0, -1)), spot(0, 0, -1));
+        let sky = Sky::new(have.clone(), BTreeSet::new(), perch(&have, (0, 0)));
+        assert!(sky.perched());
+        assert!(sky.regain().is_err(), "方块顶上不算能落的地方");
+        // 悬在方块上方隔着一层、站在地面、头顶有方块的，都不是贴着顶面。
+        for (at, extra) in [
+            (spot(0, 3, 0), None),
+            (spot(0, 0, -1), None),
+            (spot(0, 2, 0), Some(spot(0, 3, 0))),
+        ] {
+            let more = have.iter().copied().chain(extra).collect();
+            assert!(!Sky::new(more, BTreeSet::new(), at).perched(), "{at:?}");
+        }
+        let steps = build(&have, &house(), &BTreeSet::new(), (0, 0)).unwrap();
+        let done = replay(sky, &steps);
+        assert_eq!(done.blocks, house());
+        assert_eq!(done.regain(), Ok(0), "停在 {:?}", done.at);
+    }
+
+    /// 出发格会被自己搭的方块占住，或被挡在建筑后面时，收工改去正面看得见的空地。
+    #[test]
+    fn the_way_home_ends_on_open_ground_in_sight() {
+        let cells = block(3, 2, 3);
+        for start in [(1, 1), (1, 3), (0, -1)] {
+            let steps = build(&BTreeSet::new(), &cells, &BTreeSet::new(), start).unwrap();
+            let at = spot(start.0, 0, start.1);
+            let done = replay(Sky::new(BTreeSet::new(), BTreeSet::new(), at), &steps);
+            assert_eq!(done.blocks, cells);
+            assert_eq!(done.regain(), Ok(0), "{start:?} 停在 {:?}", done.at);
+            assert!(!hidden(&cells, done.at), "{start:?} 停在 {:?}", done.at);
+        }
+        // 没被占也没被挡，就回原处。
+        let steps = build(&BTreeSet::new(), &cells, &BTreeSet::new(), (0, -1)).unwrap();
+        let ground = Sky::new(BTreeSet::new(), BTreeSet::new(), spot(0, 0, -1));
+        assert_eq!(replay(ground, &steps).at, spot(0, 0, -1));
+    }
+
+    /// 实机在屋顶旁，走对了也只有 8% 的小块配得上。别的格数一点支持也没有时才认；另有格数
+    /// 也得到支持、或支持的是别的格数，照旧停。
+    #[test]
+    fn a_faint_reading_counts_only_when_nothing_else_has_any() {
+        let faint = [0.0, 0.1, 0.0, 0.0, 0.0];
+        assert!(verdict(1, &[[0.0, 0.08, 0.0, 0.0, 0.0]]).is_some());
+        assert!(verdict(1, &[[0.0; 5], [0.0, 0.1, 0.01, 0.0, 0.0]]).is_some());
+        assert!(verdict(1, &[[0.0, 0.07, 0.0, 0.0, 0.0]]).is_none());
+        assert!(verdict(1, &[[0.0, 0.1, 0.02, 0.0, 0.0]]).is_none());
+        assert!(verdict(1, &[[0.02, 0.1, 0.0, 0.0, 0.0]]).is_none());
+        for n in [0, 2, 3, 4] {
+            assert!(verdict(n, &[faint]).is_none(), "{n}");
+        }
+        assert!(verdict(1, &[[0.0; 5]]).is_none());
+        // 另一种看法支持别的格数：哪种在前都不算。
+        let two = [0.0, 0.0, 0.5, 0.0, 0.0];
+        for views in [
+            [faint, two],
+            [two, faint],
+            [faint, [0.0, 0.0, 0.05, 0.0, 0.0]],
+        ] {
+            assert!(verdict(1, &views).is_none(), "{views:?}");
+        }
+    }
+
     /// 规划较慢，几个测试共用一份。
     fn house_up() -> &'static [Fly] {
         static PLAN: std::sync::OnceLock<Vec<Fly>> = std::sync::OnceLock::new();
@@ -1184,6 +1413,119 @@ mod tests {
             sky.apply(s).unwrap_or_else(|e| panic!("{s:?}：{e}"));
         }
         sky
+    }
+
+    /// 评审必改 2：一次放 4 块、9 块时各格的棱互相遮挡，无法逐格排除红色非法预览，放置
+    /// 判据在按键前一律拒绝。规划要是还排出这样的步骤，施工到那一步必停，所以只排一次一块的。
+    #[test]
+    fn build_plans_place_one_block_at_a_time() {
+        let stamps: Vec<_> = house_up()
+            .iter()
+            .filter_map(|s| match s {
+                Fly::Stamp(size, ..) => Some(*size),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(stamps.len(), 87);
+        assert!(stamps.iter().all(|&s| s == Size::One), "{stamps:?}");
+    }
+
+    /// 平移核对不上时说不清走了几格：多走一格、偏一格就到了建筑上方的，不算脚下空旷。
+    #[test]
+    fn a_dash_that_may_have_strayed_over_blocks_is_not_landable() {
+        let was = Sky::new(BTreeSet::new(), BTreeSet::new(), spot(0, 2, 0));
+        for (block, ok) in [
+            (None, true),
+            // 起点、终点都空着，终点再过去一格、旁边一格、起点后面一格有方块。
+            (Some(spot(3, 0, 0)), false),
+            (Some(spot(1, 1, 1)), false),
+            (Some(spot(-1, 0, -1)), false),
+            (Some(spot(4, 0, 0)), true),
+            (Some(spot(1, 0, 2)), true),
+        ] {
+            let mut was = was.clone();
+            was.blocks.extend(block);
+            let dash = Fly::Dash(Dir::Right, 2);
+            let mut sky = was.clone();
+            sky.apply(dash).unwrap();
+            assert!(was.regain().is_ok() && sky.regain().is_ok());
+            assert_eq!(sky.open_during(&was, dash), ok, "{block:?}");
+            // 别的步骤不挪位置，只看脚下。
+            assert!(was.open_during(&was, Fly::Stamp(Size::One, Tilt::Flat, 0)));
+        }
+        let mut over = was.clone();
+        over.blocks.insert(spot(0, 0, 0));
+        assert!(!over.open_during(&over, Fly::Stamp(Size::One, Tilt::Flat, 0)));
+    }
+
+    /// 实机：起飞后、第一次平移之前，角色不在格心，预览相对“正前方一格”的投影横着偏出
+    /// 56～71 像素，放置判据必然拒绝；按住 ZL 平移一格之后偏移归零。模型不许没对齐就放，
+    /// 规划在头一次放置之前必须排一次整格平移：出发格就在目标格跟前时，挪开一格再回来。
+    #[test]
+    fn the_body_is_squared_up_before_the_first_stamp() {
+        let at = spot(0, 0, -1);
+        let mut sky = Sky::new(BTreeSet::new(), BTreeSet::new(), at);
+        let stamp = Fly::Stamp(Size::One, Tilt::Flat, 0);
+        assert_eq!(sky.clone().apply(stamp), Err("起飞后还没有对齐整格"));
+        // 升降不算对齐，落地重新起飞后又要重新对齐。
+        sky.apply(Fly::Lift(2)).unwrap();
+        sky.apply(Fly::Lift(-2)).unwrap();
+        assert!(sky.clone().apply(stamp).is_err());
+        sky.apply(Fly::Dash(Dir::Left, 1)).unwrap();
+        sky.apply(Fly::Dash(Dir::Right, 1)).unwrap();
+        sky.clone().apply(stamp).unwrap();
+        sky.relaunch();
+        assert!(sky.apply(stamp).is_err());
+
+        // 出发格正对着唯一的目标格、或正对着一整列：不挪就能放，规划也得先挪一格。
+        let walled = BTreeSet::from([spot(-1, 0, -1), spot(1, 0, -1)]);
+        for (cells, fixed) in [
+            (BTreeSet::from([spot(0, 0, 0)]), BTreeSet::new()),
+            ((0..3).map(|y| spot(0, y, 0)).collect(), BTreeSet::new()),
+            // 左右都被挡住时退一格再回来。
+            (BTreeSet::from([spot(0, 0, 0)]), walled),
+        ] {
+            let steps = build(&BTreeSet::new(), &cells, &fixed, (0, -1)).unwrap();
+            let first = steps.iter().position(|s| matches!(s, Fly::Stamp(..)));
+            let moved = steps.iter().position(|s| matches!(s, Fly::Dash(..)));
+            assert!(moved < first, "头一次放置之前没有平移：{steps:?}");
+            let sky = replay(Sky::new(BTreeSet::new(), fixed, at), &steps);
+            assert_eq!((&sky.blocks, sky.at), (&cells, at));
+        }
+    }
+
+    /// 落地续做又是一次起飞：切点之后头一步就是放置的，开设备之前拒绝；先有平移的可以续做。
+    #[test]
+    fn resuming_at_a_stamp_is_refused() {
+        let at = spot(0, 0, -1);
+        let stamps = [0, 1].map(|y| Fly::Stamp(Size::One, Tilt::Flat, y));
+        let mut sky = Sky::new(BTreeSet::new(), BTreeSet::new(), at).aligned();
+        sky.apply(stamps[0]).unwrap();
+        assert_eq!(sky.check_resume(&stamps[1..]), Err("起飞后还没有对齐整格"));
+        assert_eq!(
+            sky.check_resume(&[Fly::Lift(2), Fly::Lift(-2), stamps[1]]),
+            Err("起飞后还没有对齐整格")
+        );
+        let round = [Fly::Dash(Dir::Left, 1), Fly::Dash(Dir::Right, 1)];
+        sky.check_resume(&[round[0], round[1], stamps[1]]).unwrap();
+        // 规划出来的搭建：每个切点要么被拒绝，要么从新起飞的状态走得完，且放置之前都平移过。
+        let cells: BTreeSet<Cell> = (0..3).map(|y| spot(0, y, 0)).collect();
+        let steps = build(&BTreeSet::new(), &cells, &BTreeSet::new(), (0, -1)).unwrap();
+        let mut sky = Sky::new(BTreeSet::new(), BTreeSet::new(), at);
+        let mut cuts = 0;
+        for (i, &step) in steps.iter().enumerate() {
+            let rest = &steps[i..];
+            let first = rest
+                .iter()
+                .find(|s| matches!(s, Fly::Dash(..) | Fly::Stamp(..)));
+            if sky.regain().is_ok() {
+                let stamps_first = matches!(first, Some(Fly::Stamp(..)));
+                assert_eq!(sky.check_resume(rest).is_err(), stamps_first, "第 {i} 步");
+                cuts += usize::from(!stamps_first);
+            }
+            sky.apply(step).unwrap();
+        }
+        assert!(cuts > 0);
     }
 
     #[test]
@@ -1316,7 +1658,11 @@ mod tests {
             for step in steps {
                 match *step {
                     // 实机：贴地走两格，画面移动太多，草地上的小块认不出来。
-                    Fly::Dash(_, n) => assert!((1..=if y == 0 { 1 } else { REACH }).contains(&n)),
+                    // 掠过屋顶时实际高度会漂，两格的读数分不清是一格还是两格。
+                    Fly::Dash(_, n) => {
+                        let most = if (1..HIGH).contains(&y) { REACH } else { 1 };
+                        assert!((1..=most).contains(&n), "第 {y} 层走 {n} 格");
+                    }
                     Fly::Lift(n) => {
                         assert_ne!(n, 0);
                         y += n;
@@ -1350,7 +1696,8 @@ mod tests {
             BTreeSet::from([spot(1, 0, 2)]),
             BTreeSet::new(),
             spot(0, 0, 0),
-        );
+        )
+        .aligned();
         // 4 块平铺占 x0..1、z1..2，会压住 (1,0,2)；1 块不会。
         assert!(sky.apply(Fly::Stamp(Size::Four, Tilt::Flat, 0)).is_err());
         assert_eq!(sky.blocks.len(), 1);
@@ -1359,8 +1706,11 @@ mod tests {
 
     #[test]
     fn a_stamp_needs_support() {
-        let mut sky = Sky::new(BTreeSet::new(), BTreeSet::new(), spot(0, 2, 0));
-        assert!(sky.apply(Fly::Stamp(Size::Nine, Tilt::Flat, 2)).is_err());
+        let mut sky = Sky::new(BTreeSet::new(), BTreeSet::new(), spot(0, 2, 0)).aligned();
+        assert_eq!(
+            sky.apply(Fly::Stamp(Size::Nine, Tilt::Flat, 2)),
+            Err("没有挨着地面或已有方块")
+        );
     }
 
     #[test]
@@ -1376,10 +1726,10 @@ mod tests {
     /// 实机：离地一层时高度说不准，曾因此挖穿了地面。
     #[test]
     fn one_layer_up_is_never_used() {
-        let mut sky = Sky::new(block(1, 5, 1), BTreeSet::new(), spot(0, 1, -1));
+        let mut sky = Sky::new(block(1, 5, 1), BTreeSet::new(), spot(0, 1, -1)).aligned();
         assert!((0..5).all(|y| sky.clone().apply(Fly::Eat(y)).is_err()));
         assert!(sky.apply(Fly::Stamp(Size::One, Tilt::Flat, 0)).is_err());
-        assert!((1..30).all(|tall| (0..tall).all(|y| hover(y, tall) != 1)));
+        assert!((0..30).all(|y| hover(y) != 1));
     }
 
     /// 实机：悬着面对只剩最底一块的一列，预览落在它上面，按 Y 没有反应。
@@ -1411,28 +1761,75 @@ mod tests {
             }
         }
         // 放置不受影响，不必重按。
-        sky.apply(Fly::Dash(Dir::Left, 1)).unwrap();
-        sky.apply(Fly::Stamp(Size::One, Tilt::Flat, 0)).unwrap();
-        assert_eq!(sky.hand.grips, 3);
+        let mut sky = Sky::new(block(1, 1, 1), BTreeSet::new(), spot(0, 0, -2));
+        sky.apply(Fly::Dash(Dir::Away, 1)).unwrap();
+        sky.apply(Fly::Stamp(Size::One, Tilt::Flat, 1)).unwrap();
+        assert_eq!(sky.hand.grips, 1);
     }
 
     /// 实机：放完第 4 层再升一层放第 5 层，按起点已抬高来算会少按一下，数量不变而停机。
     #[test]
     fn stamps_are_counted_from_the_body() {
-        let mut sky = Sky::new(block(1, 3, 1), BTreeSet::new(), spot(0, 2, -1));
-        for (y, off) in [(3, 1), (4, 2)] {
+        let mut sky = Sky::new(block(1, 2, 1), BTreeSet::new(), spot(0, 2, -1)).aligned();
+        for (y, off) in [(2, 0), (3, 1)] {
             sky.apply(Fly::Stamp(Size::One, Tilt::Flat, y)).unwrap();
             assert_eq!(sky.hand.off, Some(off));
         }
     }
 
+    /// 放置只在目标与角色同层或高一层时做：低处的目标从上往下看被角色和界面挡住，核对不了。
+    /// 放置前后还要把预览调高一层再调回来，看它跟不跟着动：上面那一格得空着。
+    #[test]
+    fn a_stamp_is_made_where_it_can_be_checked() {
+        let stamp = |y| Fly::Stamp(Size::One, Tilt::Flat, y);
+        // 预览够得着上下各两层，放置只用同层和高一层。
+        for (y, fine) in [(0, false), (1, false), (2, true), (3, true), (4, false)] {
+            let wall: BTreeSet<Cell> = block(1, y, 1);
+            let mut sky = Sky::new(wall, BTreeSet::new(), spot(0, 2, -1)).aligned();
+            let done = sky.apply(stamp(y));
+            if fine {
+                done.unwrap();
+            } else {
+                assert_eq!(done, Err("放置只在目标与角色同层或高一层时做"), "{y}");
+            }
+        }
+        // 上面一格已经有方块，或是要避开的东西。
+        let roof = spot(0, 1, 0);
+        for (blocks, fixed) in [
+            (BTreeSet::from([roof]), BTreeSet::new()),
+            (BTreeSet::new(), BTreeSet::from([roof])),
+        ] {
+            let mut sky = Sky::new(blocks, fixed, spot(0, 0, -1)).aligned();
+            assert_eq!(
+                sky.apply(stamp(0)),
+                Err("上面一格有东西，没法把预览调高一层核对")
+            );
+        }
+        // 规划出来的顺序每一步都留着这份余量：一栋五层的房子照样排得出来。
+        let steps = build(&BTreeSet::new(), &house(), &BTreeSet::new(), (2, -2)).unwrap();
+        let mut sky = Sky::new(BTreeSet::new(), BTreeSet::new(), spot(2, 0, -2));
+        for step in steps {
+            if let Fly::Stamp(_, _, y) = step {
+                assert!(
+                    (0..2).contains(&(y - sky.at.y)),
+                    "{step:?} 从第 {}",
+                    sky.at.y
+                );
+                assert!(!sky.blocks.contains(&spot(sky.at.x, y + 1, sky.at.z + 1)));
+            }
+            sky.apply(step).unwrap();
+        }
+        assert_eq!(sky.blocks, house());
+    }
+
     #[test]
     fn changing_the_size_starts_the_height_over() {
-        let mut sky = Sky::new(BTreeSet::new(), BTreeSet::new(), spot(0, 2, 0));
-        sky.apply(Fly::Stamp(Size::One, Tilt::Flat, 0)).unwrap();
-        assert_eq!((sky.hand.off, sky.hand.grips), (Some(-2), 1));
-        sky.apply(Fly::Stamp(Size::Nine, Tilt::Front, 1)).unwrap();
-        assert_eq!((sky.hand.off, sky.hand.grips), (Some(-1), 2));
+        let mut sky = Sky::new(block(3, 3, 1), BTreeSet::new(), spot(1, 2, -1)).aligned();
+        sky.apply(Fly::Stamp(Size::One, Tilt::Flat, 3)).unwrap();
+        assert_eq!((sky.hand.off, sky.hand.grips), (Some(1), 1));
+        sky.apply(Fly::Dash(Dir::Toward, 1)).unwrap();
+        sky.apply(Fly::Stamp(Size::Nine, Tilt::Front, 2)).unwrap();
+        assert_eq!((sky.hand.off, sky.hand.grips), (Some(0), 2));
     }
 
     #[test]
@@ -1553,12 +1950,51 @@ mod tests {
         assert!(!agrees(1, &seen), "{seen:?}");
     }
 
-    /// 实机：不知道背景是地面还是哪层方块，两格与三格的支持只差 0.02 而误停。
-    /// 照账上的方块定高度后，随便什么场景都只该支持真走的格数。
+    /// 实机：掠过屋顶前后角色会上下漂约三分之一层，照原高度算，走对了也说不准而停机。到第四层
+    /// 以上另按漂高、漂低各算一遍；少走、多走的无论漂没漂都不能因此被认成走对了。
     #[test]
-    fn known_blocks_tell_how_far_the_body_went() {
-        let mut dice = Dice(7);
+    fn a_drift_over_the_roof_explains_the_height_not_the_distance() {
+        let mut dice = Dice(11);
         let body = (120, 66);
+        let (mut plain, mut all) = (0, 0);
+        for round in 0..240 {
+            let mut sky = Sky::new(BTreeSet::new(), BTreeSet::new(), spot(0, HIGH, 0));
+            for _ in 0..12 {
+                let mut roll = |n| dice.roll(n) as i32;
+                let (x, z) = ([-1, 1][roll(2) as usize] * (1 + roll(4)), roll(5));
+                let tall = 1 + roll(4);
+                sky.blocks.extend((0..tall).map(|y| spot(x, y, z)));
+            }
+            // 计划总是走一格；实际可能一动没动、走了一格或两格。
+            let (dir, n) = (Dir::ALL[dice.roll(4)], dice.roll(3) as i32);
+            let rise = [0.0, -0.35, 0.35][round % 3];
+            let votes = moved(&mut dice, &sky, dir, n, body, rise);
+            let usual = support(&sky, dir, [body; 2], &votes, 1.0);
+            let drifts = [-0.35, 0.35].map(|r| drifted(&sky, dir, [body; 2], &votes, 1.0, r));
+            let there = verdict(1, &[usual]).is_some() || adrift(1, &[usual], drifts).is_some();
+            assert_eq!(
+                there,
+                n == 1,
+                "{dir:?} 走 {n} 漂 {rise}：{usual:.2?} {drifts:.2?}"
+            );
+            if n == 1 && rise != 0.0 {
+                all += 1;
+                plain += i32::from(agrees(n, &usual));
+            }
+        }
+        assert!(plain < all, "照原高度就都认得出，这个场面说明不了问题");
+    }
+
+    /// 站在 `sky.at`、角色在画面上的 `body`，朝 `dir` 走 `n` 格、途中升高 `rise` 层，背景上
+    /// 六十个随机小块各从哪里挪到哪里。
+    fn moved(
+        dice: &mut Dice,
+        sky: &Sky,
+        dir: Dir,
+        n: i32,
+        body: (i32, i32),
+        rise: f32,
+    ) -> Vec<Vote> {
         let shows = |eye: [f32; 3], [x, y, z]: [f32; 3]| {
             let (x, down, z) = (x - eye[0], eye[1] - y, z - eye[2]);
             let (sin, cos) = LENS.pitch.sin_cos();
@@ -1566,6 +2002,36 @@ mod tests {
             let pixel = |v: f32, mid: f32| (LENS.focus * v / deep + mid).round() as i32;
             (pixel(x, 120.0), pixel(down * cos - z * sin, 67.5))
         };
+        let [x, z] = LENS.lands(body, LENS.above).unwrap();
+        let up = LENS.above + LENS.waist + sky.hang.height(sky.at.y);
+        let (dx, dz) = dir.delta();
+        let was = [-x, up, -z];
+        let now = [
+            was[0] + (dx * n) as f32,
+            up + rise,
+            was[2] + (dz * n) as f32,
+        ];
+        (0..60)
+            .filter_map(|_| {
+                let from = (dice.roll(240) as i32, 42 + dice.roll(50) as i32);
+                let top = LENS.hits(from, was, sky)?;
+                let [x, z] = LENS.lands(from, up - top)?;
+                let to = shows(now, [was[0] + x, top, was[2] + z]);
+                Some(Vote {
+                    from,
+                    to,
+                    sure: 6.0,
+                })
+            })
+            .collect()
+    }
+
+    /// 实机：不知道背景是地面还是哪层方块，两格与三格的支持只差 0.02 而误停。
+    /// 照账上的方块定高度后，随便什么场景都只该支持真走的格数。
+    #[test]
+    fn known_blocks_tell_how_far_the_body_went() {
+        let mut dice = Dice(7);
+        let body = (120, 66);
         for _ in 0..200 {
             let mut sky = Sky::new(BTreeSet::new(), BTreeSet::new(), spot(0, 2, 0));
             if dice.roll(2) == 0 {
@@ -1578,24 +2044,7 @@ mod tests {
                 sky.blocks.extend((0..tall).map(|y| spot(x, y, z)));
             }
             let (dir, n) = (Dir::ALL[dice.roll(4)], 1 + dice.roll(REACH as usize) as i32);
-            let [x, z] = LENS.lands(body, LENS.above).unwrap();
-            let up = LENS.above + LENS.waist + sky.hang.height(2);
-            let (dx, dz) = dir.delta();
-            let was = [-x, up, -z];
-            let now = [was[0] + (dx * n) as f32, up, was[2] + (dz * n) as f32];
-            let votes: Vec<Vote> = (0..60)
-                .filter_map(|_| {
-                    let from = (dice.roll(240) as i32, 42 + dice.roll(50) as i32);
-                    let top = LENS.hits(from, was, &sky)?;
-                    let [x, z] = LENS.lands(from, up - top)?;
-                    let to = shows(now, [was[0] + x, top, was[2] + z]);
-                    Some(Vote {
-                        from,
-                        to,
-                        sure: 6.0,
-                    })
-                })
-                .collect();
+            let votes = moved(&mut dice, &sky, dir, n, body, 0.0);
             let seen = support(&sky, dir, [body; 2], &votes, 1.0);
             for m in 0..5 {
                 assert_eq!(agrees(m, &seen), m == n, "走 {n} 格：{seen:?}");
@@ -1683,6 +2132,7 @@ fn protected_cells_survive() {
     }
 }
 /// 由实测角色位置反投影，返回目标格中心的 1080p 坐标。
+#[cfg(feature = "device")]
 pub(crate) fn project(body: (i32, i32), at: Cell, hang: Hang, c: Cell) -> Option<[i32; 2]> {
     let [x, z] = LENS.lands(body, LENS.above)?;
     let x = x + (c.x - at.x) as f32;
@@ -1695,6 +2145,80 @@ pub(crate) fn project(body: (i32, i32), at: Cell, hang: Hang, c: Cell) -> Option
         (960. + scale * x).round() as i32,
         (540. + scale * (cos * down - sin * z)).round() as i32,
     ])
+}
+
+/// 一格立方体在画面上的样子：八个顶点的 1080p 坐标（顶点号的三位依次是 x、y、z 取大端），
+/// 以及六个面（x−、x+、y−、y+、z−、z+）是否朝向镜头。
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Boxed {
+    pub v: [[f32; 2]; 8],
+    pub faces: [bool; 6],
+}
+
+/// 同 [`project`]，但给出整格立方体，并计入镜头相对格子的偏航 `yaw`（弧度，画面右端更远为正）。
+///
+/// 偏航绕角色转：角色在画面上的位置不变，格子的横轴与深度轴在镜头里转过 `yaw`。
+pub(crate) fn corners(body: (i32, i32), at: Cell, hang: Hang, c: Cell, yaw: f32) -> Option<Boxed> {
+    let [x0, z0] = LENS.lands(body, LENS.above)?;
+    let (ys, yc) = yaw.sin_cos();
+    let (sin, cos) = LENS.pitch.sin_cos();
+    let eye = LENS.above + LENS.waist + hang.height(at.y);
+    // 相对角色的格坐标 → 相对镜头的（右、上、深）与画面坐标。
+    let place = |gx: f32, h: f32, gz: f32| {
+        let (x, z, down) = (x0 + gx * yc - gz * ys, z0 + gx * ys + gz * yc, eye - h);
+        let d = sin * down + cos * z;
+        let s = 8. * LENS.focus / d;
+        (d > 0.1).then_some((
+            [x, -down, z],
+            [960. + s * x, 540. + s * (cos * down - sin * z)],
+        ))
+    };
+    let (gx, gy, gz) = ((c.x - at.x) as f32, c.y as f32, (c.z - at.z) as f32);
+    let mut v = [[0.0; 2]; 8];
+    for (i, p) in v.iter_mut().enumerate() {
+        let bit = |n: usize| (i >> n & 1) as f32;
+        *p = place(gx - 0.5 + bit(0), gy + bit(1), gz - 0.5 + bit(2))?.1;
+    }
+    let mut faces = [false; 6];
+    for (i, seen) in faces.iter_mut().enumerate() {
+        let side = if i % 2 == 0 { -1.0 } else { 1.0 };
+        let (mid, normal) = match i / 2 {
+            0 => ((0.5 * side, 0.5, 0.0), [side * yc, 0.0, side * ys]),
+            1 => ((0.0, 0.5 + 0.5 * side, 0.0), [0.0, side, 0.0]),
+            _ => ((0.0, 0.5, 0.5 * side), [-side * ys, 0.0, side * yc]),
+        };
+        let p = place(gx + mid.0, gy + mid.1, gz + mid.2)?.0;
+        *seen = normal.iter().zip(p).map(|(n, p)| n * p).sum::<f32>() < 0.0;
+    }
+    Some(Boxed { v, faces })
+}
+
+#[test]
+fn corners_agree_with_center_projection() {
+    let (at, c) = (spot(0, 1, 0), spot(0, 2, 1));
+    let body = (120, 70);
+    let center = project(body, at, Hang::Over, c).unwrap();
+    let b = corners(body, at, Hang::Over, c, 0.0).unwrap();
+    // 俯视：顶面和近侧面朝向镜头，底面和远侧面背向。
+    assert_eq!(
+        [b.faces[2], b.faces[3], b.faces[4], b.faces[5]],
+        [false, true, true, false]
+    );
+    let (lo, hi) =
+        b.v.iter()
+            .fold(([f32::MAX; 2], [f32::MIN; 2]), |(lo, hi), p| {
+                (
+                    [lo[0].min(p[0]), lo[1].min(p[1])],
+                    [hi[0].max(p[0]), hi[1].max(p[1])],
+                )
+            });
+    for i in 0..2 {
+        assert!(lo[i] < center[i] as f32 && (center[i] as f32) < hi[i]);
+    }
+    // 右端更远为正：正偏航时近侧上棱的右端在画面上更高。
+    let turned = corners(body, at, Hang::Over, c, 0.3).unwrap();
+    assert!(turned.v[0b011][1] < turned.v[0b010][1] - 20.0);
+    assert!((b.v[0b011][1] - b.v[0b010][1]).abs() < 1.0);
 }
 
 #[test]

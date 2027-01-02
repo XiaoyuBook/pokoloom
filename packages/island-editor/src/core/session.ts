@@ -19,6 +19,17 @@ import {
   turn,
   vec,
 } from "./geometry";
+import { type LandFrame, frameOf } from "./islandMap";
+import {
+  type Building,
+  BuildingError,
+  type PlacementCheck,
+  type PlacementQuote,
+  checkPlacement,
+  findPlacement,
+  readBuilding,
+  writePlacement,
+} from "./placement";
 import { type Change, DEFAULT_LIMITS, type Draft, type Piece, Plan, type Problem, tile } from "./plan";
 import { SiteIndex, type SiteObservation } from "./site";
 import { starterItems } from "./starter";
@@ -39,6 +50,50 @@ export interface Preview {
 export interface Notice {
   readonly tone: "info" | "error";
   readonly text: string;
+}
+
+/**
+ * 施工规划对一个落位的答复。“可以放”只看它：占地检查通过只是必要条件，飘浮施工在占地外悬停的
+ * 地方被挡住时，只有规划判得出。
+ *
+ * - `unasked` 还没问（刚放下或刚挪过，或占地有问题不必问）。
+ * - `asking` 问了还没答。`ask` 是这一次请求的编号，只有带着同一个编号回来的答复才作数。
+ * - `none` 这个宿主没有施工规划可问。
+ * - `ok` 规划算得出计划。`refused` 规划判定搭不了。`failed` 没问到（读不到岛数据、后端出错）。
+ */
+export type PlanVerdict =
+  | { readonly state: "unasked" | "none" }
+  | { readonly state: "asking"; readonly ask: number }
+  | PlanAnswer;
+/** 一次请求的结果。 */
+export type PlanAnswer =
+  | { readonly state: "ok"; readonly quote: PlacementQuote }
+  | { readonly state: "refused" | "failed"; readonly reason: string };
+
+/**
+ * 正在整栋落位的一张蓝图。它是计划之外的一条独立数据：不进 `plan`，不改蓝图，也不进撤销记录。
+ */
+export interface Placing {
+  readonly building: Building;
+  /** 占地最西、最北一格的岛坐标，总是整数。 */
+  readonly east: number;
+  readonly south: number;
+  /** 占地检查：拖动时立刻标出问题。没有问题不等于可以放。 */
+  readonly check: PlacementCheck;
+  /** 施工规划对这个位置的答复。挪动以后作废。 */
+  readonly verdict: PlanVerdict;
+  /** 施工规划说能搭、并且用户点了确认。挪动以后要重新确认。 */
+  readonly confirmed: boolean;
+  /** 画出来用的，都是编辑器坐标。 */
+  readonly shape: {
+    readonly footprint: Box;
+    readonly boxes: readonly Box[];
+    /** 出问题的各列，从地面到建筑顶。 */
+    readonly blocked: readonly Box[];
+    readonly start: Box;
+    /** 问题说的是整块地（不在场地里、太高）。 */
+    readonly whole: boolean;
+  };
 }
 
 export interface SessionState {
@@ -70,6 +125,8 @@ export interface SessionState {
   readonly notice: Notice | null;
   /** 有未保存的修改。 */
   readonly dirty: boolean;
+  /** 正在整栋落位的蓝图。有它时左键拖的是它，不放置也不擦除。 */
+  readonly building: Placing | null;
 }
 
 /** 渲染层据此做增量更新；change 为 null 表示整份计划已替换。 */
@@ -92,6 +149,7 @@ const PREVIEW_INPUTS = [
   "face",
   "corner",
   "grab",
+  "building",
 ] as const;
 
 /**
@@ -117,6 +175,10 @@ export class EditorSession {
   } | null = null;
   /** 快捷栏里各物件上次使用的先后。 */
   readonly #used: string[] = [];
+  /** 问施工规划的请求编号，整个会话里只增不减：旧请求的编号永远对不上新的。 */
+  #asks = 0;
+  /** 现在这块地的岛坐标和核实过的地面，以及它属于哪份地形。 */
+  #land: { readonly frame: LandFrame; readonly terrain: Plan["terrain"] } | null = null;
 
   constructor(plan: Plan) {
     const slots = starterItems(plan.catalog, SLOT_COUNT);
@@ -141,6 +203,7 @@ export class EditorSession {
       preview: null,
       notice: null,
       dirty: false,
+      building: null,
     };
   }
 
@@ -156,6 +219,7 @@ export class EditorSession {
   static field(catalog: Catalog, field: Field): EditorSession {
     const session = new EditorSession(planOn(catalog, field));
     session.setSite(field.site);
+    session.setLand(field);
     return session;
   }
 
@@ -289,6 +353,187 @@ export class EditorSession {
     this.#set({ site: site && new SiteIndex(site, this.#state.plan.bounds) });
   }
 
+  /**
+   * 告诉会话现在规划所在的是哪块地。带着岛坐标和核实过的地面（打开了岛模型）时才能整栋落位；
+   * 换了别的地形以后自动失效。
+   */
+  setLand(land: object | null): void {
+    const frame = frameOf(land);
+    const changed = frame !== (this.#land?.frame ?? null);
+    this.#land = frame && { frame, terrain: this.#state.plan.terrain };
+    // 换了岛数据：正在落位的那一栋是照旧数据检查、确认的，收起来重新放。
+    if (changed && this.#state.building) this.#set({ building: null });
+  }
+  /** 现在能不能整栋落位。 */
+  get land(): LandFrame | null {
+    return this.#land?.terrain === this.#state.plan.terrain ? this.#land.frame : null;
+  }
+
+  /**
+   * 把一张蓝图当成整体放到岛上。`fit` 是施工规划选的初始位置（最西、最北一格）。
+   * - 给了位置：停在那里。
+   * - `null`：宿主让施工规划找过了，没有找到或者放弃了。编辑器不再自己找，停在眼前，由用户拖。
+   * - 不给（`undefined`）：宿主没有代选位置这回事，编辑器自己在工作量上限以内找占地检查通过的
+   *   第一处（`findPlacement`），找不到就停在眼前。
+   *
+   * 无论停在哪里，都要等施工规划核对过才算可以放。
+   * 蓝图超限或规划器不收时抛出 `BuildingError`，什么都不变。
+   */
+  startBuilding(source: string, fit?: { readonly east: number; readonly south: number } | null): void {
+    const frame = this.land;
+    if (!frame) throw new BuildingError("整栋落位要先打开自己的岛数据：只有自己量过的地面才能施工");
+    const building = readBuilding(source);
+    this.endStroke();
+    const { plan, plot } = this.#state;
+    const { min, size } = plan.bounds;
+    const seen = plot ?? { x: min.x, z: min.z, width: size.x, depth: size.z };
+    const near = frame.toIsland(
+      seen.x - min.x + ((seen.width - building.width) >> 1),
+      seen.z - min.z + ((seen.depth - building.depth) >> 1),
+    );
+    const given = fit && Number.isSafeInteger(fit.east) && Number.isSafeInteger(fit.south) ? fit : null;
+    const at = given ?? (fit === undefined ? findPlacement(building, frame.ground) : null) ?? near;
+    this.#set({
+      building: this.#placed(building, at.east, at.south, false),
+      corner: null,
+      grab: null,
+      selection: new Set(),
+      notice: null,
+    });
+    const { footprint } = this.#state.building!.shape;
+    this.enterPlot(footprint.min.x + footprint.size.x / 2, footprint.min.z + footprint.size.z / 2);
+  }
+  /** 整栋挪到以 `(east, south)` 为最西、最北一格的地方。只停在整格上；挪过以后要重新确认。 */
+  moveBuilding(east: number, south: number): void {
+    const placing = this.#state.building;
+    if (!placing) return;
+    const [e, s] = [Math.round(east), Math.round(south)];
+    if (!Number.isSafeInteger(e) || !Number.isSafeInteger(s)) return;
+    if (e === placing.east && s === placing.south) return;
+    this.#set({ building: this.#placed(placing.building, e, s, false), notice: null });
+  }
+  /** 拖动：让占地的最小角落在编辑器的 `(x, z)` 这一格。 */
+  dragBuilding(x: number, z: number): void {
+    const frame = this.land;
+    if (!frame) return;
+    const { min } = this.#state.plan.bounds;
+    // 东是 x，南是 z，编辑器里占地的最小角就是最西、最北一格。
+    const at = frame.toIsland(Math.floor(x) - min.x, Math.floor(z) - min.z);
+    this.moveBuilding(at.east, at.south);
+  }
+  /**
+   * 开始问施工规划：给这一次请求发一个编号，记成“正在问”，并给出要问的落位。
+   * 只在还没问过、占地也没问题时才问；否则返回 null。
+   */
+  askBuilding(): { readonly ask: number; readonly placement: string } | null {
+    const placing = this.#state.building;
+    const placement = this.draftPlacement();
+    if (!placing || placing.verdict.state !== "unasked" || placement === null) return null;
+    const ask = ++this.#asks;
+    this.#set({ building: { ...placing, verdict: { state: "asking", ask } } });
+    return { ask, placement };
+  }
+  /**
+   * 记下编号为 `ask` 的那一次请求的答复。只有它正是当前这一次请求时才记；建筑挪过（哪怕又挪回
+   * 原处）、重新放过、岛数据换过以后，之前的请求都不再是“当前这一次”，它们的答复一律丢弃。
+   */
+  answerBuilding(ask: number, answer: PlanAnswer): boolean {
+    const placing = this.#state.building;
+    if (placing?.verdict.state !== "asking" || placing.verdict.ask !== ask) return false;
+    this.#set({ building: { ...placing, verdict: answer } });
+    return true;
+  }
+  /** 这个宿主没有施工规划可问：记下来，这样的落位确认不了。 */
+  withoutPlanner(): void {
+    const placing = this.#state.building;
+    if (placing?.verdict.state === "unasked") this.#set({ building: { ...placing, verdict: { state: "none" } } });
+  }
+  /** 给施工规划看的落位。占地有问题时没有；它还不是确认过的落位，不能拿去导出。 */
+  draftPlacement(): string | null {
+    const placing = this.#state.building;
+    if (!placing || placing.check.issues.length > 0 || placing.check.ground === null) return null;
+    const { building, east, south, check } = placing;
+    return writePlacement(building, { east, south, ground: check.ground! });
+  }
+  /**
+   * 确认落位。占地没有问题、并且施工规划说能搭时才确认；否则不确认，并说出原因。
+   */
+  confirmBuilding(): boolean {
+    const placing = this.#state.building;
+    if (!placing) return false;
+    const [issue] = placing.check.issues;
+    const { verdict } = placing;
+    const why =
+      issue || placing.check.ground === null
+        ? (issue?.message ?? "出发格没有量过")
+        : verdict.state === "refused"
+          ? verdict.reason
+          : verdict.state === "failed"
+            ? `没能问到施工规划（${verdict.reason}）`
+            : verdict.state === "none"
+            ? "这里没有施工规划可问，能不能搭没有核对过；请在桌面软件里落位"
+            : verdict.state !== "ok"
+              ? "施工规划还没有核对完，稍等一下"
+              : null;
+    if (why !== null) {
+      this.#fail(`这里不能落位：${why}`);
+      return false;
+    }
+    if (!placing.confirmed) this.#set({ building: { ...placing, confirmed: true }, notice: null });
+    return true;
+  }
+  /** 收起正在落位的蓝图。计划不受影响。 */
+  cancelBuilding(): void {
+    if (this.#state.building) this.#set({ building: null, notice: null });
+  }
+  /** 确认过的落位，写成 `pokoloom-placement` 文件。没有确认时抛出。 */
+  exportPlacement(): string {
+    const placing = this.#state.building;
+    if (!placing?.confirmed || placing.check.ground === null) {
+      throw new BuildingError("落位还没有确认，不能导出");
+    }
+    const { building, east, south, check } = placing;
+    return writePlacement(building, { east, south, ground: check.ground! });
+  }
+  #placed(building: Building, east: number, south: number, confirmed: boolean): Placing {
+    const frame = this.land!;
+    const { plan } = this.#state;
+    const { min } = plan.bounds;
+    const check = checkPlacement(building, frame.ground, east, south);
+    const column = (c: { east: number; south: number }) => {
+      const at = frame.toEditor(c.east, c.south);
+      return vec(min.x + at.x, 0, min.z + at.z);
+    };
+    const corner = column({ east, south });
+    const start = column(check.start);
+    // 地面没量过时照画出来的地形放，只为看得见；能不能放以检查为准。
+    const level =
+      min.y + (check.ground !== null ? check.ground + frame.lift : plan.terrain.height(start.x - min.x, start.z - min.z));
+    const blocked = check.issues.flatMap((issue) => issue.cells).map((c): Box => {
+      const at = column(c);
+      return { min: vec(at.x, level, at.z), size: vec(1, building.tall, 1) };
+    });
+    return {
+      building,
+      east,
+      south,
+      check,
+      verdict: { state: "unasked" },
+      confirmed,
+      shape: {
+        footprint: { min: vec(corner.x, level, corner.z), size: vec(building.width, building.tall, building.depth) },
+        // 镜头朝南：施工的 x 向西，所以东西方向要翻过来。
+        boxes: building.boxes.map(({ min: b, size }) => ({
+          min: vec(corner.x + building.width - b.x - size.x, level + b.y, corner.z + b.z),
+          size,
+        })),
+        blocked,
+        start: { min: vec(start.x, level, start.z), size: vec(1, 1, 1) },
+        whole: check.issues.some((issue) => issue.cells.length === 0),
+      },
+    };
+  }
+
   visible(piece: Piece): boolean {
     const { view, layer, plan } = this.#state;
     if (view === "all") return true;
@@ -317,6 +562,8 @@ export class EditorSession {
   /** 方向键：有选中物件时移动物件，否则移动光标。 */
   nudge(delta: Vec3): void {
     this.endStroke();
+    const placing = this.#state.building;
+    if (placing) return this.moveBuilding(placing.east + delta.x, placing.south + delta.z);
     const { selection, cursor, plan, layer } = this.#state;
     if (this.#state.tool === "select" && selection.size > 0) {
       this.#replaceSelection(this.#moved(delta));
@@ -473,6 +720,7 @@ export class EditorSession {
         if (change) this.#changed(change, wasDirty);
       }
     } else if (corner || grab) this.#set({ corner: null, grab: null });
+    else if (this.#state.building) this.cancelBuilding();
     else if (selection.size > 0 || notice) this.#set({ selection: new Set(), notice: null });
     else this.leavePlot();
   }
@@ -538,6 +786,7 @@ export class EditorSession {
 
   undo(): void {
     this.endStroke();
+    if (this.#refuseHistory()) return;
     const { plan, dirty } = this.#state;
     const change = plan.undo();
     if (change) return this.#changed(change);
@@ -548,6 +797,7 @@ export class EditorSession {
   }
   redo(): void {
     this.endStroke();
+    if (this.#refuseHistory()) return;
     const { plan, dirty } = this.#state;
     const change = plan.redo();
     if (change) return this.#changed(change);
@@ -555,6 +805,16 @@ export class EditorSession {
     if (!next) return;
     this.#before.push({ plan, dirty });
     this.#swap(next.plan, next.dirty);
+  }
+
+  /**
+   * 整栋落位不进撤销记录。落位时按撤销，本意多半是撤回刚才那一下挪动，真撤的话动的却是底下
+   * 规划里的方块，所以这时不撤，并说明。
+   */
+  #refuseHistory(): boolean {
+    if (!this.#state.building) return false;
+    this.#fail("整栋落位时不能撤销或重做规划里的改动：落位本身不在撤销记录里。先确认或取消落位");
+    return true;
   }
 
   /** 换成另一份计划。原计划可用撤销找回。 */
@@ -686,6 +946,7 @@ export class EditorSession {
       corner: null,
       grab: null,
       notice: null,
+      building: null,
     });
     for (const listener of this.#planListeners) listener(null);
   }
@@ -729,7 +990,8 @@ export class EditorSession {
 
   #buildPreview(s: SessionState): Preview | null {
     const { plan, plot, tool, cursor, face, corner, grab, rotation } = s;
-    if (!cursor || !plot) return null;
+    // 整栋落位时左键拖的是那栋建筑，不预览别的。
+    if (!cursor || !plot || s.building) return null;
     if (tool === "erase") {
       const piece = plan.pieceAt(cursor);
       if (!piece) return null;

@@ -33,6 +33,8 @@ export class Overlay {
   readonly #allowed: Batch;
   readonly #refused: Batch;
   readonly #hinted: Batch;
+  /** 整栋落位的那栋建筑，用计划的颜色铺得实一些，远看也认得出轮廓。 */
+  readonly #mass: Batch;
   /** 按层放置时从预览垂到地面的光柱，看得出悬在哪里、有多高。 */
   readonly #beam: Batch;
   readonly #arrow: Mesh<BufferGeometry, MeshBasicMaterial>;
@@ -46,6 +48,7 @@ export class Overlay {
     this.#allowed = this.#marker({ color: MARK.ok, fill: 0.12 }, 6);
     this.#refused = this.#marker({ color: MARK.danger, fill: 0.26, hatch: true }, 7);
     this.#hinted = this.#marker({ color: MARK.ok, fill: 0.16 }, 5);
+    this.#mass = this.#marker({ color: MARK.plan, fill: 0.55 }, 5);
     this.#beam = this.#marker({ color: MARK.ok, fill: 0.2 }, 4);
     this.#arrow = new Mesh(
       this.#keep(new BufferGeometry()),
@@ -64,11 +67,19 @@ export class Overlay {
   update(state: SessionState): void {
     const { preview, plan, cursor, tool, corner, selection, placeableId, snap } = state;
     const origin = plan.bounds.min;
-    for (const batch of [this.#allowed, this.#refused, this.#hinted, this.#beam]) batch.clear();
+    for (const batch of [this.#allowed, this.#refused, this.#hinted, this.#beam, this.#mass]) batch.clear();
     this.#arrow.visible = false;
     const mark = (batch: Batch, boxes: readonly Box[]) =>
       boxes.forEach((box, i) => batch.add(i, boxMatrix(box, origin, SCRATCH), WHITE));
 
+    if (state.building) {
+      // 整栋落位：整栋的轮廓、出发格，出问题的各列用红色斜线标出。
+      const { boxes, blocked, start, whole } = state.building.shape;
+      this.#clearGhosts();
+      mark(whole ? this.#refused : this.#mass, boxes);
+      if (!whole) mark(this.#refused, blocked);
+      return mark(this.#allowed, [start]);
+    }
     if (!preview) {
       this.#clearGhosts();
       const piece = tool === "select" && cursor ? plan.pieceAt(cursor) : null;
@@ -117,7 +128,7 @@ export class Overlay {
   dispose(): void {
     this.#disposeGhosts();
     const { frames } = this;
-    for (const batch of [frames, this.#allowed, this.#refused, this.#hinted, this.#beam]) batch.dispose();
+    for (const batch of [frames, this.#allowed, this.#refused, this.#hinted, this.#beam, this.#mass]) batch.dispose();
     for (const o of this.#owned) o.dispose();
   }
 

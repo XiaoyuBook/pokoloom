@@ -1,4 +1,8 @@
 //! 本地像素标定；几何来自推演，匹配和占用只来自画面。
+//!
+//! 按施工模式分开：飘浮搭建只用 `latency_ms`，放置前后的判据在 [`crate::wire`]，不需要像素标定；
+//! 正常形态用 `normal_front`、`front_offsets`、`normal_under`；飘浮拆除仍用旧的 `float`。
+//! 没量过的视角不写，对应的命令拒绝启动。
 use crate::{
     air::{self, Hang},
     plan::Cell,
@@ -11,11 +15,28 @@ type Color = [u8; 3];
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TargetCalib {
-    pub normal_front: View,
-    pub front_offsets: [Point; 4],
-    pub normal_under: View,
-    pub float: View,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal_front: Option<View>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub front_offsets: Option<[Point; 4]>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub normal_under: Option<View>,
+    /// 只剩飘浮拆除在用；飘浮搭建不读。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub float: Option<View>,
     pub latency_ms: u64,
+}
+/// 一条命令要用到哪些标定。
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum Need {
+    /// 只检查写了的部分。
+    Written,
+    /// 正常形态的搭建与拆除。
+    Normal,
+    /// 飘浮搭建。
+    FlyBuild,
+    /// 飘浮拆除，或先搭后拆。
+    FlyRemove,
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -62,32 +83,63 @@ fn pixel(s: &Shot, [x, y]: Point) -> Result<Color, String> {
     Ok(s.rgb(x, y))
 }
 impl TargetCalib {
-    pub fn validate(&self) -> Result<(), String> {
-        self.normal_front.validate()?;
-        for (i, &p) in self.front_offsets.iter().enumerate() {
-            if p.iter().any(|c| !(-1920..=1920).contains(c))
-                || self.front_offsets[..i]
-                    .iter()
-                    .any(|&q| dist(p, q) <= 2 * self.normal_front.tolerance + 8)
-            {
-                return Err("朝向标定不可区分".into());
-            }
-        }
+    fn front(&self) -> Result<(&View, &[Point; 4]), String> {
+        self.normal_front
+            .as_ref()
+            .zip(self.front_offsets.as_ref())
+            .ok_or_else(|| "正常形态的前方视角未标定".into())
+    }
+    fn under(&self) -> Result<&View, String> {
+        self.normal_under
+            .as_ref()
+            .ok_or_else(|| "正常形态的脚下视角未标定".into())
+    }
+    fn legacy_float(&self) -> Result<&View, String> {
+        self.float
+            .as_ref()
+            .ok_or_else(|| "飘浮拆除的 float 视角未标定".into())
+    }
+    /// 写了的部分须格式有效；`need` 要用到的部分须写了。没量过的视角不写，不要照抄别处的数值。
+    pub fn validate(&self, need: Need) -> Result<(), String> {
         if !(300..=1500).contains(&self.latency_ms) {
             return Err("采集延迟须在 300..1500 ms".into());
         }
-        for v in [&self.normal_front, &self.normal_under, &self.float] {
+        if self.normal_front.is_some() != self.front_offsets.is_some() {
+            return Err("normal_front 与 front_offsets 须一起标定".into());
+        }
+        if let Some((front, offsets)) = self.normal_front.as_ref().zip(self.front_offsets) {
+            front.validate()?;
+            for (i, &p) in offsets.iter().enumerate() {
+                if p.iter().any(|c| !(-1920..=1920).contains(c))
+                    || offsets[..i]
+                        .iter()
+                        .any(|&q| dist(p, q) <= 2 * front.tolerance + 8)
+                {
+                    return Err("朝向标定不可区分".into());
+                }
+            }
+        }
+        for v in [&self.normal_under, &self.float].into_iter().flatten() {
             v.validate()?;
         }
-        Ok(())
+        match need {
+            Need::Normal if self.normal_front.is_none() || self.normal_under.is_none() => Err(
+                "正常形态的视角未标定（normal_front、front_offsets、normal_under），正常形态的施工命令不能启动"
+                    .into(),
+            ),
+            Need::FlyRemove if self.float.is_none() => Err(
+                "飘浮拆除仍用旧的 float 像素标定，未标定时飘浮拆除和先搭后拆不能启动".into(),
+            ),
+            _ => Ok(()),
+        }
     }
     pub fn probe(&self, s: &Shot, name: &str) -> Result<(), String> {
-        self.validate()?;
+        self.validate(Need::Written)?;
         let (v, p) = match name {
-            "normal-front" => (&self.normal_front, [0, 0]),
-            "normal-under" => (&self.normal_under, [0, 0]),
-            "float" => (
-                &self.float,
+            "normal-front" => (self.front()?.0, [0, 0]),
+            "normal-under" => (self.under()?, [0, 0]),
+            "float-legacy" => (
+                self.legacy_float()?,
                 air::project(
                     s.floater().ok_or("角色不明")?,
                     Cell { x: 0, y: 0, z: 0 },
@@ -107,14 +159,14 @@ impl TargetCalib {
         Ok(())
     }
     pub(crate) fn clear_ground(&self, s: &Shot) -> bool {
-        let v = &self.normal_under;
-        v.state(s, v.origin) == Ok(false)
+        self.under()
+            .is_ok_and(|v| v.state(s, v.origin) == Ok(false))
     }
     pub(crate) fn observe(&self, s: &Shot, a: &Aim, after: bool) -> Result<Vec<Color>, String> {
         let v = match a.pose {
-            Pose::Front(_) => &self.normal_front,
-            Pose::Under => &self.normal_under,
-            Pose::Float(..) => &self.float,
+            Pose::Front(_) => self.front()?.0,
+            Pose::Under => self.under()?,
+            Pose::Float(..) => self.legacy_float()?,
         };
         let shift = if !after {
             [0, 0]
@@ -128,7 +180,7 @@ impl TargetCalib {
             let p = match a.pose {
                 Pose::Float(at, h) => air::project(s.floater().ok_or("角色被遮挡")?, at, h, c)
                     .ok_or("层高投影失败")?,
-                Pose::Front(d) => self.front_offsets[d as usize],
+                Pose::Front(d) => self.front()?.1[d as usize],
                 _ => [0, 0],
             };
             let p = plus(plus(p, v.origin), shift);
@@ -147,7 +199,7 @@ impl TargetCalib {
             return Err("没有目标".into());
         }
         if !after && let Pose::Front(d) = a.pose {
-            for (i, &offset) in self.front_offsets.iter().enumerate() {
+            for (i, &offset) in self.front()?.1.iter().enumerate() {
                 if i != d as usize {
                     v.preview(s, plus(v.origin, offset), false)?;
                 }

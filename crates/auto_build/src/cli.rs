@@ -64,7 +64,10 @@ fn devices(
     result
 }
 
-// 可控的业务停机只允许尝试落地，不能豁免落地、急停和归中检查。
+// 停机都先尝试落地：悬在空中会一直掉能量。落地的每一步都看画面（认得出飘浮才收起方块、
+// 看到确认框才确认），串口或视频出了故障时第一步就过不去，不会盲按。两种情形不落地：外部
+// 急停；不能确知角色脚下是空的（按账有方块，或平移对不上而附近有方块，落下去会掉在建筑上）。
+// 落地不豁免急停和归中检查，也不改变“能不能记断点续做”的判断（仍只看是否可控停机）。
 pub(crate) fn finish_site(
     mut site: Site,
     fly: bool,
@@ -74,9 +77,11 @@ pub(crate) fn finish_site(
 ) -> Result<(), String> {
     let land = if !fly {
         Ok(())
-    } else if !interrupt.is_raised() && (work.is_ok() || site.controlled) {
+    } else if !interrupt.is_raised() && (work.is_ok() || site.controlled || site.open) {
         site.land()
             .map_err(|e| format!("{e}，未确认解除变身，请人工复核"))
+    } else if !interrupt.is_raised() {
+        Err("脚下有方块或说不准，没有自动落地；若仍悬在空中会一直掉能量：未确认解除变身，请人工复核".into())
     } else {
         Err("未确认解除变身，请人工复核".into())
     };
@@ -119,16 +124,19 @@ pub(crate) fn finish_site(
 use crate::{
     air::{self, Hang, Relief, Size, Sky},
     field::{Field, Laid},
+    placed,
     plan::{Cell, Column, Step, Structure, World},
     pouch::enough,
+    quote,
     run::{
         STACK, TEXT_CRUSH, TEXT_IDLE,
         fly::{TEXT_BREAK, TEXT_FLOAT, TEXT_HUMAN},
         load_memory, store_memory,
     },
-    sight::{SLOTS, Shot},
+    sight::{SLOTS, Shot, TEXT_PLACE, TEXT_REPLACE},
+    target::Need,
 };
-use loom_core::blueprint::Blueprint;
+use island_map::{BaseIsland, Island, IslandMap};
 use std::{collections::BTreeSet, process::ExitCode, sync::Arc};
 
 const HELP: &str = "\
@@ -139,14 +147,36 @@ const HELP: &str = "\
   pokoloom-build learn    ... --as human|size1|size4|size9
                           （human：正常形态、空手、能力为电磁飘浮；
                             sizeN：飘浮持方块，提示行显示一次放 N 块）
+  pokoloom-build learn    ... --as place_mode|replace_mode
+                          （飘浮持方块并按住 ZL 时的提示行：普通放置、替换模式各一张，
+                            两张都学过且分得开，fly-* 才能启动）
+  pokoloom-build learn    ... --as land_dialog
+                          （解除变身确认框，选中“是”；只取底部提问的那行字，旧版样本须重学）
   pokoloom-build probe    --memory <文件> --image <1080p 截图> [--slot n]
+  pokoloom-build probe    ... --view float [--before <放置前截图>]
+                          （离线回放飘浮放置的判据：只给 --image 看预览是否落在正前方一格；
+                            另给 --before 时再看 --image 上该格是否出现了方块。悬在高处、
+                            四周已有方块时另给 --start x,z（角色所在格）、--level 层、
+                            --preview-up 0|1（目标比角色高几层）、--have 文件）
+  pokoloom-build probe    ... --view bearing
+                          （只量镜头相对格子的偏航，并报耗时）
   pokoloom-build build    <实机参数>
   pokoloom-build demolish <实机参数> --allow-demolish [--at x,z]
   pokoloom-build cycle    <实机参数> --allow-demolish [--at x,z]
                           （正常拆除 --at 只断言搭完终点，不改变路线或续做站位）
   pokoloom-build fly-plan --blueprint <文件> [--steps] [现场参数]
+  pokoloom-build place    --placement <落位文件> --island <岛模型> [--steps] [--out <目录>]
+                          （岛编辑器导出的整栋落位：换算成场地与 --at 并给出同样的计划；
+                            --out 写出 blueprint.json 与 field.json。只做计算，不连设备）
   pokoloom-build fly-build | fly-demolish | fly-cycle <实机参数> [现场参数]
-                          （用电磁飘浮施工；后两个须加 --allow-demolish）
+                          （用电磁飘浮施工；后两个须加 --allow-demolish。搭建一次只放一块；
+                            每次放置前量镜头偏航，偏了只推右摇杆左右转正，转不正就停；
+                            放置前点十字键把预览调高一层、再调回来核对，没过就松开重看，
+                            最多三回；按下放置键之后对不上就停，绝不补按。每块的核对约
+                            1.8 秒加两倍采集延迟。起飞前角色打瞌睡会轻推左摇杆叫醒。
+                            停机时确知脚下空旷才自动落地）
+
+连真机的命令须用发布版（cargo build --release）：调试版认画面太慢，打开设备前就拒绝。
 
 实机参数：--blueprint <文件> --port <串口> --memory <文件> --out <记录目录>
           （串口写 <串口> 连 TwinJoy，写 easycon:<串口> 连伊机控）
@@ -155,7 +185,8 @@ const HELP: &str = "\
           [--device <采集设备>] [--start x,z] [--from-step n]
           [--to-step n]（只做到第 n 步之前，用于分段核对）
           [--video <文件.avi>]（边施工边录像，720p、每秒 10 帧）
-现场参数：[--start x,z]（出发格，须在建筑外，以建筑近侧左角为 0,0）
+现场参数：[--start x,z]（出发格，以建筑近侧左角为 0,0。搭建时可以在建筑范围里，续搭时
+          也可以站在 --have 报上的方块顶上；收工一定回到空地。拆除须在建筑外）
           [--field <文件> --at x,z]（量好的场地，和建筑近侧左角所在的格；此时 --start
           必填，--start 与 --avoid 都用场地坐标。障碍和没量过的格子不会飞进去）
           [--avoid \"x,z;x,z\"]（有草丛或家具、不能低飞的格）
@@ -174,7 +205,9 @@ const HELP: &str = "\
 拆除/续做：--record <job.jsonl> --confirm-site-reviewed；拆除另需 --allow-demolish。
 显式 --to-step 只执行当前阶段 [from,to)，--from-step 必须匹配记录。
 开工前 learn --image <图> --slot n --count n，独立学齐 0..9；learn --target-calib <文件>；
---as land_dialog|break_hand|break_empty；probe --view normal-front|normal-under|float。
+--as land_dialog|break_hand|break_empty；probe --view normal-front|normal-under|float-legacy。
+标定文件只有 latency_ms 必填：fly-build 不需要任何准星像素；正常形态的 build/demolish/cycle
+须有 normal_front、front_offsets、normal_under，fly-demolish/fly-cycle 须有 float，缺了拒绝启动。
 飘浮默认恢复正常形态（--land 兼容）；急停时只松键归中，须人工复核。
 ";
 
@@ -240,16 +273,60 @@ fn structure_from(args: &Args, start: Option<Column>) -> Result<Structure, Strin
 fn blueprint_cells(args: &Args) -> Result<BTreeSet<Cell>, String> {
     let text = std::fs::read_to_string(args.need("--blueprint")?)
         .map_err(|e| format!("蓝图不可读：{e}"))?;
-    let blueprint = Blueprint::from_json_str(&text).map_err(|e| format!("蓝图无效：{e:?}"))?;
-    let d = &blueprint.bounds.size;
-    if d.width_x > 128
-        || d.height_y > 64
-        || d.depth_z > 128
-        || u64::from(d.width_x) * u64::from(d.height_y) * u64::from(d.depth_z) > 16384
-    {
-        return Err("蓝图超出施工预算".into());
+    quote::building(&text).map(|b| b.structure.cells().clone())
+}
+
+/// `fly-plan` 与 `place` 打印同样的几行。用时只算按键和飞行本身，每次放置前后的核对另算，
+/// 上限见 `run::proof_ms`。拆除排不出时只说明原因：续搭时出发格可以在方块顶上，拆除不行。
+fn print_quote(
+    phases: [(&str, &Sky, Result<&quote::Phase, String>); 2],
+    steps: bool,
+) -> Result<(), String> {
+    for (name, ground, phase) in phases {
+        let phase = match phase {
+            Ok(phase) => phase,
+            Err(why) => {
+                println!("{name}：{why}");
+                continue;
+            }
+        };
+        println!("{}", phase.figures().line(name));
+        let stamps = phase
+            .steps
+            .iter()
+            .filter(|s| matches!(s, air::Fly::Stamp(..)))
+            .count();
+        if stamps > 0 {
+            println!("其中 {stamps} 次放置另须核对，每次约 1.8 秒加两倍采集延迟，没有算进用时");
+        }
+        println!("其中 {} 步停在被方块挡住的地方", phase.blind);
+        if steps {
+            let mut now = ground.clone();
+            for (i, step) in phase.steps.iter().enumerate() {
+                now.apply(*step)?;
+                let dark = if air::hidden(&now.blocks, now.at) {
+                    " 被挡"
+                } else {
+                    ""
+                };
+                println!("{i} {step:?} @{},{},{}{dark}", now.at.x, now.at.y, now.at.z);
+            }
+        }
     }
-    Structure::cells_of(&blueprint).map_err(|e| e.to_string())
+    Ok(())
+}
+
+/// 搭、拆各自从什么现场开始推演。
+fn grounds(cells: &Cells, have: &Cells, fixed: &Cells, start: Column) -> [Sky; 2] {
+    let at = Cell {
+        x: start.0,
+        y: 0,
+        z: start.1,
+    };
+    [
+        Sky::new(have.clone(), fixed.clone(), air::perch(have, start)),
+        Sky::new(cells.clone(), fixed.clone(), at).under(),
+    ]
 }
 
 /// `--avoid x,z;x,z`：场地上不能碰的东西，如花草树苗，贴地时绕开。
@@ -267,6 +344,11 @@ fn fixed(args: &Args) -> Result<BTreeSet<Cell>, String> {
         })
         .collect::<Option<_>>()
         .ok_or_else(|| "--avoid 应为 x,z;x,z".into())
+}
+
+/// 飘浮不走步行的顺序，各层不必连成一片；出发格与能否搭通由飘浮规划检查。
+fn floating(args: &Args) -> Result<Structure, String> {
+    Structure::floating(blueprint_cells(args)?).map_err(|e| e.to_string())
 }
 
 /// 出发格、禁飞的格子、周围地面的高低（没量过则没有）。
@@ -335,11 +417,153 @@ fn cells_from(args: &Args, name: &str) -> Result<BTreeSet<Cell>, String> {
 }
 
 fn image(args: &Args) -> Result<Shot, String> {
-    let bytes = std::fs::read(args.need("--image")?).map_err(|e| format!("截图不可读：{e}"))?;
+    image_at(args.need("--image")?)
+}
+fn image_at(path: &str) -> Result<Shot, String> {
+    let bytes = std::fs::read(path).map_err(|e| format!("截图不可读：{e}"))?;
     vision_ops::pixel::decode_image(&bytes)
         .ok()
         .and_then(Shot::new)
         .ok_or_else(|| "截图须为完整的 1080p 画面".into())
+}
+
+/// 离线回放镜头偏航的测量：与施工时校正镜头用的是同一个函数。
+/// 采集与回放不知道角色在哪一格；量偏航只看角色身前的几格，填哪一格都一样。
+const HERE: Cell = Cell { x: 0, y: 0, z: 0 };
+fn probe_bearing(shot: &Shot) -> Result<(), String> {
+    let begin = Instant::now();
+    let seen = crate::run::bearing(shot, HERE, Hang::Over);
+    let ms = begin.elapsed().as_millis();
+    match seen {
+        Ok(seen) => println!("镜头偏航 {seen}，耗时 {ms} 毫秒"),
+        Err(e) => println!("量不出镜头偏航：{e}，耗时 {ms} 毫秒"),
+    }
+    Ok(())
+}
+/// 离线回放飘浮放置的判据：`--image` 单独给出时只看放置前；另给 `--before` 时，
+/// 先在 `--before` 上找预览，再看 `--image` 上同一位置是否出现了方块。
+///
+/// 默认按角色位置投影到正前方一格（贴地悬停、周围没有方块）。悬在高处、四周已有方块的画面用
+/// `--start x,z`、`--level 层`、`--preview-up 0|1`、`--have 文件` 照实说明，含义与施工时相同。
+/// `--target-px` 直接指定目标格中心，`--yaw-span` 放宽偏航搜索范围，两者只用于诊断，施工时
+/// 没有对应的开关。
+fn probe_float(args: &Args, shot: &Shot) -> Result<(), String> {
+    use crate::wire::{Span, Stamp, YAW_LIMIT};
+    let mut span = Span::default();
+    if args.flag("--yaw-span") {
+        span.yaw = args.number("--yaw-span")?.min(40) as i32;
+    }
+    if let Some((x, y)) = args.column("--target-px")? {
+        span.anchor = Some([x as f32, y as f32]);
+    }
+    let before = args.get("--before").map(image_at).transpose()?;
+    let first = before.as_ref().unwrap_or(shot);
+    let (x, z) = args.column("--start")?.unwrap_or((0, 0));
+    let number = |name: &str| args.get(name).map_or(Ok(0), |_| args.number(name));
+    let (level, up) = (number("--level")?, number("--preview-up")?);
+    if level > 99 || up > 1 {
+        return Err("--level 至多 99，--preview-up 只能是 0 或 1".into());
+    }
+    let at = Cell {
+        x,
+        y: level as i32,
+        z,
+    };
+    let cells = [Cell {
+        y: at.y + up as i32,
+        z: z + 1,
+        ..at
+    }];
+    let solid = have(args)?;
+    let stamp = Stamp {
+        body: first.floater().ok_or("角色不明")?,
+        at,
+        hang: Hang::Over,
+        cells: &cells,
+        solid: &solid,
+    };
+    println!("角色 {:?}", stamp.body);
+    let begin = Instant::now();
+    let found = stamp.seek(first, &span, None);
+    println!("判据耗时 {} 毫秒", begin.elapsed().as_millis());
+    // 单看一张拿不准的两项（顶面像不像合法预览、邻格另有轮廓），施工时不当场拒绝，而是
+    // 由调高一层前后的对比来定；离线只有一张，说明白即可。
+    let unsure = found.as_ref().ok().and_then(|f| f.clone().sure().err());
+    let fit = found.and_then(crate::wire::Fit::sure);
+    let lines = |r: &crate::wire::Reading| {
+        for (e, line) in r.lines.iter().enumerate() {
+            if let Some((shaped, strength)) = line {
+                let rim = r.rims[e]
+                    .map(|rim| {
+                        format!(
+                            "，{}里侧 {:.0?} 外侧 {:.0?}",
+                            if rim.top { "顶面" } else { "" },
+                            rim.inside,
+                            rim.outside
+                        )
+                    })
+                    .unwrap_or_default();
+                println!(
+                    "  棱 {e}：{} {strength:.1}{rim}",
+                    if *shaped { "成形" } else { "未成形" }
+                );
+            }
+        }
+    };
+    match &fit {
+        Ok(f) => {
+            println!("放置前：预览在目标格（{f}）");
+            lines(&f.cells[0]);
+            if f.yaw.abs() as f32 > YAW_LIMIT {
+                println!(
+                    "  镜头偏航 {}° 超出施工容差 {YAW_LIMIT}°：施工时会在按键前拒绝",
+                    f.yaw
+                );
+            }
+        }
+        Err(e) => {
+            match &unsure {
+                Some(_) => println!(
+                    "放置前：单看这一张拿不准（{e}）；施工时改看把预览调高一层前后的对比，对不上就停"
+                ),
+                None => println!("放置前：拒绝（{e}）"),
+            }
+            // 被拒绝时也把最像的一处各条棱读到了什么打出来，供重新标定。
+            if let Ok(f) = stamp.sketch(first, &span) {
+                println!("最像预览的一处（{f}）：");
+                lines(&f.cells[0]);
+            }
+        }
+    }
+    if before.is_some() {
+        if let Ok(f) = &fit {
+            println!("放置后同一位置的各棱：");
+            lines(&stamp.look(shot, f.pose(), &span)?[0]);
+        }
+        match fit.and_then(|f| {
+            if shot.thumb().shift(&first.thumb()) != Some((0, 0)) {
+                return Err("前后画面背景有位移或不可辨".into());
+            }
+            stamp.landed(&f, first, shot, &span).map(|r| (f, r))
+        }) {
+            Ok((f, r)) => println!(
+                "放置后：目标格出现方块（变了 {:.0}%，参照 {:.0}%，轮廓 {}/{}，成形 {}/{}，强度和 {:.0} → {:.0}{}）",
+                r.changed * 100.0,
+                r.quiet * 100.0,
+                r.edges.traced,
+                r.edges.outline,
+                r.edges.shaped,
+                r.edges.usable,
+                f.total.sum,
+                r.edges.sum,
+                r.doubt.map_or(String::new(), |why| format!(
+                    "；单看这一张还拿不准：{why}，施工时再调高预览对比"
+                ))
+            ),
+            Err(e) => println!("放置后：拒绝（{e}）"),
+        }
+    }
+    Ok(())
 }
 
 fn run(command: &str, args: &Args) -> Result<(), String> {
@@ -371,38 +595,54 @@ fn run(command: &str, args: &Args) -> Result<(), String> {
             Ok(())
         }
         "fly-plan" => {
-            let s = structure_from(args, None)?;
+            let s = floating(args)?;
             let (start, fixed, _) = ground(args, &s)?;
             let have = have(args)?;
-            let build = air::build(&have, s.cells(), &fixed, start)?;
-            let demolish = air::demolish_targets(
-                s.cells(),
-                &s.cells().difference(&have).copied().collect(),
-                &fixed,
-                start,
-            )?;
-            let at = Cell {
-                x: start.0,
-                y: 0,
-                z: start.1,
+            let build = quote::build(s.cells(), &have, &fixed, start)?;
+            let demolish = quote::demolish(s.cells(), &have, &fixed, start);
+            let [up, down] = grounds(s.cells(), &have, &fixed, start);
+            print_quote(
+                [
+                    ("搭建", &up, Ok(&build)),
+                    ("拆除", &down, demolish.as_ref().map_err(Clone::clone)),
+                ],
+                args.flag("--steps"),
+            )
+        }
+        "place" => {
+            let read = |name: &str| {
+                std::fs::read_to_string(args.need(name)?).map_err(|e| format!("{name} 不可读：{e}"))
             };
-            for (name, blocks, steps, hang) in [
-                ("搭建", have, build, Hang::Over),
-                ("拆除", s.cells().clone(), demolish, Hang::Under),
-            ] {
-                let mut sky = Sky::new(blocks, fixed.clone(), at);
-                sky.hang = hang;
-                println!(
-                    "{name}：{} 步，预计 {:.0} 秒",
-                    steps.len(),
-                    air::seconds(&sky, &steps)
-                );
-                if args.flag("--steps") {
-                    for (i, step) in steps.iter().enumerate() {
-                        println!("{i} {step:?}");
-                    }
-                }
+            let placement = placed::Placement::parse(&read("--placement")?)?;
+            let island = Island::new(
+                BaseIsland::default(),
+                IslandMap::from_json(&read("--island")?)?,
+            );
+            let turned = placed::convert(&placement, &island)?;
+            let (at, start) = (turned.at, turned.start);
+            // 规划也通过了才写：被拒的落位不留下任何文件。
+            let quote = placed::quote_of(&placement, &turned)?;
+            if let Some(out) = args.get("--out") {
+                let out = PathBuf::from(out);
+                std::fs::create_dir_all(&out)
+                    .and_then(|()| std::fs::write(out.join("blueprint.json"), &turned.blueprint))
+                    .and_then(|()| std::fs::write(out.join("field.json"), &turned.field))
+                    .map_err(|e| format!("--out 写不进去：{e}"))?;
             }
+            let cells = placement.building().structure.cells();
+            let laid = Field::parse(&turned.field)?.lay(cells, at, start)?;
+            let [up, down] = grounds(cells, &Cells::new(), &laid.fixed, laid.start);
+            print_quote(
+                [
+                    ("搭建", &up, Ok(&quote.build)),
+                    ("拆除", &down, Ok(&quote.demolish)),
+                ],
+                args.flag("--steps"),
+            )?;
+            println!(
+                "等同于 fly-plan --at {},{} --start {},{}",
+                at.0, at.1, start.0, start.1
+            );
             Ok(())
         }
         "learn" => {
@@ -413,7 +653,7 @@ fn run(command: &str, args: &Args) -> Result<(), String> {
                 let t: crate::target::TargetCalib =
                     serde_json::from_slice(&std::fs::read(f).map_err(|e| e.to_string())?)
                         .map_err(|e| e.to_string())?;
-                t.validate()?;
+                t.validate(Need::Written)?;
                 memory.target = Some(t);
                 return store_memory(&path, &memory);
             }
@@ -432,24 +672,21 @@ fn run(command: &str, args: &Args) -> Result<(), String> {
                     memory.learn_ability(TEXT_CRUSH, shot.ability_text())?;
                     memory.learn_text(TEXT_IDLE, shot.hint_text());
                 }
-                Some("land_dialog") => {
-                    if !shot.yes_chosen() {
-                        return Err("请选择是".into());
-                    }
-                    memory.learn_text("land_dialog", shot.dialog());
-                }
+                Some("land_dialog") => memory.learn_land(&shot)?,
                 Some("human") => {
                     memory.learn_ability(TEXT_FLOAT, shot.ability_text())?;
                     memory.learn_text(TEXT_HUMAN, shot.hint_text());
+                }
+                Some(name @ (TEXT_PLACE | TEXT_REPLACE)) => {
+                    memory.learn_mode(name, &shot)?;
                 }
                 Some(name) if TEXT_BREAK.contains(&name) => {
                     memory.learn_text(name, shot.hint_text());
                 }
                 Some(name) => {
-                    let size = Size::ALL
-                        .into_iter()
-                        .find(|s| s.text() == name)
-                        .ok_or("--as 应为 human、size1、size4 或 size9")?;
+                    let size = Size::ALL.into_iter().find(|s| s.text() == name).ok_or(
+                        "--as 应为 human、size1、size4、size9、place_mode 或 replace_mode",
+                    )?;
                     memory.learn_text(size.text(), shot.size_glyph());
                 }
             }
@@ -466,16 +703,19 @@ fn run(command: &str, args: &Args) -> Result<(), String> {
             )?;
             let memory = load_memory(&PathBuf::from(args.need("--memory")?))?;
             let shot = image(args)?;
-            if let Some(v) = args.get("--view") {
-                memory
+            match args.get("--view") {
+                Some("float") => probe_float(args, &shot)?,
+                Some("bearing") => probe_bearing(&shot)?,
+                Some(v) => memory
                     .target
                     .as_ref()
                     .ok_or("无目标标定")?
-                    .probe(&shot, v)?;
+                    .probe(&shot, v)?,
+                None => {}
             }
             let slot = shot.selected_slot();
             println!(
-                "随身栏 {}，选中 {slot:?}，数量 {:?}，手持第 {:?} 格，碎岩 {:?}，飘浮 {:?}，正常形态 {:?}，一次放 {:?}，可操作 {:?}，能量 {}",
+                "随身栏 {}，选中 {slot:?}，数量 {:?}，手持第 {:?} 格，碎岩 {:?}，飘浮 {:?}，正常形态 {:?}，一次放 {:?}，普通放置模式 {}，可操作 {:?}，能量 {}（施工用读数：{}），解除变身确认框 {}",
                 shot.pouch_visible(),
                 memory.read(&shot.count_glyphs(index)),
                 shot.held_slot(0..SLOTS).map(|s| s + 1),
@@ -483,8 +723,12 @@ fn run(command: &str, args: &Args) -> Result<(), String> {
                 memory.is_text(TEXT_FLOAT, &shot.ability_text()),
                 memory.shows(TEXT_HUMAN, &shot.hint_text()),
                 memory.size(&shot),
+                memory.places(&shot),
                 memory.shows(TEXT_IDLE, &shot.hint_text()),
                 shot.energy(),
+                shot.reliable_energy()
+                    .map_or("不可信".into(), |e| e.to_string()),
+                memory.asks_to_land(&shot),
             );
             Ok(())
         }
@@ -527,7 +771,7 @@ fn gate(real: bool, allow: bool, remove: bool) -> Result<(), String> {
 fn parse(command: &str, raw: Vec<String>) -> Result<Args, String> {
     let short = command.strip_prefix("fly-").unwrap_or(command);
     let mut names=match short{
- "plan"=>"--blueprint --start --steps", "learn" if short==command=>"--memory --image --as --slot --count --target-calib", "probe" if short==command=>"--memory --image --slot --view",
+ "plan"=>"--blueprint --start --steps", "place" if short==command=>"--placement --island --steps --out", "learn" if short==command=>"--memory --image --as --slot --count --target-calib", "probe" if short==command=>"--memory --image --slot --view --before --yaw-span --target-px --start --level --preview-up --have",
  "build"|"demolish"|"cycle"=>"--blueprint --start --port --memory --out --stock --slot --device --from-step --to-step --video --record --confirm-site-reviewed --confirm-real-device --allow-demolish --have --avoid --at --land",
  "go" if short==command=>go::OPTIONS, "go-build" if short==command=>go::BUILD_OPTIONS, ""|"help"|"--help"=>"",_=>return Err("未知命令".into())}.to_owned();
     if command.starts_with("fly-") {
@@ -637,6 +881,10 @@ impl Route {
             Self::Fly(w, steps) => {
                 for cut in [from, to] {
                     let sky = Self::prefix(w, steps, cut)?;
+                    // 可以从方块顶上起飞（停机后人工落在那里），但收工一定要落在空地上。
+                    if cut == 0 && sky.perched() {
+                        continue;
+                    }
                     if cut == 0 || cut == steps.len() {
                         sky.regain()?;
                     } else {
@@ -711,7 +959,7 @@ fn on_site(command: &str, args: &Args) -> Result<(), String> {
         remove,
     )?;
     let s = if fly {
-        structure_from(args, None)?
+        floating(args)?
     } else {
         structure(args)?
     };
@@ -785,7 +1033,7 @@ fn on_site(command: &str, args: &Args) -> Result<(), String> {
         y: 0,
         z: start.1,
     };
-    let sky = |blocks: Cells| {
+    let sky = |blocks: Cells, at: Cell| {
         let mut w = Sky::new(blocks, fixed.clone(), at);
         w.relief = relief.clone();
         w
@@ -796,7 +1044,7 @@ fn on_site(command: &str, args: &Args) -> Result<(), String> {
         }
         if fly {
             Ok(Route::Fly(
-                sky(existing.clone()),
+                sky(existing.clone(), air::perch(existing, start)),
                 air::build(existing, b, &fixed, start)?,
             ))
         } else {
@@ -812,7 +1060,7 @@ fn on_site(command: &str, args: &Args) -> Result<(), String> {
         }
         if fly {
             Ok(Route::Fly(
-                sky(b.clone()).protect(targets).under(),
+                sky(b.clone(), at).protect(targets).under(),
                 air::demolish_targets(b, targets, &fixed, start)?,
             ))
         } else {
@@ -921,6 +1169,8 @@ fn on_site(command: &str, args: &Args) -> Result<(), String> {
         }
     }
     memory.validate(fly, remove)?;
+    // 调试版在写下任何文件之前拒绝：留下一个空的作业文件，换发布版再用同一个目录就起不来。
+    crate::rig::release_only(crate::rig::SLOW_BUILD)?;
     std::fs::create_dir_all(&out).map_err(|e| e.to_string())?;
     let fresh = if record.is_none() {
         Some(Record::new_file(&out.join("job.jsonl"))?)
@@ -971,6 +1221,8 @@ fn on_site(command: &str, args: &Args) -> Result<(), String> {
             return Err("未确认可操作状态".into());
         }
         if fly {
+            site.perched =
+                !doing_down && from == 0 && matches!(&build, Route::Fly(sky, _) if sky.perched());
             site.flight_budget(4000, true)?;
             site.pitch(500)?;
             site.take_off()?;
@@ -1023,13 +1275,22 @@ fn on_site(command: &str, args: &Args) -> Result<(), String> {
     })
 }
 #[derive(Debug)]
-enum Op {
+pub(crate) enum Op {
     Pitch(u64),
     Wait(u64),
     Shot,
+    Hold(u64),
     Move(crate::plan::Dir),
     Lift(i64),
+    Yaw,
+    Aim,
+    /// 把镜头故意转偏这么多毫秒：正数向右推右摇杆，负数向左。
+    Turn(i64),
+    /// 按住 ZL，把预览调高一层再调回来，各拍一张。
+    Peek,
 }
+/// `turn` 一次最少、最多推多少毫秒。偏航闭环只校正 35° 以内的偏航，转偏这么多够试了。
+const TURN_MS: std::ops::RangeInclusive<u64> = 20..=600;
 fn calibration_op(fly: bool, s: &str) -> Result<Op, String> {
     let (op, arg) = s.split_once(':').unwrap_or((s, ""));
     let ms = || {
@@ -1043,6 +1304,25 @@ fn calibration_op(fly: bool, s: &str) -> Result<Op, String> {
         "wait" => Op::Wait(ms()?),
         "pitch" => Op::Pitch(ms()?),
         "shot" if arg.chars().all(|c| c.is_alphanumeric() || c == '-') => Op::Shot,
+        // 只按 ZL：手持方块时显示放置模式提示，不放置也不拆除。
+        "hold" if fly => Op::Hold(
+            ms().ok()
+                .filter(|&n| n >= 600)
+                .ok_or("hold 须为 600..=3000")?,
+        ),
+        // 只量镜头偏航，什么键都不按。
+        "yaw" if fly && arg.is_empty() => Op::Yaw,
+        // 只推右摇杆的左右把镜头转正，每推一次都回报量到的偏航。
+        "aim" if fly && arg.is_empty() => Op::Aim,
+        // 只供采集：把镜头故意转偏，好验证 `aim` 的推杆分支。只推右摇杆的左右，时长限死。
+        "turn" if fly => Op::Turn(
+            arg.parse::<i64>()
+                .ok()
+                .filter(|n| TURN_MS.contains(&n.unsigned_abs()))
+                .ok_or("turn 须为 ±20..=±600：正数向右推，负数向左推")?,
+        ),
+        // 只供采集：按住 ZL，点十字键的上、下各一次，各拍一张。不放置、不拆除、不切换模式。
+        "peek" if fly && arg.is_empty() => Op::Peek,
         "rise" if fly => Op::Lift(ms()? as i64),
         "sink" if fly => Op::Lift(-(ms()? as i64)),
         "left" | "right" | "away" | "toward" if fly && arg.is_empty() => Op::Move(match op {
@@ -1102,8 +1382,10 @@ pub fn calibrate(fly: bool, args: Vec<String>) -> Result<(), String> {
     }
     let memory = load_memory(std::path::Path::new(path))?;
     if fly {
-        memory.validate(true, false)?;
+        // 只拍照、不施工：不要求准星标定，起飞、库存与落地的确认照旧。
+        memory.validate_capture()?;
     }
+    crate::rig::release_only(crate::rig::SLOW_BUILD)?;
     devices(
         Setup {
             port,
@@ -1115,47 +1397,76 @@ pub fn calibrate(fly: bool, args: Vec<String>) -> Result<(), String> {
             memory,
             fly,
         },
-        |s| {
-            if fly {
-                s.check_stock()?;
-                s.flight_budget(4000, true)?;
-                s.pitch(500)?;
-                s.take_off()?;
-            }
-            let mut at_origin = true;
-            for (i, op) in ops.iter().enumerate() {
-                // 标定操作最长 3 秒；离开起飞点后没有 Sky 证明当前位置可降落。
-                if fly {
-                    s.flight_budget(8500, at_origin)?;
-                }
-                match op {
-                    Op::Shot => (),
-                    Op::Move(d) => {
-                        s.glide(*d)?;
-                        at_origin = false;
-                    }
-                    Op::Lift(n) => {
-                        s.lift(*n)?;
-                    }
-                    Op::Pitch(n) => s.pitch(*n)?,
-                    Op::Wait(ms) => {
-                        let start = Instant::now();
-                        while start.elapsed() < Duration::from_millis(*ms) {
-                            s.pad.check()?;
-                            let (t, shot) = s.eye.now()?;
-                            println!(
-                                "{t} 数量 {:?}，手持 {}",
-                                s.memory.read(&shot.count_glyphs(slot)),
-                                shot.slot_lit(slot)
-                            );
-                        }
-                    }
-                }
-                s.shoot(&format!("sample-{i}"))?;
-            }
-            Ok(())
-        },
+        |s| capture(s, fly, slot, &ops),
     )
+}
+/// `hover`、`trace` 连上设备之后做的事：飘浮采集先起飞，再依次做各项采集操作。
+///
+/// 飘浮采集不管在哪一步出了错，收尾时都要落地：角色留在空中会一直耗能量。采集不施工、
+/// 没有待确认的放置，落地的每一下按键之前又都先看画面（界面不明、确认框不对就不按），
+/// 所以出错后落地并不比正常做完后落地多冒什么险。串口已经停了就不再发任何键。
+pub(crate) fn capture(s: &mut Site, fly: bool, slot: u32, ops: &[Op]) -> Result<(), String> {
+    let done = samples(s, fly, slot, ops);
+    if fly && done.is_err() && s.pad.check().is_ok() {
+        s.controlled = true;
+    }
+    done
+}
+
+fn samples(s: &mut Site, fly: bool, slot: u32, ops: &[Op]) -> Result<(), String> {
+    if fly {
+        s.check_stock()?;
+        s.flight_budget(4000, true)?;
+        s.pitch(500)?;
+        s.take_off()?;
+    }
+    let mut at_origin = true;
+    for (i, op) in ops.iter().enumerate() {
+        // 标定操作最长 3 秒；离开起飞点后没有 Sky 证明当前位置可降落。
+        if fly {
+            s.flight_budget(8500, at_origin)?;
+        }
+        match op {
+            Op::Shot => (),
+            Op::Move(d) => {
+                s.glide(*d)?;
+                at_origin = false;
+            }
+            Op::Lift(n) => {
+                s.lift(*n)?;
+            }
+            Op::Pitch(n) => s.pitch(*n)?,
+            Op::Yaw => match s.camera_yaw(HERE, Hang::Over)? {
+                Ok(yaw) => println!("镜头偏航 {yaw:+.1}°"),
+                Err(why) => println!("{why}"),
+            },
+            // 转不正时这里报错，`capture` 一律落地收尾，与 `at_origin` 无关；它只管能量预留。
+            Op::Aim => println!("{}", s.square_camera(HERE, Hang::Over, at_origin)?),
+            Op::Turn(ms) => s.skew(*ms)?,
+            Op::Hold(ms) => {
+                s.hold_shot(*ms, &format!("sample-{i}"))?;
+                continue;
+            }
+            Op::Peek => {
+                println!("{}", s.peek(HERE, Hang::Over, &format!("sample-{i}"))?);
+                continue;
+            }
+            Op::Wait(ms) => {
+                let start = Instant::now();
+                while start.elapsed() < Duration::from_millis(*ms) {
+                    s.pad.check()?;
+                    let (t, shot) = s.eye.now()?;
+                    println!(
+                        "{t} 数量 {:?}，手持 {}",
+                        s.memory.read(&shot.count_glyphs(slot)),
+                        shot.slot_lit(slot)
+                    );
+                }
+            }
+        }
+        s.shoot(&format!("sample-{i}"))?;
+    }
+    Ok(())
 }
 #[cfg(test)]
 mod repair;
@@ -1184,9 +1495,53 @@ mod tests {
                 "play:Y:300",
                 "play:Y:300+Y:300",
                 "rise:0",
+                "ZL:800",
+                "hold",
+                "hold:599",
+                "hold:3001",
+                "hold:800+A:80",
+                "turn",
+                "turn:0",
+                "turn:19",
+                "turn:-19",
+                "turn:601",
+                "turn:-601",
+                "turn:1.5",
+                "turn:300:300",
+                "turn:300+A:80",
+                "turn:left",
+                "peek:1",
+                "peek:up",
+                "peek+A:80",
             ] {
                 assert!(calibration_op(fly, t).is_err());
             }
+        }
+        // 只按 ZL 的采集只在飘浮采集里有，时长够拍到提示行。
+        assert!(matches!(
+            calibration_op(true, "hold:800"),
+            Ok(Op::Hold(800))
+        ));
+        assert!(calibration_op(false, "hold:800").is_err());
+        // 量偏航、转镜头也只在飘浮采集里有，不带参数。
+        assert!(matches!(calibration_op(true, "yaw"), Ok(Op::Yaw)));
+        assert!(matches!(calibration_op(true, "aim"), Ok(Op::Aim)));
+        for t in ["yaw", "aim"] {
+            assert!(calibration_op(false, t).is_err());
+            assert!(calibration_op(true, &format!("{t}:100")).is_err());
+        }
+        // 把预览调高一层再调回来各拍一张：只在飘浮采集里有，不带参数。
+        assert!(matches!(calibration_op(true, "peek"), Ok(Op::Peek)));
+        assert!(calibration_op(false, "peek").is_err());
+        // 故意把镜头转偏：只在飘浮采集里有，带正负号的毫秒数，范围限死。
+        for (t, ms) in [
+            ("turn:300", 300),
+            ("turn:-300", -300),
+            ("turn:20", 20),
+            ("turn:-600", -600),
+        ] {
+            assert!(matches!(calibration_op(true, t), Ok(Op::Turn(n)) if n == ms));
+            assert!(calibration_op(false, t).is_err());
         }
     }
     #[test]
@@ -1198,6 +1553,11 @@ mod tests {
         ] {
             assert!(parse("cycle", a.into_iter().map(String::from).collect()).is_err());
         }
+        let at = [
+            "--memory", "m", "--image", "i", "--start", "2,0", "--level", "4",
+        ];
+        assert!(parse("probe", at.map(String::from).to_vec()).is_ok());
+        assert!(parse("fly-build", at.map(String::from).to_vec()).is_err());
         assert!(gate(true, false, true).is_err());
         assert!(gate(false, true, true).is_err());
         assert_eq!(slot_index(10, 1), Ok(9));
