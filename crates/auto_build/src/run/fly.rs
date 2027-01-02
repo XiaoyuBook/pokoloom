@@ -81,7 +81,7 @@ const STILL: u64 = 250;
 /// 量出的偏航与角色在画面里的位置（缩略像素）。
 type Gaze = (f32, (i32, i32));
 /// 几张画面都量不出偏航时的报错开头。手里没拿方块、有对话框之类不在此列。
-const BLIND: &str = "量不出镜头偏航";
+pub(super) const BLIND: &str = "量不出镜头偏航";
 
 /// 逐张看偏航读数：凑够 [`READS`] 张停住不动的画面上的读数，取中位数。
 #[derive(Default)]
@@ -822,6 +822,8 @@ impl Site {
         let (mut mark, mut steady) = (after, Steady::default());
         // 头一张找到的立方体在哪一格，后面几张先看那一格，省得每张把几格都找一遍。
         let (mut cell, mut read) = (None, 0);
+        // 读得出、却偏到近 45° 的那一次。
+        let mut askew = None;
         for look in 0..LOOKS {
             if look >= 4 && read == 0 {
                 break;
@@ -836,13 +838,22 @@ impl Site {
                 (cell, read) = (Some(c), read + 1);
                 b.yaw
             });
+            if let Err(why) = &seen
+                && why.contains(wire::NEAR_45)
+            {
+                askew = Some(why.clone());
+            }
             if let Some(yaw) = steady.see(seen, shot.thumb())
                 && let Some(body) = shot.floater()
             {
                 return Ok(Ok((yaw, body)));
             }
         }
-        Ok(Err(format!("{BLIND}：{}", steady.why)))
+        // 看见了、偏得太多，与看不见是两回事：后者可以留给按住 ZL 之后核对，前者必须停。
+        Ok(Err(match askew {
+            Some(why) => format!("镜头{why}"),
+            None => format!("{BLIND}：{}", steady.why),
+        }))
     }
 
     /// 把镜头转到正对格子：量偏航 → 右摇杆左右短推 → 再量，直到不超过 [`AIMED`]。
@@ -902,11 +913,12 @@ impl Site {
         }
         let lag = self.lag();
         self.flight_budget(aim_ms(lag), safe)?;
+        // 推过杆就要重新量到是正的才算转正；最后一推之后量不出来的不算。
+        self.trued = false;
         let turned = self.turn_camera(first, lag, at, hang)?;
         if turned.is_err() {
             self.controlled = safe && !self.job.as_ref().is_some_and(Record::has_pending);
         }
-        self.trued = turned.is_ok();
         turned
     }
 
@@ -993,6 +1005,7 @@ impl Site {
                     && again.abs() <= AIMED
                     && (still.0 - body.0).abs().max((still.1 - body.1).abs()) <= 3
                 {
+                    self.trued = true;
                     return Ok(Ok(format!("{said}，重量 {again:+.1}°；")));
                 }
                 return stop("镜头转得远比预期多");
@@ -1015,6 +1028,7 @@ impl Site {
             }
             (swung, pushed, seen) = (swung + moved, pushed + worth, now);
             if seen.abs() <= AIMED {
+                self.trued = true;
                 return Ok(Ok(said + "；"));
             }
             match rate {

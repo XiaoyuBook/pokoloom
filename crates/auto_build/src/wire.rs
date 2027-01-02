@@ -41,6 +41,8 @@ const TIGHT: f32 = 2.0;
 const SKEW: f32 = 0.36;
 /// 细找时每条棱的强度最多算这么多。
 const CAP: f32 = 30.0;
+/// 偏航读得出、但大到不能认时的说法。调用方凭它与“量不出来”分开：那是看不见，这是看见了不对。
+pub(crate) const NEAR_45: &str = "已接近 45°";
 /// 一个面在画面上至少这么大才算朝向镜头，像素平方（约十几个像素宽）。
 const SLIVER: f32 = 1500.0;
 /// 局部均值的窗口半径：5×5。
@@ -106,6 +108,9 @@ const CLEARLY: f32 = 1.3;
 /// 正面全被身体挡住时，放下之后上面一格变了的，至少是调高预览时的这么多成。实机量到六成以上；
 /// 没放下时那里变了的不超过 3%，所以另要求不少于 [`SCANT`]。
 const HOPPED: f32 = 0.5;
+/// 预览跳到目标格上面时，再往后一格的上面变了的，到不了上面那格的这么多成：实机上预览比模型略大，
+/// 边缘盖过去一点。预览真在后面时两处变得差不多。
+const BEYOND: f32 = 0.6;
 /// 合法预览的顶面是一层浅色的半透明（手持方块的材质色），只会把地面提亮：任何一个通道比
 /// 四周暗了这么多成就不是（红色非法预览会把绿和蓝压下去，深色的方块三个通道都暗）。全按
 /// 比例算，天黑、阴影里整体变暗不影响。实机量到的合法顶面最多暗 3.4%（沙色压在沙色泥路上）。
@@ -1004,7 +1009,7 @@ impl Stamp<'_> {
         }
         if fit.yaw.abs() > TURNED {
             return Err(format!(
-                "偏航 {}° 已接近 45°，分不清格子朝哪边，请人工把镜头对正",
+                "偏航 {}° {NEAR_45}，分不清格子朝哪边，请人工把镜头对正",
                 fit.yaw
             ));
         }
@@ -1809,6 +1814,8 @@ pub(crate) struct Took {
     pub solid: f32,
     /// 单看目标格说不死时：预览跳到新方块顶上，上面一格变了的比例。
     pub hopped: Option<f32>,
+    /// 同时，再往后一格的上面变了的比例：预览落到后面去了才会多。正后方已有方块时不看。
+    pub beyond: Option<f32>,
 }
 
 impl Stamp<'_> {
@@ -2408,6 +2415,7 @@ impl Stamp<'_> {
                 since.stirred * 100.0
             ));
         }
+        let mut beyond = None;
         let hopped = if covered || firm_filled < want || firm_solid < need && !backed {
             // 后面那格的方块也会盖到上面一格的一部分，那里空着时要扣掉。
             let (up, behind) = (Cell { y: t.y + 1, ..t }, Cell { z: t.z + 1, ..t });
@@ -2430,6 +2438,37 @@ impl Stamp<'_> {
                     raised * 100.0
                 ));
             }
+            // 上面一格露出来的部分，再往后一格的上面也盖得到：方块落到后面、预览跳到那一块顶上时
+            // 它照样变了。两者差在更远处那一片，只有预览真在后面时才会变。
+            if !backed {
+                let over = Cell { z: up.z + 1, ..up };
+                let past = firm(self.only(over, &[up, t, behind], pose, span)?);
+                let (seen, past, _) = since.share(&past);
+                if seen < 20 {
+                    // 放得高时那一片整个藏在上面一格背后。反过来只看上面一格里它盖不到的部分：
+                    // 预览在后面的话，这里不会变。
+                    let near = [others, &[over]].concat();
+                    let near = firm(self.only(up, &near, pose, span)?);
+                    let raised = self.compare(first, away, pose, span)?.share(&near).1;
+                    let hopped = since.share(&near).1;
+                    if near.len() < 20 || hopped < SCANT.max(raised * HOPPED) {
+                        return Err(format!(
+                            "目标格的正面看不清，上面一格里只有预览在那里才会变的部分没有变\
+                             （{} 个点里 {:.0}%，调高时 {:.0}%）：方块可能落在了后面",
+                            near.len(),
+                            hopped * 100.0,
+                            raised * 100.0
+                        ));
+                    }
+                } else if past >= STAYED.max(hopped * BEYOND) {
+                    return Err(format!(
+                        "目标格的正面看不清，再往后一格的上面也变了（{seen} 个点里 {:.0}%）：\
+                         方块可能落在了后面",
+                        past * 100.0
+                    ));
+                }
+                beyond = (seen >= 20).then_some(past);
+            }
             Some(hopped)
         } else {
             None
@@ -2438,6 +2477,7 @@ impl Stamp<'_> {
             filled,
             solid,
             hopped,
+            beyond,
         })
     }
 }

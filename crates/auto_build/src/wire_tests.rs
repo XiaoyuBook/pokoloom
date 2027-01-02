@@ -1612,6 +1612,10 @@ fn hovering_two_layers_up_the_layers_we_stamp_are_told() {
         for now in [&here, &scene(vec![]).shot()] {
             assert!(stamp.took(&fit, before, now, &span).is_err(), "第 {y} 层");
         }
+        // 反例：落在后面一格，预览跳到了那一块顶上。
+        let past = vec![block(cell(0, y, 2), CLAY), ghost(cell(0, y + 1, 2), 0.34)];
+        let why = stamp.took(&fit, before, &scene(past).shot(), &span);
+        assert!(why.is_err(), "第 {y} 层: {why:?}");
     }
 }
 
@@ -1802,6 +1806,11 @@ fn a_target_behind_the_body_is_told_by_where_the_preview_went() {
         if !ridge {
             let err = took(&scene(&[block(back, SAND), ghost(t, 0.34)])).unwrap_err();
             assert!(err.contains("没有跳到它上面一格"), "{err}");
+            // 评审必改：落到后面、预览跳到那一块的顶上。从目标格上面看过去也变了。
+            let over = cell(0, 3, 2);
+            let strayed = scene(&[block(back, SAND), ghost(over, 0.34)]);
+            let err = took(&strayed).unwrap_err();
+            assert!(err.contains("再往后"), "{err}");
         }
     }
 }

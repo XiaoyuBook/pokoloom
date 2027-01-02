@@ -31,4 +31,5 @@ pub mod run;
 pub mod sight;
 #[cfg(feature = "device")]
 pub mod target;
+#[cfg(feature = "device")]
 mod wire;

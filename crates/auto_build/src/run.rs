@@ -190,7 +190,8 @@ pub(crate) fn bearing_in(
                     break;
                 }
             }
-            Err(e) if why.is_empty() => why = e,
+            // 看见了却偏得太多的，比看不见要紧。
+            Err(e) if why.is_empty() || e.contains(wire::NEAR_45) => why = e,
             Err(_) => {}
         }
     }
@@ -950,6 +951,10 @@ impl Site {
                 solid,
             };
             let seen = Self::review_pending(&site.memory, slot, s, &stamp, span, first)?;
+            // 棱看不清就量不出偏航。镜头转正过、之后没人动过才可以不量。
+            if seen.0.faint && !site.trued {
+                return Err("预览的棱看不清，量不出偏航，镜头也还没有转正过".into());
+            }
             if site.counts(s)? != site.stacks {
                 return Err("前态库存不符".into());
             }
@@ -1084,8 +1089,9 @@ impl Site {
                         took.filled * 100.0,
                         took.solid * 100.0,
                         took.hopped.map_or(String::new(), |up| format!(
-                            "，正面看不清，预览跳到了上面一格（{:.0}%）",
-                            up * 100.0
+                            "，正面看不清，预览跳到了上面一格（{:.0}%，再往后 {:.0}%）",
+                            up * 100.0,
+                            took.beyond.unwrap_or(0.0) * 100.0
                         ))
                     ),
                 ))

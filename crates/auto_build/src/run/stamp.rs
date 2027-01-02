@@ -534,8 +534,14 @@ fn repair_camera_yaw_is_corrected_before_the_stamp() {
 /// 的镜头却停在十几度开外；现在每一推都等够采集延迟、画面停住再量，延迟长短不影响结果。
 #[test]
 fn repair_camera_is_measured_only_after_the_capture_delay() {
-    for (start, lag) in [(16.0, 900), (-12.0, 1500), (16.0, 300)] {
-        let camera = Camera::new(start, |_| 0.08, lag);
+    // 最后一种要推好几下才转得正：不等延迟就量，读到的全是旧画面，凑不巧。
+    for camera in [
+        Camera::new(16.0, |_| 0.08, 900),
+        Camera::new(-12.0, |_| 0.08, 1500),
+        Camera::new(16.0, |_| 0.08, 300),
+        Camera::real(27.0, 1500),
+    ] {
+        let (start, lag) = (camera.start, camera.lag);
         camera.square(lag, |done, _| {
             done.unwrap_or_else(|e| panic!("{start}° 延迟 {lag}：{e}"));
             let end = camera.yaw(None);
@@ -1055,6 +1061,119 @@ fn repair_high_up_a_hidden_loose_preview_does_not_stop_the_build() {
                 }
             },
         );
+    }
+}
+
+/// 评审必改：屋脊上目标格躲在身后。方块落到后面一格、预览跳到那一块的顶上时，隔着空的目标格
+/// 看过去，目标格和它上面都变了，曾被记成已放。按键前预览在目标格还是已经在后面，都不许确认。
+#[test]
+fn repair_a_block_behind_the_ridge_is_never_booked_as_the_target() {
+    let (at, t) = (cell(0, 2, 0), cell(0, 2, 1));
+    let (back, over) = (cell(0, 2, 2), cell(0, 3, 2));
+    let beside = vec![cell(0, 1, 0), cell(1, 2, 1), cell(0, 1, 2)];
+    let below = vec![
+        cell(0, 1, 0),
+        cell(0, 0, 1),
+        cell(0, 1, 1),
+        cell(0, 0, 2),
+        cell(0, 1, 2),
+    ];
+    for old in [beside, below] {
+        for first in [t, back] {
+            let scene = |more: Vec<(Cell, Voxel)>| Plain {
+                rise: Hang::Over.height(2) + 0.35,
+                voxels: old.iter().map(|&c| block(c, SAND)).chain(more).collect(),
+                ..plain([110.0, 170.0, 82.0])
+            };
+            let before = scene(vec![ghost(first, 0.34)]);
+            let after = Plain {
+                count: 12,
+                ..scene(vec![block(back, SAND), ghost(over, 0.34)])
+            };
+            with_site(world(&before, &after, Hint::Place), |site, board, path| {
+                let existing: Cells = old.iter().copied().collect();
+                job_for(site, path, existing.clone(), t);
+                let sky = Sky::new(existing, Cells::new(), at).aligned();
+                let step = Fly::Stamp(sky.hand.size, sky.hand.tilt, t.y);
+                let done = site.fly("build", sky, &[step], 0).map_err(|h| h.why);
+                let name = format!("{} 块，预览在 {first:?}", old.len());
+                assert!(done.is_err(), "{name}：记成放好了");
+                let job = site.job().unwrap();
+                assert!(job.owned().is_empty(), "{name}");
+                assert_eq!(job.has_pending(), pad(board).1 == 1, "{name}");
+            });
+        }
+    }
+}
+
+/// 评审必改：悬在高处时，镜头偏到 38° 以上读得出却不认，曾与“预览被挡住、量不出”混为一谈而
+/// 放行；按住 ZL 之后棱又看不清，偏航按 0 算，于是朝斜前方那一格按下了放置键。
+///
+/// 一种是本来就偏着，一种是从 34° 校正、头一推转错了方向，还有一种是松开 ZL 时真的看不见
+/// 预览：那时没量过偏航，按住之后也量不出，就不许放。
+#[test]
+fn repair_a_camera_near_45_degrees_up_high_never_presses() {
+    let (at, t) = (cell(0, 2, 0), cell(0, 2, 1));
+    for (start, rate, x, shown) in [
+        (-39.0, 0.0, -1, true),
+        (-43.0, 0.0, -1, true),
+        (39.0, 0.0, 1, true),
+        (34.0, -0.45, 1, true),
+        (-40.0, 0.0, -1, false),
+    ] {
+        let old = [cell(x, 0, 1), cell(x, 1, 1), cell(0, 0, 1), cell(0, 1, 1)];
+        let wrong = cell(x, 2, 1);
+        let camera = Camera::new(start, if rate == 0.0 { |_| 0.0 } else { |_| -0.45 }, 300);
+        let mut drawn = HashMap::<(i32, bool, bool, i32), Arc<Vec<u8>>>::new();
+        let seen = camera.clone();
+        let world = move |board: &SimLink| {
+            let yaw = (seen.yaw(Some(stamp_frame())) * 4.0).round() as i32;
+            let (zl, presses) = pad(board);
+            let up = if zl && presses == 0 {
+                lift(board).clamp(0, 1)
+            } else {
+                0
+            };
+            let draw = || {
+                let more = if presses > 0 {
+                    vec![block(wrong, SAND), ghost(cell(x, 3, 1), 0.34)]
+                } else if zl || shown {
+                    vec![ghost(wrong, 0.34)]
+                } else {
+                    vec![]
+                };
+                Plain {
+                    rise: Hang::Over.height(2),
+                    voxels: old.iter().map(|&c| block(c, SAND)).chain(more).collect(),
+                    yaw: yaw as f32 / 4.0,
+                    count: if presses > 0 { 12 } else { 13 },
+                    ..plain([110.0, 170.0, 82.0])
+                }
+                .lifted(up)
+                .frame(if zl { Hint::Place } else { Hint::Released })
+            };
+            let key = (yaw, zl, presses > 0, up);
+            drawn.entry(key).or_insert_with(draw).clone()
+        };
+        with_site(world, |site, board, path| {
+            site.pad.tell(camera.log.clone());
+            site.memory.target.as_mut().unwrap().latency_ms = 300;
+            let existing = Cells::from(old);
+            job_for(site, path, existing.clone(), t);
+            let sky = Sky::new(existing, Cells::new(), at).aligned();
+            let step = Fly::Stamp(sky.hand.size, sky.hand.tilt, t.y);
+            let done = site.fly("build", sky, &[step], 0).map_err(|h| h.why);
+            let err = done.err().unwrap_or_else(|| panic!("{start}：放下去了"));
+            assert_eq!(pad(board).1, 0, "{start}: {err}");
+            assert!(err.contains("偏航"), "{start}: {err}");
+            // 看得见的当场就停，不留给按住 ZL 之后。
+            if shown && x < 0 {
+                assert!(err.contains(wire::NEAR_45), "{start}: {err}");
+                assert!(!err.contains(crate::run::fly::BLIND), "{start}: {err}");
+            }
+            let job = site.job().unwrap();
+            assert!(!job.has_pending() && job.owned().is_empty(), "{start}");
+        });
     }
 }
 
