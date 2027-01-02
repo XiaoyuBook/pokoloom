@@ -11,7 +11,7 @@ use crate::capture::{self, Capture, SourceGroup, Wanted};
 use crate::close::{CloseGuard, CloseRequest};
 use crate::error_codes::DesktopIssueCode;
 use crate::gamepad::{DeviceKind, Gamepad, Mode, Release, Unreleased, View};
-use crate::island::{IslandOutcome, MyIsland};
+use crate::island::{self, BuildingOutcome, IslandOutcome, MyIsland, PlacementSaved, PlanOutcome};
 use crate::pad::Pad;
 use crate::recent::{Loaded, Pending, Problem, Recent};
 use crate::view::Snapshot;
@@ -358,6 +358,53 @@ impl Shell {
             return Ok(IslandOutcome::Cancelled);
         };
         Ok(lock(&self.island).add(&path))
+    }
+
+    // ---- 整栋落位：只读文件、只做计算，不连任何设备 ----
+
+    /// 选一张要整栋落位的蓝图，先让施工规划看看搭不搭得了。不动当前打开的规划。
+    pub fn open_building(&self, dialogs: &impl Dialogs) -> Result<BuildingOutcome, String> {
+        let path = match self.modal(|| dialogs.pick_json("选择要整栋落位的蓝图")) {
+            Ok(picked) => picked?,
+            Err(code) => {
+                let failure = not_released(code);
+                return Ok(BuildingOutcome::Failed { failure });
+            }
+        };
+        // 找初始位置要规划，可能算上几秒：拿一份复制品去算，不占着岛数据的锁。
+        let mine = lock(&self.island).clone();
+        Ok(path.map_or(BuildingOutcome::Cancelled, |path| mine.building(&path)))
+    }
+    /// 落位放好以后的施工计划。
+    pub fn plan_placement(&self, placement: &str) -> PlanOutcome {
+        // 同上：规划期间别的岛数据读写照常进行。
+        let mine = lock(&self.island).clone();
+        mine.plan(placement)
+    }
+    /// 先核对再选位置：存不了的内容不必让用户白选一次。
+    pub fn save_placement(
+        &self,
+        dialogs: &impl Dialogs,
+        placement: &str,
+    ) -> Result<PlacementSaved, String> {
+        if let Err(detail) = auto_build::placed::Placement::parse(placement) {
+            let failure = Failure {
+                file_name: String::new(),
+                code: island::PLACEMENT_INVALID.to_owned(),
+                detail,
+            };
+            return Ok(PlacementSaved::Failed { failure });
+        }
+        let path = match self.modal(|| dialogs.save_json("导出落位", "落位.json")) {
+            Ok(picked) => picked?,
+            Err(code) => {
+                let failure = not_released(code);
+                return Ok(PlacementSaved::Failed { failure });
+            }
+        };
+        Ok(path.map_or(PlacementSaved::Cancelled, |path| {
+            island::save_placement(&path, placement)
+        }))
     }
 
     // ---- 用户自己的岛数据 ----

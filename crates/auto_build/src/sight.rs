@@ -828,21 +828,8 @@ impl std::fmt::Display for Energy {
     }
 }
 
-/// 背景上一小块从哪里移到了哪里，缩略像素；`sure` 越大越有把握。
-#[derive(Clone, Copy, Debug)]
-pub struct Vote {
-    pub from: (i32, i32),
-    pub to: (i32, i32),
-    pub sure: f32,
-}
-
-/// 看画面哪一侧。
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum Side {
-    Left,
-    Both,
-    Right,
-}
+// 这两个是纯数据，定义在只做推算的 `air` 里：不编进读画面的代码时，规划照样能用。
+pub use crate::air::{Side, Vote};
 
 /// 缩略灰度图。
 #[derive(Clone)]

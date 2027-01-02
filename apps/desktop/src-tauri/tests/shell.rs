@@ -182,7 +182,21 @@ fn every_dialog_waits_for_a_confirmed_release<B: Board>() {
     type Show<B> = fn(&Shell, &FakeDialogs<B>) -> Result<Value, String>;
     let text = fs::read_to_string(repo(BLUEPRINT)).unwrap();
     let folder = tempfile::tempdir().unwrap();
-    let cases: [(Show<B>, PathBuf, &str); 5] = [
+    let cases: [(Show<B>, PathBuf, &str); 7] = [
+        (
+            |shell, d| shell.open_building(d).map(json),
+            repo("examples/blueprint_house_5x5x5.json"),
+            "picked",
+        ),
+        (
+            |shell, d| {
+                let placed =
+                    fs::read_to_string(repo("examples/placement_house_on_test_site.json")).unwrap();
+                shell.save_placement(d, &placed).map(json)
+            },
+            folder.path().join("placement.json"),
+            "saved",
+        ),
         (
             |shell, d| shell.add_island_scan(d).map(json),
             repo("crates/island_map/tests/data/base.json"),
@@ -255,6 +269,10 @@ fn every_dialog_waits_for_a_confirmed_release<B: Board>() {
         fs::read_to_string(folder.path().join("saved.json")).unwrap(),
         text
     );
+    assert_eq!(
+        fs::read_to_string(folder.path().join("placement.json")).unwrap(),
+        fs::read_to_string(repo("examples/placement_house_on_test_site.json")).unwrap()
+    );
 }
 fn json(outcome: impl serde::Serialize) -> Value {
     serde_json::to_value(outcome).unwrap()
@@ -288,6 +306,16 @@ fn automation_occupation_blocks_all_system_dialogs() {
     let pack = shell.open_asset_pack(&dialogs);
     assert_eq!(pack, Err("device_occupied".into()));
     assert!(!dialogs.shown.load(Ordering::SeqCst));
+
+    let building = json(shell.open_building(&dialogs).unwrap());
+    assert_eq!(building["failure"]["code"], "device_occupied");
+    assert!(!dialogs.shown.load(Ordering::SeqCst));
+
+    let placed = fs::read_to_string(repo("examples/placement_house_on_test_site.json")).unwrap();
+    let saved = json(shell.save_placement(&dialogs, &placed).unwrap());
+    assert_eq!(saved["failure"]["code"], "device_occupied");
+    assert!(!dialogs.shown.load(Ordering::SeqCst));
+    assert!(!folder.path().join("saved.json").exists());
 }
 
 /// 换了素材包之后，旧编号读不到新文件夹。
@@ -1951,4 +1979,39 @@ fn main_wires_asset_pack_byte_limit_and_recent_storage() {
         setup_body.contains("app_local_data_dir()") && setup_body.contains(".remember_in("),
         "main() 的 setup 未用 app_local_data_dir 调用 remember_in"
     );
+}
+
+/// 复审必改 3：算计划、找初始位置的时候不占着岛数据的锁，别的岛数据读写照常进行。
+#[test]
+fn planning_does_not_hold_the_island_data_lock() {
+    let rig = Rig::<SimLink>::new();
+    let shell = Arc::new(shell_with(&rig, &bars()));
+    let dir = tempfile::tempdir().unwrap();
+    let data = dir.path().join("data");
+    fs::create_dir_all(&data).unwrap();
+    fs::copy(
+        repo("examples/island_field_test_site.json"),
+        data.join("my-island.json"),
+    )
+    .unwrap();
+    shell.remember_in(Some(data));
+    let placed = fs::read_to_string(repo("examples/placement_house_on_test_site.json")).unwrap();
+    let worker = {
+        let shell = Arc::clone(&shell);
+        thread::spawn(move || {
+            // 连着算几份计划，每一份都要把搭和拆推演一遍。
+            (0..4).all(|_| json(shell.plan_placement(&placed))["status"] == "planned")
+        })
+    };
+    thread::sleep(Duration::from_millis(300));
+    let clock = std::time::Instant::now();
+    let read = json(shell.read_my_island());
+    let waited = clock.elapsed();
+    assert_eq!(read["status"], "loaded");
+    assert!(!worker.is_finished(), "规划应当还在算");
+    assert!(
+        waited < Duration::from_millis(250),
+        "读岛数据等了 {waited:?}"
+    );
+    assert!(worker.join().unwrap());
 }

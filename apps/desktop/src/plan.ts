@@ -29,6 +29,10 @@ export function startEditing({ catalog, blueprint }: EditorSource, land: Field |
 /** 编辑一份已有的规划。它就在现在用的岛上时，带上自己扫描过的现场情况。 */
 export function editPlan(plan: Plan, land: Field | null): EditorState {
   const session = new EditorSession(plan);
-  if (land && plan.terrain === land.terrain) session.setSite(land.site);
+  if (land && plan.terrain === land.terrain) {
+    session.setSite(land.site);
+    // 带着自己核实过的岛数据时，才能整栋落位。
+    session.setLand(land);
+  }
   return { session, blocked: null };
 }

@@ -1,0 +1,15 @@
+{
+  "note": "整栋落位的占地检查。岛是 examples/island_field_test_site.json；house 是 examples/blueprint_house_5x5x5.json，数组是宽、高、深的实心砖块。east、south 是占地最西、最北一格。编辑器（test/placement.test.ts）和施工规划（crates/auto_build/tests/placed.rs）都照这张表核对，两边的结论必须一样。",
+  "cases": [
+    { "name": "示例房子放在手填坐标 --at 0,0 的位置", "blueprint": "house", "east": -11, "south": 46, "ground": 4, "expect": "ok" },
+    { "name": "一块砖放在空地上", "blueprint": [1, 1, 1], "east": -10, "south": 50, "ground": 4, "expect": "ok" },
+    { "name": "占地伸到没量过的格", "blueprint": [2, 1, 1], "east": -17, "south": 54, "ground": 4, "expect": "unknown" },
+    { "name": "房子压到栅栏", "blueprint": "house", "east": -15, "south": 46, "ground": 4, "expect": "occupied" },
+    { "name": "房子压到三叶草", "blueprint": "house", "east": -10, "south": 46, "ground": 4, "expect": "occupied" },
+    { "name": "一块砖放在高一层的地面上", "blueprint": [1, 1, 1], "east": -16, "south": 55, "ground": 4, "expect": "uneven" },
+    { "name": "六层高的柱子超过看清的五层", "blueprint": [1, 6, 1], "east": -10, "south": 50, "ground": 4, "expect": "clearance" },
+    { "name": "整栋在场地以外", "blueprint": [1, 1, 1], "east": 40, "south": 40, "ground": 4, "expect": "no_site" },
+    { "name": "占地跨出场地边缘", "blueprint": [3, 1, 1], "east": -20, "south": 50, "ground": 4, "expect": "no_site" },
+    { "name": "出发格有草苗", "blueprint": [1, 1, 1], "east": -9, "south": 44, "ground": 4, "expect": "occupied" }
+  ]
+}

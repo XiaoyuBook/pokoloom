@@ -38,8 +38,15 @@ pub struct Site {
     pub origin_z: i32,
     pub width: i32,
     pub depth: i32,
-    /// 地面以上看清是空着的层数。
+    /// 地面以上看清是空着的层数。它是相对量的那一刻的地面说的，见 `ground`。
     pub clear_layers: i32,
+    /// 哪一天量的。重测同一块地时以新的为准。旧文件没有这一项，那样的记录分不出新旧。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub measured: Option<Date>,
+    /// 量的时候各格的地面高度，写法同场地文件的 `height`：第一行最远，每字一格，没看清写 `?`。
+    /// 地面后来变了，`clear_layers` 对那一格就不再作数。旧文件没有这一项。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ground: Option<Vec<String>>,
 }
 
 /// 占着地面、叫得出名字的东西。只作备注；格子是否被占以格子数据为准。
@@ -91,6 +98,8 @@ pub struct MergeReport {
     pub manual_disagreed: Vec<Pos>,
     /// 采用了对方的人工改正。
     pub manual_taken: usize,
+    /// 对方的场地记录里大小不对、没有收下的条数。
+    pub sites_refused: usize,
 }
 
 /// 覆盖情况。
@@ -375,11 +384,8 @@ impl IslandMap {
                 }
             }
         }
-        for s in &other.sites {
-            if !self.sites.contains(s) {
-                self.sites.push(s.clone());
-            }
-        }
+        // 场地记录的合并与先后顺序无关，见 `site.rs`。
+        report.sites_refused = self.settle_sites(&other.sites);
         for o in &other.objects {
             if !self.objects.contains(o) {
                 self.objects.push(o.clone());

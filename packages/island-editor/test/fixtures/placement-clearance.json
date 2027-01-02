@@ -1,0 +1,2590 @@
+{
+  "note": "场地记录与净空的场景，由 crates/island_map/tests/sites.rs 照 docs/island-schema.md 里净空的不变量生成并核对；岛编辑器（test/placement.test.ts）照它逐格核对，两边的结论必须一样。now 是窗口里现在的地面（数字是高度，. 是没有读数），第一行最北、每行自西向东；above 是各格上面看清了几层：? 没量过，! 地面在量净空之后变了，数字是层数，小写字母（a 是 0 层）是几条记录说法不一时取的最少层数；clear 是各条记录范围里作数的净空，legacy 是旧格式不能证明净空，none 是范围里没有一格作数。",
+  "scenarios": [
+    {
+      "above": [
+        "???????",
+        "???????",
+        "???????",
+        "?5555??",
+        "?5555??",
+        "?555???",
+        "???????"
+      ],
+      "clear": [
+        {
+          "doubt": false,
+          "layers": 5
+        }
+      ],
+      "name": "只有一条新格式的记录",
+      "north": -3,
+      "now": [
+        ".......",
+        ".......",
+        ".......",
+        ".4444..",
+        ".4444..",
+        ".444...",
+        "......."
+      ],
+      "sites": [
+        {
+          "anchor_east": 3,
+          "anchor_name": "示例锚点",
+          "anchor_south": 0,
+          "clear_layers": 5,
+          "depth": 3,
+          "ground": [
+            "?444",
+            "4444",
+            "4444"
+          ],
+          "measured": "2026-12-27",
+          "name": "甲",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 4
+        }
+      ],
+      "west": -1
+    },
+    {
+      "above": [
+        "???????",
+        "???????",
+        "???????",
+        "???????",
+        "???????",
+        "???????",
+        "???????"
+      ],
+      "clear": [
+        "legacy"
+      ],
+      "name": "只有旧格式的记录：哪一格都不算量过",
+      "north": -3,
+      "now": [
+        ".......",
+        ".......",
+        ".......",
+        ".4444..",
+        ".4444..",
+        ".444...",
+        "......."
+      ],
+      "sites": [
+        {
+          "anchor_east": 3,
+          "anchor_name": "示例锚点",
+          "anchor_south": 0,
+          "clear_layers": 5,
+          "depth": 3,
+          "name": "甲",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 4
+        }
+      ],
+      "west": -1
+    },
+    {
+      "above": [
+        "???????",
+        "???????",
+        "???????",
+        "?5555??",
+        "?5555??",
+        "?555???",
+        "???????"
+      ],
+      "clear": [
+        "legacy",
+        {
+          "doubt": false,
+          "layers": 5
+        }
+      ],
+      "name": "旧格式的记录与重新导入的并存，又扫到了当时没看清的一格",
+      "north": -3,
+      "now": [
+        ".......",
+        ".......",
+        ".......",
+        ".4444..",
+        ".4444..",
+        ".4444..",
+        "......."
+      ],
+      "sites": [
+        {
+          "anchor_east": 3,
+          "anchor_name": "示例锚点",
+          "anchor_south": 0,
+          "clear_layers": 5,
+          "depth": 3,
+          "name": "甲",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 4
+        },
+        {
+          "anchor_east": 3,
+          "anchor_name": "示例锚点",
+          "anchor_south": 0,
+          "clear_layers": 5,
+          "depth": 3,
+          "ground": [
+            "?444",
+            "4444",
+            "4444"
+          ],
+          "measured": "2026-12-28",
+          "name": "甲",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 4
+        }
+      ],
+      "west": -1
+    },
+    {
+      "above": [
+        "???????",
+        "???????",
+        "???????",
+        "?5555??",
+        "?5555??",
+        "?555???",
+        "???????"
+      ],
+      "clear": [
+        {
+          "doubt": false,
+          "layers": 5
+        },
+        {
+          "doubt": false,
+          "layers": 5
+        }
+      ],
+      "name": "补测把层数提高了：听新的",
+      "north": -3,
+      "now": [
+        ".......",
+        ".......",
+        ".......",
+        ".4444..",
+        ".4444..",
+        ".444...",
+        "......."
+      ],
+      "sites": [
+        {
+          "anchor_east": 3,
+          "anchor_name": "示例锚点",
+          "anchor_south": 0,
+          "clear_layers": 3,
+          "depth": 3,
+          "ground": [
+            "?444",
+            "4444",
+            "4444"
+          ],
+          "measured": "2026-12-27",
+          "name": "甲",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 4
+        },
+        {
+          "anchor_east": 3,
+          "anchor_name": "示例锚点",
+          "anchor_south": 0,
+          "clear_layers": 5,
+          "depth": 3,
+          "ground": [
+            "?444",
+            "4444",
+            "4444"
+          ],
+          "measured": "2026-12-28",
+          "name": "甲",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 4
+        }
+      ],
+      "west": -1
+    },
+    {
+      "above": [
+        "???????",
+        "???????",
+        "???????",
+        "?3333??",
+        "?3333??",
+        "?333???",
+        "???????"
+      ],
+      "clear": [
+        {
+          "doubt": false,
+          "layers": 3
+        },
+        {
+          "doubt": false,
+          "layers": 3
+        }
+      ],
+      "name": "后来只剩三层：听新的",
+      "north": -3,
+      "now": [
+        ".......",
+        ".......",
+        ".......",
+        ".4444..",
+        ".4444..",
+        ".444...",
+        "......."
+      ],
+      "sites": [
+        {
+          "anchor_east": 3,
+          "anchor_name": "示例锚点",
+          "anchor_south": 0,
+          "clear_layers": 5,
+          "depth": 3,
+          "ground": [
+            "?444",
+            "4444",
+            "4444"
+          ],
+          "measured": "2026-12-27",
+          "name": "甲",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 4
+        },
+        {
+          "anchor_east": 3,
+          "anchor_name": "示例锚点",
+          "anchor_south": 0,
+          "clear_layers": 3,
+          "depth": 3,
+          "ground": [
+            "?444",
+            "4444",
+            "4444"
+          ],
+          "measured": "2026-12-28",
+          "name": "甲",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 4
+        }
+      ],
+      "west": -1
+    },
+    {
+      "above": [
+        "???????",
+        "???????",
+        "???????",
+        "?dddd??",
+        "?dddd??",
+        "?ddd???",
+        "???????"
+      ],
+      "clear": [
+        {
+          "doubt": true,
+          "layers": 3
+        },
+        {
+          "doubt": true,
+          "layers": 3
+        }
+      ],
+      "name": "同一天两条说法不一：取最少的",
+      "north": -3,
+      "now": [
+        ".......",
+        ".......",
+        ".......",
+        ".4444..",
+        ".4444..",
+        ".444...",
+        "......."
+      ],
+      "sites": [
+        {
+          "anchor_east": 3,
+          "anchor_name": "示例锚点",
+          "anchor_south": 0,
+          "clear_layers": 5,
+          "depth": 3,
+          "ground": [
+            "?444",
+            "4444",
+            "4444"
+          ],
+          "measured": "2026-12-27",
+          "name": "甲",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 4
+        },
+        {
+          "anchor_east": 3,
+          "anchor_name": "示例锚点",
+          "anchor_south": 0,
+          "clear_layers": 3,
+          "depth": 3,
+          "ground": [
+            "?444",
+            "4444",
+            "4444"
+          ],
+          "measured": "2026-12-27",
+          "name": "甲再量",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 4
+        }
+      ],
+      "west": -1
+    },
+    {
+      "above": [
+        "???????",
+        "???????",
+        "???????",
+        "?cccc??",
+        "?cccc??",
+        "?ccc???",
+        "???????"
+      ],
+      "clear": [
+        {
+          "doubt": true,
+          "layers": 2
+        },
+        {
+          "doubt": true,
+          "layers": 2
+        }
+      ],
+      "name": "一条没写日期：比不了新旧，取最少的",
+      "north": -3,
+      "now": [
+        ".......",
+        ".......",
+        ".......",
+        ".4444..",
+        ".4444..",
+        ".444...",
+        "......."
+      ],
+      "sites": [
+        {
+          "anchor_east": 3,
+          "anchor_name": "示例锚点",
+          "anchor_south": 0,
+          "clear_layers": 2,
+          "depth": 3,
+          "ground": [
+            "?444",
+            "4444",
+            "4444"
+          ],
+          "name": "甲",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 4
+        },
+        {
+          "anchor_east": 3,
+          "anchor_name": "示例锚点",
+          "anchor_south": 0,
+          "clear_layers": 5,
+          "depth": 3,
+          "ground": [
+            "?444",
+            "4444",
+            "4444"
+          ],
+          "measured": "2026-12-28",
+          "name": "甲",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 4
+        }
+      ],
+      "west": -1
+    },
+    {
+      "above": [
+        "???????",
+        "???????",
+        "???????",
+        "?5!55??",
+        "?5555??",
+        "?555???",
+        "???????"
+      ],
+      "clear": [
+        {
+          "doubt": false,
+          "layers": 5
+        }
+      ],
+      "name": "一格的地面在量净空之后变了",
+      "north": -3,
+      "now": [
+        ".......",
+        ".......",
+        ".......",
+        ".4544..",
+        ".4444..",
+        ".444...",
+        "......."
+      ],
+      "sites": [
+        {
+          "anchor_east": 3,
+          "anchor_name": "示例锚点",
+          "anchor_south": 0,
+          "clear_layers": 5,
+          "depth": 3,
+          "ground": [
+            "?444",
+            "4444",
+            "4444"
+          ],
+          "measured": "2026-12-27",
+          "name": "甲",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 4
+        }
+      ],
+      "west": -1
+    },
+    {
+      "above": [
+        "???????",
+        "???????",
+        "???????",
+        "?5!55??",
+        "?5555??",
+        "?555???",
+        "???????"
+      ],
+      "clear": [
+        {
+          "doubt": false,
+          "layers": 5
+        },
+        {
+          "doubt": false,
+          "layers": 5
+        }
+      ],
+      "name": "地面变过的格上盖着一条没看清它的新记录：仍然不作数",
+      "north": -3,
+      "now": [
+        ".......",
+        ".......",
+        ".......",
+        ".4544..",
+        ".4444..",
+        ".444...",
+        "......."
+      ],
+      "sites": [
+        {
+          "anchor_east": 3,
+          "anchor_name": "示例锚点",
+          "anchor_south": 0,
+          "clear_layers": 5,
+          "depth": 3,
+          "ground": [
+            "?444",
+            "4444",
+            "4444"
+          ],
+          "measured": "2026-12-27",
+          "name": "甲",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 4
+        },
+        {
+          "anchor_east": 3,
+          "anchor_name": "示例锚点",
+          "anchor_south": -2,
+          "clear_layers": 5,
+          "depth": 3,
+          "ground": [
+            "????",
+            "4444",
+            "4444"
+          ],
+          "measured": "2026-12-29",
+          "name": "北",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 4
+        }
+      ],
+      "west": -1
+    },
+    {
+      "above": [
+        "???????",
+        "?5555??",
+        "?5555??",
+        "?5555??",
+        "?5555??",
+        "?555???",
+        "???????"
+      ],
+      "clear": [
+        {
+          "doubt": false,
+          "layers": 5
+        },
+        {
+          "doubt": false,
+          "layers": 5
+        }
+      ],
+      "name": "新记录没看清的边不抹掉旧记录量过的格",
+      "north": -3,
+      "now": [
+        ".......",
+        ".4444..",
+        ".4444..",
+        ".4444..",
+        ".4444..",
+        ".444...",
+        "......."
+      ],
+      "sites": [
+        {
+          "anchor_east": 3,
+          "anchor_name": "示例锚点",
+          "anchor_south": -2,
+          "clear_layers": 5,
+          "depth": 3,
+          "ground": [
+            "????",
+            "4444",
+            "4444"
+          ],
+          "measured": "2026-12-28",
+          "name": "北",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 4
+        },
+        {
+          "anchor_east": 3,
+          "anchor_name": "示例锚点",
+          "anchor_south": 0,
+          "clear_layers": 5,
+          "depth": 3,
+          "ground": [
+            "?444",
+            "4444",
+            "4444"
+          ],
+          "measured": "2026-12-27",
+          "name": "甲",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 4
+        }
+      ],
+      "west": -1
+    },
+    {
+      "above": [
+        "???????",
+        "?5555??",
+        "?5555??",
+        "?2222??",
+        "?5555??",
+        "?555???",
+        "???????"
+      ],
+      "clear": [
+        {
+          "doubt": false,
+          "layers": 2
+        },
+        {
+          "doubt": false,
+          "layers": 2
+        },
+        {
+          "doubt": false,
+          "layers": 2
+        }
+      ],
+      "name": "局部重测的低净空不被后来没看清那里的记录抹掉",
+      "north": -3,
+      "now": [
+        ".......",
+        ".4444..",
+        ".4444..",
+        ".4444..",
+        ".4444..",
+        ".444...",
+        "......."
+      ],
+      "sites": [
+        {
+          "anchor_east": 3,
+          "anchor_name": "示例锚点",
+          "anchor_south": -2,
+          "clear_layers": 5,
+          "depth": 3,
+          "ground": [
+            "????",
+            "4444",
+            "4444"
+          ],
+          "measured": "2026-12-29",
+          "name": "北",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 4
+        },
+        {
+          "anchor_east": 3,
+          "anchor_name": "示例锚点",
+          "anchor_south": 0,
+          "clear_layers": 2,
+          "depth": 1,
+          "ground": [
+            "4444"
+          ],
+          "measured": "2026-12-28",
+          "name": "棚下",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 4
+        },
+        {
+          "anchor_east": 3,
+          "anchor_name": "示例锚点",
+          "anchor_south": 0,
+          "clear_layers": 5,
+          "depth": 3,
+          "ground": [
+            "?444",
+            "4444",
+            "4444"
+          ],
+          "measured": "2026-12-27",
+          "name": "甲",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 4
+        }
+      ],
+      "west": -1
+    },
+    {
+      "above": [
+        "???????",
+        "???????",
+        "???????",
+        "?3355??",
+        "?3355??",
+        "?3355??",
+        "???????"
+      ],
+      "clear": [
+        {
+          "doubt": false,
+          "layers": 3
+        },
+        {
+          "doubt": false,
+          "layers": 3
+        }
+      ],
+      "name": "新记录只看清了一半：另一半仍听旧的",
+      "north": -3,
+      "now": [
+        ".......",
+        ".......",
+        ".......",
+        ".4444..",
+        ".4444..",
+        ".4444..",
+        "......."
+      ],
+      "sites": [
+        {
+          "anchor_east": 3,
+          "anchor_name": "示例锚点",
+          "anchor_south": 0,
+          "clear_layers": 5,
+          "depth": 3,
+          "ground": [
+            "4444",
+            "4444",
+            "4444"
+          ],
+          "measured": "2026-12-27",
+          "name": "甲",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 4
+        },
+        {
+          "anchor_east": 3,
+          "anchor_name": "示例锚点",
+          "anchor_south": 0,
+          "clear_layers": 3,
+          "depth": 3,
+          "ground": [
+            "??44",
+            "??44",
+            "??44"
+          ],
+          "measured": "2026-12-28",
+          "name": "半边",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 4
+        }
+      ],
+      "west": -1
+    },
+    {
+      "above": [
+        "???????",
+        "???????",
+        "???????",
+        "?4433??",
+        "?4433??",
+        "?4433??",
+        "???????"
+      ],
+      "clear": [
+        {
+          "doubt": false,
+          "layers": 4
+        },
+        {
+          "doubt": false,
+          "layers": 3
+        },
+        {
+          "doubt": false,
+          "layers": 3
+        }
+      ],
+      "name": "整块量过以后分两半重测：逐格听新的，整块的记录留着",
+      "north": -3,
+      "now": [
+        ".......",
+        ".......",
+        ".......",
+        ".4444..",
+        ".4444..",
+        ".4444..",
+        "......."
+      ],
+      "sites": [
+        {
+          "anchor_east": 1,
+          "anchor_name": "示例锚点",
+          "anchor_south": 0,
+          "clear_layers": 4,
+          "depth": 3,
+          "ground": [
+            "44",
+            "44",
+            "44"
+          ],
+          "measured": "2026-12-28",
+          "name": "西半重测",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 2
+        },
+        {
+          "anchor_east": 3,
+          "anchor_name": "示例锚点",
+          "anchor_south": 0,
+          "clear_layers": 5,
+          "depth": 3,
+          "ground": [
+            "4444",
+            "4444",
+            "4444"
+          ],
+          "measured": "2026-12-27",
+          "name": "整块场地",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 4
+        },
+        {
+          "anchor_east": 3,
+          "anchor_name": "示例锚点",
+          "anchor_south": 0,
+          "clear_layers": 3,
+          "depth": 3,
+          "ground": [
+            "44",
+            "44",
+            "44"
+          ],
+          "measured": "2026-12-29",
+          "name": "东半重测",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 2
+        }
+      ],
+      "west": -1
+    },
+    {
+      "above": [
+        "???????",
+        "???????",
+        "?2?!???",
+        "???????",
+        "??!????",
+        "??!????",
+        "??5!???"
+      ],
+      "clear": [
+        {
+          "doubt": false,
+          "layers": 2
+        },
+        {
+          "doubt": false,
+          "layers": 5
+        }
+      ],
+      "name": "随机场景 1",
+      "north": -3,
+      "now": [
+        ".......",
+        ".355.3.",
+        ".43433.",
+        ".54344.",
+        ".35.34.",
+        ".43344.",
+        ".53354."
+      ],
+      "sites": [
+        {
+          "anchor_east": 2,
+          "anchor_name": "示例锚点",
+          "anchor_south": -1,
+          "clear_layers": 2,
+          "depth": 1,
+          "ground": [
+            "5?4"
+          ],
+          "measured": "2026-12-03",
+          "name": "记录0",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 3
+        },
+        {
+          "anchor_east": 2,
+          "anchor_name": "示例锚点",
+          "anchor_south": 1,
+          "clear_layers": 5,
+          "depth": 3,
+          "ground": [
+            "43",
+            "?5",
+            "33"
+          ],
+          "measured": "2026-12-01",
+          "name": "记录1",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 2
+        }
+      ],
+      "west": -1
+    },
+    {
+      "above": [
+        "???????",
+        "???????",
+        "???????",
+        "???????",
+        "???????",
+        "???????",
+        "?????4?"
+      ],
+      "clear": [
+        "legacy",
+        {
+          "doubt": false,
+          "layers": 4
+        },
+        "legacy"
+      ],
+      "name": "随机场景 2",
+      "north": -3,
+      "now": [
+        ".......",
+        ".3.4.4.",
+        ".5.555.",
+        ".3.5.3.",
+        ".544...",
+        ".5535..",
+        ".53343."
+      ],
+      "sites": [
+        {
+          "anchor_east": 2,
+          "anchor_name": "示例锚点",
+          "anchor_south": 0,
+          "clear_layers": 1,
+          "depth": 2,
+          "measured": "2026-12-03",
+          "name": "记录0",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 3
+        },
+        {
+          "anchor_east": 7,
+          "anchor_name": "示例锚点",
+          "anchor_south": 2,
+          "clear_layers": 4,
+          "depth": 2,
+          "ground": [
+            "3433",
+            "4??4"
+          ],
+          "measured": "2026-12-02",
+          "name": "记录1",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 4
+        },
+        {
+          "anchor_east": 6,
+          "anchor_name": "示例锚点",
+          "anchor_south": 0,
+          "clear_layers": 1,
+          "depth": 3,
+          "measured": "2026-12-03",
+          "name": "记录2",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 4
+        }
+      ],
+      "west": -1
+    },
+    {
+      "above": [
+        "???????",
+        "???????",
+        "???????",
+        "?????!?",
+        "???????",
+        "???????",
+        "???????"
+      ],
+      "clear": [
+        "none",
+        "legacy",
+        "legacy",
+        "none"
+      ],
+      "name": "随机场景 3",
+      "north": -3,
+      "now": [
+        ".......",
+        ".34355.",
+        ".34543.",
+        ".35445.",
+        ".54454.",
+        ".45554.",
+        ".355.5."
+      ],
+      "sites": [
+        {
+          "anchor_east": 5,
+          "anchor_name": "示例锚点",
+          "anchor_south": 2,
+          "clear_layers": 3,
+          "depth": 1,
+          "ground": [
+            "5?"
+          ],
+          "name": "记录0",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 2
+        },
+        {
+          "anchor_east": 3,
+          "anchor_name": "示例锚点",
+          "anchor_south": -1,
+          "clear_layers": 3,
+          "depth": 3,
+          "name": "记录1",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 1
+        },
+        {
+          "anchor_east": 4,
+          "anchor_name": "示例锚点",
+          "anchor_south": -2,
+          "clear_layers": 6,
+          "depth": 2,
+          "measured": "2026-12-01",
+          "name": "记录2",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 3
+        },
+        {
+          "anchor_east": 7,
+          "anchor_name": "示例锚点",
+          "anchor_south": 0,
+          "clear_layers": 1,
+          "depth": 1,
+          "ground": [
+            "4533"
+          ],
+          "measured": "2026-12-02",
+          "name": "记录3",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 4
+        }
+      ],
+      "west": -1
+    },
+    {
+      "above": [
+        "???????",
+        "???!?!?",
+        "?????!?",
+        "???????",
+        "?!!!!??",
+        "???????",
+        "???????"
+      ],
+      "clear": [
+        "none",
+        "none",
+        "none",
+        "none"
+      ],
+      "name": "随机场景 4",
+      "north": -3,
+      "now": [
+        ".......",
+        "...343.",
+        ".44554.",
+        ".553.4.",
+        ".54434.",
+        ".45.34.",
+        ".3.34.."
+      ],
+      "sites": [
+        {
+          "anchor_east": 2,
+          "anchor_name": "示例锚点",
+          "anchor_south": -2,
+          "clear_layers": 2,
+          "depth": 1,
+          "ground": [
+            "45"
+          ],
+          "measured": "2026-12-01",
+          "name": "记录0",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 2
+        },
+        {
+          "anchor_east": 4,
+          "anchor_name": "示例锚点",
+          "anchor_south": -2,
+          "clear_layers": 6,
+          "depth": 3,
+          "ground": [
+            "?",
+            "3",
+            "4"
+          ],
+          "measured": "2026-12-01",
+          "name": "记录1",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 1
+        },
+        {
+          "anchor_east": 2,
+          "anchor_name": "示例锚点",
+          "anchor_south": -2,
+          "clear_layers": 5,
+          "depth": 1,
+          "ground": [
+            "45"
+          ],
+          "name": "记录2",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 2
+        },
+        {
+          "anchor_east": 3,
+          "anchor_name": "示例锚点",
+          "anchor_south": 1,
+          "clear_layers": 1,
+          "depth": 1,
+          "ground": [
+            "5354"
+          ],
+          "measured": "2026-12-01",
+          "name": "记录3",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 4
+        }
+      ],
+      "west": -1
+    },
+    {
+      "above": [
+        "???????",
+        "??00!!?",
+        "??!?!!?",
+        "???!!!?",
+        "????!??",
+        "???????",
+        "???????"
+      ],
+      "clear": [
+        "none",
+        {
+          "doubt": false,
+          "layers": 0
+        },
+        "none",
+        "none"
+      ],
+      "name": "随机场景 5",
+      "north": -3,
+      "now": [
+        ".......",
+        "..5435.",
+        ".53445.",
+        ".53454.",
+        ".55544.",
+        ".3535..",
+        ".44435."
+      ],
+      "sites": [
+        {
+          "anchor_east": 4,
+          "anchor_name": "示例锚点",
+          "anchor_south": 2,
+          "clear_layers": 2,
+          "depth": 3,
+          "ground": [
+            "4",
+            "?",
+            "3"
+          ],
+          "name": "记录0",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 1
+        },
+        {
+          "anchor_east": 3,
+          "anchor_name": "示例锚点",
+          "anchor_south": -2,
+          "clear_layers": 0,
+          "depth": 3,
+          "ground": [
+            "35?",
+            "3?4",
+            "545"
+          ],
+          "measured": "2026-12-03",
+          "name": "记录1",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 3
+        },
+        {
+          "anchor_east": 7,
+          "anchor_name": "示例锚点",
+          "anchor_south": -2,
+          "clear_layers": 5,
+          "depth": 3,
+          "ground": [
+            "534?",
+            "5??3",
+            "4534"
+          ],
+          "measured": "2026-12-01",
+          "name": "记录2",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 4
+        },
+        {
+          "anchor_east": 4,
+          "anchor_name": "示例锚点",
+          "anchor_south": -1,
+          "clear_layers": 0,
+          "depth": 3,
+          "ground": [
+            "?5",
+            "33",
+            "45"
+          ],
+          "measured": "2026-12-03",
+          "name": "记录3",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 2
+        }
+      ],
+      "west": -1
+    },
+    {
+      "above": [
+        "???????",
+        "???????",
+        "?????3?",
+        "???????",
+        "???????",
+        "???!!??",
+        "???????"
+      ],
+      "clear": [
+        "none",
+        {
+          "doubt": false,
+          "layers": 3
+        },
+        "legacy"
+      ],
+      "name": "随机场景 6",
+      "north": -3,
+      "now": [
+        ".......",
+        ".35335.",
+        "..4.44.",
+        ".55354.",
+        ".553.5.",
+        ".3443..",
+        ".43433."
+      ],
+      "sites": [
+        {
+          "anchor_east": 3,
+          "anchor_name": "示例锚点",
+          "anchor_south": 2,
+          "clear_layers": 2,
+          "depth": 1,
+          "ground": [
+            "43"
+          ],
+          "measured": "2026-12-01",
+          "name": "记录0",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 2
+        },
+        {
+          "anchor_east": 5,
+          "anchor_name": "示例锚点",
+          "anchor_south": -1,
+          "clear_layers": 3,
+          "depth": 1,
+          "ground": [
+            "34?"
+          ],
+          "measured": "2026-12-03",
+          "name": "记录1",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 3
+        },
+        {
+          "anchor_east": 5,
+          "anchor_name": "示例锚点",
+          "anchor_south": -2,
+          "clear_layers": 3,
+          "depth": 2,
+          "measured": "2026-12-02",
+          "name": "记录2",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 2
+        }
+      ],
+      "west": -1
+    },
+    {
+      "above": [
+        "???????",
+        "???????",
+        "???????",
+        "????3??",
+        "??!?!??",
+        "??!?!??",
+        "?!!????"
+      ],
+      "clear": [
+        "none",
+        {
+          "doubt": false,
+          "layers": 3
+        },
+        "none"
+      ],
+      "name": "随机场景 7",
+      "north": -3,
+      "now": [
+        ".......",
+        ".34353.",
+        ".535.4.",
+        ".44555.",
+        ".33355.",
+        ".34334.",
+        ".5433.."
+      ],
+      "sites": [
+        {
+          "anchor_east": 7,
+          "anchor_name": "示例锚点",
+          "anchor_south": -2,
+          "clear_layers": 4,
+          "depth": 1,
+          "ground": [
+            "553?"
+          ],
+          "measured": "2026-12-02",
+          "name": "记录0",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 4
+        },
+        {
+          "anchor_east": 6,
+          "anchor_name": "示例锚点",
+          "anchor_south": 0,
+          "clear_layers": 3,
+          "depth": 3,
+          "ground": [
+            "?4?4",
+            "34?4",
+            "35?5"
+          ],
+          "name": "记录1",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 4
+        },
+        {
+          "anchor_east": 1,
+          "anchor_name": "示例锚点",
+          "anchor_south": 1,
+          "clear_layers": 0,
+          "depth": 3,
+          "ground": [
+            "54",
+            "3?",
+            "4?"
+          ],
+          "measured": "2026-12-02",
+          "name": "记录2",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 2
+        }
+      ],
+      "west": -1
+    },
+    {
+      "above": [
+        "???????",
+        "???????",
+        "???????",
+        "???????",
+        "???????",
+        "?6?6???",
+        "???????"
+      ],
+      "clear": [
+        {
+          "doubt": false,
+          "layers": 6
+        }
+      ],
+      "name": "随机场景 8",
+      "north": -3,
+      "now": [
+        ".......",
+        ".55443.",
+        ".35433.",
+        ".3.454.",
+        ".44534.",
+        ".44534.",
+        ".53.54."
+      ],
+      "sites": [
+        {
+          "anchor_east": 2,
+          "anchor_name": "示例锚点",
+          "anchor_south": 2,
+          "clear_layers": 6,
+          "depth": 1,
+          "ground": [
+            "5?4"
+          ],
+          "measured": "2026-12-03",
+          "name": "记录0",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 3
+        }
+      ],
+      "west": -1
+    },
+    {
+      "above": [
+        "???????",
+        "???????",
+        "???????",
+        "???????",
+        "??!?1??",
+        "???!!??",
+        "???????"
+      ],
+      "clear": [
+        {
+          "doubt": false,
+          "layers": 1
+        }
+      ],
+      "name": "随机场景 9",
+      "north": -3,
+      "now": [
+        ".......",
+        ".33434.",
+        ".5.43..",
+        ".45433.",
+        ".53.33.",
+        "..3545.",
+        ".5543.."
+      ],
+      "sites": [
+        {
+          "anchor_east": 3,
+          "anchor_name": "示例锚点",
+          "anchor_south": 1,
+          "clear_layers": 1,
+          "depth": 2,
+          "ground": [
+            "34?",
+            "355"
+          ],
+          "measured": "2026-12-01",
+          "name": "记录0",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 3
+        }
+      ],
+      "west": -1
+    },
+    {
+      "above": [
+        "???????",
+        "???????",
+        "???????",
+        "??!?5!?",
+        "??55?!?",
+        "??5!!??",
+        "???????"
+      ],
+      "clear": [
+        {
+          "doubt": false,
+          "layers": 5
+        }
+      ],
+      "name": "随机场景 10",
+      "north": -3,
+      "now": [
+        ".......",
+        ".4.433.",
+        ".55534.",
+        ".45.44.",
+        ".33534.",
+        ".43345.",
+        ".35535."
+      ],
+      "sites": [
+        {
+          "anchor_east": 4,
+          "anchor_name": "示例锚点",
+          "anchor_south": 0,
+          "clear_layers": 5,
+          "depth": 3,
+          "ground": [
+            "?553",
+            "5?53",
+            "5444"
+          ],
+          "measured": "2026-12-02",
+          "name": "记录0",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 4
+        }
+      ],
+      "west": -1
+    },
+    {
+      "above": [
+        "???????",
+        "???????",
+        "???????",
+        "???????",
+        "????!??",
+        "??!!???",
+        "??!????"
+      ],
+      "clear": [
+        "none",
+        "none",
+        "none",
+        "none"
+      ],
+      "name": "随机场景 11",
+      "north": -3,
+      "now": [
+        ".......",
+        "...445.",
+        ".54354.",
+        ".35434.",
+        ".53355.",
+        ".434.4.",
+        ".43.55."
+      ],
+      "sites": [
+        {
+          "anchor_east": 5,
+          "anchor_name": "示例锚点",
+          "anchor_south": 2,
+          "clear_layers": 3,
+          "depth": 1,
+          "ground": [
+            "4?"
+          ],
+          "measured": "2026-12-03",
+          "name": "记录0",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 2
+        },
+        {
+          "anchor_east": 3,
+          "anchor_name": "示例锚点",
+          "anchor_south": -1,
+          "clear_layers": 6,
+          "depth": 3,
+          "ground": [
+            "3",
+            "?",
+            "?"
+          ],
+          "measured": "2026-12-01",
+          "name": "记录1",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 1
+        },
+        {
+          "anchor_east": 2,
+          "anchor_name": "示例锚点",
+          "anchor_south": 2,
+          "clear_layers": 1,
+          "depth": 2,
+          "ground": [
+            "45",
+            "34"
+          ],
+          "name": "记录2",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 2
+        },
+        {
+          "anchor_east": 0,
+          "anchor_name": "示例锚点",
+          "anchor_south": -2,
+          "clear_layers": 1,
+          "depth": 1,
+          "ground": [
+            "3"
+          ],
+          "measured": "2026-12-02",
+          "name": "记录3",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 1
+        }
+      ],
+      "west": -1
+    },
+    {
+      "above": [
+        "???????",
+        "?3!!???",
+        "??!!?0?",
+        "?6!?4!?",
+        "??66???",
+        "???????",
+        "???????"
+      ],
+      "clear": [
+        {
+          "doubt": false,
+          "layers": 4
+        },
+        {
+          "doubt": false,
+          "layers": 3
+        },
+        {
+          "doubt": false,
+          "layers": 6
+        },
+        {
+          "doubt": false,
+          "layers": 0
+        }
+      ],
+      "name": "随机场景 12",
+      "north": -3,
+      "now": [
+        ".......",
+        ".54545.",
+        "..4334.",
+        ".54.45.",
+        ".44533.",
+        ".4.335.",
+        ".54434."
+      ],
+      "sites": [
+        {
+          "anchor_east": 3,
+          "anchor_name": "示例锚点",
+          "anchor_south": 0,
+          "clear_layers": 4,
+          "depth": 1,
+          "ground": [
+            "455"
+          ],
+          "measured": "2026-12-03",
+          "name": "记录0",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 3
+        },
+        {
+          "anchor_east": 3,
+          "anchor_name": "示例锚点",
+          "anchor_south": -2,
+          "clear_layers": 3,
+          "depth": 2,
+          "ground": [
+            "?555",
+            "?355"
+          ],
+          "measured": "2026-12-03",
+          "name": "记录1",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 4
+        },
+        {
+          "anchor_east": 2,
+          "anchor_name": "示例锚点",
+          "anchor_south": 0,
+          "clear_layers": 6,
+          "depth": 2,
+          "ground": [
+            "54?",
+            "?35"
+          ],
+          "measured": "2026-12-02",
+          "name": "记录2",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 3
+        },
+        {
+          "anchor_east": 5,
+          "anchor_name": "示例锚点",
+          "anchor_south": -1,
+          "clear_layers": 0,
+          "depth": 2,
+          "ground": [
+            "34",
+            "44"
+          ],
+          "measured": "2026-12-03",
+          "name": "记录3",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 2
+        }
+      ],
+      "west": -1
+    },
+    {
+      "above": [
+        "???????",
+        "???????",
+        "???!???",
+        "???6???",
+        "???????",
+        "???????",
+        "???????"
+      ],
+      "clear": [
+        {
+          "doubt": false,
+          "layers": 6
+        },
+        "none"
+      ],
+      "name": "随机场景 13",
+      "north": -3,
+      "now": [
+        ".......",
+        ".344.5.",
+        ".3343..",
+        ".45354.",
+        ".4.343.",
+        ".435.5.",
+        ".53343."
+      ],
+      "sites": [
+        {
+          "anchor_east": 2,
+          "anchor_name": "示例锚点",
+          "anchor_south": -1,
+          "clear_layers": 6,
+          "depth": 2,
+          "ground": [
+            "3",
+            "5"
+          ],
+          "measured": "2026-12-03",
+          "name": "记录0",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 1
+        },
+        {
+          "anchor_east": 5,
+          "anchor_name": "示例锚点",
+          "anchor_south": -2,
+          "clear_layers": 1,
+          "depth": 2,
+          "ground": [
+            "43",
+            "4?"
+          ],
+          "measured": "2026-12-01",
+          "name": "记录1",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 2
+        }
+      ],
+      "west": -1
+    },
+    {
+      "above": [
+        "???????",
+        "??55???",
+        "??55???",
+        "???????",
+        "???????",
+        "????2!?",
+        "?????!?"
+      ],
+      "clear": [
+        "legacy",
+        {
+          "doubt": false,
+          "layers": 5
+        },
+        {
+          "doubt": false,
+          "layers": 2
+        },
+        {
+          "doubt": false,
+          "layers": 5
+        }
+      ],
+      "name": "随机场景 14",
+      "north": -3,
+      "now": [
+        ".......",
+        ".3454..",
+        ".4335..",
+        ".34335.",
+        ".33353.",
+        ".44335.",
+        ".3...5."
+      ],
+      "sites": [
+        {
+          "anchor_east": 5,
+          "anchor_name": "示例锚点",
+          "anchor_south": -1,
+          "clear_layers": 1,
+          "depth": 3,
+          "measured": "2026-12-01",
+          "name": "记录0",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 3
+        },
+        {
+          "anchor_east": 1,
+          "anchor_name": "示例锚点",
+          "anchor_south": -2,
+          "clear_layers": 5,
+          "depth": 1,
+          "ground": [
+            "5"
+          ],
+          "measured": "2026-12-02",
+          "name": "记录1",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 1
+        },
+        {
+          "anchor_east": 6,
+          "anchor_name": "示例锚点",
+          "anchor_south": 2,
+          "clear_layers": 2,
+          "depth": 2,
+          "ground": [
+            "3445",
+            "?433"
+          ],
+          "name": "记录2",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 4
+        },
+        {
+          "anchor_east": 2,
+          "anchor_name": "示例锚点",
+          "anchor_south": -2,
+          "clear_layers": 5,
+          "depth": 2,
+          "ground": [
+            "33",
+            "54"
+          ],
+          "measured": "2026-12-03",
+          "name": "记录3",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 2
+        }
+      ],
+      "west": -1
+    },
+    {
+      "above": [
+        "???????",
+        "??0????",
+        "??!????",
+        "???????",
+        "?????!?",
+        "???????",
+        "?????!?"
+      ],
+      "clear": [
+        {
+          "doubt": false,
+          "layers": 0
+        },
+        "none",
+        "none"
+      ],
+      "name": "随机场景 15",
+      "north": -3,
+      "now": [
+        ".......",
+        ".35444.",
+        ".43345.",
+        ".35.43.",
+        ".5..33.",
+        ".34353.",
+        ".33534."
+      ],
+      "sites": [
+        {
+          "anchor_east": 1,
+          "anchor_name": "示例锚点",
+          "anchor_south": -2,
+          "clear_layers": 0,
+          "depth": 2,
+          "ground": [
+            "5",
+            "5"
+          ],
+          "measured": "2026-12-02",
+          "name": "记录0",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 1
+        },
+        {
+          "anchor_east": 4,
+          "anchor_name": "示例锚点",
+          "anchor_south": 1,
+          "clear_layers": 6,
+          "depth": 3,
+          "ground": [
+            "3",
+            "?",
+            "5"
+          ],
+          "measured": "2026-12-01",
+          "name": "记录1",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 1
+        },
+        {
+          "anchor_east": 6,
+          "anchor_name": "示例锚点",
+          "anchor_south": 1,
+          "clear_layers": 0,
+          "depth": 1,
+          "ground": [
+            "354"
+          ],
+          "measured": "2026-12-01",
+          "name": "记录2",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 3
+        }
+      ],
+      "west": -1
+    },
+    {
+      "above": [
+        "???????",
+        "???????",
+        "???????",
+        "???????",
+        "???????",
+        "???????",
+        "???????"
+      ],
+      "clear": [
+        "legacy"
+      ],
+      "name": "随机场景 16",
+      "north": -3,
+      "now": [
+        ".......",
+        "..3435.",
+        ".33544.",
+        ".54545.",
+        ".33344.",
+        "..3543.",
+        ".4543.."
+      ],
+      "sites": [
+        {
+          "anchor_east": 3,
+          "anchor_name": "示例锚点",
+          "anchor_south": 1,
+          "clear_layers": 5,
+          "depth": 1,
+          "measured": "2026-12-03",
+          "name": "记录0",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 1
+        }
+      ],
+      "west": -1
+    },
+    {
+      "above": [
+        "???????",
+        "???????",
+        "?!!????",
+        "?!?????",
+        "???????",
+        "???????",
+        "???????"
+      ],
+      "clear": [
+        "none"
+      ],
+      "name": "随机场景 17",
+      "north": -3,
+      "now": [
+        ".......",
+        ".33434.",
+        ".54354.",
+        ".53533.",
+        ".33353.",
+        ".3.444.",
+        ".4.555."
+      ],
+      "sites": [
+        {
+          "anchor_east": 1,
+          "anchor_name": "示例锚点",
+          "anchor_south": -1,
+          "clear_layers": 3,
+          "depth": 2,
+          "ground": [
+            "?4",
+            "34"
+          ],
+          "name": "记录0",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 2
+        }
+      ],
+      "west": -1
+    },
+    {
+      "above": [
+        "???????",
+        "???????",
+        "???!!??",
+        "?!?!!!?",
+        "??2!!!?",
+        "????!2?",
+        "???????"
+      ],
+      "clear": [
+        "none",
+        "none",
+        {
+          "doubt": false,
+          "layers": 2
+        },
+        "none"
+      ],
+      "name": "随机场景 18",
+      "north": -3,
+      "now": [
+        ".......",
+        ".333.4.",
+        ".5.334.",
+        ".3.454.",
+        ".53455.",
+        ".35.43.",
+        ".5.334."
+      ],
+      "sites": [
+        {
+          "anchor_east": 2,
+          "anchor_name": "示例锚点",
+          "anchor_south": 0,
+          "clear_layers": 1,
+          "depth": 1,
+          "ground": [
+            "334"
+          ],
+          "measured": "2026-12-03",
+          "name": "记录0",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 3
+        },
+        {
+          "anchor_east": 3,
+          "anchor_name": "示例锚点",
+          "anchor_south": -1,
+          "clear_layers": 5,
+          "depth": 1,
+          "ground": [
+            "555"
+          ],
+          "measured": "2026-12-01",
+          "name": "记录1",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 3
+        },
+        {
+          "anchor_east": 4,
+          "anchor_name": "示例锚点",
+          "anchor_south": 1,
+          "clear_layers": 2,
+          "depth": 2,
+          "ground": [
+            "355?",
+            "4433"
+          ],
+          "name": "记录2",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 4
+        },
+        {
+          "anchor_east": 5,
+          "anchor_name": "示例锚点",
+          "anchor_south": 0,
+          "clear_layers": 6,
+          "depth": 2,
+          "ground": [
+            "3544",
+            "?343"
+          ],
+          "measured": "2026-12-03",
+          "name": "记录3",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 4
+        }
+      ],
+      "west": -1
+    },
+    {
+      "above": [
+        "???????",
+        "???????",
+        "???!???",
+        "???????",
+        "???????",
+        "???????",
+        "???????"
+      ],
+      "clear": [
+        "none",
+        "legacy"
+      ],
+      "name": "随机场景 19",
+      "north": -3,
+      "now": [
+        ".......",
+        ".33343.",
+        ".4.5...",
+        "..5354.",
+        "..3455.",
+        ".45444.",
+        ".35455."
+      ],
+      "sites": [
+        {
+          "anchor_east": 3,
+          "anchor_name": "示例锚点",
+          "anchor_south": -1,
+          "clear_layers": 3,
+          "depth": 1,
+          "ground": [
+            "?35"
+          ],
+          "name": "记录0",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 3
+        },
+        {
+          "anchor_east": 1,
+          "anchor_name": "示例锚点",
+          "anchor_south": 1,
+          "clear_layers": 4,
+          "depth": 1,
+          "measured": "2026-12-01",
+          "name": "记录1",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 1
+        }
+      ],
+      "west": -1
+    },
+    {
+      "above": [
+        "???????",
+        "???????",
+        "???????",
+        "????!2?",
+        "?????1?",
+        "???????",
+        "??!!!??"
+      ],
+      "clear": [
+        "none",
+        {
+          "doubt": false,
+          "layers": 2
+        },
+        {
+          "doubt": false,
+          "layers": 1
+        }
+      ],
+      "name": "随机场景 20",
+      "north": -3,
+      "now": [
+        ".......",
+        ".4.433.",
+        ".3.553.",
+        ".55435.",
+        ".43533.",
+        ".53..3.",
+        ".33333."
+      ],
+      "sites": [
+        {
+          "anchor_east": 3,
+          "anchor_name": "示例锚点",
+          "anchor_south": 2,
+          "clear_layers": 1,
+          "depth": 2,
+          "ground": [
+            "444",
+            "53?"
+          ],
+          "measured": "2026-12-02",
+          "name": "记录0",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 3
+        },
+        {
+          "anchor_east": 4,
+          "anchor_name": "示例锚点",
+          "anchor_south": 0,
+          "clear_layers": 2,
+          "depth": 1,
+          "ground": [
+            "55?"
+          ],
+          "measured": "2026-12-03",
+          "name": "记录1",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 3
+        },
+        {
+          "anchor_east": 4,
+          "anchor_name": "示例锚点",
+          "anchor_south": 0,
+          "clear_layers": 1,
+          "depth": 2,
+          "ground": [
+            "3",
+            "?"
+          ],
+          "measured": "2026-12-01",
+          "name": "记录2",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 1
+        }
+      ],
+      "west": -1
+    },
+    {
+      "above": [
+        "???????",
+        "???????",
+        "?????!?",
+        "???????",
+        "???????",
+        "???????",
+        "???????"
+      ],
+      "clear": [
+        "legacy",
+        "none"
+      ],
+      "name": "随机场景 21",
+      "north": -3,
+      "now": [
+        ".......",
+        ".35.45.",
+        ".43555.",
+        ".333.5.",
+        ".33434.",
+        ".44.44.",
+        ".54554."
+      ],
+      "sites": [
+        {
+          "anchor_east": 6,
+          "anchor_name": "示例锚点",
+          "anchor_south": 1,
+          "clear_layers": 3,
+          "depth": 2,
+          "name": "记录0",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 3
+        },
+        {
+          "anchor_east": 5,
+          "anchor_name": "示例锚点",
+          "anchor_south": -1,
+          "clear_layers": 6,
+          "depth": 1,
+          "ground": [
+            "44"
+          ],
+          "measured": "2026-12-03",
+          "name": "记录1",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 2
+        }
+      ],
+      "west": -1
+    },
+    {
+      "above": [
+        "???????",
+        "???????",
+        "???1???",
+        "???????",
+        "???????",
+        "?????!?",
+        "???????"
+      ],
+      "clear": [
+        {
+          "doubt": false,
+          "layers": 1
+        },
+        "none"
+      ],
+      "name": "随机场景 22",
+      "north": -3,
+      "now": [
+        ".......",
+        ".33355.",
+        ".33535.",
+        ".35354.",
+        ".35453.",
+        ".44335.",
+        ".4.354."
+      ],
+      "sites": [
+        {
+          "anchor_east": 2,
+          "anchor_name": "示例锚点",
+          "anchor_south": -1,
+          "clear_layers": 1,
+          "depth": 1,
+          "ground": [
+            "5?"
+          ],
+          "measured": "2026-12-02",
+          "name": "记录0",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 2
+        },
+        {
+          "anchor_east": 5,
+          "anchor_name": "示例锚点",
+          "anchor_south": 2,
+          "clear_layers": 5,
+          "depth": 1,
+          "ground": [
+            "33"
+          ],
+          "name": "记录1",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 2
+        }
+      ],
+      "west": -1
+    },
+    {
+      "above": [
+        "???????",
+        "?????!?",
+        "?6???!?",
+        "??!????",
+        "???????",
+        "???????",
+        "???????"
+      ],
+      "clear": [
+        "none",
+        "none",
+        "none",
+        {
+          "doubt": false,
+          "layers": 6
+        }
+      ],
+      "name": "随机场景 23",
+      "north": -3,
+      "now": [
+        ".......",
+        ".545.3.",
+        ".4.5.4.",
+        ".43354.",
+        "..555..",
+        ".3.335.",
+        ".44554."
+      ],
+      "sites": [
+        {
+          "anchor_east": 2,
+          "anchor_name": "示例锚点",
+          "anchor_south": 0,
+          "clear_layers": 0,
+          "depth": 1,
+          "ground": [
+            "?5"
+          ],
+          "measured": "2026-12-03",
+          "name": "记录0",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 2
+        },
+        {
+          "anchor_east": 6,
+          "anchor_name": "示例锚点",
+          "anchor_south": -2,
+          "clear_layers": 4,
+          "depth": 2,
+          "ground": [
+            "??5",
+            "?55"
+          ],
+          "measured": "2026-12-02",
+          "name": "记录1",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 3
+        },
+        {
+          "anchor_east": 6,
+          "anchor_name": "示例锚点",
+          "anchor_south": -1,
+          "clear_layers": 2,
+          "depth": 1,
+          "ground": [
+            "3?3"
+          ],
+          "measured": "2026-12-01",
+          "name": "记录2",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 3
+        },
+        {
+          "anchor_east": 1,
+          "anchor_name": "示例锚点",
+          "anchor_south": -1,
+          "clear_layers": 6,
+          "depth": 1,
+          "ground": [
+            "?4"
+          ],
+          "measured": "2026-12-02",
+          "name": "记录3",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 2
+        }
+      ],
+      "west": -1
+    },
+    {
+      "above": [
+        "???????",
+        "???!?!?",
+        "???!?!?",
+        "???!4!?",
+        "???????",
+        "???????",
+        "???????"
+      ],
+      "clear": [
+        {
+          "doubt": false,
+          "layers": 4
+        }
+      ],
+      "name": "随机场景 24",
+      "north": -3,
+      "now": [
+        ".......",
+        ".3.4.3.",
+        ".45344.",
+        ".54454.",
+        ".4.533.",
+        ".4.334.",
+        ".33543."
+      ],
+      "sites": [
+        {
+          "anchor_east": 5,
+          "anchor_name": "示例锚点",
+          "anchor_south": -2,
+          "clear_layers": 4,
+          "depth": 3,
+          "ground": [
+            "?355",
+            "55?5",
+            "?453"
+          ],
+          "measured": "2026-12-02",
+          "name": "记录0",
+          "origin_x": 0,
+          "origin_z": 0,
+          "width": 4
+        }
+      ],
+      "west": -1
+    }
+  ]
+}

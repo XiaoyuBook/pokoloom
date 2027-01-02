@@ -151,21 +151,13 @@ impl IslandMap {
         }
         let far = |v: i32| !(-crate::map::LIMIT..=crate::map::LIMIT).contains(&v);
         for s in &raw.sites {
-            if s.width < 1 || s.depth < 1 || s.clear_layers < 0 {
-                return Err(bad(format!("场地 {} 的大小", s.name)));
-            }
-            if [
-                s.anchor_east,
-                s.anchor_south,
-                s.origin_x,
-                s.origin_z,
-                s.width,
-                s.depth,
-            ]
-            .into_iter()
-            .any(far)
-            {
-                return Err(bad(format!("场地 {} 太远", s.name)));
+            // 大小、坐标、`ground` 的形状一起查；宽深的上限与导入场地文件时相同。
+            if !s.fits() {
+                return Err(bad(format!(
+                    "场地 {} 的大小、坐标或 ground 不对（宽、深最多 {} 格）",
+                    s.name,
+                    crate::site::MAX_SITE_SIDE
+                )));
             }
         }
         for o in &raw.objects {

@@ -1,0 +1,44 @@
+{
+  "format": "pokoloom-field",
+  "format_version": "0.1",
+  "name": "台阶小场地",
+  "anchor": {
+    "name": "示例锚点",
+    "east": 20,
+    "south": 10
+  },
+  "origin": {
+    "x": -2,
+    "z": -3
+  },
+  "clear_layers": 4,
+  "height": [
+    "444444444",
+    "444444444",
+    "444444444",
+    "444454444",
+    "444444444",
+    "44444444?",
+    "444444444",
+    "444444444"
+  ],
+  "surface": [
+    "ggggggggg",
+    "ggggggggg",
+    "ggggggggg",
+    "ggggggggg",
+    "ggggggggg",
+    "gggggggg?",
+    "ggggggggg",
+    "ggggggggg"
+  ],
+  "obstacles": [
+    {
+      "name": "木桩",
+      "x": 5,
+      "z": 2,
+      "width": 1,
+      "depth": 1
+    }
+  ]
+}
