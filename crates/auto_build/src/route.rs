@@ -6,7 +6,7 @@
 use crate::plan::{Column, Dir};
 use std::{
     cmp::Reverse,
-    collections::{BTreeMap, BinaryHeap},
+    collections::{BTreeMap, BTreeSet, BinaryHeap},
 };
 
 /// 岛上的一格：在宝可梦中心门前以东、以南各多少格。
@@ -118,13 +118,12 @@ fn nearby(ground: &Heights, at: Spot, reach: i32) -> Option<i32> {
         .max()
 }
 
-/// 脚下连同四周都量过、一样高，可以放心降下去。
-pub fn open_below(ground: &Heights, at: Spot) -> bool {
+/// 脚下连同四邻都在能落脚的格 `open` 里、一样高，可以放心降下去。高度图是算飞多高用的，
+/// 水面、被占着的、前后矛盾的格也有高度，单凭它不能说能落脚。
+pub fn open_below(ground: &Heights, open: &BTreeSet<Spot>, at: Spot) -> bool {
     let here = ground.get(&at);
-    here.is_some()
-        && Dir::ALL
-            .iter()
-            .all(|&d| ground.get(&at.ahead(d, 1)) == here)
+    let fits = |s: Spot| open.contains(&s) && ground.get(&s) == here;
+    here.is_some() && fits(at) && Dir::ALL.iter().all(|&d| fits(at.ahead(d, 1)))
 }
 
 /// 规划从 `from` 到 `to` 的航线：少走弯路，也少翻高处，少穿没量过的地方，少拐弯。
@@ -292,10 +291,17 @@ mod tests {
     fn only_level_measured_ground_is_open_below() {
         let mut ground = flat(4);
         let at = Spot::new(0, 0);
-        assert!(open_below(&ground, at));
+        let all: BTreeSet<Spot> = ground.keys().copied().collect();
+        assert!(open_below(&ground, &all, at));
+        // 量过、一样高，可是自己或哪个邻格不能落脚。
+        for d in [None].into_iter().chain(Dir::ALL.map(Some)) {
+            let mut open = all.clone();
+            open.remove(&d.map_or(at, |d| at.ahead(d, 1)));
+            assert!(!open_below(&ground, &open, at), "{d:?}");
+        }
         ground.insert(Spot::new(1, 0), 3);
-        assert!(!open_below(&ground, at));
+        assert!(!open_below(&ground, &all, at));
         ground.remove(&Spot::new(1, 0));
-        assert!(!open_below(&ground, at));
+        assert!(!open_below(&ground, &all, at));
     }
 }

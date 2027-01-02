@@ -230,10 +230,15 @@ impl Field {
             .filter_map(|c| self.soil(c).map(|(h, _)| (c, h)))
     }
 
-    /// 贴地从 `from` 走到 `to`，只经过看清是空着、与起点一样高、没搭着 `built` 的格。过不去时没有。
-    pub fn walk(&self, from: Column, to: Column, built: &BTreeSet<Cell>) -> Option<Vec<Dir>> {
+    /// 占着东西的格，写明了高度的给出它顶上多高。
+    pub(crate) fn top(&self, c: Column) -> Option<i32> {
+        self.tops.get(&c).copied()
+    }
+
+    /// 贴地从 `from` 走到 `to`，只经过看清是空着、与起点一样高、`avoid` 里没有方块的格。过不去时没有。
+    pub fn walk(&self, from: Column, to: Column, avoid: &BTreeSet<Cell>) -> Option<Vec<Dir>> {
         let base = self.free("", from).ok()?;
-        let clear = |c: Column| built.iter().all(|b| (b.x, b.z) != c);
+        let clear = |c: Column| avoid.iter().all(|b| (b.x, b.z) != c);
         let mut back: BTreeMap<Column, Option<Dir>> = BTreeMap::from([(from, None)]);
         let mut queue = VecDeque::from([from]);
         while let Some(at) = queue.pop_front() {

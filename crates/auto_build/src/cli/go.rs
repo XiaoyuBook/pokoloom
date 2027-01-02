@@ -7,7 +7,8 @@ use crate::{
     route::{Anchor, Heights, Plan, Spot, open_below, plan},
     run::travel::{Trip, describe},
 };
-use island_map::{Cell as Known, IslandMap};
+use island_map::{Cell as Known, IslandMap, Surface};
+use std::collections::BTreeSet;
 
 pub(super) const OPTIONS: &str = "--to --from --facing --field --island --dry-run --port --memory \
     --out --stock --slot --device --video --built --confirm-real-device";
@@ -27,7 +28,8 @@ const SPARE: f32 = 1.25;
 /// 最多拿几处落脚格去试排施工步骤：排一次要几秒。
 const TRIES: usize = 6;
 
-/// 岛模型里本人扫描过的高度。初始地形没有核实过，不采用；场地以场地文件为准。
+/// 岛模型里本人扫描过的高度，只用来算飞多高。初始地形没有核实过，不采用；场地以场地文件为准，
+/// 占着的东西写明了高度就算到它顶上。
 fn heights(island: &IslandMap, field: &Field) -> Result<Heights, String> {
     let anchor = field.anchor().ok_or("场地文件的 anchor 没写 east、south")?;
     let mut ground: Heights = island
@@ -44,8 +46,22 @@ fn heights(island: &IslandMap, field: &Field) -> Result<Heights, String> {
             _ => None,
         })
         .collect();
-    ground.extend(field.heights().map(|(c, h)| (anchor.spot(c), h)));
+    let over = |c: Column, h: i32| field.top(c).map_or(h, |top| top.max(h));
+    ground.extend(field.heights().map(|(c, h)| (anchor.spot(c), over(c, h))));
     Ok(ground)
+}
+
+/// 能落脚的格：看清了、不矛盾、不是水、没有东西占着。场地范围内只信场地文件。
+fn landable(island: &IslandMap, field: &Field, anchor: Anchor) -> BTreeSet<Spot> {
+    let site: BTreeSet<Spot> = field.around(0).map(|c| anchor.spot(c)).collect();
+    let dry = island.cells().filter_map(|(p, c)| {
+        let reading = c.reading()?;
+        let spot = Spot::new(p.east, p.south);
+        (!reading.occupied && reading.surface != Surface::Water && !site.contains(&spot))
+            .then_some(spot)
+    });
+    let free = field.around(0).filter(|&c| field.open(c));
+    dry.chain(free.map(|c| anchor.spot(c))).collect()
 }
 
 /// 已经读好、核对过的现场。
@@ -56,10 +72,15 @@ struct Place {
     ground: Heights,
     /// 场地上已搭的方块，场地坐标。
     built: Cells,
+    /// 贴地不能碰的格：已搭的方块，加上施工要避开的。
+    avoid: Cells,
+    /// 能落脚的格，已扣掉 `avoid`。
+    open: BTreeSet<Spot>,
 }
 
 impl Place {
-    fn read(args: &Args, built: Cells) -> Result<Self, String> {
+    /// `avoid` 是施工要避开的格：不一定是方块，认格时不当方块画，只是不落脚、不贴地穿过。
+    fn read(args: &Args, built: Cells, avoid: &Cells) -> Result<Self, String> {
         let read = |name: &str| {
             std::fs::read_to_string(args.need(name)?).map_err(|e| format!("{name} 不可读：{e}"))
         };
@@ -78,11 +99,18 @@ impl Place {
             let top = ground.entry(anchor.spot((c.x, c.z))).or_insert(base);
             *top = (*top).max(base + c.y + 1);
         }
+        let avoid: Cells = built.union(avoid).copied().collect();
+        let mut open = landable(&island, &field, anchor);
+        for c in &avoid {
+            open.remove(&anchor.spot((c.x, c.z)));
+        }
         Ok(Self {
             field,
             anchor,
             ground,
             built,
+            avoid,
+            open,
         })
     }
 
@@ -96,11 +124,11 @@ impl Place {
         if taken(to) || beside.into_iter().any(taken) {
             return Err(format!("场地 {to:?} 或紧挨着它的格已有方块，不能停"));
         }
-        if !open_below(&self.ground, self.anchor.spot(to))
-            || !beside.into_iter().all(|c| self.field.open(c))
+        if !beside.into_iter().all(|c| self.field.open(c))
+            || !open_below(&self.ground, &self.open, self.anchor.spot(to))
         {
             return Err(format!(
-                "场地 {to:?} 前后左右一格内不平、被占着或没有量过，降下去不稳妥"
+                "场地 {to:?} 前后左右一格内不平、被占着、要避开或没有量过，降下去不稳妥"
             ));
         }
         // 认格时方块的层数从落脚格的地面算起，地面不一样高就会画错。
@@ -117,16 +145,22 @@ impl Place {
         plan(&self.ground, Spot::new(east, south), self.anchor.spot(to))
     }
 
-    /// 真机飞过去。
-    fn fly(&self, route: Plan, setup: Setup<'_>, turn: bool) -> Result<(), String> {
-        let to = self.anchor.cell(route.to);
-        let trip = Trip {
-            plan: route,
+    fn trip(&self, plan: Plan) -> Trip<'_> {
+        Trip {
+            plan,
             ground: &self.ground,
             field: &self.field,
             anchor: self.anchor,
             blocks: &self.built,
-        };
+            avoid: &self.avoid,
+            open: &self.open,
+        }
+    }
+
+    /// 真机飞过去。
+    fn fly(&self, route: Plan, setup: Setup<'_>, turn: bool) -> Result<(), String> {
+        let to = self.anchor.cell(route.to);
+        let trip = self.trip(route);
         devices(setup, |site| site.travel(&trip, turn))?;
         say(format!(
             "已到达场地 {to:?}（{}），已恢复正常形态",
@@ -152,14 +186,17 @@ fn intent(args: &Args) -> Result<(bool, bool), String> {
     }
 }
 
-/// 开设备要用的各项，都在按键之前核对。
-fn setup(args: &Args) -> Result<Setup<'_>, String> {
-    let stock = args
-        .need("--stock")?
+fn stock(args: &Args) -> Result<Vec<u32>, String> {
+    args.need("--stock")?
         .split(',')
         .map(|v| v.trim().parse().ok().filter(|n| (1..=STACK).contains(n)))
         .collect::<Option<Vec<u32>>>()
-        .ok_or("--stock 每格须 1..=99")?;
+        .ok_or_else(|| "--stock 每格须 1..=99".into())
+}
+
+/// 开设备要用的各项，都在按键之前核对。
+fn setup(args: &Args) -> Result<Setup<'_>, String> {
+    let stock = stock(args)?;
     let slot = slot_index(args.number("--slot")?, stock.len())?;
     let port = args.need("--port")?;
     crate::rig::board(port)?;
@@ -183,7 +220,7 @@ fn make_dir(setup: &Setup) -> Result<(), String> {
 
 pub(super) fn go(args: &Args) -> Result<(), String> {
     let (dry, turn) = intent(args)?;
-    let place = Place::read(args, cells_from(args, "--built")?)?;
+    let place = Place::read(args, cells_from(args, "--built")?, &Cells::new())?;
     let to = args.column("--to")?.ok_or("缺少 --to x,z")?;
     place.rest(to)?;
     let route = place.route(args, to)?;
@@ -309,7 +346,7 @@ pub(super) fn go_build(args: &Args) -> Result<(), String> {
     {
         return Err("--avoid 越界".into());
     }
-    let place = Place::read(args, mine.union(&others).copied().collect())?;
+    let place = Place::read(args, mine.union(&others).copied().collect(), &avoid)?;
     let found = landing(&place, args, &cells, &have, &avoid, at)?;
     say(format!("落脚格：场地 {:?}", found.to));
     say(describe(&found.route));
@@ -320,12 +357,7 @@ pub(super) fn go_build(args: &Args) -> Result<(), String> {
         found.seconds
     ));
     if args.flag("--stock") || !dry {
-        let stock = args
-            .need("--stock")?
-            .split(',')
-            .map(|v| v.trim().parse().map_err(|_| "--stock 每格须 1..=99"))
-            .collect::<Result<Vec<u32>, _>>()?;
-        enough(&stock, &found.steps)?;
+        enough(&stock(args)?, &found.steps)?;
     }
     if dry {
         return Ok(());
@@ -334,7 +366,10 @@ pub(super) fn go_build(args: &Args) -> Result<(), String> {
     if setup.out.join("job.jsonl").exists() {
         return Err("--out 里已有 job.jsonl，请换一个目录".into());
     }
-    // 两段各录一个文件。
+    // 两段各录一个文件。施工那个已经在的话，要飞完落了地才会被拒，所以现在就查。
+    if let Some(v) = setup.video.filter(|v| std::path::Path::new(v).exists()) {
+        return Err(format!("--video 的文件已经存在：{v}"));
+    }
     let film = setup.video.map(|v| {
         let path = std::path::Path::new(v);
         let stem = path.file_stem().unwrap_or_default().to_string_lossy();
@@ -384,6 +419,7 @@ fn build_args(args: &Args, to: Column, avoid: &Cells) -> Args {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use island_map::{Date, Pos, Reading, Sight, Status};
 
     const EXAMPLES: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/../../examples");
 
@@ -437,7 +473,7 @@ mod tests {
             z: c.z + at.1,
             ..*c
         }));
-        let place = Place::read(&args, built)?;
+        let place = Place::read(&args, built, &others)?;
         landing(&place, &args, &cells, &have, &others, at).map(|l| l.to)
     }
 
@@ -478,6 +514,10 @@ mod tests {
         assert!(whole(&[]).unwrap_err().contains("--confirm-real-device"));
         let why = whole(&["--dry-run", "--stock", "20"]).unwrap_err();
         assert!(why.contains("方块不够"), "{why}");
+        for bad in ["0", "200"] {
+            let why = whole(&["--dry-run", "--stock", bad]).unwrap_err();
+            assert!(why.contains("1..=99"), "{why}");
+        }
         let tall = blocks("tall", &[(3, 1, -3)]);
         assert!(
             whole(&["--dry-run", "--built", &tall])
@@ -542,7 +582,8 @@ mod tests {
             tower.clone(),
         ]);
         let args = Args(args.flat_map(|(k, v)| [k.to_owned(), v]).collect());
-        let place = Place::read(&args, cells_from(&args, "--built").unwrap()).unwrap();
+        let place =
+            Place::read(&args, cells_from(&args, "--built").unwrap(), &Cells::new()).unwrap();
         let over = plan(
             &place.ground,
             Spot::new(-10, 41),
@@ -553,6 +594,127 @@ mod tests {
         for path in [tower, low] {
             std::fs::remove_file(path).unwrap();
         }
+    }
+
+    fn place_with(field: &str, avoid: &[(i32, i32, i32)]) -> Place {
+        let args = Args(
+            [
+                ("--field", field.to_owned()),
+                (
+                    "--island",
+                    format!("{EXAMPLES}/island_field_test_site.json"),
+                ),
+            ]
+            .into_iter()
+            .flat_map(|(k, v)| [k.to_owned(), v])
+            .collect(),
+        );
+        let avoid = avoid.iter().map(|&(x, y, z)| Cell { x, y, z }).collect();
+        Place::read(&args, Cells::new(), &avoid).unwrap()
+    }
+
+    /// 反例：水面、被占着的、前后矛盾的格也有高度，曾经一概当成能落脚的平地。
+    #[test]
+    fn only_dry_free_undisputed_ground_is_landed_on() {
+        let field = Field::parse(
+            &std::fs::read_to_string(format!("{EXAMPLES}/field_test_site.json")).unwrap(),
+        )
+        .unwrap();
+        let anchor = field.anchor().unwrap();
+        let reading = |surface, occupied, height| Reading {
+            height,
+            surface,
+            occupied,
+        };
+        let plain = reading(Surface::Grass, false, 0);
+        let day = |n| Date::new(2026, 12, n).unwrap();
+        // 场地外一片 3×3 的平地，正中或一边换成别的样子。
+        let clear = |odd: Option<(Pos, Reading, bool)>| {
+            let mut map = IslandMap::new("测试");
+            for (e, s) in (-1..=1).flat_map(|e| (19..=21).map(move |s| (e, s))) {
+                map.observe(Pos::new(e, s), Sight::Clear(plain), day(1));
+            }
+            if let Some((p, r, torn)) = odd {
+                if !torn {
+                    map.forget(p);
+                }
+                map.observe(p, Sight::Clear(r), day(2));
+                assert_eq!(map.get(p).status() == Status::Conflict, torn);
+            }
+            let ground = heights(&map, &field).unwrap();
+            let open = landable(&map, &field, anchor);
+            open_below(&ground, &open, Spot::new(0, 20))
+        };
+        assert!(clear(None));
+        for at in [Pos::new(0, 20), Pos::new(1, 20), Pos::new(0, 19)] {
+            for (odd, torn) in [
+                (reading(Surface::Water, false, 0), false),
+                (reading(Surface::Grass, true, 0), false),
+                (reading(Surface::Grass, false, 1), true),
+            ] {
+                assert!(!clear(Some((at, odd, torn))), "{at:?} {odd:?}");
+            }
+        }
+        // 场地里紧挨着草苗的格，和停机时用的是同一个判断。
+        let place = place_with(&format!("{EXAMPLES}/field_test_site.json"), &[]);
+        let to = place.anchor.spot((3, -4));
+        let trip = place.trip(plan(&place.ground, to, to).unwrap());
+        assert!(trip.clear_below(to));
+        assert!(!trip.clear_below(place.anchor.spot((3, -3))));
+    }
+
+    /// 反例：要避开的格紧挨着默认的落脚格，原来照样落在那里，贴地补走还会穿过去。
+    #[test]
+    fn avoided_cells_are_neither_landed_beside_nor_walked_through() {
+        let first = pick((0, 0), &[], &[]).unwrap();
+        let args = build(&["--dry-run"]);
+        let cells = blueprint_cells(&args).unwrap();
+        let avoid = Cells::from([Cell {
+            x: first.0,
+            y: 0,
+            z: first.1 - 1,
+        }]);
+        let place = Place::read(&args, Cells::new(), &avoid).unwrap();
+        let to = landing(&place, &args, &cells, &Cells::new(), &avoid, (0, 0))
+            .unwrap()
+            .to;
+        assert!(
+            (to.0 - first.0).abs() + (to.1 - first.1 + 1).abs() > 1,
+            "{to:?}"
+        );
+        assert!(place.built.is_empty(), "不当方块拿去认格");
+        let from = (first.0, first.1 - 2);
+        let way = place.field.walk(from, first, &place.avoid).unwrap();
+        assert!(way.len() > 2, "{way:?}");
+    }
+
+    /// 反例：场地里的东西写明有 6 层高，航线却照地面算高度，会撞上去。
+    #[test]
+    fn the_route_clears_an_obstacle_of_known_height() {
+        let path = std::env::temp_dir().join(format!("poko-go-{}-tall.json", std::process::id()));
+        let text = std::fs::read_to_string(format!("{EXAMPLES}/field_test_site.json")).unwrap();
+        let mut json: serde_json::Value = serde_json::from_str(&text).unwrap();
+        for o in json["obstacles"].as_array_mut().unwrap() {
+            if (&o["x"], &o["z"]) == (&2.into(), &(-3).into()) {
+                o["layers"] = 6.into();
+            }
+        }
+        assert_ne!(
+            json,
+            serde_json::from_str::<serde_json::Value>(&text).unwrap()
+        );
+        std::fs::write(&path, json.to_string()).unwrap();
+        let level = |field: &str| {
+            let place = place_with(field, &[]);
+            let spot = |c| place.anchor.spot(c);
+            plan(&place.ground, spot((2, -5)), spot((2, -1)))
+                .unwrap()
+                .level
+        };
+        let tall = level(path.to_str().unwrap());
+        std::fs::remove_file(&path).unwrap();
+        assert!(level(&format!("{EXAMPLES}/field_test_site.json")) < 10);
+        assert!(tall >= 4 + 6 + crate::route::CLEAR, "{tall}");
     }
 
     /// 场地里的两格，岛坐标在东 -10 南 42 与东 -10 南 41。

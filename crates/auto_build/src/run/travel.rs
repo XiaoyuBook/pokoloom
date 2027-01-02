@@ -170,6 +170,10 @@ pub struct Trip<'a> {
     pub anchor: Anchor,
     /// 场地上已搭的方块，场地坐标，层数从目的地的地面算起。
     pub blocks: &'a BTreeSet<Cell>,
+    /// 贴地不能走进的格：已搭的方块，加上施工要避开的。
+    pub avoid: &'a BTreeSet<Cell>,
+    /// 能落脚的格，见 [`open_below`]。
+    pub open: &'a BTreeSet<Spot>,
 }
 
 /// 途中的账。
@@ -216,9 +220,9 @@ impl Log {
 }
 
 impl Trip<'_> {
-    /// 脚下连同四邻都量过、一样高，也没有东西占着。
-    fn clear_below(&self, at: Spot) -> bool {
-        open_below(self.ground, at) && !self.field.taken(self.anchor.cell(at))
+    /// 脚下连同四邻都量过、一样高，也没有水和别的东西占着。
+    pub(crate) fn clear_below(&self, at: Spot) -> bool {
+        open_below(self.ground, self.open, at)
     }
 
     /// 高处认不出时，能不能照记账降到底再认：眼前没有对话和菜单，每一步都有画面确认，
@@ -271,11 +275,11 @@ impl Site {
         })
     }
 
-    /// 停下之后：位置有把握、脚下量过且平整才降到底，并允许随后落地。
+    /// 停下之后：位置有把握、没有画面唱反调、脚下量过且平整才降到底，并允许随后落地。
     fn come_down(&mut self, trip: &Trip, log: &Log) -> Result<bool, String> {
         self.pad.check()?;
         let (_, shot) = self.eye.now()?;
-        if !log.sure || !shot.pouch_visible() || !trip.clear_below(log.at) {
+        if !trip.by_ledger(log, &shot) {
             return Ok(false);
         }
         if let Some(level) = log.level {
@@ -359,7 +363,7 @@ impl Site {
                 .walk(
                     trip.anchor.cell(found),
                     trip.anchor.cell(trip.plan.to),
-                    trip.blocks,
+                    trip.avoid,
                 )
                 .ok_or_else(|| format!("认出在 {found}，贴地过不去目的地"))?;
             for dir in way {
@@ -557,7 +561,12 @@ impl Site {
             height,
             ..Scene::grounded(trip.field, trip.blocks)
         };
-        let found = self.sight(&scene, trip.anchor.cell(log.at), log)?;
+        let found = self.sight(&scene, trip.anchor.cell(log.at), log);
+        // 照记账降下来的，贴地又认不出：那一格始终没有画面证实过，不能再凭它落地。
+        if found.is_err() && log.ledger && height <= 0.0 {
+            log.sure = false;
+        }
+        let found = found?;
         let spot = trip.anchor.spot(found.cell);
         let off = (spot.east - log.at.east).abs() + (spot.south - log.at.south).abs();
         say(format!("认出 {found}（{spot}），与记账差 {off} 格"));
@@ -765,6 +774,14 @@ mod landing {
             .collect()
     }
 
+    /// 场地里空着、没搭方块的格。
+    fn landable(field: &Field, blocks: &BTreeSet<Cell>) -> BTreeSet<Spot> {
+        let anchor = field.anchor().unwrap();
+        let bare = |c: Column| field.open(c) && blocks.iter().all(|b| (b.x, b.z) != c);
+        let all = field.heights().map(|(c, _)| c);
+        all.filter(|&c| bare(c)).map(|c| anchor.spot(c)).collect()
+    }
+
     /// 角色其实在 `truth`，影子盖住 `shade` 各格；账上在 `account`。返回结果与看完后的账。
     fn touch(
         truth: Column,
@@ -790,6 +807,8 @@ mod landing {
             field: &field,
             anchor,
             blocks: &blocks,
+            avoid: &blocks,
+            open: &landable(&field, &blocks),
         };
         let mut log = Log {
             ledger,
@@ -831,6 +850,80 @@ mod landing {
         }
     }
 
+    /// 在 (1,-5) 上空停下来，账由 `log` 给；返回降没降、允不允许落地、按了几回键。
+    fn halted(log: impl FnOnce(Log) -> Log) -> (bool, bool, usize) {
+        let (soil, blocks) = (site(), house());
+        let view = View {
+            blocks: blocks.clone(),
+            ..View::at(1.0, -5.0)
+        };
+        let shot = view.draw(&|c| soil.get(&c).copied());
+        let pixels = Arc::new(shot.image().bytes().to_vec());
+        let field = Field::parse(SITE).unwrap();
+        let anchor = field.anchor().unwrap();
+        let ground: Heights = field.heights().map(|(c, h)| (anchor.spot(c), h)).collect();
+        let to = anchor.spot((1, -5));
+        let trip = Trip {
+            plan: plan(&ground, to, to).unwrap(),
+            ground: &ground,
+            field: &field,
+            anchor,
+            blocks: &blocks,
+            avoid: &blocks,
+            open: &landable(&field, &blocks),
+        };
+        let log = log(Log {
+            level: Some(ground[&to] + 1),
+            ..Log::new(to)
+        });
+        let mut out = None;
+        with_site(
+            move |_| pixels.clone(),
+            |site, board, _| {
+                let down = site.come_down(&trip, &log).unwrap();
+                out = Some((down, site.controlled, actions(board).len()));
+            },
+        );
+        out.unwrap()
+    }
+
+    /// 反例：高处几张画面互相矛盾，已经不许照记账降了，停机收尾却仍照它降到底并解除变身。
+    #[test]
+    fn a_halt_never_descends_on_an_account_the_view_disputes() {
+        let (down, open, keys) = halted(|log| log);
+        assert!(down && open && keys > 0, "没有疑问时照常降下去");
+        let against = |log| Log {
+            against: true,
+            ..log
+        };
+        let unsure = |log| Log { sure: false, ..log };
+        assert_eq!(halted(against), (false, false, 0));
+        assert_eq!(halted(unsure), (false, false, 0));
+    }
+
+    /// 反例：照记账降到底，贴地认不出在哪，停机收尾仍凭那笔账解除变身。
+    #[test]
+    fn an_unconfirmed_account_does_not_survive_a_failed_look_at_the_ground() {
+        let (out, log) = touch((1, -5), &SHADE, (2, -5), true);
+        assert!(out.unwrap_err().contains("认不出"));
+        assert!(!log.sure);
+        assert_eq!(
+            halted(|now| Log {
+                level: None,
+                ..log_at(now, &log)
+            }),
+            (false, false, 0)
+        );
+    }
+    fn log_at(now: Log, log: &Log) -> Log {
+        Log {
+            sure: log.sure,
+            against: log.against,
+            ledger: log.ledger,
+            ..now
+        }
+    }
+
     /// 高处认出过的，贴地差一格就改账补走，不必停。
     #[test]
     fn a_neighbour_is_corrected_after_it_was_seen_from_above() {
@@ -854,6 +947,8 @@ mod landing {
             field: &field,
             anchor,
             blocks: &blocks,
+            avoid: &blocks,
+            open: &landable(&field, &blocks),
         };
         let good = || Log::new(to);
         let view = |pouch| {
@@ -889,6 +984,7 @@ mod landing {
         for (bad, why) in [
             ((1, -3), "紧挨着房子"),
             ((2, -3), "有草苗"),
+            ((3, -3), "紧挨着草苗"),
             ((-4, -8), "没量过"),
             ((1, -2), "房顶"),
         ] {
@@ -938,6 +1034,8 @@ mod landing {
             field: &field,
             anchor,
             blocks: &blocks,
+            avoid: &blocks,
+            open: &landable(&field, &blocks),
         };
         let mut log = Log {
             level: Some(trip.plan.ground.1 + 4),
@@ -1015,6 +1113,8 @@ mod landing {
             field: &field,
             anchor,
             blocks: &blocks,
+            avoid: &blocks,
+            open: &landable(&field, &blocks),
         };
         let night = View {
             path: [50, 60, 110],
