@@ -647,6 +647,8 @@ fn stop_and_close_during_a_stuck_restore<B: Board>() {
 
     holding(&rig);
     assert_eq!(rig.end(EndCause::EmergencyStop), Some(B::BEST));
+    // 固件处理完松键，要到下一次上报才看得见。
+    rig.advance(LAG);
     assert!(rig.is_neutral());
 
     // 重新连上，按着键直接关窗。
