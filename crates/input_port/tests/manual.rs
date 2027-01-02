@@ -1259,6 +1259,42 @@ fn input_does_not_reappear_with_a_returning_side() {
     }
 }
 
+/// A press that came and went between two looks is still told, in order; the
+/// latest status alone cannot show it.
+#[test]
+fn a_press_nobody_was_looking_at_is_still_on_the_trail() {
+    let (r, lease) = Rig::new();
+    let watch = r.port.status();
+    let from = watch.get().version;
+    for (seq, buttons) in [
+        (1, &[PadButton::A][..]),
+        (2, &[]),
+        (3, &[PadButton::B]),
+        (4, &[]),
+    ] {
+        lease.submit(&hold(seq, buttons)).unwrap();
+        r.advance(40);
+    }
+    assert!(r.status().held.is_neutral(), "all over by now");
+    let trail = watch.held_since(from);
+    let held: Vec<Vec<PadButton>> = trail
+        .iter()
+        .map(|(_, pad)| pad.buttons.iter().collect())
+        .collect();
+    let (a, b) = (vec![PadButton::A], vec![PadButton::B]);
+    assert_eq!(held, [vec![], a, vec![], b.clone(), vec![]]);
+    assert!(trail.windows(2).all(|w| w[0].0 < w[1].0));
+    // Asked from a later point on, it starts with what was in effect there.
+    assert_eq!(watch.held_since(trail[3].0), trail[3..]);
+    assert_eq!(watch.held_since(u64::MAX), trail[4..]);
+    // Nothing is claimed for a connection that is over.
+    r.port.stop_handle().stop();
+    while !matches!(watch.get().link, LinkState::Ended { .. }) {
+        watch.wait_newer(watch.get().version, ms(2000));
+    }
+    assert!(watch.held_since(0).is_empty());
+}
+
 #[test]
 fn a_watcher_sees_every_kind_of_change() {
     let (r, lease) = Rig::unsynchronized();

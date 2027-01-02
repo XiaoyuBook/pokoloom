@@ -46,7 +46,7 @@ fn open(
     // 规定的时长。等画面停住（`Eye::still`）仍按真实时钟走，不受这里影响。
     assert!(matches!(eye.clock, Clock::Real));
     eye.elapse(Some(0));
-    eye.now().unwrap();
+    first_picture(&mut eye);
     let options = SharedOptions {
         device: DeviceKind::EasyCon,
         port: "sim".into(),
@@ -175,6 +175,46 @@ fn easycon_release_written_but_picture_moving_is_unconfirmed() {
             assert!(err.contains("未确认松键") && err.contains("停住"), "{err}");
         } else {
             result.unwrap();
+        }
+    }
+}
+
+/// 实机：有宝可梦走动、下雨时画面一直在变，按“两帧几乎相同”永远等不到停住。镜头连着几帧停在
+/// 同一处就算停住；镜头在慢慢挪的不算，哪怕相邻两帧之间看不出来。反例：只同上一帧比位移的
+/// 实现，慢慢挪也会算成停住。
+#[test]
+fn easycon_rain_is_not_a_moving_camera_but_a_slow_drift_is() {
+    let _rig = DEVICE.lock().unwrap_or_else(|e| e.into_inner());
+    for step in [0, 3] {
+        let link = board();
+        let busy = Arc::new(AtomicBool::new(false));
+        let on = busy.clone();
+        let mut n = 0;
+        let (pad, mut eye) = open(&link, &Interrupt::default(), move || {
+            if !on.load(Ordering::Acquire) {
+                return Ok(frame(textured(View::Human, 0), 0));
+            }
+            n += 1;
+            let mut bytes = (*textured(View::Human, n * step)).clone();
+            // 每帧都不一样的雨丝。
+            for i in 0..60 {
+                let (x, y) = ((i * 271 + n * 613) % 1880, 60 + (i * 89 + n * 157) % 600);
+                for row in y..y + 90 {
+                    let p = (row * 1920 + x) * 4;
+                    bytes[p..p + 64].fill(235);
+                }
+            }
+            Ok(frame(Arc::new(bytes), 0))
+        })
+        .unwrap();
+        pad.hold(press(PadButton::A), 80).unwrap();
+        busy.store(true, Ordering::Release);
+        let done = pad.close_seen(&mut eye);
+        if step == 0 {
+            done.unwrap();
+        } else {
+            let err = done.unwrap_err();
+            assert!(err.contains("未确认松键") && err.contains("停住"), "{err}");
         }
     }
 }

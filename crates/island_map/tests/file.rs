@@ -32,9 +32,9 @@ fn dates_are_checked() {
 fn field_file_imports_at_island_coordinates() {
     let map = import_field(FIELD, day(27), false).unwrap();
     let c = map.coverage();
-    assert_eq!((c.clear, c.unclear, c.conflict, c.manual), (187, 0, 0, 0));
+    assert_eq!((c.clear, c.unclear, c.conflict, c.manual), (216, 0, 0, 0));
     // 场地 (x, z) 在锚点以东 -7 - x、以南 46 + z。场地左下角 (-5,-4) 没看清；
-    // 泥路上的 (1,-4) 是文件最后一行第 7 个字。
+    // 泥路上的 (1,-4) 是文件倒数第五行第 7 个字。
     assert_eq!(map.get(Pos::new(-7 + 5, 46 - 4)), Cell::Unseen);
     let path = map.get(Pos::new(-7 - 1, 46 - 4));
     assert_eq!(
@@ -73,19 +73,19 @@ fn field_file_imports_at_island_coordinates() {
         .cells()
         .filter(|(_, c)| c.reading().is_some_and(|r| r.occupied))
         .count();
-    assert_eq!(occupied, 48, "22 件占用物共占 48 格");
-    assert_eq!(map.objects.len(), 22);
+    assert_eq!(occupied, 52, "25 件占用物共占 52 格");
+    assert_eq!(map.objects.len(), 25);
     let (lo, hi) = map.bounds().unwrap();
     assert_eq!(
         (lo, hi),
-        (Pos::new(-7 - 12, 46 - 4), Pos::new(-7 + 5, 46 + 11))
+        (Pos::new(-7 - 12, 46 - 8), Pos::new(-7 + 5, 46 + 11))
     );
 }
 
 #[test]
 fn field_file_survives_the_round_trip() {
     let map = import_field(FIELD, day(27), true).unwrap();
-    assert_eq!(map.coverage().manual, 187);
+    assert_eq!(map.coverage().manual, 216);
     // 先过一遍岛模型文件，再导回场地文件，内容与原件逐项相同。
     let reloaded = IslandMap::from_json(&map.to_json()).unwrap();
     assert_eq!(reloaded, map);

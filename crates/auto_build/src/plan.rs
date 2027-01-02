@@ -418,6 +418,22 @@ impl Structure {
         Ok(Self { cells, layers })
     }
 
+    /// 供飘浮施工使用：只要格子，不排步行顺序，各层可以分成几块。
+    ///
+    /// 能否搭通由飘浮规划检查；`start`、`end`、`build`、`demolish` 都只用于步行，不可调用。
+    pub fn floating(cells: BTreeSet<Cell>) -> Result<Self, PlanError> {
+        let top = cells.iter().map(|c| c.y).max().ok_or(PlanError::Empty)?;
+        for y in 0..=top {
+            if !cells.iter().any(|c| c.y == y) {
+                return Err(PlanError::NoSupport { layer: y });
+            }
+        }
+        Ok(Self {
+            cells,
+            layers: Vec::new(),
+        })
+    }
+
     /// 展开蓝图中的填充，换成现场坐标：近侧左角为 `(0, 0)`，x 向右，z 朝远处。
     ///
     /// 蓝图的 z 朝向近侧（见编辑器说明的“坐标”），方向相反，要翻过来，否则会搭成镜像。实体、保留区等首版不处理，遇到即拒绝，不静默忽略。

@@ -35,15 +35,11 @@ pub const BODY_LAYERS: i32 = 2;
 ///    外框与各块填充的大小和坐标上溢、定位点与填充都在外框以内、物件标识不为空、填充不重叠。
 ///    预算和落位的占地都按外框算，伸出去的填充会绕过这两样。
 /// 3. 施工预算：外框每边不超过 [`MAX_SIDE`]，总共不超过 [`MAX_VOLUME`] 格。
-/// 4. 规划器收得下的内容和形状（[`Structure::cells_of`]、[`Structure::new`]）：没有实体和区域，
-///    只有一种材料，没有涂装，填充都是 0° 朝向，每层连成一片并压在下一层上。
+/// 4. 规划器收得下的内容和形状（[`Structure::cells_of`]、[`Structure::floating`]）：没有实体和
+///    区域，只有一种材料，没有涂装，填充都是 0° 朝向，从地面起每一层都有方块。各层可以分成几块，
+///    搭不搭得通由飘浮规划判断；正常形态另须每层连成一片，由命令行用 [`Structure::new`] 检查。
 ///    填充的四个字段（物件、范围、朝向、涂装）都在这里或第 2 步核对过，没有读进来却不管的。
 pub fn building(text: &str) -> Result<Building, String> {
-    building_from(text, None)
-}
-
-/// 同 [`building`]。`start` 是正常形态施工的起点；飘浮的出发格在建筑外，由飘浮规划自己检查，不用给。
-pub fn building_from(text: &str, start: Option<Column>) -> Result<Building, String> {
     if text.len() > MAX_TEXT_BYTES {
         return Err("蓝图无效：超过 32 MB".into());
     }
@@ -80,7 +76,7 @@ pub fn building_from(text: &str, start: Option<Column>) -> Result<Building, Stri
         return Err("蓝图暂不支持自动施工：含有转过朝向的方块".into());
     }
     let structure = Structure::cells_of(&blueprint)
-        .and_then(|cells| Structure::new(cells, start))
+        .and_then(Structure::floating)
         .map_err(|e| e.to_string())?;
     Ok(Building {
         blueprint,
@@ -122,6 +118,8 @@ pub struct Phase {
     /// `reach` 是相对出发格地面说的；别的列地面更低时，身子到那一列地面以上的层数更多，
     /// 净空要照各列自己的地面逐列核对（见 [`crate::placed::quote_of`]）。
     pub over: BTreeMap<Column, i32>,
+    /// 有几步停在被方块挡住镜头的地方：那里量不准走了几格，实机上容易停机。
+    pub blind: usize,
 }
 
 /// 给人看的数，`fly-plan` 打印的和界面显示的都是它。
@@ -171,54 +169,76 @@ pub fn fly(
     fixed: &BTreeSet<Cell>,
     start: Column,
 ) -> Result<Quote, String> {
+    Ok(Quote {
+        build: build(cells, have, fixed, start)?,
+        demolish: demolish(cells, have, fixed, start)?,
+    })
+}
+
+/// 把现场从 `have` 补到 `cells`。出发格上已有方块时，从最高那块的顶上起飞。
+pub fn build(
+    cells: &BTreeSet<Cell>,
+    have: &BTreeSet<Cell>,
+    fixed: &BTreeSet<Cell>,
+    start: Column,
+) -> Result<Phase, String> {
+    let steps = air::build(have, cells, fixed, start)?;
+    let sky = Sky::new(have.clone(), fixed.clone(), air::perch(have, start));
+    Ok(phase(&sky, steps, cells.difference(have).count(), 0))
+}
+
+/// 拆掉 `cells` 里不属于 `have` 的。
+pub fn demolish(
+    cells: &BTreeSet<Cell>,
+    have: &BTreeSet<Cell>,
+    fixed: &BTreeSet<Cell>,
+    start: Column,
+) -> Result<Phase, String> {
     let todo: BTreeSet<Cell> = cells.difference(have).copied().collect();
-    let build = air::build(have, cells, fixed, start)?;
-    let demolish = air::demolish_targets(cells, &todo, fixed, start)?;
+    let steps = air::demolish_targets(cells, &todo, fixed, start)?;
     let at = Cell {
         x: start.0,
         y: 0,
         z: start.1,
     };
-    let phase = |blocks: &BTreeSet<Cell>, steps: Vec<Fly>, hang, eaten: usize| {
-        let mut sky = Sky::new(blocks.clone(), fixed.clone(), at);
-        sky.hang = hang;
-        let seconds = air::seconds(&sky, &steps);
-        // 从出发格的地面出发，照步骤一格一格走：升降改变悬停的层，平移经过的每一格都算悬停过。
-        let mut here = at;
-        let mut over = BTreeMap::from([((here.x, here.z), here.y)]);
-        for step in &steps {
-            let hops = match *step {
-                Fly::Lift(n) => {
-                    here.y += n;
-                    0
-                }
-                Fly::Dash(dir, n) => {
-                    for _ in 0..n {
-                        here = air::beside(here, dir);
-                        let top = over.entry((here.x, here.z)).or_insert(here.y);
-                        *top = (*top).max(here.y);
-                    }
-                    n
-                }
-                Fly::Stamp(..) | Fly::Eat(_) => 0,
-            };
-            if hops == 0 {
-                let top = over.entry((here.x, here.z)).or_insert(here.y);
-                *top = (*top).max(here.y);
-            }
-        }
-        let highest = over.values().copied().max().unwrap_or(0);
-        Phase {
-            reach: highest.max(0) + BODY_LAYERS,
-            over,
-            steps,
-            blocks: todo.len(),
-            seconds,
-            energy: FLOAT_DRAIN * seconds + EAT_DRAIN * eaten as f32,
-        }
+    let mut sky = Sky::new(cells.clone(), fixed.clone(), at);
+    sky.hang = Hang::Under;
+    Ok(phase(&sky, steps, todo.len(), todo.len()))
+}
+
+fn phase(sky: &Sky, steps: Vec<Fly>, blocks: usize, eaten: usize) -> Phase {
+    let seconds = air::seconds(sky, &steps);
+    // 照步骤一格一格走：升降改变悬停的层，平移经过的每一格都算悬停过。
+    let mut here = sky.at;
+    let mut over = BTreeMap::new();
+    let mut visit = |at: Cell| {
+        let top = over.entry((at.x, at.z)).or_insert(at.y);
+        *top = (*top).max(at.y);
     };
-    Ok(Quote {
-        build: phase(have, build, Hang::Over, 0),
-        demolish: phase(cells, demolish, Hang::Under, todo.len()),
-    })
+    visit(here);
+    for step in &steps {
+        match *step {
+            Fly::Lift(n) => {
+                here.y += n;
+                visit(here);
+            }
+            Fly::Dash(dir, n) => {
+                for _ in 0..n {
+                    here = air::beside(here, dir);
+                    visit(here);
+                }
+            }
+            Fly::Stamp(..) | Fly::Eat(_) => {}
+        }
+    }
+    let highest = over.values().copied().max().unwrap_or(0);
+    Phase {
+        reach: highest.max(0) + BODY_LAYERS,
+        over,
+        blind: air::blind(sky, &steps) as usize,
+        steps,
+        blocks,
+        seconds,
+        energy: FLOAT_DRAIN * seconds + EAT_DRAIN * eaten as f32,
+    }
 }

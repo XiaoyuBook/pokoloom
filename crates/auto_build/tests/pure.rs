@@ -5,12 +5,13 @@ const LIB: &str = include_str!("../src/lib.rs");
 const MANIFEST: &str = include_str!("../Cargo.toml");
 const DESKTOP: &str = include_str!("../../../apps/desktop/src-tauri/Cargo.toml");
 /// 不开 `device` 也在的模块。
-const PURE: [(&str, &str); 5] = [
+const PURE: [(&str, &str); 6] = [
     ("air", include_str!("../src/air.rs")),
     ("field", include_str!("../src/field.rs")),
     ("placed", include_str!("../src/placed.rs")),
     ("plan", include_str!("../src/plan.rs")),
     ("quote", include_str!("../src/quote.rs")),
+    ("route", include_str!("../src/route.rs")),
 ];
 
 #[test]

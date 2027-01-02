@@ -204,3 +204,82 @@ fn water_beyond_the_field_does_not_hide_a_real_move() {
         assert!(air::verdict(wrong, &views(&known)).is_none(), "{wrong}");
     }
 }
+
+/// 飞回场地常落在 z=-5，从那里出发也要能搭拆。
+#[test]
+fn the_house_can_be_built_from_where_the_flight_lands() {
+    let field = Field::parse(SITE).unwrap();
+    for start in [(0, -5), (1, -5), (2, -5), (3, -5)] {
+        let laid = field.lay(&house(), (0, 0), start).unwrap();
+        // 走法与整栋相同，只算一小块，免得测试太慢。
+        air::build(&BTreeSet::new(), &row(3), &laid.fixed, laid.start).unwrap();
+        air::demolish(&row(3), &laid.fixed, laid.start).unwrap();
+    }
+    // 草叶占着的近侧格仍不能站。
+    assert!(refused(&house(), (0, 0), (5, -6)).contains("草"));
+}
+
+#[test]
+fn the_walk_keeps_to_known_empty_level_ground() {
+    let field = Field::parse(SITE).unwrap();
+    // 草苗在 (2,-3)，从它北边到南边要绕开。
+    let way = field.walk((2, -4), (2, -2), &BTreeSet::new()).unwrap();
+    let mut at = (2, -4);
+    for dir in &way {
+        let (x, z) = dir.delta();
+        at = (at.0 + x, at.1 + z);
+        assert_ne!(at, (2, -3));
+    }
+    assert_eq!((at, way.len()), ((2, -2), 4));
+    assert_eq!(field.walk((3, -4), (3, -4), &BTreeSet::new()), Some(vec![]));
+    for blocked in [(2, -3), (40, 40)] {
+        assert_eq!(field.walk((3, -4), blocked, &BTreeSet::new()), None);
+    }
+}
+
+/// 反例：直线上搭了一块，照旧规划会一头撞上去。
+#[test]
+fn the_walk_goes_round_what_has_been_built() {
+    let field = Field::parse(SITE).unwrap();
+    let (from, to) = ((1, -6), (1, -4));
+    assert_eq!(field.walk(from, to, &BTreeSet::new()).unwrap().len(), 2);
+    let one = BTreeSet::from([Cell { x: 1, y: 0, z: -5 }]);
+    assert_eq!(field.walk(from, to, &one).unwrap().len(), 4);
+    let goal = BTreeSet::from([Cell { x: 1, y: 0, z: -4 }]);
+    assert_eq!(field.walk(from, to, &goal), None);
+}
+
+/// 写明只有一层高的草苗，上面可以飞；没写高度的照旧整列不能进。
+#[test]
+fn a_low_obstacle_of_known_height_only_blocks_its_own_layers() {
+    let plant = |layers: serde_json::Value| {
+        let mut json: serde_json::Value = serde_json::from_str(SITE).unwrap();
+        let list = json["obstacles"].as_array_mut().unwrap();
+        let sprout = list.iter_mut().find(|o| o["name"] == "草苗").unwrap();
+        sprout["layers"] = layers;
+        Field::parse(&json.to_string())
+    };
+    let tall = |field: &Field| {
+        let laid = field.lay(&row(1), (1, -2), (1, -5)).unwrap();
+        laid.fixed.iter().filter(|c| (c.x, c.z) == (1, -1)).count()
+    };
+    let unknown = plant(serde_json::Value::Null).unwrap();
+    assert!(tall(&unknown) > 1);
+    assert_eq!(tall(&plant(1.into()).unwrap()), 1);
+    for bad in [0, -1, 65] {
+        assert!(plant(bad.into()).is_err(), "{bad}");
+    }
+    // 同一格还有一样没写高度的东西时，高度不明。
+    for first in [true, false] {
+        let mut json: serde_json::Value = serde_json::from_str(SITE).unwrap();
+        let list = json["obstacles"].as_array_mut().unwrap();
+        let low = serde_json::json!({"name":"矮","x":1,"z":-1,"width":1,"depth":1,"layers":1});
+        let mut high = low.clone();
+        high.as_object_mut().unwrap().remove("layers");
+        list.extend(if first { [low, high] } else { [high, low] });
+        let field = Field::parse(&json.to_string()).unwrap();
+        let laid = field.lay(&row(1), (3, -2), (1, -5)).unwrap();
+        let n = laid.fixed.iter().filter(|c| (c.x, c.z) == (-2, 1)).count();
+        assert!(n > 1, "{first}");
+    }
+}

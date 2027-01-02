@@ -3,6 +3,7 @@
 //! 数字和文字的样子不随仓库发布，由程序在本机现场学习并存入本地配置，见 [`Memory`]。
 
 use crate::air::Size;
+use crate::target::Need;
 use std::collections::{BTreeMap, BTreeSet};
 use video_hub::RawFrame;
 use vision_ops::pixel::{ImageView, PixelFormat, Plane, Rect, RgbaImage};
@@ -122,6 +123,7 @@ impl Shot {
                     Ink::Dark => p.iter().all(|&v| v < 135) && spread(p) < 45,
                     Ink::White => p.iter().all(|&v| v > 205),
                     Ink::Pure => p.iter().all(|&v| v > 236),
+                    Ink::Plain => p.iter().all(|&v| v > 205) && spread(p) < 32,
                 });
             }
         }
@@ -153,8 +155,46 @@ impl Shot {
         self.mask(rect(986, 1024, 32, 32), Ink::Pure)
     }
 
+    /// 飘浮手持方块并按住 ZL 时，提示行末尾的“更改模式：××”。写的是按下后会切到的模式，
+    /// 因此普通放置时显示“替换”，替换模式下显示别的字。松开 ZL 时整行排版不同，对不上。
+    ///
+    /// 按纯白取，只留笔画的芯，当样本用；拿画面去对时用 [`Self::mode_seen`]。
+    pub fn mode_text(&self) -> Mask {
+        self.mask(rect(MODE.0, MODE.1, MODE.2, MODE.3), Ink::Pure)
+    }
+
+    /// 同一块区域里够亮的地方：笔画连同边缘都在内，背景偏亮时也会算进来。
+    pub fn mode_seen(&self) -> Mask {
+        self.mask(rect(MODE.0, MODE.1, MODE.2, MODE.3), Ink::White)
+    }
+
+    /// 同 [`Self::mode_seen`]，但只留不带颜色的亮处：晒亮的沙面够亮却偏黄。
+    fn mode_plain(&self) -> Mask {
+        self.mask(rect(MODE.0, MODE.1, MODE.2, MODE.3), Ink::Plain)
+    }
+
+    /// 解除变身确认框底部提问的那行白字。
+    ///
+    /// 这行字印在蓝色的对话面板上，面板不透明，后面是什么场景都不影响；右侧“是/否”选框
+    /// 四周则是场景，不能拿来当样本。区域里不是白字的地方须绝大部分是面板的蓝色，
+    /// 否则当作没有面板，返回空白。实机四张不同背景的确认框上这个比例都是 94%，
+    /// 没有确认框时不到 1%。
     pub fn dialog(&self) -> Mask {
-        self.mask(rect(1240, 560, 360, 180), Ink::Dark)
+        let area = rect(ASK.0, ASK.1, ASK.2, ASK.3);
+        let mut mask = self.mask(area, Ink::White);
+        let (mut panel, mut rest) = (0, 0);
+        for (i, ink) in mask.bits.iter().enumerate() {
+            if !ink {
+                let (x, y) = (i as u32 % area.width, i as u32 / area.width);
+                let [r, g, b] = self.rgb((area.x + x) as i32, (area.y + y) as i32);
+                rest += 1;
+                panel += usize::from(b > 120 && b > r.max(g).saturating_add(40));
+            }
+        }
+        if panel * 5 < rest * 4 {
+            mask.bits.fill(false);
+        }
+        mask
     }
     pub fn yes_chosen(&self) -> bool {
         (650..700)
@@ -195,6 +235,14 @@ impl Shot {
         slots.into_iter().find(|&slot| self.slot_lit(slot))
     }
 
+    /// 能力盘上沿的能量弧，从左到右 61 个点。
+    ///
+    /// 飘浮时蓝色储备弧上有三段：剩余的（从左端的紫蓝渐变到右端的天蓝）、这次飞行已经用掉的
+    /// （浅蓝，落地后变成空槽）、空槽（灰）。门槛按实机量到的范围定（四十多张画面、两千多个点，
+    /// 交界处的过渡点不计）：剩余的红 + 绿在 304–360 之间，左端约 (157, 150, 253)，
+    /// 右端约 (125, 182, 253) 到 (150, 199, 255)；用掉的红 + 绿在 407–413 之间，
+    /// 约 (184, 225, 255)；空槽三个通道都在 218 以上。两段只凭红或只凭绿分不干净，
+    /// 取红 + 绿的中点 371。黄色一侧没有新的实测数据，门槛未动。
     fn arc(&self) -> impl Iterator<Item = ArcPoint> + '_ {
         (0..=60).map(|i| {
             let a = (-51.0 + 102.0 * i as f32 / 60.0).to_radians();
@@ -202,10 +250,13 @@ impl Shot {
                 (1722.0 + 157.0 * a.sin()) as i32,
                 (1005.0 - 157.0 * a.cos()) as i32,
             );
+            let warm = u32::from(r) + u32::from(g);
             if r > 200 && g > 140 && b < 120 {
                 ArcPoint::Yellow
-            } else if b > 200 && r < 170 && b - g.min(b) > 40 {
+            } else if b > 200 && r < 200 && warm < 371 && b > g.saturating_add(40) {
                 ArcPoint::Blue
+            } else if b > 235 && r < 212 && warm >= 371 && b > r.saturating_add(44) {
+                ArcPoint::Faded
             } else if r.min(g).min(b) > 190 && spread(c) < 25 {
                 ArcPoint::Empty
             } else {
@@ -225,22 +276,45 @@ impl Shot {
             blue: blue as f32 / 61.,
         }
     }
+    /// 弧形可信时的读数：同一种颜色从最左端画到某处，其后不再出现；杂色至多两个点。
+    ///
+    /// 蓝色弧用掉的部分是浅蓝，不算剩余，且只许紧跟在蓝色后面、空槽之前，出现在别处一律
+    /// 不采信。夹在同一段中间、颜色认不出的单个点（比如被什么盖了一下）记作杂色，不算断开；
+    /// 中间露出空槽则照旧不采信。
     pub(crate) fn reliable_energy(&self) -> Option<EnergyReading> {
         if !self.pouch_visible() {
             return None;
         }
+        let seen: Vec<ArcPoint> = self.arc().collect();
         let mut color = None;
-        let (mut points, mut other, mut ended) = (0, 0, false);
-        for (i, p) in self.arc().enumerate() {
-            if matches!(p, ArcPoint::Yellow | ArcPoint::Blue) {
-                if ended || color.is_none() && i > 1 || color.is_some_and(|c| c != p) {
-                    return None;
+        let (mut points, mut other, mut ended, mut empty) = (0, 0, false, false);
+        for (i, &p) in seen.iter().enumerate() {
+            // 两边是同一段有颜色的弧，中间这一个点认不出或串成了浅蓝。
+            let speck = i > 0
+                && i + 1 < seen.len()
+                && seen[i - 1] == seen[i + 1]
+                && matches!(seen[i - 1], ArcPoint::Yellow | ArcPoint::Blue)
+                && matches!(p, ArcPoint::Other | ArcPoint::Faded);
+            match p {
+                _ if speck => other += 1,
+                ArcPoint::Yellow | ArcPoint::Blue => {
+                    if ended || color.is_none() && i > 1 || color.is_some_and(|c| c != p) {
+                        return None;
+                    }
+                    color = Some(p);
+                    points += 1;
                 }
-                color = Some(p);
-                points += 1;
-            } else {
-                ended |= color.is_some();
-                other += usize::from(p == ArcPoint::Other);
+                ArcPoint::Faded => {
+                    if color != Some(ArcPoint::Blue) || empty {
+                        return None;
+                    }
+                    ended = true;
+                }
+                ArcPoint::Empty | ArcPoint::Other => {
+                    ended |= color.is_some();
+                    empty |= p == ArcPoint::Empty;
+                    other += usize::from(p == ArcPoint::Other);
+                }
             }
         }
         (other <= 2).then_some(EnergyReading {
@@ -254,6 +328,38 @@ impl Shot {
     /// 附近别的蓝色宝可梦也会被找到，因此取最靠近画面中央的一团；镜头总是大致对着角色。
     pub fn floater(&self) -> Option<(i32, i32)> {
         self.floater_near((120, 73), 26)
+    }
+
+    /// 飘浮角色中心的缩略坐标，比 [`Self::floater`] 稳，供从单张画面定位。
+    ///
+    /// 日落前后帽兜被照成白色，只按颜色找会剩下身子边缘一条蓝，中心能偏五个像素。
+    /// 这里先按颜色找到大概位置，再取整个角色轮廓的上下左右。夜里颜色不偏，也分不开泥路，照旧。
+    pub fn floater_outline(&self) -> Option<(i32, i32)> {
+        let (cx, cy) = self.floater()?;
+        if self.light() == Light::Night {
+            return Some((cx, cy));
+        }
+        let (mut xs, mut ys) = (Vec::new(), Vec::new());
+        for (x, y) in (cy - 17..=cy + 10).flat_map(|y| (cx - 15..=cx + 15).map(move |x| (x, y))) {
+            let [r, _, b] = self.rgb(x * 8 + 4, y * 8 + 4).map(i32::from);
+            // 角色从头到脚都不缺蓝，草地、泥路和手上的预览都缺。
+            if b > 110 && b * 100 > r * 78 {
+                xs.push(x);
+                ys.push(y);
+            }
+        }
+        // 两头各去掉二十分之一，免得花和雨点把轮廓撑大。
+        let middle = |mut v: Vec<i32>| {
+            v.sort_unstable();
+            let cut = v.len() / 20;
+            (v[cut] + v[v.len() - 1 - cut]) as f32 / 2.0
+        };
+        if xs.len() < 40 {
+            return Some((cx, cy));
+        }
+        // 按颜色求的是面积中心，下半身占得多，比轮廓的正中低 3.5 个像素。
+        let (x, y) = (middle(xs) + 0.5, middle(ys) + 3.5);
+        Some((x.round() as i32, y.round() as i32))
     }
 
     /// 离 `from` 最近且不超过 `limit` 的角色位置，供移动途中逐帧跟踪。
@@ -275,20 +381,30 @@ impl Shot {
         let wide = (limit + 16).pow(2);
         let most = near
             .iter()
-            .filter(|b| far(b.0) <= wide)
-            .map(|b| b.1)
+            .filter(|b| far(b.at) <= wide)
+            .map(|b| b.size)
             .max()?;
-        near.into_iter()
-            .filter(|b| far(b.0) <= limit * limit && b.1 * 3 > most)
-            .map(|b| b.0)
-            .min_by_key(|&c| far(c))
+        let first = near
+            .iter()
+            .filter(|b| far(b.at) <= limit * limit && b.size * 3 > most)
+            .min_by_key(|b| far(b.at))?;
+        // 实机：帽子上的圈会把角色分成帽子和身子两团，哪团离得近随镜头变，位置就差出七八格缩略像素。
+        // 挨着、中心又相距不到一个身子的几团是同一个角色，取最大的一团；面前一格的预览离得远，不算。
+        let same = |b: &&Blob| {
+            let (dx, dy) = (b.at.0 - first.at.0, b.at.1 - first.at.1);
+            b.touches(first) && dx * dx + dy * dy <= BODY * BODY
+        };
+        near.iter()
+            .filter(same)
+            .max_by_key(|b| (b.size, -far(b.at)))
+            .map(|b| b.at)
     }
 
     /// 画面中部大小像角色身体的浅蓝色块的中心和面积。
     ///
     /// 角色身体下半部是浅蓝色，上半部的帽兜是浅紫色，低头时会盖住大半个身体，
     /// 因此两种颜色合起来算；草地、泥路和方块都没有这两种颜色。
-    fn blues(&self, light: Light) -> Vec<((i32, i32), i32)> {
+    fn blues(&self, light: Light) -> Vec<Blob> {
         let color = |x: i32, y: i32| self.rgb(x * 8 + 4, y * 8 + 4).map(i32::from);
         let hood = |x: i32, y: i32| {
             let [r, g, b] = color(x, y);
@@ -334,7 +450,16 @@ impl Shot {
             if (5..=if whole { 450 } else { 260 }).contains(&blob.len()) {
                 let n = blob.len() as i32;
                 let (x, y) = blob.iter().fold((0, 0), |s, c| (s.0 + c.0, s.1 + c.1));
-                found.push(((x / n, y / n), n));
+                let span = |of: fn(&(i32, i32)) -> i32| {
+                    let all = blob.iter().map(of);
+                    (all.clone().min().unwrap_or(0), all.max().unwrap_or(0))
+                };
+                found.push(Blob {
+                    at: (x / n, y / n),
+                    size: n,
+                    across: span(|c| c.0),
+                    down: span(|c| c.1),
+                });
             }
         }
         found
@@ -343,7 +468,7 @@ impl Shot {
     /// 现在是什么光线。游戏按主机时钟换光，从画面整体的红蓝之比看得出来：
     /// 实测夜里 0.5～0.9，白天 1.2～2.3，傍晚 2.4 以上。白天飞在海面上也会偏蓝，但亮得多；
     /// 白天满眼草地时红蓝比也高，但红不会多过绿。
-    fn light(&self) -> Light {
+    pub fn light(&self) -> Light {
         let (mut red, mut green, mut blue, mut n) = (0, 0, 0, 0);
         for (x, y) in (6..96).flat_map(|y| (4..236).map(move |x| (x, y))) {
             let [r, g, b] = self.rgb(x * 8 + 4, y * 8 + 4).map(u32::from);
@@ -359,6 +484,23 @@ impl Shot {
         } else {
             Light::Day
         }
+    }
+
+    /// 八分之一大小的偏红程度：红减绿占总亮度的几成。泥路高，草地低，云影和明暗影响不大。
+    pub fn tint(&self) -> Vec<f32> {
+        (0..TW * TH)
+            .map(|i| {
+                let (x, y) = ((i % TW * TS) as i32, (i / TW * TS) as i32);
+                let mut sum = [0i32; 3];
+                for (dx, dy) in (0..16).map(|k| (k % 4 * 2, k / 4 * 2)) {
+                    let p = self.rgb(x + dx, y + dy);
+                    for (s, v) in sum.iter_mut().zip(p) {
+                        *s += i32::from(v);
+                    }
+                }
+                (sum[0] - sum[1]) as f32 / sum.iter().sum::<i32>().max(1) as f32
+            })
+            .collect()
     }
 
     /// 供判断角色是否移动的八分之一灰度图。
@@ -382,9 +524,28 @@ impl Shot {
     }
 }
 
+/// 同一个角色分成的几团，中心最多相距这么多缩略像素。实机量到帽子与身子两团相距 6.2～7.7。
+const BODY: i32 = 10;
+
+/// 一团像角色的颜色：中心、面积和横竖各占的范围，缩略像素。
+struct Blob {
+    at: (i32, i32),
+    size: i32,
+    across: (i32, i32),
+    down: (i32, i32),
+}
+
+impl Blob {
+    /// 两团之间至多隔一行或一列。
+    fn touches(&self, other: &Blob) -> bool {
+        let near = |a: (i32, i32), b: (i32, i32)| a.0 <= b.1 + 2 && b.0 <= a.1 + 2;
+        near(self.across, other.across) && near(self.down, other.down)
+    }
+}
+
 /// 游戏里的光线。同一样东西在不同光线下颜色差得很远。
-#[derive(Clone, Copy, Debug, Eq, PartialEq)]
-enum Light {
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub enum Light {
     Day,
     Dusk,
     Night,
@@ -401,6 +562,8 @@ enum Ink {
     White,
     /// 纯白。浅色沙面最亮约 230，按普通白字取会和字连成一片。
     Pure,
+    /// 够亮又不带颜色。
+    Plain,
 }
 
 /// 二值小图。
@@ -410,7 +573,23 @@ pub struct Mask {
     bits: Vec<bool>,
 }
 
+/// 各样本取自画面上多大的一块：宽、高。尺寸不符的样本和画面对不上。
+fn shape(name: &str) -> (u32, u32) {
+    match name {
+        "float" | "crush" => (190, 38),
+        TEXT_PLACE | TEXT_REPLACE => (MODE.2, MODE.3),
+        TEXT_LAND => (ASK.2, ASK.3),
+        _ if Size::ALL.iter().any(|s| s.text() == name) => (32, 32),
+        _ => (450, 36),
+    }
+}
+
 impl Mask {
+    /// 宽高正好是 `(w, h)`。
+    fn fits(&self, (w, h): (u32, u32)) -> bool {
+        self.width == w && self.bits.len() == (w * h) as usize
+    }
+
     /// 白字 `self` 是否出现在 `seen` 里。背景偏亮时逐点重合率会下降，
     /// 因此分开看：字的位置要亮，其余位置不能也大片发亮。
     pub fn lettering_in(&self, seen: &Self) -> bool {
@@ -446,7 +625,9 @@ impl Mask {
             return None;
         }
         let (clean, damaged) = self.strip_border();
-        (!damaged).then(|| clean.ink())
+        // 图标的底边会伸进窗口里。清掉它以后剩下的还够写一个数字，就交给打分去认。
+        let ink = clean.ink();
+        (!damaged || ink >= 30).then_some(ink)
     }
 
     fn strip_border(&self) -> (Self, bool) {
@@ -582,6 +763,47 @@ impl Mask {
     pub fn ink(&self) -> usize {
         self.bits.iter().filter(|b| **b).count()
     }
+    /// 第 `from` 到 `to` 列。
+    fn columns(&self, from: u32, to: u32) -> Self {
+        let w = self.width as usize;
+        Self {
+            width: to - from,
+            bits: self
+                .bits
+                .chunks(w)
+                .flat_map(|row| row[from as usize..to as usize].iter().copied())
+                .collect(),
+        }
+    }
+    /// 自己的笔画在 `seen` 里亮着的比例，以及笔画以外的地方在 `seen` 里亮着的比例。
+    fn lit_in(&self, seen: &Self) -> (f32, f32) {
+        if self.width != seen.width || self.bits.len() != seen.bits.len() {
+            return (0.0, 1.0);
+        }
+        let (mut on, mut lit, mut off, mut glare) = (0, 0, 0, 0);
+        for (&a, &b) in self.bits.iter().zip(&seen.bits) {
+            if a {
+                on += 1;
+                lit += i32::from(b);
+            } else {
+                off += 1;
+                glare += i32::from(b);
+            }
+        }
+        (
+            lit as f32 / on.max(1) as f32,
+            glare as f32 / off.max(1) as f32,
+        )
+    }
+    /// 有至少 `least` 个点的笔画，又不到一半发白。
+    fn worded(&self, least: usize) -> bool {
+        self.ink() >= least && self.ink() < self.bits.len() / 2
+    }
+    /// 像一行提问的文字：有足够的笔画，又不是大片发白。两张空白互相比较会算作完全相同，
+    /// 因此空白不能当样本，也不能拿去比。
+    fn asks(&self) -> bool {
+        self.ink() > 400 && self.ink() < self.bits.len() / 3
+    }
 }
 
 /// 现场学到的数字与文字。只保存在本机，不进仓库。
@@ -600,6 +822,18 @@ const BLANK: u8 = 10;
 const SAME_DIGIT: f32 = 1.1;
 const DIGIT_LEAD: f32 = 0.15;
 const SAME_TEXT: f32 = 0.7;
+/// 按住 ZL 时提示行里的放置模式：普通放置的样本，和替换模式的反例。
+pub const TEXT_PLACE: &str = "place_mode";
+pub const TEXT_REPLACE: &str = "replace_mode";
+/// 解除变身的确认框。
+pub const TEXT_LAND: &str = "land_dialog";
+/// 按住 ZL 时提示行末尾“更改模式：××”所在的区域：左、上、宽、高。实机上“更改模式：”
+/// 占 x 1052–1170，后面的两个字占 x 1185–1238。
+const MODE: (u32, u32, u32, u32) = (1040, 1022, 210, 36);
+/// 区域里从第几列起是模式的两个字。
+const MODE_WORD: u32 = 132;
+/// 确认框底部提问那行字所在的区域：左、上、宽、高。实机上字占 x 434–901、y 910–949。
+const ASK: (u32, u32, u32, u32) = (420, 896, 520, 72);
 const DIFFERENT_TEXT: f32 = 0.55;
 
 impl Memory {
@@ -643,6 +877,151 @@ impl Memory {
         *self = candidate;
         Ok(())
     }
+    /// 放置模式的样本拆成两段：“更改模式：”和后面的两个字。样本须是 [`Shot::mode_text`] 的尺寸，
+    /// 两段各有足够的笔画。
+    fn mode_sample(&self, name: &str) -> Result<(Mask, Mask), String> {
+        self.texts
+            .get(name)
+            .filter(|m| m.width == MODE.2 && m.bits.len() == (MODE.2 * MODE.3) as usize)
+            .map(|m| (m.columns(0, MODE_WORD), m.columns(MODE_WORD, MODE.2)))
+            .filter(|(lead, word)| lead.worded(150) && word.worded(80))
+            .ok_or_else(|| format!("须先有效标定 {name}"))
+    }
+    /// 普通放置与替换模式两个样本：前一段是同样的字，后两个字须分得开。
+    /// 返回普通放置的两段和替换模式的后两个字。
+    fn modes(&self) -> Result<(Mask, Mask, Mask), String> {
+        let (lead, place) = self.mode_sample(TEXT_PLACE)?;
+        let (_, replace) = self.mode_sample(TEXT_REPLACE)?;
+        if place.lit_in(&replace).0 >= 0.5 || replace.lit_in(&place).0 >= 0.5 {
+            return Err("普通放置与替换模式的提示样本过近，须重新标定".into());
+        }
+        Ok((lead, place, replace))
+    }
+    /// 学习放置模式的提示样本：须是按住 ZL 时的那一行，字后面不能是一片白。
+    /// 另一个样本已学过时，两者分不开就拒绝。
+    pub(crate) fn learn_mode(&mut self, name: &str, shot: &Shot) -> Result<(), String> {
+        let mut candidate = self.clone();
+        candidate.learn_text(name, shot.mode_text());
+        let (lead, word) = candidate
+            .mode_sample(name)
+            .map_err(|_| "提示行文字缺失或被遮挡；须是飘浮手持方块并按住 ZL 时的画面")?;
+        let seen = shot.mode_seen();
+        if !lead.lettering_in(&seen.columns(0, MODE_WORD))
+            || !word.lettering_in(&seen.columns(MODE_WORD, MODE.2))
+        {
+            return Err("提示行后面的背景太亮，笔画取不干净，请换一张".into());
+        }
+        let other = if name == TEXT_PLACE {
+            TEXT_REPLACE
+        } else {
+            TEXT_PLACE
+        };
+        if candidate.texts.contains_key(other) {
+            // 两种模式按住 ZL 时前一段是同样的字、排在同样的位置；对不上说明有一张没按住 ZL。
+            let (same, _) = candidate.mode_sample(other)?;
+            if !same.lettering_in(&seen.columns(0, MODE_WORD)) {
+                return Err(
+                    "两张提示行的前一段对不上：都须是飘浮手持方块并按住 ZL 时的画面".into(),
+                );
+            }
+            candidate.modes()?;
+        }
+        *self = candidate;
+        Ok(())
+    }
+    /// 画面明确处于普通放置。拿不准一律为假。
+    ///
+    /// 同一行字换个背景，按纯白取出来的笔画只有一半重合，两种模式又共用前五个字，整行比
+    /// 重合率分不开。改为分段看笔画有没有点亮：“更改模式：”和普通放置的两个字都须亮着
+    /// （这行字只在按住 ZL 时排在这里），替换模式那两个字的笔画不能亮到六成，字以外不能
+    /// 大片发白。实机上这三个比例是：普通放置 0.98 以上、0.98 以上、0.36 以下；
+    /// 替换模式下普通放置的两个字只亮 0.39；没按住 ZL 时前一段只亮 0.42。
+    pub(crate) fn places(&self, shot: &Shot) -> bool {
+        self.modes().is_ok_and(|(same, place, replace)| {
+            [shot.mode_seen(), shot.mode_plain()].iter().any(|seen| {
+                let lead = seen.columns(0, MODE_WORD);
+                let word = seen.columns(MODE_WORD, MODE.2);
+                same.lettering_in(&lead)
+                    && place.lettering_in(&word)
+                    && replace.lit_in(&word).0 < 0.6
+            })
+        })
+    }
+    /// 学过的解除变身确认框样本。旧版样本取的是选框周围的一片画面，大半是背景，换个地方就
+    /// 不认；尺寸对不上的一律要求重学。
+    fn land_sample(&self) -> Result<&Mask, String> {
+        self.texts
+            .get(TEXT_LAND)
+            .filter(|m| m.fits((ASK.2, ASK.3)) && m.asks())
+            .ok_or_else(|| format!("须重新标定 {TEXT_LAND}：缺少样本，或是旧版含背景的样本"))
+    }
+    /// 学习解除变身确认框：须选中“是”，且底部面板上看得到提问的那行字。
+    pub fn learn_land(&mut self, shot: &Shot) -> Result<(), String> {
+        if !shot.yes_chosen() {
+            return Err("请选择是".into());
+        }
+        let mask = shot.dialog();
+        if !mask.asks() {
+            return Err("底部没有提问的面板或文字，不是确认框".into());
+        }
+        self.learn_text(TEXT_LAND, mask);
+        Ok(())
+    }
+    /// 画面上是学过的解除变身确认框，且选中的是“是”。拿不准一律为假。
+    pub(crate) fn asks_to_land(&self, shot: &Shot) -> bool {
+        let seen = shot.dialog();
+        shot.yes_chosen()
+            && seen.asks()
+            && self
+                .land_sample()
+                .is_ok_and(|sample| sample.likeness(&seen) >= SAME_TEXT)
+    }
+    /// 十个数字都学过、各自有像样的笔画、互相认得出。
+    fn digits_valid(&self) -> Result<(), String> {
+        if self.version != 2
+            || !self.complete()
+            || self
+                .digits
+                .iter()
+                .any(|(&d, m)| !(30..500).contains(&m.ink()) || self.digit(m) != Some(d))
+        {
+            return Err("须独立标定 v2 全部 0–9 数字且能彼此区分".into());
+        }
+        Ok(())
+    }
+    /// 学过的文字 `name` 尺寸对、有笔画，又不是大片发亮：尺寸不对的运行中一概对不上，
+    /// 空白的认不出任何东西，发亮的见什么都认。
+    fn text_valid(&self, name: &str) -> Result<(), String> {
+        if !self
+            .texts
+            .get(name)
+            .is_some_and(|m| m.fits(shape(name)) && m.ink() > 10 && m.ink() < m.bits.len() * 9 / 10)
+        {
+            return Err(format!("缺少有效标定 {name}"));
+        }
+        Ok(())
+    }
+    /// 三档块数的样本各自认得出自己。互相分不开时 [`Self::size`] 恒为 `None`，起飞后才会停。
+    fn sizes_valid(&self) -> Result<(), String> {
+        for size in Size::ALL {
+            let sample = self.texts.get(size.text());
+            if sample.and_then(|m| self.size_of(m)) != Some(size) {
+                return Err("size1、size4、size9 的样本认不出自己或互相分不开，须重新标定".into());
+            }
+        }
+        Ok(())
+    }
+    /// 只拍照、不施工的飘浮采集要用到的内容：库存数字，起飞与落地的确认。不要求准星标定，
+    /// 但用到的每一项都和施工命令查得一样严，已经写进去的准星标定也得有效。
+    pub fn validate_capture(&self) -> Result<(), String> {
+        self.abilities()?;
+        self.digits_valid()?;
+        self.text_valid("human")?;
+        self.land_sample()?;
+        self.target
+            .as_ref()
+            .map_or(Ok(()), |t| t.validate(Need::Written))
+    }
     pub(crate) fn can_float(&self, seen: &Mask) -> bool {
         self.abilities().is_ok_and(|(float, crush)| {
             seen.valid_ability() && float.likeness(seen) >= SAME_TEXT && crush.distinct(seen)
@@ -655,15 +1034,7 @@ impl Memory {
         if !fly && demolish && !self.texts.get("crush").is_some_and(Mask::valid_ability) {
             return Err("须标定碎岩能力".into());
         }
-        if self.version != 2
-            || !self.complete()
-            || self
-                .digits
-                .iter()
-                .any(|(&d, m)| !(30..500).contains(&m.ink()) || self.digit(m) != Some(d))
-        {
-            return Err("须独立标定 v2 全部 0–9 数字且能彼此区分".into());
-        }
+        self.digits_valid()?;
         let mut names = if fly {
             vec!["float", "human", "land_dialog", "size1", "size4", "size9"]
         } else {
@@ -673,18 +1044,21 @@ impl Memory {
             names.push(if fly { "break_hand" } else { "crush" });
         }
         for name in names {
-            if !self
-                .texts
-                .get(name)
-                .is_some_and(|m| m.ink() > 10 && m.ink() < m.bits.len() * 9 / 10)
-            {
-                return Err(format!("缺少有效标定 {name}"));
-            }
+            self.text_valid(name)?;
+        }
+        if fly {
+            self.sizes_valid()?;
+            self.land_sample()?;
+            self.modes()?;
         }
         self.target
             .as_ref()
             .ok_or("缺少 --target-calib")?
-            .validate()
+            .validate(match (fly, demolish) {
+                (false, _) => Need::Normal,
+                (true, false) => Need::FlyBuild,
+                (true, true) => Need::FlyRemove,
+            })
     }
     /// 最像且明显领先于其他数字时才给出读数。
     fn digit(&self, glyph: &Mask) -> Option<u8> {
@@ -760,12 +1134,20 @@ impl Memory {
         true
     }
 
+    /// “一次放几块”的三档字样是否都学过。
+    pub(crate) fn knows_sizes(&self) -> bool {
+        Size::ALL.iter().all(|s| self.texts.contains_key(s.text()))
+    }
+
     /// 飘浮时一次放几块。提示行没显示或分不清时返回 `None`。
     pub fn size(&self, shot: &Shot) -> Option<Size> {
-        let seen = shot.size_glyph();
+        self.size_of(&shot.size_glyph())
+    }
+
+    fn size_of(&self, seen: &Mask) -> Option<Size> {
         let mut scores = Size::ALL
             .iter()
-            .filter_map(|&s| Some((self.texts.get(s.text())?.digit_score(&seen), s)))
+            .filter_map(|&s| Some((self.texts.get(s.text())?.digit_score(seen), s)))
             .collect::<Vec<_>>();
         scores.sort_by(|a, b| b.0.total_cmp(&a.0));
         let (top, size) = *scores.first()?;
@@ -783,9 +1165,11 @@ impl Memory {
         Some(self.texts.get(name)?.lettering_in(hint))
     }
 
-    /// 与学过的文字比较。没有学过时返回 `None`。
+    /// 与学过的文字比较。没有学过时返回 `None`。空白不算文字：两张空白互相比较会得到
+    /// “完全相同”，样本或画面有一边是空的就不认。
     pub fn is_text(&self, name: &str, mask: &Mask) -> Option<bool> {
-        Some(self.texts.get(name)?.likeness(mask) >= SAME_TEXT)
+        let sample = self.texts.get(name)?;
+        Some(sample.ink() > 0 && mask.ink() > 0 && sample.likeness(mask) >= SAME_TEXT)
     }
 }
 
@@ -797,6 +1181,8 @@ const TH: usize = HEIGHT as usize / TS;
 enum ArcPoint {
     Yellow,
     Blue,
+    /// 蓝色弧刚用掉、正在褪去的一段。
+    Faded,
     Empty,
     Other,
 }
@@ -804,6 +1190,12 @@ enum ArcPoint {
 pub(crate) struct EnergyReading {
     blue: bool,
     points: u32,
+}
+impl std::fmt::Display for EnergyReading {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let color = if self.blue { "蓝" } else { "黄" };
+        write!(f, "{color} {}/61 点", self.points)
+    }
 }
 impl EnergyReading {
     pub(crate) fn stable(self, next: Self) -> Option<u32> {
@@ -946,32 +1338,64 @@ impl Thumb {
         ((x0 + 8 + fine.1, y0 + 7 + fine.2), sure)
     }
 
+    /// 左上角会弹出写着地名的横幅，钉在屏幕上，出没与镜头无关。
+    fn banner(x: i32, y: i32) -> bool {
+        x < 65 && (14..39).contains(&y)
+    }
+
+    /// 地面部分有没有纹理：一片纯色上量不出位移。横幅上的字不算，它不跟着背景走。
+    fn textured(&self) -> bool {
+        let seen = |&(i, _): &(usize, &f32)| !Self::banner((i % TW) as i32, (i / TW) as i32);
+        let p: Vec<f32> = self.0[..TW * 108]
+            .iter()
+            .enumerate()
+            .filter(seen)
+            .map(|(_, &v)| v)
+            .collect();
+        let avg = p.iter().sum::<f32>() / p.len() as f32;
+        p.iter().map(|v| (v - avg).powi(2)).sum::<f32>() >= 64. * p.len() as f32
+    }
+
+    /// 假定背景从 `earlier` 到本图平移了 `(dx, dy)`，两张平均差多少（千分之一级灰度）。单点误差
+    /// 封顶，横幅那一块不看。
+    fn cost(&self, earlier: &Self, dx: i32, dy: i32, step: usize) -> i64 {
+        let (mut sum, mut n) = (0.0f32, 0u32);
+        for y in (8..108).step_by(step) {
+            for x in (8..TW as i32 - 8).step_by(step) {
+                let (px, py) = (x - dx, y - dy);
+                if (0..TW as i32).contains(&px)
+                    && (0..108).contains(&py)
+                    && !Self::banner(x, y)
+                    && !Self::banner(px, py)
+                {
+                    let now = self.0[y as usize * TW + x as usize];
+                    let then = earlier.0[py as usize * TW + px as usize];
+                    sum += (now - then).abs().min(25.0);
+                    n += 1;
+                }
+            }
+        }
+        (sum / n.max(1) as f32 * 1000.0) as i64
+    }
+
+    /// 镜头没动。放置的前后画面里本来就会多出、少掉东西，[`Self::shift`] 常说不准；这里只问
+    /// “原地不动”是不是与最好的解一样好。实机上放下一块后镜头会轻轻挪不到一个缩略像素，
+    /// 一个像素以内都算没动。
+    pub fn still(&self, earlier: &Self) -> bool {
+        let around = |r: i32| (-r..=r).flat_map(move |y| (-r..=r).map(move |x| (x, y)));
+        let cost = |(x, y)| self.cost(earlier, x, y, 3);
+        let stay = around(1).map(cost).min().unwrap_or(i64::MAX);
+        self.textured() && earlier.textured() && around(12).all(|d| stay <= cost(d) + 150)
+    }
+
     /// 从 `earlier` 到本图，背景整体平移了多少缩略像素。镜头跟着角色走，因此走一格背景会移约 25。
     ///
     /// 逐点比较并给单点误差封顶，伙伴、烟尘等局部变化影响不了整体。
     pub fn shift(&self, earlier: &Self) -> Option<(i32, i32)> {
-        for t in [self, earlier] {
-            let p = &t.0[..TW * 108];
-            let avg = p.iter().sum::<f32>() / p.len() as f32;
-            if p.iter().map(|v| (v - avg).powi(2)).sum::<f32>() < 64. * p.len() as f32 {
-                return None;
-            }
+        if !self.textured() || !earlier.textured() {
+            return None;
         }
-        let cost = |dx: i32, dy: i32, step: usize| {
-            let (mut sum, mut n) = (0.0f32, 0u32);
-            for y in (8..108).step_by(step) {
-                for x in (8..TW as i32 - 8).step_by(step) {
-                    let (px, py) = (x - dx, y - dy);
-                    if (0..TW as i32).contains(&px) && (0..108).contains(&py) {
-                        let now = self.0[y as usize * TW + x as usize];
-                        let then = earlier.0[py as usize * TW + px as usize];
-                        sum += (now - then).abs().min(25.0);
-                        n += 1;
-                    }
-                }
-            }
-            (sum / n.max(1) as f32 * 1000.0) as i64
-        };
+        let cost = |dx: i32, dy: i32, step: usize| self.cost(earlier, dx, dy, step);
         let score = |x: i32, y: i32| (cost(x, y, 3), x.abs() + y.abs(), x.abs(), y.abs(), x, y);
         let mut scores = Vec::new();
         for y in (-34..=34).step_by(2) {
